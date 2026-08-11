@@ -1,0 +1,78 @@
+# smart_wire - pure-Elixir driver for IBM® Netezza®
+
+Connect Elixir to IBM Netezza (NPS) with **zero hex dependencies**: the NPS
+wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
+`:ssl`). No ODBC, no NIFs, nothing to compile natively.
+
+Verified live against classic **NPS 7.2** (MD5 auth) and current
+**NPS 11.2** (SHA-256 auth) from the same code path.
+
+## Quick start
+
+```elixir
+{:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEVELOPMENT",
+                              user: "admin", password: "secret")
+
+{:ok, res} = SmartWire.query(conn, "SELECT id, name FROM customers")
+# res.columns :: [{name, oid}] ; res.rows :: [[String | nil]]
+
+# injection-safe '?' parameters
+{:ok, res} = SmartWire.query_params(conn,
+  "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
+
+{:ok, n} = SmartWire.execute(conn, "UPDATE customers SET active = false")
+
+:ok = SmartWire.close(conn)
+```
+
+## Feature matrix (all live-tested on NPS 7.2 and 11.2)
+
+| Capability | Status |
+|---|---|
+| Connect + authenticate (MD5 / SHA-256, negotiated) | ✅ |
+| Full type decoding incl. real-table scans (dbos tuples) | ✅ |
+| Injection-safe `?` parameters | ✅ |
+| Affected-row counts | ✅ |
+| External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
+| TLS (`security_level:` 2/3, incl. NPS 7 legacy TLS + weak certs) | ✅ |
+| Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+
+## Kerberos
+
+**Not supported, on purpose.** Kerberos authentication requires calling
+into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
+`gss_init_sec_context()` handshake, and the BEAM has no built-in way to
+call an arbitrary C function directly. The two real options are a **NIF**
+(Native Implemented Function - a compiled C shared object loaded into the
+VM) or a **Port** (an external OS process the C code lives in) - both
+require a C compiler and a per-platform build step at install/build time,
+exactly the dependency this driver (OTP stdlib only, zero hex deps, no
+NIFs) is built to avoid. mix.exs's `deps: []` and `application` list
+(`:crypto`, `:ssl` only) reflect that promise deliberately; adding
+Kerberos support would mean breaking it for every user, not just those who
+need Kerberos.
+
+Two honest workarounds:
+1. **Password authentication** - fully supported today (MD5 and
+   SHA-256, negotiated automatically).
+2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
+   or Rust smartwire drivers all implement it live against NPS.
+
+External tables (`REMOTESOURCE 'odbc'`):
+
+```elixir
+{:ok, _} = SmartWire.execute(conn,
+  "CREATE EXTERNAL TABLE '/data/out.dat' " <>
+  "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t")
+```
+
+The connection struct is used from one process at a time (the protocol is
+strictly request/response) - wrap it in a GenServer or pool for sharing.
+hex.pm publication coming soon; until then add this repo as a `:path` dep.
+
+---
+Built by [Smart Associates](https://smart-associates.biz) - two decades of
+IBM Netezza engineering. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

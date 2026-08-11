@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your Netezza&reg; Python Driver Has Been Quietly Corrupting Your Data | Smart Associates</title>
+<meta name="description" content="Smart Associates found and fixed silent character-set corruption, broken bulk data movement and unescaped parameters in the standard Netezza Python driver. Here is what we did.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 740px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 6px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.mangle { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 15px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); }
+.mangle .bad { color: var(--orange); font-weight: 600; }
+
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Data Integrity</span>
+    <h1>Your Netezza Python Driver Has Been Quietly Corrupting Your Data</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>6 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+
+      <p>If you connect to IBM&reg; Netezza from Python, there is a good chance every euro sign in your CHAR and VARCHAR columns has been coming back as <code>&curren;</code>. Not on some queries. On every single read, since the day you first installed the driver.</p>
+
+      <p>We found this while hardening the Netezza integration inside our SMF platform, and it turned out to be one of four serious defects in the standard open-source Python driver (nzpy). We have fixed all of them in an enhanced build, and we validated the result against three different appliance generations, including a physical multi-rack system. This post explains what was broken, why nobody noticed, and what the fixed driver now does that the standard one cannot.</p>
+
+      <h2>The character set problem</h2>
+
+      <p>Netezza stores CHAR and VARCHAR columns in LATIN9 (ISO 8859-15). The standard Python driver decodes them as Latin-1. Those two encodings agree on almost everything, which is exactly why this bug survived for years: plain English text round-trips perfectly. But eight code points differ, and they are not obscure ones. The euro sign is among them.</p>
+
+      <div class="mangle">
+        stored on the appliance:&nbsp;&nbsp;&euro;uro &Scaron; &zcaron; &oelig; &Yuml;<br>
+        returned to Python:&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="bad">&curren;uro &brvbar; &cedil; &frac12; &frac34;</span>
+      </div>
+
+      <p>Every application reading that data received the corrupted version. Reports, exports, downstream loads: all silently wrong, with no error raised anywhere. Anyone who has run a data platform through a merger, a migration or a regulatory audit knows what silent corruption of currency symbols and European names eventually costs.</p>
+
+      <p>Character set conversion is a subject we have history with. Our engineers solved exactly this class of problem for a major European bank years ago, back when cross-code-page loading was one of the hardest parts of getting data onto an appliance, and it was tested to destruction with Cyrillic, Arabic, Hebrew and East Asian scripts. So when we rebuilt the Python path, we held it to that standard. The enhanced driver decodes CHAR and VARCHAR as the LATIN9 the appliance actually stores, and we verified byte-exact round-trips for Cyrillic, Arabic, Hebrew, Japanese, Chinese (simplified and traditional), Korean, Greek, Danish, mixed right-to-left text, combining accents and even four-byte emoji, in both directions, through every path an application can take: single-row inserts, parameterised queries, lookups and high-volume bulk load and unload. We also proved the results are independent of the appliance's host locale by changing it and restarting the system between test runs.</p>
+
+      <div class="callout">
+        <p><strong>Two appliance behaviours worth knowing about</strong>, whichever driver you use: Netezza silently replaces any character that does not fit LATIN9 with <code>?</code> when it lands in a CHAR/VARCHAR column (use NVARCHAR for international data), and it rejects UTF-8 that is not NFC-normalised. Both are server-side rules, and both are the kind of thing you want to learn from a blog post rather than from production.</p>
+      </div>
+
+      <h2>Bulk data movement that actually works everywhere</h2>
+
+      <p>Netezza's external tables are the fastest way to move serious data volumes in and out of an appliance, and the Python driver is supposed to support them without any ODBC or JDBC installation. In practice, it did not work at all on the NPS 7.x systems that still make up a large share of the installed base: the appliance rejects the syntax the driver requires. Rewrite your SQL for the old syntax and it breaks on NPS 11. There was no single statement that worked on both.</p>
+
+      <p>The enhanced driver resolves this the way a driver should: it detects the appliance generation once per connection and speaks whichever dialect that system accepts. Application code is written once and runs unmodified across a mixed estate of classic TwinFin-era racks and current CP4D deployments. We verified full round-trips (unload to a client-side file, reload, compare byte-for-byte) on both generations, in delimited text and in Netezza's compressed binary format, with the full international character matrix above.</p>
+
+      <h2>Parameterised queries: broken, and unsafe</h2>
+
+      <p>Two more defects sat in the same code path. First, parameterised queries (the standard <code>?</code> placeholder style every Python developer uses) simply crash against NPS 7.x systems. Second, and worse: the standard driver performs no quote escaping when it substitutes parameters. A value as ordinary as <em>O'Brien</em> produced broken SQL, and the same gap is a textbook SQL injection vector in any application that passes user-supplied values as parameters, which is precisely what parameters are for.</p>
+
+      <p>The enhanced build fixes both. Parameterised queries now run against every appliance generation, and values are escaped correctly, verified with hostile inputs as well as ordinary names. If your Python code touches Netezza with user-facing input anywhere upstream, this fix alone justifies the swap.</p>
+
+      <h2>And the things you only hit at 2am</h2>
+
+      <p>A handful of smaller fixes round out the build, each one first reported by users of the standard driver and left unresolved upstream: connections failing outright inside OpenShift and Kubernetes containers (the driver assumed the process user always has a passwd entry, which is not true under arbitrary-UID security policies), catalog timestamp columns quietly reporting a different column&#x27;s timestamp (reported upstream in March 2022 and still open four years later), and the driver being uninstallable on the Python versions that enterprise Linux distributions actually ship. All fixed. All boring. All exactly the kind of thing that takes down a scheduled job at the worst possible moment.</p>
+
+      <h2>Performance: measured, not assumed</h2>
+
+      <p>A driver fix that slows down your nightly loads is not a fix. We benchmarked the enhanced build against the standard one with interleaved test rounds on both a virtualised NPS 7 system and a physical appliance, across short-query loops, hundred-kilobyte SQL statements and multi-thousand-row fetches. The differences were within measurement noise in every workload, in both directions. Meanwhile the enhanced driver completes an entire class of work (parameterised queries on NPS 7, bulk movement everywhere) that the standard driver cannot run at all.</p>
+
+      <blockquote>
+        <p>Write your SQL once, in one dialect, with correct international data and safe parameters, and let the driver handle the appliance generation. That is the whole idea.</p>
+      </blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>The enhanced driver now powers everything our software does against Netezza: disaster recovery, data curation, query history capture and metadata scanning across mixed appliance estates. If you need it in your own estate, talk to us.</p>
+
+      <p>If you are running Netezza, and especially if you are running more than one generation of it, your Python integrations are almost certainly affected by at least one of the defects above. The euro-sign test takes thirty seconds: insert <code>'&euro;'</code> into a VARCHAR column, read it back, and see what you get.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,64 @@
+//! # smartwire — Smart Associates pure-Rust driver for IBM Netezza (NPS)
+//!
+//! Talks the NPS wire protocol directly over a `TcpStream`: no ODBC, no C
+//! client libraries, no environment setup. Zero runtime dependencies — the
+//! handshake hashes (MD5/SHA-256) are implemented in-crate — so it builds
+//! anywhere Rust builds, including fully offline environments and static
+//! (musl) binaries for scratch containers.
+//!
+//! Verified live against both appliance generations: classic NPS 7.2
+//! (CP_VERSION 3, MD5 auth) and current NPS 11.2 (CP_VERSION 5, SHA-256).
+//! One code path for both — at connect time the driver announces itself as a
+//! "blessed" client type (see `conn.rs`), which is what makes external
+//! tables and consistent result decoding work on every generation.
+//!
+//! ## Example
+//!
+//! ```no_run
+//! use smartwire_rs::{Connection, ConnectOpts, Value};
+//!
+//! let mut conn = Connection::connect(&ConnectOpts::new(
+//!     "nps-host", "DEVELOPMENT", "admin", "password")).unwrap();
+//!
+//! // Simple query — values arrive as Option<String> (None = SQL NULL).
+//! let rows = conn.query("SELECT id, name FROM customers").unwrap().unwrap();
+//! for row in &rows.rows {
+//!     println!("{:?} {:?}", row[0], row[1]);
+//! }
+//!
+//! // Injection-safe parameters ('?' placeholders, client-side bound).
+//! let rows = conn.query_params(
+//!     "SELECT * FROM customers WHERE name = ? AND active = ?",
+//!     &[Value::Text("O'Brien".into()), Value::Bool(true)],
+//! ).unwrap().unwrap();
+//! # let _ = rows;
+//! ```
+//!
+//! ## External tables (bulk load/unload)
+//!
+//! Write the statement the normal way with `REMOTESOURCE 'odbc'`; the driver
+//! speaks the data channel in both directions, including `.nzlog`/`.nzbad`
+//! retrieval:
+//!
+//! ```no_run
+//! # use smartwire_rs::{Connection, ConnectOpts};
+//! # let mut conn = Connection::connect(&ConnectOpts::new("h","d","u","p")).unwrap();
+//! conn.execute("CREATE EXTERNAL TABLE '/tmp/out.dat' \
+//!     USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t").unwrap();
+//! ```
+//!
+//! ## TLS
+//!
+//! `ConnectOpts.security_level`: 0 prefer unsecured (default), 1 only
+//! unsecured, 2 prefer secured, 3 only secured. Levels 2/3 need the `tls`
+//! cargo feature (links the system OpenSSL); without it the driver refuses
+//! honestly instead of silently downgrading.
+
+mod conn;
+mod hash;
+mod kerberos;
+mod latin9;
+#[cfg(feature = "tls")]
+mod tls;
+
+pub use conn::{Column, ConnectOpts, Connection, Error, Result, Rows, Value};

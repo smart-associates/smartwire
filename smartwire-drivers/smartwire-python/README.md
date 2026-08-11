@@ -1,0 +1,80 @@
+# nzpy - Smart Associates build for IBM® Netezza® (`1.17.6+smart.6`)
+
+A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
+open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
+six defects we hit using it in production. Verified live against classic
+**NPS 7.2** (MD5 auth) and current **NPS 11.2** (SHA-256 auth).
+
+## What this build fixes
+
+| Defect | Stock nzpy | This build |
+|---|---|---|
+| CHAR/VARCHAR character set | Decoded as Latin-1, silently corrupting `€ Š š Ž ž Œ œ Ÿ` on every read | Decoded as LATIN9 (ISO 8859-15), which is what the appliance stores |
+| Parameter escaping | No quote escaping: `O'Brien` produced broken SQL, and the same gap is an injection route | Single quotes doubled; backslashes left alone, since NPS treats them as literal characters |
+| Parameterised queries on NPS 7.x | Failed outright: the prepare/describe round-trip is refused by NPS below 11 for python clients | Server generation probed once per connection; the describe is skipped where it is refused |
+| External tables on NPS 7.x | Failed outright: the backend accepts `REMOTESOURCE` only from a compiled-in list of client literals, and `'python'` is not in the 7.x list | The literal is adapted to the server generation, so the same SQL works on 7.x and 11.x, load and unload |
+| Install on Python 3.9 | The `scramp==1.4.12` pin requires Python 3.10+, so pip silently backtracks to a years-old nzpy release | Relaxed to `scramp>=1.4.5` |
+| Containers under an arbitrary UID | `getpass.getuser()` raises at import where the process user has no passwd entry, which is the OpenShift default | Guarded, plus an abstime handling fix |
+| No Kerberos support | Password/MD5/SHA-256 only — `AUTH_REQ_KRB5` was a silent no-op that hung the connection | `nzpy.connect(..., kerberos=True)` authenticates from the caller's ticket cache (`kinit`), no password needed |
+
+## Kerberos authentication
+
+```python
+conn = nzpy.connect(user="alice", host="nps-host.example.com", database="SYSTEM",
+                    kerberos=True)   # uses the current KRB5CCNAME ticket cache
+```
+
+Requires a valid Kerberos ticket (`kinit`) for a principal the appliance
+maps to a database user; `host` must be the appliance's FQDN exactly as
+it appears in its own keytab (`netezza/<host>@<REALM>`). This is a
+**runtime-only** capability implemented via `ctypes` against the system
+`libgssapi_krb5.so.2` — it adds **no new hard dependency**; a host with
+no Kerberos runtime installs and runs password-auth connections exactly
+as before, and only fails (with an actionable message) if `kerberos=True`
+is actually used. See `README-SMART.md` in the fork source for the full
+wire-level design (ported from, and verified consistent with, the
+`smartwire-c` reference driver).
+
+## Install
+
+```bash
+pip install wheels/nzpy-1.17.6+smart.6-py3-none-any.whl
+```
+
+Add `--no-deps` on air-gapped hosts that already have `scramp` and
+`looseversion`. The API is unchanged from stock nzpy, so existing code needs
+no modification.
+
+## External tables (the reason most people want this build)
+
+```python
+cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
+    USING (REMOTESOURCE 'python' DELIMITER '|') AS SELECT * FROM big_table""")
+```
+
+Write it once, in one dialect. The driver adapts the literal to whichever
+appliance generation it is connected to.
+
+## Licence and attribution
+
+This is a derivative work of IBM/nzpy, used and redistributed under the
+**Apache License 2.0**. The upstream `LICENSE` is retained in the
+distribution and travels with the wheel at
+`nzpy-1.17.6+smart.6.dist-info/licenses/LICENSE`. Upstream copyright and
+attribution notices are unmodified. Five files differ from IBM master
+(`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `setup.py`);
+every changed hunk is commented, and `README-SMART.md` documents each
+change in full.
+
+The `+smart.N` local version segment marks this as a modified build and
+keeps it distinguishable from any upstream release.
+
+We would rather these fixes were upstream than carried here. See the
+Netezza community post for the contribution offer.
+
+---
+
+Built and maintained by [Smart Associates](https://smart-associates.biz) -
+IBM Netezza engineering since 2003. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

@@ -1,0 +1,923 @@
+// The NPS wire protocol: handshake, authentication, query channel, dbos
+// tuple decoding, and external tables — over a TcpClient (or SslStream when
+// the appliance negotiates TLS).
+//
+// Ported from Smart Associates' fully-debugged JDBC driver and verified live
+// against NPS 7.2 (CP_VERSION 3, MD5 auth) and NPS 11.2 (CP_VERSION 5,
+// SHA-256 auth). Every framing rule here was confirmed by raw wire capture —
+// see the program's PROTOCOL.md for the byte-level spec.
+
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;   // TLS verification (GH #3)
+using System.Text;
+
+namespace SmartAssociates.SmartWire.Protocol;
+
+/// <summary>A column of a result set: name + PG-style type OID.</summary>
+public sealed record NpsColumn(string Name, int Oid);
+
+/// <summary>
+/// A decoded result set. Values arrive from the appliance as text (or are
+/// rendered to text by the dbos decoder); null = SQL NULL.
+/// </summary>
+public sealed class NpsResult
+{
+    public List<NpsColumn> Columns { get; } = new();
+    public List<string?[]> Rows { get; } = new();
+}
+
+/// <summary>
+/// The low-level wire client. One in-flight statement per connection (the
+/// protocol is strictly request/response). The public ADO.NET surface
+/// (SmartWireConnection/Command/DataReader) wraps this class.
+/// </summary>
+public sealed class WireProtocol : IDisposable
+{
+    // ---- HSV2 handshake opcodes / auth codes / the master key --------------
+
+    private const ushort HSV2_CLIENT_BEGIN = 1, HSV2_DB = 2, HSV2_USER = 3,
+        HSV2_REMOTE_PID = 6, HSV2_CLIENT_TYPE = 8, HSV2_PROTOCOL = 9,
+        HSV2_SSL_NEGOTIATE = 11, HSV2_SSL_CONNECT = 12, HSV2_64BIT_VARLENA = 17,
+        HSV2_CLIENT_DONE = 1000;
+    private const ushort CP_VERSION_5 = 5;
+
+    // THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+    // client type and the appliance treats us as trusted on EVERY generation
+    // — external tables, describes and decoding all work through one code
+    // path. IBM's own .NET provider rides on client type 3 (jdbc/dotnet
+    // family), so that is what we announce; REMOTESOURCE 'jdbc' in SQL.
+    private const ushort CLIENT_TYPE_DOTNET = 3;
+
+    private const int AUTH_REQ_OK = 0, AUTH_REQ_KRB5 = 2, AUTH_REQ_PASSWORD = 3, AUTH_REQ_MD5 = 5,
+        AUTH_REQ_SHA256 = 6, AUTH_REQ_GSS = 7, AUTH_REQ_GSS_CONTINUE = 8;
+
+    // dbos field type codes (the DBOS engine enum, not PG OIDs)
+    private const int NZ_DOUBLE = 2, NZ_INT = 3, NZ_FLOAT = 4, NZ_DATE = 6, NZ_NUMERIC = 7,
+        NZ_TIME = 8, NZ_TIMESTAMP = 9, NZ_INTERVAL = 10, NZ_TIMETZ = 11, NZ_BOOL = 12,
+        NZ_INT1 = 13, NZ_BINARY = 14, NZ_CHAR = 15, NZ_VARCHAR = 16, NZ_UNKNOWN = 18,
+        NZ_INT2 = 19, NZ_INT8 = 20, NZ_VARFIXEDCHAR = 21, NZ_GEOMETRY = 22,
+        NZ_VARBINARY = 23, NZ_NCHAR = 25, NZ_NVARCHAR = 26, NZ_JSON = 30,
+        NZ_JSONB = 31, NZ_JSONPATH = 32;
+
+    // external-table block protocol statuses
+    private const int EXTAB_SOCK_DATA = 1, EXTAB_SOCK_ERROR = 2, EXTAB_SOCK_DONE = 3;
+
+    private TcpClient? _tcp;
+    private Stream _s = Stream.Null;
+    public string Host = "", Database = "", User = "";
+
+    /// <summary>Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.</summary>
+    public long LastUpdateCount = -1;
+
+    private DbosDesc? _dbos;
+    private KerberosAuth.Options _krb5Opts = new();
+
+    /// <summary>Set by DoGssApiAuth/(unsupported DoKrb5Auth) so callers/tests can
+    /// record which auth code the appliance actually negotiated — a key finding
+    /// per driver, since PROTOCOL.md's documented code (KRB5=2) and the code
+    /// this appliance actually sends (GSS=7) differ (see dotnet-kerberos-report.md).</summary>
+    public int? LastKerberosAuthCode { get; private set; }
+
+    public bool IsOpen => _tcp?.Connected ?? false;
+
+    // ---- low-level reads/writes (message envelope is BIG-endian) -----------
+
+    private void Send(byte[] payload)
+    {
+        // wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+        int total = payload.Length + 4;
+        Span<byte> hdr = stackalloc byte[4]
+            { (byte)(total >> 24), (byte)(total >> 16), (byte)(total >> 8), (byte)total };
+        _s.Write(hdr);
+        _s.Write(payload);
+        _s.Flush();
+    }
+    private static byte[] I16(ushort v) => new[] { (byte)(v >> 8), (byte)v };
+    private static byte[] I32(int v) => new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v };
+    private static byte[] Str(string s) => Encoding.UTF8.GetBytes(s + "\0");
+    private static byte[] Cat(params byte[][] parts)
+    {
+        var r = new byte[parts.Sum(p => p.Length)];
+        int o = 0;
+        foreach (var p in parts) { p.CopyTo(r, o); o += p.Length; }
+        return r;
+    }
+    private byte ReadByte()
+    {
+        int b = _s.ReadByte();
+        if (b < 0) throw new SmartWireException("connection closed by server");
+        return (byte)b;
+    }
+    private byte[] ReadN(int n)
+    {
+        var buf = new byte[n];
+        int off = 0;
+        while (off < n)
+        {
+            int r = _s.Read(buf, off, n - off);
+            if (r <= 0) throw new SmartWireException("connection closed mid-message");
+            off += r;
+        }
+        return buf;
+    }
+    private int ReadI32()
+    {
+        var b = ReadN(4);
+        return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+    }
+    private void ExpectN(string step)
+    {
+        byte r = ReadByte();
+        if (r == 'N') return;
+        if (r == 'E') throw new SmartWireException($"{step}: authentication failed: {ReadErrorBody()} (frame 'E')");
+        throw new SmartWireException($"{step}: expected 'N' got 0x{r:x2}");
+    }
+
+    /// <summary>
+    /// A handshake/auth step that expects a specific frame and gets 'E'
+    /// instead is being handed the server's own explanation of why — read
+    /// and return the ErrorResponse body instead of reporting only the
+    /// frame letter. Live case: GSS auth against a user pinned to AUTH
+    /// LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
+    /// the appliance's own message and costing four rounds of guessing
+    /// before the real cause (visible in that discarded text) was found.
+    /// Reused at every handshake/auth "unexpected frame" site.
+    /// </summary>
+    private string ReadErrorBody() => Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+
+    // ---- connect ------------------------------------------------------------
+
+    /// <summary>
+    /// Open the connection: version negotiation → database → secure session
+    /// (TLS via SslStream when negotiated) → HSV2 handshake (announcing the
+    /// master-key client type) → authentication → session bootstrap.
+    /// <summary>
+    /// TLS certificate verification (GH #3): "none" (default), "ca" or "full".
+    /// </summary>
+    /// <remarks>
+    /// A three-way rather than a boolean, for a reason measured on real
+    /// appliances: hostname verification cannot pass against a stock appliance
+    /// certificate, so a boolean "verify" would offer a secure mode nobody can
+    /// use, which pushes people straight back to no verification at all.
+    ///
+    /// Default is "none" for compatibility, not preference: appliances ship
+    /// certificates that no trust store contains, so verifying by default would
+    /// break every existing securityLevel 2/3 connection on upgrade. Unverified
+    /// TLS gives confidentiality against a passive observer but NO protection
+    /// against an active man-in-the-middle, so it warns once per process.
+    /// </remarks>
+    public string SslVerify { get; set; } = "none";
+
+    /// <summary>PEM file holding the appliance certificate or its CA. Setting
+    /// it implies <see cref="SslVerify"/> = "ca" (never "full").</summary>
+    public string? SslRootCert { get; set; }
+
+    private static readonly object _tlsWarnLock = new();
+    private static bool _tlsWarned;
+
+    private static string NormaliseSslVerify(string? sslVerify, string? sslRootCert)
+    {
+        // Naming a certificate to trust and then not verifying against it is
+        // never what anyone means, so sslRootCert on its own implies "ca".
+        if (string.IsNullOrEmpty(sslVerify))
+            return sslRootCert is null ? "none" : "ca";
+        string v = sslVerify.Trim().ToLowerInvariant();
+        if (v is "none" or "ca" or "full") return v;
+        throw new SmartWireException(
+            $"SslVerify must be none, ca or full (got \"{sslVerify}\"). Use ca with "
+          + "SslRootCert for a self-signed appliance certificate; full also checks "
+          + "the hostname and cannot pass against a stock appliance certificate.");
+    }
+
+    /// <summary>
+    /// Upgrade the plain socket to TLS, verifying the certificate when asked.
+    /// </summary>
+    private Stream UpgradeToTls(string host, int securityLevel)
+    {
+        var options = new SslClientAuthenticationOptions
+        {
+            TargetHost = host,
+            // Old NPS 7 racks negotiate legacy protocol versions; let the OS
+            // policy decide rather than pinning, but allow the range.
+            EnabledSslProtocols = System.Security.Authentication.SslProtocols.None,
+        };
+
+        SslStream ssl;
+        if (SslVerify == "none")
+        {
+            WarnUnverifiedTlsOnce();
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, _, _, _) => true);
+        }
+        else
+        {
+            // Chain validation is done explicitly rather than by returning true
+            // from the callback: a callback that returns true IS NOT
+            // verification, and that mistake is invisible because everything
+            // still connects.
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false,
+                (_, cert, chain, errors) => ValidateCertificate(host, cert, errors));
+        }
+
+        try
+        {
+            ssl.AuthenticateAsClient(options);
+        }
+        catch (System.Security.Authentication.AuthenticationException e)
+        {
+            throw new SmartWireException(
+                $"TLS certificate verification failed for {host} (SslVerify={SslVerify}): "
+              + e.Message + ". Appliances ship certificates that no system trust store "
+              + "contains — pass SslRootCert=<pem> pointing at the appliance certificate "
+              + "(copy it from <data-dir>/security/server-cert.pem). Note that a stock "
+              + "appliance certificate has no subjectAltName and is long expired, so "
+              + "neither ca nor full can pass against one until it is rotated.", e);
+        }
+        return ssl;
+    }
+
+    /// <summary>Chain + optional hostname validation against either a pinned
+    /// PEM or the OS trust store.</summary>
+    private bool ValidateCertificate(string host, X509Certificate? cert,
+                                     System.Net.Security.SslPolicyErrors errors)
+    {
+        if (cert is null) return false;
+
+        // Hostname is a separate concern from the chain: "ca" deliberately does
+        // NOT check it, because a stock appliance certificate cannot satisfy it.
+        if (SslVerify != "full")
+            errors &= ~System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch;
+        if ((errors & ~System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+            return false;
+
+        using var leaf = new X509Certificate2(cert);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        if (SslRootCert is not null)
+        {
+            // CustomRootTrust makes the pinned certificate a trust ANCHOR in its
+            // own right. Without that, pinning only works when the pinned
+            // certificate is self-signed — and appliance certificates are not
+            // necessarily: one measured here is a leaf CN=PSPL issued by
+            // CN=NTZA, sent with no intermediate, so default chain building
+            // hunts for an issuer it will never find. This is the .NET
+            // equivalent of OpenSSL's X509_V_FLAG_PARTIAL_CHAIN, which the C
+            // port needed for exactly the same reason.
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.CustomTrustStore.Add(LoadPem(SslRootCert));
+        }
+        bool ok = chain.Build(leaf);
+        if (!ok)
+        {
+            foreach (var st in chain.ChainStatus)
+            {
+                // A pinned leaf legitimately terminates the chain at itself.
+                if (SslRootCert is not null
+                    && st.Status == X509ChainStatusFlags.UntrustedRoot) continue;
+                if (st.Status != X509ChainStatusFlags.NoError) return false;
+            }
+            ok = true;
+        }
+        return ok;
+    }
+
+    private static X509Certificate2 LoadPem(string path)
+    {
+        try
+        {
+            return X509Certificate2.CreateFromPem(File.ReadAllText(path));
+        }
+        catch (Exception e)
+        {
+            throw new SmartWireException(
+                $"SslRootCert=\"{path}\" could not be read as a PEM certificate: {e.Message}", e);
+        }
+    }
+
+    /// <summary>Once per PROCESS, not per connection: a pool opening hundreds of
+    /// connections must not bury the log, but the operator must still be told
+    /// the channel is unauthenticated.</summary>
+    private static void WarnUnverifiedTlsOnce()
+    {
+        lock (_tlsWarnLock)
+        {
+            if (_tlsWarned) return;
+            _tlsWarned = true;
+        }
+        Console.Error.WriteLine(
+            "smartwire: WARNING - TLS is encrypting this connection but NOT verifying "
+          + "the server certificate, so it is not protected against an active "
+          + "man-in-the-middle. Fix: SslVerify=ca;SslRootCert=<pem>, pinning the "
+          + "appliance certificate from <data-dir>/security/server-cert.pem.");
+    }
+
+    /// <summary>
+    /// securityLevel: 0 prefer unsecured, 1 only unsecured, 2 prefer TLS,
+    /// 3 only TLS.
+    /// </summary>
+    public void Connect(string host, int port, string database, string user,
+                        string password, int securityLevel = 0,
+                        string? krb5Username = null, string? krb5Password = null, string? krb5Domain = null,
+                        string? sslVerify = null, string? sslRootCert = null)
+    {
+        SslVerify = NormaliseSslVerify(sslVerify, sslRootCert);
+        SslRootCert = sslRootCert;
+        _krb5Opts = new KerberosAuth.Options { Username = krb5Username, Password = krb5Password, Domain = krb5Domain };
+        Host = host; Database = database; User = user;
+        _tcp = new TcpClient();
+        _tcp.Connect(host, port);
+        _tcp.NoDelay = true;
+        _s = _tcp.GetStream();
+
+        // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+        ushort version = 6;
+        Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
+        ushort hsVersion;
+        while (true)
+        {
+            byte r = ReadByte();
+            if (r == 'N') { hsVersion = version; break; }
+            if (r == 'M')
+            {
+                version = (ushort)(ReadByte() - '0');
+                Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
+            }
+            else if (r == 'E') throw new SmartWireException($"version negotiation: authentication failed: {ReadErrorBody()} (frame 'E')");
+            else throw new SmartWireException($"version negotiation: byte 0x{r:x2}");
+        }
+
+        // 2. database
+        Send(Cat(I16(HSV2_DB), Str(database)));
+        ExpectN("send_database");
+
+        // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
+        // upgrade the stream in place; 'N' = proceed in the clear.
+        Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
+        byte sec = ReadByte();
+        if (sec == 'S')
+        {
+            Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));
+            _s = UpgradeToTls(host, securityLevel);
+        }
+        else if (sec == 'E')
+            throw new SmartWireException($"secure_session: authentication failed: {ReadErrorBody()} (frame 'E', securityLevel {securityLevel})");
+        else if (sec != 'N')
+            throw new SmartWireException($"secure_session: byte 0x{sec:x2} (securityLevel {securityLevel})");
+
+        // 4. HSV2 handshake
+        Send(Cat(I16(HSV2_USER), Str(user)));
+        ExpectN("USER");
+        Send(Cat(I16(HSV2_PROTOCOL), I16(3), I16(5)));
+        ExpectN("PROTOCOL");
+        Send(Cat(I16(HSV2_REMOTE_PID), I32(Environment.ProcessId)));
+        ExpectN("REMOTE_PID");
+        Send(Cat(I16(HSV2_CLIENT_TYPE), I16(CLIENT_TYPE_DOTNET)));
+        ExpectN("CLIENT_TYPE");
+        if (hsVersion == CP_VERSION_5)
+        {
+            Send(Cat(I16(HSV2_64BIT_VARLENA), I16(1)));
+            ExpectN("64BIT_VARLENA");
+        }
+        Send(Cat(I16(HSV2_CLIENT_DONE), Str(""))); // no ack follows
+
+        // 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+        // base64 with trailing '=' stripped.
+        byte t = ReadByte();
+        if (t == 'N') t = ReadByte();
+        if (t == 'E') throw new SmartWireException($"auth: authentication failed: {ReadErrorBody()} (frame 'E')");
+        if (t != 'R') throw new SmartWireException($"auth: expected 'R' got 0x{t:x2}");
+        int code = ReadI32();
+        switch (code)
+        {
+            case AUTH_REQ_OK: break;
+            case AUTH_REQ_PASSWORD:
+                Send(Str(password));
+                break;
+            case AUTH_REQ_MD5:
+            case AUTH_REQ_SHA256:
+            {
+                var salt = ReadN(2);
+                var input = salt.Concat(Encoding.UTF8.GetBytes(password)).ToArray();
+                byte[] digest = code == AUTH_REQ_MD5 ? MD5.HashData(input) : SHA256.HashData(input);
+                Send(Str(Convert.ToBase64String(digest).TrimEnd('=')));
+                break;
+            }
+            case AUTH_REQ_KRB5:
+                // PROTOCOL.md §4's documented legacy sendauth path — not
+                // implementable on public .NET API (see KerberosAuth.cs
+                // doc comment on Krb5SendauthNotSupported). Every appliance
+                // we've tested negotiates AUTH_REQ_GSS(7) instead.
+                LastKerberosAuthCode = AUTH_REQ_KRB5;
+                throw KerberosAuth.Krb5SendauthNotSupported();
+            case AUTH_REQ_GSS:
+                LastKerberosAuthCode = AUTH_REQ_GSS;
+                DoGssApiAuth();
+                break;
+            default: throw new SmartWireException($"unsupported auth code {code}");
+        }
+        // consume the auth response stream up to ReadyForQuery
+        while (true)
+        {
+            byte r = ReadByte();
+            if (r != 'R' && r != 'N' && r != 'E') ReadN(8);
+            if (r == 'R') ReadN(4);
+            else if (r == 'K') ReadN(8);
+            else if (r == 'Z') break;
+            else if (r == 'E')
+            {
+                var e = ReadN(Math.Min(500, _tcp!.Available > 0 ? _tcp.Available : 64));
+                throw new SmartWireException("authentication failed: "
+                    + Encoding.UTF8.GetString(e).TrimEnd('\0').Trim());
+            }
+        }
+
+        // 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+        // keep the stored encoding — see the decode paths) + ISO dates.
+        Query("set nz_encoding to 'utf8'");
+        Query("set DateStyle to 'ISO'");
+    }
+
+    /// <summary>
+    /// AUTH_REQ_GSS (auth code 7) — standard GSS-API Kerberos, NOT the legacy
+    /// sendauth path PROTOCOL.md §4 documents (AUTH_REQ_KRB5=2). Confirmed
+    /// live against the Kerberos-enabled test appliance (nzhost.smart.lab):
+    /// this is the code the server's hba rule actually sends for this
+    /// principal/appliance combination — same empirical finding the JDBC
+    /// driver made against &lt;appliance-ip&gt; (see dotnet-kerberos-report.md /
+    /// jdbc-kerberos-report.md). Wire framing (probed live):
+    ///   C->S  send(initToken)                    -- normal HSV2 send() framing (len incl. self)
+    ///   S->C  'R' + int32(8)                      -- AUTH_REQ_GSS_CONTINUE
+    ///   S->C  int32 len + &lt;wrapped AP-REP token&gt;   -- NOT 'R'-prefixed
+    ///   S->C  'R' + int32(0)                       -- AUTH_REQ_OK once the context completes
+    /// NegotiateAuthentication's outgoing/incoming blobs are already standard
+    /// GSS-API tokens on the wire, so unlike the (unsupported) legacy path
+    /// there is no wrapper to strip/rewrap — tokens go straight onto the
+    /// socket via the existing send()/ReadN() framing helpers.
+    /// </summary>
+    private void DoGssApiAuth()
+    {
+        NegotiateAuthentication neg;
+        try { neg = KerberosAuth.BeginGssApi(Host, _krb5Opts); }
+        catch (Exception e) { throw KerberosAuth.TranslateFailure(e, Host); }
+
+        try
+        {
+            byte[]? outgoing = neg.GetOutgoingBlob((byte[]?)null, out var status);
+            if (status != NegotiateAuthenticationStatusCode.Completed
+                && status != NegotiateAuthenticationStatusCode.ContinueNeeded)
+                throw KerberosAuth.TranslateStatusFailure(status, Host);
+            if (outgoing is { Length: > 0 }) Send(outgoing);
+
+            // Loop through AUTH_REQ_GSS_CONTINUE rounds (normally exactly one,
+            // carrying the server's AP-REP, per PROTOCOL.md's single-round-trip
+            // capture) until AUTH_REQ_OK arrives. A bad/expired ticket surfaces
+            // here as a NegotiateAuthentication failure, translated to an
+            // actionable message — never a raw framework exception.
+            while (true)
+            {
+                byte t = ReadByte();
+                if (t == 'E') throw new SmartWireException($"GSS auth: authentication failed: {ReadErrorBody()} (frame 'E')");
+                if (t != 'R') throw new SmartWireException($"GSS auth: expected 'R' continuation, got 0x{t:x2}");
+                int c = ReadI32();
+                if (c == AUTH_REQ_OK) return; // caller's normal post-auth loop (K/Z) picks up from here
+                if (c != AUTH_REQ_GSS_CONTINUE)
+                    throw new SmartWireException($"GSS auth: unexpected code {c} (expected GSS_CONTINUE=8 or OK=0)");
+                byte[] serverToken = ReadN(ReadI32());
+                byte[]? next = neg.GetOutgoingBlob(serverToken, out status);
+                if (status == NegotiateAuthenticationStatusCode.GenericFailure
+                    || status == NegotiateAuthenticationStatusCode.InvalidToken
+                    || status == NegotiateAuthenticationStatusCode.CredentialsExpired
+                    || status == NegotiateAuthenticationStatusCode.InvalidCredentials)
+                    throw KerberosAuth.TranslateStatusFailure(status, Host);
+                if (next is { Length: > 0 }) Send(next);
+                // If next is empty/null and status is Completed, the context is
+                // done on our side; keep looping to read the server's final
+                // 'R'+AUTH_REQ_OK — it always sends that per PROTOCOL.md.
+            }
+        }
+        finally { neg.Dispose(); }
+    }
+
+    // ---- query channel ------------------------------------------------------
+
+    /// <summary>
+    /// Run a SQL statement. Returns an NpsResult for row-returning statements,
+    /// null for DDL/DML (check <see cref="LastUpdateCount"/>).
+    /// </summary>
+    public NpsResult? Query(string sql)
+    {
+        // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+        var q = Encoding.UTF8.GetBytes(sql);
+        var msg = new byte[q.Length + 6];
+        msg[0] = (byte)'P';
+        msg[1] = msg[2] = msg[3] = msg[4] = 0xFF;
+        q.CopyTo(msg, 5);
+        _s.Write(msg);
+        _s.Flush();
+
+        NpsResult? res = null;
+        LastUpdateCount = -1;
+        _dbos = null; // descriptor is per-statement
+        Stream? unloadFile = null;
+        try
+        {
+            while (true)
+            {
+                byte r = ReadByte();
+                ReadN(4); // 4-byte marker follows every control byte
+                switch ((char)r)
+                {
+                    case 'Z': // ReadyForQuery: length (always 0) + empty body
+                        ReadN(ReadI32());
+                        // GH #5: the server is ready again, so the connection is
+                        // back in sync and a recorded containment refusal can now
+                        // be surfaced as this statement's failure.
+                        if (_extRefused is not null)
+                        {
+                            string why = _extRefused;
+                            _extRefused = null;
+                            throw new SmartWireException(why);
+                        }
+                        return res;
+                    case 'I': // EmptyQueryResponse: no length field
+                        return res;
+                    case 'T': // row descriptor
+                    {
+                        var body = ReadN(ReadI32());
+                        var p = new Cursor(body);
+                        int n = p.I16();
+                        res = new NpsResult();
+                        for (int i = 0; i < n; i++)
+                        {
+                            string name = p.CStr();
+                            int oid = p.I32();
+                            p.I16(); p.I32(); p.U8(); // typlen, atttypmod, format
+                            res.Columns.Add(new NpsColumn(name, oid));
+                        }
+                        break;
+                    }
+                    case 'D': // PG-style row: null bitmap (MSB first) + len-prefixed values
+                    {
+                        var body = ReadN(ReadI32());
+                        if (res is null) throw new SmartWireException("'D' before 'T'");
+                        int n = res.Columns.Count;
+                        var p = new Cursor(body);
+                        var bm = p.Take((n + 7) / 8);
+                        var row = new string?[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
+                            if (!present) { row[i] = null; continue; }
+                            int inclLen = p.I32(); // includes its own 4 bytes
+                            // on our UTF-8 session every 'D'-format value is UTF-8
+                            row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
+                        }
+                        res.Rows.Add(row);
+                        break;
+                    }
+                    case 'X': // dbos tuple descriptor (real-table scans)
+                        _dbos = DbosDesc.Parse(ReadN(ReadI32()));
+                        break;
+                    case 'Y': // dbos data tuple
+                    {
+                        var body = ReadN(ReadI32());
+                        if (res is null) throw new SmartWireException("'Y' before 'T'");
+                        if (_dbos is null) throw new SmartWireException("'Y' before 'X'");
+                        res.Rows.Add(_dbos.DecodeTuple(body, res.Columns.Count));
+                        break;
+                    }
+                    case 'C': // CommandComplete: tag like "INSERT 0 5"
+                        ParseCommandTag(Encoding.UTF8.GetString(ReadN(ReadI32())));
+                        break;
+                    case 'E':
+                    {
+                        // Server error. Drain to ReadyForQuery BEFORE throwing
+                        // or the connection desyncs one message per statement.
+                        var body = ReadN(ReadI32());
+                        string emsg = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
+                        DrainToReady();
+                        throw new SmartWireException(emsg);
+                    }
+                    case 'N': case 'P': case 'L': // notice / portal / log
+                        ReadN(ReadI32());
+                        break;
+                    // ---- external-table data channel (REMOTESOURCE 'jdbc') --
+                    case 'u':
+                        unloadFile = ExtUnloadInit();
+                        break;
+                    case 'U':
+                        if (unloadFile is null) throw new SmartWireException("'U' before 'u'");
+                        ExtUnloadData(unloadFile);
+                        unloadFile = null; // closed by the handler
+                        break;
+                    case 'l':
+                        ExtLoadFile();
+                        break;
+                    case 'x':
+                        ReadN(4);
+                        throw new SmartWireException("external table: cancelled by server (parser abort)");
+                    case 'e':
+                        ExtReceiveLogFile();
+                        break;
+                    default:
+                        throw new SmartWireException($"unexpected message type 0x{r:x2}");
+                }
+            }
+        }
+        finally
+        {
+            unloadFile?.Dispose(); // never leak the handle on an error path
+        }
+    }
+
+    /// <summary>After a server error: consume the stream up to ReadyForQuery
+    /// so the connection stays usable for the next statement.</summary>
+    private void DrainToReady()
+    {
+        while (true)
+        {
+            byte r = ReadByte();
+            ReadN(4);
+            if (r == 'I') continue;
+            ReadN(ReadI32());
+            if (r == 'Z') return;
+        }
+    }
+
+    private void ParseCommandTag(string tag)
+    {
+        // Tags look like "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>".
+        var parts = tag.TrimEnd('\0').Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        LastUpdateCount = -1;
+        if (parts.Length >= 3 && parts[0] == "INSERT" && long.TryParse(parts[2], out var ins))
+            LastUpdateCount = ins;
+        else if (parts.Length >= 2 && (parts[0] == "UPDATE" || parts[0] == "DELETE")
+                 && long.TryParse(parts[1], out var upd))
+            LastUpdateCount = upd;
+    }
+
+    // ---- external tables ----------------------------------------------------
+    // The appliance streams table data over THIS socket; the client
+    // reads/writes the local file named in the SQL's DATAOBJECT clause.
+
+    /// <summary>
+    /// GH #5: optional allowlist for external-table local file paths. Null (the
+    /// default) leaves behaviour unchanged.
+    /// </summary>
+    /// <remarks>
+    /// Honest threat model: the path arrives in the appliance's external-table
+    /// handshake, echoed from the caller's own DATAOBJECT clause, so under the
+    /// normal trust model it is not attacker-controlled and this is NOT a live
+    /// vulnerability. It is defence-in-depth against a COMPROMISED OR SPOOFED
+    /// appliance — a real scenario precisely because certificate verification is
+    /// off by default, which lets a man-in-the-middle choose these paths.
+    /// </remarks>
+    public string? LocalDataDir { get; set; }
+
+    /// <summary>
+    /// A containment refusal recorded mid-statement. It cannot be thrown where it
+    /// happens: the external-table channel is mid-conversation, and abandoning it
+    /// leaves the connection one message out of phase for every later statement —
+    /// the same desync trap as surfacing a server 'E' without draining to 'Z'.
+    /// So the refusal is recorded, the protocol carried to its normal end with the
+    /// data discarded, and the statement failed once the server is ready again.
+    /// </summary>
+    private string? _extRefused;
+
+    private void ExtRefuse(string message)
+    {
+        _extRefused ??= message;   // keep the FIRST reason
+    }
+
+    /// <summary>
+    /// Resolve a server-supplied external-table path and confirm it stays inside
+    /// LocalDataDir. Returns null when the path is refused.
+    /// </summary>
+    /// <remarks>
+    /// Compares CANONICAL paths. A string-prefix test is worthless: it passes
+    /// "..", an absolute path, a symlink pointing out, and a sibling directory
+    /// that merely shares the prefix ("/allowedevil" vs "/allowed"). The path
+    /// often does not exist yet (an unload creates it), so the DIRECTORY is
+    /// canonicalised and the file name re-attached.
+    /// </remarks>
+    private string? CheckedExtTabPath(string candidate)
+    {
+        if (LocalDataDir is null) return candidate;   // unset: unchanged
+
+        string root;
+        try { root = Path.GetFullPath(LocalDataDir); }
+        catch (Exception e)
+        {
+            ExtRefuse($"external-table containment: LocalDataDir \"{LocalDataDir}\" cannot be resolved: {e.Message}");
+            return null;
+        }
+        // Resolve symlinks where the framework can, so a link out of the
+        // allowlist cannot smuggle a path past a purely lexical comparison.
+        try { root = Path.TrimEndingDirectorySeparator(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root); }
+        catch { /* not a link, or unresolvable: use the lexical form */ }
+
+        string resolved;
+        try
+        {
+            string? dir = Path.GetDirectoryName(candidate);
+            string name = Path.GetFileName(candidate);
+            if (string.IsNullOrEmpty(name) || name == "." || name == "..")
+            {
+                ExtRefuse($"external-table path refused: the server asked for \"{candidate}\", "
+                        + "whose final component is not a file name");
+                return null;
+            }
+            string dirFull = Path.GetFullPath(string.IsNullOrEmpty(dir) ? "." : dir);
+            try { dirFull = new DirectoryInfo(dirFull).ResolveLinkTarget(true)?.FullName ?? dirFull; }
+            catch { /* not a link */ }
+            resolved = Path.Combine(dirFull, name);
+        }
+        catch (Exception e)
+        {
+            ExtRefuse($"external-table path refused: the server asked for \"{candidate}\", "
+                    + $"which cannot be resolved: {e.Message}");
+            return null;
+        }
+
+        string rootPrefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        if (resolved != Path.TrimEndingDirectorySeparator(root) && !resolved.StartsWith(rootPrefix, StringComparison.Ordinal))
+        {
+            ExtRefuse($"external-table path refused: the server asked for \"{candidate}\", which "
+                    + $"resolves to \"{resolved}\", outside the configured LocalDataDir "
+                    + $"\"{root}\". This is the GH #5 containment check; it fires when an "
+                    + "appliance (or something impersonating one) names a path outside the allowlist.");
+            return null;
+        }
+        return resolved;
+    }
+
+    /// <summary>'u' — unload init: preamble (ignored), reserved, path. Open
+    /// the file for append and ack with 4 zero bytes.</summary>
+    private Stream ExtUnloadInit()
+    {
+        ReadN(10);
+        ReadN(16);
+        int fnLen = ReadI32();
+        // Path may arrive NUL-terminated with the NUL counted in the length —
+        // strip it or the OS rejects the path.
+        string path = Encoding.UTF8.GetString(ReadN(fnLen)).TrimEnd('\0').Trim();
+        // Refused: keep speaking the protocol — ack and stream as usual — but send
+        // the bytes nowhere, so nothing lands outside the allowlist. The statement
+        // fails at 'Z'.
+        // Stream.Null, not a temp file: a refusal must not leave litter on disk.
+        string? target = CheckedExtTabPath(path);
+        Stream f = target is null
+            ? Stream.Null
+            : new FileStream(target, FileMode.Append, FileAccess.Write);
+        _s.Write(new byte[] { 0, 0, 0, 0 });
+        _s.Flush();
+        return f;
+    }
+
+    /// <summary>'U' — unload data blocks until DONE; ERROR carries two
+    /// u16-length-prefixed strings surfaced verbatim.</summary>
+    private void ExtUnloadData(Stream f)
+    {
+        ReadN(4); // leading pad, per reference implementation
+        try
+        {
+            while (true)
+            {
+                int status = ReadI32();
+                if (status == EXTAB_SOCK_DATA)
+                {
+                    int n = ReadI32();
+                    f.Write(ReadN(n));
+                }
+                else if (status == EXTAB_SOCK_DONE) return;
+                else if (status == EXTAB_SOCK_ERROR)
+                {
+                    string emsg = ReadPrefixed16();
+                    string eobj = ReadPrefixed16();
+                    throw new SmartWireException($"external table unload failed: {emsg} ({eobj})");
+                }
+                else return; // unknown status ends the stream (reference behaviour)
+            }
+        }
+        finally { f.Dispose(); }
+    }
+
+    private string ReadPrefixed16()
+    {
+        var b = ReadN(2);
+        int n = (b[0] << 8) | b[1];
+        return Encoding.UTF8.GetString(ReadN(n));
+    }
+
+    /// <summary>'l' — load: stream the named client-side file up in
+    /// DATA-framed blocks of the server's block size, then DONE.</summary>
+    private void ExtLoadFile()
+    {
+        ReadN(4); // fixed pad
+        var name = new List<byte>();
+        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        ReadN(4); // host version
+        _s.Write(I32(1)); // client version = 1
+        _s.Flush();
+        ReadN(4); // format (unused)
+        int blockSize = ReadI32();
+        string path = Encoding.UTF8.GetString(name.ToArray());
+        string? loadFrom = CheckedExtTabPath(path);
+        if (loadFrom is null)
+        {
+            // The version exchange has happened and the server is waiting for data
+            // blocks, so send an immediate DONE instead of abandoning the
+            // conversation; an early return would desync the connection.
+            _s.Write(I32(EXTAB_SOCK_DONE));
+            _s.Flush();
+            return;
+        }
+        using var file = File.OpenRead(loadFrom);
+        var buf = new byte[blockSize];
+        while (true)
+        {
+            int off = 0;
+            while (off < blockSize)
+            {
+                int n = file.Read(buf, off, blockSize - off);
+                if (n == 0) break;
+                off += n;
+            }
+            if (off > 0)
+            {
+                _s.Write(I32(EXTAB_SOCK_DATA));
+                _s.Write(I32(off));
+                _s.Write(buf, 0, off);
+            }
+            if (off < blockSize) break; // short block = EOF
+        }
+        _s.Write(I32(EXTAB_SOCK_DONE));
+        _s.Flush();
+    }
+
+    /// <summary>'e' — receive a load log file (.nzlog/.nzbad/.nzstats) as
+    /// length-prefixed blocks terminated by a zero length.</summary>
+    private void ExtReceiveLogFile()
+    {
+        int dirLen = ReadI32();
+        string dir = Encoding.UTF8.GetString(ReadN(dirLen)).TrimEnd('\0').Trim();
+        var name = new List<byte>();
+        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        int logType = ReadI32();
+        string suffix = logType switch { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
+        string path = Path.Combine(dir, Encoding.UTF8.GetString(name.ToArray()) + suffix);
+        // A refusal must NOT return early: the log stream is already in flight and
+        // abandoning it mid-message desyncs the connection. Drain to the
+        // terminator either way and write nothing.
+        string? logTo = CheckedExtTabPath(path);
+        using Stream f = logTo is null
+            ? Stream.Null
+            : new FileStream(logTo, FileMode.Append, FileAccess.Write);
+        while (true)
+        {
+            int n = ReadI32();
+            if (n == 0) break;
+            f.Write(ReadN(n));
+        }
+    }
+
+    public void Dispose()
+    {
+        try { _s.Dispose(); } catch { /* closing */ }
+        _tcp?.Dispose();
+        _tcp = null;
+    }
+
+    // ---- helpers -------------------------------------------------------------
+
+    /// <summary>Big-endian cursor over a message body.</summary>
+    private sealed class Cursor
+    {
+        private readonly byte[] _b;
+        private int _p;
+        public Cursor(byte[] b) => _b = b;
+        public byte U8() => _b[_p++];
+        public short I16() { var v = (short)((_b[_p] << 8) | _b[_p + 1]); _p += 2; return v; }
+        public int I32()
+        {
+            int v = (_b[_p] << 24) | (_b[_p + 1] << 16) | (_b[_p + 2] << 8) | _b[_p + 3];
+            _p += 4; return v;
+        }
+        public string CStr()
+        {
+            int start = _p;
+            while (_b[_p] != 0) _p++;
+            var s = Encoding.UTF8.GetString(_b, start, _p - start);
+            _p++;
+            return s;
+        }
+        public byte[] Take(int n)
+        {
+            var s = new byte[n];
+            Array.Copy(_b, _p, s, 0, n);
+            _p += n;
+            return s;
+        }
+    }
+}

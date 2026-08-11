@@ -1,0 +1,140 @@
+using System.Data;
+using System.Data.Common;
+using SmartAssociates.SmartWire.Protocol;
+
+namespace SmartAssociates.SmartWire;
+
+/// <summary>
+/// ADO.NET connection to an IBM Netezza (NPS) appliance, pure .NET — no
+/// ODBC, no native libraries.
+///
+/// Connection string keys (case-insensitive):
+/// <c>Host</c>, <c>Port</c> (default 5480), <c>Database</c>,
+/// <c>Username</c>/<c>User</c>, <c>Password</c>,
+/// <c>SecurityLevel</c> (0 prefer unsecured [default], 1 only unsecured,
+/// 2 prefer TLS, 3 only TLS).
+///
+/// Kerberos: triggers automatically the moment the appliance's hba rule asks
+/// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
+/// connection-string flag needed. Default is the ambient credential (OS
+/// ticket cache on Linux via kinit, the logged-in user's SSPI credentials on
+/// Windows) — the "log in as your Windows user" experience, zero config.
+/// For unattended/service-account use, supply an explicit principal via
+/// <c>KerberosUsername</c>/<c>KerberosPassword</c> (optionally
+/// <c>KerberosDomain</c> = the realm, if not implied by the username).
+/// The SPN (<c>netezza/&lt;host&gt;@&lt;REALM&gt;</c>) is always derived from
+/// <c>Host</c> — never a separate connection-string property.
+///
+/// Example:
+/// <code>
+/// using var conn = new SmartWireConnection(
+///     "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret");
+/// conn.Open();
+/// using var cmd = conn.CreateCommand();
+/// cmd.CommandText = "SELECT id, name FROM customers WHERE name = @name";
+/// cmd.Parameters.Add(new SmartWireParameter("@name", "O'Brien"));
+/// using var rdr = cmd.ExecuteReader();
+/// while (rdr.Read()) Console.WriteLine($"{rdr.GetInt32(0)} {rdr.GetString(1)}");
+/// </code>
+///
+/// NPS runs each statement in its own implicit transaction on this channel
+/// (auto-commit); BeginTransaction is not supported yet — issue explicit
+/// BEGIN/COMMIT SQL if you need a block.
+/// </summary>
+public sealed class SmartWireConnection : DbConnection
+{
+    internal WireProtocol Wire { get; } = new();
+
+    /// <summary>Which Kerberos auth code the appliance negotiated on this
+    /// connection (2 = legacy KRB5 sendauth, 7 = GSS-API), or null if the
+    /// connection authenticated via password/MD5/SHA-256 instead. Exposed
+    /// mainly for diagnostics/tests — normal callers never need to check it,
+    /// since Kerberos triggers automatically either way.</summary>
+    public int? LastKerberosAuthCode => Wire.LastKerberosAuthCode;
+    private string _connectionString = "";
+    private ConnectionState _state = ConnectionState.Closed;
+
+    public SmartWireConnection() { }
+    public SmartWireConnection(string connectionString) => ConnectionString = connectionString;
+
+    [System.Diagnostics.CodeAnalysis.AllowNull]
+    public override string ConnectionString
+    {
+        get => _connectionString;
+        set => _connectionString = value ?? "";
+    }
+
+    public override string Database => Wire.Database;
+    public override string DataSource => Wire.Host;
+    public override string ServerVersion
+    {
+        get
+        {
+            var r = Wire.Query("SELECT version()")
+                ?? throw new SmartWireException("version() returned nothing");
+            return r.Rows[0][0] ?? "";
+        }
+    }
+    public override ConnectionState State => _state;
+
+    public override void Open()
+    {
+        if (_state == ConnectionState.Open) return;
+        var p = Parse(_connectionString);
+        try
+        {
+            Wire.Connect(
+                p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required"),
+                int.Parse(p.GetValueOrDefault("port") ?? "5480"),
+                p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required"),
+                p.GetValueOrDefault("username") ?? p.GetValueOrDefault("user")
+                    ?? throw new SmartWireException("connection string: Username is required"),
+                p.GetValueOrDefault("password") ?? "",
+                int.Parse(p.GetValueOrDefault("securitylevel") ?? "0"),
+                p.GetValueOrDefault("kerberosusername"),
+                p.GetValueOrDefault("kerberospassword"),
+                p.GetValueOrDefault("kerberosdomain"),
+                p.GetValueOrDefault("sslverify"),
+                p.GetValueOrDefault("sslrootcert"));
+            // GH #5: external-table local path allowlist. Unset = unchanged.
+            Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
+            _state = ConnectionState.Open;
+        }
+        catch (Exception e) when (e is not SmartWireException)
+        {
+            throw new SmartWireException($"connect failed: {e.Message}", e);
+        }
+    }
+
+    public override void Close()
+    {
+        Wire.Dispose();
+        _state = ConnectionState.Closed;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Close();
+        base.Dispose(disposing);
+    }
+
+    protected override DbCommand CreateDbCommand() => new SmartWireCommand(this);
+
+    /// <summary>Parse "Key=Value;Key=Value" into a case-insensitive map.</summary>
+    private static Dictionary<string, string> Parse(string cs)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in cs.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0) map[part[..eq].Trim().ToLowerInvariant()] = part[(eq + 1)..].Trim();
+        }
+        return map;
+    }
+
+    // ---- not supported in this increment (honest throws) -------------------
+    public override void ChangeDatabase(string databaseName)
+        => throw new NotSupportedException("netezza: ChangeDatabase not supported — open a new connection");
+    protected override DbTransaction BeginDbTransaction(IsolationLevel il)
+        => throw new NotSupportedException("netezza: transactions are auto-commit on this channel; issue BEGIN/COMMIT SQL explicitly");
+}

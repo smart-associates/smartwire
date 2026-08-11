@@ -1,0 +1,121 @@
+#!/usr/bin/env ruby
+# Regression test for the "auth error swallowed to a frame letter" defect.
+#
+# expect_n (and the other handshake/auth "unexpected frame" sites sharing
+# read_error_body with it — version negotiation, secure_session, the
+# initial auth-response check, the GSS continuation loop) used to report
+# only the wire frame letter on 'E' — e.g. "GSS auth: expected 'R'
+# continuation, got 0x45" — throwing away the appliance's own ErrorResponse
+# text. Live case: an appliance refusing auth for a user pinned to AUTH
+# LOCAL said exactly why, and the driver discarded it, costing four rounds
+# of guessing before the real cause was found by hand.
+#
+# Follows this project's existing plain-script E2E convention (no test
+# framework dependency). Uses a real loopback TCPServer so the actual
+# byte-reading code (read_byte/read_n/read_body) is exercised against a
+# synthetic ErrorResponse frame — no appliance needed. `SmartWire::Client.new`
+# and `#expect_n` are private, reached the same way `.connect` reaches
+# `#do_connect` internally: via `.send`.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require 'socket'
+
+failures = 0
+
+def check(cond, msg)
+  return if cond
+  warn "FAILED: #{msg}"
+  yield
+end
+
+def write_error_body(sock, msg)
+  body = msg.b
+  sock.write([body.bytesize].pack('N'))
+  sock.write(body)
+  sock.flush
+end
+
+# ---- Test 1: expect_n surfaces the server's own wording -------------------
+begin
+  server = TCPServer.new('127.0.0.1', 0)
+  port = server.addr[1]
+  server_msg = "authentication method 'GSSAPI' not permitted for user; " \
+               'account is pinned to AUTH LOCAL'
+
+  server_thread = Thread.new do
+    conn = server.accept
+    conn.write('E')
+    write_error_body(conn, server_msg)
+    sleep 0.3 # keep the socket open past the client's read
+    conn.close
+  end
+
+  client_sock = TCPSocket.new('127.0.0.1', port)
+  client = SmartWire::Client.send(:new)
+  client.instance_variable_set(:@s, client_sock)
+
+  begin
+    client.send(:expect_n, 'USER')
+    failures += 1
+    warn 'FAILED: expect_n should have raised on frame E'
+  rescue SmartWire::Error => e
+    msg = e.message
+    unless msg.include?('AUTH LOCAL')
+      failures += 1
+      warn "FAILED: message must contain the server's own wording: #{msg}"
+    end
+    unless msg.include?('authentication failed')
+      failures += 1
+      warn "FAILED: message must say authentication failed: #{msg}"
+    end
+    unless msg.include?("'E'")
+      failures += 1
+      warn "FAILED: frame letter kept as secondary context: #{msg}"
+    end
+    puts "ok test1_expect_n_surfaces_server_message: #{msg}"
+  end
+ensure
+  server_thread&.join
+  server&.close
+end
+
+# ---- Test 2: a genuinely different unexpected byte still reports the
+#      frame letter (this fix must not swallow that case). -----------------
+begin
+  server = TCPServer.new('127.0.0.1', 0)
+  port = server.addr[1]
+
+  server_thread = Thread.new do
+    conn = server.accept
+    conn.write('Z') # neither 'N' nor 'E' — no message body
+    conn.flush
+    sleep 0.3
+    conn.close
+  end
+
+  client_sock = TCPSocket.new('127.0.0.1', port)
+  client = SmartWire::Client.send(:new)
+  client.instance_variable_set(:@s, client_sock)
+
+  begin
+    client.send(:expect_n, 'USER')
+    failures += 1
+    warn 'FAILED: expect_n should have raised on frame Z'
+  rescue SmartWire::Error => e
+    msg = e.message
+    unless msg.include?("expected N")
+      failures += 1
+      warn "FAILED: non-error frame must keep the old frame-letter report: #{msg}"
+    end
+    puts "ok test2_non_error_frame_falls_back_to_letter_report: #{msg}"
+  end
+ensure
+  server_thread&.join
+  server&.close
+end
+
+if failures > 0
+  warn "#{failures} check(s) failed"
+  exit 1
+end
+puts 'ALL OK'

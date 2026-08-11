@@ -1,0 +1,927 @@
+# smartwire.R — Smart Associates pure-R driver for IBM Netezza (NPS).
+#
+# Implements the NPS wire protocol over base R's socketConnection using ONLY
+# base R — no CRAN packages, no ODBC, no Java, nothing to compile. That
+# includes MD5/SHA-256 for the login handshake (base R has no raw-bytes
+# digest) and base64: both are implemented below, self-tested against the
+# official specification vectors. They hash ~20 bytes once per connection,
+# so pure-R speed is irrelevant.
+#
+# Ported from Smart Associates' fully-debugged JDBC/Rust/.NET/Perl/Ruby/
+# Elixir drivers and verified live against NPS 7.2 (CP_VERSION 3, MD5 auth)
+# and NPS 11.2 (CP_VERSION 5, SHA-256 auth). Every framing rule was
+# confirmed by raw wire capture — see the program's PROTOCOL.md.
+#
+#   source("R/smartwire.R")
+#   con <- sw_connect("nps-host", "DEVELOPMENT", "admin", "secret")
+#   df  <- sw_query(con, "SELECT id, name FROM customers")   # data.frame
+#   df  <- sw_query_params(con, "SELECT * FROM t WHERE name = ?", list("O'Brien"))
+#   n   <- sw_execute(con, "UPDATE t SET active = false")    # row count
+#   sw_close(con)
+#
+# Result data.frames hold character columns (decoded exactly as the
+# appliance's text format) with NA for SQL NULL; attr(df, "oids") carries
+# the column type OIDs for callers that want to coerce.
+#
+# HONEST LIMITATION: base R sockets cannot do TLS, so security_level 2/3
+# is refused with a clear error rather than silently downgraded. R normally
+# connects from analyst workstations inside the network perimeter; if you
+# need an encrypted hop, use an stunnel/ssh tunnel in front of port 5480.
+
+# ---- wire constants ----------------------------------------------------------
+
+.SW <- new.env(parent = emptyenv())
+.SW$HSV2_CLIENT_BEGIN  <- 1L;  .SW$HSV2_DB          <- 2L
+.SW$HSV2_USER          <- 3L;  .SW$HSV2_REMOTE_PID  <- 6L
+.SW$HSV2_CLIENT_TYPE   <- 8L;  .SW$HSV2_PROTOCOL    <- 9L
+.SW$HSV2_SSL_NEGOTIATE <- 11L; .SW$HSV2_SSL_CONNECT <- 12L
+.SW$HSV2_64BIT_VARLENA <- 17L; .SW$HSV2_CLIENT_DONE <- 1000L
+.SW$CP_VERSION_5       <- 5L
+
+# THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+# client type and the appliance treats us as trusted on EVERY generation —
+# external tables, describes and decoding all work through one code path.
+# This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+.SW$CLIENT_TYPE_ODBC <- 2L
+
+.SW$AUTH_OK <- 0L; .SW$AUTH_PASSWORD <- 3L; .SW$AUTH_MD5 <- 5L; .SW$AUTH_SHA256 <- 6L
+.SW$EXTAB_DATA <- 1L; .SW$EXTAB_ERROR <- 2L; .SW$EXTAB_DONE <- 3L
+
+# dbos field type codes (the DBOS engine enum, not PG OIDs)
+.SW$T_DOUBLE <- 2L; .SW$T_INT <- 3L; .SW$T_FLOAT <- 4L; .SW$T_DATE <- 6L
+.SW$T_NUMERIC <- 7L; .SW$T_TIME <- 8L; .SW$T_TIMESTAMP <- 9L
+.SW$T_INTERVAL <- 10L; .SW$T_TIMETZ <- 11L; .SW$T_BOOL <- 12L
+.SW$T_INT1 <- 13L; .SW$T_BINARY <- 14L; .SW$T_CHAR <- 15L; .SW$T_VARCHAR <- 16L
+.SW$T_UNKNOWN <- 18L; .SW$T_INT2 <- 19L; .SW$T_INT8 <- 20L
+.SW$T_VARFIXEDCHAR <- 21L; .SW$T_GEOMETRY <- 22L; .SW$T_VARBINARY <- 23L
+.SW$T_NCHAR <- 25L; .SW$T_NVARCHAR <- 26L
+.SW$T_JSON <- 30L; .SW$T_JSONB <- 31L; .SW$T_JSONPATH <- 32L
+
+# ---- public API --------------------------------------------------------------
+
+# Open a connection. security_level 0 = prefer unsecured (default),
+# 1 = only unsecured; 2/3 (TLS) are refused honestly — see header note.
+# local_data_dir (GH #5): confine external-table local file I/O to this
+# directory. NULL (the default) leaves behaviour unchanged. Honest threat model:
+# the path arrives in the appliance's external-table handshake, echoed from the
+# caller's OWN DATAOBJECT clause, so under the normal trust model it is not
+# attacker-controlled and this is NOT a live vulnerability. It is defence-in-depth
+# against a COMPROMISED OR SPOOFED appliance -- which for this driver is the more
+# relevant case, since base R cannot do TLS at all and the channel is therefore
+# never authenticated.
+sw_connect <- function(host, database, user, password,
+                       port = 5480L, security_level = 0L,
+                       local_data_dir = NULL) {
+  if (security_level >= 2L)
+    stop("smartwire: base R sockets cannot do TLS; security_level 2/3 ",
+         "unavailable (front the appliance with stunnel/ssh if needed)")
+  s <- socketConnection(host, port, open = "r+b", blocking = TRUE, timeout = 60)
+  con <- new.env(parent = emptyenv())
+  con$s <- s; con$host <- host; con$database <- database; con$user <- user
+  con$update_count <- -1L
+  con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
+  con$ext_refused <- NULL
+
+  ok <- FALSE
+  on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
+
+  # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+  version <- 6L
+  .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
+  hs_version <- repeat_break <- NULL
+  repeat {
+    r <- .sw_byte(con)
+    if (r == 0x4E) { hs_version <- version; break }          # 'N'
+    else if (r == 0x4D) {                                    # 'M'
+      version <- .sw_byte(con) - 0x30
+      .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
+    } else stop(sprintf("version negotiation: byte 0x%02x", r))
+  }
+
+  # 2. database (string payloads are NUL-terminated)
+  .sw_send(con, c(.pack_i16(.SW$HSV2_DB), charToRaw(database), as.raw(0)))
+  .sw_expect_n(con, "send_database")
+
+  # 3. secure session (we only ever request an unsecured one — see above)
+  .sw_send(con, c(.pack_i16(.SW$HSV2_SSL_NEGOTIATE), .pack_i32(security_level)))
+  sec <- .sw_byte(con)
+  if (sec != 0x4E)                                           # 'N'
+    stop(sprintf("secure_session: byte 0x%02x (server may require TLS)", sec))
+
+  # 4. HSV2 handshake
+  .sw_send(con, c(.pack_i16(.SW$HSV2_USER), charToRaw(user), as.raw(0)))
+  .sw_expect_n(con, "USER")
+  .sw_send(con, c(.pack_i16(.SW$HSV2_PROTOCOL), .pack_i16(3L), .pack_i16(5L)))
+  .sw_expect_n(con, "PROTOCOL")
+  .sw_send(con, c(.pack_i16(.SW$HSV2_REMOTE_PID), .pack_i32(Sys.getpid())))
+  .sw_expect_n(con, "REMOTE_PID")
+  .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_TYPE), .pack_i16(.SW$CLIENT_TYPE_ODBC)))
+  .sw_expect_n(con, "CLIENT_TYPE")
+  if (hs_version == .SW$CP_VERSION_5) {
+    .sw_send(con, c(.pack_i16(.SW$HSV2_64BIT_VARLENA), .pack_i16(1L)))
+    .sw_expect_n(con, "64BIT_VARLENA")
+  }
+  .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_DONE), as.raw(0)))  # no ack follows
+
+  # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+  # base64 with trailing '=' stripped.
+  t <- .sw_byte(con)
+  if (t == 0x4E) t <- .sw_byte(con)                          # skip a notice
+  if (t != 0x52) stop(sprintf("auth: expected 'R' got 0x%02x", t))
+  code <- .unpack_i32(.sw_read(con, 4))
+  if (code == .SW$AUTH_PASSWORD) {
+    .sw_send(con, c(charToRaw(password), as.raw(0)))
+  } else if (code == .SW$AUTH_MD5 || code == .SW$AUTH_SHA256) {
+    salt  <- .sw_read(con, 2)
+    input <- c(salt, charToRaw(password))
+    digest <- if (code == .SW$AUTH_MD5) .md5(input) else .sha256(input)
+    b64 <- sub("=+$", "", .base64(digest))
+    .sw_send(con, c(charToRaw(b64), as.raw(0)))
+  } else if (code != .SW$AUTH_OK) stop("unsupported auth code ", code)
+  # consume the auth response stream up to ReadyForQuery
+  repeat {
+    r <- .sw_byte(con)
+    if (!(r %in% c(0x52, 0x4E, 0x45))) .sw_read(con, 8)      # not R/N/E
+    if (r == 0x52) .sw_read(con, 4)                          # 'R'
+    else if (r == 0x4B) .sw_read(con, 8)                     # 'K'
+    else if (r == 0x5A) break                                # 'Z'
+    else if (r == 0x45) {                                    # 'E'
+      e <- .raw_str(.sw_read_avail(con, 500))
+      stop("authentication failed: ", e)
+    }
+  }
+
+  # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples keep
+  # the stored encoding — see decode paths) + ISO dates.
+  sw_query(con, "set nz_encoding to 'utf8'")
+  sw_query(con, "set DateStyle to 'ISO'")
+  ok <- TRUE
+  con
+}
+
+sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
+
+# SQL text -> the UTF-8 bytes to put on the wire, encoded EXACTLY ONCE.
+#
+# The obvious `charToRaw(enc2utf8(sql))` is a locale-dependent corruption bug.
+# R only marks a string "UTF-8" when the running locale is UTF-8; under a C or
+# latin1 locale the very same string literal is marked "unknown", and
+# enc2utf8() then treats its bytes as NATIVE and re-encodes them. Each
+# non-ASCII byte becomes a multi-byte sequence in its own right, so text that
+# is already valid UTF-8 is silently mangled and INFLATED — measured here,
+# 'café €' went from 9 bytes to 24, which then overflowed a varchar(20) and
+# surfaced as the appliance error "value '...' too large for column". The data
+# was wrong long before the width check caught it; on a wider column it stored
+# mojibake with no error at all.
+#
+# The driver must not change behaviour with the operator's locale, so the
+# decision is made from the BYTES and not from R's encoding label:
+#   - already marked UTF-8            -> take the bytes as they are
+#   - unmarked but valid UTF-8        -> already UTF-8, take as they are
+#   - not valid UTF-8                 -> genuinely native/latin1, convert once
+# Pure ASCII is valid UTF-8 and so passes through untouched, which is correct.
+.sw_utf8_bytes <- function(sql) {
+  if (Encoding(sql) == "UTF-8") return(charToRaw(sql))
+  if (isTRUE(validUTF8(sql))) return(charToRaw(sql))
+  charToRaw(enc2utf8(sql))
+}
+
+# Run a SQL statement. Row-returning statements give a data.frame of
+# character columns (NA = SQL NULL) with attr "oids"; DDL/DML give NULL —
+# check sw_update_count(con).
+sw_query <- function(con, sql) {
+  # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+  writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+             .sw_utf8_bytes(sql), as.raw(0)), con$s)
+  flush(con$s)
+
+  cols <- NULL; oids <- NULL; rows <- list(); dbos <- NULL
+  con$update_count <- -1L
+  unload_fh <- NULL
+  on.exit(if (!is.null(unload_fh)) try(close(unload_fh), silent = TRUE), add = TRUE)
+
+  repeat {
+    r <- .sw_byte(con)
+    .sw_read(con, 4)                     # 4-byte marker follows every control byte
+    ch <- rawToChar(as.raw(r))
+    if (ch == "Z") {                     # ReadyForQuery: len (always 0) + body
+      # GH #5: the server is ready again, so the connection is back in sync and a
+      # recorded containment refusal can now be surfaced.
+      if (!is.null(con$ext_refused)) {
+        why <- con$ext_refused
+        con$ext_refused <- NULL
+        .sw_body(con)
+        stop(why)
+      }
+      .sw_body(con)
+      break
+    } else if (ch == "I") {              # EmptyQueryResponse: no length field
+      break
+    } else if (ch == "T") {              # row descriptor
+      body <- .sw_body(con)
+      p <- 1L
+      n <- .unpack_i16(body[p:(p + 1)]); p <- p + 2L
+      cols <- character(n); oids <- integer(n)
+      for (i in seq_len(n)) {
+        z <- p; while (body[z] != 0) z <- z + 1L
+        cols[i] <- rawToChar(body[p:(z - 1L)]); p <- z + 1L
+        oids[i] <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L + 2L + 4L + 1L
+      }
+    } else if (ch == "D") {              # PG-style row: bitmap + len-prefixed values
+      body <- .sw_body(con)
+      n <- length(cols)
+      bm <- body[seq_len((n + 7) %/% 8)]
+      p <- length(bm) + 1L
+      row <- rep(NA_character_, n)
+      for (i in seq_len(n)) {
+        present <- bitwAnd(bitwShiftR(as.integer(bm[((i - 1) %/% 8) + 1]),
+                                      7L - (i - 1L) %% 8L), 1L)
+        if (present == 1L) {
+          incl <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L
+          v <- body[p:(p + incl - 5L)]; p <- p + incl - 4L
+          # on our UTF-8 session every 'D'-format value is UTF-8
+          row[i] <- .r_utf8(v)
+        }
+      }
+      rows[[length(rows) + 1L]] <- row
+    } else if (ch == "X") {              # dbos tuple descriptor (real tables)
+      dbos <- .dbos_parse(.sw_body(con))
+    } else if (ch == "Y") {              # dbos data tuple
+      body <- .sw_body(con)
+      if (is.null(dbos)) stop("'Y' before 'X'")
+      rows[[length(rows) + 1L]] <- .dbos_decode(dbos, body, length(cols))
+    } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
+      tag <- .raw_str(.sw_body(con))
+      parts <- strsplit(trimws(tag), "\\s+")[[1]]
+      if (length(parts) >= 3 && parts[1] == "INSERT")
+        con$update_count <- as.integer(parts[3])
+      else if (length(parts) >= 2 && parts[1] %in% c("UPDATE", "DELETE"))
+        con$update_count <- as.integer(parts[2])
+    } else if (ch == "E") {
+      # Server error. Drain to ReadyForQuery BEFORE stopping, or the
+      # connection desyncs one message per statement (found live).
+      body <- .sw_body(con)
+      z <- which(body == 0)
+      if (length(z)) body <- body[seq_len(z[1] - 1L)]
+      emsg <- trimws(.r_utf8(body))
+      .sw_drain(con)
+      stop(emsg, call. = FALSE)
+    } else if (ch %in% c("N", "P", "L")) {  # notice / portal / log
+      .sw_body(con)
+    # ---- external-table data channel (REMOTESOURCE 'odbc') -----------------
+    } else if (ch == "u") {
+      unload_fh <- .ext_unload_init(con)
+    } else if (ch == "U") {
+      if (is.null(unload_fh)) stop("'U' before 'u'")
+      .ext_unload_data(con, unload_fh)
+      unload_fh <- NULL
+    } else if (ch == "l") {
+      .ext_load_file(con)
+    } else if (ch == "x") {
+      .sw_read(con, 4)
+      stop("external table: cancelled by server (parser abort)")
+    } else if (ch == "e") {
+      .ext_receive_log(con)
+    } else {
+      stop(sprintf("unexpected message type 0x%02x", r))
+    }
+  }
+
+  if (is.null(cols)) return(invisible(NULL))
+  df <- as.data.frame(do.call(rbind, c(rows, list(rep(NA_character_, length(cols)))))[
+          seq_len(length(rows)), , drop = FALSE], stringsAsFactors = FALSE)
+  names(df) <- cols
+  attr(df, "oids") <- oids
+  df
+}
+
+# Affected-row count from the last statement's command tag (-1 if none).
+sw_update_count <- function(con) con$update_count
+
+# DDL/DML helper: the affected-row count (0 when the tag carries none).
+sw_execute <- function(con, sql) {
+  sw_query(con, sql)
+  max(con$update_count, 0L)
+}
+
+# Injection-safe '?' parameter binding by client-side interpolation (NPS's
+# simple-query channel has no server-side binds). Strings are single-quoted
+# with every quote doubled — on NPS a backslash is a literal character, so
+# quote-doubling is the complete defence. Placeholders inside string
+# literals in the template are untouched.
+sw_query_params <- function(con, sql, params) {
+  out <- character(0); in_str <- FALSE; p <- 0L
+  for (chr in strsplit(sql, "")[[1]]) {
+    if (chr == "'") in_str <- !in_str
+    if (chr == "?" && !in_str) {
+      p <- p + 1L
+      if (p > length(params)) stop("parameter ", p, " not supplied")
+      out <- c(out, .sw_literal(params[[p]]))
+    } else out <- c(out, chr)
+  }
+  if (p != length(params))
+    stop(length(params), " parameters supplied but ", p, " placeholders")
+  sw_query(con, paste(out, collapse = ""))
+}
+
+# On NUL bytes in parameters (GH #4): the other ports reject an embedded NUL
+# here, because the simple-query message is the SQL text plus a trailing NUL, so
+# a NUL inside a parameter truncates the statement on the wire. R needs no such
+# guard and one would be dead code: an R character string CANNOT hold an
+# embedded NUL at all. The parser rejects "a\0b", and rawToChar() on bytes
+# containing a zero raises "embedded nul in string" rather than returning a
+# truncated value. So the value can never reach .sw_literal() -- R fails earlier
+# and louder than our check would. Asserted in test/live_e2e.R so the claim is
+# verified rather than assumed, and stated here so the absence reads as a
+# deliberate N/A and not an oversight.
+.sw_literal <- function(v) {
+  if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
+  if (is.logical(v)) return(if (v) "true" else "false")
+  if (is.numeric(v)) return(format(v, scientific = FALSE))
+  paste0("'", gsub("'", "''", as.character(v)), "'")
+}
+
+
+# Raw vector → string, truncated at the first NUL (R strings cannot hold
+# NUL, and server strings arrive NUL-terminated with the NUL counted).
+.raw_str <- function(r) {
+  z <- which(r == 0)
+  if (length(z)) r <- if (z[1] == 1) raw(0) else r[seq_len(z[1] - 1L)]
+  rawToChar(r)
+}
+
+# ---- transport (message envelope is BIG-endian) --------------------------------
+
+.pack_i16 <- function(v) as.raw(c(bitwAnd(bitwShiftR(v, 8L), 255L), bitwAnd(v, 255L)))
+.pack_i32 <- function(v) {
+  v <- as.numeric(v); if (v < 0) v <- v + 4294967296
+  as.raw(c(v %/% 16777216 %% 256, v %/% 65536 %% 256, v %/% 256 %% 256, v %% 256))
+}
+.unpack_i16 <- function(b) bitwOr(bitwShiftL(as.integer(b[1]), 8L), as.integer(b[2]))
+.unpack_i32 <- function(b) {
+  v <- as.numeric(b[1]) * 16777216 + as.numeric(b[2]) * 65536 +
+       as.numeric(b[3]) * 256 + as.numeric(b[4])
+  if (v >= 2147483648) v <- v - 4294967296
+  as.integer(v)
+}
+
+.sw_send <- function(con, payload) {
+  # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+  writeBin(c(.pack_i32(length(payload) + 4L), as.raw(payload)), con$s)
+  flush(con$s)
+}
+
+.sw_read <- function(con, n) {
+  buf <- raw(0)
+  while (length(buf) < n) {
+    chunk <- readBin(con$s, "raw", n - length(buf))
+    if (length(chunk) == 0) stop("connection closed mid-message")
+    buf <- c(buf, chunk)
+  }
+  buf
+}
+.sw_read_avail <- function(con, n) readBin(con$s, "raw", n)
+.sw_byte <- function(con) as.integer(.sw_read(con, 1))
+.sw_body <- function(con) {
+  len <- .unpack_i32(.sw_read(con, 4))
+  if (len == 0) raw(0) else .sw_read(con, len)
+}
+.sw_expect_n <- function(con, step) {
+  r <- .sw_byte(con)
+  if (r != 0x4E) stop(sprintf("%s: expected 'N' got 0x%02x", step, r))
+}
+.sw_drain <- function(con) {
+  repeat {
+    r <- .sw_byte(con)
+    .sw_read(con, 4)
+    if (r == 0x49) next                  # 'I' has no length field
+    .sw_body(con)
+    if (r == 0x5A) return(invisible())   # 'Z'
+  }
+}
+.r_utf8 <- function(raw_bytes) {
+  s <- rawToChar(raw_bytes); Encoding(s) <- "UTF-8"; s
+}
+
+# ---- external tables ------------------------------------------------------------
+# The appliance streams table data over THIS socket; the client reads/writes
+# the local file named in the SQL's DATAOBJECT clause.
+
+# ---- external-table path containment (GH #5) --------------------------------
+
+# Record a containment refusal without disturbing the wire.
+#
+# It cannot be signalled where it happens: the external-table channel is
+# mid-conversation, and abandoning it leaves the connection one message out of
+# phase for every later statement (the same desync trap as surfacing a server 'E'
+# without draining to 'Z'). So the refusal is recorded, the protocol carried to
+# its normal end with the data discarded, and the statement failed once the server
+# is ready again.
+.ext_refuse <- function(con, message) {
+  if (is.null(con$ext_refused)) con$ext_refused <- message  # keep the FIRST
+  NULL
+}
+
+# Resolve a server-supplied exttab path; NULL when refused.
+#
+# Compares CANONICAL paths. A string-prefix test is worthless: it passes "..", an
+# absolute path, a symlink pointing out, and a sibling directory that merely
+# shares the prefix ("/allowedevil" vs "/allowed"). The path often does not exist
+# yet (an unload creates it), so the PARENT is resolved and the file name
+# re-attached.
+.checked_ext_path <- function(con, candidate) {
+  if (is.null(con$local_data_dir)) return(candidate)
+  root <- suppressWarnings(normalizePath(con$local_data_dir, mustWork = FALSE))
+  if (!dir.exists(root))
+    return(.ext_refuse(con, sprintf(
+      "external-table containment: local_data_dir '%s' does not exist", root)))
+  base <- basename(candidate)
+  if (!nzchar(base) || base %in% c(".", ".."))
+    return(.ext_refuse(con, sprintf(
+      "external-table path refused: the server asked for '%s', whose final component is not a file name",
+      candidate)))
+  parent <- suppressWarnings(normalizePath(dirname(candidate), mustWork = FALSE))
+  resolved <- file.path(parent, base)
+  rtrim <- sub("/+$", "", root)
+  if (resolved != rtrim && substr(resolved, 1, nchar(rtrim) + 1) != paste0(rtrim, "/"))
+    return(.ext_refuse(con, sprintf(paste0(
+      "external-table path refused: the server asked for '%s', which resolves to '%s', ",
+      "outside the configured local_data_dir '%s'. This is the GH #5 containment check; ",
+      "it fires when an appliance (or something impersonating one) names a path outside ",
+      "the allowlist."), candidate, resolved, rtrim)))
+  resolved
+}
+
+.ext_unload_init <- function(con) {
+  .sw_read(con, 10); .sw_read(con, 16)
+  path <- trimws(.raw_str(.sw_read(con, .unpack_i32(.sw_read(con, 4)))))
+  # NUL may be counted in the length — .raw_str truncates at it
+  # Refused: keep speaking the protocol -- ack and stream as usual -- but send the
+  # bytes to the null device so nothing lands outside the allowlist and no temp
+  # litter is left. The statement fails at 'Z'.
+  target <- .checked_ext_path(con, path)
+  fh <- file(if (is.null(target)) nullfile() else target, "ab")
+  writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
+  fh
+}
+
+.ext_unload_data <- function(con, fh) {
+  .sw_read(con, 4)                         # leading pad, per reference impl
+  repeat {
+    status <- .unpack_i32(.sw_read(con, 4))
+    if (status == .SW$EXTAB_DATA) {
+      writeBin(.sw_read(con, .unpack_i32(.sw_read(con, 4))), fh)
+    } else if (status == .SW$EXTAB_DONE) { close(fh); return(invisible()) }
+    else if (status == .SW$EXTAB_ERROR) {
+      emsg <- rawToChar(.sw_read(con, .unpack_i16(.sw_read(con, 2))))
+      eobj <- rawToChar(.sw_read(con, .unpack_i16(.sw_read(con, 2))))
+      close(fh)
+      stop("external table unload failed: ", emsg, " (", eobj, ")")
+    } else { close(fh); return(invisible()) }  # unknown status ends stream
+  }
+}
+
+.ext_load_file <- function(con) {
+  .sw_read(con, 4)                         # fixed pad
+  name <- raw(0)
+  repeat { b <- .sw_read(con, 1); if (b == 0) break; name <- c(name, b) }
+  .sw_read(con, 4)                         # host version
+  writeBin(.pack_i32(1L), con$s); flush(con$s)   # client version = 1
+  .sw_read(con, 4)                         # format (unused)
+  block <- .unpack_i32(.sw_read(con, 4))
+  load_from <- .checked_ext_path(con, rawToChar(name))
+  if (is.null(load_from)) {
+    # The version exchange has happened and the server is waiting for data
+    # blocks, so send an immediate DONE rather than abandoning the conversation;
+    # an early return would desync the connection.
+    writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
+    return(invisible(NULL))
+  }
+  fh <- file(load_from, "rb")
+  repeat {
+    data <- readBin(fh, "raw", block)
+    if (length(data) > 0)
+      writeBin(c(.pack_i32(.SW$EXTAB_DATA), .pack_i32(length(data)), data), con$s)
+    if (length(data) < block) break        # short block = EOF
+  }
+  close(fh)
+  writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
+}
+
+.ext_receive_log <- function(con) {
+  dir <- trimws(.raw_str(.sw_read(con, .unpack_i32(.sw_read(con, 4)))))
+  # NUL counted in the length — .raw_str truncates at it
+  name <- raw(0)
+  repeat { b <- .sw_read(con, 1); if (b == 0) break; name <- c(name, b) }
+  type <- .unpack_i32(.sw_read(con, 4))
+  suffix <- c("1" = ".nzlog", "2" = ".nzbad", "3" = ".nzstats")[as.character(type)]
+  if (is.na(suffix)) suffix <- ".log"
+  # A refusal must NOT return early: the log stream is already in flight and
+  # abandoning it mid-message desyncs the connection. Drain to the terminator
+  # either way and write nothing.
+  log_to <- .checked_ext_path(con, file.path(dir, paste0(rawToChar(name), suffix)))
+  fh <- file(if (is.null(log_to)) nullfile() else log_to, "ab")
+  repeat {
+    n <- .unpack_i32(.sw_read(con, 4))
+    if (n == 0) break                      # zero length = end of file stream
+    writeBin(.sw_read(con, n), fh)
+  }
+  close(fh)
+}
+
+# ---- dbos tuple decoding ----------------------------------------------------------
+# DBOS is the appliance's storage/execution engine. Its tuples are
+# LITTLE-endian (unlike the big-endian envelope): fixed-size fields at byte
+# offsets from record start; variable-size fields appended after
+# fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
+# its own two bytes, padded to even length. Null bitmap at record offset 2,
+# bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
+# STORED encoding (LATIN9) regardless of session nz_encoding; N-types and
+# JSON are UTF-8.
+
+.le16 <- function(b, o) as.integer(b[o + 1]) + as.integer(b[o + 2]) * 256L
+.le32 <- function(b, o) {
+  v <- as.numeric(b[o + 1]) + as.numeric(b[o + 2]) * 256 +
+       as.numeric(b[o + 3]) * 65536 + as.numeric(b[o + 4]) * 16777216
+  if (v >= 2147483648) v <- v - 4294967296
+  v
+}
+# 64-bit little-endian as EXACT decimal string via base-1e7 digit arithmetic
+# (R doubles only hold 53 bits — sprintf would round large BIGINTs).
+.le64_str <- function(b, o) {
+  words <- c(.le32u(b, o + 4), .le32u(b, o))       # hi, lo (unsigned)
+  neg <- words[1] >= 2147483648
+  if (neg) {  # two's complement: invert and add one, in 32-bit halves
+    words <- 4294967295 - words
+    words[2] <- words[2] + 1
+    if (words[2] > 4294967295) { words[2] <- 0; words[1] <- words[1] + 1 }
+  }
+  s <- .big_from_words(words)
+  if (neg && s != "0") paste0("-", s) else s
+}
+.le32u <- function(b, o) {
+  as.numeric(b[o + 1]) + as.numeric(b[o + 2]) * 256 +
+    as.numeric(b[o + 3]) * 65536 + as.numeric(b[o + 4]) * 16777216
+}
+# big integer from 32-bit words (most significant first) → decimal string.
+# Digit vector in base 1e4: the multiply-by-2^32 step then peaks at
+# 9999 * 2^32 + carry ≈ 4.3e13, comfortably inside double's exact-integer
+# range (2^53). Base 1e7 overflows it — caught by a live numeric(30,5) test.
+.big_from_words <- function(words) {
+  digits <- 0                                   # little-endian base-1e4 vector
+  for (w in words) {
+    # digits = digits * 2^32 + w
+    carry <- w
+    for (i in seq_along(digits)) {
+      t <- digits[i] * 4294967296 + carry
+      digits[i] <- t %% 1e4
+      carry <- t %/% 1e4
+    }
+    while (carry > 0) { digits <- c(digits, carry %% 1e4); carry <- carry %/% 1e4 }
+  }
+  n <- length(digits)
+  paste0(format(digits[n], scientific = FALSE),
+         paste(sprintf("%04d", rev(digits[-n])), collapse = ""))
+}
+
+.dbos_parse <- function(body) {
+  hdr <- vapply(0:8, function(i) .le32be(body, i * 4L), numeric(1))
+  num <- as.integer(hdr[9])
+  d <- list(nulls_allowed = hdr[2], fixed_fields_size = as.integer(hdr[7]),
+            num_fields = num, type = integer(num), size = integer(num),
+            offset = integer(num), phys = integer(num), fixed = logical(num))
+  pos <- 36L
+  for (i in seq_len(num)) {
+    f <- vapply(0:8, function(k) .le32be(body, pos + k * 4L), numeric(1))
+    pos <- pos + 36L
+    d$type[i] <- f[1]; d$size[i] <- f[2]; d$offset[i] <- f[4]
+    d$phys[i] <- f[5]; d$fixed[i] <- f[8] != 0
+  }
+  d   # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
+}
+.le32be <- function(b, o) {   # big-endian i32 at 0-based offset (descriptor ints)
+  v <- as.numeric(b[o + 1]) * 16777216 + as.numeric(b[o + 2]) * 65536 +
+       as.numeric(b[o + 3]) * 256 + as.numeric(b[o + 4])
+  if (v >= 2147483648) v <- v - 4294967296
+  v
+}
+
+.dbos_field_pos <- function(d, rec, i) {
+  if (d$fixed[i]) return(d$offset[i])
+  p <- d$fixed_fields_size
+  k <- d$offset[i]                        # offset holds the varying INDEX here
+  while (k > 0) {
+    len <- .le16(rec, p)
+    p <- p + if (len %% 2 == 0) len else len + 1L   # records pad to even
+    k <- k - 1L
+  }
+  p
+}
+
+.dbos_decode <- function(d, body, cols) {
+  rec_len <- .unpack_i32(body[1:4])
+  rec <- body[5:(4 + rec_len)]
+  row <- rep(NA_character_, cols)
+  for (i in seq_len(min(cols, d$num_fields))) {
+    ph <- d$phys[i]
+    if (d$nulls_allowed != 0 &&
+        bitwAnd(bitwShiftR(as.integer(rec[3 + ph %/% 8]), ph %% 8L), 1L) == 1L)
+      next                                # stays NA = SQL NULL
+    pos <- .dbos_field_pos(d, rec, i)
+    flen <- d$size[i]
+    t <- d$type[i]
+    row[i] <-
+      if (t == .SW$T_INT1) {
+        v <- as.integer(rec[pos + 1]); as.character(if (v > 127) v - 256L else v)
+      } else if (t == .SW$T_INT2) {
+        v <- .le16(rec, pos); as.character(if (v >= 32768) v - 65536L else v)
+      } else if (t == .SW$T_INT) {
+        format(.le32(rec, pos), scientific = FALSE)
+      } else if (t == .SW$T_INT8) {
+        .le64_str(rec, pos)
+      } else if (t == .SW$T_DOUBLE) {
+        .trim_float(readBin(rec[(pos + 1):(pos + 8)], "double", 1, 8, endian = "little"))
+      } else if (t == .SW$T_FLOAT) {
+        .trim_float(readBin(rec[(pos + 1):(pos + 4)], "double", 1, 4, endian = "little"))
+      } else if (t == .SW$T_BOOL) {
+        if (as.integer(rec[pos + 1]) == 0) "false" else "true"
+      } else if (t == .SW$T_CHAR) {
+        .latin9(rec[(pos + 1):(pos + flen)])         # fixed width, LATIN9
+      } else if (t %in% c(.SW$T_VARCHAR, .SW$T_VARFIXEDCHAR)) {
+        len <- .le16(rec, pos) - 2L                  # length includes itself
+        s <- .latin9(rec[(pos + 3):(pos + 2 + len)])
+        if (t == .SW$T_VARFIXEDCHAR) s <- formatC(s, width = -flen, flag = "-")
+        s
+      } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
+                          .SW$T_JSONB, .SW$T_JSONPATH)) {
+        len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
+        s <- .r_utf8(rec[(pos + 3):(pos + 2 + len)])
+        if (t == .SW$T_NCHAR) {                      # pad in CHARS (size=bytes, 4/char)
+          want <- flen %/% 4L
+          while (nchar(s) < want) s <- paste0(s, " ")
+        }
+        s
+      } else if (t %in% c(.SW$T_BINARY, .SW$T_VARBINARY, .SW$T_GEOMETRY)) {
+        len <- .le16(rec, pos) - 2L
+        rawToChar(rec[(pos + 3):(pos + 2 + len)])    # raw bytes, unmodified
+      } else if (t == .SW$T_DATE) {                  # int32 days since 2000-01-01
+        ymd <- .j2date(.le32(rec, pos) + .date2j(2000, 1, 1))
+        sprintf("%04d-%02d-%02d", ymd[1], ymd[2], ymd[3])
+      } else if (t == .SW$T_TIME) {
+        .fmt_time_us(rec, pos)
+      } else if (t == .SW$T_TIMESTAMP) {             # int64 µs since 2000-01-01
+        us <- .le64_num(rec, pos)
+        days <- floor(us / 86400e6)
+        rem <- us - days * 86400e6
+        ymd <- .j2date(days + .date2j(2000, 1, 1))
+        sprintf("%04d-%02d-%02d %s", ymd[1], ymd[2], ymd[3], .fmt_time(rem))
+      } else if (t == .SW$T_INTERVAL) {              # int64 µs + int32 months
+        us <- .le64_num(rec, pos); months <- .le32(rec, pos + 8L)
+        s <- ""
+        if (months != 0)
+          s <- sprintf("%d years %d mons ", months %/% 12, months %% 12)
+        days <- trunc(us / 86400e6); rem <- us - days * 86400e6
+        if (days != 0) s <- paste0(s, days, " days ")
+        paste0(s, .fmt_time(abs(rem)))
+      } else if (t == .SW$T_TIMETZ) {                # int64 µs + int32 zone secs
+        us <- .le64_num(rec, pos); zone <- .le32(rec, pos + 8L)
+        zh <- abs(zone) %/% 3600; zm <- (abs(zone) %% 3600) %/% 60
+        paste0(.fmt_time(us), if (zone <= 0) "+" else "-", sprintf("%02d", zh),
+               if (zm != 0) sprintf(":%02d", zm) else "")
+      } else if (t == .SW$T_NUMERIC) {
+        # size packs precision/scale; value is 1/2/4 little-endian 32-bit
+        # words, MOST significant word first, two's complement — exact via
+        # the same digit-vector arithmetic as INT8.
+        prec <- bitwAnd(bitwShiftR(d$size[i], 8L), 0x7FL)
+        scale <- bitwAnd(d$size[i], 0xFFL)
+        words <- if (prec <= 9) 1L else if (prec <= 18) 2L else 4L
+        ws <- vapply(seq_len(words) - 1L,
+                     function(w) .le32u(rec, pos + w * 4L), numeric(1))
+        neg <- ws[1] >= 2147483648
+        if (neg) {                                    # two's complement
+          ws <- 4294967295 - ws
+          ws[words] <- ws[words] + 1
+          k <- words
+          while (k > 1 && ws[k] > 4294967295) { ws[k] <- 0; ws[k - 1] <- ws[k - 1] + 1; k <- k - 1 }
+        }
+        s <- .big_from_words(ws)
+        .fmt_decimal(s, scale, neg)
+      } else {                                        # unknown: varying text
+        len <- max(.le16(rec, pos) - 2L, 0L)
+        .r_utf8(rec[(pos + 3):(pos + 2 + len)])
+      }
+  }
+  row
+}
+
+# int64 LE as numeric (exact for |v| < 2^53 — timestamps/times always are)
+.le64_num <- function(b, o) {
+  lo <- .le32u(b, o); hi <- .le32u(b, o + 4)
+  if (hi >= 2147483648) (hi - 4294967296) * 4294967296 + lo
+  else hi * 4294967296 + lo
+}
+
+# LATIN9 (ISO 8859-15) → UTF-8 string. LATIN9 == LATIN1 except 8 positions.
+#
+# Done as a pure BYTE→BYTE mapping, deliberately. The readable version
+# (Encoding<-"latin1"; enc2utf8(); chartr() to patch the eight differing
+# positions) is locale-dependent and FAILS OUTRIGHT on a non-UTF-8 host: under
+# a C locale chartr() cannot take UTF-8 arguments and aborts the decode with
+# "invalid multibyte string", so every CHAR/VARCHAR read from a real-table scan
+# errors. A driver's decoding must not depend on the operator's locale, and the
+# byte table has no locale input at all. (The write path has the mirror-image
+# problem — see .sw_utf8_bytes.)
+#
+# Every byte 0x00-0x7F is itself; 0x80-0xFF is the LATIN1 code point, whose
+# UTF-8 form is the standard two-byte encoding; the eight LATIN9-specific
+# positions below override that with their real code points.
+.LATIN9_HIGH <- local({
+  # default: byte b (>= 0x80) is code point b -> 2-byte UTF-8
+  tbl <- lapply(128:255, function(b) as.raw(c(
+    bitwOr(192L, bitwShiftR(b, 6L)),
+    bitwOr(128L, bitwAnd(b, 63L))
+  )))
+  names(tbl) <- as.character(128:255)
+  # the eight positions where LATIN9 differs from LATIN1
+  tbl[["164"]] <- as.raw(c(0xE2, 0x82, 0xAC))  # 0xA4 EURO SIGN        U+20AC
+  tbl[["166"]] <- as.raw(c(0xC5, 0xA0))        # 0xA6 S with caron     U+0160
+  tbl[["168"]] <- as.raw(c(0xC5, 0xA1))        # 0xA8 s with caron     U+0161
+  tbl[["180"]] <- as.raw(c(0xC5, 0xBD))        # 0xB4 Z with caron     U+017D
+  tbl[["184"]] <- as.raw(c(0xC5, 0xBE))        # 0xB8 z with caron     U+017E
+  tbl[["188"]] <- as.raw(c(0xC5, 0x92))        # 0xBC OE ligature      U+0152
+  tbl[["189"]] <- as.raw(c(0xC5, 0x93))        # 0xBD oe ligature      U+0153
+  tbl[["190"]] <- as.raw(c(0xC5, 0xB8))        # 0xBE Y with diaeresis U+0178
+  tbl
+})
+
+.latin9 <- function(bytes) {
+  iv <- as.integer(bytes)
+  if (!any(iv > 127L)) {                       # pure ASCII: identical in UTF-8
+    s <- rawToChar(bytes)
+    Encoding(s) <- "UTF-8"
+    return(s)
+  }
+  out <- vector("list", length(iv))
+  for (i in seq_along(iv)) {
+    b <- iv[i]
+    out[[i]] <- if (b < 128L) bytes[i] else .LATIN9_HIGH[[as.character(b)]]
+  }
+  s <- rawToChar(unlist(out))
+  Encoding(s) <- "UTF-8"
+  s
+}
+
+.trim_float <- function(v) {
+  s <- format(v, scientific = FALSE, trim = TRUE, digits = 15)
+  sub("\\.0$", "", s)
+}
+
+.fmt_decimal <- function(digits_str, scale, neg) {
+  if (scale == 0) return(paste0(if (neg) "-" else "", digits_str))
+  if (nchar(digits_str) <= scale)
+    digits_str <- paste0(strrep("0", scale + 1 - nchar(digits_str)), digits_str)
+  split <- nchar(digits_str) - scale
+  paste0(if (neg) "-" else "", substr(digits_str, 1, split), ".",
+         substr(digits_str, split + 1, nchar(digits_str)))
+}
+
+.fmt_time <- function(us) {
+  s <- us %/% 1e6; frac <- us %% 1e6
+  t <- sprintf("%02d:%02d:%02d", s %/% 3600, (s %% 3600) %/% 60, s %% 60)
+  if (frac != 0) t <- paste0(t, ".", sub("0+$", "", sprintf("%06d", frac)))
+  t
+}
+.fmt_time_us <- function(rec, pos) .fmt_time(.le64_num(rec, pos))
+
+# Julian day conversions (PostgreSQL's date2j/j2date). trunc() gives the
+# C-style truncation toward zero the algorithm needs.
+.date2j <- function(y, m, d) {
+  m12 <- trunc((m - 14) / 12)
+  trunc(1461 * (y + 4800 + m12) / 4) + trunc(367 * (m - 2 - 12 * m12) / 12) -
+    trunc(3 * trunc((y + 4900 + m12) / 100) / 4) + d - 32075
+}
+.j2date <- function(jd) {
+  l <- jd + 68569
+  n <- trunc(4 * l / 146097); l <- l - trunc((146097 * n + 3) / 4)
+  i <- trunc(4000 * (l + 1) / 1461001); l <- l + 31 - trunc(1461 * i / 4)
+  j <- trunc(80 * l / 2447); day <- l - trunc(2447 * j / 80)
+  l <- trunc(j / 11)
+  c(100 * (n - 49) + i + l, j + 2 - 12 * l, day)
+}
+
+# ---- pure-R MD5 / SHA-256 / base64 (login handshake only) -----------------------
+# Base R has no raw-bytes digest, and CRAN may be unreachable in the
+# environments we ship to, so both algorithms live here. 32-bit words are
+# held as doubles 0..2^32-1; logic ops work on 16-bit halves (R's bitw*
+# functions only take signed 32-bit integers). Self-tested in
+# test/unit_tests.R against RFC 1321 / FIPS 180-4 vectors.
+
+.w32 <- function(x) x %% 4294967296
+.hx <- function(x) x %/% 65536; .lx <- function(x) x %% 65536
+.bxor32 <- function(a, b) bitwXor(.hx(a), .hx(b)) * 65536 + bitwXor(.lx(a), .lx(b))
+.band32 <- function(a, b) bitwAnd(.hx(a), .hx(b)) * 65536 + bitwAnd(.lx(a), .lx(b))
+.bor32  <- function(a, b) bitwOr(.hx(a), .hx(b)) * 65536 + bitwOr(.lx(a), .lx(b))
+.bnot32 <- function(a) 4294967295 - a
+.rotl32 <- function(x, s) .w32(x * 2^s) + x %/% 2^(32 - s)
+.rotr32 <- function(x, s) .rotl32(x, 32 - s)
+.shr32  <- function(x, s) x %/% 2^s
+
+.md5 <- function(bytes) {
+  S <- c(7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+         5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+         4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+         6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21)
+  K <- floor(abs(sin(1:64)) * 4294967296)
+  bitlen <- length(bytes) * 8
+  msg <- c(bytes, as.raw(0x80))
+  while (length(msg) %% 64 != 56) msg <- c(msg, as.raw(0))
+  lenb <- numeric(8); v <- bitlen
+  for (i in 1:8) { lenb[i] <- v %% 256; v <- v %/% 256 }   # little-endian u64
+  msg <- c(msg, as.raw(lenb))
+  h <- c(0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476)
+  for (chunk in seq(1, length(msg), 64)) {
+    blk <- msg[chunk:(chunk + 63)]
+    M <- vapply(0:15, function(i)
+      as.numeric(blk[i*4+1]) + as.numeric(blk[i*4+2])*256 +
+      as.numeric(blk[i*4+3])*65536 + as.numeric(blk[i*4+4])*16777216, numeric(1))
+    a <- h[1]; b <- h[2]; cc <- h[3]; dd <- h[4]
+    for (i in 0:63) {
+      if (i < 16)      { f <- .bor32(.band32(b, cc), .band32(.bnot32(b), dd)); g <- i }
+      else if (i < 32) { f <- .bor32(.band32(dd, b), .band32(.bnot32(dd), cc)); g <- (5*i + 1) %% 16 }
+      else if (i < 48) { f <- .bxor32(.bxor32(b, cc), dd); g <- (3*i + 5) %% 16 }
+      else             { f <- .bxor32(cc, .bor32(b, .bnot32(dd))); g <- (7*i) %% 16 }
+      tmp <- dd; dd <- cc; cc <- b
+      b <- .w32(b + .rotl32(.w32(a + f + K[i + 1] + M[g + 1]), S[i + 1]))
+      a <- tmp
+    }
+    h <- .w32(c(h[1] + a, h[2] + b, h[3] + cc, h[4] + dd))
+  }
+  out <- numeric(16)
+  for (i in 1:4) { v <- h[i]; for (k in 1:4) { out[(i-1)*4+k] <- v %% 256; v <- v %/% 256 } }
+  as.raw(out)
+}
+
+.sha256 <- function(bytes) {
+  K <- c(0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+         0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+         0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+         0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+         0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+         0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+         0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+         0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+         0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+         0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2)
+  h <- c(0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+         0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19)
+  bitlen <- length(bytes) * 8
+  msg <- c(bytes, as.raw(0x80))
+  while (length(msg) %% 64 != 56) msg <- c(msg, as.raw(0))
+  lenb <- numeric(8); v <- bitlen
+  for (i in 8:1) { lenb[i] <- v %% 256; v <- v %/% 256 }    # BIG-endian u64
+  msg <- c(msg, as.raw(lenb))
+  for (chunk in seq(1, length(msg), 64)) {
+    blk <- msg[chunk:(chunk + 63)]
+    w <- numeric(64)
+    for (i in 0:15) w[i + 1] <-
+      as.numeric(blk[i*4+1])*16777216 + as.numeric(blk[i*4+2])*65536 +
+      as.numeric(blk[i*4+3])*256 + as.numeric(blk[i*4+4])
+    for (i in 17:64) {
+      s0 <- .bxor32(.bxor32(.rotr32(w[i-15], 7), .rotr32(w[i-15], 18)), .shr32(w[i-15], 3))
+      s1 <- .bxor32(.bxor32(.rotr32(w[i-2], 17), .rotr32(w[i-2], 19)), .shr32(w[i-2], 10))
+      w[i] <- .w32(w[i-16] + s0 + w[i-7] + s1)
+    }
+    a<-h[1]; b<-h[2]; cc<-h[3]; d<-h[4]; e<-h[5]; f<-h[6]; g<-h[7]; hh<-h[8]
+    for (i in 1:64) {
+      S1 <- .bxor32(.bxor32(.rotr32(e, 6), .rotr32(e, 11)), .rotr32(e, 25))
+      ch <- .bxor32(.band32(e, f), .band32(.bnot32(e), g))
+      t1 <- .w32(hh + S1 + ch + K[i] + w[i])
+      S0 <- .bxor32(.bxor32(.rotr32(a, 2), .rotr32(a, 13)), .rotr32(a, 22))
+      mj <- .bxor32(.bxor32(.band32(a, b), .band32(a, cc)), .band32(b, cc))
+      t2 <- .w32(S0 + mj)
+      hh<-g; g<-f; f<-e; e<-.w32(d + t1); d<-cc; cc<-b; b<-a; a<-.w32(t1 + t2)
+    }
+    h <- .w32(c(h[1]+a, h[2]+b, h[3]+cc, h[4]+d, h[5]+e, h[6]+f, h[7]+g, h[8]+hh))
+  }
+  out <- numeric(32)
+  for (i in 1:8) { v <- h[i]; for (k in 4:1) { out[(i-1)*4+k] <- v %% 256; v <- v %/% 256 } }
+  as.raw(out)
+}
+
+.base64 <- function(bytes) {
+  T <- strsplit("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", "")[[1]]
+  out <- character(0)
+  i <- 1
+  n <- length(bytes)
+  while (i <= n) {
+    b1 <- as.numeric(bytes[i]); b2 <- if (i+1 <= n) as.numeric(bytes[i+1]) else 0
+    b3 <- if (i+2 <= n) as.numeric(bytes[i+2]) else 0
+    v <- b1 * 65536 + b2 * 256 + b3
+    out <- c(out, T[v %/% 262144 + 1], T[(v %/% 4096) %% 64 + 1],
+             if (i+1 <= n) T[(v %/% 64) %% 64 + 1] else "=",
+             if (i+2 <= n) T[v %% 64 + 1] else "=")
+    i <- i + 3
+  }
+  paste(out, collapse = "")
+}

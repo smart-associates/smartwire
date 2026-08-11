@@ -1,0 +1,255 @@
+// dbos tuple decoding.
+//
+// DBOS is the appliance's storage/execution engine. Real table scans do NOT
+// use the PG-style 'D' row format (only frontend-computed rows do) — they
+// stream DBOS engine tuples: one 'X' descriptor per statement, one 'Y' per
+// row. Records are LITTLE-endian (unlike the big-endian message envelope):
+// fixed-size fields sit at byte offsets from record start; variable-size
+// fields are appended after FixedFieldsSize, each prefixed with a
+// little-endian ushort that INCLUDES its own two bytes, padded to even
+// length. The null bitmap starts at record offset 2, bit k = PHYSICAL field
+// k, LSB-first within each byte. CHAR/VARCHAR carry the STORED encoding
+// (LATIN9) regardless of the session nz_encoding; N-types and JSON are UTF-8.
+//
+// Verified live against NPS 7.2 and 11.2 (full type matrix E2E).
+
+using System.Numerics;
+using System.Text;
+
+namespace SmartAssociates.SmartWire.Protocol;
+
+internal sealed class DbosDesc
+{
+    private int _nullsAllowed;
+    private int _fixedFieldsSize;
+    private int _numFields;
+    private int[] _type = [], _size = [], _offset = [], _phys = [];
+    private bool[] _fixed = [];
+
+    public static DbosDesc Parse(byte[] body)
+    {
+        var d = new DbosDesc();
+        int p = 0;
+        int I32() { int v = (body[p] << 24) | (body[p + 1] << 16) | (body[p + 2] << 8) | body[p + 3]; p += 4; return v; }
+        I32();                        // version
+        d._nullsAllowed = I32();
+        I32(); I32();                 // sizeWord, sizeWordSize
+        I32(); I32();                 // numFixedFields, numVaryingFields
+        d._fixedFieldsSize = I32();
+        I32();                        // maxRecordSize
+        d._numFields = I32();
+        d._type = new int[d._numFields]; d._size = new int[d._numFields];
+        d._offset = new int[d._numFields]; d._phys = new int[d._numFields];
+        d._fixed = new bool[d._numFields];
+        for (int i = 0; i < d._numFields; i++)
+        {
+            d._type[i] = I32();
+            d._size[i] = I32();
+            I32();                    // trueSize
+            d._offset[i] = I32();
+            d._phys[i] = I32();
+            I32();                    // logField
+            I32();                    // per-field nullAllowed (record flag governs)
+            d._fixed[i] = I32() != 0;
+            I32();                    // springField
+        }
+        // trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped; we
+        // render dates ourselves.
+        return d;
+    }
+
+    private static ushort LeU16(byte[] b, int o) => (ushort)(b[o] | (b[o + 1] << 8));
+    private static int LeI32(byte[] b, int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+    private static long LeI64(byte[] b, int o)
+    {
+        long v = 0;
+        for (int i = 7; i >= 0; i--) v = (v << 8) | b[o + i];
+        return v;
+    }
+
+    /// <summary>Byte offset of field i: fixed fields directly by offset;
+    /// varying fields by walking the even-padded length-prefixed chain (for
+    /// them Offset holds the varying INDEX, not bytes).</summary>
+    private int FieldPos(byte[] rec, int i)
+    {
+        if (_fixed[i]) return _offset[i];
+        int p = _fixedFieldsSize;
+        for (int v = 0; v < _offset[i]; v++)
+        {
+            int len = LeU16(rec, p);
+            p += len % 2 == 0 ? len : len + 1;
+        }
+        return p;
+    }
+
+    /// <summary>Decode one 'Y' message body into a row of strings (null = SQL NULL).</summary>
+    public string?[] DecodeTuple(byte[] body, int cols)
+    {
+        int recLen = (body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3];
+        var rec = new byte[recLen];
+        Array.Copy(body, 4, rec, 0, recLen);
+        var row = new string?[cols];
+        for (int i = 0; i < Math.Min(cols, _numFields); i++)
+        {
+            int ph = _phys[i];
+            bool isNull = _nullsAllowed != 0 && ((rec[2 + ph / 8] >> (ph % 8)) & 1) != 0;
+            if (isNull) { row[i] = null; continue; }
+            int pos = FieldPos(rec, i);
+            int flen = _size[i];
+            row[i] = _type[i] switch
+            {
+                NZ_INT1 => ((sbyte)rec[pos]).ToString(),
+                NZ_INT2 => ((short)LeU16(rec, pos)).ToString(),
+                NZ_INT => LeI32(rec, pos).ToString(),
+                NZ_INT8 => LeI64(rec, pos).ToString(),
+                NZ_DOUBLE => TrimFloat(BitConverter.Int64BitsToDouble(LeI64(rec, pos))
+                    .ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
+                NZ_FLOAT => TrimFloat(BitConverter.Int32BitsToSingle(LeI32(rec, pos))
+                    .ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
+                NZ_BOOL => rec[pos] != 0 ? "true" : "false",
+                NZ_CHAR => Latin9.Decode(rec.AsSpan(pos, flen)), // fixed width, LATIN9
+                NZ_VARCHAR or NZ_VARFIXEDCHAR => DecodeVarchar(rec, pos, flen, _type[i]),
+                NZ_NCHAR or NZ_NVARCHAR or NZ_JSON or NZ_JSONB or NZ_JSONPATH
+                    => DecodeNText(rec, pos, flen, _type[i]),
+                NZ_BINARY or NZ_VARBINARY or NZ_GEOMETRY => DecodeBinary(rec, pos),
+                NZ_DATE => FormatDate(LeI32(rec, pos)),
+                NZ_TIME => FmtTime(LeI64(rec, pos)),
+                NZ_TIMESTAMP => FormatTimestamp(LeI64(rec, pos)),
+                NZ_INTERVAL => FormatInterval(LeI64(rec, pos), LeI32(rec, pos + 8)),
+                NZ_TIMETZ => FormatTimeTz(LeI64(rec, pos), LeI32(rec, pos + 8)),
+                NZ_NUMERIC => DecodeNumeric(rec, pos, _size[i]),
+                _ => DecodeUnknown(rec, pos),
+            };
+        }
+        return row;
+    }
+
+    private static string DecodeVarchar(byte[] rec, int pos, int flen, int type)
+    {
+        int n = LeU16(rec, pos) - 2; // length includes itself
+        var s = Latin9.Decode(rec.AsSpan(pos + 2, n));
+        if (type == NZ_VARFIXEDCHAR)  // CHAR stored varying: pad to declared width
+            s = s.PadRight(flen);
+        return s;
+    }
+    private static string DecodeNText(byte[] rec, int pos, int flen, int type)
+    {
+        int n = LeU16(rec, pos) - 2;
+        var s = Encoding.UTF8.GetString(rec, pos + 2, n);
+        if (type == NZ_NCHAR)         // NCHAR pads to width in CHARS (size is bytes, 4/char)
+            s = s.PadRight(flen / 4);
+        return s;
+    }
+    private static string DecodeBinary(byte[] rec, int pos)
+    {
+        // raw bytes preserved 1:1 via the LATIN1 identity mapping
+        int n = LeU16(rec, pos) - 2;
+        var sb = new StringBuilder(n);
+        for (int i = 0; i < n; i++) sb.Append((char)rec[pos + 2 + i]);
+        return sb.ToString();
+    }
+    private static string DecodeUnknown(byte[] rec, int pos)
+    {
+        int n = Math.Max(LeU16(rec, pos) - 2, 0);
+        return Encoding.UTF8.GetString(rec, pos + 2, n);
+    }
+
+    private static string DecodeNumeric(byte[] rec, int pos, int sizeWord)
+    {
+        // size packs precision/scale; value is 1/2/4 little-endian 32-bit
+        // words, MOST significant word first, two's complement.
+        int prec = (sizeWord >> 8) & 0x7F;
+        int scale = sizeWord & 0xFF;
+        int words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4;
+        BigInteger acc = 0;
+        for (int w = 0; w < words; w++)
+        {
+            uint word = (uint)LeI32(rec, pos + w * 4);
+            acc = w == 0 ? (int)word            // sign-extend the MSW
+                         : (acc << 32) | word;
+        }
+        return FormatDecimal(acc, scale);
+    }
+
+    /// <summary>Render an integer scaled by 10^-scale as a plain decimal string.</summary>
+    internal static string FormatDecimal(BigInteger v, int scale)
+    {
+        if (scale == 0) return v.ToString();
+        bool neg = v.Sign < 0;
+        string abs = BigInteger.Abs(v).ToString().PadLeft(scale + 1, '0');
+        int split = abs.Length - scale;
+        return (neg ? "-" : "") + abs[..split] + "." + abs[split..];
+    }
+
+    private static string TrimFloat(string s) => s.EndsWith(".0") ? s[..^2] : s;
+
+    private static string FmtTime(long micros)
+    {
+        long s = micros / 1_000_000, frac = micros % 1_000_000;
+        string t = $"{s / 3600:00}:{s % 3600 / 60:00}:{s % 60:00}";
+        return frac != 0 ? t + "." + frac.ToString("000000").TrimEnd('0') : t;
+    }
+
+    private static string FormatDate(int daysSince2000)
+    {
+        var (y, m, d) = J2Date(daysSince2000 + Date2J(2000, 1, 1));
+        return $"{y:0000}-{m:00}-{d:00}";
+    }
+
+    private static string FormatTimestamp(long us)
+    {
+        long days = us / 86_400_000_000, rem = us % 86_400_000_000;
+        if (rem < 0) { rem += 86_400_000_000; days--; }
+        var (y, m, d) = J2Date(days + Date2J(2000, 1, 1));
+        return $"{y:0000}-{m:00}-{d:00} {FmtTime(rem)}";
+    }
+
+    private static string FormatInterval(long us, int months)
+    {
+        var sb = new StringBuilder();
+        if (months != 0) sb.Append($"{months / 12} years {months % 12} mons ");
+        long days = us / 86_400_000_000, rem = us % 86_400_000_000;
+        if (days != 0) sb.Append($"{days} days ");
+        sb.Append(FmtTime(Math.Abs(rem)));
+        return sb.ToString();
+    }
+
+    private static string FormatTimeTz(long us, int zoneSeconds)
+    {
+        int zh = Math.Abs(zoneSeconds) / 3600, zm = Math.Abs(zoneSeconds) % 3600 / 60;
+        char sign = zoneSeconds <= 0 ? '+' : '-'; // west-positive convention
+        return FmtTime(us) + sign + zh.ToString("00") + (zm != 0 ? ":" + zm.ToString("00") : "");
+    }
+
+    // Julian day conversions (PostgreSQL's date2j/j2date). Integer division
+    // here truncates toward zero — exactly the semantics the algorithm needs
+    // (C#'s '/' matches C/Java, unlike floor division).
+    internal static long Date2J(long y, long m, long d)
+    {
+        long m12 = (m - 14) / 12;
+        return 1461 * (y + 4800 + m12) / 4 + 367 * (m - 2 - 12 * m12) / 12
+             - 3 * ((y + 4900 + m12) / 100) / 4 + d - 32075;
+    }
+    internal static (long y, long m, long d) J2Date(long jd)
+    {
+        long l = jd + 68569;
+        long n = 4 * l / 146097;
+        l -= (146097 * n + 3) / 4;
+        long i = 4000 * (l + 1) / 1461001;
+        l += 31 - 1461 * i / 4;
+        long j = 80 * l / 2447;
+        long day = l - 2447 * j / 80;
+        l = j / 11;
+        long month = j + 2 - 12 * l;
+        long year = 100 * (n - 49) + i + l;
+        return (year, month, day);
+    }
+
+    // dbos field type codes (duplicated privately so the switch reads clearly)
+    private const int NZ_DOUBLE = 2, NZ_INT = 3, NZ_FLOAT = 4, NZ_DATE = 6, NZ_NUMERIC = 7,
+        NZ_TIME = 8, NZ_TIMESTAMP = 9, NZ_INTERVAL = 10, NZ_TIMETZ = 11, NZ_BOOL = 12,
+        NZ_INT1 = 13, NZ_BINARY = 14, NZ_CHAR = 15, NZ_VARCHAR = 16,
+        NZ_INT2 = 19, NZ_INT8 = 20, NZ_VARFIXEDCHAR = 21, NZ_GEOMETRY = 22,
+        NZ_VARBINARY = 23, NZ_NCHAR = 25, NZ_NVARCHAR = 26, NZ_JSON = 30,
+        NZ_JSONB = 31, NZ_JSONPATH = 32;
+}

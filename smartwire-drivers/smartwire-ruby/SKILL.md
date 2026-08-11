@@ -1,0 +1,47 @@
+---
+name: smartwire-ruby
+description: Smart Associates pure-Ruby driver for IBM® Netezza® (NPS) — stdlib only, no gems, no ODBC. Use when building/continuing the Ruby driver or connecting Ruby/Rails services to Netezza. Driver #5 of the native-drivers program; announces as ODBC (the universal client type).
+---
+# Netezza Ruby Driver (Smart Associates) — `smartwire.rb`
+
+Driver #5 of the native-drivers program. Single-file pure-Ruby driver using
+ONLY the standard library (socket, digest, base64, openssl) — no gems, no
+ODBC, no native client packages. `require 'smartwire'` and connect.
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type.** One code path for
+  NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
+- API: `SmartWire::Client.connect(host:, database:, user:, password:,
+  port: 5480, security_level: 0)` → `#query` (Result: columns + rows of
+  Strings, nil = NULL), `#query_params` (injection-safe `?`), `#do`
+  (affected-row count), `#close`.
+- Ported from the fully-debugged JDBC/Rust/.NET/Perl references — passed the
+  full live E2E on the first run.
+- **RubyGems publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
+<appliance-ip> (NPS 11.2, SHA-256):
+- Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix; numeric ≤38
+  via Ruby bignums; LATIN9 char/varchar; UTF-8 n-types); error-drain on 'E'.
+- Injection-safe `?` params (hostile input inert); real update counts.
+- External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
+- TLS security_level 2/3 via OpenSSL::SSL with ciphers
+  'DEFAULT@SECLEVEL=0' (NPS 7 weak self-signed certs). Both gens, both levels.
+
+## Test
+```bash
+ruby test/live_e2e.rb   # full live matrix, both gens
+ruby test/tls_e2e.rb    # TLS live, both gens
+```
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
+<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+ruby_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

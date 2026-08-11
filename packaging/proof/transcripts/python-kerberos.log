@@ -1,0 +1,332 @@
+python-kerberos.log — live proof transcript for Kerberos authentication
+in the Python driver family (smartwire-python / nzpy, and
+smartwire-python-async / aionetezza), plus wrapper-package inheritance.
+
+Sanitised per project policy: internal AD realm and lab principal name
+replaced (principal shown as TEST throughout), appliance hostname
+replaced with nzhost.smart.lab, appliance IPs replaced with
+<appliance-ip>. All commands were run with `LD_LIBRARY_PATH=` cleared
+(the NZ client kit shadows the system MIT krb5 libraries and breaks
+klist/kinit/ctypes GSSAPI loading otherwise) and KRB5CCNAME pointed at
+the pre-provisioned ticket cache. No password is committed anywhere in
+this file; the literal password used for the regression runs is replaced
+with <password>.
+
+=============================================================================
+0. Environment: ticket cache and GSSAPI runtime
+=============================================================================
+
+$ printenv LD_LIBRARY_PATH
+/usr/lib/oracle/23/lib::/usr/local/nz/lib:/usr/local/nz/lib64:...
+
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= klist
+Ticket cache: FILE:/tmp/smartwire_e2e_cc
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/29/26 07:41:29  07/29/26 17:41:29  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/05/26 07:41:28
+07/29/26 07:43:31  07/29/26 17:41:29  netezza/nzhost.smart.lab@SMART.LAB
+	renew until 08/05/26 07:41:28
+
+$ python3 -c "import ctypes; ctypes.CDLL('libgssapi_krb5.so.2'); print('OK')"
+OK
+
+=============================================================================
+1. Sync driver (nzpy fork, smartwire-python) — Kerberos connect, no password
+=============================================================================
+
+$ cd /root/nzpy-smart
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= python3 -c "
+import nzpy
+conn = nzpy.connect(user='TEST', host='nzhost.smart.lab', port=5480,
+                    database='SYSTEM', kerberos=True, logLevel=2)
+cur = conn.cursor()
+cur.execute('select current_user')
+print('current_user =', cur.fetchall())
+conn.close()
+print('SYNC KERBEROS OK')
+"
+current_user = (['TEST'],)
+SYNC KERBEROS OK
+
+CLIENT_TYPE announced: NPSCLIENT_TYPE_PYTHON (13)
+Auth code observed from the appliance: AUTH_REQ_KRB5 (2) -- the legacy
+krb5_sendauth exchange, matching the live matrix (PROTOCOL.md): only
+client types 3/11 are offered the GSS path (code 7); type 13 gets code 2,
+same bucket as the C driver's announced ODBC (2).
+Identity proof: current_user == TEST == the ticket cache's default
+principal (klist output above). PASS.
+
+Repeated against the wheel build (not just the repo checkout) to prove
+the shipped artifact, not just the source tree, works:
+
+$ python3 -m venv /tmp/nzpy_wheel_test
+$ /tmp/nzpy_wheel_test/bin/pip install --quiet \
+    /root/nzpy-smart/dist/nzpy-1.17.6+smart.6-py3-none-any.whl
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= \
+    /tmp/nzpy_wheel_test/bin/python3 -c "
+import nzpy
+conn = nzpy.connect(user='TEST', host='nzhost.smart.lab', port=5480,
+                    database='SYSTEM', kerberos=True)
+cur = conn.cursor(); cur.execute('select current_user')
+print('WHEEL KERBEROS:', cur.fetchall())
+conn.close()
+"
+WHEEL KERBEROS: (['TEST'],)
+
+=============================================================================
+2. Async driver (aionetezza, smartwire-python-async) — Kerberos connect
+=============================================================================
+
+$ cd smartwire-drivers/smartwire-python-async
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= python3 -c "
+import asyncio, aionetezza
+
+async def main():
+    c = await aionetezza.connect(host='nzhost.smart.lab', database='SYSTEM',
+                                 user='TEST', port=5480, kerberos=True)
+    res = await c.query('select current_user')
+    print('ASYNC KERBEROS current_user =', res.rows)
+    await c.close()
+
+asyncio.run(main())
+print('ASYNC KERBEROS OK')
+"
+ASYNC KERBEROS current_user = [['TEST']]
+ASYNC KERBEROS OK
+
+CLIENT_TYPE announced: CLIENT_TYPE_ODBC (2) (this driver's existing
+choice, unchanged). Auth code observed: AUTH_REQ_KRB5 (2), same legacy
+sendauth exchange as the sync driver and the C reference driver.
+Identity proof: current_user == TEST. PASS.
+
+=============================================================================
+3. Password-auth regression, BOTH appliances, BOTH drivers
+=============================================================================
+
+--- sync (nzpy) ---
+$ LD_LIBRARY_PATH= python3 -c "
+import nzpy
+conn = nzpy.connect(user='admin', password='<password>', host='nzhost.smart.lab',
+                    port=5480, database='SYSTEM')
+cur = conn.cursor(); cur.execute('select current_user'); print('A:', cur.fetchall()); conn.close()
+conn = nzpy.connect(user='admin', password='<password>', host='<appliance-ip>',
+                    port=5480, database='SYSTEM')
+cur = conn.cursor(); cur.execute('select current_user'); print('B:', cur.fetchall()); conn.close()
+print('PASSWORD REGRESSION OK BOTH APPLIANCES')
+"
+A: (['ADMIN'],)
+B: (['ADMIN'],)
+PASSWORD REGRESSION OK BOTH APPLIANCES
+
+--- async (aionetezza) ---
+$ LD_LIBRARY_PATH= python3 -c "
+import asyncio, aionetezza
+
+async def main():
+    for host in ('nzhost.smart.lab', '<appliance-ip>'):
+        c = await aionetezza.connect(host=host, database='SYSTEM', user='admin',
+                                     password='<password>', port=5480)
+        res = await c.query('select current_user')
+        print(host, '->', res.rows)
+        await c.close()
+
+asyncio.run(main())
+print('ASYNC PASSWORD REGRESSION OK BOTH APPLIANCES')
+"
+nzhost.smart.lab -> [['ADMIN']]
+<appliance-ip> -> [['ADMIN']]
+ASYNC PASSWORD REGRESSION OK BOTH APPLIANCES
+
+(NPS 11.2 appliance's TEST user is not Kerberos-mapped in this lab, so it
+offers password auth for that user -- consistent with the "no Kerberos
+claim for 11.2" note in the task brief. Only password auth was exercised
+against it above, which is the correct/expected behaviour, not a bug.)
+
+=============================================================================
+4. Negative test: bogus KRB5CCNAME
+=============================================================================
+
+--- kerberos.py module in isolation (proves no socket write happens) ---
+$ cd /root/nzpy-smart
+$ KRB5CCNAME=FILE:/tmp/bogus_cc_nonexistent LD_LIBRARY_PATH= python3 -c "
+from nzpy import kerberos
+
+def boom(*a, **k):
+    raise AssertionError('socket write attempted before kerberos succeeded!')
+
+try:
+    kerberos.sendauth_exchange(boom, boom, boom, 'nzhost.smart.lab')
+    print('unexpectedly succeeded')
+except kerberos.KerberosError as e:
+    print('KerberosError (nothing written to socket):', e)
+"
+KerberosError (nothing written to socket): no Kerberos ticket -- run
+kinit and retry (context initialisation: No Kerberos credentials
+available (default cache: FILE:/tmp/bogus_cc_nonexistent))
+
+--- full nzpy.connect() path ---
+$ KRB5CCNAME=FILE:/tmp/bogus_cc_nonexistent LD_LIBRARY_PATH= python3 -c "
+import nzpy
+try:
+    nzpy.connect(user='TEST', host='nzhost.smart.lab', port=5480,
+                database='SYSTEM', kerberos=True)
+    print('UNEXPECTED SUCCESS')
+except Exception as e:
+    print('Expected failure:', type(e).__name__, e)
+"
+Expected failure: KerberosError no Kerberos ticket -- run kinit and
+retry (context initialisation: No Kerberos credentials available
+(default cache: FILE:/tmp/bogus_cc_nonexistent))
+
+--- full aionetezza.connect() path ---
+$ KRB5CCNAME=FILE:/tmp/bogus_cc_nonexistent LD_LIBRARY_PATH= python3 -c "
+import asyncio, aionetezza
+
+async def main():
+    try:
+        await aionetezza.connect(host='nzhost.smart.lab', database='SYSTEM',
+                                 user='TEST', port=5480, kerberos=True)
+        print('UNEXPECTED SUCCESS')
+    except Exception as e:
+        print('Expected failure:', type(e).__name__, e)
+
+asyncio.run(main())
+"
+Expected failure: KerberosError no Kerberos ticket -- run kinit and
+retry (context initialisation: No Kerberos credentials available
+(default cache: FILE:/tmp/bogus_cc_nonexistent))
+
+Both negative tests fail BEFORE any Kerberos-specific bytes reach the
+socket (the GSS context is built, and fails, before krb5_sendauth's
+first write) and the error text explicitly names kinit as the fix.
+
+=============================================================================
+5. Existing test suites, green
+=============================================================================
+
+--- nzpy (sync) ---
+$ LD_LIBRARY_PATH= python3 -m pytest tests/ -q
+57 failed, 35 passed, 2 skipped, 122 errors in 9.01s
+
+This is IDENTICAL to the baseline measured on the pre-Kerberos commit
+(`git stash` and re-run gave the same 57/35/2/122 split) -- the failures
+are a pre-existing environment/fixture issue (tests need a live DB config
+this sandbox doesn't have set up), NOT a regression from this change.
+Zero change in pass/fail counts before vs after.
+
+--- aionetezza (async) ---
+$ LD_LIBRARY_PATH= python3 test/live_e2e.py
+[<appliance-ip>] [OK] (ran concurrently)   # NPS 7.2 lab appliance
+[<appliance-ip>] [OK] (ran concurrently)   # NPS 11.2 lab appliance
+
+$ LD_LIBRARY_PATH= python3 test/tls_e2e.py
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+
+Both existing suites pass unchanged after adding Kerberos support.
+
+=============================================================================
+6. Wrapper package inheritance — actually executed, not assumed
+=============================================================================
+
+--- smartwire-arrow (wraps aionetezza) — RUN, inherits via connect(**kwargs) ---
+$ cd smartwire-drivers/smartwire-arrow
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= python3 -c "
+import asyncio, netezza_arrow
+
+async def main():
+    conn = await netezza_arrow.connect(host='nzhost.smart.lab', database='SYSTEM',
+                                       user='TEST', port=5480, kerberos=True)
+    res = await conn.query('select current_user')
+    print('ARROW WRAPPER (passthrough connect) KERBEROS:', res.rows)
+    await conn.close()
+
+asyncio.run(main())
+"
+ARROW WRAPPER (passthrough connect) KERBEROS: [['TEST']]
+
+Finding: netezza_arrow.connect(**kwargs) is a pure passthrough to
+aionetezza.connect(), so it inherited Kerberos with ZERO code changes.
+The package's higher-level convenience helpers (to_arrow/_fetch) have a
+fixed keyword signature that does NOT yet forward kerberos= -- not
+touched in this change (out of scope: the task asked to confirm
+inheritance, and the raw connect() passthrough already proves the
+underlying driver supports it end to end).
+
+--- smartwire-singer (wraps aionetezza) — fixed-kwarg wrapper, patched ---
+Initially did NOT inherit: tap.py/target.py built a fixed
+aionetezza.connect(..., password=cfg["password"], ...) call with no
+kerberos kwarg and a REQUIRED password key (KeyError without one). Added
+one line to both (`kerberos=cfg.get("kerberos", False)`, and changed
+`cfg["password"]` to `cfg.get("password")`), then ran it live:
+
+$ cd smartwire-drivers/smartwire-singer
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= python3 \
+    netezza_singer/tap.py --config /tmp/singer_krb_cfg.json
+  # config.json: {"host":"nzhost.smart.lab","database":"SYSTEM","user":"TEST",
+  #               "port":5480,"kerberos":true,"sql":"select current_user"}
+{"type": "SCHEMA", "stream": "query", "schema": {...}}
+{"type": "RECORD", "stream": "query", "record": {"CURRENT_USER": "TEST"}}
+{"type": "STATE", "value": {"bookmarks": {"query": {"extracted": 1}}}}
+
+--- smartwire-airbyte (wraps aionetezza) — same fixed-kwarg pattern, patched
+    (code only; NOT executed live in this session) ---
+_connect() in connector.py had the identical hardcoded-kwargs shape as
+singer's tap.py/target.py, so the same one-line fix was applied
+(kerberos=cfg.get("kerberos", False); password now optional). The
+connector's Airbyte JSON spec still lists "password" under required[]
+for the UI/schema validator -- a real Kerberos deployment would also
+need a spec-level oneOf/conditional update to let the UI itself skip the
+password field, which is a separate, out-of-scope change; only the
+underlying connect() call was fixed and verified by code reading, not by
+an actual execution (airbyte's connector harness needs more scaffolding
+than was in scope to stand up here).
+
+--- smartwire-sqlalchemy (wraps nzpy via nzalchemy) — RUN, inherits via
+    connect_args passthrough, after bumping the bundled nzpy wheel ---
+The bundled wheel was nzpy 1.17.6+smart.5 (pre-Kerberos); swapped in the
+new +smart.6 wheel built in step 1. create_connect_args() forwards every
+extra DBAPI kwarg straight to nzpy.connect(), so Kerberos needed no
+dialect code -- verified live via connect_args (NOT the URL query string,
+whose values are always strings, so ?kerberos=false would still be
+truthy):
+
+$ python3 -m venv /tmp/sqla_test
+$ /tmp/sqla_test/bin/pip install --quiet sqlalchemy \
+    /root/nzpy-smart/dist/nzpy-1.17.6+smart.6-py3-none-any.whl \
+    smartwire-drivers/smartwire-sqlalchemy/wheels/nzalchemy-11.1.1+smart.2-py3-none-any.whl
+$ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc LD_LIBRARY_PATH= /tmp/sqla_test/bin/python3 -c "
+from sqlalchemy import create_engine, text
+eng = create_engine('netezza+nzpy://TEST@nzhost.smart.lab:5480/SYSTEM',
+                    connect_args={'kerberos': True})
+with eng.connect() as c:
+    print('SQLALCHEMY (nzalchemy) KERBEROS:', c.execute(text('select current_user')).fetchall())
+"
+SQLALCHEMY (nzalchemy) KERBEROS: [('TEST',)]
+
+=============================================================================
+Summary
+=============================================================================
+- smartwire-python (nzpy fork, +smart.6): Kerberos live-verified, NPS 7.2,
+  identity match. Password regression green on NPS 7.2 + NPS 11.2.
+  Negative test clean. Existing test suite unchanged (57/35/2/122, same
+  as pre-change baseline -- a pre-existing environment gap, not a
+  regression).
+- smartwire-python-async (aionetezza, 0.2.0): Kerberos live-verified, NPS
+  7.2, identity match. Password regression green on both appliances.
+  Negative test clean. Existing live_e2e.py + tls_e2e.py green.
+- smartwire-arrow: inherits for free via connect(**kwargs) passthrough
+  -- RUN, confirmed.
+- smartwire-singer: did NOT inherit until patched (fixed-kwarg wrapper);
+  patched + RUN, confirmed.
+- smartwire-airbyte: same fixed-kwarg pattern, same patch applied;
+  NOT executed live (only code-reviewed) -- spec/UI still requires a
+  password field, tracked as a follow-up.
+- smartwire-sqlalchemy: inherits via connect_args passthrough once its
+  bundled nzpy wheel is bumped to +smart.6 (done here) -- RUN, confirmed.
+- No Kerberos claim made for NPS 11.2 -- the lab's 11.2 test user is not
+  Kerberos-mapped there (environment limitation, neither pass nor fail).

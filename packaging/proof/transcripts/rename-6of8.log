@@ -1,0 +1,279 @@
+RENAME 6/8: remove IBM-associated tokens from identifiers in nine smartwire
+drivers (smartwire-airbyte, smartwire-arrow, smartwire-elixir,
+smartwire-julia, smartwire-perl, smartwire-python-async, smartwire-r,
+smartwire-ruby, smartwire-singer). Explicitly out of scope: smartwire-python,
+smartwire-sqlalchemy, smartwire-go (forks of IBM's own nzpy/nzalchemy/nzgo —
+RENAME 7/8, not touched here) and the five already-renamed packaged drivers
+(smartwire-c/-jdbc/-dotnet/-php/-rust).
+
+Rule: no IBM trademark or IBM-idiom token (Netezza, netezza, nz, NPS,
+PureData) in any identifier we author. "IBM Netezza" survives only as
+attributed descriptive prose. The wire-protocol literal "netezza" (session
+variable nz_encoding, the SPN service component "netezza@<host>", and the
+sendauth service string "netezza\0") is payload sent to the server, not an
+identifier we author, and is untouched everywhere below.
+
+Commits (one driver per commit, driver-native-packages branch):
+  c0b52b6  smartwire-perl
+  729b40c  smartwire-ruby
+  7176931  smartwire-r
+  e52a503  smartwire-elixir
+  739661d  smartwire-julia
+  cfd5f10  smartwire-python-async
+  daa1fa5  smartwire-arrow
+  50e5b28  smartwire-singer
+  c512e0b  smartwire-airbyte
+
+=====================================================================
+1. smartwire-perl
+=====================================================================
+Rename: Netezza::Client -> Smart::Wire::Client (lib/Netezza/Client.pm ->
+lib/Smart/Wire/Client.pm); DBD::Netezza -> DBD::SmartWire
+(lib/DBD/Netezza.pm -> lib/DBD/SmartWire.pm); DSN dbi:Netezza: ->
+dbi:SmartWire:; NZ_* dbos type constants -> SW_*; $dbh->{nz_client} ->
+$dbh->{sw_client}.
+
+$ perl -c lib/Smart/Wire/Client.pm && perl -Ilib -c lib/DBD/SmartWire.pm
+lib/Smart/Wire/Client.pm syntax OK
+lib/DBD/SmartWire.pm syntax OK
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> perl test/live_e2e.pl
+[<appliance-ip>] [OK]
+[<appliance-ip-2>] [OK]
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> perl -Ilib test/dbi_e2e.pl
+[<appliance-ip>] [OK] DBI
+[<appliance-ip-2>] [OK] DBI
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> perl test/tls_e2e.pl
+[<appliance-ip>] security_level=2 -> SELECT 1 ok
+[<appliance-ip>] security_level=3 -> SELECT 1 ok
+[<appliance-ip-2>] security_level=2 -> SELECT 1 ok
+[<appliance-ip-2>] security_level=3 -> SELECT 1 ok
+
+(Perl driver has no Kerberos support -- not in the Kerberos re-verify list.)
+
+=====================================================================
+2. smartwire-ruby
+=====================================================================
+Rename: module Netezza -> SmartWire (lib/netezza.rb -> lib/smartwire.rb);
+Netezza::Kerberos -> SmartWire::Kerberos (lib/netezza/kerberos.rb ->
+lib/smartwire/kerberos.rb); NZ_* dbos type constants -> SW_*.
+
+$ ruby -c lib/smartwire.rb && ruby -c lib/smartwire/kerberos.rb
+Syntax OK
+Syntax OK
+
+$ ruby -Ilib test/error_frame_test.rb
+ok test1_expect_n_surfaces_server_message: ...
+ok test2_non_error_frame_falls_back_to_letter_report: ...
+ALL OK
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> ruby -Ilib test/live_e2e.rb
+[<appliance-ip>] [OK]
+[<appliance-ip-2>] [OK]
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> ruby -Ilib test/tls_e2e.rb
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=3 -> SELECT 1 = 1
+
+Kerberos re-verify (KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc,
+SMARTWIRE_KRB_HOST=nzhost.smart.lab, SMARTWIRE_KRB_USER=TEST):
+$ ruby -Ilib test/kerberos_e2e.rb identity
+connected via Kerberos, no password sent
+CURRENT_USER = TEST
+identity verified: CURRENT_USER matches the ticket principal
+[identity] [OK]
+
+$ ruby -Ilib test/kerberos_e2e.rb negative
+got expected failure: no Kerberos ticket -- run kinit and retry (...)
+[negative] [OK]
+
+=====================================================================
+3. smartwire-r
+=====================================================================
+Rename: R/netezza.R -> R/smartwire.R; nz_connect/nz_query/nz_execute/
+nz_close/nz_update_count/nz_query_params -> sw_*; internal .NZ env -> .SW,
+.nz_* wire helpers -> .sw_*.
+
+$ Rscript test/unit_tests.R
+[OK] unit tests
+
+$ Rscript -e 'source("R/smartwire.R"); con<-sw_connect("<appliance-ip>","DEVELOPMENT","admin","password"); print(sw_query(con,"SELECT 1")); sw_close(con)'
+  ?COLUMN?
+1        1
+
+ASCII round-trip (sw_connect/sw_execute/sw_query/sw_query_params/sw_close),
+both appliances: OK.
+
+NOTE: test/live_e2e.R's multibyte (cafe/CJK) case fails under this host's C
+locale on BOTH the renamed file and the unmodified pre-rename original
+(confirmed side by side) -- pre-existing environment issue, not a rename
+regression. R driver has no Kerberos support -- not in the Kerberos
+re-verify list.
+
+=====================================================================
+4. smartwire-elixir
+=====================================================================
+Rename: module Netezza -> SmartWire (lib/netezza.ex -> lib/smart_wire.ex);
+Netezza.Dbos -> SmartWire.Dbos (lib/netezza/dbos.ex ->
+lib/smart_wire/dbos.ex); mix app :netezza -> :smart_wire; @nz_* dbos type
+module attributes -> @sw_*.
+
+$ mix compile
+Compiling 2 files (.ex)
+Generated smart_wire app
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> elixir test/live_e2e.exs
+[<appliance-ip>] [OK]
+[<appliance-ip-2>] [OK]
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> elixir test/tls_e2e.exs
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=3 -> SELECT 1 = 1
+
+(Elixir driver has no Kerberos support -- not in the Kerberos re-verify list.)
+
+=====================================================================
+5. smartwire-julia
+=====================================================================
+Rename: module Netezza -> SmartWire (src/Netezza.jl -> src/SmartWire.jl);
+NetezzaError -> SmartWireError; Project.toml name -> SmartWire.
+
+$ julia -e 'include("src/SmartWire.jl"); using .SmartWire; println("loaded OK")'
+loaded OK
+
+$ julia test/unit_tests.jl
+ok expect_n_surfaces_server_message: ...
+ok expect_n_non_error_frame_keeps_old_letter_report: ...
+[OK] unit tests
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> julia test/live_e2e.jl
+[<appliance-ip>] [OK]
+[<appliance-ip-2>] [OK]
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> julia test/tls_e2e.jl
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=3 -> SELECT 1 = 1
+
+Kerberos re-verify (KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc,
+SMARTWIRE_KRB_HOST=nzhost.smart.lab, SMARTWIRE_KRB_USER=TEST):
+$ julia test/kerberos_e2e.jl identity
+connected via Kerberos, no password sent
+CURRENT_USER = TEST
+identity verified: CURRENT_USER matches the ticket principal
+[identity] [OK]
+
+$ julia test/kerberos_e2e.jl negative
+got expected failure: KerberosError: no Kerberos ticket -- run kinit and
+retry (...)
+[negative] [OK]
+
+=====================================================================
+6. smartwire-python-async
+=====================================================================
+Rename: package aionetezza -> smartwire_async; NetezzaError ->
+SmartWireError.
+
+$ PYTHONPATH=. python3 test/error_frame_test.py
+ok test_expect_n_surfaces_server_message: ...
+ok test_expect_n_non_error_frame_keeps_old_letter_report: ...
+ALL OK
+
+$ PYTHONPATH=. SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> python3 test/live_e2e.py
+[<appliance-ip>] [OK] (ran concurrently)
+[<appliance-ip-2>] [OK] (ran concurrently)
+
+$ PYTHONPATH=. SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> python3 test/tls_e2e.py
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=3 -> SELECT 1 = 1
+
+Kerberos re-verify (manual, no dedicated kerberos_e2e.py in this driver):
+$ python3 -c 'connect(host="nzhost.smart.lab", database="SYSTEM", user="TEST", kerberos=True); SELECT CURRENT_USER'
+CURRENT_USER = TEST
+
+$ (bogus KRB5CCNAME) python3 -c 'connect(..., kerberos=True)'
+expected failure: no Kerberos ticket -- run kinit and retry (...)
+
+=====================================================================
+7. smartwire-arrow
+=====================================================================
+Rename: package netezza_arrow -> smartwire_arrow; pyproject name
+netezza-arrow -> smartwire-arrow; import of sibling driver aionetezza ->
+smartwire_async.
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> python3 test/live_e2e.py
+[<appliance-ip>] [OK] (Arrow typed + DuckDB aggregation)
+[<appliance-ip-2>] [OK] (Arrow typed + DuckDB aggregation)
+
+Kerberos passthrough (manual): na.connect(..., kerberos=True) ->
+CURRENT_USER = TEST  (delegates to smartwire_async, already verified)
+
+NOTE: to_polars() could not be exercised -- this lab's CPU lacks AVX2
+(pre-existing, documented limitation; python3 -c 'import polars' crashes
+with SIGILL on this host regardless of the rename).
+
+=====================================================================
+8. smartwire-singer
+=====================================================================
+Rename: package netezza_singer -> smartwire_singer; CLI entry points
+tap-netezza/target-netezza -> tap-smartwire/target-smartwire (pyproject
+[project.scripts] + argparse prog=); NetezzaError -> SmartWireError;
+import of sibling driver aionetezza -> smartwire_async.
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> python3 test/live_e2e.py
+[<appliance-ip>] [OK] (tap -> Singer messages -> target round-trip)
+[<appliance-ip-2>] [OK] (tap -> Singer messages -> target round-trip)
+
+Kerberos passthrough (manual, tap-smartwire with "kerberos": true against
+nzhost.smart.lab / TEST):
+{"type": "RECORD", "stream": "query", "record": {"CURRENT_USER": "TEST"}}
+
+=====================================================================
+9. smartwire-airbyte
+=====================================================================
+Rename: package netezza_airbyte -> smartwire_airbyte; Dockerfile LABEL
+io.airbyte.name smart-associates/source-destination-netezza ->
+source-destination-smartwire; argparse prog=; import of sibling driver
+aionetezza -> smartwire_async; NetezzaError -> SmartWireError.
+
+$ SMARTWIRE_TEST_HOSTS=<appliance-ip>,<appliance-ip-2> python3 test/live_e2e.py
+[<appliance-ip>] [OK] (spec/check/discover/read + read->write round-trip)
+[<appliance-ip-2>] [OK] (spec/check/discover/read + read->write round-trip)
+
+Kerberos passthrough (manual, check command with "kerberos": true against
+nzhost.smart.lab / TEST):
+{"type": "CONNECTION_STATUS", "connectionStatus": {"status": "SUCCEEDED"}}
+
+=====================================================================
+Final checks
+=====================================================================
+$ cd packaging && python3 -m pytest -q
+123 passed  (re-run after every one of the nine commits; stayed green
+throughout, including test_no_internal_identifiers_in_repo.py)
+
+Forks untouched: smartwire-python, smartwire-sqlalchemy, smartwire-go show
+zero diff across all nine commits (RENAME 7/8 territory, deliberately
+skipped per the operator's no-half-migrate rule).
+
+Already-renamed drivers untouched: smartwire-c, smartwire-jdbc,
+smartwire-dotnet, smartwire-php, smartwire-rust show zero diff.
+
+Protocol literals verified untouched everywhere: the session variable
+name "nz_encoding" (SQL sent to the appliance), the Kerberos SPN service
+component "netezza@<host>", and the legacy sendauth service string
+"netezza\0" -- all still read literally "netezza" in every driver that
+carries them (ruby, python-async, julia).
+
+Not verified: smartwire-r's live_e2e.R multibyte case (pre-existing
+environment/locale issue, reproduced identically on the unmodified
+original file); smartwire-arrow's Polars bridge (lab CPU lacks AVX2,
+pre-existing documented limitation).

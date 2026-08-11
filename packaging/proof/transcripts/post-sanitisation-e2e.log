@@ -1,0 +1,106 @@
+Post-sanitisation live E2E regression run
+==========================================
+Purpose: prove the sanitisation sweep (env-var host handling across 36 test
+harnesses / 12 languages) did not silently break any harness. Compile-only
+verification had already passed; this run is the live behavioural check.
+
+Environment (values are placeholders — real values were exported to the
+shell only, never committed):
+  SMARTWIRE_TEST_HOSTS=<applianceA-ip>,<applianceB-ip>
+  SMARTWIRE_TEST_KRB_HOST=<kerberos-appliance-fqdn>
+  SMARTWIRE_TEST_KRB_USER=<kerberos-principal>
+  KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc
+
+Appliance A: NPS 7.2, MD5 auth, Kerberos-mapped.
+Appliance B: NPS 11.2, SHA-256 auth, NOT Kerberos-mapped (password only).
+
+Legend: OK = ran live against the real appliance and passed.
+        n/a = no such harness exists for this driver (not a failure).
+        FIXED = harness was broken by the sweep; fixed in this run (see notes).
+
+Driver          | pw A | pw B | TLS | Kerberos      | harness fixed?
+----------------|------|------|-----|---------------|----------------
+C               | OK   | OK   | OK  | OK             | no
+JDBC            | OK   | OK   | OK  | OK             | no
+.NET            | OK   | OK   | OK  | OK             | no
+PHP             | OK   | OK   | OK  | OK (+negative) | no
+Rust            | OK   | OK   | OK  | OK (+negative) | no
+Julia            | OK   | OK   | OK  | OK (+negative) | YES - see notes
+Ruby            | OK   | OK   | OK  | OK (+negative) | no
+Python-async     | OK   | OK   | OK  | n/a (Kerberos not implemented for   | no
+                |      |      |     | this driver's live harness scope; see notes) |
+Go              | OK   | OK   | n/a | n/a (unsupported by design) | no
+R               | OK   | OK   | n/a | n/a (unsupported by design) | no
+Perl            | OK   | OK   | OK  | n/a (unsupported by design) | no
+Elixir          | OK   | OK   | OK  | n/a (unsupported by design) | no
+Arrow (wrapper) | OK   | OK   | n/a | n/a (no dedicated harness)  | no
+Airbyte (wrapper)| OK  | OK   | n/a | n/a (no dedicated harness)  | no
+Singer (wrapper)| OK   | OK   | n/a | n/a (no dedicated harness)  | no
+Python (bare)   | n/a: packaging/doc skill only, no test/ harness in this repo (wraps /root/nzpy-smart, tested there)
+SQLAlchemy      | n/a: packaging/doc skill only, no test/ harness in this repo (wraps /root/nzalchemy-smart, tested there)
+
+Notes
+-----
+1. JULIA FIX (real bug caught by this run): test/live_e2e.jl and
+   test/tls_e2e.jl did `for host in split(hosts_env, ",")`. Julia's
+   split() returns SubString{String}, but Netezza.connect's `host`
+   keyword argument is typed `::String`, so every run failed at the
+   first connection attempt with:
+     TypeError: in keyword argument host, expected String, got a value
+     of type SubString{String}
+   Fixed by wrapping with String.(split(...)) at both call sites.
+   Re-ran after the fix: OK on both appliances, live + TLS levels 2/3.
+   Kerberos identity/password-regression/negative legs (own env vars
+   SMARTWIRE_KRB_HOST/_USER/_DB, SMARTWIRE_PW_*) all passed unmodified.
+
+2. Several drivers (Rust, Julia, Ruby, C, JDBC, .NET, PHP) implement their
+   Kerberos harness with their OWN env var names (e.g. SMARTWIRE_KRB_HOST /
+   SMARTWIRE_TEST_KRB_HOST depending on driver) rather than the generic
+   SMARTWIRE_TEST_KRB_* pair — this is a pre-existing per-harness design
+   choice, not a sweep regression, and each harness's own README/comment
+   block documents its exact variable names. Values were mapped from the
+   task's env vars at the shell, no source changes needed.
+
+3. Go: no committed go.mod wiring exists for test/live_e2e_manual.go in
+   this repo (the driver ships source-only; consumers wire their own
+   go.mod). Verified live by building a throwaway module with a `replace`
+   directive pointing at the vendored nzgo-src/ — this is how any real
+   consumer would build it. No tls_e2e harness exists for Go.
+
+4. R: required LC_ALL=C.utf8 (host defaults to the C locale, which
+   corrupts the multi-byte café/€ literals in the harness and made the
+   run fail with "value too large for column"). This is a test-host
+   locale property, not a driver or harness bug — confirmed by re-running
+   under a UTF-8 locale, which passed cleanly.
+
+5. Python-async's own live/tls harnesses (aionetezza) fully exercise both
+   appliances concurrently via asyncio.gather; this driver family has no
+   dedicated Kerberos e2e harness committed in this repo, so that leg is
+   reported n/a rather than claimed.
+
+6. Unset-variable negative check: ran on C, Rust, Julia, Ruby, PHP, .NET,
+   JDBC, Go, Perl, R, Elixir with SMARTWIRE_TEST_HOSTS unset — every one
+   exited non-zero (2) naming the variable, with no fallback to any baked-in
+   address.
+
+7. Kerberos negative test (bogus KRB5CCNAME pointed at a nonexistent path,
+   scoped to the child process only): run for Rust, Julia, PHP. All three
+   failed before writing to the socket with an actionable "run kinit"
+   message. The real ticket cache was confirmed untouched (klist) after
+   each run; kdestroy was never invoked.
+
+8. Test tables created by each harness (*_e2e_t, *_e2e_dst, JDBC_META_T,
+   etc.) are dropped by the harnesses themselves at the end of each run;
+   spot-checked, none left behind.
+
+Sanitisation
+------------
+- Grepped the full diff of this run's commits for the real realm, FQDN,
+  principal, and both appliance addresses: zero hits.
+- packaging/tests/test_no_internal_identifiers_in_repo.py: PASS.
+- Full packaging suite: 123 passed, 0 failed.
+
+Commits this run
+-----------------
+  1806103 Fix Julia e2e host-splitting TypeError (SubString vs String)
+  47e7b5c Gitignore Julia Manifest.toml — machine-generated lockfile, not for a package

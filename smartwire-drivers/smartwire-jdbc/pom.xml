@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <!-- Smart Associates open-source Netezza JDBC driver (Type 4, pure Java).
+       Clean-room implementation of the NPS wire protocol — see
+       ../smartwire-drivers-program/PROTOCOL.md. No JNI, no OS-level
+       ODBC: drop the jar on the classpath and connect. Intended for
+       Maven Central under the biz.smartassociates group. -->
+  <groupId>biz.smartassociates</groupId>
+  <artifactId>smartwire-jdbc</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+
+  <name>SmartWire JDBC Driver (Smart Associates)</name>
+  <description>Pure-Java Type 4 JDBC driver for IBM Netezza (NPS) — no ODBC required.</description>
+  <url>https://smart-associates.biz</url>
+
+  <properties>
+    <maven.compiler.source>11</maven.compiler.source>
+    <maven.compiler.target>11</maven.compiler.target>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+
+  <!-- Zero runtime dependencies: JDBC is in the JDK. -->
+
+  <build>
+    <plugins>
+      <!-- Sets Main-Class so `java -jar smartwirejdbc.jar` (install-dbeaver,
+           uninstall-dbeaver, version, help) works without any extra classpath
+           wrangling. This does NOT affect JDBC driver loading:
+           DriverManager/ServiceLoader discover the driver via
+           META-INF/services/java.sql.Driver, which is entirely independent
+           of the manifest's Main-Class attribute, so the jar stays a fully
+           ordinary JDBC driver for every JVM tool that never invokes it as
+           an executable. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration>
+          <archive>
+            <manifest>
+              <mainClass>biz.smartassociates.smartwire.jdbc.Cli</mainClass>
+            </manifest>
+            <!-- Stamps Implementation-Version from the POM version via an
+                 explicit manifest entry (the offline-cached maven-jar-plugin
+                 2.4 here predates the addDefaultImplementationEntries flag),
+                 so the version CLI flag reports the real build version. -->
+            <manifestEntries>
+              <Implementation-Version>${project.version}</Implementation-Version>
+            </manifestEntries>
+          </archive>
+        </configuration>
+      </plugin>
+      <!-- The packaging manifest (packaging/manifest.yaml) declares
+           dist/smartwirejdbc.jar as the payload for every package format.
+           `mvn package` alone only ever wrote target/<artifactId>-<version>.jar;
+           this copy step makes the manifest's declared build command
+           actually produce the file it promises, instead of relying on a
+           stale hand-placed copy. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.1.0</version>
+        <executions>
+          <execution>
+            <id>copy-dist-jar</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <mkdir dir="${project.basedir}/dist"/>
+                <copy file="${project.build.directory}/${project.build.finalName}.jar"
+                      tofile="${project.basedir}/dist/smartwirejdbc.jar"
+                      overwrite="true"/>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

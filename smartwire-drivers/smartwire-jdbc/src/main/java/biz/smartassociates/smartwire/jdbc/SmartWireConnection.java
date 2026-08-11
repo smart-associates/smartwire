@@ -1,0 +1,189 @@
+package biz.smartassociates.smartwire.jdbc;
+
+import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
+
+import java.sql.*;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.Executor;
+
+/**
+ * A live JDBC {@link Connection} to a Netezza (NPS) database, backed by the
+ * pure-Java wire client {@link WireConnection}.
+ *
+ * <p>NPS runs every statement in its own implicit transaction and the simple
+ * query channel this driver uses is effectively auto-commit; we therefore
+ * report auto-commit = true and treat commit/rollback as no-ops rather than
+ * pretending to offer manual transaction control we don't yet drive over the
+ * wire. Transaction blocks (BEGIN/COMMIT as SQL) still work if issued
+ * explicitly by the caller.
+ *
+ * <p>Only statement creation, metadata basics, and lifecycle are implemented;
+ * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
+ * {@link SQLFeatureNotSupportedException} until later increments.
+ */
+final class SmartWireConnection implements Connection {
+
+    private final WireConnection wire;
+    private final String database;
+    private boolean closed;
+    private boolean autoCommit = true;
+
+    SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
+        this.database = p.database;
+        this.wire = new WireConnection();
+        // Set before connect(): the KRB5 branch inside connect() reads these
+        // fields the moment the server asks for AUTH_REQ_KRB5, so they must
+        // be populated ahead of the call, not after.
+        this.wire.krb5Keytab = p.krb5Keytab;
+        this.wire.sslVerify = p.sslVerify;
+        this.wire.sslRootCert = p.sslRootCert;
+        this.wire.localDataDir = p.localDataDir;
+        this.wire.krb5Principal = p.krb5Principal;
+        this.wire.winSsoHelper = p.winSsoHelper;
+        this.wire.winSsoHelperPath = p.winSsoHelperPath;
+        try {
+            wire.connect(p.host, p.port, p.database, p.user, p.password, p.securityLevel);
+        } catch (Exception e) {
+            throw new SQLException("Connection to " + p.host + ":" + p.port
+                + "/" + p.database + " failed: " + describe(e), e);
+        }
+    }
+
+    /** A human-readable reason for a connect failure, never the string "null".
+     *
+     * Several failures that matter arrive as exceptions with a null message --
+     * EOFException above all, which is what a server drop during authentication
+     * looks like (observed live: connecting without kerberos=true, so the driver
+     * offered an empty password and the appliance closed the socket). Appending
+     * getMessage() directly rendered that as "... failed: null", which tells an
+     * operator nothing and violates the project rule that the actual error must
+     * always be surfaced. Fall back to the exception type, plus a concrete hint
+     * for the drop-during-auth case, so the message always names something the
+     * reader can act on.
+     */
+    private static String describe(Exception e) {
+        String m = e.getMessage();
+        if (m != null && !m.isEmpty()) {
+            return m;
+        }
+        if (e instanceof java.io.EOFException) {
+            return "the server closed the connection during authentication "
+                + "without sending an error frame (EOFException). Common cause: "
+                + "the appliance rejected the offered auth method -- pass "
+                + "kerberos=true for a Kerberos login, or check the user's "
+                + "USEAUTH in _V_USER.";
+        }
+        return e.getClass().getName() + " (no message)";
+    }
+
+    // ---- statements --------------------------------------------------------
+
+    @Override
+    public Statement createStatement() throws SQLException {
+        checkOpen();
+        return new SmartWireStatement(this, wire);
+    }
+
+    @Override public Statement createStatement(int rsType, int rsConcurrency) throws SQLException { return createStatement(); }
+    @Override public Statement createStatement(int rsType, int rsConcurrency, int rsHoldability) throws SQLException { return createStatement(); }
+
+    // ---- lifecycle ---------------------------------------------------------
+
+    @Override
+    public void close() throws SQLException {
+        if (closed) return;
+        closed = true;
+        try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
+    }
+
+    @Override public boolean isClosed() { return closed; }
+
+    @Override
+    public boolean isValid(int timeout) {
+        // Cheap liveness check: run SELECT 1 and confirm we get a row back.
+        if (closed) return false;
+        try (Statement s = createStatement(); ResultSet rs = s.executeQuery("SELECT 1")) {
+            return rs.next();
+        } catch (SQLException e) {
+            return false;
+        }
+    }
+
+    // ---- transaction control (auto-commit; see class doc) ------------------
+
+    @Override public void setAutoCommit(boolean v) { this.autoCommit = v; }
+    @Override public boolean getAutoCommit() { return autoCommit; }
+    @Override public void commit() { /* auto-commit channel: no-op */ }
+    @Override public void rollback() { /* auto-commit channel: no-op */ }
+    @Override public void setTransactionIsolation(int level) { }
+    @Override public int getTransactionIsolation() { return TRANSACTION_READ_COMMITTED; }
+
+    // ---- catalog / metadata ------------------------------------------------
+
+    @Override public String getCatalog() { return database; }
+    @Override public void setCatalog(String catalog) { }
+    @Override public String getSchema() { return null; }
+    @Override public void setSchema(String schema) { }
+    @Override public boolean isReadOnly() { return false; }
+    @Override public void setReadOnly(boolean readOnly) { }
+    @Override public DatabaseMetaData getMetaData() throws SQLException {
+        checkOpen();
+        return new SmartWireDatabaseMetaData(this, wire);
+    }
+    @Override public SQLWarning getWarnings() { return null; }
+    @Override public void clearWarnings() { }
+    @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
+    @Override public void setHoldability(int h) { }
+    @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }
+    @Override public void setTypeMap(Map<String, Class<?>> map) { }
+    @Override public String nativeSQL(String sql) { return sql; }
+    @Override public void setClientInfo(String name, String value) { }
+    @Override public void setClientInfo(Properties properties) { }
+    @Override public String getClientInfo(String name) { return null; }
+    @Override public Properties getClientInfo() { return new Properties(); }
+    @Override public int getNetworkTimeout() { return 0; }
+    @Override public void setNetworkTimeout(Executor executor, int milliseconds) { }
+    @Override public void abort(Executor executor) throws SQLException { close(); }
+
+    @Override public <T> T unwrap(Class<T> iface) throws SQLException {
+        if (iface.isInstance(this)) return iface.cast(this);
+        throw new SQLException("Not a wrapper for " + iface);
+    }
+    @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
+
+    private void checkOpen() throws SQLException {
+        if (closed) throw new SQLException("Connection is closed");
+    }
+    private static SQLFeatureNotSupportedException unsupported(String what) {
+        return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");
+    }
+
+    // ---- prepared statements (client-side injection-safe interpolation) ----
+    @Override public PreparedStatement prepareStatement(String sql) throws SQLException {
+        checkOpen();
+        return new SmartWirePreparedStatement(this, wire, sql);
+    }
+    // Result-set type/concurrency/holdability and generated-key hints are
+    // accepted and ignored (we are forward-only, read-only, auto-commit).
+    @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException { return prepareStatement(sql); }
+    @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException { return prepareStatement(sql); }
+    @Override public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException { return prepareStatement(sql); }
+    @Override public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException { return prepareStatement(sql); }
+    @Override public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException { return prepareStatement(sql); }
+
+    // ---- not-yet-supported surface ----------------------------------------
+    @Override public CallableStatement prepareCall(String sql) throws SQLException { throw unsupported("prepareCall"); }
+    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { throw unsupported("prepareCall"); }
+    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { throw unsupported("prepareCall"); }
+    @Override public Savepoint setSavepoint() throws SQLException { throw unsupported("setSavepoint"); }
+    @Override public Savepoint setSavepoint(String name) throws SQLException { throw unsupported("setSavepoint"); }
+    @Override public void rollback(Savepoint savepoint) throws SQLException { throw unsupported("rollback(savepoint)"); }
+    @Override public void releaseSavepoint(Savepoint savepoint) throws SQLException { throw unsupported("releaseSavepoint"); }
+    @Override public Clob createClob() throws SQLException { throw unsupported("createClob"); }
+    @Override public Blob createBlob() throws SQLException { throw unsupported("createBlob"); }
+    @Override public NClob createNClob() throws SQLException { throw unsupported("createNClob"); }
+    @Override public SQLXML createSQLXML() throws SQLException { throw unsupported("createSQLXML"); }
+    @Override public Array createArrayOf(String typeName, Object[] elements) throws SQLException { throw unsupported("createArrayOf"); }
+    @Override public Struct createStruct(String typeName, Object[] attributes) throws SQLException { throw unsupported("createStruct"); }
+}

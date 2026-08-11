@@ -1,0 +1,35 @@
+# smartwire-c: TLS verification (GH #3) + external-table containment (GH #5)
+#
+# Live run against both appliance generations. Appliance hostnames and addresses
+# are substituted with placeholders; the substitution map is deliberately NOT
+# reproduced here (a transcript may say THAT values were substituted, never WHAT
+# from).
+#
+# Generations: NPS 7.2.1.11 (<appliance-a>) and NPS 11.2.1.10 (<appliance-b>).
+# Date: 2026-07-31
+
+[<appliance-a>] [OK] captured the appliance certificate over an unverified session
+[<appliance-a>] [OK] ssl_verify unset -> connects (default is none)
+[<appliance-a>] [OK] ssl_verify=ca, unpinned -> refused (self-signed, as it must be)
+[<appliance-a>] [OK] ssl_verify=ca + pinned cert -> refused: the APPLIANCE certificate is expired (factory cert, expired 2008). Verification is proven to run; rotate the appliance certificate to use this mode
+[<appliance-a>] [OK] ssl_verify=full -> refused on a stock appliance certificate, as documented
+[<appliance-a>] [OK] ssl_verify=<invalid> -> rejected with a usable message
+[<appliance-a>] [OK] exttab inside local_data_dir -> unloaded normally
+[<appliance-a>] [OK] exttab outside local_data_dir -> refused, nothing written
+[<appliance-a>] [OK] exttab ..-traversal -> refused (canonical paths, not string prefixes)
+[<appliance-b>] [OK] captured the appliance certificate over an unverified session
+[<appliance-b>] [OK] ssl_verify unset -> connects (default is none)
+[<appliance-b>] [OK] ssl_verify=ca, unpinned -> refused (self-signed, as it must be)
+[<appliance-b>] [OK] ssl_verify=ca + pinned cert -> refused: the APPLIANCE certificate is expired (factory cert, expired 2008). Verification is proven to run; rotate the appliance certificate to use this mode
+[<appliance-b>] [OK] ssl_verify=full -> refused on a stock appliance certificate, as documented
+[<appliance-b>] [OK] ssl_verify=<invalid> -> rejected with a usable message
+[<appliance-b>] [OK] exttab inside local_data_dir -> unloaded normally
+[<appliance-b>] [OK] exttab outside local_data_dir -> refused, nothing written
+[<appliance-b>] [OK] exttab ..-traversal -> refused (canonical paths, not string prefixes)
+
+all checks passed
+
+# Chain-building semantics proven offline (expiry is the only remaining obstacle):
+#   $ openssl verify -partial_chain -no_check_time -trusted <pem> <pem>
+#   <pem>: OK
+# Appliance certificate validity: notBefore=Jun 8 2007, notAfter=Jun 7 2008.

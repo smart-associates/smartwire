@@ -1,0 +1,108 @@
+Kerberos on NPS 11.2.1.10 — first-time proof (2026-07-30)
+============================================================
+
+Context: NPS 11.2.1.10 previously had NO Kerberos configuration at all, so
+every prior claim in this repo of "Kerberos unproven on 11.2" was literally
+true. Kerberos was enabled on that appliance for the first time this session
+(keytab + krb5.conf + SET AUTHENTICATION KERBEROS + a USEAUTH=DEFAULT mapped
+user). This transcript records the resulting proof sweep across the client-
+type auth-code matrix and every Kerberos-capable driver, plus a same-day
+regression pass against NPS 7.2.1.11 (already Kerberos-proven, unaffected by
+today's 11.2 changes).
+
+Ticket cache used throughout: KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc
+(explicit on every command -- the host's default KCM cache is unrelated and
+holds stale/expired tickets from other work).
+
+Hosts referred to below as <nps11-fqdn> and <nps72-fqdn> (both Kerberos SPN
+hostnames, sanitised -- see PROTOCOL.md / README.md for the env-var
+convention: SMARTWIRE_TEST_KRB_HOST for the current target).
+Test principal: <krb-test-user> (sanitised; USEAUTH=DEFAULT on both
+appliances, both an undelimited-UPPERCASE form and a "user@REALM" delimited
+form exist server-side per the USERCASE=MATCHDB note in this project's
+CLAUDE.md).
+
+
+1. Auth-code matrix sweep (CLIENT_TYPE 0-15), <nps11-fqdn>
+------------------------------------------------------------
+Method: raw HSV2 negotiation via nzpy's real handshake code path
+(conn_handshake_negotiate + conn_send_handshake_info), CLIENT_TYPE
+overridden per iteration, reading the 'R'+int32 auth code immediately after
+CLIENT_DONE, socket closed before any credential is sent -- same method as
+the pre-existing 7.2-only sweep in PROTOCOL.md.
+
+  0  2(KRB5)      1  2(KRB5)      2  2(KRB5)      3  7(GSS)
+  4  2(KRB5)      5  2(KRB5)      6  2(KRB5)      7  2(KRB5)
+  8  2(KRB5)      9  2(KRB5)     10  2(KRB5)     11  7(GSS)
+ 12  2(KRB5)     13  2(KRB5)     14  2(KRB5)     15  2(KRB5)
+
+Same sweep repeated against <nps72-fqdn> in the same run, identical result
+(0-2,4-10,12-15 => KRB5(2); 3,11 => GSS(7)).
+
+FINDING: NPS 11.2.1.10 reproduces the 7.2.1.11 client-type/auth-code pattern
+exactly, now that a real Kerberos-mapped user exists. The 2026-07-28 "SHA256
+uniformly on NPS 11" reading is retracted -- that was an artifact of testing
+against a non-Kerberos-mapped account on 11.2 before Kerberos was configured
+there at all, not a generational behavior difference.
+
+Practical consequence: drivers announcing CLIENT_TYPE=2 (ODBC) -- including
+C and Rust -- are offered KRB5(2) on 11.2 same as on 7.2; their code-7
+branch is not exercised merely by moving to 11.2. Drivers announcing
+CLIENT_TYPE=3 (JDBC, .NET) are offered GSS(7) on BOTH generations -- see
+JDBC/.NET results below, which is where the code-7 branch actually executes.
+
+
+2. Per-driver Kerberos E2E (no password, ticket cache only, SELECT
+   CURRENT_USER matched against the ticket principal)
+------------------------------------------------------------------------
+
+| driver              | announced CLIENT_TYPE | auth code taken | NPS 11.2.1.10 | NPS 7.2.1.11 |
+|---------------------|------------------------|------------------|----------------|----------------|
+| C (smartwire-c)     | ODBC (2)               | KRB5 (2)         | PASS           | PASS           |
+| Python (nzpy fork)  | python (13)            | KRB5 (2)         | PASS           | PASS           |
+| Python-async        | python (13)            | KRB5 (2)         | PASS           | PASS           |
+| JDBC                | JDBC (3)               | **GSS (7)**      | PASS           | PASS           |
+| .NET                | DOTNET (3)             | **GSS (7)**      | PASS           | PASS           |
+| Rust                | ODBC (2)               | KRB5 (2)         | PASS           | PASS           |
+| Ruby                | ODBC (2)               | KRB5 (2)         | PASS           | PASS           |
+| Julia                | ODBC (2)               | KRB5 (2)         | PASS           | PASS           |
+| PHP (FFI)           | ODBC (2)               | KRB5 (2)         | PASS           | PASS           |
+| Arrow (wrapper)     | python (13, via async) | KRB5 (2)         | PASS (via connect() passthrough + manual query -- fetch_arrow()/fetch_arrow_async() convenience helpers do NOT expose a kerberos kwarg) | same |
+| SQLAlchemy (wrapper)| python (13, via nzpy)  | KRB5 (2)         | PASS (connect_args={"kerberos": True}) | same |
+| Singer tap (wrapper)| python (13, via async) | KRB5 (2)         | PASS (--discover against a live table, real schema returned) | same |
+| Airbyte (wrapper)   | python (13, via async) | KRB5 (2)         | PASS ("check" command, CONNECTION_STATUS SUCCEEDED) | same |
+
+NOT implemented / not attempted, per the explicit "deliberately unsupported"
+list: Go, R, Perl, Elixir. Confirmed these remain undocumented-as-supported;
+no code changes made to them.
+
+.NET note: this driver deliberately does NOT implement legacy KRB5 (code 2)
+-- only GSS (code 7) -- and throws an explicit "not supported" if ever
+offered code 2. Both generations offered it code 7 (CLIENT_TYPE=DOTNET=3
+matches the matrix above), so this was never exercised: no code-2 offer was
+seen on either generation, hence no "not supported" throw to report.
+
+JDBC/.NET code-7 significance: these are the only two drivers in the set
+that announce CLIENT_TYPE 3 or 11, so they are the only ones whose GSS (7)
+branch executes at all. Both completed a real GSS-API exchange (not the
+legacy sendauth path) and returned the correct principal, on BOTH
+generations. The JDBC driver's GSS path had prior live verification
+recorded in its own source comments (WireConnection.java); this session
+newly confirms it against 11.2 specifically, and confirms .NET's GSS path
+end-to-end (identity-verified) on 11.2 for the first time.
+
+C/Rust code-7 branch status: UNCHANGED -- still never executed, on either
+generation, because both announce CLIENT_TYPE=ODBC(2) and the matrix shows
+type 2 always gets KRB5(2), never GSS(7), on both 7.2 and 11.2. Moving to
+11.2 did not change this (see Finding above): the hoped-for "code 7 offered
+more broadly on 11.2" did not happen -- 11.2 matches 7.2 exactly.
+
+
+3. Cleanup
+----------
+No test tables were created against SYSTEM/master catalogs (all probes were
+SELECT CURRENT_USER or catalog reads only) except smartwire-python-async's
+existing live_e2e.py password-auth path, which drops its own aio_e2e_t
+table -- untouched by this session's Kerberos runs. No appliance user
+password/AUTH mode was altered by this session (see CLAUDE.md operator
+notes for the account setup already in place before this run started).

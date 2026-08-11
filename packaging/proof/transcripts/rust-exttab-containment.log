@@ -1,0 +1,15 @@
+# smartwire-rust: external-table path containment (GH #5)
+# Appliance addresses substituted. NPS 7.2.1.11 / 11.2.1.10. 2026-07-31.
+
+[<appliance-a>] [OK] unload inside local_data_dir -> written normally
+[<appliance-a>] [OK] outside local_data_dir -> refused, nothing written
+[<appliance-a>] [OK] sibling sharing the prefix -> refused, nothing written
+[<appliance-a>] [OK] ..-traversal -> refused, nothing written
+[<appliance-a>] [OK] connection still in sync after refusals
+[<appliance-b>] [OK] unload inside local_data_dir -> written normally
+[<appliance-b>] [OK] outside local_data_dir -> refused, nothing written
+[<appliance-b>] [OK] sibling sharing the prefix -> refused, nothing written
+[<appliance-b>] [OK] ..-traversal -> refused, nothing written
+[<appliance-b>] [OK] connection still in sync after refusals
+
+all checks passed

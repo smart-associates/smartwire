@@ -1,0 +1,101 @@
+# smartwire — build shared + static library and the live test harness.
+CC      ?= cc
+CFLAGS  ?= -O2 -Wall -Wextra -fPIC -Iinclude
+
+# Platform switch: Linux build hosts have a system OpenSSL (TLS on); the
+# macOS packaging host has NEITHER an OpenSSL dev header NOR Homebrew
+# authorised to install one, so the macOS leg builds with TLS compiled OUT
+# (-DSMARTWIRE_NO_TLS, the driver's own documented escape hatch — see
+# smartwire.h) and skips -lssl/-lcrypto entirely. This mirrors the Windows
+# msi's existing tls:false position for the same reason (no system OpenSSL).
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+# macOS: emit a universal (arm64 + x86_64) .dylib via two single-arch
+# compiles + `lipo -create`, since neither Apple Silicon nor Intel clang can
+# emit both slices from one invocation reliably across toolchain versions.
+CFLAGS  += -DSMARTWIRE_NO_TLS
+# No -ldl on macOS: dlopen()/dlsym() live in libSystem (linked implicitly),
+# and there is no separate libdl to pass -ldl for (ld would fail to find it).
+LDLIBS   =
+
+all: build/libsmartwire.dylib build/libsmartwire.a
+
+build/smartwire-arm64.o: src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -arch arm64 -c -o $@ src/smartwire.c
+
+build/smartwire-x86_64.o: src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -arch x86_64 -c -o $@ src/smartwire.c
+
+# -install_name pins the path a consumer's binary records for this dylib
+# (dyld resolves LC_LOAD_DYLIB against this ID, NOT against the -L search
+# path used at link time). Without it, clang defaults the ID to the literal
+# build-tree output path, so anything linked against a build/ copy keeps
+# looking for build/libsmartwire-*.dylib even after the .pkg installs the
+# real thing at /usr/local/lib/libsmartwire.dylib -- caught by actually
+# running an installed test program, not by the build succeeding.
+build/libsmartwire-arm64.dylib: build/smartwire-arm64.o
+	$(CC) -dynamiclib -install_name /usr/local/lib/libsmartwire.dylib -arch arm64 -o $@ $< $(LDLIBS)
+
+build/libsmartwire-x86_64.dylib: build/smartwire-x86_64.o
+	$(CC) -dynamiclib -install_name /usr/local/lib/libsmartwire.dylib -arch x86_64 -o $@ $< $(LDLIBS)
+
+# The manifest's pkg payload expects exactly this filename — combine both
+# single-arch dylibs into one universal binary so the same .pkg installs on
+# Apple Silicon and Intel Macs alike.
+build/libsmartwire.dylib: build/libsmartwire-arm64.dylib build/libsmartwire-x86_64.dylib
+	lipo -create -output $@ $^
+
+# Static lib only needs to satisfy the local (arm64) architecture — it isn't
+# part of the .pkg's cross-Mac payload the way the dylib is.
+build/libsmartwire.a: build/smartwire-arm64.o
+	ar rcs $@ $<
+
+else
+# -ldl only: the Kerberos runtime is dlopen()ed at RUNTIME, so there is
+# deliberately no -lgssapi_krb5 here — a build host without Kerberos still
+# produces a working library (password auth unaffected). -ldl ships inside
+# glibc, so it adds no package dependency.
+LDLIBS   = -lssl -lcrypto -ldl
+
+all: build/libsmartwire.so build/libsmartwire.a
+
+build/smartwire.o: src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c -o $@ src/smartwire.c
+
+build/libsmartwire.so: build/smartwire.o
+	$(CC) -shared -o $@ $< $(LDLIBS)
+
+build/libsmartwire.a: build/smartwire.o
+	ar rcs $@ $<
+endif
+
+build/live_e2e: test/live_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_e2e.c build/libsmartwire.a $(LDLIBS)
+
+build/tls_e2e: test/tls_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/tls_e2e.c build/libsmartwire.a $(LDLIBS)
+
+# Unity build (includes src/smartwire.c directly) so it can reach the static
+# nz_report_unexpected_frame() helper and feed it a synthetic ErrorResponse
+# over a socketpair — no appliance needed. Always built -DSMARTWIRE_NO_TLS
+# (set inside the .c itself) since it never opens a real socket to a server.
+build/error_frame_test: test/error_frame_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/error_frame_test.c -ldl
+
+# Kerberos E2E is NOT part of `make test`: it needs a Kerberos-mapped user, a
+# kinit'd ticket and the appliance FQDN, none of which a plain build host has.
+build/krb_e2e: test/krb_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/krb_e2e.c build/libsmartwire.a $(LDLIBS)
+
+test: build/live_e2e build/tls_e2e build/error_frame_test
+	./build/live_e2e && ./build/tls_e2e && ./build/error_frame_test
+
+clean:
+	rm -rf build
+
+.PHONY: all test clean

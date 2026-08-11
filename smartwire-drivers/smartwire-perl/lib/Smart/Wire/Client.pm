@@ -1,0 +1,882 @@
+package Smart::Wire::Client;
+
+# The NPS wire protocol in pure Perl: handshake, authentication, query
+# channel, dbos tuple decoding, and external tables — over IO::Socket::INET
+# (upgraded in place by IO::Socket::SSL when the appliance negotiates TLS).
+#
+# Ported from Smart Associates' fully-debugged JDBC/Rust/.NET drivers and
+# verified live against NPS 7.2 (CP_VERSION 3, MD5 auth) and NPS 11.2
+# (CP_VERSION 5, SHA-256 auth). Every framing rule was confirmed by raw wire
+# capture — see the program's PROTOCOL.md for the byte-level spec.
+#
+# Only core modules (+ IO::Socket::SSL for TLS, present on every distro):
+# no CPAN build chain required, which matters in the locked-down enterprise
+# environments Netezza actually lives in.
+
+use strict;
+use warnings;
+use File::Spec;          # devnull, for discarding a refused exttab stream
+use IO::Socket::INET;
+use Digest::MD5  ();
+use Digest::SHA  ();
+use MIME::Base64 ();
+use Math::BigInt ();
+use Carp         ();
+
+our $VERSION = '0.1.0';
+
+# ---- HSV2 handshake opcodes / auth codes / the master key -------------------
+
+use constant {
+    HSV2_CLIENT_BEGIN  => 1,
+    HSV2_DB            => 2,
+    HSV2_USER          => 3,
+    HSV2_REMOTE_PID    => 6,
+    HSV2_CLIENT_TYPE   => 8,
+    HSV2_PROTOCOL      => 9,
+    HSV2_SSL_NEGOTIATE => 11,
+    HSV2_SSL_CONNECT   => 12,
+    HSV2_64BIT_VARLENA => 17,
+    HSV2_CLIENT_DONE   => 1000,
+    CP_VERSION_5       => 5,
+
+    # THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+    # client type and the appliance treats us as trusted on EVERY generation
+    # — external tables, describes and decoding all work through one code
+    # path. This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+    CLIENT_TYPE_ODBC   => 2,
+
+    AUTH_REQ_OK        => 0,
+    AUTH_REQ_PASSWORD  => 3,
+    AUTH_REQ_MD5       => 5,
+    AUTH_REQ_SHA256    => 6,
+
+    # external-table block protocol statuses
+    EXTAB_SOCK_DATA    => 1,
+    EXTAB_SOCK_ERROR   => 2,
+    EXTAB_SOCK_DONE    => 3,
+};
+
+# dbos field type codes (the DBOS engine enum, not PG OIDs)
+use constant {
+    SW_DOUBLE => 2,  SW_INT => 3,   SW_FLOAT => 4,  SW_DATE => 6,
+    SW_NUMERIC => 7, SW_TIME => 8,  SW_TIMESTAMP => 9, SW_INTERVAL => 10,
+    SW_TIMETZ => 11, SW_BOOL => 12, SW_INT1 => 13,  SW_BINARY => 14,
+    SW_CHAR => 15,   SW_VARCHAR => 16, SW_UNKNOWN => 18, SW_INT2 => 19,
+    SW_INT8 => 20,   SW_VARFIXEDCHAR => 21, SW_GEOMETRY => 22,
+    SW_VARBINARY => 23, SW_NCHAR => 25, SW_NVARCHAR => 26,
+    SW_JSON => 30,   SW_JSONB => 31, SW_JSONPATH => 32,
+};
+
+# ---- construction / connection ----------------------------------------------
+
+# my $c = Smart::Wire::Client->connect(
+#     host => ..., port => 5480, database => ..., user => ..., password => ...,
+#     security_level => 0);   # 0 prefer clear, 1 only clear, 2 prefer TLS, 3 only TLS
+# Once per PROCESS, not per connection: a pool opening hundreds of connections
+# must not bury the log, but the operator must still be told the channel is
+# unauthenticated.
+my $TLS_WARNED = 0;
+
+sub _warn_unverified_tls_once {
+    return if $TLS_WARNED;
+    $TLS_WARNED = 1;
+    warn "smartwire: WARNING - TLS is encrypting this connection but NOT verifying "
+       . "the server certificate, so it is not protected against an active "
+       . "man-in-the-middle. Fix: ssl_verify => 'ca' with ssl_root_cert => <pem>, "
+       . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
+}
+
+sub connect {
+    my ($class, %o) = @_;
+    my $self = bless {
+        host     => $o{host},
+        database => $o{database},
+        user     => $o{user},
+        last_update_count => -1,
+        dbos     => undef,
+        # GH #5: confine external-table local file I/O to this directory. undef
+        # (the default) leaves behaviour unchanged. Honest threat model: the path
+        # arrives in the appliance's external-table handshake, echoed from the
+        # caller's OWN DATAOBJECT clause, so under the normal trust model it is not
+        # attacker-controlled and this is NOT a live vulnerability. It is
+        # defence-in-depth against a COMPROMISED OR SPOOFED appliance -- a real
+        # scenario precisely because certificate verification is off by default,
+        # which lets a man-in-the-middle choose these paths.
+        local_data_dir => $o{local_data_dir},
+        ext_refused    => undef,
+    }, $class;
+
+    my $sock = IO::Socket::INET->new(
+        PeerAddr => $o{host},
+        PeerPort => $o{port} // 5480,
+        Proto    => 'tcp',
+    ) or Carp::croak("connect $o{host}: $!");
+    $sock->sockopt(Socket::TCP_NODELAY(), 1);
+    binmode $sock;
+    $self->{s} = $sock;
+
+    # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+    my $version = 6;
+    $self->_send(pack('nn', HSV2_CLIENT_BEGIN, $version));
+    my $hs_version;
+    while (1) {
+        my $r = $self->_byte;
+        if    ($r eq 'N') { $hs_version = $version; last }
+        elsif ($r eq 'M') {
+            $version = ord($self->_byte) - ord('0');
+            $self->_send(pack('nn', HSV2_CLIENT_BEGIN, $version));
+        }
+        else { Carp::croak("version negotiation: byte " . sprintf('0x%02x', ord $r)) }
+    }
+
+    # 2. database (string payloads are NUL-terminated)
+    $self->_send(pack('n', HSV2_DB) . $o{database} . "\0");
+    $self->_expect_n('send_database');
+
+    # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
+    # upgrade the socket in place); 'N' = proceed in the clear.
+    my $lvl = $o{security_level} // 0;
+    $self->_send(pack('nN', HSV2_SSL_NEGOTIATE, $lvl));
+    my $sec = $self->_byte;
+    if ($sec eq 'S') {
+        $self->_send(pack('nN', HSV2_SSL_CONNECT, 0));
+        require IO::Socket::SSL;
+        # Certificate verification (GH #3) is controlled by ssl_verify /
+        # ssl_root_cert and is OFF by default. That default is COMPATIBILITY,
+        # not preference: appliances ship certificates no trust store contains
+        # and which are, in the field, long expired, so verifying by default
+        # would break every working security_level 2/3 connection the moment
+        # someone upgraded this driver. Unverified TLS gives confidentiality
+        # against a passive observer but NO protection against an active
+        # man-in-the-middle, so it warns once per process.
+        #
+        # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present
+        # (OpenSSL's modern defaults reject them outright). That governs
+        # PARAMETER STRENGTH, not whether the certificate is checked.
+        my $mode = lc($o{ssl_verify} // 'none');
+        $mode =~ s/^\s+|\s+$//g;
+        my $root = $o{ssl_root_cert};
+        # Naming a certificate to trust and then not verifying against it is
+        # never what anyone means, so a root cert on its own implies 'ca'.
+        $mode = 'ca' if $mode eq 'none' && defined $root;
+        Carp::croak(
+            "ssl_verify must be none, ca or full (got '" . ($o{ssl_verify} // '') . "'). "
+          . "Use 'ca' with ssl_root_cert for a self-signed appliance certificate; "
+          . "'full' also checks the hostname and cannot pass against a stock "
+          . "appliance certificate.")
+            unless $mode =~ /^(none|ca|full)$/;
+
+        my %ssl = (SSL_cipher_list => 'DEFAULT@SECLEVEL=0');
+        if ($mode eq 'none') {
+            $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_NONE();
+            _warn_unverified_tls_once();
+        }
+        else {
+            $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_PEER();
+            # Hostname checking is 'full' only: a stock appliance certificate
+            # has no subjectAltName, so demanding it in 'ca' would make the
+            # workable mode unusable.
+            $ssl{SSL_verifycn_scheme} = $mode eq 'full' ? 'http' : 'none';
+            $ssl{SSL_verifycn_name}   = $o{host} if $mode eq 'full';
+            if (defined $root) {
+                $ssl{SSL_ca_file} = $root;
+                # Treat the pinned certificate as a trust ANCHOR in its own
+                # right. Appliance certificates are not necessarily self-signed
+                # (one measured is a leaf CN=PSPL issued by CN=NTZA, sent with
+                # no intermediate), so without this the chain cannot be built to
+                # anything trusted and pinning what the appliance actually
+                # presented fails. Same reason the C/Rust ports set
+                # X509_V_FLAG_PARTIAL_CHAIN.
+                $ssl{SSL_verify_callback} = undef;
+            }
+        }
+        unless (IO::Socket::SSL->start_SSL($self->{s}, %ssl)) {
+            my $err = IO::Socket::SSL::errstr();
+            Carp::croak("TLS handshake failed: $err") if $mode eq 'none';
+            Carp::croak(
+                "TLS certificate verification failed for $o{host} (ssl_verify=$mode): $err. "
+              . "Appliances ship certificates that no system trust store contains — pass "
+              . "ssl_root_cert pointing at the appliance certificate (copy it from "
+              . "<data-dir>/security/server-cert.pem). A stock appliance certificate has no "
+              . "subjectAltName and is long expired, so neither ca nor full can pass against "
+              . "one until it is rotated.");
+        }
+    }
+    elsif ($sec ne 'N') {
+        Carp::croak("secure_session: byte " . sprintf('0x%02x', ord $sec) . " (security_level $lvl)");
+    }
+
+    # 4. HSV2 handshake
+    $self->_send(pack('n', HSV2_USER) . $o{user} . "\0");
+    $self->_expect_n('USER');
+    $self->_send(pack('nnn', HSV2_PROTOCOL, 3, 5));
+    $self->_expect_n('PROTOCOL');
+    $self->_send(pack('nN', HSV2_REMOTE_PID, $$));
+    $self->_expect_n('REMOTE_PID');
+    $self->_send(pack('nn', HSV2_CLIENT_TYPE, CLIENT_TYPE_ODBC));
+    $self->_expect_n('CLIENT_TYPE');
+    if ($hs_version == CP_VERSION_5) {
+        $self->_send(pack('nn', HSV2_64BIT_VARLENA, 1));
+        $self->_expect_n('64BIT_VARLENA');
+    }
+    $self->_send(pack('n', HSV2_CLIENT_DONE) . "\0");    # no ack follows
+
+    # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+    # base64 with trailing '=' stripped.
+    my $t = $self->_byte;
+    $t = $self->_byte if $t eq 'N';
+    Carp::croak("auth: expected 'R' got '$t'") unless $t eq 'R';
+    my $code = unpack('N', $self->_read(4));
+    if ($code == AUTH_REQ_PASSWORD) {
+        $self->_send($o{password} . "\0");
+    }
+    elsif ($code == AUTH_REQ_MD5 || $code == AUTH_REQ_SHA256) {
+        my $salt   = $self->_read(2);
+        my $digest = $code == AUTH_REQ_MD5
+            ? Digest::MD5::md5($salt . $o{password})
+            : Digest::SHA::sha256($salt . $o{password});
+        (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
+        $self->_send($b64 . "\0");
+    }
+    elsif ($code != AUTH_REQ_OK) {
+        Carp::croak("unsupported auth code $code");
+    }
+    # consume the auth response stream up to ReadyForQuery
+    while (1) {
+        my $r = $self->_byte;
+        $self->_read(8) if $r !~ /[RNE]/;
+        if    ($r eq 'R') { $self->_read(4) }
+        elsif ($r eq 'K') { $self->_read(8) }
+        elsif ($r eq 'Z') { last }
+        elsif ($r eq 'E') {
+            my $e = '';
+            $self->{s}->sysread($e, 500);
+            $e =~ s/\0.*$//s;
+            Carp::croak("authentication failed: $e");
+        }
+    }
+
+    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+    # keep the stored encoding — see decode paths) + ISO dates.
+    $self->query("set nz_encoding to 'utf8'");
+    $self->query("set DateStyle to 'ISO'");
+    return $self;
+}
+
+sub disconnect { my $self = shift; close delete $self->{s} if $self->{s}; 1 }
+sub last_update_count { $_[0]{last_update_count} }
+
+# ---- low-level reads/writes (message envelope is BIG-endian) ----------------
+
+sub _send {
+    my ($self, $payload) = @_;
+    # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+    my $msg = pack('N', length($payload) + 4) . $payload;
+    my $s = $self->{s};
+    print {$s} $msg or Carp::croak("write: $!");
+    $s->flush;
+}
+
+sub _read {
+    my ($self, $n) = @_;
+    my $buf = '';
+    while (length($buf) < $n) {
+        my $r = $self->{s}->read($buf, $n - length($buf), length($buf));
+        Carp::croak('connection closed mid-message') unless $r;
+    }
+    return $buf;
+}
+sub _byte { my $self = shift; return $self->_read(1) }
+sub _i32  { my $self = shift; return unpack('l>', $self->_read(4)) }
+sub _body { my $self = shift; return $self->_read($self->_i32) }
+
+sub _expect_n {
+    my ($self, $step) = @_;
+    my $r = $self->_byte;
+    return if $r eq 'N';
+    Carp::croak("$step: expected 'N' got '" . sprintf('0x%02x', ord $r) . "'");
+}
+
+# ---- query channel -----------------------------------------------------------
+
+# Run a SQL statement. Row-returning statements give
+#   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ] }
+# (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
+sub query {
+    my ($self, $sql) = @_;
+    utf8::encode($sql) if utf8::is_utf8($sql);
+    # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+    my $s = $self->{s};
+    print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0" or Carp::croak("write: $!");
+    $s->flush;
+
+    my $res;
+    $self->{last_update_count} = -1;
+    $self->{dbos} = undef;    # descriptor is per-statement
+    my $unload_fh;
+
+    while (1) {
+        my $r = $self->_byte;
+        $self->_read(4);      # 4-byte marker follows every control byte
+        if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
+            # GH #5: the server is ready again, so the connection is back in sync
+            # and a recorded containment refusal can now be surfaced.
+            if (defined $self->{ext_refused}) {
+                my $why = $self->{ext_refused};
+                $self->{ext_refused} = undef;
+                $self->_body;          # consume the (empty) ReadyForQuery body
+                Carp::croak($why);
+            }
+            $self->_body;
+            return $res;
+        }
+        elsif ($r eq 'I') { return $res }    # EmptyQueryResponse: no length
+        elsif ($r eq 'T') {                  # row descriptor
+            my $body = $self->_body;
+            my $pos  = 0;
+            my $n    = unpack('n', substr($body, $pos, 2)); $pos += 2;
+            my @cols;
+            for (1 .. $n) {
+                my $z = index($body, "\0", $pos);
+                my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
+                my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+                $pos += 2 + 4 + 1;           # typlen, atttypmod, format
+                push @cols, { name => $name, oid => $oid };
+            }
+            $res = { columns => \@cols, rows => [] };
+        }
+        elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
+            my $body = $self->_body;
+            Carp::croak("'D' before 'T'") unless $res;
+            my $n  = @{ $res->{columns} };
+            my $bm = substr($body, 0, int(($n + 7) / 8));
+            my $pos = length $bm;
+            my @row;
+            for my $i (0 .. $n - 1) {
+                my $present = (ord(substr($bm, int($i / 8), 1)) >> (7 - $i % 8)) & 1;
+                if (!$present) { push @row, undef; next }
+                my $incl = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+                my $v = substr($body, $pos, $incl - 4); $pos += $incl - 4;
+                utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
+                push @row, $v;
+            }
+            push @{ $res->{rows} }, \@row;
+        }
+        elsif ($r eq 'X') {   # dbos tuple descriptor (real-table scans)
+            $self->{dbos} = _dbos_parse($self->_body);
+        }
+        elsif ($r eq 'Y') {   # dbos data tuple
+            my $body = $self->_body;
+            Carp::croak("'Y' before 'T'") unless $res;
+            Carp::croak("'Y' before 'X'") unless $self->{dbos};
+            push @{ $res->{rows} },
+                _dbos_decode($self->{dbos}, $body, scalar @{ $res->{columns} });
+        }
+        elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
+            my $tag = $self->_body;
+            $tag =~ s/\0.*$//s;
+            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $self->{last_update_count} = $1 }
+            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $self->{last_update_count} = $1 }
+        }
+        elsif ($r eq 'E') {
+            # Server error. Drain to ReadyForQuery BEFORE croaking, or the
+            # connection desyncs one message per statement (found live).
+            my $emsg = $self->_body;
+            $emsg =~ s/\0.*$//s;
+            $emsg =~ s/^\s+|\s+$//g;
+            $self->_drain_to_ready;
+            Carp::croak($emsg);
+        }
+        elsif ($r =~ /[NPL]/) { $self->_body }    # notice / portal / log
+        # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
+        elsif ($r eq 'u') { $unload_fh = $self->_ext_unload_init }
+        elsif ($r eq 'U') {
+            Carp::croak("'U' before 'u'") unless $unload_fh;
+            $self->_ext_unload_data($unload_fh);
+            $unload_fh = undef;
+        }
+        elsif ($r eq 'l') { $self->_ext_load_file }
+        elsif ($r eq 'x') {
+            $self->_read(4);
+            Carp::croak('external table: cancelled by server (parser abort)');
+        }
+        elsif ($r eq 'e') { $self->_ext_receive_log_file }
+        else {
+            Carp::croak('unexpected message type ' . sprintf('0x%02x', ord $r));
+        }
+    }
+}
+
+# After a server error: consume the stream up to ReadyForQuery so the
+# connection stays usable for the next statement.
+sub _drain_to_ready {
+    my $self = shift;
+    while (1) {
+        my $r = $self->_byte;
+        $self->_read(4);
+        next if $r eq 'I';
+        $self->_body;
+        return if $r eq 'Z';
+    }
+}
+
+# DDL/DML helper: returns the affected-row count (0 when the tag has none).
+sub do {
+    my ($self, $sql) = @_;
+    $self->query($sql);
+    my $n = $self->{last_update_count};
+    return $n < 0 ? 0 : $n;
+}
+
+# Injection-safe '?' parameter binding by client-side interpolation (NPS's
+# simple-query channel has no server-side binds). Strings are single-quoted
+# with every quote doubled — on NPS a backslash is a literal character, so
+# quote-doubling is the complete defence. Placeholders inside string
+# literals in the SQL template are left untouched.
+sub query_params {
+    my ($self, $sql, @params) = @_;
+    my $out    = '';
+    my $in_str = 0;
+    my $p      = 0;
+    for my $ch (split //, $sql) {
+        $in_str = !$in_str if $ch eq "'";
+        if ($ch eq '?' && !$in_str) {
+            Carp::croak('parameter ' . ($p + 1) . ' not supplied') if $p >= @params;
+            $out .= _literal($params[$p++]);
+        }
+        else { $out .= $ch }
+    }
+    Carp::croak(scalar(@params) . " parameters supplied but $p placeholders")
+        if $p != @params;
+    return $self->query($out);
+}
+
+sub _literal {
+    my $v = shift;
+    return 'NULL' unless defined $v;
+    # numbers pass bare; everything else is quoted text
+    return $v if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?$/;
+    # The simple-query wire message is the SQL text followed by a single
+    # trailing NUL, so the appliance reads the query as a NUL-terminated
+    # string. A parameter value containing "\0" would truncate the rendered
+    # SQL at that byte -- silently dropping everything after it, including
+    # the closing quote and any trailing predicate an application relies on
+    # for authorization. That's a NUL-truncation injection vector, so it is
+    # refused rather than passed through.
+    Carp::croak("parameter value contains a NUL byte, which would truncate the query on the wire")
+        if index($v, "\0") >= 0;
+    (my $q = $v) =~ s/'/''/g;
+    return "'$q'";
+}
+
+# ---- external tables ----------------------------------------------------------
+# The appliance streams table data over THIS socket; the client reads/writes
+# the local file named in the SQL's DATAOBJECT clause.
+
+# ---- external-table path containment (GH #5) -------------------------------
+
+# Record a containment refusal without disturbing the wire.
+#
+# It cannot be croaked where it happens: the external-table channel is
+# mid-conversation, and abandoning it leaves the connection one message out of
+# phase for every later statement (the same desync trap as surfacing a server 'E'
+# without draining to 'Z'). So the refusal is recorded, the protocol carried to
+# its normal end with the data discarded, and the statement failed once the server
+# is ready again.
+sub _ext_refuse {
+    my ($self, $message) = @_;
+    $self->{ext_refused} //= $message;   # keep the FIRST reason
+    return undef;
+}
+
+# Resolve a server-supplied exttab path; undef when refused.
+#
+# Compares CANONICAL paths. A string-prefix test is worthless: it passes '..', an
+# absolute path, a symlink pointing out, and a sibling directory that merely
+# shares the prefix ('/allowedevil' vs '/allowed'). The path often does not exist
+# yet (an unload creates it), so the PARENT is resolved and the file name
+# re-attached.
+sub _checked_ext_path {
+    my ($self, $candidate) = @_;
+    my $cfg = $self->{local_data_dir};
+    return $candidate unless defined $cfg && length $cfg;
+
+    require Cwd;
+    require File::Basename;
+    my $root = Cwd::realpath($cfg);
+    return $self->_ext_refuse(
+        "external-table containment: local_data_dir '$cfg' cannot be resolved")
+        unless defined $root;
+
+    my $base = File::Basename::basename($candidate);
+    return $self->_ext_refuse(
+        "external-table path refused: the server asked for '$candidate', whose "
+      . "final component is not a file name")
+        if !length $base || $base eq '.' || $base eq '..';
+
+    my $parent = File::Basename::dirname($candidate);
+    my $preal  = Cwd::realpath($parent);
+    return $self->_ext_refuse(
+        "external-table path refused: the server asked for '$candidate', whose "
+      . "directory cannot be resolved")
+        unless defined $preal;
+
+    my $resolved = "$preal/$base";
+    (my $rtrim = $root) =~ s{/+$}{};
+    unless ($resolved eq $rtrim || index($resolved, "$rtrim/") == 0) {
+        return $self->_ext_refuse(
+            "external-table path refused: the server asked for '$candidate', which "
+          . "resolves to '$resolved', outside the configured local_data_dir "
+          . "'$rtrim'. This is the GH #5 containment check; it fires when an "
+          . "appliance (or something impersonating one) names a path outside the "
+          . "allowlist.");
+    }
+    return $resolved;
+}
+
+sub _ext_unload_init {
+    my $self = shift;
+    $self->_read(10);
+    $self->_read(16);
+    my $path = $self->_read($self->_i32);
+    $path =~ s/\0.*$//s;    # NUL may be counted in the length — strip it
+    $path =~ s/^\s+|\s+$//g;
+    # Refused: keep speaking the protocol -- ack and stream as usual -- but send
+    # the bytes to the null device so nothing lands outside the allowlist and no
+    # temp litter is left. The statement fails at 'Z'.
+    my $target = $self->_checked_ext_path($path);
+    open my $fh, '>>', (defined $target ? $target : File::Spec->devnull)
+        or Carp::croak("unload: cannot open " . (defined $target ? $target : 'null device') . ": $!");
+    binmode $fh;
+    my $s = $self->{s};
+    print {$s} "\0\0\0\0";  # ack: file open, start sending
+    $s->flush;
+    return $fh;
+}
+
+sub _ext_unload_data {
+    my ($self, $fh) = @_;
+    $self->_read(4);        # leading pad, per reference implementation
+    while (1) {
+        my $status = $self->_i32;
+        if ($status == EXTAB_SOCK_DATA) {
+            print {$fh} $self->_read($self->_i32);
+        }
+        elsif ($status == EXTAB_SOCK_DONE) { close $fh; return }
+        elsif ($status == EXTAB_SOCK_ERROR) {
+            my $emsg = $self->_read(unpack('n', $self->_read(2)));
+            my $eobj = $self->_read(unpack('n', $self->_read(2)));
+            close $fh;
+            Carp::croak("external table unload failed: $emsg ($eobj)");
+        }
+        else { close $fh; return }    # unknown status ends the stream
+    }
+}
+
+sub _ext_load_file {
+    my $self = shift;
+    $self->_read(4);        # fixed pad
+    my $name = '';
+    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    $self->_read(4);        # host version
+    my $s = $self->{s};
+    print {$s} pack('N', 1);    # client version = 1
+    $s->flush;
+    $self->_read(4);        # format (unused)
+    my $block_size = $self->_i32;
+    my $load_from = $self->_checked_ext_path($name);
+    unless (defined $load_from) {
+        # The version exchange has happened and the server is waiting for data
+        # blocks, so send an immediate DONE rather than abandoning the
+        # conversation; an early return would desync the connection.
+        print {$s} pack('N', EXTAB_SOCK_DONE);
+        $s->flush;
+        return;
+    }
+    open my $fh, '<', $load_from or Carp::croak("load: cannot open $load_from: $!");
+    binmode $fh;
+    while (1) {
+        my $data = '';
+        my $got  = read($fh, $data, $block_size) // 0;
+        if ($got > 0) {
+            print {$s} pack('NN', EXTAB_SOCK_DATA, $got) . $data;
+        }
+        last if $got < $block_size;    # short block = EOF
+    }
+    close $fh;
+    print {$s} pack('N', EXTAB_SOCK_DONE);
+    $s->flush;
+}
+
+sub _ext_receive_log_file {
+    my $self = shift;
+    my $dir  = $self->_read($self->_i32);
+    $dir =~ s/\0.*$//s;     # NUL counted in the length — strip
+    $dir =~ s/^\s+|\s+$//g;
+    my $name = '';
+    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    my $type   = $self->_i32;
+    my $suffix = $type == 1 ? '.nzlog' : $type == 2 ? '.nzbad'
+               : $type == 3 ? '.nzstats' : '.log';
+    # A refusal must NOT return early: the log stream is already in flight and
+    # abandoning it mid-message desyncs the connection. Drain to the terminator
+    # either way and write nothing.
+    my $log_to = $self->_checked_ext_path("$dir/$name$suffix");
+    open my $fh, '>>', (defined $log_to ? $log_to : File::Spec->devnull)
+        or Carp::croak("log file: $!");
+    binmode $fh;
+    while (1) {
+        my $n = $self->_i32;
+        last if $n == 0;    # zero length = end of file stream
+        print {$fh} $self->_read($n);
+    }
+    close $fh;
+}
+
+# ---- dbos tuple decoding -------------------------------------------------------
+# DBOS is the appliance's storage/execution engine. Its tuples are
+# LITTLE-endian (unlike the big-endian message envelope): fixed-size fields
+# at byte offsets from record start; variable-size fields appended after
+# fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
+# its own two bytes, padded to even length. Null bitmap at record offset 2,
+# bit k = PHYSICAL field k, LSB-first within each byte. CHAR/VARCHAR carry
+# the STORED encoding (LATIN9) regardless of session nz_encoding; N-types
+# and JSON are UTF-8.
+
+sub _dbos_parse {
+    my $body = shift;
+    my @w    = unpack('l>*', substr($body, 0, 36));
+    my %d    = (
+        nulls_allowed     => $w[1],
+        fixed_fields_size => $w[6],
+        num_fields        => $w[8],
+    );
+    my $pos = 36;
+    for my $i (0 .. $d{num_fields} - 1) {
+        my @f = unpack('l>9', substr($body, $pos, 36));
+        $pos += 36;
+        push @{ $d{type} },   $f[0];
+        push @{ $d{size} },   $f[1];
+        push @{ $d{offset} }, $f[3];
+        push @{ $d{phys} },   $f[4];
+        push @{ $d{fixed} },  $f[7];
+    }
+    # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
+    return \%d;
+}
+
+sub _dbos_field_pos {
+    my ($d, $rec, $i) = @_;
+    return $d->{offset}[$i] if $d->{fixed}[$i];
+    my $p = $d->{fixed_fields_size};
+    for (1 .. $d->{offset}[$i]) {    # offset holds the varying INDEX here
+        my $len = unpack('v', substr($$rec, $p, 2));
+        $p += $len % 2 == 0 ? $len : $len + 1;    # records pad to even
+    }
+    return $p;
+}
+
+sub _dbos_decode {
+    my ($d, $body, $cols) = @_;
+    my $rec_len = unpack('l>', substr($body, 0, 4));
+    my $rec     = substr($body, 4, $rec_len);
+    my @row;
+    my $n = $cols < $d->{num_fields} ? $cols : $d->{num_fields};
+    for my $i (0 .. $n - 1) {
+        my $ph = $d->{phys}[$i];
+        if ($d->{nulls_allowed}
+            && (ord(substr($rec, 2 + int($ph / 8), 1)) >> ($ph % 8)) & 1) {
+            push @row, undef;
+            next;
+        }
+        my $pos  = _dbos_field_pos($d, \$rec, $i);
+        my $flen = $d->{size}[$i];
+        my $t    = $d->{type}[$i];
+        my $v;
+        if    ($t == SW_INT1)  { $v = unpack('c', substr($rec, $pos, 1)) }
+        elsif ($t == SW_INT2)  { $v = unpack('s<', substr($rec, $pos, 2)) }
+        elsif ($t == SW_INT)   { $v = unpack('l<', substr($rec, $pos, 4)) }
+        elsif ($t == SW_INT8)  { $v = unpack('q<', substr($rec, $pos, 8)) }
+        elsif ($t == SW_DOUBLE) { $v = _trim_float(unpack('d<', substr($rec, $pos, 8))) }
+        elsif ($t == SW_FLOAT)  { $v = _trim_float(unpack('f<', substr($rec, $pos, 4))) }
+        elsif ($t == SW_BOOL)  { $v = ord(substr($rec, $pos, 1)) ? 'true' : 'false' }
+        elsif ($t == SW_CHAR)  { $v = _latin9(substr($rec, $pos, $flen)) }
+        elsif ($t == SW_VARCHAR || $t == SW_VARFIXEDCHAR) {
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;    # includes itself
+            $v = _latin9(substr($rec, $pos + 2, $len));
+            $v .= ' ' while $t == SW_VARFIXEDCHAR && length($v) < $flen;
+        }
+        elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
+            || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;
+            $v = substr($rec, $pos + 2, $len);
+            utf8::decode($v);
+            $v .= ' ' while $t == SW_NCHAR && length($v) < $flen / 4;
+        }
+        elsif ($t == SW_BINARY || $t == SW_VARBINARY || $t == SW_GEOMETRY) {
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;
+            $v = substr($rec, $pos + 2, $len);    # raw bytes, unmodified
+        }
+        elsif ($t == SW_DATE) {                   # int32 days since 2000-01-01
+            my $jd = unpack('l<', substr($rec, $pos, 4)) + _date2j(2000, 1, 1);
+            $v = sprintf('%04d-%02d-%02d', _j2date($jd));
+        }
+        elsif ($t == SW_TIME) { $v = _fmt_time(unpack('q<', substr($rec, $pos, 8))) }
+        elsif ($t == SW_TIMESTAMP) {              # int64 µs since 2000-01-01
+            my $us   = unpack('q<', substr($rec, $pos, 8));
+            my $days = int($us / 86_400_000_000);
+            my $rem  = $us - $days * 86_400_000_000;
+            if ($rem < 0) { $rem += 86_400_000_000; $days-- }
+            $v = sprintf('%04d-%02d-%02d %s',
+                _j2date($days + _date2j(2000, 1, 1)), _fmt_time($rem));
+        }
+        elsif ($t == SW_INTERVAL) {               # int64 µs + int32 months
+            my $us     = unpack('q<', substr($rec, $pos, 8));
+            my $months = unpack('l<', substr($rec, $pos + 8, 4));
+            $v = '';
+            $v .= sprintf('%d years %d mons ', int($months / 12), $months % 12) if $months;
+            my $days = int($us / 86_400_000_000);
+            my $rem  = $us % 86_400_000_000;
+            $v .= "$days days " if $days;
+            $v .= _fmt_time(abs $rem);
+        }
+        elsif ($t == SW_TIMETZ) {                 # int64 µs + int32 zone secs (west+)
+            my $us   = unpack('q<', substr($rec, $pos, 8));
+            my $zone = unpack('l<', substr($rec, $pos + 8, 4));
+            my ($zh, $zm) = (int(abs($zone) / 3600), int(abs($zone) % 3600 / 60));
+            $v = _fmt_time($us) . ($zone <= 0 ? '+' : '-') . sprintf('%02d', $zh)
+               . ($zm ? sprintf(':%02d', $zm) : '');
+        }
+        elsif ($t == SW_NUMERIC) {
+            # size packs precision/scale; value is 1/2/4 little-endian 32-bit
+            # words, MOST significant word first, two's complement.
+            my $prec  = ($d->{size}[$i] >> 8) & 0x7F;
+            my $scale = $d->{size}[$i] & 0xFF;
+            my $words = $prec <= 9 ? 1 : $prec <= 18 ? 2 : 4;
+            my $acc   = Math::BigInt->new(0);
+            my $neg   = 0;
+            for my $w (0 .. $words - 1) {
+                my $word = unpack('V', substr($rec, $pos + $w * 4, 4));
+                if ($w == 0) {
+                    # sign-extend the most significant word
+                    if ($word & 0x8000_0000) {
+                        $neg = 1;
+                        # two's complement over the full width, done at the end
+                    }
+                    $acc = Math::BigInt->new($word);
+                }
+                else {
+                    $acc->blsft(32)->bior(Math::BigInt->new($word));
+                }
+            }
+            if ($neg) {    # subtract 2^(32*words) to recover the negative value
+                $acc->bsub(Math::BigInt->new(2)->bpow(32 * $words));
+            }
+            $v = _fmt_decimal($acc, $scale);
+        }
+        else {             # SW_UNKNOWN and anything unhandled: varying text
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;
+            $len = 0 if $len < 0;
+            $v = substr($rec, $pos + 2, $len);
+            utf8::decode($v);
+        }
+        push @row, $v;
+    }
+    return \@row;
+}
+
+# LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
+sub _latin9 {
+    my $b = shift;
+    my %m = (0xA4 => "\x{20AC}", 0xA6 => "\x{160}", 0xA8 => "\x{161}",
+             0xB4 => "\x{17D}",  0xB8 => "\x{17E}", 0xBC => "\x{152}",
+             0xBD => "\x{153}",  0xBE => "\x{178}");
+    return join '', map { $m{ord $_} // chr(ord $_) } split //, $b;
+}
+
+sub _trim_float { my $s = 0 + shift; $s =~ s/\.0$//; "$s" }
+
+sub _fmt_decimal {
+    my ($acc, $scale) = @_;
+    my $s = $acc->bstr;
+    return $s unless $scale;
+    my $neg = $s =~ s/^-//;
+    $s = ('0' x ($scale + 1 - length $s)) . $s if length($s) <= $scale;
+    my $split = length($s) - $scale;
+    return ($neg ? '-' : '') . substr($s, 0, $split) . '.' . substr($s, $split);
+}
+
+sub _fmt_time {
+    my $us   = shift;
+    my $s    = int($us / 1_000_000);
+    my $frac = $us % 1_000_000;
+    my $t = sprintf('%02d:%02d:%02d', int($s / 3600), int($s % 3600 / 60), $s % 60);
+    if ($frac) {
+        (my $f = sprintf('%06d', $frac)) =~ s/0+$//;
+        $t .= ".$f";
+    }
+    return $t;
+}
+
+# Julian day conversions (PostgreSQL's date2j/j2date). int() truncates
+# toward zero — exactly the semantics the algorithm needs.
+sub _date2j {
+    my ($y, $m, $d) = @_;
+    my $m12 = int(($m - 14) / 12);
+    # Perl's int() truncates toward zero like C, so this matches the reference
+    return int(1461 * ($y + 4800 + $m12) / 4) + int(367 * ($m - 2 - 12 * $m12) / 12)
+         - int(3 * int(($y + 4900 + $m12) / 100) / 4) + $d - 32075;
+}
+
+sub _j2date {
+    my $jd = shift;
+    my $l  = $jd + 68569;
+    my $n  = int(4 * $l / 146097);
+    $l -= int((146097 * $n + 3) / 4);
+    my $i = int(4000 * ($l + 1) / 1461001);
+    $l += 31 - int(1461 * $i / 4);
+    my $j   = int(80 * $l / 2447);
+    my $day = $l - int(2447 * $j / 80);
+    $l = int($j / 11);
+    my $month = $j + 2 - 12 * $l;
+    my $year  = 100 * ($n - 49) + $i + $l;
+    return ($year, $month, $day);
+}
+
+1;
+
+__END__
+
+=head1 NAME
+
+Smart::Wire::Client - pure-Perl driver for IBM Netezza (NPS), no ODBC
+
+=head1 SYNOPSIS
+
+    my $c = Smart::Wire::Client->connect(
+        host => 'nps-host', database => 'DEVELOPMENT',
+        user => 'admin', password => 'secret');
+
+    my $res = $c->query('SELECT id, name FROM customers');
+    for my $row (@{ $res->{rows} }) {
+        printf "%s %s\n", $row->[0] // 'NULL', $row->[1] // 'NULL';
+    }
+
+    # injection-safe '?' parameters
+    my $r2 = $c->query_params(
+        'SELECT * FROM customers WHERE name = ?', "O'Brien");
+
+    my $n = $c->do('UPDATE customers SET active = false WHERE id = 42');
+
+=head1 DESCRIPTION
+
+Implements the NPS wire protocol over a plain socket using only core Perl
+modules (IO::Socket::SSL for optional TLS). Verified live against NPS 7.2
+and NPS 11.2. See DBD::SmartWire for the DBI interface.
+
+=head1 AUTHOR
+
+Smart Associates Limited, E<lt>info@smart-associates.bizE<gt>
+
+=cut

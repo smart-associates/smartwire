@@ -1,0 +1,1079 @@
+# SmartWire.jl — Smart Associates pure-Julia driver for IBM Netezza (NPS).
+#
+# Implements the NPS wire protocol over a stdlib TCPSocket using ONLY what
+# ships with Julia — no registry packages, no ODBC, no build step. SHA-256
+# and Base64 come from the standard library; MD5 (which Julia's SHA stdlib
+# does not provide) is implemented below, self-tested against the RFC 1321
+# vectors. TLS is a direct `ccall` into the system libssl (present on every
+# mainstream Linux) — no MbedTLS.jl/OpenSSL.jl needed, which matters because
+# the enterprise networks Netezza lives in often cannot reach the Julia
+# package registry at all.
+#
+# Ported from Smart Associates' fully-debugged JDBC/Rust/.NET/Perl/Ruby/
+# Elixir/R drivers and verified live against NPS 7.2 (CP_VERSION 3, MD5
+# auth) and NPS 11.2 (CP_VERSION 5, SHA-256 auth). Every framing rule was
+# confirmed by raw wire capture — see the program's PROTOCOL.md.
+#
+#     using .SmartWire
+#     conn = SmartWire.connect(host="nps-host", database="DEVELOPMENT",
+#                            user="admin", password="secret")
+#     res = SmartWire.query(conn, "SELECT id, name FROM customers")
+#     # res.columns :: Vector{(name,oid)}; res.rows :: Vector{Vector{Union{String,Missing}}}
+#     SmartWire.query_params(conn, "SELECT * FROM t WHERE name = ?", ["O'Brien"])
+#     n = SmartWire.execute(conn, "UPDATE t SET active = false")
+#     SmartWire.close(conn)
+
+module SmartWire
+
+using Sockets
+using SHA: sha256
+using Base64: base64encode
+
+include("Kerberos.jl")
+using .Kerberos: KerberosError, KerberosUnavailable
+
+# ---- HSV2 handshake opcodes / auth codes / the master key -------------------
+
+const HSV2_CLIENT_BEGIN  = 0x0001
+const HSV2_DB            = 0x0002
+const HSV2_USER          = 0x0003
+const HSV2_REMOTE_PID    = 0x0006
+const HSV2_CLIENT_TYPE   = 0x0008
+const HSV2_PROTOCOL      = 0x0009
+const HSV2_SSL_NEGOTIATE = 0x000B
+const HSV2_SSL_CONNECT   = 0x000C
+const HSV2_64BIT_VARLENA = 0x0011
+const HSV2_CLIENT_DONE   = 0x03E8
+const CP_VERSION_5       = 5
+
+# THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+# client type and the appliance treats us as trusted on EVERY generation —
+# external tables, describes and decoding all work through one code path.
+# This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+const CLIENT_TYPE_ODBC = 0x0002
+
+const AUTH_OK = 0; const AUTH_PASSWORD = 3; const AUTH_MD5 = 5; const AUTH_SHA256 = 6
+# Kerberos: code 2 is the legacy krb5_sendauth exchange (the path THIS
+# driver actually takes — it announces CLIENT_TYPE_ODBC, same as the C
+# reference driver, and the live matrix puts ODBC on code 2); code 7 is
+# the PostgreSQL-style GSS-API exchange, implemented for completeness in
+# case a differently configured appliance offers it instead. See
+# Kerberos.jl and kerberos_sendauth!/kerberos_gss! below.
+const AUTH_KRB5 = 2; const AUTH_GSS = 7; const AUTH_GSS_CONTINUE = 8
+
+# external-table block protocol statuses
+const EXTAB_DATA = 1; const EXTAB_ERROR = 2; const EXTAB_DONE = 3
+
+# dbos field type codes (the DBOS engine enum, not PG OIDs)
+const T_DOUBLE=2;  const T_INT=3;    const T_FLOAT=4;  const T_DATE=6
+const T_NUMERIC=7; const T_TIME=8;   const T_TIMESTAMP=9; const T_INTERVAL=10
+const T_TIMETZ=11; const T_BOOL=12;  const T_INT1=13;  const T_BINARY=14
+const T_CHAR=15;   const T_VARCHAR=16; const T_UNKNOWN=18; const T_INT2=19
+const T_INT8=20;   const T_VARFIXEDCHAR=21; const T_GEOMETRY=22
+const T_VARBINARY=23; const T_NCHAR=25; const T_NVARCHAR=26
+const T_JSON=30;   const T_JSONB=31; const T_JSONPATH=32
+
+"The server's error text (or a clear client-side message), verbatim."
+struct SmartWireError <: Exception
+    msg::String
+end
+Base.showerror(io::IO, e::SmartWireError) = print(io, "SmartWireError: ", e.msg)
+
+"A decoded result set. Values are Strings; `missing` = SQL NULL."
+struct Result
+    columns::Vector{Tuple{String,Int32}}   # (name, PG-style type OID)
+    rows::Vector{Vector{Union{String,Missing}}}
+    update_count::Int                      # from the command tag; -1 if none
+end
+
+mutable struct Connection
+    sock::TCPSocket
+    tls::Ptr{Cvoid}      # OpenSSL SSL* when upgraded, C_NULL otherwise
+    tls_ctx::Ptr{Cvoid}
+    host::String
+    database::String
+    user::String
+    # GH #5: confine external-table local file I/O to this directory. `nothing`
+    # (the default) leaves behaviour unchanged. Honest threat model: the path
+    # arrives in the appliance's external-table handshake, echoed from the
+    # caller's OWN DATAOBJECT clause, so under the normal trust model it is not
+    # attacker-controlled and this is NOT a live vulnerability. It is
+    # defence-in-depth against a COMPROMISED OR SPOOFED appliance -- a real
+    # scenario precisely because certificate verification is off by default,
+    # which lets a man-in-the-middle choose these paths.
+    local_data_dir::Union{String,Nothing}
+    # A refusal recorded mid-statement; surfaced at 'Z'. See ext_refuse!.
+    ext_refused::Union{String,Nothing}
+end
+
+# ---- transport (message envelope is BIG-endian) ------------------------------
+
+function raw_write(c::Connection, data::Vector{UInt8})
+    if c.tls == C_NULL
+        write(c.sock, data); flush(c.sock)
+    else
+        # all post-upgrade I/O goes through OpenSSL on the raw fd
+        n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
+                                      length(data)::Cint)::Cint
+        n == length(data) || throw(SmartWireError("SSL_write failed"))
+    end
+end
+
+function read_n(c::Connection, n::Integer)::Vector{UInt8}
+    n == 0 && return UInt8[]
+    if c.tls == C_NULL
+        buf = read(c.sock, n)
+        length(buf) == n || throw(SmartWireError("connection closed mid-message"))
+        return buf
+    end
+    buf = Vector{UInt8}(undef, n); got = 0
+    while got < n
+        r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid},
+                                     (pointer(buf) + got)::Ptr{UInt8},
+                                     (n - got)::Cint)::Cint
+        r > 0 || throw(SmartWireError("SSL_read failed"))
+        got += r
+    end
+    buf
+end
+
+read_byte(c::Connection) = read_n(c, 1)[1]
+read_i32(c::Connection) = ntoh(reinterpret(Int32, read_n(c, 4))[1])
+read_body(c::Connection) = read_n(c, read_i32(c))
+
+pack_i16(v) = UInt8[(v >> 8) & 0xFF, v & 0xFF]
+pack_i32(v) = UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
+
+"wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes"
+send_msg(c::Connection, payload::Vector{UInt8}) =
+    raw_write(c, vcat(pack_i32(length(payload) + 4), payload))
+
+"""
+A handshake/auth step that expects a specific frame and gets 'E' instead is
+being handed the server's own explanation of why — read the ErrorResponse
+body and surface it, instead of reporting only the frame letter. Live case:
+GSS auth against a user pinned to AUTH LOCAL surfaced only "expected 'R'
+continuation, got 0x45", hiding the appliance's own message and costing
+four rounds of guessing before the real cause (visible in that discarded
+text) was found by hand. Reused at every handshake/auth "unexpected frame"
+site below.
+"""
+read_error_body(c::Connection) = strip(split(String(read_body(c)), '\0')[1])
+
+function expect_n(c::Connection, step::String)
+    r = read_byte(c)
+    if r == UInt8('E')
+        throw(SmartWireError("$step: authentication failed: $(read_error_body(c)) (frame 'E')"))
+    end
+    r == UInt8('N') || throw(SmartWireError("$step: expected 'N' got 0x$(string(r, base=16))"))
+end
+
+# ---- Kerberos -----------------------------------------------------------------
+# ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange below, each int32
+# length counts ONLY the bytes that follow it. Every other message on this
+# socket (send_msg, and the GSS token framing in kerberos_gss!) uses a
+# length that INCLUDES its own four bytes. Confusing the two corrupts
+# every length in the sendauth exchange and hangs the server waiting for
+# bytes that never arrive — kept as two separate tiny helpers rather than
+# one "clever" shared one so that mistake can't happen by accident.
+
+write_lp(c::Connection, payload::Vector{UInt8}) =
+    raw_write(c, vcat(pack_i32(length(payload)), payload))
+
+function read_lp(c::Connection)::Vector{UInt8}
+    n = read_i32(c)
+    n == 0 ? UInt8[] : read_n(c, n)
+end
+
+"""
+AUTH_KRB5 (code 2) — the legacy krb5_sendauth exchange this driver
+actually takes. Idiomatic port of smartwire.c's krb_auth_sendauth,
+byte-for-byte identical on the wire; see that function's comments for the
+full narrative. Everything Kerberos-side that can fail happens before the
+first byte goes out, so a failure here never leaves a half-written token
+on the wire.
+"""
+function kerberos_sendauth!(c::Connection)
+    ctx = Kerberos.Context(c.host)
+    try
+        token, _complete = Kerberos.step(ctx, UInt8[])
+        ap_req = Kerberos.strip_gss(token)
+
+        # Two SEPARATE length-prefixed fields, not one blob, both carrying
+        # their trailing NUL inside the counted length (19 and 8) —
+        # exactly what MIT's krb5_sendauth() puts on the wire.
+        write_lp(c, Vector{UInt8}("KRB5_SENDAUTH_V1.0\0"))
+        write_lp(c, Vector{UInt8}("netezza\0"))
+
+        # ★ ONE ACK BYTE, easy to miss: the server answers the two
+        # strings with a single byte (0 = accepted) before it will even
+        # look at the AP-REQ. Skip it and every later read is one byte
+        # out of phase — a nonsense AP-REP length, then a hang.
+        ack = read_byte(c)
+        ack == 0 || throw(SmartWireError(
+            "Kerberos: server rejected the sendauth handshake (ack byte " *
+            "0x$(string(ack, base=16))) — the appliance may not have " *
+            "Kerberos enabled for this database/user"))
+
+        write_lp(c, ap_req)
+
+        status = read_i32(c)
+        status == 0 || throw(SmartWireError(
+            "Kerberos: appliance rejected the AP-REQ (status $status) — " *
+            "the ticket is for the wrong service principal, or the " *
+            "appliance's keytab does not match the KDC"))
+
+        ap_rep = read_lp(c)
+        if isempty(ap_rep) || ap_rep[1] != 0x6f
+            got = isempty(ap_rep) ? "0 bytes" :
+                "$(length(ap_rep)) bytes starting 0x$(string(ap_rep[1], base=16))"
+            throw(SmartWireError("Kerberos: expected a bare AP-REP (tag 0x6f), got $got"))
+        end
+
+        # Complete mutual auth. The server already accepted our AP-REQ by
+        # this point (it could not have produced an AP-REP otherwise), so
+        # a hiccup here does not make the connection unusable — but it
+        # must never be silently swallowed.
+        try
+            Kerberos.step(ctx, Kerberos.wrap_gss(ap_rep))
+        catch e
+            e isa KerberosError || rethrow()
+            @warn "SmartWire: Kerberos AP-REP mutual-auth verification failed" exception=e
+        end
+    finally
+        Kerberos.close(ctx)
+    end
+end
+
+"""
+AUTH_GSS (code 7) — PostgreSQL-style GSS-API exchange. Not the path this
+driver takes today (CLIENT_TYPE_ODBC gets code 2 on NPS 7.2) but
+implemented so a differently configured appliance offering it still
+authenticates. Tokens travel in NORMAL message framing (length includes
+itself); server reply tokens come back [int32 len][token] with the length
+EXCLUDING itself, after an 'R' + AUTH_GSS_CONTINUE header.
+"""
+function kerberos_gss!(c::Connection)
+    ctx = Kerberos.Context(c.host)
+    try
+        token, _complete = Kerberos.step(ctx, UInt8[])
+        send_msg(c, token)
+        while true
+            tag = read_byte(c)
+            if tag == UInt8('E')
+                throw(SmartWireError("GSS auth: authentication failed: $(read_error_body(c)) (frame 'E')"))
+            end
+            tag == UInt8('R') || throw(SmartWireError(
+                "GSS auth: expected 'R' continuation, got 0x$(string(tag, base=16))"))
+            code = read_i32(c)
+            code == AUTH_OK && return
+            code == AUTH_GSS_CONTINUE || throw(SmartWireError(
+                "GSS auth: unexpected auth code $code (expected 8 or 0)"))
+            token_in = read_lp(c)
+            token_out, _complete = Kerberos.step(ctx, token_in)
+            token_out === nothing || send_msg(c, token_out)
+        end
+    finally
+        Kerberos.close(ctx)
+    end
+end
+
+# ---- connect ------------------------------------------------------------------
+
+"""
+Open a connection. Keywords: `host`, `database`, `user` (required);
+`password` (required unless `kerberos=true`); `port` (default 5480);
+`security_level` (0 prefer unsecured [default], 1 only unsecured, 2 prefer
+TLS, 3 only TLS).
+
+`kerberos=true`: authenticate from the caller's Kerberos ticket cache
+(kinit) instead of a password — `password` is ignored in this mode. An
+explicit opt-in: a caller who did not pass `kerberos=true` gets a clear
+error if the server offers a Kerberos auth code anyway (never a silent
+GSSAPI attempt behind a supplied password), and a caller who did gets a
+clear error if the server does not offer one (e.g. this user is not
+Kerberos-mapped on this appliance). Kerberos is a RUNTIME capability only
+(dlopen against the system libgssapi_krb5.so.2) — it is never required to
+install or use this driver for password auth.
+"""
+function connect(; host::String, database::String, user::String,
+                 password::Union{String,Nothing}=nothing, port::Integer=5480,
+                 security_level::Integer=0, kerberos::Bool=false,
+                 ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
+                 local_data_dir::Union{String,Nothing}=nothing)
+    sock = Sockets.connect(host, port)
+    c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing)
+
+    # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+    version = 6
+    send_msg(c, vcat(pack_i16(HSV2_CLIENT_BEGIN), pack_i16(version)))
+    hs_version = 0
+    while true
+        r = read_byte(c)
+        if r == UInt8('N')
+            hs_version = version; break
+        elseif r == UInt8('M')
+            version = Int(read_byte(c) - UInt8('0'))
+            send_msg(c, vcat(pack_i16(HSV2_CLIENT_BEGIN), pack_i16(version)))
+        elseif r == UInt8('E')
+            throw(SmartWireError("version negotiation: authentication failed: $(read_error_body(c)) (frame 'E')"))
+        else
+            throw(SmartWireError("version negotiation: byte $r"))
+        end
+    end
+
+    # 2. database (string payloads are NUL-terminated)
+    send_msg(c, vcat(pack_i16(HSV2_DB), Vector{UInt8}(database), [0x00]))
+    expect_n(c, "send_database")
+
+    # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
+    # upgrade the socket in place); 'N' = proceed in the clear.
+    send_msg(c, vcat(pack_i16(HSV2_SSL_NEGOTIATE), pack_i32(security_level)))
+    sec = read_byte(c)
+    if sec == UInt8('S')
+        send_msg(c, vcat(pack_i16(HSV2_SSL_CONNECT), pack_i32(0)))
+        upgrade_tls!(c, ssl_verify, ssl_root_cert)
+    elseif sec == UInt8('E')
+        throw(SmartWireError("secure_session: authentication failed: $(read_error_body(c)) (frame 'E', security_level $security_level)"))
+    elseif sec != UInt8('N')
+        throw(SmartWireError("secure_session: byte $sec (security_level $security_level)"))
+    end
+
+    # 4. HSV2 handshake
+    send_msg(c, vcat(pack_i16(HSV2_USER), Vector{UInt8}(user), [0x00]))
+    expect_n(c, "USER")
+    send_msg(c, vcat(pack_i16(HSV2_PROTOCOL), pack_i16(3), pack_i16(5)))
+    expect_n(c, "PROTOCOL")
+    send_msg(c, vcat(pack_i16(HSV2_REMOTE_PID), pack_i32(getpid() % Int32)))
+    expect_n(c, "REMOTE_PID")
+    send_msg(c, vcat(pack_i16(HSV2_CLIENT_TYPE), pack_i16(CLIENT_TYPE_ODBC)))
+    expect_n(c, "CLIENT_TYPE")
+    if hs_version == CP_VERSION_5
+        send_msg(c, vcat(pack_i16(HSV2_64BIT_VARLENA), pack_i16(1)))
+        expect_n(c, "64BIT_VARLENA")
+    end
+    send_msg(c, vcat(pack_i16(HSV2_CLIENT_DONE), [0x00]))  # no ack follows
+
+    # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+    # base64 with trailing '=' stripped.
+    t = read_byte(c)
+    t == UInt8('N') && (t = read_byte(c))
+    if t == UInt8('E')
+        throw(SmartWireError("auth: authentication failed: $(read_error_body(c)) (frame 'E')"))
+    end
+    t == UInt8('R') || throw(SmartWireError("auth: expected 'R' got $t"))
+    code = read_i32(c)
+    if code == AUTH_KRB5 || code == AUTH_GSS
+        # Kerberos-mapped user. Never silently fall back to a supplied
+        # password when the server demanded a ticket — and never silently
+        # attempt GSSAPI when the caller didn't ask for it.
+        if !kerberos
+            throw(SmartWireError("server requires Kerberos authentication for " *
+                "user '$user' (auth code $code) — pass kerberos=true to " *
+                "SmartWire.connect() instead of a password"))
+        end
+        if code == AUTH_KRB5
+            kerberos_sendauth!(c)
+        else
+            kerberos_gss!(c)
+        end
+        # Both exchanges consume their own 'R'+AUTH_OK on success; fall
+        # through to the shared post-auth drain loop below.
+    elseif kerberos
+        # Asked for Kerberos, offered a password code: there is no
+        # ticket-based path here at all — say so instead of silently
+        # trying a password that may not even have been supplied.
+        throw(SmartWireError("kerberos=true was requested but the server " *
+            "offered password auth code $code for user '$user' — this " *
+            "user is not Kerberos-mapped on this appliance"))
+    elseif code == AUTH_PASSWORD
+        password === nothing && throw(SmartWireError("server requires a password for user '$user'"))
+        send_msg(c, vcat(Vector{UInt8}(password), [0x00]))
+    elseif code == AUTH_MD5 || code == AUTH_SHA256
+        password === nothing && throw(SmartWireError("server requires a password for user '$user'"))
+        salt = read_n(c, 2)
+        input = vcat(salt, Vector{UInt8}(password))
+        digest = code == AUTH_MD5 ? md5(input) : sha256(input)
+        b64 = rstrip(base64encode(digest), '=')
+        send_msg(c, vcat(Vector{UInt8}(b64), [0x00]))
+    elseif code != AUTH_OK
+        throw(SmartWireError("unsupported auth code $code"))
+    end
+    # consume the auth response stream up to ReadyForQuery
+    while true
+        r = read_byte(c)
+        r in (UInt8('R'), UInt8('N'), UInt8('E')) || read_n(c, 8)
+        if r == UInt8('R'); read_n(c, 4)
+        elseif r == UInt8('K'); read_n(c, 8)
+        elseif r == UInt8('Z'); break
+        elseif r == UInt8('E')
+            e = String(read_n(c, 64))
+            throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
+        end
+    end
+
+    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+    # keep the stored encoding — see decode paths) + ISO dates.
+    query(c, "set nz_encoding to 'utf8'")
+    query(c, "set DateStyle to 'ISO'")
+    c
+end
+
+function close(c::Connection)
+    if c.tls != C_NULL
+        @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
+        @ccall "libssl".SSL_CTX_free(c.tls_ctx::Ptr{Cvoid})::Cvoid
+        c.tls = C_NULL
+    end
+    Base.close(c.sock)
+end
+
+# Upgrade the socket to TLS in place via the SYSTEM libssl (direct ccall —
+# no packages). Appliances ship self-signed certificates; like every
+# reference Netezza client we encrypt without verifying the chain, and
+# security level 0 accepts the weak certs old NPS 7 racks present.
+# The fd is taken from libuv and switched back to blocking mode — from then
+# on ALL I/O goes through SSL_read/SSL_write, never the TCPSocket.
+# Treat any certificate in the trust store as a trust ANCHOR, not only a
+# self-signed root — required for pinning a non-self-signed appliance leaf.
+const X509_V_FLAG_PARTIAL_CHAIN = Culong(0x80000)
+
+# Once per PROCESS, not per connection: a pool opening hundreds of connections
+# must not bury the log, but the operator must still be told the channel is
+# unauthenticated.
+const TLS_WARNED = Ref(false)
+
+function warn_unverified_tls_once()
+    TLS_WARNED[] && return nothing
+    TLS_WARNED[] = true
+    @warn "smartwire: TLS is encrypting this connection but NOT verifying the server " *
+          "certificate, so it is not protected against an active man-in-the-middle. " *
+          "Fix: ssl_verify=\"ca\" with ssl_root_cert=<pem>, pinning the appliance " *
+          "certificate from <data-dir>/security/server-cert.pem."
+    return nothing
+end
+
+function upgrade_tls!(c::Connection, ssl_verify::String="none",
+                      ssl_root_cert::Union{String,Nothing}=nothing)
+    fdr = Ref{Cint}(-1)
+    r = ccall(:uv_fileno, Cint, (Ptr{Cvoid}, Ptr{Cint}), c.sock.handle, fdr)
+    r == 0 || throw(SmartWireError("cannot obtain socket fd for TLS (uv_fileno $r)"))
+    fd = fdr[]
+    # libuv keeps fds non-blocking; SSL_read needs blocking semantics here
+    F_GETFL = 3; F_SETFL = 4; O_NONBLOCK = 0o4000
+    flags = ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_GETFL, 0)
+    ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags & ~Cint(O_NONBLOCK))
+
+    method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
+    ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
+    ctx != C_NULL || throw(SmartWireError("SSL_CTX_new failed"))
+    # security level 0 accepts the weak parameters old NPS 7 racks present.
+    # This governs PARAMETER STRENGTH, not whether the certificate is checked —
+    # ssl_verify decides that (GH #3).
+    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, 0::Cint)::Cvoid
+
+    mode = lowercase(strip(ssl_verify))
+    # Naming a certificate to trust and then not verifying against it is never
+    # what anyone means, so a root cert on its own implies "ca".
+    if mode == "none" && ssl_root_cert !== nothing
+        mode = "ca"
+    end
+    mode in ("none", "ca", "full") || throw(SmartWireError(
+        "ssl_verify must be none, ca or full (got \"$ssl_verify\"). Use \"ca\" with " *
+        "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " *
+        "the hostname and cannot pass against a stock appliance certificate."))
+
+    if mode == "none"
+        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 0::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+        warn_unverified_tls_once()
+    else
+        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 1::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+        if ssl_root_cert !== nothing
+            ok = @ccall "libssl".SSL_CTX_load_verify_locations(
+                ctx::Ptr{Cvoid}, ssl_root_cert::Cstring, C_NULL::Ptr{Cvoid})::Cint
+            ok == 1 || throw(SmartWireError(
+                "ssl_root_cert=\"$ssl_root_cert\" could not be loaded as a PEM " *
+                "certificate (check the path is readable and holds a PEM-encoded " *
+                "X.509 certificate)"))
+            # Treat the pinned certificate as a trust ANCHOR in its own right.
+            # Appliance certificates are not necessarily self-signed (one measured
+            # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
+            # without this the chain cannot be built to anything trusted.
+            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+            if param != C_NULL
+                @ccall "libssl".X509_VERIFY_PARAM_set_flags(
+                    param::Ptr{Cvoid}, X509_V_FLAG_PARTIAL_CHAIN::Culong)::Cint
+            end
+        else
+            @ccall "libssl".SSL_CTX_set_default_verify_paths(ctx::Ptr{Cvoid})::Cint
+        end
+        if mode == "full"
+            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+            if param != C_NULL
+                # An IP must be matched against the iPAddress SAN, a DIFFERENT
+                # call: set1_host only ever compares DNS names.
+                ipok = @ccall "libssl".X509_VERIFY_PARAM_set1_ip_asc(
+                    param::Ptr{Cvoid}, c.host::Cstring)::Cint
+                if ipok != 1
+                    @ccall "libssl".X509_VERIFY_PARAM_set1_host(
+                        param::Ptr{Cvoid}, c.host::Cstring, 0::Csize_t)::Cint
+                end
+            end
+        end
+    end
+
+    ssl = @ccall "libssl".SSL_new(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+    ssl != C_NULL || throw(SmartWireError("SSL_new failed"))
+    @ccall "libssl".SSL_set_fd(ssl::Ptr{Cvoid}, fd::Cint)::Cint
+    rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
+    if rc != 1
+        err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
+        if mode != "none"
+            vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
+            reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
+            reason = reasonp == C_NULL ? "" : unsafe_string(reasonp)
+            throw(SmartWireError(
+                "TLS certificate verification failed for $(c.host) (ssl_verify=$mode): " *
+                "$reason. Appliances ship certificates that no system trust store " *
+                "contains — pass ssl_root_cert pointing at the appliance certificate " *
+                "(copy it from <data-dir>/security/server-cert.pem). A stock appliance " *
+                "certificate has no subjectAltName and is long expired, so neither ca " *
+                "nor full can pass against one until it is rotated."))
+        end
+        throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
+    end
+    c.tls = ssl
+    c.tls_ctx = ctx
+end
+
+# ---- query channel --------------------------------------------------------------
+
+"""
+Run a SQL statement → `Result`. Row-returning statements fill `columns`/
+`rows`; DDL/DML leave them empty and set `update_count`. Server errors
+throw `SmartWireError` (the connection remains usable).
+"""
+function query(c::Connection, sql::String)::Result
+    # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+    raw_write(c, vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF],
+                      Vector{UInt8}(sql), [0x00]))
+
+    columns = Tuple{String,Int32}[]
+    rows = Vector{Union{String,Missing}}[]
+    count = -1
+    dbos = nothing          # descriptor is per-statement
+    unload_io = nothing
+
+    try
+        while true
+            r = Char(read_byte(c))
+            read_n(c, 4)    # 4-byte marker follows every control byte
+            if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
+                # GH #5: the server is ready again, so the connection is back in
+                # sync and a recorded refusal can now be surfaced.
+                if c.ext_refused !== nothing
+                    why = c.ext_refused
+                    c.ext_refused = nothing
+                    read_body(c)
+                    throw(SmartWireError(why))
+                end
+                read_body(c)
+                return Result(columns, rows, count)
+            elseif r == 'I' # EmptyQueryResponse: no length field
+                return Result(columns, rows, count)
+            elseif r == 'T' # row descriptor
+                body = read_body(c)
+                p = 1
+                n = (Int(body[p]) << 8) | Int(body[p+1]); p += 2
+                for _ in 1:n
+                    z = findnext(==(0x00), body, p)
+                    name = String(body[p:z-1]); p = z + 1
+                    oid = ntoh(reinterpret(Int32, body[p:p+3])[1])
+                    p += 4 + 2 + 4 + 1     # oid, typlen, atttypmod, format
+                    push!(columns, (name, oid))
+                end
+            elseif r == 'D' # PG-style row: bitmap (MSB first) + len-prefixed values
+                body = read_body(c)
+                n = length(columns)
+                bm = body[1:cld(n, 8)]
+                p = length(bm) + 1
+                row = Vector{Union{String,Missing}}(missing, n)
+                for i in 1:n
+                    present = (bm[(i-1)÷8 + 1] >> (7 - (i-1) % 8)) & 0x01
+                    present == 0x01 || continue
+                    incl = ntoh(reinterpret(Int32, body[p:p+3])[1]); p += 4
+                    # on our UTF-8 session every 'D'-format value is UTF-8
+                    row[i] = String(body[p:p+incl-5]); p += incl - 4
+                end
+                push!(rows, row)
+            elseif r == 'X' # dbos tuple descriptor (real-table scans)
+                dbos = dbos_parse(read_body(c))
+            elseif r == 'Y' # dbos data tuple
+                body = read_body(c)
+                dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
+                push!(rows, dbos_decode(dbos, body, length(columns)))
+            elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
+                tag = split(String(read_body(c)), '\0')[1]
+                parts = split(strip(tag))
+                if length(parts) >= 3 && parts[1] == "INSERT"
+                    count = something(tryparse(Int, parts[3]), count)
+                elseif length(parts) >= 2 && parts[1] in ("UPDATE", "DELETE")
+                    count = something(tryparse(Int, parts[2]), count)
+                end
+            elseif r == 'E'
+                # Server error. Drain to ReadyForQuery BEFORE throwing, or
+                # the connection desyncs one message per statement.
+                emsg = strip(split(String(read_body(c)), '\0')[1])
+                drain_to_ready(c)
+                throw(SmartWireError(emsg))
+            elseif r in ('N', 'P', 'L')   # notice / portal / log
+                read_body(c)
+            # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
+            elseif r == 'u'
+                unload_io = ext_unload_init(c)
+            elseif r == 'U'
+                unload_io === nothing && throw(SmartWireError("'U' before 'u'"))
+                ext_unload_data(c, unload_io)
+                unload_io = nothing
+            elseif r == 'l'
+                ext_load_file(c)
+            elseif r == 'x'
+                read_n(c, 4)
+                throw(SmartWireError("external table: cancelled by server (parser abort)"))
+            elseif r == 'e'
+                ext_receive_log(c)
+            else
+                throw(SmartWireError("unexpected message type $(repr(r))"))
+            end
+        end
+    finally
+        unload_io === nothing || Base.close(unload_io)  # never leak on error
+    end
+end
+
+"DDL/DML helper: the affected-row count (0 when the tag carries none)."
+execute(c::Connection, sql::String) = max(query(c, sql).update_count, 0)
+
+"""
+Run a query with `?` placeholders bound by injection-safe client-side
+interpolation (NPS's simple-query channel has no server-side binds).
+Strings are single-quoted with every quote doubled — on NPS a backslash is
+a literal character, so quote-doubling is the complete defence.
+Placeholders inside string literals in the template are untouched.
+"""
+function query_params(c::Connection, sql::String, params::Vector)::Result
+    out = IOBuffer()
+    in_str = false
+    p = 0
+    for ch in sql
+        ch == '\'' && (in_str = !in_str)
+        if ch == '?' && !in_str
+            p += 1
+            p <= length(params) || throw(SmartWireError("parameter $p not supplied"))
+            print(out, literal(params[p]))
+        else
+            print(out, ch)
+        end
+    end
+    p == length(params) ||
+        throw(SmartWireError("$(length(params)) parameters supplied but $p placeholders"))
+    query(c, String(take!(out)))
+end
+
+literal(::Missing) = "NULL"
+literal(::Nothing) = "NULL"
+literal(v::Bool) = v ? "true" : "false"
+literal(v::Real) = string(v)
+# The simple-query wire message is the SQL text followed by a single
+# trailing NUL, so the appliance reads the query as a NUL-terminated
+# string. A parameter value containing '\0' would truncate the rendered
+# SQL at that byte -- silently dropping everything after it, including
+# the closing quote and any trailing predicate an application relies on
+# for authorization. That's a NUL-truncation injection vector, so it is
+# refused rather than passed through.
+function literal(v)
+    s = string(v)
+    occursin('\0', s) && throw(SmartWireError("parameter value contains a NUL byte, which would truncate the query on the wire"))
+    "'" * replace(s, "'" => "''") * "'"
+end
+
+# After a server error: consume the stream up to ReadyForQuery so the
+# connection stays usable for the next statement.
+function drain_to_ready(c::Connection)
+    while true
+        r = Char(read_byte(c))
+        read_n(c, 4)
+        r == 'I' && continue
+        read_body(c)
+        r == 'Z' && return
+    end
+end
+
+# ---- external tables -------------------------------------------------------------
+# The appliance streams table data over THIS socket; the client reads/writes
+# the local file named in the SQL's DATAOBJECT clause.
+
+# ---- external-table path containment (GH #5) ---------------------------------
+
+"""
+Record a containment refusal without disturbing the wire.
+
+It cannot be thrown where it happens: the external-table channel is
+mid-conversation, and abandoning it leaves the connection one message out of phase
+for every later statement (the same desync trap as surfacing a server 'E' without
+draining to 'Z'). So the refusal is recorded, the protocol carried to its normal
+end with the data discarded, and the statement failed once the server is ready
+again.
+"""
+function ext_refuse!(c::Connection, message::String)
+    if c.ext_refused === nothing
+        c.ext_refused = message        # keep the FIRST reason
+    end
+    nothing
+end
+
+"""
+Resolve a server-supplied exttab path; `nothing` when refused.
+
+Compares CANONICAL paths. A string-prefix test is worthless: it passes "..", an
+absolute path, a symlink pointing out, and a sibling directory that merely shares
+the prefix ("/allowedevil" vs "/allowed"). The path often does not exist yet (an
+unload creates it), so the PARENT is resolved and the file name re-attached.
+"""
+function checked_ext_path(c::Connection, candidate::AbstractString)
+    c.local_data_dir === nothing && return String(candidate)
+    root = try
+        realpath(c.local_data_dir)
+    catch e
+        return ext_refuse!(c, "external-table containment: local_data_dir " *
+                              "\"$(c.local_data_dir)\" cannot be resolved: $e")
+    end
+    base = basename(candidate)
+    if isempty(base) || base == "." || base == ".."
+        return ext_refuse!(c, "external-table path refused: the server asked for " *
+                              "\"$candidate\", whose final component is not a file name")
+    end
+    parent = dirname(candidate)
+    resolved = try
+        joinpath(realpath(isempty(parent) ? "." : parent), base)
+    catch e
+        return ext_refuse!(c, "external-table path refused: the server asked for " *
+                              "\"$candidate\", whose directory cannot be resolved: $e")
+    end
+    rtrim = rstrip(root, '/')
+    if resolved != rtrim && !startswith(resolved, rtrim * "/")
+        return ext_refuse!(c,
+            "external-table path refused: the server asked for \"$candidate\", which " *
+            "resolves to \"$resolved\", outside the configured local_data_dir " *
+            "\"$rtrim\". This is the GH #5 containment check; it fires when an " *
+            "appliance (or something impersonating one) names a path outside the allowlist.")
+    end
+    resolved
+end
+
+function ext_unload_init(c::Connection)
+    read_n(c, 10); read_n(c, 16)
+    # path may arrive NUL-terminated with the NUL counted — strip it
+    path = strip(split(String(read_n(c, read_i32(c))), '\0')[1])
+    # Refused: keep speaking the protocol -- ack and stream as usual -- but send
+    # the bytes to the null device so nothing lands outside the allowlist and no
+    # temp litter is left. The statement fails at 'Z'.
+    target = checked_ext_path(c, path)
+    io = open(target === nothing ? (Sys.iswindows() ? "NUL" : "/dev/null") : target, "a")
+    raw_write(c, UInt8[0, 0, 0, 0])   # ack: file open, start sending
+    io
+end
+
+function ext_unload_data(c::Connection, io)
+    read_n(c, 4)                       # leading pad, per reference impl
+    try
+        while true
+            status = read_i32(c)
+            if status == EXTAB_DATA
+                write(io, read_n(c, read_i32(c)))
+            elseif status == EXTAB_DONE
+                return
+            elseif status == EXTAB_ERROR
+                l1 = (Int(read_n(c,2)[1]) << 8) | Int(read_n(c,0) == UInt8[] ? 0 : 0)
+                # (two u16-length-prefixed strings: message + object)
+                emsg = String(read_n(c, l1))
+                b = read_n(c, 2); l2 = (Int(b[1]) << 8) | Int(b[2])
+                eobj = String(read_n(c, l2))
+                throw(SmartWireError("external table unload failed: $emsg ($eobj)"))
+            else
+                return                 # unknown status ends the stream
+            end
+        end
+    finally
+        Base.close(io)
+    end
+end
+
+function ext_load_file(c::Connection)
+    read_n(c, 4)                       # fixed pad
+    name = UInt8[]
+    while (b = read_byte(c)) != 0x00
+        push!(name, b)
+    end
+    read_n(c, 4)                       # host version
+    raw_write(c, pack_i32(1))          # client version = 1
+    read_n(c, 4)                       # format (unused)
+    block = read_i32(c)
+    load_from = checked_ext_path(c, String(name))
+    if load_from === nothing
+        # The version exchange has happened and the server is waiting for data
+        # blocks, so send an immediate DONE rather than abandoning the
+        # conversation; an early return would desync the connection.
+        raw_write(c, pack_i32(EXTAB_DONE))
+        return
+    end
+    open(load_from, "r") do io
+        while true
+            data = read(io, block)
+            if !isempty(data)
+                raw_write(c, vcat(pack_i32(EXTAB_DATA), pack_i32(length(data)), data))
+            end
+            length(data) < block && break   # short block = EOF
+        end
+    end
+    raw_write(c, pack_i32(EXTAB_DONE))
+end
+
+function ext_receive_log(c::Connection)
+    dir = strip(split(String(read_n(c, read_i32(c))), '\0')[1])  # NUL counted
+    name = UInt8[]
+    while (b = read_byte(c)) != 0x00
+        push!(name, b)
+    end
+    t = read_i32(c)
+    suffix = t == 1 ? ".nzlog" : t == 2 ? ".nzbad" : t == 3 ? ".nzstats" : ".log"
+    # A refusal must NOT return early: the log stream is already in flight and
+    # abandoning it mid-message desyncs the connection. Drain to the terminator
+    # either way and write nothing.
+    log_to = checked_ext_path(c, joinpath(dir, String(name) * suffix))
+    open(log_to === nothing ? (Sys.iswindows() ? "NUL" : "/dev/null") : log_to, "a") do io
+        while true
+            n = read_i32(c)
+            n == 0 && break            # zero length = end of file stream
+            write(io, read_n(c, n))
+        end
+    end
+end
+
+# ---- dbos tuple decoding -----------------------------------------------------------
+# DBOS is the appliance's storage/execution engine. Its tuples are
+# LITTLE-endian (unlike the big-endian envelope): fixed-size fields at byte
+# offsets from record start; variable-size fields appended after
+# fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
+# its own two bytes, padded to even length. Null bitmap at record offset 2,
+# bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
+# STORED encoding (LATIN9) regardless of session nz_encoding; N-types and
+# JSON are UTF-8.
+
+struct DbosDesc
+    nulls_allowed::Int32
+    fixed_fields_size::Int
+    num_fields::Int
+    ftype::Vector{Int32}
+    fsize::Vector{Int32}
+    foffset::Vector{Int32}
+    fphys::Vector{Int32}
+    ffixed::Vector{Bool}
+end
+
+be32(b, o) = ntoh(reinterpret(Int32, b[o+1:o+4])[1])   # o is 0-based
+le16(b, o) = Int(b[o+1]) | (Int(b[o+2]) << 8)
+le32(b, o) = ltoh(reinterpret(Int32, b[o+1:o+4])[1])
+le64(b, o) = ltoh(reinterpret(Int64, b[o+1:o+8])[1])
+leu32(b, o) = ltoh(reinterpret(UInt32, b[o+1:o+4])[1])
+
+function dbos_parse(body::Vector{UInt8})
+    nulls = be32(body, 4)
+    ffs = Int(be32(body, 24))
+    num = Int(be32(body, 32))
+    ftype = Int32[]; fsize = Int32[]; foffset = Int32[]; fphys = Int32[]; ffixed = Bool[]
+    pos = 36
+    for _ in 1:num
+        push!(ftype, be32(body, pos))
+        push!(fsize, be32(body, pos + 4))
+        push!(foffset, be32(body, pos + 12))
+        push!(fphys, be32(body, pos + 16))
+        push!(ffixed, be32(body, pos + 28) != 0)
+        pos += 36
+    end
+    # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
+    DbosDesc(nulls, ffs, num, ftype, fsize, foffset, fphys, ffixed)
+end
+
+function field_pos(d::DbosDesc, rec::Vector{UInt8}, i::Int)
+    d.ffixed[i] && return Int(d.foffset[i])
+    p = d.fixed_fields_size
+    for _ in 1:d.foffset[i]            # offset holds the varying INDEX here
+        len = le16(rec, p)
+        p += iseven(len) ? len : len + 1   # records pad to even
+    end
+    p
+end
+
+"A varying field's bytes: LE u16 length that INCLUDES its own 2 bytes."
+varying(rec, pos) = rec[pos+3 : pos+le16(rec, pos)]
+
+# LATIN9 (ISO 8859-15) → String. LATIN9 == LATIN1 except EIGHT positions.
+const LATIN9 = Dict{UInt8,Char}(0xA4=>'€', 0xA6=>'Š', 0xA8=>'š', 0xB4=>'Ž',
+                                0xB8=>'ž', 0xBC=>'Œ', 0xBD=>'œ', 0xBE=>'Ÿ')
+latin9(bytes) = String([get(LATIN9, b, Char(b)) for b in bytes])
+
+function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
+    rec_len = be32(body, 0)
+    rec = body[5:4+rec_len]
+    row = Vector{Union{String,Missing}}(missing, cols)
+    for i in 1:min(cols, d.num_fields)
+        ph = Int(d.fphys[i])
+        if d.nulls_allowed != 0 && (rec[3 + ph÷8] >> (ph % 8)) & 0x01 == 0x01
+            continue                    # stays missing = SQL NULL
+        end
+        pos = field_pos(d, rec, i)
+        flen = Int(d.fsize[i])
+        t = d.ftype[i]
+        row[i] =
+            if t == T_INT1;  string(reinterpret(Int8, rec[pos+1:pos+1])[1])
+            elseif t == T_INT2;  string(ltoh(reinterpret(Int16, rec[pos+1:pos+2])[1]))
+            elseif t == T_INT;   string(le32(rec, pos))
+            elseif t == T_INT8;  string(le64(rec, pos))
+            elseif t == T_DOUBLE; trim_float(ltoh(reinterpret(Float64, rec[pos+1:pos+8])[1]))
+            elseif t == T_FLOAT;  trim_float(ltoh(reinterpret(Float32, rec[pos+1:pos+4])[1]))
+            elseif t == T_BOOL;   rec[pos+1] == 0x00 ? "false" : "true"
+            elseif t == T_CHAR;   latin9(rec[pos+1:pos+flen])   # fixed width, LATIN9
+            elseif t == T_VARCHAR || t == T_VARFIXEDCHAR
+                s = latin9(varying(rec, pos))
+                t == T_VARFIXEDCHAR ? rpad(s, flen) : s
+            elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
+                s = String(varying(rec, pos))                    # UTF-8 on the wire
+                t == T_NCHAR ? rpad(s, flen ÷ 4) : s             # size = bytes, 4/char
+            elseif t in (T_BINARY, T_VARBINARY, T_GEOMETRY)
+                String(copy(varying(rec, pos)))                  # raw bytes
+            elseif t == T_DATE                                   # days since 2000-01-01
+                y, m, dd = j2date(le32(rec, pos) + date2j(2000, 1, 1))
+                fmt_date(y, m, dd)
+            elseif t == T_TIME
+                fmt_time(le64(rec, pos))
+            elseif t == T_TIMESTAMP                              # µs since 2000-01-01
+                us = le64(rec, pos)
+                days = fld(us, 86_400_000_000)                   # floor: rem >= 0
+                rem_us = us - days * 86_400_000_000
+                y, m, dd = j2date(days + date2j(2000, 1, 1))
+                fmt_date(y, m, dd) * " " * fmt_time(rem_us)
+            elseif t == T_INTERVAL                               # µs + months
+                us = le64(rec, pos)
+                months = le32(rec, pos + 8)
+                s = months != 0 ? "$(div(months,12)) years $(mod(months,12)) mons " : ""
+                days = div(us, 86_400_000_000)
+                rem_us = rem(us, 86_400_000_000)
+                s *= days != 0 ? "$days days " : ""
+                s * fmt_time(abs(rem_us))
+            elseif t == T_TIMETZ                                 # µs + zone secs (west+)
+                us = le64(rec, pos)
+                zone = le32(rec, pos + 8)
+                zh = abs(zone) ÷ 3600; zm = (abs(zone) % 3600) ÷ 60
+                fmt_time(us) * (zone <= 0 ? "+" : "-") * lpad(zh, 2, '0') *
+                    (zm != 0 ? ":" * lpad(zm, 2, '0') : "")
+            elseif t == T_NUMERIC
+                # size packs precision/scale; value is 1/2/4 little-endian
+                # 32-bit words, MOST significant word first, two's complement.
+                # Julia's native Int128 covers the 4-word case exactly.
+                prec = (d.fsize[i] >> 8) & 0x7F
+                scale = Int(d.fsize[i] & 0xFF)
+                words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4
+                acc = Int128(0)
+                for w in 0:words-1
+                    word = leu32(rec, pos + w * 4)
+                    if w == 0
+                        acc = Int128(reinterpret(Int32, word))  # sign-extend the MSW
+                    else
+                        acc = (acc << 32) | Int128(word)
+                    end
+                end
+                fmt_decimal(acc, scale)
+            else                                                 # unknown: varying text
+                String(copy(varying(rec, pos)))
+            end
+    end
+    row
+end
+
+trim_float(v) = (s = string(v); endswith(s, ".0") ? s[1:end-2] : s)
+
+fmt_date(y, m, d) = lpad(y, 4, '0') * "-" * lpad(m, 2, '0') * "-" * lpad(d, 2, '0')
+
+function fmt_decimal(v::Int128, scale::Int)
+    scale == 0 && return string(v)
+    neg = v < 0
+    a = lpad(string(abs(v)), scale + 1, '0')
+    split_at = length(a) - scale
+    (neg ? "-" : "") * a[1:split_at] * "." * a[split_at+1:end]
+end
+
+function fmt_time(us)
+    s = us ÷ 1_000_000
+    frac = us % 1_000_000
+    t = lpad(s ÷ 3600, 2, '0') * ":" * lpad((s % 3600) ÷ 60, 2, '0') * ":" * lpad(s % 60, 2, '0')
+    frac == 0 ? t : t * "." * rstrip(lpad(frac, 6, '0'), '0')
+end
+
+# Julian day conversions (PostgreSQL's date2j/j2date). Julia's div/÷
+# truncates toward zero — exactly the semantics the algorithm needs.
+function date2j(y, m, d)
+    m12 = div(m - 14, 12)
+    div(1461 * (y + 4800 + m12), 4) + div(367 * (m - 2 - 12 * m12), 12) -
+        div(3 * div(y + 4900 + m12, 100), 4) + d - 32075
+end
+
+function j2date(jd)
+    l = jd + 68569
+    n = div(4l, 146097); l -= div(146097n + 3, 4)
+    i = div(4000 * (l + 1), 1461001); l += 31 - div(1461i, 4)
+    j = div(80l, 2447); day = l - div(2447j, 80)
+    l = div(j, 11)
+    (100 * (n - 49) + i + l, j + 2 - 12l, day)
+end
+
+# ---- pure-Julia MD5 (login handshake only) ----------------------------------------
+# Julia's SHA stdlib has no MD5, and the package registry may be unreachable
+# in the environments we ship to, so RFC 1321 lives here (self-tested in
+# test/unit_tests.jl). It hashes ~20 bytes once per connection.
+
+function md5(data::Vector{UInt8})::Vector{UInt8}
+    S = UInt32[7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+               5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+               4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+               6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21]
+    K = UInt32[floor(UInt64, abs(sin(i)) * 2^32) % UInt32 for i in 1:64]
+    msg = copy(data)
+    bitlen = UInt64(length(data)) * 8
+    push!(msg, 0x80)
+    while length(msg) % 64 != 56
+        push!(msg, 0x00)
+    end
+    append!(msg, reinterpret(UInt8, [htol(bitlen)]))
+    a0::UInt32 = 0x67452301; b0::UInt32 = 0xefcdab89
+    c0::UInt32 = 0x98badcfe; d0::UInt32 = 0x10325476
+    for chunk in 1:64:length(msg)
+        M = reinterpret(UInt32, msg[chunk:chunk+63])  # little-endian words
+        a, b, cc, d = a0, b0, c0, d0
+        for i in 0:63
+            local f::UInt32, g::Int
+            if i < 16;     f = (b & cc) | (~b & d);        g = i
+            elseif i < 32; f = (d & b) | (~d & cc);        g = (5i + 1) % 16
+            elseif i < 48; f = xor(b, cc, d);              g = (3i + 5) % 16
+            else;          f = xor(cc, b | ~d);            g = (7i) % 16
+            end
+            tmp = d; d = cc; cc = b
+            b = b + bitrotate(a + f + K[i+1] + ltoh(M[g+1]), S[i+1])
+            a = tmp
+        end
+        a0 += a; b0 += b; c0 += cc; d0 += d
+    end
+    collect(reinterpret(UInt8, [htol(a0), htol(b0), htol(c0), htol(d0)]))
+end
+
+end # module

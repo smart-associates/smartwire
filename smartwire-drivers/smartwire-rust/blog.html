@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Zero-Dependency Rust Driver for Netezza&reg; | Smart Associates</title>
+<meta name="description" content="Rust services expect a database driver to be one line in Cargo.toml. For IBM Netezza that meant ODBC - until now. Pure Rust, zero dependencies, external tables and TLS included.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Rust</span>
+    <h1>A Zero-Dependency Rust Driver for Netezza</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>5 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Rust has quietly taken over the layer of software that moves data around: high-throughput services, CLIs, Kubernetes operators, the agents and collectors that sit next to a warehouse and feed it. Teams building those things expect a database driver to be one line in <code>Cargo.toml</code> and nothing else.</p>
+
+      <p>For IBM&reg; Netezza, that driver did not exist. The realistic route was ODBC: install IBM&#x27;s client libraries at the operating-system level, configure them, repeat in every container image, and accept that your tidy static Rust binary now drags a C dependency stack behind it. For a language whose whole deployment story is &quot;one binary, any container&quot;, that is a poor fit.</p>
+
+      <p>So we wrote the missing driver: a pure-Rust crate that speaks the Netezza wire protocol directly over a TCP socket. No ODBC. No C client libraries. No dependencies at all, in fact, which is rarer than it sounds.</p>
+
+      <h2>Zero dependencies is a feature, not a boast</h2>
+
+      <p>The crate&#x27;s dependency list is empty. Even the MD5 and SHA-256 the appliance&#x27;s login handshake requires are implemented inside the crate, tested against the official specification vectors, because pulling in a crypto crate would have broken the property we care about: the driver builds anywhere Rust builds, including on machines that cannot reach crates.io at all.</p>
+
+      <p>That property is not academic. The enterprise environments Netezza lives in are exactly the ones with locked-down networks, internal mirrors, and air-gapped build hosts. We hit this ourselves while building the driver: our own build machine&#x27;s web filter blocks crates.io. The driver compiled anyway, which is the point.</p>
+
+      <p>It also means static binaries work the way Rust developers expect. Build against musl, drop the binary into a scratch container, and it connects to the appliance. There is nothing to install in the image.</p>
+
+      <h2>One code path for both appliance generations</h2>
+
+      <p>Like the rest of our driver programme, this crate uses one connect-time code path that classic NPS 7.x racks and current NPS 11 systems both accept: same handshake, same result decoding, and crucially the same external-table behaviour. The appliance negotiates MD5 authentication on old racks and SHA-256 on new ones; the driver handles both. We test every feature against a live NPS 7.2 appliance and a live NPS 11.2 system before we call it done, and the feature table below passed on both.</p>
+
+      <h2>The parts that usually get skipped</h2>
+
+      <p>A driver that can run <code>SELECT 1</code> is a demo. The work is in the rest, and it is in.</p>
+
+      <p>Real table scans on Netezza do not arrive in the same format as computed results; they stream the appliance engine&#x27;s own binary tuple format, little-endian, with a null bitmap and packed fields. The driver decodes the full type system from it: every integer width, floats, <code>NUMERIC</code> up to 38 digits, dates, times, timestamps, intervals, and both character families, including the European encoding Netezza uses for CHAR and VARCHAR on disk. An accented name, a euro sign, and a column of Chinese all come back byte-exact.</p>
+
+      <p>Parameters are bound injection-safely: quotes doubled, everything else left alone, because on Netezza a backslash in a string is a literal backslash and &quot;escaping&quot; it would corrupt data. We test with hostile input; <code>O&#x27;Brien; DROP TABLE x--</code> comes back out as an inert string.</p>
+
+      <p>External tables, the appliance&#x27;s bulk load and unload path, work in both directions: unload a query to a local file at wire speed, load a file into a table, and receive the appliance&#x27;s load diagnostics (<code>.nzlog</code>, <code>.nzbad</code>) when rows are rejected. This is the mechanism a Rust ETL service actually wants, and it is usually the first thing missing from a community driver.</p>
+
+      <p>TLS is an optional cargo feature that binds the system OpenSSL directly, about ten foreign functions, no crates. It handles the deliberately awkward case: the self-signed, weak-by-modern-standards certificates that old NPS 7 racks present, which default OpenSSL settings reject outright. Set one field and the session is encrypted, on either generation.</p>
+
+      <h2>Honest edges</h2>
+
+      <p>The API is deliberately small: connect, query, parameterised query, execute. Values come back as optional strings rendered exactly as the appliance&#x27;s text format, which suits the data-plumbing programs Rust gets used for. There is no async interface yet, no connection pool, and no ORM integration; those are candidates for later increments, and until then the driver refuses cleanly rather than pretending. When a server requires TLS and the feature is not compiled in, you get an error saying so, not a silent downgrade.</p>
+
+      <p>Publication to crates.io is coming soon, so the driver will be one <code>cargo add</code> away.</p>
+
+      <blockquote><p>The dependency count of a database driver is part of its security surface. Zero is a nice number.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If your team has a Rust service that needs Netezza and the ODBC detour has kept it on the backlog, the detour is gone. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

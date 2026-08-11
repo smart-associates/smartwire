@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SmartAssociates.SmartWire</AssemblyName>
+    <RootNamespace>SmartAssociates.SmartWire</RootNamespace>
+    <Version>0.1.0</Version>
+    <Authors>Smart Associates Limited</Authors>
+    <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <!-- Zero package dependencies by design: MD5/SHA-256 come from the BCL
+         (System.Security.Cryptography), TLS from SslStream — all in-box. -->
+  </PropertyGroup>
+</Project>

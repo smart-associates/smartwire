@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Julia Completes the Set: Eight Native Drivers for Netezza&reg; | Smart Associates</title>
+<meta name="description" content="A pure-Julia driver for IBM Netezza - stdlib only, TLS via direct libssl ccall, exact 38-digit numerics - completes Smart Associates' eight-language native-driver programme.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Julia</span>
+    <h1>Julia Completes the Set: Eight Native Drivers for Netezza</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>5 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Julia sits in an interesting corner of the data world: the people who use it tend to be doing the hardest numerical work in the building - risk simulation, optimisation, scientific modelling - and the data they need usually lives in an enterprise warehouse they cannot easily reach. For IBM&reg; Netezza there was no Julia driver at all. ODBC.jl over IBM&#x27;s client stack was the workaround, with the usual price: native libraries to install, a registry to reach, and a build step that fails precisely on the locked-down machines where Julia&#x27;s numerical users actually work.</p>
+
+      <p>So we wrote the driver, and with it completed something larger: Julia is the eighth and final language in our native-driver programme for Netezza, joining Java, Rust, C#, Perl, Ruby, Elixir and R, alongside the Python and Go drivers we had already rebuilt. Every one of them speaks the appliance&#x27;s wire protocol directly, with no ODBC and no IBM client libraries, and every one was tested live against both a classic NPS 7.2 rack and a current NPS 11.2 system before we called it done.</p>
+
+      <h2>Standard library only, with two workarounds worth reading</h2>
+
+      <p>The Julia driver uses nothing outside the standard library. Sockets carries the protocol; the SHA module covers the newer appliances&#x27; login hashing; Base64 wraps it up. Two gaps needed filling, and both say something about building for enterprise reality.</p>
+
+      <p>First, Julia&#x27;s standard library has SHA-256 but no MD5, which classic NPS 7 racks still use for the login handshake. Rather than pull a registry package - the registry being exactly what locked-down sites cannot reach - the driver carries its own MD5, about forty lines, self-tested against the RFC vectors. It hashes twenty bytes once per connection; nobody will notice the difference, but everybody notices when <code>Pkg.add</code> hangs on a firewalled workstation.</p>
+
+      <p>Second, TLS. Julia has no TLS in its standard library, so the driver calls the system OpenSSL directly through <code>ccall</code> - one of Julia&#x27;s quietly great features, foreign calls with no build step and no binding package. The fiddly part was marrying OpenSSL to Julia&#x27;s event-driven sockets: the driver extracts the raw file descriptor from the runtime, switches it back to blocking mode, and hands it to OpenSSL for the rest of the session. Old NPS 7 racks with their weak self-signed certificates are handled deliberately, the same way as in our Rust and Java drivers.</p>
+
+      <h2>Exact numbers, because Julia users check</h2>
+
+      <p>If any audience will notice a corrupted 38-digit numeric, it is this one. Netezza&#x27;s widest NUMERIC type spans four 32-bit words, and Julia&#x27;s native Int128 holds that range exactly, so the driver decodes it with no floating point anywhere near the value. The same care runs through the whole type system - every integer width, dates, times, timestamps, intervals, and both character families with the European encoding Netezza uses for CHAR and VARCHAR decoded correctly. Parameters bind injection-safely; the hostile-input test comes back inert on both appliance generations. And external tables, the appliance&#x27;s wire-speed bulk path, work in both directions - which for a Julia workflow usually means one thing: the whole result set on local disk, fast, ready for the real computation.</p>
+
+      <h2>The programme, complete</h2>
+
+      <p>Eight drivers in, the pattern held every time: implement the protocol once against the appliance&#x27;s actual behaviour, use one connect-time code path both hardware generations accept, test everything live, and write down what bit us so the next port is boring. The later drivers each passed their full live test matrix on the first run, which is what porting from a debugged reference buys you.</p>
+
+      <p>Registry publication for the Julia driver is coming soon, alongside the others on their respective package registries.</p>
+
+      <blockquote><p>Eight languages, two appliance generations, one wire protocol, zero ODBC installs. The set is complete.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If your quant team has been exporting CSVs out of Netezza because connecting Julia was too much friction, the friction is gone. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

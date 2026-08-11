@@ -1,0 +1,54 @@
+---
+name: smartwire-php
+description: PHP driver for IBM® Netezza® (NPS) via FFI over smartwire — no ODBC, no PDO_ODBC bridge, no compiled extension. Use when connecting PHP/Laravel/Symfony apps to Netezza. Phase-2 item built on smartwire; announces as ODBC (the universal client type) through the C library.
+---
+# SmartWire PHP Driver (Smart Associates) — `SmartAssociates\SmartWire`
+
+Phase-2 driver: a thin PHP layer over **smartwire** (the C library) via PHP's
+built-in FFI extension. No ODBC, no PDO_ODBC bridge, no compiled PHP
+extension — just `ffi.enable=1` and the `smartassociates-libnz` package
+installed for the platform. This is the first consumer proving the
+smartwire-as-FFI-foundation thesis.
+
+## Design decisions (locked)
+- **All protocol work is in smartwire** (announces ODBC — the universal client type — for
+  one code path across NPS 7 + 11); this file only marshals PHP<->C.
+- API: `SmartWire::connect(host,db,user,pw[,port,securityLevel,libPath])` →
+  `query(sql)` (array of rows keyed by column name, value string|null=NULL),
+  `queryParams(sql,[..])` (smartwire's injection-safe `?`; null entry = SQL NULL),
+  `execute(sql)` (count), `updateCount()`, `close()`.
+- **PHP-FFI portability gotcha** (drove the two guards in the code): PHP 8.0
+  auto-converts `const char*` returns to PHP `string` (NULL→`null`), and a
+  NULL struct-pointer return (failed statement) can arrive as PHP `null`
+  rather than a CData NULL. `cstr()` and the `$x === null || FFI::isNull($x)`
+  guards handle both representations.
+- No vendored binary ships in this repo (a Linux `.so` cannot ride inside a
+  macOS `.pkg`/Windows `.msi`). The driver depends on the separate
+  `smartassociates-libnz` package and resolves it at runtime from
+  `/usr/local/lib/libsmartwire.so` (Linux), `/usr/local/lib/libsmartwire.dylib`
+  (macOS), or `C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`
+  (Windows) — see `libraryPath()` in `src/SmartWire.php`. `SMARTWIRE_LIB`
+  overrides the search for non-standard prefixes (e.g. pointing at a local
+  `make` build in `../smartwire-c/build/`).
+- **Packagist publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
+SHA-256): full type matrix (D + dbos, via smartwire), injection-safe params,
+update counts, external tables round-trip, TLS levels 2+3, error-drain
+(dropping a nonexistent table then continuing).
+
+## Test
+```bash
+# build smartwire first (once): (cd ../smartwire-c && make)
+# then point at it via SMARTWIRE_LIB (or install smartassociates-libnz system-wide)
+SMARTWIRE_LIB=$(cd ../smartwire-c && pwd)/build/libsmartwire.so \
+  php -d ffi.enable=1 test/live_e2e.php   # both gens
+SMARTWIRE_LIB=$(cd ../smartwire-c && pwd)/build/libsmartwire.so \
+  php -d ffi.enable=1 test/tls_e2e.php    # TLS both gens
+```
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

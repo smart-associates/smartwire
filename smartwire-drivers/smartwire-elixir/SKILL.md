@@ -1,0 +1,59 @@
+---
+name: smartwire-elixir
+description: Smart Associates pure-Elixir driver for IBM® Netezza® (NPS) — OTP stdlib only, no hex deps, no NIFs, no ODBC. Use when building/continuing the Elixir driver or connecting Elixir/Phoenix services to Netezza. Driver #6 of the native-drivers program; announces as ODBC (the universal client type).
+---
+# Netezza Elixir Driver (Smart Associates) — `:smart_wire`
+
+Driver #6 of the native-drivers program. Pure Elixir on the OTP standard
+library (`:gen_tcp`, `:crypto`, `:ssl`) — zero hex dependencies, no NIFs,
+builds fully offline. Functional API: the connection is a plain struct used
+from one process at a time (wrap in your own GenServer/pool for sharing).
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type.** One code path for
+  NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
+- API: `SmartWire.connect/1` → `SmartWire.query/2` (`%SmartWire.Result{columns,
+  rows, update_count}`, values `String | nil`), `query_params/3`
+  (injection-safe `?`), `execute/2` (count), `close/1`. Errors are
+  `{:error, message}` with the server's text verbatim.
+- Ported from the fully-debugged reference drivers — passed the full live
+  E2E on the first run.
+- **hex.pm publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+- **Kerberos honestly unavailable** (2026-07-29 audit): calling
+  `gss_init_sec_context()` from the BEAM needs a NIF or a Port, both of
+  which require a C compiler and a build step — exactly the dependency
+  `deps: []` + OTP-stdlib-only is built to avoid. See README.md's
+  "Kerberos" section for the two workarounds (password auth; a
+  Kerberos-capable driver).
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
+<appliance-ip> (NPS 11.2, SHA-256):
+- Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix via binary
+  pattern matching; numeric ≤38 via Elixir bignums; LATIN9 char/varchar;
+  UTF-8 n-types); error-drain on 'E'.
+- Injection-safe `?` params (hostile input inert); real update counts.
+- External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
+- TLS security_level 2/3 via `:ssl`. TWO OTP gotchas solved: (1)
+  `Application.ensure_all_started(:ssl)` needed in plain-script runs
+  (:ssl_not_started); (2) NPS 7 answers OTP 26's default ClientHello with
+  handshake_failure — must offer legacy `versions:` [tlsv1.2/1.1/1.0] and
+  `:ssl.cipher_suites(:all, ...)` explicitly. Both gens, both levels.
+
+## Test
+```bash
+elixir test/live_e2e.exs   # full live matrix, both gens
+elixir test/tls_e2e.exs    # TLS live, both gens
+mix compile                # library build
+```
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
+<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+elixir_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

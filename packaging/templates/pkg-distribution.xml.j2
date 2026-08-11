@@ -1,0 +1,67 @@
+{#-
+  macOS installer distribution definition, consumed by `productbuild`.
+
+  The one genuinely awkward thing about the .pkg format: a macOS flat package
+  has NO dependency mechanism. There is no equivalent of rpm's Requires: or
+  deb's Depends:. So for a driver that is useless without another (the PHP FFI
+  binding over the C library), the only honest option is a preinstall script
+  that checks and refuses with a plain-English message. Failing loudly beats
+  installing something silently broken — see the `depends` block below.
+-#}
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+
+    <title>{{ product_name }}</title>
+    <organization>biz.smartassociates</organization>
+
+    {#- host-architectures is what makes one .pkg install on both Apple Silicon
+        and Intel Macs; omitting it silently restricts the package to the
+        architecture it happened to be built on. -#}
+    <options customize="never" require-scripts="true" hostArchitectures="arm64,x86_64" />
+
+    <!-- Refuse to install on a macOS too old to run the payload rather than
+         installing and failing at load time. -->
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0" />
+        </allowed-os-versions>
+    </volume-check>
+
+    <!-- Description shown in the installer. IBM marks appear here as
+         descriptive prose only, never inside a name we author. -->
+    <welcome language="en" mime-type="text/plain">{{ driver.summary }}
+
+Version {{ driver.version }}
+{% if depends %}
+
+This package requires the following to be installed first:
+{% for dep_name, dep_version in depends %}
+  - {{ dep_name }} {{ dep_version }} or newer
+{% endfor %}
+The installation will stop with an explanation if it is missing.
+{% endif %}
+{% if tls %}
+
+TLS is enabled in this build.
+{% else %}
+
+NOTE: this build has TLS disabled. Connections are not encrypted by this
+driver; tunnel them (for example over SSH or stunnel) if the network is not
+already trusted.
+{% endif %}
+</welcome>
+
+    <choices-outline>
+        <line choice="default">
+            <line choice="{{ identifier }}" />
+        </line>
+    </choices-outline>
+
+    <choice id="default" />
+    <choice id="{{ identifier }}" visible="false" title="{{ product_name }}">
+        <pkg-ref id="{{ identifier }}" />
+    </choice>
+
+    <pkg-ref id="{{ identifier }}" version="{{ driver.version }}" onConclusion="none">{{ component_pkg }}</pkg-ref>
+
+</installer-gui-script>

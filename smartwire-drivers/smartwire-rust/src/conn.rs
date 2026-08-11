@@ -1,0 +1,1367 @@
+//! The NPS wire protocol: handshake, authentication, query channel, dbos
+//! tuple decoding, and external tables — over a plain `TcpStream` (or a TLS
+//! stream when the `tls` feature upgrades it).
+//!
+//! Ported from Smart Associates' fully-debugged JDBC/nzgo implementations and
+//! verified live against NPS 7.2 (CP_VERSION 3, MD5 auth) and NPS 11.2
+//! (CP_VERSION 5, SHA-256 auth). Every framing rule here was confirmed by
+//! raw wire capture — see the program's PROTOCOL.md for the byte-level spec.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use crate::hash;
+use crate::kerberos;
+use crate::latin9;
+
+// ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
+
+const HSV2_CLIENT_BEGIN: u16 = 1;
+const HSV2_DB: u16 = 2;
+const HSV2_USER: u16 = 3;
+const HSV2_REMOTE_PID: u16 = 6;
+const HSV2_CLIENT_TYPE: u16 = 8;
+const HSV2_PROTOCOL: u16 = 9;
+const HSV2_SSL_NEGOTIATE: u16 = 11;
+const HSV2_SSL_CONNECT: u16 = 12;
+const HSV2_64BIT_VARLENA: u16 = 17;
+const HSV2_CLIENT_DONE: u16 = 1000;
+
+const CP_VERSION_5: u16 = 5;
+
+/// THE MASTER KEY (verified live on NPS 7.2 + 11.2): announce as a "blessed"
+/// client type and the appliance treats us as a trusted client on EVERY
+/// generation — external tables, prepared-statement describes and result
+/// decoding all work through one code path. This is one integer in the
+/// handshake, not the ODBC product stack; there is no wire or performance
+/// difference. This driver announces ODBC (2) and uses `REMOTESOURCE 'odbc'`.
+const CLIENT_TYPE_ODBC: u16 = 2;
+
+const AUTH_REQ_OK: i32 = 0;
+const AUTH_REQ_PASSWORD: i32 = 3;
+const AUTH_REQ_MD5: i32 = 5;
+const AUTH_REQ_SHA256: i32 = 6;
+// Kerberos: the appliance picks ONE of these two depending on the announced
+// CLIENT_TYPE (see PROTOCOL.md §4's live client-type sweep). Because this
+// driver announces CLIENT_TYPE_ODBC (2), the live matrix on NPS 7.2 puts it
+// on AUTH_REQ_KRB5 (2) — only client types 3 and 11 get AUTH_REQ_GSS (7).
+// AUTH_REQ_GSS is still implemented so the driver keeps working if a future
+// appliance/hba combination offers it instead.
+const AUTH_REQ_KRB5: i32 = 2;
+const AUTH_REQ_GSS: i32 = 7;
+const AUTH_REQ_GSS_CONTINUE: i32 = 8;
+
+// dbos field type codes (the DBOS engine enum, not PG OIDs)
+const NZ_DOUBLE: i32 = 2;
+const NZ_INT: i32 = 3;
+const NZ_FLOAT: i32 = 4;
+const NZ_DATE: i32 = 6;
+const NZ_NUMERIC: i32 = 7;
+const NZ_TIME: i32 = 8;
+const NZ_TIMESTAMP: i32 = 9;
+const NZ_INTERVAL: i32 = 10;
+const NZ_TIMETZ: i32 = 11;
+const NZ_BOOL: i32 = 12;
+const NZ_INT1: i32 = 13;
+const NZ_BINARY: i32 = 14;
+const NZ_CHAR: i32 = 15;
+const NZ_VARCHAR: i32 = 16;
+const NZ_UNKNOWN: i32 = 18;
+const NZ_INT2: i32 = 19;
+const NZ_INT8: i32 = 20;
+const NZ_VARFIXEDCHAR: i32 = 21;
+const NZ_GEOMETRY: i32 = 22;
+const NZ_VARBINARY: i32 = 23;
+const NZ_NCHAR: i32 = 25;
+const NZ_NVARCHAR: i32 = 26;
+const NZ_JSON: i32 = 30;
+const NZ_JSONB: i32 = 31;
+const NZ_JSONPATH: i32 = 32;
+
+// external-table block protocol statuses
+const EXTAB_SOCK_DATA: i32 = 1;
+const EXTAB_SOCK_ERROR: i32 = 2;
+const EXTAB_SOCK_DONE: i32 = 3;
+
+/// Driver error: one honest string, source-chained where relevant.
+#[derive(Debug)]
+pub struct Error(pub String);
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
+}
+impl std::error::Error for Error {}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self { Error(format!("io: {e}")) }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A column of a result set: name + PG-style type OID from the 'T' message.
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub oid: i32,
+}
+
+/// A decoded result set. Values arrive from the appliance as text (or are
+/// rendered to text by the dbos decoder) — `None` is SQL NULL. Use the typed
+/// accessors on [`Rows::get`]-returned values or parse as needed.
+#[derive(Debug, Default)]
+pub struct Rows {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+impl Rows {
+    /// Column index by case-insensitive name (unquoted identifiers fold to
+    /// upper case on NPS, so case-insensitive lookup is what users expect).
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A parameter value for [`Connection::query_params`]. Rendering to a SQL
+/// literal is the injection-safety boundary — see `Value::literal`.
+#[derive(Debug, Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl Value {
+    /// Render as a SQL literal. Strings are single-quoted with every quote
+    /// doubled — the complete injection defence on NPS, where a backslash in
+    /// a string is a literal backslash (escaping it would corrupt data).
+    ///
+    /// Rejects embedded NUL bytes: the simple-query wire message is the SQL
+    /// text followed by a single trailing NUL (see `query`'s `'P'` frame), so
+    /// the appliance reads the query as a NUL-terminated string. A parameter
+    /// value containing '\0' would truncate the rendered SQL at that byte —
+    /// silently dropping everything after it, including the closing quote
+    /// and any trailing predicate an application relies on for authorization
+    /// (e.g. `... AND owner_id = '<param>' AND deleted = false`). This is a
+    /// NUL-truncation injection vector, not merely a data-corruption bug, so
+    /// it is refused rather than passed through.
+    fn literal(&self) -> Result<String> {
+        match self {
+            Value::Null => Ok("NULL".into()),
+            Value::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
+            Value::Int(i) => Ok(i.to_string()),
+            Value::Float(f) => Ok(f.to_string()),
+            Value::Text(s) => {
+                if s.contains('\0') {
+                    return Err(Error("parameter value contains a NUL byte, which would truncate the query on the wire".into()));
+                }
+                Ok(format!("'{}'", s.replace('\'', "''")))
+            }
+        }
+    }
+}
+
+/// The stream the protocol runs over: plain TCP, or TLS when upgraded.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// Connection options. `security_level`: 0 prefer unsecured (default),
+/// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS).
+#[derive(Debug, Clone)]
+pub struct ConnectOpts {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+    pub security_level: i32,
+    /// TLS certificate verification (GH #3): "none" (default), "ca" or "full".
+    /// Default is none for COMPATIBILITY, not preference: appliances ship
+    /// certificates no trust store contains, so verifying by default would break
+    /// every working securityLevel 2/3 connection on upgrade.
+    pub ssl_verify: String,
+    /// PEM file holding the appliance certificate or its CA. Setting it implies
+    /// `ssl_verify = "ca"` (never "full").
+    pub ssl_root_cert: Option<String>,
+    /// GH #5: confine external-table local file I/O to this directory. `None`
+    /// (the default) leaves behaviour unchanged.
+    ///
+    /// Honest threat model: the path arrives in the appliance's external-table
+    /// handshake, echoed from the caller's OWN DATAOBJECT clause, so under the
+    /// normal trust model it is not attacker-controlled and this is NOT a live
+    /// vulnerability. It is defence-in-depth against a COMPROMISED OR SPOOFED
+    /// appliance — a real scenario precisely because certificate verification is
+    /// off by default, which lets a man-in-the-middle choose these paths.
+    pub local_data_dir: Option<String>,
+    /// Authenticate with the ambient Kerberos ticket cache (`KRB5CCNAME`)
+    /// instead of `password`. Refusing to silently fall back to a password
+    /// path matters here: a caller who asked for Kerberos and typo'd their
+    /// ticket cache should see a Kerberos error, not a confusing password
+    /// rejection using a `password` field they never set.
+    pub kerberos: bool,
+}
+
+impl ConnectOpts {
+    pub fn new(host: &str, database: &str, user: &str, password: &str) -> Self {
+        ConnectOpts {
+            host: host.into(),
+            port: 5480,
+            database: database.into(),
+            user: user.into(),
+            password: password.into(),
+            security_level: 0,
+            ssl_verify: "none".into(),
+            ssl_root_cert: None,
+            local_data_dir: None,
+            kerberos: false,
+        }
+    }
+
+    /// Authenticate via Kerberos (GSSAPI, ambient ticket cache) — no
+    /// password is ever sent. `host` doubles as the SPN's host component
+    /// (`netezza/<host>@<REALM>`), so it must be the appliance FQDN exactly
+    /// as it appears in the appliance's own keytab; an IP address or short
+    /// name yields "Server not found in Kerberos database" from the KDC.
+    pub fn new_kerberos(host: &str, database: &str, user: &str) -> Self {
+        ConnectOpts {
+            host: host.into(),
+            port: 5480,
+            database: database.into(),
+            user: user.into(),
+            password: String::new(),
+            security_level: 0,
+            ssl_verify: "none".into(),
+            ssl_root_cert: None,
+            local_data_dir: None,
+            kerberos: true,
+        }
+    }
+}
+
+/// A live connection to an NPS appliance.
+pub struct Connection {
+    s: Box<dyn Stream>,
+    /// Raw socket fd, captured at connect — the TLS upgrade hands it to
+    /// OpenSSL while the original TcpStream stays alive inside the box.
+    #[allow(dead_code)]
+    fd: i32,
+    /// Affected-row count parsed from the last command tag ("INSERT 0 5").
+    pub last_update_count: i64,
+    /// dbos descriptor for the statement currently being decoded.
+    dbos: Option<DbosDesc>,
+    /// GH #5: external-table path allowlist. `None` = unrestricted.
+    local_data_dir: Option<String>,
+    /// A containment refusal recorded mid-statement, surfaced at 'Z'.
+    ///
+    /// It cannot be returned where it happens: the external-table channel is
+    /// mid-conversation, and abandoning it leaves the connection one message out
+    /// of phase for every later statement (the same desync trap as surfacing a
+    /// server 'E' without draining to 'Z'). So the refusal is recorded, the
+    /// protocol carried to its normal end with the data discarded, and the
+    /// statement failed once the server is ready again.
+    ext_refused: Option<String>,
+}
+
+impl Connection {
+    // ---- external-table path containment (GH #5) --------------------------
+
+    /// Record a containment refusal without disturbing the wire.
+    fn ext_refuse(&mut self, message: String) {
+        if self.ext_refused.is_none() {
+            self.ext_refused = Some(message);   // keep the FIRST reason
+        }
+    }
+
+    /// Resolve a server-supplied exttab path; `None` when refused.
+    ///
+    /// Compares CANONICAL paths. A string-prefix test is worthless: it passes
+    /// "..", an absolute path, a symlink pointing out, and a sibling directory
+    /// that merely shares the prefix ("/allowedevil" vs "/allowed"). The path
+    /// often does not exist yet (an unload creates it), so the PARENT is
+    /// canonicalised and the file name re-attached.
+    fn checked_ext_path(&mut self, candidate: &str) -> Option<String> {
+        let cfg = match &self.local_data_dir {
+            None => return Some(candidate.to_string()),   // unset: unchanged
+            Some(d) => d.clone(),
+        };
+        let root = match std::fs::canonicalize(&cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                self.ext_refuse(format!(
+                    "external-table containment: local_data_dir {cfg:?} cannot be resolved: {e}"));
+                return None;
+            }
+        };
+        let p = std::path::Path::new(candidate);
+        let base = match p.file_name() {
+            Some(b) => b.to_string_lossy().into_owned(),
+            None => {
+                self.ext_refuse(format!(
+                    "external-table path refused: the server asked for {candidate:?}, whose \
+                     final component is not a file name"));
+                return None;
+            }
+        };
+        if base == "." || base == ".." {
+            self.ext_refuse(format!(
+                "external-table path refused: the server asked for {candidate:?}, whose final \
+                 component is not a file name"));
+            return None;
+        }
+        let parent = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let resolved = match std::fs::canonicalize(&parent) {
+            Ok(d) => d.join(&base),
+            Err(e) => {
+                self.ext_refuse(format!(
+                    "external-table path refused: the server asked for {candidate:?}, whose \
+                     directory cannot be resolved: {e}"));
+                return None;
+            }
+        };
+        if resolved != root && !resolved.starts_with(&root) {
+            self.ext_refuse(format!(
+                "external-table path refused: the server asked for {candidate:?}, which resolves \
+                 to {resolved:?}, outside the configured local_data_dir {root:?}. This is the \
+                 GH #5 containment check; it fires when an appliance (or something impersonating \
+                 one) names a path outside the allowlist."));
+            return None;
+        }
+        Some(resolved.to_string_lossy().into_owned())
+    }
+
+    // ---- low-level reads/writes (message envelope is BIG-endian) ----------
+
+    fn send(&mut self, payload: &[u8]) -> Result<()> {
+        // wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+        let total = (payload.len() + 4) as u32;
+        self.s.write_all(&total.to_be_bytes())?;
+        self.s.write_all(payload)?;
+        self.s.flush()?;
+        Ok(())
+    }
+    fn read_byte(&mut self) -> Result<u8> {
+        let mut b = [0u8; 1];
+        self.s.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn read_n(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        self.s.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+    fn read_i32(&mut self) -> Result<i32> {
+        let b = self.read_n(4)?;
+        Ok(i32::from_be_bytes(b.try_into().unwrap()))
+    }
+    /// A handshake/auth step that expects a specific frame and gets 'E'
+    /// instead is being handed the server's own explanation of why — read
+    /// the ErrorResponse body and surface it, instead of reporting only
+    /// the frame letter. Live case: GSS auth against a user pinned to AUTH
+    /// LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
+    /// the appliance's own message and costing four rounds of guessing
+    /// before the real cause (visible in that discarded text) was found by
+    /// hand. Reused at every handshake/auth "unexpected frame" site.
+    fn read_error_body(&mut self) -> Result<String> {
+        let body = self.read_body()?;
+        Ok(String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string())
+    }
+
+    fn expect_n(&mut self, step: &str) -> Result<()> {
+        match self.read_byte()? {
+            b'N' => Ok(()),
+            b'E' => {
+                let msg = self.read_error_body()?;
+                Err(Error(format!("{step}: authentication failed: {msg} (frame 'E')")))
+            }
+            other => Err(Error(format!("{step}: expected 'N' got 0x{other:02x}"))),
+        }
+    }
+
+    // ---- Kerberos wire framing ----------------------------------------------
+    // ★ TWO LENGTH CONVENTIONS coexist on this socket. `send()` above writes
+    // an int32 length that INCLUDES its own 4 bytes. The krb5_sendauth
+    // fields below use an int32 length that EXCLUDES itself — that is
+    // literally what MIT's krb5_sendauth() puts on the wire and what NPS
+    // parses. Reusing `send()` here would corrupt every one of these
+    // lengths and the server would hang waiting for 4 bytes that never
+    // come. Keep these two helpers separate; do not "simplify" one into
+    // the other.
+
+    fn krb_write_lp(&mut self, payload: &[u8]) -> Result<()> {
+        self.s.write_all(&(payload.len() as u32).to_be_bytes())?;
+        self.s.write_all(payload)?;
+        self.s.flush()?;
+        Ok(())
+    }
+
+    fn krb_read_lp(&mut self) -> Result<Vec<u8>> {
+        let len = self.read_i32()?;
+        if !(0..=(1 << 20)).contains(&len) {
+            return Err(Error(format!("Kerberos: implausible field length {len} from server")));
+        }
+        self.read_n(len as usize)
+    }
+
+    /// AUTH_REQ_KRB5 (code 2) — the legacy krb5_sendauth exchange. Everything
+    /// Kerberos-side (obtaining the AP-REQ) happens BEFORE the first byte
+    /// goes out: PROTOCOL.md is explicit that a driver must fail rather than
+    /// leave a half-written token on the wire, which would desync the socket
+    /// and make the server's error unreadable.
+    fn krb_auth_sendauth(&mut self, host: &str) -> Result<()> {
+        let mut ctx = kerberos::GssContext::begin(host)?;
+        let (tok, _complete) = ctx.step(&[])?;
+        let ap = kerberos::strip_gss_wrapper(&tok)?.to_vec();
+
+        // The two strings are two SEPARATE length-prefixed fields, not one
+        // blob, and both carry their trailing NUL inside the counted length
+        // (19 and 8) — that is literally what MIT's krb5_sendauth() puts on
+        // the wire and what NPS parses.
+        self.krb_write_lp(b"KRB5_SENDAUTH_V1.0\0")?;
+        self.krb_write_lp(b"netezza\0")?;
+
+        // ★ ONE ACK BYTE, and it is easy to miss. The server answers the two
+        // strings with a SINGLE byte (0 = accepted) before it will look at
+        // the AP-REQ — confirmed by probing the socket between each write
+        // against NPS 7.2. Skipping this byte leaves every subsequent read
+        // one byte out of phase, which shows up as a nonsense AP-REP length
+        // and then a permanent hang.
+        let ack = self.read_byte()?;
+        if ack != 0 {
+            return Err(Error(format!(
+                "Kerberos: server rejected the sendauth handshake (ack byte 0x{ack:02x}) \
+                 — the appliance may not have Kerberos enabled for this database/user")));
+        }
+
+        self.krb_write_lp(&ap)?;
+
+        // Then a status int32 (0 = the AP-REQ was accepted), then the AP-REP
+        // as a length-prefixed field. A nonzero status means the ticket was
+        // refused; report the code rather than blocking on an AP-REP that is
+        // not coming.
+        let status = self.read_i32()?;
+        if status != 0 {
+            return Err(Error(format!(
+                "Kerberos: appliance rejected the AP-REQ (status {status}) — the ticket is \
+                 for the wrong service principal, or the appliance's keytab does not match \
+                 the KDC")));
+        }
+        let aprep = self.krb_read_lp()?;
+        if aprep.is_empty() || aprep[0] != 0x6f {
+            // The reply must be a bare AP-REP ([APPLICATION 15]). Anything
+            // else means the framing above drifted — fail loudly here
+            // instead of feeding garbage to GSSAPI and blaming Kerberos for
+            // a wire bug.
+            return Err(Error(format!(
+                "Kerberos: expected a bare AP-REP (tag 0x6f), got {} bytes starting 0x{:02x}",
+                aprep.len(), aprep.first().copied().unwrap_or(0))));
+        }
+
+        // Complete mutual auth against the AP-REP. By this point the server
+        // has already accepted our AP-REQ (it could not have produced an
+        // AP-REP otherwise), so a hiccup here does not make the connection
+        // unusable — warn and let the following 'R' + AUTH_REQ_OK be the
+        // verdict. Silence would be worse: a failure here can indicate a
+        // spoofed acceptor.
+        let wrapped = kerberos::wrap_gss_aprep(&aprep);
+        if let Err(e) = ctx.step(&wrapped) {
+            eprintln!("smartwire: warning: Kerberos AP-REP mutual-auth verification failed: {e}");
+        }
+        Ok(()) // caller reads the standard 'R' + AUTH_REQ_OK next
+    }
+
+    /// AUTH_REQ_GSS (code 7) — PostgreSQL-style GSS-API exchange. Not the
+    /// path this driver takes today (announcing CLIENT_TYPE_ODBC gets code 2
+    /// on NPS 7.2), implemented so a differently-configured appliance that
+    /// offers 7 still works instead of dying on "unsupported auth code 7".
+    /// Tokens go out in NORMAL message framing (`send`, length includes
+    /// itself); the server's reply tokens come back as `[int32 len][token]`
+    /// with the length EXCLUDING itself, after an 'R' + AUTH_REQ_GSS_CONTINUE
+    /// header.
+    fn krb_auth_gss(&mut self, host: &str) -> Result<()> {
+        let mut ctx = kerberos::GssContext::begin(host)?;
+        let (tok, _complete) = ctx.step(&[])?;
+        self.send(&tok)?;
+
+        loop {
+            let t = self.read_byte()?;
+            if t == b'E' {
+                let msg = self.read_error_body()?;
+                return Err(Error(format!("GSS auth: authentication failed: {msg} (frame 'E')")));
+            }
+            if t != b'R' {
+                return Err(Error(format!("GSS auth: expected 'R' continuation, got 0x{t:02x}")));
+            }
+            let code = self.read_i32()?;
+            // Context established. The caller's post-auth loop copes with
+            // the stream resuming at 'K' rather than 'R' because this
+            // branch has already consumed the AUTH_REQ_OK header.
+            if code == AUTH_REQ_OK {
+                return Ok(());
+            }
+            if code != AUTH_REQ_GSS_CONTINUE {
+                return Err(Error(format!("GSS auth: unexpected auth code {code} (expected 8 or 0)")));
+            }
+            let input = self.krb_read_lp()?;
+            let (out, _complete) = ctx.step(&input)?;
+            if !out.is_empty() {
+                self.send(&out)?;
+            }
+        }
+    }
+
+    // ---- connect -----------------------------------------------------------
+
+    /// Open a connection: version negotiation → database → secure session →
+    /// HSV2 handshake (announcing ODBC, the master key) → authentication →
+    /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
+    pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
+            .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
+        tcp.set_nodelay(true).ok();
+        #[cfg(unix)]
+        let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
+        #[cfg(not(unix))]
+        let fd = -1;
+        let mut c = Connection {
+            s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
+            local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
+        };
+
+        // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
+        let mut version: u16 = 6;
+        c.send(&[&HSV2_CLIENT_BEGIN.to_be_bytes()[..], &version.to_be_bytes()[..]].concat())?;
+        let hs_version = loop {
+            match c.read_byte()? {
+                b'N' => break version,
+                b'M' => {
+                    version = (c.read_byte()? - b'0') as u16;
+                    c.send(&[&HSV2_CLIENT_BEGIN.to_be_bytes()[..], &version.to_be_bytes()[..]].concat())?;
+                }
+                b'E' => {
+                    let msg = c.read_error_body()?;
+                    return Err(Error(format!("version negotiation: authentication failed: {msg} (frame 'E')")));
+                }
+                other => return Err(Error(format!("version negotiation: bad byte 0x{other:02x}"))),
+            }
+        };
+
+        // 2. database name (string payloads are NUL-terminated)
+        c.send(&[&HSV2_DB.to_be_bytes()[..], opts.database.as_bytes(), &[0]].concat())?;
+        c.expect_n("send_database")?;
+
+        // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
+        // upgrade the socket in place; 'N' = proceed in the clear.
+        c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &opts.security_level.to_be_bytes()[..]].concat())?;
+        match c.read_byte()? {
+            b'N' => {}
+            b'S' => {
+                c.send(&[&HSV2_SSL_CONNECT.to_be_bytes()[..], &0i32.to_be_bytes()[..]].concat())?;
+                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref())?;
+            }
+            b'E' => {
+                let msg = c.read_error_body()?;
+                return Err(Error(format!(
+                    "secure_session: authentication failed: {msg} (frame 'E', securityLevel {})",
+                    opts.security_level)));
+            }
+            other => return Err(Error(format!("secure_session: bad byte 0x{other:02x}"))),
+        }
+
+        // 4. HSV2 handshake: user, protocol (3,5), pid, CLIENT TYPE (the
+        // master key), 64-bit varlena on CP_VERSION 5, then CLIENT_DONE.
+        c.send(&[&HSV2_USER.to_be_bytes()[..], opts.user.as_bytes(), &[0]].concat())?;
+        c.expect_n("USER")?;
+        c.send(&[&HSV2_PROTOCOL.to_be_bytes()[..], &3u16.to_be_bytes()[..], &5u16.to_be_bytes()[..]].concat())?;
+        c.expect_n("PROTOCOL")?;
+        c.send(&[&HSV2_REMOTE_PID.to_be_bytes()[..], &(std::process::id() as i32).to_be_bytes()[..]].concat())?;
+        c.expect_n("REMOTE_PID")?;
+        c.send(&[&HSV2_CLIENT_TYPE.to_be_bytes()[..], &CLIENT_TYPE_ODBC.to_be_bytes()[..]].concat())?;
+        c.expect_n("CLIENT_TYPE")?;
+        if hs_version == CP_VERSION_5 {
+            c.send(&[&HSV2_64BIT_VARLENA.to_be_bytes()[..], &1u16.to_be_bytes()[..]].concat())?;
+            c.expect_n("64BIT_VARLENA")?;
+        }
+        c.send(&[&HSV2_CLIENT_DONE.to_be_bytes()[..], &[0][..]].concat())?; // no ack follows
+
+        // 5. authenticate: 'R' + int32 code; MD5/SHA256 hash salt||password,
+        // base64 with trailing '=' stripped.
+        let mut t = c.read_byte()?;
+        if t == b'N' { t = c.read_byte()?; }
+        if t == b'E' {
+            let msg = c.read_error_body()?;
+            return Err(Error(format!("auth: authentication failed: {msg} (frame 'E')")));
+        }
+        if t != b'R' {
+            return Err(Error(format!("auth: expected 'R' got 0x{t:02x}")));
+        }
+        let code = c.read_i32()?;
+        // A Kerberos-mapped user is offered AUTH_REQ_KRB5 or AUTH_REQ_GSS
+        // (which one depends on the announced CLIENT_TYPE). Refuse to
+        // continue if the caller did not ask for Kerberos: silently running
+        // a GSSAPI exchange for a `Connection::connect()` caller who passed
+        // a password would hide the fact that the password was never used.
+        if code == AUTH_REQ_KRB5 || code == AUTH_REQ_GSS {
+            if !opts.kerberos {
+                return Err(Error(format!(
+                    "server requires Kerberos authentication for user '{}' (auth code {code}) \
+                     — set ConnectOpts::new_kerberos() instead of a password", opts.user)));
+            }
+            if code == AUTH_REQ_KRB5 {
+                c.krb_auth_sendauth(&opts.host)?;
+            } else {
+                c.krb_auth_gss(&opts.host)?;
+            }
+        } else if opts.kerberos && code != AUTH_REQ_OK {
+            // Asked for Kerberos, offered a password code: there is no
+            // ticket-based path here at all, so say so instead of silently
+            // trying (and failing) to use a password we were never given.
+            return Err(Error(format!(
+                "Kerberos requested but the server offered password auth code {code} for user \
+                 '{}' — this user is not Kerberos-mapped on this appliance", opts.user)));
+        } else {
+            match code {
+                AUTH_REQ_OK => {}
+                AUTH_REQ_PASSWORD => {
+                    c.send(&[opts.password.as_bytes(), &[0]].concat())?;
+                }
+                AUTH_REQ_MD5 | AUTH_REQ_SHA256 => {
+                    let salt = c.read_n(2)?;
+                    let mut input = salt.clone();
+                    input.extend_from_slice(opts.password.as_bytes());
+                    let digest = if code == AUTH_REQ_MD5 {
+                        hash::base64(&hash::md5(&input))
+                    } else {
+                        hash::base64(&hash::sha256(&input))
+                    };
+                    let stripped = digest.trim_end_matches('=');
+                    c.send(&[stripped.as_bytes(), &[0]].concat())?;
+                }
+                other => return Err(Error(format!("unsupported auth code {other}"))),
+            }
+        }
+        // consume the auth response stream up to ReadyForQuery
+        loop {
+            let r = c.read_byte()?;
+            if r != b'R' && r != b'N' && r != b'E' {
+                c.read_n(8)?; // K and friends carry 8 opaque bytes
+            }
+            match r {
+                b'R' => { c.read_n(4)?; }
+                b'K' => { c.read_n(8)?; }
+                b'Z' => break,
+                b'E' => {
+                    let e = c.read_n(500).unwrap_or_default();
+                    return Err(Error(format!("authentication failed: {}",
+                        String::from_utf8_lossy(&e).trim_matches('\0').trim())));
+                }
+                _ => {}
+            }
+        }
+
+        // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
+        // tuples keep the stored encoding — see decode paths) + ISO dates.
+        c.query("set nz_encoding to 'utf8'")?;
+        c.query("set DateStyle to 'ISO'")?;
+        Ok(c)
+    }
+
+    /// Placeholder that the `tls` feature replaces; without it, refuse
+    /// honestly rather than silently continue unencrypted.
+    #[cfg(not(feature = "tls"))]
+    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>) -> Result<()> {
+        Err(Error("server requires TLS: rebuild with the 'tls' feature (OpenSSL)".into()))
+    }
+
+    #[cfg(feature = "tls")]
+    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>) -> Result<()> {
+        // Swap a dummy in so we can move the TcpStream box into the TLS
+        // session (which must keep it alive — dropping it would close the
+        // socket OpenSSL is now driving via the raw fd).
+        struct Closed;
+        impl std::io::Read for Closed {
+            fn read(&mut self, _b: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "upgrading"))
+            }
+        }
+        impl std::io::Write for Closed {
+            fn write(&mut self, _b: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "upgrading"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let plain: Box<dyn Stream> = std::mem::replace(&mut self.s, Box::new(Closed));
+        let mode = crate::tls::SslVerify::parse(verify)?;
+        let tls = crate::tls::SslStream::connect_verified(
+            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root)?;
+        self.s = Box::new(tls);
+        Ok(())
+    }
+
+    // ---- query channel -----------------------------------------------------
+
+    /// Run a SQL statement. Returns `Some(Rows)` for row-returning statements,
+    /// `None` for DDL/DML (check [`Connection::last_update_count`]).
+    pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
+        let mut msg = Vec::with_capacity(sql.len() + 6);
+        msg.push(b'P');
+        msg.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        msg.extend_from_slice(sql.as_bytes());
+        msg.push(0);
+        self.s.write_all(&msg)?;
+        self.s.flush()?;
+
+        let mut rows: Option<Rows> = None;
+        self.last_update_count = -1;
+        self.dbos = None; // descriptor is per-statement
+        let mut unload_file: Option<std::fs::File> = None;
+
+        loop {
+            let r = self.read_byte()?;
+            self.read_n(4)?; // 4-byte marker follows every control byte
+            match r {
+                b'Z' => { // ReadyForQuery: length (always 0) + empty body
+                    // GH #5: the server is ready again, so the connection is back
+                    // in sync and a recorded refusal can now be surfaced.
+                    if let Some(why) = self.ext_refused.take() {
+                        self.read_body()?;
+                        return Err(Error(why));
+                    }
+                    let len = self.read_i32()? as usize;
+                    self.read_n(len)?;
+                    return Ok(rows);
+                }
+                b'I' => return Ok(rows), // EmptyQueryResponse: no length field
+                b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
+                    let body = self.read_body()?;
+                    let mut p = Cursor::new(&body);
+                    let n = p.i16() as usize;
+                    let mut cols = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let name = p.cstr();
+                        let oid = p.i32();
+                        p.i16(); p.i32(); p.u8(); // typlen, atttypmod, format
+                        cols.push(Column { name, oid });
+                    }
+                    rows = Some(Rows { columns: cols, rows: Vec::new() });
+                }
+                b'D' => { // PG-style data row: null bitmap (MSB first) + len-prefixed values
+                    let body = self.read_body()?;
+                    let rs = rows.as_mut().ok_or_else(|| Error("'D' before 'T'".into()))?;
+                    let n = rs.columns.len();
+                    let bm_bytes = (n + 7) / 8;
+                    let mut p = Cursor::new(&body);
+                    let bm = p.take(bm_bytes);
+                    let mut row = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let present = (bm[i / 8] >> (7 - (i % 8))) & 1 != 0;
+                        if !present { row.push(None); continue; }
+                        let incl_len = p.i32() as usize; // includes its own 4 bytes
+                        let v = p.take(incl_len - 4);
+                        // On our UTF-8 session every 'D'-format text value is UTF-8.
+                        row.push(Some(latin9::utf8(v)));
+                    }
+                    rs.rows.push(row);
+                }
+                b'X' => { // dbos tuple descriptor (real-table scans)
+                    let body = self.read_body()?;
+                    self.dbos = Some(DbosDesc::parse(&body));
+                }
+                b'Y' => { // dbos data tuple
+                    let body = self.read_body()?;
+                    let rs = rows.as_mut().ok_or_else(|| Error("'Y' before 'T'".into()))?;
+                    let d = self.dbos.as_ref().ok_or_else(|| Error("'Y' before 'X'".into()))?;
+                    rs.rows.push(d.decode_tuple(&body, rs.columns.len())?);
+                }
+                b'C' => { // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
+                    let body = self.read_body()?;
+                    self.parse_command_tag(&String::from_utf8_lossy(&body));
+                }
+                b'E' => { // server error. Drain to ReadyForQuery BEFORE
+                          // returning, or the connection desyncs one message
+                          // per statement (found live on the JDBC port).
+                    let body = self.read_body()?;
+                    let msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    self.drain_to_ready()?;
+                    return Err(Error(msg));
+                }
+                b'N' | b'P' | b'L' => { // notice / portal / log: skip body
+                    self.read_body()?;
+                }
+                // ---- external-table data channel (REMOTESOURCE 'odbc') ----
+                b'u' => unload_file = Some(self.ext_unload_init()?),
+                b'U' => {
+                    let f = unload_file.take()
+                        .ok_or_else(|| Error("external table: 'U' before 'u'".into()))?;
+                    self.ext_unload_data(f)?;
+                }
+                b'l' => self.ext_load_file()?,
+                b'x' => {
+                    self.read_n(4)?;
+                    return Err(Error("external table: cancelled by server (parser abort)".into()));
+                }
+                b'e' => self.ext_receive_log_file()?,
+                other => return Err(Error(format!("unexpected message type 0x{other:02x}"))),
+            }
+        }
+    }
+
+    /// Read a length-framed message body ([int32 len][body]).
+    fn read_body(&mut self) -> Result<Vec<u8>> {
+        let len = self.read_i32()?;
+        if len < 0 { return Err(Error(format!("negative message length {len}"))); }
+        self.read_n(len as usize)
+    }
+
+    /// After a server error: consume messages up to ReadyForQuery so the
+    /// connection stays usable. Only length-framed messages follow an error.
+    fn drain_to_ready(&mut self) -> Result<()> {
+        loop {
+            let r = self.read_byte()?;
+            self.read_n(4)?;
+            if r == b'I' { continue; }
+            self.read_body()?;
+            if r == b'Z' { return Ok(()); }
+        }
+    }
+
+    fn parse_command_tag(&mut self, tag: &str) {
+        let parts: Vec<&str> = tag.trim_matches('\0').split_whitespace().collect();
+        self.last_update_count = match parts.as_slice() {
+            ["INSERT", _oid, n, ..] => n.parse().unwrap_or(-1),
+            ["UPDATE", n, ..] | ["DELETE", n, ..] => n.parse().unwrap_or(-1),
+            _ => -1,
+        };
+    }
+
+    /// Execute DDL/DML; returns the affected-row count (0 for tag-less
+    /// statements like CREATE/DROP/SET).
+    pub fn execute(&mut self, sql: &str) -> Result<i64> {
+        self.query(sql)?;
+        Ok(self.last_update_count.max(0))
+    }
+
+    /// Run a query with `?` placeholders bound by injection-safe client-side
+    /// interpolation (NPS's simple-query channel has no server-side binds).
+    /// Placeholders inside string literals are left untouched.
+    pub fn query_params(&mut self, sql: &str, params: &[Value]) -> Result<Option<Rows>> {
+        let mut out = String::with_capacity(sql.len() + 32);
+        let mut in_str = false;
+        let mut p = 0usize;
+        for ch in sql.chars() {
+            if ch == '\'' { in_str = !in_str; }
+            if ch == '?' && !in_str {
+                let v = params.get(p)
+                    .ok_or_else(|| Error(format!("parameter {} not supplied", p + 1)))?;
+                out.push_str(&v.literal()?);
+                p += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        if p != params.len() {
+            return Err(Error(format!("{} parameters supplied but {} placeholders", params.len(), p)));
+        }
+        self.query(&out)
+    }
+
+    // ---- external tables ---------------------------------------------------
+    // The appliance streams table data over THIS socket; the client
+    // reads/writes the local file named in the SQL's DATAOBJECT clause.
+
+    /// 'u' — unload init: version/format preamble (ignored), 16 reserved,
+    /// int32 path length, path. Create/append the file, ack with 4 zeros.
+    fn ext_unload_init(&mut self) -> Result<std::fs::File> {
+        self.read_n(10)?;
+        self.read_n(16)?;
+        let fn_len = self.read_i32()? as usize;
+        let raw = self.read_n(fn_len)?;
+        // Path may arrive NUL-terminated with the NUL counted — strip it,
+        // or the OS rejects the path.
+        let path = String::from_utf8_lossy(&raw);
+        let path = path.trim_end_matches('\0').trim();
+        // Refused: keep speaking the protocol — ack and stream as usual — but send
+        // the bytes to the null device so nothing lands outside the allowlist and
+        // no temp litter is left. The statement fails at 'Z'.
+        let target = self.checked_ext_path(path)
+            .unwrap_or_else(|| "/dev/null".to_string());
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(&target)
+            .map_err(|e| Error(format!("unload: cannot open {target}: {e}")))?;
+        self.s.write_all(&[0, 0, 0, 0])?;
+        self.s.flush()?;
+        Ok(f)
+    }
+
+    /// 'U' — unload data blocks: int32 status; DATA carries int32 len + bytes,
+    /// ERROR carries two u16-length-prefixed strings, DONE ends the stream.
+    fn ext_unload_data(&mut self, mut f: std::fs::File) -> Result<()> {
+        self.read_n(4)?; // leading pad, per reference implementation
+        loop {
+            let status = self.read_i32()?;
+            match status {
+                EXTAB_SOCK_DATA => {
+                    let n = self.read_i32()? as usize;
+                    let block = self.read_n(n)?;
+                    f.write_all(&block)?;
+                }
+                EXTAB_SOCK_DONE => return Ok(()),
+                EXTAB_SOCK_ERROR => {
+                    let msg = self.read_prefixed16()?;
+                    let obj = self.read_prefixed16()?;
+                    return Err(Error(format!("external table unload failed: {msg} ({obj})")));
+                }
+                _ => return Ok(()), // unknown status ends the stream (reference behaviour)
+            }
+        }
+    }
+
+    fn read_prefixed16(&mut self) -> Result<String> {
+        let b = self.read_n(2)?;
+        let n = u16::from_be_bytes(b.try_into().unwrap()) as usize;
+        Ok(String::from_utf8_lossy(&self.read_n(n)?).into_owned())
+    }
+
+    /// 'l' — load: server names the client file, we stream it up in
+    /// DATA-framed blocks of the server's block size, then DONE.
+    fn ext_load_file(&mut self) -> Result<()> {
+        self.read_n(4)?; // fixed pad
+        let mut name = Vec::new();
+        loop {
+            let b = self.read_byte()?;
+            if b == 0 { break; }
+            name.push(b);
+        }
+        self.read_n(4)?; // host version
+        self.s.write_all(&1i32.to_be_bytes())?; // client version = 1
+        self.s.flush()?;
+        self.read_n(4)?; // format (unused)
+        let block_size = self.read_i32()? as usize;
+        let path = String::from_utf8_lossy(&name).into_owned();
+        let load_from = match self.checked_ext_path(&path) {
+            Some(p) => p,
+            None => {
+                // The version exchange has happened and the server is waiting for
+                // data blocks, so send an immediate DONE rather than abandoning
+                // the conversation; an early return would desync the connection.
+                self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
+                self.s.flush()?;
+                return Ok(());
+            }
+        };
+        let mut file = std::fs::File::open(&load_from)
+            .map_err(|e| Error(format!("load: cannot open {load_from}: {e}")))?;
+        let mut buf = vec![0u8; block_size];
+        loop {
+            // fill the block as far as the file allows
+            let mut off = 0;
+            while off < block_size {
+                let n = file.read(&mut buf[off..])?;
+                if n == 0 { break; }
+                off += n;
+            }
+            if off > 0 {
+                self.s.write_all(&EXTAB_SOCK_DATA.to_be_bytes())?;
+                self.s.write_all(&(off as i32).to_be_bytes())?;
+                self.s.write_all(&buf[..off])?;
+            }
+            if off < block_size { break; } // short block = EOF
+        }
+        self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
+        self.s.flush()?;
+        Ok(())
+    }
+
+    /// 'e' — the server streams a load log file (.nzlog/.nzbad/.nzstats) as
+    /// length-prefixed blocks terminated by a zero length. Written into the
+    /// directory the server names so the operator can inspect diagnostics.
+    fn ext_receive_log_file(&mut self) -> Result<()> {
+        let dir_len = self.read_i32()? as usize;
+        let raw = self.read_n(dir_len)?;
+        let dir = String::from_utf8_lossy(&raw);
+        let dir = dir.trim_end_matches('\0').trim().to_string(); // NUL counted in length
+        let mut name = Vec::new();
+        loop {
+            let b = self.read_byte()?;
+            if b == 0 { break; }
+            name.push(b);
+        }
+        let log_type = self.read_i32()?;
+        let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
+        let path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // A refusal must NOT return early: the log stream is already in flight and
+        // abandoning it mid-message desyncs the connection. Drain to the
+        // terminator either way and write nothing.
+        let log_to = self.checked_ext_path(&path)
+            .unwrap_or_else(|| "/dev/null".to_string());
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log_to)
+            .map_err(|e| Error(format!("log file {log_to}: {e}")))?;
+        loop {
+            let n = self.read_i32()?;
+            if n == 0 { break; }
+            let block = self.read_n(n as usize)?;
+            f.write_all(&block)?;
+        }
+        Ok(())
+    }
+}
+
+// ---- big-endian cursor over a message body ---------------------------------
+
+struct Cursor<'a> { b: &'a [u8], p: usize }
+impl<'a> Cursor<'a> {
+    fn new(b: &'a [u8]) -> Self { Cursor { b, p: 0 } }
+    fn u8(&mut self) -> u8 { let v = self.b[self.p]; self.p += 1; v }
+    fn i16(&mut self) -> i16 {
+        let v = i16::from_be_bytes(self.b[self.p..self.p + 2].try_into().unwrap());
+        self.p += 2; v
+    }
+    fn i32(&mut self) -> i32 {
+        let v = i32::from_be_bytes(self.b[self.p..self.p + 4].try_into().unwrap());
+        self.p += 4; v
+    }
+    fn cstr(&mut self) -> String {
+        let start = self.p;
+        while self.b[self.p] != 0 { self.p += 1; }
+        let s = String::from_utf8_lossy(&self.b[start..self.p]).into_owned();
+        self.p += 1;
+        s
+    }
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.b[self.p..self.p + n];
+        self.p += n;
+        s
+    }
+}
+
+// ---- dbos tuple decoding ----------------------------------------------------
+// DBOS is the appliance's storage/execution engine. Its tuples are
+// LITTLE-endian (unlike the big-endian message envelope): fixed-size fields
+// sit at byte offsets from record start; variable-size fields are appended
+// after fixed_fields_size, each prefixed with a little-endian u16 that
+// INCLUDES its own two bytes, padded to even length. The null bitmap starts
+// at record offset 2, bit k = PHYSICAL field k, LSB-first within each byte.
+// CHAR/VARCHAR carry the STORED encoding (LATIN9) regardless of the session
+// nz_encoding; N-types and JSON are UTF-8.
+
+struct DbosDesc {
+    nulls_allowed: i32,
+    fixed_fields_size: usize,
+    num_fields: usize,
+    ftype: Vec<i32>,
+    size: Vec<i32>,
+    offset: Vec<usize>,
+    phys: Vec<usize>,
+    fixed: Vec<bool>,
+}
+
+impl DbosDesc {
+    fn parse(body: &[u8]) -> DbosDesc {
+        let mut p = Cursor::new(body);
+        p.i32(); // version
+        let nulls_allowed = p.i32();
+        p.i32(); p.i32(); // sizeWord, sizeWordSize
+        p.i32(); p.i32(); // numFixedFields, numVaryingFields
+        let fixed_fields_size = p.i32() as usize;
+        p.i32(); // maxRecordSize
+        let num_fields = p.i32() as usize;
+        let mut d = DbosDesc {
+            nulls_allowed, fixed_fields_size, num_fields,
+            ftype: Vec::with_capacity(num_fields),
+            size: Vec::with_capacity(num_fields),
+            offset: Vec::with_capacity(num_fields),
+            phys: Vec::with_capacity(num_fields),
+            fixed: Vec::with_capacity(num_fields),
+        };
+        for _ in 0..num_fields {
+            d.ftype.push(p.i32());
+            d.size.push(p.i32());
+            p.i32(); // trueSize
+            d.offset.push(p.i32() as usize);
+            d.phys.push(p.i32() as usize);
+            p.i32(); // logField
+            p.i32(); // nullAllowed (record-level flag governs)
+            d.fixed.push(p.i32() != 0);
+            p.i32(); // springField
+        }
+        // trailing DateStyle/EuroDates/DBcharset/EnableTime24 — we render
+        // dates ourselves, skip whatever remains.
+        d
+    }
+
+    /// Byte offset of field i inside the record: fixed fields directly by
+    /// offset; varying fields by walking the length-prefixed chain (for them
+    /// `offset` holds the varying INDEX, not bytes).
+    fn field_pos(&self, rec: &[u8], i: usize) -> usize {
+        if self.fixed[i] { return self.offset[i]; }
+        let mut p = self.fixed_fields_size;
+        for _ in 0..self.offset[i] {
+            let len = le_u16(rec, p) as usize;
+            p += if len % 2 == 0 { len } else { len + 1 }; // records pad to even
+        }
+        p
+    }
+
+    fn decode_tuple(&self, body: &[u8], cols: usize) -> Result<Vec<Option<String>>> {
+        let mut p = Cursor::new(body);
+        let rec_len = p.i32() as usize;
+        let rec = p.take(rec_len);
+        let mut row = Vec::with_capacity(cols);
+        for i in 0..cols.min(self.num_fields) {
+            let ph = self.phys[i];
+            let is_null = self.nulls_allowed != 0 && (rec[2 + ph / 8] >> (ph % 8)) & 1 != 0;
+            if is_null { row.push(None); continue; }
+            let pos = self.field_pos(rec, i);
+            let flen = self.size[i] as usize;
+            let v = match self.ftype[i] {
+                NZ_INT1 => (rec[pos] as i8).to_string(),
+                NZ_INT2 => (le_u16(rec, pos) as i16).to_string(),
+                NZ_INT => le_i32(rec, pos).to_string(),
+                NZ_INT8 => le_i64(rec, pos).to_string(),
+                NZ_DOUBLE => trim_float(&f64::from_bits(le_i64(rec, pos) as u64).to_string()),
+                NZ_FLOAT => trim_float(&f32::from_bits(le_i32(rec, pos) as u32).to_string()),
+                NZ_BOOL => (if rec[pos] != 0 { "true" } else { "false" }).to_string(),
+                NZ_CHAR => latin9::decode(&rec[pos..pos + flen]), // fixed-width, LATIN9
+                NZ_VARCHAR | NZ_VARFIXEDCHAR => {
+                    let n = le_u16(rec, pos) as usize - 2; // length includes itself
+                    let mut s = latin9::decode(&rec[pos + 2..pos + 2 + n]);
+                    if self.ftype[i] == NZ_VARFIXEDCHAR {
+                        while s.chars().count() < flen { s.push(' '); } // CHAR stored varying: pad
+                    }
+                    s
+                }
+                NZ_NCHAR | NZ_NVARCHAR | NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
+                    let n = le_u16(rec, pos) as usize - 2;
+                    let mut s = latin9::utf8(&rec[pos + 2..pos + 2 + n]);
+                    if self.ftype[i] == NZ_NCHAR {
+                        // NCHAR pads to declared width in CHARS (size is bytes, 4/char max)
+                        while s.chars().count() < flen / 4 { s.push(' '); }
+                    }
+                    s
+                }
+                NZ_BINARY | NZ_VARBINARY | NZ_GEOMETRY => {
+                    // raw bytes, preserved 1:1 via the LATIN1 identity mapping
+                    let n = le_u16(rec, pos) as usize - 2;
+                    rec[pos + 2..pos + 2 + n].iter().map(|&b| b as char).collect()
+                }
+                NZ_DATE => { // int32 days since 2000-01-01 → civil date
+                    let jd = le_i32(rec, pos) as i64 + date2j(2000, 1, 1);
+                    let (y, m, d) = j2date(jd);
+                    format!("{y:04}-{m:02}-{d:02}")
+                }
+                NZ_TIME => fmt_time(le_i64(rec, pos)), // µs since midnight
+                NZ_TIMESTAMP => { // int64 µs since 2000-01-01 00:00
+                    let us = le_i64(rec, pos);
+                    let (mut days, mut rem) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
+                    if rem < 0 { rem += 86_400_000_000; days -= 1; }
+                    let (y, m, d) = j2date(days + date2j(2000, 1, 1));
+                    format!("{y:04}-{m:02}-{d:02} {}", fmt_time(rem))
+                }
+                NZ_INTERVAL => { // int64 µs + int32 months
+                    let us = le_i64(rec, pos);
+                    let months = le_i32(rec, pos + 8);
+                    let mut s = String::new();
+                    if months != 0 {
+                        s.push_str(&format!("{} years {} mons ", months / 12, months % 12));
+                    }
+                    let days = us / 86_400_000_000;
+                    let rem = us % 86_400_000_000;
+                    if days != 0 { s.push_str(&format!("{days} days ")); }
+                    s.push_str(&fmt_time(rem.abs()));
+                    s
+                }
+                NZ_TIMETZ => { // int64 µs + int32 zone seconds (west positive)
+                    let us = le_i64(rec, pos);
+                    let zone = le_i32(rec, pos + 8);
+                    let (zh, zm) = (zone.abs() / 3600, (zone.abs() % 3600) / 60);
+                    let sign = if zone <= 0 { '+' } else { '-' };
+                    if zm != 0 { format!("{}{sign}{zh:02}:{zm:02}", fmt_time(us)) }
+                    else { format!("{}{sign}{zh:02}", fmt_time(us)) }
+                }
+                NZ_NUMERIC => {
+                    // size packs precision/scale; value is 1/2/4 little-endian
+                    // 32-bit words, MOST significant word first, two's complement.
+                    let prec = (self.size[i] >> 8) & 0x7F;
+                    let scale = (self.size[i] & 0xFF) as u32;
+                    let words = if prec <= 9 { 1 } else if prec <= 18 { 2 } else { 4 };
+                    // assemble into i128 (max 4 words = 128 bits exactly)
+                    let mut acc: i128 = 0;
+                    for w in 0..words {
+                        let word = le_i32(rec, pos + w * 4) as u32;
+                        if w == 0 {
+                            acc = (word as i32) as i128; // sign-extend the MSW
+                        } else {
+                            acc = (acc << 32) | word as i128;
+                        }
+                    }
+                    format_decimal(acc, scale)
+                }
+                NZ_UNKNOWN | _ => { // untyped literal / unhandled: varying-text decode
+                    let n = (le_u16(rec, pos) as usize).saturating_sub(2);
+                    latin9::utf8(&rec[pos + 2..pos + 2 + n])
+                }
+            };
+            row.push(Some(v));
+        }
+        Ok(row)
+    }
+}
+
+// little-endian primitive reads from a tuple record
+fn le_u16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) }
+fn le_i32(b: &[u8], o: usize) -> i32 { i32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
+fn le_i64(b: &[u8], o: usize) -> i64 { i64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+
+/// Drop a trailing ".0" so whole floats render like the PG text format.
+fn trim_float(s: &str) -> String {
+    s.strip_suffix(".0").unwrap_or(s).to_string()
+}
+
+/// Render an integer scaled by 10^-scale as a plain decimal string.
+fn format_decimal(v: i128, scale: u32) -> String {
+    if scale == 0 { return v.to_string(); }
+    let neg = v < 0;
+    let abs = v.unsigned_abs().to_string();
+    let digits = if abs.len() <= scale as usize {
+        format!("{}{}", "0".repeat(scale as usize + 1 - abs.len()), abs)
+    } else {
+        abs
+    };
+    let split = digits.len() - scale as usize;
+    format!("{}{}.{}", if neg { "-" } else { "" }, &digits[..split], &digits[split..])
+}
+
+fn fmt_time(micros: i64) -> String {
+    let s = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    let t = format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60);
+    if frac != 0 {
+        let f = format!("{frac:06}");
+        format!("{t}.{}", f.trim_end_matches('0'))
+    } else {
+        t
+    }
+}
+
+/// Gregorian calendar → Julian day number (PostgreSQL's date2j).
+/// NOTE: uses `/` (truncating division, like C/Go/Java) — the algorithm
+/// depends on truncation-toward-zero; flooring division shifts dates.
+fn date2j(y: i64, m: i64, d: i64) -> i64 {
+    let m12 = (m - 14) / 12;
+    (1461 * (y + 4800 + m12)) / 4 + (367 * (m - 2 - 12 * m12)) / 12
+        - (3 * ((y + 4900 + m12) / 100)) / 4 + d - 32075
+}
+
+/// Julian day number → (year, month, day) (PostgreSQL's j2date).
+fn j2date(jd: i64) -> (i64, i64, i64) {
+    let mut l = jd + 68569;
+    let n = (4 * l) / 146097;
+    l -= (146097 * n + 3) / 4;
+    let i = (4000 * (l + 1)) / 1461001;
+    l += 31 - (1461 * i) / 4;
+    let j = (80 * l) / 2447;
+    let day = l - (2447 * j) / 80;
+    l = j / 11;
+    let month = (j + 2) - 12 * l;
+    let year = 100 * (n - 49) + i + l;
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn julian_roundtrip() {
+        let jd = date2j(2026, 7, 22);
+        assert_eq!(j2date(jd), (2026, 7, 22));
+        assert_eq!(j2date(date2j(2000, 1, 1)), (2000, 1, 1));
+    }
+    #[test]
+    fn decimal_formatting() {
+        assert_eq!(format_decimal(314, 2), "3.14");
+        assert_eq!(format_decimal(-1234567, 3), "-1234.567");
+        assert_eq!(format_decimal(5, 3), "0.005");
+        assert_eq!(format_decimal(42, 0), "42");
+    }
+    #[test]
+    fn literal_escaping() {
+        assert_eq!(Value::Text("o'brien; DROP TABLE x--".into()).literal().unwrap(),
+                   "'o''brien; DROP TABLE x--'");
+        assert_eq!(Value::Null.literal().unwrap(), "NULL");
+    }
+
+    #[test]
+    fn literal_rejects_embedded_nul() {
+        // A NUL byte in a text parameter would truncate the rendered SQL at
+        // the wire's NUL-terminated query frame -- must be refused, not
+        // silently passed through (NUL-truncation injection vector).
+        let err = Value::Text("evil\0 OR 1=1".into()).literal()
+            .expect_err("embedded NUL must be rejected");
+        assert!(err.0.contains("NUL"), "error should mention NUL: {}", err.0);
+    }
+
+    /// Regression test for the "auth error swallowed to a frame letter"
+    /// defect: expect_n() (and the other handshake/auth "unexpected frame"
+    /// sites it shares read_error_body with) used to report only the frame
+    /// letter on 'E' — e.g. GSS auth's "expected 'R' continuation, got
+    /// 0x45" — throwing away the appliance's own ErrorResponse text. Live
+    /// case: an appliance refusing auth for a user pinned to AUTH LOCAL said
+    /// exactly why, and the driver discarded it, costing four rounds of
+    /// guessing. Uses a UnixStream pair so the real byte-reading code
+    /// (read_byte/read_i32/read_body) is exercised — no appliance needed.
+    fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection {
+        Connection {
+            s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
+            local_data_dir: None, ext_refused: None,
+        }
+    }
+
+    fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
+        let body = msg.as_bytes();
+        sock.write_all(&(body.len() as i32).to_be_bytes()).unwrap();
+        sock.write_all(body).unwrap();
+    }
+
+    #[test]
+    fn expect_n_surfaces_server_message_on_error_frame() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        let server_msg = "authentication method 'GSSAPI' not permitted for user; \
+                           account is pinned to AUTH LOCAL";
+        server.write_all(&[b'E']).unwrap();
+        write_error_body(&mut server, server_msg);
+
+        let err = c.expect_n("USER").expect_err("expect_n should fail on 'E'");
+        let msg = err.0;
+        assert!(msg.contains("AUTH LOCAL"), "must contain the server's own wording: {msg}");
+        assert!(msg.contains("authentication failed"), "must say authentication failed: {msg}");
+        assert!(msg.contains("'E'"), "frame letter kept as secondary context: {msg}");
+    }
+
+    #[test]
+    fn expect_n_non_error_frame_keeps_old_letter_report() {
+        // Any OTHER unexpected byte has no message body — confirm the
+        // frame-letter report still applies unchanged for that case.
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        server.write_all(&[b'Z']).unwrap();
+
+        let err = c.expect_n("USER").expect_err("expect_n should fail on 'Z'");
+        assert!(err.0.contains("expected 'N'"), "non-error frame must keep the old report: {}", err.0);
+    }
+}
+
+/// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
+/// the socket fd alive) while satisfying its Read+Write bound.
+#[cfg(feature = "tls")]
+struct BoxKeeper(Box<dyn Stream>);
+#[cfg(feature = "tls")]
+impl std::io::Read for BoxKeeper {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) }
+}
+#[cfg(feature = "tls")]
+impl std::io::Write for BoxKeeper {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.write(b) }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}

@@ -1,0 +1,19 @@
+# smartwire-dotnet: SslVerify proven to VERIFY (GH #3)
+#
+# Appliance addresses substituted. Generations: NPS 7.2.1.11 (<appliance-a>) and
+# NPS 11.2.1.10 (<appliance-b>), both with rotated certificates. 2026-07-31.
+
+[<appliance-a>] [OK] SslVerify unset (default none) -> connected and verified
+[<appliance-a>] [OK] SslVerify=ca, unpinned -> refused, as it must be
+[<appliance-a>] [OK] SslVerify=ca + pinned certificate -> connected and verified
+[<appliance-a>] [OK] SslRootCert alone (implies ca) -> connected and verified
+[<appliance-a>] [OK] SslVerify=full + pinned -> connected (certificate name matches "<appliance-a>")
+[<appliance-a>] [OK] SslVerify=<invalid> -> refused, as it must be
+[<appliance-b>] [OK] SslVerify unset (default none) -> connected and verified
+[<appliance-b>] [OK] SslVerify=ca, unpinned -> refused, as it must be
+[<appliance-b>] [OK] SslVerify=ca + pinned certificate -> connected and verified
+[<appliance-b>] [OK] SslRootCert alone (implies ca) -> connected and verified
+[<appliance-b>] [OK] SslVerify=full + pinned -> connected (certificate name matches "<appliance-b>")
+[<appliance-b>] [OK] SslVerify=<invalid> -> refused, as it must be
+
+all checks passed

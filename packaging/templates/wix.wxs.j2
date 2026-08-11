@@ -1,0 +1,316 @@
+{#-
+  WiX v5 authoring for one driver's Windows installer.
+
+  Two things in here are load-bearing and easy to break:
+
+  1. GUIDs are DETERMINISTIC (see renderers.stable_guid). Windows Installer keys
+     upgrade and reference-counting behaviour on them, so a GUID that changes per
+     build turns an upgrade into a second side-by-side install.
+
+  2. The Windows SSO feature is deliberately VISIBLE and OPT-IN, never silent in
+     either direction. Level="1000" is above the default INSTALLLEVEL of 100, so
+     it ships switched OFF but still appears in the feature tree where the
+     operator can read what it does and choose it. WixUI_FeatureTree is what
+     actually puts that choice on screen — without it the feature would exist but
+     never be offered, which is the "hidden" outcome we were told to avoid.
+-#}
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="{{ product_name }}"
+           Manufacturer="Smart Associates"
+           Version="{{ msi_version }}"
+           UpgradeCode="{{ upgrade_code }}"
+           Scope="perMachine"
+           Compressed="yes">
+
+    {#- An explicit downgrade message beats the installer's default, which reads
+        as a generic failure and generates a support call.
+
+        AllowSameVersionUpgrades="yes" is the other half of the GH #11 fix:
+        without it, installing an MSI whose ProductVersion equals the one
+        already on the machine is NOT treated as an upgrade at all -- Windows
+        Installer sees "already installed" and no-ops silently, success
+        dialog and all, even though msi_version (see renderers.py) already
+        makes a genuine same-version rebuild rare in practice. Setting this
+        makes the residual case (an operator re-running the exact same
+        installer twice) a real remove-then-reinstall instead of a silent
+        skip, closing off the "reported success, changed nothing" failure
+        mode entirely rather than just making it less likely. -#}
+    <MajorUpgrade DowngradeErrorMessage="A newer version of {{ product_name }} is already installed. Uninstall it first if you need to go back to [ProductVersion]."
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    {#- DBeaver rewrites its own drivers.xml from its in-memory registry when it
+        exits. Installing THIS jar with DBeaver open is harmless -- the file copy
+        doesn't touch drivers.xml -- but the driver won't be usable until the
+        separate DBeaver-configuration step (setup-dbeaver.ps1 or
+        --install-dbeaver) runs, and running that step while DBeaver is still
+        open would have its edit silently discarded on DBeaver's next exit. So
+        this detects and INFORMS rather than blocks: PromptToContinue (not
+        TerminateProcess) shows the standard Windows Installer "files in use"
+        dialog naming the reason, and the operator can choose to close DBeaver
+        and continue, or proceed anyway and configure DBeaver later. Two
+        executable names are checked because the DBeaver Windows build ships as
+        either dbeaver64.exe (standalone/MSI installs) or dbeaver.exe (some
+        Microsoft Store/MSIX builds' visible process name) -- neither is an IBM
+        identifier, both are DBeaver Corp's own executable names, referenced
+        here only to detect them running, never renamed or altered. -#}
+    <util:CloseApplication Id="CloseDBeaver64"
+                           Target="dbeaver64.exe"
+                           CloseMessage="no"
+                           PromptToContinue="yes"
+                           ElevatedCloseMessage="no"
+                           RebootPrompt="no"
+                           Description="DBeaver is running. DBeaver rewrites its driver configuration (drivers.xml) from memory when it exits, so any driver setup performed while it is open will be silently discarded. It is safe to continue installing the driver files now, but close DBeaver before running the DBeaver configuration step." />
+    <util:CloseApplication Id="CloseDBeaverExe"
+                           Target="dbeaver.exe"
+                           CloseMessage="no"
+                           PromptToContinue="yes"
+                           ElevatedCloseMessage="no"
+                           RebootPrompt="no"
+                           Description="DBeaver is running. DBeaver rewrites its driver configuration (drivers.xml) from memory when it exits, so any driver setup performed while it is open will be silently discarded. It is safe to continue installing the driver files now, but close DBeaver before running the DBeaver configuration step." />
+
+    <!-- Shown in Apps &amp; Features. IBM marks appear here as descriptive prose
+         only, never as part of a name we author. -->
+    <SummaryInformation Description="{{ driver.summary }}" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+{% macro directory_tree(dirs, indent) %}
+{% for d in dirs %}
+{{ indent }}<Directory Id="{{ d.id }}" Name="{{ d.name }}">
+{{ directory_tree(d.children, indent ~ '  ') }}
+{{ indent }}</Directory>
+{% endfor %}
+{% endmacro %}
+{{ directory_tree(layout, '      ') }}
+    </StandardDirectory>
+
+    <!-- Payload components. One component per file keeps the reference counting
+         honest when two drivers share an install directory.
+
+         GH #11's second cause (unversioned files like jars/.ps1 falling back to
+         a created/modified TIMESTAMP heuristic that refuses to overwrite what
+         looks like user-modified data) was investigated by adding an explicit
+         File/@DefaultVersion here — and REVERTED after a live Windows build +
+         install proved it counterproductive: WiX's own build warning
+         (WIX1103) says outright that giving an unversioned file a DefaultVersion
+         means "no entry for this file will be placed in the MsiFileHash table."
+         That table is what the timestamp heuristic exists to substitute for —
+         its ABSENCE is what triggers the heuristic in the first place, so
+         DefaultVersion was disabling the exact mechanism (Windows Installer
+         hashing the file into MsiFileHash for every CAB'd payload by default)
+         that already gives a real, content-based replace-or-keep decision.
+         No File-level override is needed: leaving File bare lets `wix build`
+         compute that hash automatically, and the ProductVersion/
+         AllowSameVersionUpgrades fix above is what makes each build's hash
+         actually get compared instead of the install being skipped outright
+         as "already installed." Confirmed live: a rebuilt payload replaced the
+         installed file correctly once (a) ProductVersion increased and (b) no
+         other process (DBeaver, in the observed case) held the target file
+         open — see packaging/proof/transcripts/operational-audit.log. -->
+{% for d in flat_dirs %}
+{% for f in d.files %}
+    <Component Id="{{ f.component_id }}" Guid="{{ f.guid }}" Directory="{{ d.id }}">
+      <File Id="{{ f.id }}" Name="{{ f.name }}" Source="{{ f.src }}" KeyPath="yes" />
+    </Component>
+{% endfor %}
+{% endfor %}
+
+{% if windows_env %}
+    <!-- Environment wiring is what makes the driver "pop in" for RStudio and
+         DBeaver users instead of requiring manual path editing. Part/Action are
+         set so we append to (never overwrite) a variable the machine already
+         has, and Permanent="no" so an uninstall cleans up after itself. -->
+    <Component Id="EnvironmentSettings" Guid="{{ env_component_guid }}" Directory="{{ env_directory_id }}">
+      <CreateFolder />
+{% for var in windows_env %}
+      <Environment Id="{{ var.id }}"
+                   Name="{{ var.name }}"
+                   Value="{{ var.value }}"
+                   Action="{{ var.action }}"
+                   Part="{{ var.part }}"
+                   System="yes"
+                   Permanent="no" />
+{% endfor %}
+    </Component>
+{% endif %}
+
+    {#- The Kerberos/SSO registry choice is NOT a bare <RegistryValue> --
+        Windows Defender Credential Guard makes allowtgtsessionkey provably
+        inert (the LSA never exports the TGT session key to user mode under
+        Credential Guard, so there is nothing for this value to expose), and
+        offering a change that cannot possibly help is worse than offering
+        nothing. WiX has no clean way to express "query Win32_DeviceGuard over
+        WMI and skip a component" as a declarative condition, so per the
+        operator's instruction we push the detection into the feature's own
+        custom action (setup-windows-sso.ps1) instead: it performs the SAME
+        check setup-kerberos.ps1's audit uses and either sets the value or
+        logs a clear no-op, but never both silently offers and silently fails
+        to do anything. -#}
+    <Component Id="WindowsSsoScriptFile" Guid="{{ sso_component_guid }}" Directory="{{ env_directory_id }}">
+      <File Id="WindowsSsoScriptFileId" Name="setup-windows-sso.ps1" Source="{{ windows_sso_script_src }}" KeyPath="yes" />
+    </Component>
+
+    {#- Same elevation reasoning as RunKerberosSetup below: HKLM writes need
+        Execute="deferred" Impersonate="no". Return="check" here (NOT
+        "ignore") because unlike the Kerberos auto-config script, THIS
+        feature was explicitly opted into by the operator (Level=1000,
+        off by default) -- if it fails for a reason other than "Credential
+        Guard makes it a no-op" (which the script itself handles as a clean
+        exit 0), that is worth surfacing rather than swallowing. -#}
+    <CustomAction Id="RunWindowsSsoSetup"
+                  Directory="{{ env_directory_id }}"
+                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -File "[{{ env_directory_id }}]setup-windows-sso.ps1" -Configure'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    {#- Self-configuring Kerberos: ships the SAME setup-kerberos.ps1 that also
+        runs standalone, so there is exactly one implementation to keep
+        correct. The file is staged alongside the driver payload so the
+        deferred custom action below can find it via the resolved install
+        directory. -#}
+    <Component Id="KerberosScriptFile" Guid="{{ kerberos_script_component_guid }}" Directory="{{ env_directory_id }}">
+      <File Id="KerberosScriptFileId" Name="setup-kerberos.ps1" Source="{{ kerberos_script_src }}" KeyPath="yes" />
+    </Component>
+
+    {#- Execute="deferred" Impersonate="no" is what gives this action the
+        elevation it needs to write %WINDIR%\krb5.ini and (if MIT Kerberos is
+        installed) C:\ProgramData\MIT\Kerberos5\krb5.ini -- both machine-wide
+        locations a non-elevated, per-user custom action could not touch.
+        -ExecutionPolicy Bypass scopes ONLY to this child powershell.exe
+        process; it does not change the machine's script execution policy.
+        Return="ignore" is deliberate: the script's OWN safety rules already
+        make "nothing to do" (no realm, config already present) an intended,
+        successful outcome, and a genuine internal script bug must not fail
+        the entire product install over an optional convenience feature --
+        the script's own IT-admin handoff document is how a real blocker
+        surfaces to the operator, not a fatal MSI error. -#}
+    <CustomAction Id="RunKerberosSetup"
+                  Directory="{{ env_directory_id }}"
+                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -File "[{{ env_directory_id }}]setup-kerberos.ps1" -Configure'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+{% if offer_dbeaver_registration %}
+    {#- DBeaver's driver configuration is PER-USER (%APPDATA%\DBeaverData\...),
+        never machine-wide, so this custom action MUST run as the installing
+        user's own identity -- Impersonate="yes" -- never as SYSTEM (which
+        Execute="deferred" Impersonate="no" above runs as). These are
+        deliberately two SEPARATE custom actions with opposite Impersonate
+        values; a single action cannot be both elevated and user-identity. -#}
+    <Component Id="DbeaverScriptFile" Guid="{{ dbeaver_script_component_guid }}" Directory="{{ env_directory_id }}">
+      <File Id="DbeaverScriptFileId" Name="setup-dbeaver.ps1" Source="{{ dbeaver_script_src }}" KeyPath="yes" />
+    </Component>
+
+    {#- Registers ONLY the driver definition (class name + jar path) in
+        DBeaver's drivers.xml -- never a saved connection, host, database or
+        credential; setup-dbeaver.ps1 itself refuses outright if DBeaver is
+        currently running (it would silently discard the edit on exit), which
+        is why this must be scheduled AFTER the util:CloseApplication checks
+        above have had their chance to prompt the operator to close it.
+        Return="ignore": correct when the installing user is not the DBeaver
+        user (multi-user machine) -- the script then does nothing useful, and
+        that must not fail the whole product install; the JAR/registry
+        components above are still fully functional either way. -#}
+    <CustomAction Id="RunDbeaverSetup"
+                  Directory="{{ env_directory_id }}"
+                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -File "[{{ env_directory_id }}]setup-dbeaver.ps1" -InstallDbeaver'
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+{% endif %}
+
+    <Feature Id="Main"
+             Title="{{ product_name }}"
+             Description="{{ driver.summary }}"
+             Level="1"
+             AllowAbsent="no">
+{% for d in flat_dirs %}
+{% for f in d.files %}
+      <ComponentRef Id="{{ f.component_id }}" />
+{% endfor %}
+{% endfor %}
+{% if windows_env %}
+      <ComponentRef Id="EnvironmentSettings" />
+{% endif %}
+    </Feature>
+
+    {#- Level 1000 > default INSTALLLEVEL 100 = present in the tree, unselected
+        until the operator selects it. The description is the whole point of the
+        requirement: it must state what the change enables AND the trade-off, so
+        the choice is informed rather than a bare toggle. -#}
+    <Feature Id="WindowsSso"
+             Title="Enable native Windows single sign-on (changes a system setting)"
+             Description="Optional, off by default. Sets the Windows registry value allowtgtsessionkey=1, which lets applications read the Kerberos ticket session key from the Windows credential cache. Turning this on allows Java-based tools such as DBeaver to sign in automatically as your logged-in Windows account, with no separate kinit step. Microsoft ships this setting disabled because it exposes that session key to any application running as you, so enable it only if your security policy permits. Self-disabling: if this machine has Windows Defender Credential Guard running, the value is provably inert (Credential Guard never exports the session key to user mode at all), so selecting this feature will detect that and log a clear no-op instead of writing anything — install MIT Kerberos for Windows and run kinit there instead, or use this driver's SSPI helper if it ships one; either needs no registry change. Uninstalling removes the value again where it was set."
+             Level="1000"
+             AllowAdvertise="no">
+      <ComponentRef Id="WindowsSsoScriptFile" />
+    </Feature>
+
+    {#- Level 1 = present AND selected by default (unlike WindowsSso above),
+        justified because the action is a safe no-op in every risky case: it
+        never overwrites an existing config and never runs at all without a
+        discoverable realm. It is still a REAL, visible, deselectable Feature
+        -- never silent -- so an operator who wants to opt out still can. -#}
+    <Feature Id="KerberosAutoConfig"
+             Title="Automatically configure Kerberos single sign-on for Java tools"
+             Description="On by default. Writes %WINDIR%\krb5.ini (and, if MIT Kerberos for Windows is installed, its separate config file too) so Java-based tools such as DBeaver can find this machine's Kerberos realm and KDC automatically -- the same information Windows' own ticket cache already has, which Java's Kerberos implementation cannot otherwise read. NEVER overwrites a config file that already exists, and never runs at all if this machine's domain cannot be determined. If it cannot complete (e.g. not run elevated), it leaves a plain-English request on your Desktop describing exactly what an IT administrator would need to do instead. Uninstalling does not remove any krb5.ini this created, since other Kerberos-using software on the machine may by then depend on it."
+             Level="1"
+             AllowAdvertise="no">
+      <ComponentRef Id="KerberosScriptFile" />
+    </Feature>
+
+{% if offer_dbeaver_registration %}
+    {#- Also default ON, same reasoning as KerberosAutoConfig: registering
+        ONLY the driver definition is safe and idempotent, and the script
+        itself declines (Return="ignore", no partial/wrong-profile write)
+        when it cannot identify the right per-user profile or DBeaver is
+        currently running -- so the risky cases self-exclude, same as the
+        Kerberos feature above. -#}
+    <Feature Id="DbeaverAutoRegister"
+             Title="Automatically register this driver in DBeaver"
+             Description="On by default. Adds this driver's definition (class name and jar path only) to DBeaver's driver list for the user account performing this installation, so DBeaver can find it with no manual driver configuration. Never creates or changes a saved connection, host, database or credential. Runs as the installing user (not as SYSTEM), so on a shared/multi-user machine it only configures the account that is actually installing right now -- if that is not the account that will use DBeaver, or DBeaver is open at the time (which discards the edit on exit), this step quietly does nothing and the driver must be registered by running setup-dbeaver.ps1 as that user afterward; installation of the driver files themselves is unaffected either way."
+             Level="1"
+             AllowAdvertise="no">
+      <ComponentRef Id="DbeaverScriptFile" />
+    </Feature>
+{% endif %}
+
+    {#- NOT REMOVE~="ALL" scopes both actions to install/repair/upgrade, never
+        to uninstall (there is nothing to "undo" here -- a removed krb5.ini
+        would risk breaking other Kerberos-using software that may have since
+        come to depend on it, per the Feature description above). The
+        &FeatureId=3 condition additionally makes each action a genuine no-op
+        when the operator deselected that Feature in the tree -- Level="1"
+        default-on is not the same guarantee as "actually selected". Scheduled
+        After InstallFiles so the payload (including these very scripts) has
+        already been copied to disk before either script can be invoked. -#}
+    <InstallExecuteSequence>
+      {#- WiX v4/v5's <Custom> schema takes the condition as a Condition=
+          ATTRIBUTE, not inner text (verified live on the Windows build host --
+          inner text compiles under WiX v3 tutorials this pattern is often
+          copied from, but v4/v5 rejects it with WIX0400 "illegal inner
+          text"). -#}
+      <Custom Action="RunKerberosSetup" After="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot; AND &amp;KerberosAutoConfig=3" />
+      {#- &WindowsSso=3 mirrors the &KerberosAutoConfig=3 pattern above: only
+          fires when the operator actually selected this (off-by-default)
+          feature, not merely because it is present in the tree. -#}
+      <Custom Action="RunWindowsSsoSetup" After="RunKerberosSetup" Condition="NOT REMOVE~=&quot;ALL&quot; AND &amp;WindowsSso=3" />
+{% if offer_dbeaver_registration %}
+      <Custom Action="RunDbeaverSetup" After="RunKerberosSetup" Condition="NOT REMOVE~=&quot;ALL&quot; AND &amp;DbeaverAutoRegister=3" />
+{% endif %}
+    </InstallExecuteSequence>
+
+    {#- Without a UI the feature tree is never displayed, so the SSO choice would
+        exist but never be offered — exactly the silent behaviour we must avoid.
+        FeatureTree is the minimal UI that renders selectable features. -#}
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="{{ license_rtf }}" />
+
+  </Package>
+</Wix>

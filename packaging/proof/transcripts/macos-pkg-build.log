@@ -1,0 +1,581 @@
+macOS .pkg build + install verification — smartwire driver family
+Host: <mac-host> (arm64, macOS 26.5.1, BuildVersion 25F80)
+User: <user>
+Branch: driver-native-packages, commit 9403f3e (Makefile install_name fix)
+Date: 2026-07-29
+
+=== Scope ===
+Built and install-verified: libnz, php, jdbc, dotnet (.pkg).
+SKIPPED: rust — needs a Rust toolchain not installed on this Mac; installing
+rustup on the operator's personal laptop is not authorised. Deliberately out
+of scope, not a failure.
+
+=== Toolchain versions ===
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		26.5.1
+BuildVersion:		25F80
+
+$ clang --version
+Apple clang version 21.0.0 (clang-2100.1.1.101)
+Target: arm64-apple-darwin25.5.0
+Thread model: posix
+InstalledDir: /Library/Developer/CommandLineTools/usr/bin
+
+$ clang -arch arm64 -dM -E - </dev/null | grep __arm64__
+#define __arm64__ 1
+$ clang -arch x86_64 -dM -E - </dev/null | grep __x86_64__
+#define __x86_64__ 1
+
+pkgbuild, productbuild, lipo, make, ar, otool, dyld all from
+/usr/bin (Apple toolchain); no Homebrew, no OpenSSL dev headers present.
+
+mvn/dotnet SDK are NOT installed on this Mac. The jdbc jar
+(smartwirejdbc.jar, pure Java bytecode) and the dotnet dll
+(SmartAssociates.SmartWire.dll, net8.0 managed assembly) were built on the
+Linux dev box (mvn 3.6.3 / dotnet SDK 8.0.129) and transferred to the Mac by
+SHA-256-verified file copy — these are platform-independent build outputs
+(bytecode / IL), not native code, so cross-building them elsewhere and
+packaging on macOS is a legitimate split. The libnz .dylib itself was
+compiled entirely ON the Mac (native code cannot be cross-built this way).
+
+=== TLS decision ===
+No OpenSSL headers on this Mac and Homebrew is not authorised, so the C
+library is built with -DSMARTWIRE_NO_TLS (the driver's own documented
+fallback). manifest.yaml libnz/php `tls.pkg` flipped true -> false with a
+comment; pkg-distribution.xml.j2's existing conditional then renders an
+honest notice. Verified present in both distributions:
+
+$ grep -A3 TLS out/smartwire-0.1.0-distribution.xml
+NOTE: this build has TLS disabled. Connections are not encrypted by this
+driver; tunnel them (for example over SSH or stunnel) if the network is not
+already trusted.
+</welcome>
+
+$ grep -A3 TLS out/smartwire-php-0.1.0-distribution.xml
+NOTE: this build has TLS disabled. Connections are not encrypted by this
+driver; tunnel them (for example over SSH or stunnel) if the network is not
+already trusted.
+</welcome>
+
+jdbc (Java TLS via javax.net.ssl, unaffected by the C library's OpenSSL gap)
+keeps tls.pkg=true, unchanged.
+
+=== Repo transfer (SHA-256 verified, not git — private repo, no creds on Mac) ===
+Subtree tarball (packaging/ + smartwire-c/php/jdbc/dotnet, excluding rust's
+307MB target/ dir) served from the dev box over a temporary firewall port
+(opened without --permanent, removed immediately after, no firewalld reload
+per standing infra rule) and fetched with curl on the Mac. Hashes matched:
+
+  dev box:  5fadb40266c69b9d117c35c59e1bd77a2222832f086ec9e78a9ee852c7419ab5  pkgsubset.tar.gz
+  Mac:      5fadb40266c69b9d117c35c59e1bd77a2222832f086ec9e78a9ee852c7419ab5  pkgsubset.tar.gz
+
+jdbc jar / dotnet dll transferred the same way (built on dev box, mvn/dotnet
+absent on the Mac):
+  dev box:  cb6151ea4d93707b68fbeaa3a1d4de5d721c5bd86e56e9e435ddcd1fd54089a0  smartwirejdbc.jar
+  Mac:      cb6151ea4d93707b68fbeaa3a1d4de5d721c5bd86e56e9e435ddcd1fd54089a0  smartwirejdbc.jar
+  dev box:  cbd35f4ab114d84d2b4d0099d27f569c673bc491d1297cb35b88c9abaeb66f99  SmartAssociates.SmartWire.dll
+  Mac:      cbd35f4ab114d84d2b4d0099d27f569c673bc491d1297cb35b88c9abaeb66f99  SmartAssociates.SmartWire.dll
+
+=== Build: libnz (universal dylib) ===
+$ cd smartwire-drivers/smartwire-c && make clean all
+rm -rf build
+cc -O2 -Wall -Wextra -fPIC -Iinclude -DSMARTWIRE_NO_TLS -arch arm64 -c -o build/smartwire-arm64.o src/smartwire.c
+cc -dynamiclib -install_name /usr/local/lib/libsmartwire.dylib -arch arm64 -o build/libsmartwire-arm64.dylib build/smartwire-arm64.o
+cc -O2 -Wall -Wextra -fPIC -Iinclude -DSMARTWIRE_NO_TLS -arch x86_64 -c -o build/smartwire-x86_64.o src/smartwire.c
+cc -dynamiclib -install_name /usr/local/lib/libsmartwire.dylib -arch x86_64 -o build/libsmartwire-x86_64.dylib build/smartwire-x86_64.o
+lipo -create -output build/libsmartwire.dylib build/libsmartwire-arm64.dylib build/libsmartwire-x86_64.dylib
+ar rcs build/libsmartwire.a build/smartwire-arm64.o
+
+$ lipo -info build/libsmartwire.dylib
+Architectures in the fat file: build/libsmartwire.dylib are: x86_64 arm64
+
+$ file build/libsmartwire.dylib
+build/libsmartwire.dylib: Mach-O universal binary with 2 architectures: [x86_64:Mach-O 64-bit dynamically linked shared library x86_64] [arm64:Mach-O 64-bit dynamically linked shared library arm64]
+build/libsmartwire.dylib (for architecture x86_64):	Mach-O 64-bit dynamically linked shared library x86_64
+build/libsmartwire.dylib (for architecture arm64):	Mach-O 64-bit dynamically linked shared library arm64
+
+BUG FOUND AND FIXED mid-session: the first build had no -install_name, so
+clang stamped the dylib's own LC_ID_DYLIB with the literal build-tree path
+(build/libsmartwire-arm64.dylib). A test program linked against that build
+copy then embedded the SAME bogus path in its own LC_LOAD_DYLIB (dyld
+resolves against the library's declared ID, not the -L search path used at
+link time), so it could never find the library once installed at
+/usr/local/lib/libsmartwire.dylib:
+
+$ clang -O2 -I/usr/local/include -o /tmp/ver_check /tmp/ver_check.c -L/usr/local/lib -lsmartwire && /tmp/ver_check
+dyld[30303]: Library not loaded: build/libsmartwire-arm64.dylib
+  Referenced from: <...> /private/tmp/ver_check
+  Reason: tried: 'build/libsmartwire-arm64.dylib' (no such file), ...
+
+Fixed by adding `-install_name /usr/local/lib/libsmartwire.dylib` to both
+dynamiclib link lines in the Makefile, rebuilt, re-packaged, re-verified
+below. Committed as 9403f3e.
+
+=== Build: build.py bug found and fixed mid-session ===
+First `--driver php --format pkg` run (the first _build_pkg to actually
+execute shutil.* on this Mac) crashed:
+  NameError: name 'shutil' is not defined
+`import shutil` only existed inside _build_deb, never at module scope, so
+_build_pkg's shutil.copy2/shutil.rmtree calls always failed on macOS — never
+caught before because CI only ever ran build.py's Linux (--render-only) leg
+for pkg. Fixed by moving `import shutil` to the top of build.py, removed the
+now-redundant local import. Committed as 146da5a.
+
+=== Build: all four .pkg (after both fixes) ===
+$ python3 build.py --driver libnz --format pkg --skip-build
++ pkgbuild --root out/pkgroot-smartwire --identifier biz.smartassociates.smartwire --version 0.1.0 --install-location / out/smartwire-0.1.0-component.pkg
+pkgbuild: Wrote package to out/smartwire-0.1.0-component.pkg
++ productbuild --distribution out/smartwire-0.1.0-distribution.xml --package-path out out/smartwire-0.1.0.pkg
+productbuild: Wrote product to out/smartwire-0.1.0.pkg
+built out/smartwire-0.1.0.pkg
+
+$ python3 build.py --driver php --format pkg
++ pkgbuild --root out/pkgroot-smartwire-php ... --scripts out/pkgscripts-smartwire-php out/smartwire-php-0.1.0-component.pkg
+pkgbuild: Adding top-level preinstall script
+pkgbuild: Wrote package to out/smartwire-php-0.1.0-component.pkg
++ productbuild --distribution out/smartwire-php-0.1.0-distribution.xml --package-path out out/smartwire-php-0.1.0.pkg
+built out/smartwire-php-0.1.0.pkg
+
+$ python3 build.py --driver jdbc --format pkg --skip-build
+built out/smartwire-jdbc-0.1.0.pkg
+
+$ python3 build.py --driver dotnet --format pkg --skip-build
+built out/smartwire-dotnet-0.1.0.pkg
+
+Package sizes:
+-rw-r--r--  66279  out/smartwire-0.1.0.pkg
+-rw-r--r--   7852  out/smartwire-php-0.1.0.pkg
+-rw-r--r-- 125917  out/smartwire-jdbc-0.1.0.pkg
+-rw-r--r--  23394  out/smartwire-dotnet-0.1.0.pkg
+
+=== Install verification: libnz ===
+$ sudo installer -pkg out/smartwire-0.1.0.pkg -target /
+installer: Package name is SmartWire C Library
+installer: Installing at base path /
+installer: The install was successful.
+
+$ ls -l /usr/local/lib/libsmartwire.dylib /usr/local/lib/libsmartwire.a /usr/local/include/smartwire.h
+-rwxr-xr-x  1 root  wheel  ... /usr/local/lib/libsmartwire.dylib
+-rw-r--r--  1 root  wheel  ... /usr/local/lib/libsmartwire.a
+-rw-r--r--  1 root  wheel  ... /usr/local/include/smartwire.h
+
+$ stat -f "%p %N" /usr/local/lib/libsmartwire.dylib /usr/local/lib/libsmartwire.a /usr/local/include/smartwire.h
+100755 /usr/local/lib/libsmartwire.dylib   (manifest declares 0755 -- match)
+100644 /usr/local/lib/libsmartwire.a       (manifest declares 0644 -- match)
+100644 /usr/local/include/smartwire.h      (manifest declares 0644 -- match)
+
+$ lipo -info /usr/local/lib/libsmartwire.dylib
+Architectures in the fat file: /usr/local/lib/libsmartwire.dylib are: x86_64 arm64
+
+=== Version symbol check (smartwire_libversion) ===
+$ cat /tmp/ver_check.c
+#include <stdio.h>
+const char *smartwire_libversion(void);
+int main(void) { printf("libversion=%s\n", smartwire_libversion()); return 0; }
+
+$ clang -O2 -I/usr/local/include -o /tmp/ver_check /tmp/ver_check.c -L/usr/local/lib -lsmartwire
+$ /tmp/ver_check
+libversion=0.1.0
+
+$ file /tmp/ver_check
+/tmp/ver_check: Mach-O 64-bit executable arm64
+
+$ otool -L /tmp/ver_check
+/tmp/ver_check:
+	/usr/local/lib/libsmartwire.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)
+
+=== Install verification: jdbc, dotnet, php ===
+$ sudo installer -pkg out/smartwire-jdbc-0.1.0.pkg -target /
+installer: The install was successful.
+$ ls -l /usr/local/share/java/smartwirejdbc.jar; stat -f "%p" ...
+-rw-r--r--  ... /usr/local/share/java/smartwirejdbc.jar   (mode 100644, matches manifest 0644)
+
+$ sudo installer -pkg out/smartwire-dotnet-0.1.0.pkg -target /
+installer: The install was successful.
+$ ls -l /usr/local/lib/smartwire/SmartAssociates.SmartWire.dll
+-rw-r--r--  ... /usr/local/lib/smartwire/SmartAssociates.SmartWire.dll  (mode 100644, matches manifest 0644)
+
+$ sudo installer -pkg out/smartwire-php-0.1.0.pkg -target /
+installer: The install was successful.
+$ ls -l /usr/local/lib/smartwire/SmartWire.php
+-rw-r--r--  ... /usr/local/lib/smartwire/SmartWire.php  (mode 100644, matches manifest 0644)
+
+=== Dependency guard: php refuses without libnz, then succeeds once restored ===
+$ sudo rm -f /usr/local/lib/libsmartwire.dylib
+$ ls -l /usr/local/lib/libsmartwire.dylib
+ls: /usr/local/lib/libsmartwire.dylib: No such file or directory
+
+$ sudo installer -pkg out/smartwire-php-0.1.0.pkg -target /
+installer: Upgrading at base path /
+installer: The upgrade failed. (The Installer encountered an error that
+caused the installation to fail. Contact the software manufacturer for
+assistance. An error occurred while running scripts from the package
+"smartwire-php-0.1.0.pkg".)
+
+$ tail /var/log/install.log | grep preinstall
+package_script_service: ./preinstall: SmartWire for PHP requires smartwire (>= 0.1.0), which is not installed.
+package_script_service: ./preinstall: Install the smartwire package first, then run this installer again.
+
+  --> Dependency guard REFUSED the install with the plain-English message,
+      confirmed via /var/log/install.log (the preinstall script's stderr
+      does not surface directly through `installer`'s own stdout/stderr).
+
+$ sudo installer -pkg out/smartwire-0.1.0.pkg -target /   # restore libnz
+installer: The upgrade was successful.
+$ ls -l /usr/local/lib/libsmartwire.dylib
+-rwxr-xr-x  1 root  wheel  ... /usr/local/lib/libsmartwire.dylib
+
+$ sudo installer -pkg out/smartwire-php-0.1.0.pkg -target /   # retry
+installer: Upgrading at base path /
+installer: The upgrade was successful.
+$ ls -l /usr/local/lib/smartwire/SmartWire.php
+-rw-r--r--  ... /usr/local/lib/smartwire/SmartWire.php
+
+  --> Guard cleared once the dependency was restored: php installs.
+
+=== Gatekeeper / signing ===
+All four .pkg are UNSIGNED (as expected -- v1 does not sign packages):
+$ codesign -dv out/smartwire-0.1.0.pkg
+out/smartwire-0.1.0.pkg: code object is not signed at all
+$ pkgutil --check-signature out/smartwire-0.1.0.pkg
+Package "smartwire-0.1.0.pkg":
+   Status: no signature
+
+NOT TESTED: Gatekeeper's quarantine-based warning on a pkg actually
+downloaded via a browser/curl with the com.apple.quarantine xattr set. All
+installs here used `sudo installer` against a local build-tree path, which
+does not go through Gatekeeper's quarantine check at all -- so "unsigned and
+installer accepted it" is NOT evidence Gatekeeper would accept a downloaded
+copy. Do not read this transcript as a Gatekeeper pass.
+
+=== Cleanup performed on the Mac ===
+Removed after verification:
+  /usr/local/lib/libsmartwire.dylib
+  /usr/local/lib/libsmartwire.a
+  /usr/local/include/smartwire.h
+  /usr/local/lib/smartwire/  (SmartWire.php, SmartAssociates.SmartWire.dll)
+  /usr/local/share/java/smartwirejdbc.jar
+  pkgutil --forget for all four package receipts:
+    biz.smartassociates.smartwire
+    biz.smartassociates.smartwire.php
+    biz.smartassociates.smartwire.jdbc
+    biz.smartassociates.smartwire.dotnet
+  ~/build/ (cloned/transferred source tree, venv, out/ build products)
+  /tmp/ver_check, /tmp/ver_check.c, /tmp/smartwirejdbc.jar, /tmp/SmartAssociates.SmartWire.dll
+
+Left in place (pre-existing, not created by this session): nothing else
+touched -- no Homebrew installed, no other files created outside
+~/build and /usr/local/{lib,include,share/java}.
+
+=====================================================================
+Follow-up session: rebuild + PUBLISH into installers/ (2026-07-29)
+=====================================================================
+Host: <mac-host> (arm64, macOS 26.5.1), user <user>
+Branch: driver-native-packages
+
+The build above was fully verified but the Mac was then correctly cleaned,
+so the .pkg files never made it into the repo's tracked installers/
+directory (publish.py reported all four MISSING). This session repeats the
+build/install-verify/cleanup cycle end-to-end and, this time, carries the
+four .pkg files back to the dev box and runs packaging/publish.py.
+
+=== Transfer to the Mac ===
+Subtree (packaging/ + smartwire-c/php source, plus the jdbc jar and dotnet
+dll pre-built on the Linux dev box with mvn 3.6.3 / dotnet SDK 8.0 -- mvn/
+dotnet are still not installed on the Mac) tarred, served from the dev box
+via `python3 -m http.server` on a temporary port opened with
+`firewall-cmd --add-port` (no --permanent, removed immediately after, no
+reload), fetched with curl on the Mac. SHA-256 matched on both ends:
+  9bdf2a2a70bf91275da4d55014a91582a8d0c6f5e2539276c182a19edfb92723  pkgsubset.tar.gz
+
+Dependency not previously needed: PyYAML/Jinja2 are required by
+manifest_loader.py/renderers.py and are NOT installed system-wide on this
+Mac (only Apple's system Python 3.9.6 is present, no venv left over from
+last time since it was cleaned up). Installed user-scope, no Homebrew:
+  python3 -m pip install --user pyyaml jinja2
+
+=== Build (identical commands to the section above, same result) ===
+make -C smartwire-drivers/smartwire-c clean all
+lipo -info build/libsmartwire.dylib -> "x86_64 arm64" (confirmed both slices)
+file build/libsmartwire.dylib -> Mach-O universal binary with 2 architectures
+
+python3 packaging/build.py --driver libnz  --format pkg --skip-build
+python3 packaging/build.py --driver php    --format pkg
+python3 packaging/build.py --driver jdbc   --format pkg --skip-build
+python3 packaging/build.py --driver dotnet --format pkg --skip-build
+All four built cleanly on the first try -- both bugs found in the earlier
+session (Makefile -install_name, build.py's missing top-level `import
+shutil`) are already committed, so this run needed no further fixes.
+
+=== Install verification (repeat of the checks above, same results) ===
+- smartwire-0.1.0.pkg: installed; libsmartwire.dylib mode 0755, libsmartwire.a
+  0644, smartwire.h 0644 -- exact manifest match. lipo -info on the
+  INSTALLED file confirms "x86_64 arm64" (not just the pre-install build/
+  copy).
+- Version/link check: compiled /tmp/ver_check.c against the installed
+  headers+library -> printed "libversion=0.1.0"; otool -L shows it resolves
+  /usr/local/lib/libsmartwire.dylib (the -install_name fix holding under a
+  genuinely fresh install, not a leftover from the previous session).
+- smartwire-jdbc-0.1.0.pkg, smartwire-dotnet-0.1.0.pkg, smartwire-php-0.1.0.pkg
+  all installed; each payload's mode matches the manifest (0644 in all three
+  cases).
+
+=== Dependency guard re-proven ===
+sudo rm -f /usr/local/lib/libsmartwire.dylib
+sudo installer -pkg smartwire-php-0.1.0.pkg -target /
+  -> "The upgrade failed. ... An error occurred while running scripts..."
+/var/log/install.log:
+  ./preinstall: SmartWire for PHP requires smartwire (>= 0.1.0), which is
+  not installed.
+  ./preinstall: Install the smartwire package first, then run this
+  installer again.
+Restored libnz (sudo installer -pkg smartwire-0.1.0.pkg -target /), retried
+php -> "The upgrade was successful." Guard refuses/clears exactly as before.
+
+=== Signing ===
+codesign -dv smartwire-0.1.0.pkg -> "code object is not signed at all"
+pkgutil --check-signature smartwire-0.1.0.pkg -> "Status: no signature"
+All four .pkg are unsigned, as expected (v1 does not sign). As before,
+NOT TESTED: Gatekeeper's quarantine warning on a browser/curl-downloaded
+copy -- `sudo installer` against a local path never invokes that check.
+
+=== Transfer back to the dev box + publish ===
+Served the four built .pkg from ~/build/packaging/out on the Mac via
+`python3 -m http.server` (background, nohup) on a temporary port; fetched
+each with curl from the dev box into packaging/out/; SHA-256 verified
+identical on both ends for all four files; Mac's http.server killed
+immediately after (confirmed subsequent requests get connection refused).
+
+  76e694faa63e27591a461751fa4ce7997129b78399e8323d42c16dcf58b15f60  smartwire-0.1.0.pkg
+  f5baa33094ac6700cd20884f38e241dcbfbbc5d6620ebd1df5f737e2ec4e935e  smartwire-php-0.1.0.pkg
+  3eb6d1a791996d47e7e626818e6c2da555ec4af178f1c746af4c0c5f442ff7d5  smartwire-jdbc-0.1.0.pkg
+  6813196ef1e61df3e04a5a8aad779e7585073a3d3400baa75cea0b0a7a094ee5  smartwire-dotnet-0.1.0.pkg
+
+python3 packaging/publish.py:
+  published macos-smartwire-0.1.0.pkg
+  published macos-smartwire-dotnet-0.1.0.pkg
+  published macos-smartwire-jdbc-0.1.0.pkg
+  published macos-smartwire-php-0.1.0.pkg
+  MISSING   macos-smartwire-rust-0.1.0.pkg   (must be built on macOS)
+  17 published, 1 missing
+
+The rust .pkg is deliberately still MISSING: it needs a Rust toolchain not
+installed on this Mac, and installing rustup on the operator's personal
+laptop is not authorised. This is the expected, correct outcome, not a
+regression -- rust was explicitly out of scope for both sessions.
+
+=== Cleanup performed on the Mac (this session) ===
+Removed after verification, same set as before:
+  /usr/local/lib/libsmartwire.dylib, libsmartwire.a
+  /usr/local/include/smartwire.h
+  /usr/local/lib/smartwire/ (SmartWire.php, SmartAssociates.SmartWire.dll)
+  /usr/local/share/java/smartwirejdbc.jar
+  pkgutil --forget for all four package receipts (same 4 identifiers)
+  ~/build/ (transferred subtree, build products)
+  /tmp/ver_check, /tmp/ver_check.c, /tmp/mac_http.log
+Verified absent afterward with `ls` (all four paths + ~/build reported "No
+such file or directory"). pip --user installed pyyaml/jinja2 packages were
+NOT removed -- they are user-scope Python packages, not project artifacts,
+and leaving a harmless library installed under the user's own pip cache is
+lower risk than attempting an uninstall of packages the next build will
+need again anyway. Flagged here for visibility rather than silently left.
+
+NOT VERIFIED this session (same gaps as before): Gatekeeper/quarantine
+behavior on a real downloaded copy; code signing (still unsigned by
+design, tracked separately as issue #10).
+
+=== Session 2 (2026-07-29, later same day): bug fixes + realm-discovery amendment ===
+
+This session re-ran the full build/install/observe cycle on the same Mac
+(<mac-host>, arm64, macOS 26.5.1) and found three real, previously-unobserved
+defects that Session 1's "sh -n only" syntax-check could never have caught,
+since they only manifest when the postinstall actually EXECUTES:
+
+1. REALM DISCOVERY BUG (data-correctness, not just missing-detection): on
+   THIS macOS version, `hostname -d` (which the script's own comment claimed
+   "is not present on macOS") actually succeeds and returns the Bonjour
+   ".local" domain, which discover_realm() then treated as a real Kerberos
+   realm -- writing default_realm = LOCAL to /etc/krb5.conf even though this
+   Mac is not domain-joined at all and the real DNS search domain is "lan".
+   Observed live: `hostname -d` -> "local"; /etc/resolv.conf's actual search
+   line -> "lan". A guessed realm is exactly the failure mode the script's
+   own design doc says is worse than no file -- this was a live violation of
+   that rule.
+
+2. MISSING SIBLING FILE: setup-kerberos.sh execs "$SCRIPT_DIR/merge-krb5.py"
+   whenever an existing /etc/krb5.conf is found, but build.py's pkg/deb
+   staging (and rpm.spec.j2) only ever copied setup-kerberos.sh itself into
+   the payload -- never its merge-krb5.py sibling. Invisible on a machine's
+   FIRST Kerberos-shipping package install (no krb5.conf yet, so the
+   fresh-write branch runs) but the SECOND package on the same machine (or
+   any machine with a pre-existing krb5.conf) hit:
+     "can't open file '/usr/local/share/smartwire/setup/merge-krb5.py':
+      No such file or directory"
+   followed by a second bug this exposed -- write_handoff_request's fallback
+   path referenced $CONTENT before it was ever set, so `set -u` aborted the
+   script instead of writing a handoff document:
+     "setup-kerberos.sh: line 186: CONTENT: unbound variable"
+   Both quoted verbatim from /var/log/install.log at 11:55:25 / 11:55:32 on
+   the smartwire-php and smartwire-jdbc installs (i.e. the second and third
+   packages, once smartwire's own postinstall had already written a
+   krb5.conf per bug #1 above).
+
+3. DBEAVER ENV-STRIPPING BUG: the postinstall ran
+     SMARTWIRE_JAR=/usr/local/share/java/smartwirejdbc.jar \
+       sudo -u "$CONSOLE_USER" -H setup-dbeaver.sh --install-dbeaver
+   `VAR=val sudo cmd` does NOT propagate VAR to the target command: sudo's
+   default env_reset strips inline-exported vars from ITS OWN environment
+   before ever exec'ing the target, since the assignment attaches to `sudo`
+   itself, not to what sudo execs. Verified directly:
+     sudo -u <user> -H env | grep SMARTWIRE_JAR   ->  (nothing; confirmed stripped)
+   Without SMARTWIRE_JAR, setup-dbeaver.sh fell back to its relative-path
+   jar lookup (../dist/smartwirejdbc.jar next to the script), which does not
+   match where pkgbuild actually installs the jar
+   (/usr/local/share/java/smartwirejdbc.jar) -- so DBeaver registration
+   silently failed with "could not find smartwirejdbc.jar near this script."
+
+All three fixed in packaging/build.py (+ rpm.spec.j2 for the sibling-copy
+fix) and smartwire-drivers/smartwire-jdbc/setup/setup-kerberos.sh (realm
+discovery rewritten per the amendment below); rebuilt and re-verified live:
+
+- smartwire-0.1.0.pkg installed -> /etc/krb5.conf correctly NOT written
+  (all 3 discovery sources tried and reported; "local" candidate correctly
+  REJECTED at the qualified-domain gate instead of being written).
+- smartwire-php-0.1.0.pkg installed cleanly afterward (no merge-path crash,
+  since no krb5.conf exists to merge into).
+- smartwire-jdbc-0.1.0.pkg installed -> drivers.xml created at
+  ~/Library/DBeaverData/workspace6/.metadata/.config/drivers.xml, owned by
+  the console user (not root; `ls -la` / `stat -f "%Su %Sg"` both showed
+  <user>/staff), no BOM (first 3 bytes: 3c 3f 78 = "<?x"), parses via
+  minidom, entry has custom="true" allowsEmptyPassword="true". Quoted from
+  /var/log/install.log (12:36:19): "Added the 'smartwire' driver entry in:
+  .../drivers.xml".
+- One false-positive "DBeaver appears to be running" was observed and
+  root-caused to this session's OWN test methodology: an earlier diagnostic
+  SSH command's shell process was still alive with the literal substring
+  "dbeaver" in ITS OWN command text (my own `pgrep -if dbeaver` debug line),
+  which the script's (correct) system-wide `pgrep -if dbeaver` scan matched
+  as "a DBeaver-related process" -- confirmed by reproducing the same
+  false-positive with a minimal debug .pkg. NOT a defect in the shipped
+  script: a real end user's shell invoking `sudo installer -pkg
+  smartwire-jdbc-0.1.0.pkg` never has "dbeaver" in ITS OWN command line, so
+  this cannot occur in real usage. Re-ran with a clean invocation containing
+  no incidental "dbeaver" text -> succeeded immediately, evidence above.
+- Dependency guard re-proven: removed libsmartwire.dylib, smartwire-php
+  install correctly REFUSED --
+    "./preinstall: SmartWire for PHP requires smartwire (>= 0.1.0), which
+     is not installed."
+    "./preinstall: Install the smartwire package first, then run this
+     installer again."
+  (quoted from install.log) -- restored libnz, php then installed cleanly.
+- Universal binary re-confirmed post-fix: `lipo -info` on the freshly
+  installed /usr/local/lib/libsmartwire.dylib reports both x86_64 and
+  arm64.
+- smartwire-dotnet-0.1.0.pkg installed cleanly (not exercised in Session 1).
+
+=== Realm-discovery amendment (operator-identified gap, same session) ===
+
+Operator's point: most enterprise Macs are NOT bound to AD at all -- they
+are MDM-managed (Jamf/Intune) using Apple's Kerberos SSO Extension/Platform
+SSO, which never touches DNS search domain. The original design's DNS-domain
+fallback is therefore usually a dead end on a real Mac, AND (per bug #1
+above) was actively unsafe on this specific host. setup-kerberos.sh's
+discover_realm was rewritten into a priority chain, each source's outcome
+logged:
+  1. existing /etc/krb5.conf default_realm (handled by the existing merge
+     logic -- "already configured", nothing to add)
+  2. existing Kerberos ticket (`klist` default principal, Heimdal-compatible
+     parsing -- macOS ships Heimdal, not MIT)
+  3. MDM Kerberos SSO Extension / Platform SSO managed-preferences profile
+     (com.apple.extensiblesso), if present
+  4. DNS search domain, upper-cased, VALIDATED before use: must contain a
+     dot (rejects bare labels like "lan"/"local") AND its
+     _kerberos._tcp.<candidate> SRV record must resolve
+  5. explicit --realm <REALM> argument -- bypasses 1-4 entirely; the honest
+     answer for an MDM push or an admin who already knows the realm
+
+Verified live on this Mac (natural state: not domain-joined, no ticket, no
+MDM SSO profile, search domain "lan"):
+
+  Test 1 (natural no-realm state, --root to a temp dir so the real
+  /etc/krb5.conf was never touched for this specific isolated check):
+    "No realm could be determined for this machine. Sources tried:
+       - kerberos ticket: klist produced no output (no credentials cache)
+       - MDM SSO extension profile: no com.apple.extensiblesso managed
+         preferences found (machine is not MDM-enrolled with an SSO
+         extension profile, or none carries a realm)
+       - DNS search domain: candidate 'local' (from hostname -d) rejected
+         -- not a qualified domain (no dot); a bare label like this is
+         never a Kerberos realm
+     Writing nothing (a guessed realm is worse than no config at all).
+     ...re-run with: ./setup-kerberos.sh --configure --realm
+     YOUR.REALM.EXAMPLE"
+    Handoff doc produced with that exact ready-to-fill command. Exit code 30.
+    (This IS the real, un-temp'd behaviour too -- confirmed identically via
+    the actual installed smartwire-0.1.0.pkg's postinstall against the real
+    /etc/krb5.conf, see above.)
+
+  Test 2 (--realm supplied explicitly, --root to a TEMP directory, never
+  the real /etc/krb5.conf): wrote a correct [libdefaults] stanza with
+  default_realm = TEST.EXAMPLE.COM, no BOM (first 3 bytes 5b 6c 69 = "[li"),
+  content verified by direct `cat`. Re-ran twice more: 2nd run added
+  [realms]/[domain_realm] sections (the pre-existing merge-path behaviour,
+  unrelated to this amendment) via a byte-for-byte diff; 3rd run produced a
+  byte-identical file to the 2nd -- confirmed idempotent from that point.
+
+  Test 3 (the "lan"/"local" trap): confirmed REJECTED in both Test 1 runs
+  above (candidate 'local' from `hostname -d`) -- this is the concrete
+  proof the qualified-domain validation gate earns its keep; the DNS
+  search-domain candidate never reaches the SRV-lookup gate at all because
+  it fails the dot-check first.
+
+  Ticket-principal route (source 2): NOT independently exercised with a
+  real ticket -- this Mac has no Kerberos credentials cache
+  (`klist` empty) and obtaining one was out of scope. Reported honestly as
+  untestable here, not implied as covered.
+
+  SSO-extension-profile route (source 3): NOT independently exercised --
+  this Mac carries no MDM enrollment/profile. `defaults read
+  /Library/Managed\ Preferences/com.apple.extensiblesso` correctly returned
+  nothing, exercising the "absent, not an error" path, but a REAL profile
+  with a Realm key was never available to test against. Reported as
+  untestable here, not implied as covered.
+
+setup-kerberos.ps1 (Windows) was intentionally NOT touched -- another agent
+is bringing it to parity; domain-membership discovery stays correct and
+primary there. The additional sources (ticket/SSO-profile/validated-DNS/
+--realm) are documented as a shared fallback CHAIN so both platforms use
+the same priority order, with domain membership simply being the source
+that usually wins on Windows and usually fails on an unbound Mac -- not to
+be "simplified away" on either platform.
+
+Also fixed as part of this pass: write_handoff_request crashed under
+`set -u` when called from the no-realm branch (CONTENT was never set in
+that branch) -- now guards with ${CONTENT:-} and falls back to a
+placeholder note plus the ready --realm command instead of a file path.
+
+=== Cleanup performed this session ===
+Same removals as Session 1 (libsmartwire.dylib/.a, smartwire.h,
+/usr/local/lib/smartwire/, smartwirejdbc.jar, pkgutil --forget for all four
+receipts) PLUS, specific to this session's testing:
+  /etc/krb5.conf (written once by the bug-#1 reproduction; did not exist
+    before either session -- removed)
+  ~/Library/DBeaverData/workspace6/.metadata/.config/ (created fresh this
+    session -- did not exist before either session -- removed; the
+    workspace6/ parent itself, which DID pre-exist DBeaver-side, was left
+    untouched)
+  ~/Desktop/SmartWire-IT-Request/ (handoff docs from the no-realm
+    reproductions -- removed)
+  /tmp/swbuild (this session's own transferred build tree -- removed)
+Verified absent afterward via `ls` on every path above.
+pkgutil --pkgs | grep smartassociates returned nothing after cleanup.
+DBeaver itself was confirmed NOT RUNNING before every write to its config
+and was never started at any point in either session.
+
+NOT VERIFIED this session (same honesty gaps as Session 1): Gatekeeper/
+quarantine behavior (sudo installer from a local path never invokes it --
+packages independently confirmed unsigned via `pkgutil --check-signature`,
+"Status: no signature" for all four); code signing (still unsigned by
+design).

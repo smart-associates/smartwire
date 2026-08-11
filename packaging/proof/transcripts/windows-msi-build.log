@@ -1,0 +1,103 @@
+# Live proof — Windows MSI build and install verification
+#
+# Host: a Windows 11 Pro x64 domain workstation (the designated build machine),
+# reached over WinRM with Kerberos authentication, so no password appears in any
+# process argument — the ambient ticket cache is used. Toolchain installed on D:
+# so C:\Program Files stays untouched:
+#   .NET SDK 8.0.423          -> D:\smartwire\tools\dotnet
+#   WiX 5.0.2+aa65968c        -> D:\smartwire\tools\wix
+#   WixToolset.UI.wixext 5.0.2
+#
+# WiX v5 specifically: v6+ requires accepting a paid Open Source Maintenance Fee
+# EULA, which is the wrong licence footing for a product we sell.
+
+=== payload transfer, verified by hash ===
+smartwire-dotnet-0.1.0.wxs             4479 B  9e7979ad1e9a
+smartwirejdbc.jar                    130379 B  cb6151ea4d93
+smartwire-rust-0.1.0.wxs               4717 B  415fc217fcb0
+smartwire_rs.dll                    1414727 B  c983c459d126
+smartwire-jdbc-0.1.0.wxs               4706 B  99975b0879a7
+SmartAssociates.SmartWire.dll         44032 B  137af12a13a1
+# every hash matched the source byte-for-byte
+
+=== TWO BUGS FOUND BY COMPILING ON WINDOWS (both invisible to the Linux tests) ===
+# 1. Environment/@Action accepts ONLY create|set|remove. The manifest declared
+#    action="append", which is not an action at all — appending is Action="set"
+#    with Part="last". Hard compile error, so no MSI had ever been produced:
+error WIX0021: The Environment/@Action attribute's value, '[dir_Smart_Associates_SmartWire]\java\smartwirejdbc.jar', is not one of the legal options: 'create,set,remove'.
+# 2. The licence file referenced by WixUILicenseRtf did not exist:
+error WIX0103: Cannot find the Control file 'packaging/templates/license.rtf'.
+# Both fixed. A real MIT licence RTF, carrying the IBM trademark attribution
+# block, now ships in the installer's agreement dialog.
+
+=== build, after the fixes ===
+=== jdbc ===   exit=0
+=== dotnet === exit=0
+=== rust ===   exit=0
+smartwire-dotnet-0.1.0.msi         348,160 B
+smartwire-jdbc-0.1.0.msi           450,560 B
+smartwire-rust-0.1.0.msi           757,760 B
+
+=== the compiled MSI's own Feature table (not what the template intended) ===
+Feature : Main
+Title   : SmartWire JDBC Driver
+Level   : 1      (installed by default)
+
+Feature : WindowsSso
+Title   : Enable native Windows single sign-on (changes a system setting)
+Level   : 1000   (INSTALLLEVEL default is 100, so this is PRESENT but NOT selected)
+Desc    : Optional, off by default. Sets the Windows registry value
+          allowtgtsessionkey=1, which lets applications read the Kerberos ticket
+          session key from the Windows credential cache. Turning this on allows
+          Java-based tools such as DBeaver to sign in automatically as your
+          logged-in Windows account, with no separate kinit step. Microsoft ships
+          this setting disabled because it exposes that session key to any
+          application running as you, so enable it only if your security policy
+          permits. If you would rather not change it, install MIT Kerberos for
+          Windows instead and run kinit there — this driver works with that
+          ticket cache and needs no registry change. Uninstalling removes the
+          value again.
+
+=== install behaviour, verified against the real installer ===
+# METHOD NOTE: this machine ALREADY had allowtgtsessionkey = 1 before any testing
+# began. That made the first pass inconclusive — an unchanged "1" cannot
+# distinguish "left alone" from "set" — so the decisive test below was run from a
+# genuinely ABSENT starting state, and the machine's original value was restored
+# afterwards.
+
+start state: ABSENT
+default install (msiexec /i /qn, no feature selected)   exit: 0
+  allowtgtsessionkey: ABSENT     <-- proves the SSO feature is NOT applied by default
+uninstall                                               exit: 0
+
+install with ADDLOCAL=Main,WindowsSso                   exit: 0
+  allowtgtsessionkey: = 1        <-- proves selecting the feature applies it
+uninstall                                               exit: 0
+  allowtgtsessionkey: ABSENT     <-- proves opting in is reversible
+
+=== payload + environment placement ===
+jar installed  : C:\Program Files\Smart Associates\SmartWire\java\smartwirejdbc.jar  (present)
+SMARTWIRE_HOME : C:\Program Files\Smart Associates\SmartWire\
+CLASSPATH      : C:\JDBC;C:\Program Files\Smart Associates\SmartWire\\java\smartwirejdbc.jar
+                 ^^^ THIRD BUG, found only by installing: MSI resolves a directory
+                 reference WITH a trailing backslash, so the manifest's own
+                 separator produced a doubled one. Fixed; regression test added.
+
+after uninstall:
+  installed files : removed
+  SMARTWIRE_HOME  : removed
+  CLASSPATH       : back to its original value (C:\JDBC) — the host's pre-existing
+                    entry was preserved, confirming Part="last" appends rather
+                    than overwriting a machine-wide variable.
+
+=== machine left as found ===
+allowtgtsessionkey restored to 1 (its pre-existing value); no residual files; no
+residual environment variables.
+
+=== NOT verified — stated plainly ===
+- The graphical feature-tree dialog was never driven interactively. The Level=1000
+  entry in the compiled Feature table plus the silent-install behaviour together
+  establish default-off AND selectable, but nobody has yet SEEN the checkbox
+  rendered on screen.
+- The MSIs are unsigned, so SmartScreen will warn on a fresh download.
+- No live query was run through the installed JDBC driver on this host.

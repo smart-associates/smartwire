@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libnz: The Missing C Library for Netezza&reg; | Smart Associates</title>
+<meta name="description" content="PostgreSQL has libpq. Netezza now has libnz: a single open-source C file speaking the NPS wire protocol - no ODBC, external tables and TLS included, the FFI foundation for every language.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; C / Systems</span>
+    <h1>libnz: The Missing C Library for Netezza</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>4 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Every serious database has a canonical C library. PostgreSQL has libpq, MySQL has libmysqlclient, SQLite practically is one. That single C library matters far beyond C programmers: it is what PHP extensions bind, what Lua and Nim and a dozen scripting languages wrap, what anyone ports to a new platform first. Netezza never had one. For twenty years the only way to speak to the appliance from native code was IBM&reg;&#x27;s proprietary binaries: the ODBC and OLE-DB drivers, and <code>libnzpq</code> beneath them, downloaded from behind a support login, installed system-wide, and bound by licence rather than by a header file. IBM&#x27;s own Apache Arrow ADBC driver (<a href="https://github.com/IBM/nz-adbc">IBM/nz-adbc</a>) links <code>libnzpq</code> for exactly this reason: there was no open C library to build on.</p>
+
+      <p>Having built native Netezza drivers in ten languages this year - Python, Go, Java, Rust, C#, Perl, Ruby, Elixir, R and Julia - we kept arriving at the same conclusion: the ecosystem needs the foundation piece, not just the leaves. So we built libnz.</p>
+
+      <h2>Two files, the whole protocol</h2>
+
+      <p>libnz is deliberately small to adopt: one header, one C file. Vendor them into your tree or <code>make</code> a shared library; either way you get the complete NPS wire protocol - connect and authenticate against both appliance generations (old racks negotiate MD5, current systems SHA-256, the library follows), run queries, bind parameters injection-safely, read fully typed results, drive external tables in both directions at wire speed, and encrypt the session with TLS.</p>
+
+      <p>The default build&#x27;s only dependency is the system OpenSSL, and even that is optional: compile with one flag and libnz has no dependencies at all, with TLS requests failing cleanly instead of silently downgrading. The login hashes are implemented in the file, tested against the official specification vectors, so an air-gapped build machine compiles it as happily as a laptop.</p>
+
+      <h2>The details C gets right</h2>
+
+      <p>Results come back as UTF-8 C strings rendered exactly as the appliance&#x27;s own text format, with a null pointer for SQL NULL - no locale surprises, no half-decoded encodings. The European character set Netezza uses for CHAR and VARCHAR on disk is transcoded in the library, so a euro sign survives into your C string byte-exact. Netezza&#x27;s widest NUMERIC spans 38 digits, beyond any hardware integer; libnz decodes it exactly using the compiler&#x27;s 128-bit arithmetic rather than rounding through a double. And after a server error the library drains the connection back to a ready state, so one failed statement never poisons the session - a detail we learned the hard way porting the first driver, and every port since has inherited the fix.</p>
+
+      <p>Everything above was tested live against a real NPS 7.2 appliance and a real NPS 11.2 system before we called it done, the same bar every driver in this programme has met.</p>
+
+      <h2>What this unlocks</h2>
+
+      <p>The point of a foundation is what gets built on it. A PHP PDO driver that binds libnz instead of the creaking ODBC bridge. Lua and Nim bindings that are an afternoon&#x27;s work instead of a from-scratch protocol implementation. A WebAssembly build that runs queries from edge compute. Those are next on our roadmap, and each becomes tractable precisely because the wire protocol now lives in one well-tested C file instead of being re-derived per language.</p>
+
+      <blockquote><p>A database ecosystem is only as healthy as its C library. Netezza finally has one.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. Open publication is coming soon. If you maintain native code that reaches Netezza through ODBC because there was no alternative - there is one now. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

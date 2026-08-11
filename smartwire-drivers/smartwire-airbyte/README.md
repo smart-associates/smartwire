@@ -1,0 +1,49 @@
+# smartwire-airbyte - Airbyte source + destination for IBM® Netezza®
+
+Airbyte is the open-source standard for moving data between hundreds of
+systems. This connector makes IBM Netezza a first-class Airbyte source
+*and* destination: pipe Salesforce, Stripe, Zendesk (any of Airbyte's
+sources) straight into Netezza with zero code, or extract Netezza into any
+Airbyte destination.
+
+One executable implements the full Airbyte protocol on our pure-stdlib
+`smartwire_async` driver - no ODBC. Verified live against **NPS 7.2** and
+**NPS 11.2**.
+
+## Commands (the Airbyte protocol)
+
+```bash
+python -m smartwire_airbyte spec
+python -m smartwire_airbyte check    --config config.json
+python -m smartwire_airbyte discover --config config.json
+python -m smartwire_airbyte read     --config config.json --catalog catalog.json
+python -m smartwire_airbyte write    --config config.json --catalog catalog.json  # RECORDs on stdin
+```
+
+`config.json`:
+```json
+{ "host": "nps", "port": 5480, "database": "DEV", "user": "admin",
+  "password": "secret",
+  "streams": [ { "name": "SALES", "sql": "SELECT * FROM sales" } ] }
+```
+
+## Deploy into Airbyte
+
+Build the image with the included `Dockerfile` and register it in Airbyte as
+a custom connector (source and destination share the image; Airbyte selects
+the command). Publication to Airbyte's connector registry is coming soon.
+
+## Behaviour
+
+- Types map NPS OID ↔ JSON-Schema; `password` is an Airbyte secret; SQL NULL
+  round-trips as JSON null.
+- The destination creates tables from the configured catalog, honours
+  `overwrite`/`append` sync modes, and loads with injection-safe batched
+  INSERTs (portable to NPS 7). Numeric lands at the destination's default
+  scale (Airbyte's `number` is scale-less) - value preserved.
+
+---
+Built by [Smart Associates](https://smart-associates.biz) - two decades of
+IBM Netezza engineering. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

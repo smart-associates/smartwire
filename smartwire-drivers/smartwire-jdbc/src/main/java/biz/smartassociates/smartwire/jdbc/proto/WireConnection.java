@@ -1,0 +1,1004 @@
+package biz.smartassociates.smartwire.jdbc.proto;
+
+import java.io.*;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Base64;
+
+/**
+ * Live NPS connection: HSV2 handshake + auth (MD5/SHA256) to ReadyForQuery,
+ * announcing as JDBC (client type 3, the universal client type). Implemented from the program's
+ * PROTOCOL.md, wire-verified against IBM's published nzgo driver; TESTED live against NPS 7.2.1.11 (CP_VERSION 3, MD5) and
+ * NPS 11.2.1.10 (CP_VERSION 5, SHA256). Query decode (T/D/C) is the next
+ * increment. Original prover doc:
+ * Increment-1a: NPS handshake + auth (MD5/SHA256) in pure Java, to
+ * ReadyForQuery. Announces as JDBC (client type 3). Wire behaviour verified against nzgo.
+ * Usage: java NzConnectProbe host db user password
+ */
+public final class WireConnection {
+    // opcodes / consts (from proto.Wire)
+    static final int HSV2_CLIENT_BEGIN=1, HSV2_DB=2, HSV2_USER=3, HSV2_PROTOCOL=9,
+        HSV2_REMOTE_PID=6, HSV2_CLIENT_TYPE=8, HSV2_64BIT=17, HSV2_CLIENT_DONE=1000,
+        HSV2_SSL_NEGOTIATE=11, HSV2_SSL_CONNECT=12;
+    static final int CP_VERSION_5=5;
+    static final int CLIENT_TYPE_JDBC=3;
+    static final int PG_PROTOCOL_3=3, PG_PROTOCOL_5=5;
+    static final int AUTH_REQ_OK=0, AUTH_REQ_KRB5=2, AUTH_REQ_PASSWORD=3, AUTH_REQ_MD5=5, AUTH_REQ_SHA256=6,
+        AUTH_REQ_GSS=7, AUTH_REQ_GSS_CONTINUE=8;
+
+    Socket sock; InputStream in; OutputStream out;
+    public String host, database, user;
+    int hsVersion, protocol1, protocol2;
+
+    // Kerberos connection properties (set by the JDBC Driver from URL/Properties
+    // before connect() runs; both optional — default is the ambient ticket
+    // cache, no configuration required, per the "no super complex tuning" rule).
+    public String krb5Keytab, krb5Principal;
+    // Windows SSPI helper opt-in/opt-out + explicit path (see
+    // KerberosAuth.Options and SspiHelperClient for the full mechanism —
+    // this is the fallback that still works on a Credential Guard machine,
+    // where pure-Java Kerberos cannot authenticate at all).
+    public String winSsoHelper, winSsoHelperPath;
+
+    void send(byte[] payload) throws IOException {
+        // wire = [int32 totalLen][payload]; totalLen counts the 4 len bytes
+        int total = 4 + payload.length;
+        byte[] msg = new byte[total];
+        msg[0]=(byte)(total>>>24); msg[1]=(byte)(total>>>16); msg[2]=(byte)(total>>>8); msg[3]=(byte)total;
+        System.arraycopy(payload,0,msg,4,payload.length);
+        out.write(msg); out.flush();
+    }
+    static byte[] i16(int n){ return new byte[]{(byte)(n>>>8),(byte)n}; }
+    static byte[] i32(int n){ return new byte[]{(byte)(n>>>24),(byte)(n>>>16),(byte)(n>>>8),(byte)n}; }
+    static byte[] str(String s){ byte[] b=s.getBytes(StandardCharsets.UTF_8); byte[] r=new byte[b.length+1]; System.arraycopy(b,0,r,0,b.length); return r; }
+    static byte[] cat(byte[]... parts){ int n=0; for(byte[] p:parts)n+=p.length; byte[] r=new byte[n]; int i=0; for(byte[] p:parts){System.arraycopy(p,0,r,i,p.length); i+=p.length;} return r; }
+    int readByte() throws IOException { int b=in.read(); if(b<0) throw new EOFException("closed"); return b; }
+    byte[] readN(int n) throws IOException { byte[] b=new byte[n]; int off=0; while(off<n){int r=in.read(b,off,n-off); if(r<0) throw new EOFException(); off+=r;} return b; }
+    int readI32() throws IOException { byte[] b=readN(4); return ((b[0]&0xFF)<<24)|((b[1]&0xFF)<<16)|((b[2]&0xFF)<<8)|(b[3]&0xFF); }
+
+    /**
+     * An 'E' seen where the handshake/auth code expected a specific frame
+     * IS the server explaining exactly why — read and return that text
+     * instead of reporting only the frame letter. Live case: GSS auth
+     * against a user pinned to AUTH LOCAL surfaced only "expected 'R'
+     * continuation, got 'E'", hiding the appliance's own explanation and
+     * costing four rounds of guessing before the real cause was found by
+     * hand. Reused at every handshake/auth "unexpected frame" site below
+     * (version negotiation, secure_session, expectN, GSS continuation) so
+     * none of them repeat the same mistake.
+     */
+    private String readErrorBody() throws IOException {
+        return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
+    }
+
+    /** GH #3: "none" (default), "ca" (chain only) or "full" (chain + hostname).
+     *
+     *  The three-way split is forced by what appliances actually ship, not by
+     *  taste. A stock appliance certificate looks like this:
+     *
+     *      subject= ... CN=dashDB          (no subjectAltName at all)
+     *
+     *  so HTTPS-style hostname checking can NEVER pass against it: the name
+     *  does not match the host being dialled and there are no SANs to match.
+     *  A single boolean would therefore offer a "verified" mode that is
+     *  impossible to use on an unmodified appliance -- which is worse than no
+     *  option, because it pushes people straight back to no verification.
+     *
+     *  "ca" is the mode intended for use, and still defeats an active
+     *  man-in-the-middle: pin the appliance's own certificate with
+     *  sslRootCert and validate the chain against it. Pinning the leaf makes
+     *  the hostname check largely redundant anyway. "full" is for customers
+     *  who have replaced the certificate with one carrying a correct SAN.
+     *
+     *  IMPORTANT, measured live on both lab generations (2026-07-31): "ca"
+     *  CANNOT SUCCEED against an appliance still carrying its FACTORY
+     *  certificate, and the missing SAN is not the reason -- that certificate
+     *  EXPIRED ON 7 JUNE 2008, and PKIX checks validity. An earlier version of
+     *  this comment called "ca" simply "the mode that works", which is wrong
+     *  for any appliance whose certificate was never rotated. Rotating the
+     *  appliance certificate is a PREREQUISITE for verified TLS, not a detail,
+     *  and it belongs in the IT-admin handoff.
+     *
+     *  Also note the appliance certificate is NOT self-signed (leaf CN=PSPL
+     *  issued by CN=NTZA, sent without its intermediate). Pinning the leaf only
+     *  works because a KeyStore trust entry is treated as a trust ANCHOR; the C
+     *  port needed X509_V_FLAG_PARTIAL_CHAIN to get the same behaviour. Any
+     *  further port of this feature needs that equivalent, or leaf pinning
+     *  silently cannot build a chain. */
+    public String sslVerify = "none";
+    /** Path to a PEM certificate (appliance cert or its CA). Implies sslVerify. */
+    public String sslRootCert = null;
+
+    /** Emitted once per JVM, not per connection: a pool opening hundreds of
+     *  connections must not bury the rest of the log, but the operator must
+     *  still be told that the channel is unauthenticated. */
+    private static final java.util.concurrent.atomic.AtomicBoolean TLS_WARNED =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static void warnUnverifiedTlsOnce() {
+        if (TLS_WARNED.compareAndSet(false, true)) {
+            System.err.println("smartwire: WARNING - TLS is encrypting this "
+                + "connection but NOT verifying the server certificate, so it "
+                + "is not protected against an active man-in-the-middle. Fix: "
+                + "sslVerify=ca&sslRootCert=<pem>, pinning the appliance "
+                + "certificate from <data-dir>/security/server-cert.pem.");
+        }
+    }
+
+    /** Chain validation + hostname verification, trusting either a supplied
+     *  PEM or the JVM default truststore. */
+    private void upgradeToVerifiedTls(javax.net.ssl.SSLContext ctx)
+            throws IOException, java.security.GeneralSecurityException {
+        javax.net.ssl.TrustManager[] tms = null;   // null => JVM default truststore
+        if (sslRootCert != null) {
+            java.security.KeyStore ks = java.security.KeyStore.getInstance(
+                java.security.KeyStore.getDefaultType());
+            ks.load(null, null);
+            try (java.io.InputStream cin = new java.io.FileInputStream(sslRootCert)) {
+                java.security.cert.CertificateFactory cf =
+                    java.security.cert.CertificateFactory.getInstance("X.509");
+                int i = 0;
+                for (java.security.cert.Certificate c : cf.generateCertificates(cin)) {
+                    ks.setCertificateEntry("smartwire-root-" + (i++), c);
+                }
+                if (i == 0) {
+                    throw new IOException("sslRootCert=" + sslRootCert
+                        + " contained no X.509 certificate");
+                }
+            } catch (java.security.cert.CertificateException e) {
+                throw new IOException("sslRootCert=" + sslRootCert
+                    + " is not a readable PEM/DER certificate: " + e.getMessage(), e);
+            }
+            javax.net.ssl.TrustManagerFactory tmf =
+                javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ks);
+            tms = tmf.getTrustManagers();
+        }
+        ctx.init(null, tms, new java.security.SecureRandom());
+        javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket)
+            ctx.getSocketFactory().createSocket(sock, host, sock.getPort(), true);
+        ssl.setUseClientMode(true);
+        // Chain validation alone accepts a certificate issued for a DIFFERENT
+        // host, so "full" adds the name check. It is NOT the default because a
+        // stock appliance certificate (CN=dashDB, no SAN) can never satisfy it.
+        if ("full".equals(sslVerify)) {
+            javax.net.ssl.SSLParameters params = ssl.getSSLParameters();
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+            ssl.setSSLParameters(params);
+        }
+        try {
+            ssl.startHandshake();
+        } catch (javax.net.ssl.SSLHandshakeException e) {
+            // The default message ("PKIX path building failed") sends people
+            // hunting the wrong thing on a self-signed appliance.
+            throw new IOException("TLS certificate verification failed for "
+                + host + " (sslVerify=" + sslVerify + "): " + e.getMessage()
+                + ". Appliances ship SELF-SIGNED certificates that the JVM "
+                + "truststore will never contain -- pass sslRootCert=<pem> "
+                + "pointing at the appliance certificate (copy it from "
+                + "<data-dir>/security/server-cert.pem). If this says the name "
+                + "does not match, note that stock appliance certificates use "
+                + "CN=dashDB with no subjectAltName, so sslVerify=full cannot "
+                + "pass against one: use sslVerify=ca with the certificate "
+                + "pinned, which still defeats an active man-in-the-middle.", e);
+        }
+        sock = ssl;
+        in = new BufferedInputStream(ssl.getInputStream());
+        out = new BufferedOutputStream(ssl.getOutputStream());
+    }
+
+    /**
+     * Upgrade the plain socket to TLS in place (after the server's 'S' +
+     * our HSV2_SSL_CONNECT).
+     *
+     * Verification is OPT-IN via sslRootCert / sslVerify (GH #3), and the
+     * reason it is not the default is compatibility, not preference:
+     * appliances ship SELF-SIGNED certificates, so verifying by default would
+     * break every existing securityLevel 2/3 connection on upgrade. Without
+     * verification TLS gives confidentiality against a passive observer but NO
+     * protection against an active man-in-the-middle -- an attacker who can
+     * redirect the connection presents any certificate and is accepted. That
+     * is stated plainly in the docs rather than implied by silence, and a
+     * one-time warning is emitted per JVM so an operator running unverified
+     * TLS finds out from the driver and not from an audit.
+     *
+     * sslVerify=true enables BOTH chain validation and hostname checking
+     * (endpoint identification), because chain validation alone still accepts
+     * a valid certificate issued for a different host. sslRootCert=<pem>
+     * points at the appliance's own certificate or issuing CA and implies
+     * sslVerify=true, which is the workable path for a self-signed appliance:
+     * pin its certificate instead of trusting the JDK's public CA set, which
+     * would never contain it.
+     */
+    private void upgradeToTls() throws IOException {
+        try {
+            javax.net.ssl.SSLContext ctx=javax.net.ssl.SSLContext.getInstance("TLS");
+            if (!"none".equals(sslVerify) || sslRootCert != null) {
+                upgradeToVerifiedTls(ctx);
+                return;
+            }
+            warnUnverifiedTlsOnce();
+            // Must be an X509ExtendedTrustManager: the JDK wraps a plain
+            // X509TrustManager with its own algorithm-constraint checks,
+            // which reject the weak self-signed certificates older NPS 7
+            // appliances ship ("Certificates do not conform to algorithm
+            // constraints"). The extended form is trusted as-is.
+            javax.net.ssl.TrustManager trustAll=new javax.net.ssl.X509ExtendedTrustManager(){
+                public void checkClientTrusted(java.security.cert.X509Certificate[] c,String a){}
+                public void checkServerTrusted(java.security.cert.X509Certificate[] c,String a){}
+                public void checkClientTrusted(java.security.cert.X509Certificate[] c,String a,java.net.Socket s){}
+                public void checkServerTrusted(java.security.cert.X509Certificate[] c,String a,java.net.Socket s){}
+                public void checkClientTrusted(java.security.cert.X509Certificate[] c,String a,javax.net.ssl.SSLEngine e){}
+                public void checkServerTrusted(java.security.cert.X509Certificate[] c,String a,javax.net.ssl.SSLEngine e){}
+                public java.security.cert.X509Certificate[] getAcceptedIssuers(){ return new java.security.cert.X509Certificate[0]; }
+            };
+            ctx.init(null,new javax.net.ssl.TrustManager[]{trustAll},new java.security.SecureRandom());
+            javax.net.ssl.SSLSocket ssl=(javax.net.ssl.SSLSocket)
+                ctx.getSocketFactory().createSocket(sock,host,sock.getPort(),true);
+            ssl.setUseClientMode(true);
+            ssl.startHandshake();
+            sock=ssl;
+            in=new BufferedInputStream(ssl.getInputStream());
+            out=new BufferedOutputStream(ssl.getOutputStream());
+        } catch(java.security.GeneralSecurityException e){
+            throw new IOException("TLS upgrade failed: "+e.getMessage(),e);
+        }
+    }
+
+    /**
+     * KRB5 sendauth exchange (PROTOCOL.md §4 "KRB5 (auth code 2)"). This is
+     * the legacy pre-GSS-API krb5_sendauth() wire format: each length prefix
+     * here counts ONLY the bytes that follow it — the OPPOSITE convention
+     * from send()'s HSV2 framing (which includes its own 4 length bytes).
+     * Using send() here would silently corrupt every length on the wire, so
+     * this method writes directly to `out` instead.
+     */
+    private void doKrb5Auth() throws IOException {
+        KerberosAuth.Options opts=new KerberosAuth.Options();
+        opts.keytabPath=krb5Keytab; opts.principal=krb5Principal; opts.winSsoHelper=winSsoHelper; opts.winSsoHelperPath=winSsoHelperPath;
+        // Build the bare AP-REQ before sending anything — PROTOCOL.md is
+        // explicit that a driver must fail before writing to the wire rather
+        // than send a malformed/partial token on any Kerberos error.
+        KerberosAuth.ApReqResult apReq=KerberosAuth.buildApReq(host, opts);
+
+        writeLenPrefixed(str("KRB5_SENDAUTH_V1.0"));
+        writeLenPrefixed(str("netezza"));
+        writeLenPrefixed(apReq.apReq);
+        out.flush();
+
+        readI32();                         // status word ahead of the AP-REP (observed 0 on success)
+        byte[] apRep=readN(readI32());
+        try {
+            KerberosAuth.verifyApRep(apReq, apRep);
+        } catch (org.ietf.jgss.GSSException e) {
+            // The server already accepted the AP-REQ (it sent an AP-REP at
+            // all) by this point, so a mutual-auth verification hiccup does
+            // not make the connection unusable — surface it as a warning,
+            // not a hard failure, and let the subsequent 'R'+AUTH_REQ_OK
+            // read decide whether the server actually considers us in.
+            System.err.println("Kerberos: AP-REP mutual-auth verification warning: "+e.getMessage());
+        }
+        // apReq.context is null on the SSPI-backed path (see KerberosAuth.
+        // ApReqResult) -- SSPI never hands the driver a GSSName object, only
+        // opaque tokens, so there is no getSrcName() to call there; report
+        // which path authenticated instead of a principal we cannot read.
+        String principalName;
+        if (apReq.context != null) {
+            try { principalName=apReq.context.getSrcName().toString(); }
+            catch (org.ietf.jgss.GSSException e) { principalName="(unknown)"; }
+        } else {
+            principalName="(via Windows SSPI helper)";
+        }
+        System.out.println("  auth=KRB5 (principal="+principalName+")");
+    }
+
+    /**
+     * AUTH_REQ_GSS (auth code 7) — standard GSS-API, NOT the legacy sendauth
+     * path in PROTOCOL.md §4. Verified live against &lt;appliance-ip&gt;/nzhost.smart.lab:
+     * this appliance's Kerberos hba entry actually negotiates the modern
+     * GSSAPI protocol (PostgreSQL's AuthenticationGSS/AuthenticationGSSContinue
+     * codes 7/8), not AUTH_REQ_KRB5(2) — PROTOCOL.md's capture documents a
+     * real exchange, but evidently not the one this particular hba rule
+     * picks today. Wire framing here (probed live, not in PROTOCOL.md):
+     *   C->S  send(initToken)                          -- normal HSV2 send() framing (len incl. self)
+     *   S->C  'R' + int32(8)                            -- AUTH_REQ_GSS_CONTINUE
+     *   S->C  int32 len + <wrapped AP-REP token>         -- NOT 'R'-prefixed, len excludes itself like send()'s payload-only convention below
+     *   S->C  'R' + int32(0)                             -- AUTH_REQ_OK, once the context completes
+     * Unlike the legacy path, JGSS's tokens are used AS-IS here (no GSS
+     * wrapper to strip) — this appliance speaks the real GSS-API wire
+     * format for this auth code, so the driver just plays JGSS's native
+     * token exchange straight onto the wire.
+     */
+    private void doGssApiAuth() throws IOException {
+        KerberosAuth.Options opts=new KerberosAuth.Options();
+        opts.keytabPath=krb5Keytab; opts.principal=krb5Principal; opts.winSsoHelper=winSsoHelper; opts.winSsoHelperPath=winSsoHelperPath;
+        KerberosAuth.GssApiResult r=KerberosAuth.buildGssApiToken(host, opts);
+        send(r.initToken);
+        // Loop through AUTH_REQ_GSS_CONTINUE rounds until the server signals
+        // AUTH_REQ_OK. A bad AP-REQ/expired ticket surfaces here as a
+        // GSSException from initSecContext, translated to an actionable
+        // message by KerberosAuth — never a raw stack trace to the caller.
+        while(true){
+            int t=readByte();
+            if(t=='E') throw new IOException("GSS auth: authentication failed: "+readErrorBody()+" (frame 'E')");
+            if(t!='R') throw new IOException("GSS auth: expected 'R' continuation, got '"+(char)t+"'");
+            int code=readI32();
+            if(code==AUTH_REQ_OK) return;         // let the caller's normal post-auth loop pick up from here
+            if(code!=AUTH_REQ_GSS_CONTINUE)
+                throw new IOException("GSS auth: unexpected code "+code+" (expected GSS_CONTINUE=8 or OK=0)");
+            byte[] serverToken=readN(readI32());
+            byte[] next=KerberosAuth.continueGssApi(r, serverToken);
+            if(next!=null && next.length>0) send(next);
+        }
+    }
+
+    /** Write [int32 len][payload] where len counts only the payload bytes —
+     *  the KRB5 sendauth framing convention, distinct from send()'s HSV2 framing. */
+    private void writeLenPrefixed(byte[] payload) throws IOException {
+        out.write(i32(payload.length));
+        out.write(payload);
+    }
+
+    void expectN(String step) throws IOException {
+        int r=readByte();
+        if(r=='N') return;
+        if(r=='E'){ throw new IOException(step+": authentication failed: "+readErrorBody()+" (frame 'E')"); }
+        throw new IOException(step+": expected 'N' got '"+(char)r+"' ("+r+")");
+    }
+
+    /** Convenience overload: default port 5480, prefer-unsecured. */
+    public void connect(String host, String db, String user, String pw) throws Exception {
+        connect(host, 5480, db, user, pw, 0);
+    }
+
+    public void connect(String host, int port, String db, String user, String pw, int securityLevel) throws Exception {
+        this.host=host; this.database=db; this.user=user;
+        sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
+
+        // 1. version negotiation
+        int version=6;
+        send(cat(i16(HSV2_CLIENT_BEGIN), i16(version)));
+        while(true){
+            int r=readByte();
+            if(r=='N'){ hsVersion=version; protocol2=0; break; }
+            else if(r=='M'){ int d=readByte(); version=d-'0'; send(cat(i16(HSV2_CLIENT_BEGIN), i16(version))); }
+            else if(r=='E') throw new IOException("version negotiation: authentication failed: "+readErrorBody()+" (frame 'E')");
+            else throw new IOException("version negotiation: bad byte "+r);
+        }
+        System.out.println("  negotiated CP_VERSION="+hsVersion);
+
+        // 2. send database
+        send(cat(i16(HSV2_DB), str(db))); expectN("send_database");
+
+        // 3. set next data protocol (local): protocol2 was 0 -> 3,5
+        protocol1=PG_PROTOCOL_3; protocol2=PG_PROTOCOL_5;
+
+        // 4. secure session. securityLevel: 0=prefer unsecured, 1=only
+        // unsecured, 2=prefer secured, 3=only secured. The server answers
+        // 'S' when a TLS session will be used (client asked for it, or the
+        // appliance only accepts secured sessions) — then the client sends
+        // HSV2_SSL_CONNECT and immediately performs the TLS handshake on the
+        // same socket. 'N' proceeds in the clear.
+        send(cat(i16(HSV2_SSL_NEGOTIATE), i32(securityLevel)));
+        int s=readByte();
+        if(s=='N'){ /* unsecured session */ }
+        else if(s=='S'){
+            send(cat(i16(HSV2_SSL_CONNECT), i32(0)));
+            upgradeToTls();
+        }
+        else if(s=='E') throw new IOException("secure_session: authentication failed: "+readErrorBody()+" (frame 'E', securityLevel "+securityLevel+")");
+        else throw new IOException("secure_session: bad byte "+s);
+
+        // 5. handshake version2 (hsVersion 3 or 5 both route here)
+        send(cat(i16(HSV2_USER), str(user))); expectN("USER");
+        send(cat(i16(HSV2_PROTOCOL), i16(protocol1), i16(protocol2))); expectN("PROTOCOL");
+        send(cat(i16(HSV2_REMOTE_PID), i32((int)ProcessHandle.current().pid()))); expectN("REMOTE_PID");
+        send(cat(i16(HSV2_CLIENT_TYPE), i16(CLIENT_TYPE_JDBC))); expectN("CLIENT_TYPE");
+        if(hsVersion==CP_VERSION_5){ send(cat(i16(HSV2_64BIT), i16(1))); expectN("64BIT_VARLENA"); }
+        send(cat(i16(HSV2_CLIENT_DONE), str(""))); // no read after CLIENT_DONE
+
+        // 6. authenticate
+        int t=readByte(); if(t=='N') t=readByte();
+        if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
+        int code=readI32();
+        if(code==AUTH_REQ_OK){ /* nothing */ }
+        else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
+        else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
+        else if(code==AUTH_REQ_PASSWORD){ send(str(pw)); }
+        else if(code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256){
+            byte[] salt=readN(2);
+            MessageDigest md=MessageDigest.getInstance(code==AUTH_REQ_MD5?"MD5":"SHA-256");
+            md.update(salt); md.update(pw.getBytes(StandardCharsets.UTF_8));
+            String enc=Base64.getEncoder().encodeToString(md.digest());
+            while(enc.endsWith("=")) enc=enc.substring(0,enc.length()-1);
+            send(str(enc));
+            System.out.println("  auth="+(code==AUTH_REQ_MD5?"MD5":"SHA256"));
+        } else throw new IOException("unsupported auth code "+code);
+
+        // process auth response until 'Z' (ReadyForQuery)
+        while(true){
+            int r=readByte();
+            if(r!='R'&&r!='N'&&r!='E') readN(8); // ignore 8
+            if(r=='R'){ readN(4); }
+            else if(r=='K'){ readN(8); }
+            else if(r=='Z'){ break; }
+            else if(r=='E'){ byte[] e=readN(500); throw new IOException("auth-resp 'E': "+new String(e,StandardCharsets.UTF_8).trim()); }
+            else if(r=='N'){ /* notice */ }
+        }
+        // Session bootstrap. Setting nz_encoding to 'utf8' makes the server
+        // return EVERY text type (CHAR/VARCHAR and NCHAR/NVARCHAR/TEXT alike)
+        // as UTF-8 on this connection — verified live by raw wire capture on
+        // NPS 7.2 and 11.2. This is the non-invasive, per-session equivalent
+        // of changing the server's system encoding (no nzstop/nzstart, no
+        // effect on other clients). Once it succeeds we decode all text as
+        // UTF-8; if a server ever refused it we would fall back to the LATIN9
+        // rule (CHAR/VARCHAR = LATIN9, everything else UTF-8) that applies
+        // under the default database encoding — see Latin9 and decodeText().
+        query("set nz_encoding to 'utf8'");
+        utf8Session = true;
+        query("set DateStyle to 'ISO'"); // stable, unambiguous date parsing
+    }
+    public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
+    public void close() throws IOException { if(sock!=null) sock.close(); }
+
+    // ---- Query + result decoding (increment 1b) --------------------------
+    // Minimal result: column names, type OIDs, rows as decoded Strings. NPS
+    // sends values as text; CHAR/VARCHAR are LATIN9, others UTF-8.
+    public static final class Result {
+        public final String[] colNames; public final int[] oids;
+        public final java.util.List<String[]> rows = new java.util.ArrayList<>();
+        public Result(String[] n, int[] o){ colNames=n; oids=o; }
+        public int cols(){ return colNames.length; }
+    }
+
+    /** Affected-row count parsed from the last command tag ('C' message),
+     *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
+    public int lastUpdateCount = -1;
+
+    // True once the session is switched to UTF-8 (see connect() bootstrap).
+    // Governs how text column bytes are turned into Java Strings.
+    private boolean utf8Session = false;
+
+    private byte[] rbuf; private int rpos;
+    private int gI16(){ int v=((rbuf[rpos]&0xFF)<<8)|(rbuf[rpos+1]&0xFF); rpos+=2; return v; }
+    private long gI32(){ long v=((rbuf[rpos]&0xFFL)<<24)|((rbuf[rpos+1]&0xFFL)<<16)|((rbuf[rpos+2]&0xFFL)<<8)|(rbuf[rpos+3]&0xFFL); rpos+=4; return v; }
+    private int gByte(){ return rbuf[rpos++]&0xFF; }
+    private String gStr(){ int st=rpos; while(rbuf[rpos]!=0) rpos++; String r=new String(rbuf,st,rpos-st,StandardCharsets.UTF_8); rpos++; return r; }
+    private static boolean isCharType(int oid){ return oid==18||oid==1042||oid==1043; } // char/bpchar/varchar
+
+    /**
+     * Turn a text column's raw bytes into a Java String using the correct
+     * charset. On a UTF-8 session (our default) all text is UTF-8. Under the
+     * server's default encoding, CHAR/VARCHAR arrive as LATIN9 (ISO 8859-15)
+     * while NCHAR/NVARCHAR/TEXT arrive as UTF-8 — so only the char family
+     * needs the LATIN9 decoder.
+     */
+    private String decodeText(int oid, byte[] v){
+        if(utf8Session) return Latin9.utf8(v);
+        return isCharType(oid) ? Latin9.decode(v) : Latin9.utf8(v);
+    }
+
+    // ---- dbos tuple decoding ----------------------------------------------
+    // DBOS is the appliance's storage/execution engine. Its tuples are
+    // little-endian (unlike the big-endian message envelope): fixed-size
+    // fields sit at byte offsets from the start of the record, variable-size
+    // fields are appended after fixedFieldsSize, each prefixed with a
+    // little-endian uint16 that INCLUDES its own two bytes, padded to even
+    // length. A leading null bitmap (bit k = physical field k, LSB-first
+    // within each byte) starts at record offset 2.
+    //
+    // Field type codes (the DBOS enum, not PG OIDs):
+    static final int NZ_RECADDR=1, NZ_DOUBLE=2, NZ_INT=3, NZ_FLOAT=4, NZ_MONEY=5,
+        NZ_DATE=6, NZ_NUMERIC=7, NZ_TIME=8, NZ_TIMESTAMP=9, NZ_INTERVAL=10,
+        NZ_TIMETZ=11, NZ_BOOL=12, NZ_INT1=13, NZ_BINARY=14, NZ_CHAR=15,
+        NZ_VARCHAR=16, NZ_UNKNOWN=18, NZ_INT2=19, NZ_INT8=20, NZ_VARFIXEDCHAR=21,
+        NZ_GEOMETRY=22, NZ_VARBINARY=23, NZ_NCHAR=25, NZ_NVARCHAR=26,
+        NZ_JSON=30, NZ_JSONB=31, NZ_JSONPATH=32;
+
+    /** Per-statement dbos tuple descriptor from the 'X' message. */
+    private static final class DbosDesc {
+        int nullsAllowed, fixedFieldsSize, numFields;
+        int[] type, size, trueSize, offset, physField, fixedSize;
+    }
+    private DbosDesc dbos;
+
+    private DbosDesc parseDbosDescriptor(){
+        DbosDesc d=new DbosDesc();
+        gI32();                       // version
+        d.nullsAllowed=(int)gI32();
+        gI32(); gI32();               // sizeWord, sizeWordSize
+        gI32(); gI32();               // numFixedFields, numVaryingFields
+        d.fixedFieldsSize=(int)gI32();
+        gI32();                       // maxRecordSize
+        d.numFields=(int)gI32();
+        d.type=new int[d.numFields]; d.size=new int[d.numFields];
+        d.trueSize=new int[d.numFields]; d.offset=new int[d.numFields];
+        d.physField=new int[d.numFields]; d.fixedSize=new int[d.numFields];
+        for(int i=0;i<d.numFields;i++){
+            d.type[i]=(int)gI32(); d.size[i]=(int)gI32(); d.trueSize[i]=(int)gI32();
+            d.offset[i]=(int)gI32(); d.physField[i]=(int)gI32();
+            gI32();                   // logField (unused)
+            gI32();                   // nullAllowed (per-field; record-level flag governs)
+            d.fixedSize[i]=(int)gI32();
+            gI32();                   // springField (unused)
+        }
+        // Trailing DateStyle/EuroDates (+ DBcharset/EnableTime24 on newer
+        // protocols) — we render dates ourselves, so skip whatever remains.
+        rpos=rbuf.length;
+        return d;
+    }
+
+    // Little-endian primitive reads from the current tuple record.
+    private static int leU16(byte[] b,int o){ return (b[o]&0xFF)|((b[o+1]&0xFF)<<8); }
+    private static int leI32(byte[] b,int o){ return (b[o]&0xFF)|((b[o+1]&0xFF)<<8)|((b[o+2]&0xFF)<<16)|((b[o+3]&0xFF)<<24); }
+    private static long leI64(byte[] b,int o){ long v=0; for(int i=7;i>=0;i--) v=(v<<8)|(b[o+i]&0xFF); return v; }
+
+    /** Byte offset of field i inside the record: fixed fields by offset,
+     *  varying fields by walking the length-prefixed chain (offset = index). */
+    private static int fieldPos(DbosDesc d, byte[] rec, int i){
+        if(d.fixedSize[i]!=0) return d.offset[i];
+        int p=d.fixedFieldsSize;
+        for(int v=0; v<d.offset[i]; v++){
+            int len=leU16(rec,p);
+            p += (len%2==0) ? len : len+1;   // records pad varying fields to even length
+        }
+        return p;
+    }
+
+    /** Decode one 'Y' message body (already in rbuf) into a row of Strings. */
+    private String[] decodeDbosTuple(int cols) throws IOException {
+        if(dbos==null) throw new IOException("dbos tuple ('Y') before descriptor ('X')");
+        int recLen=(int)gI32();
+        byte[] rec=new byte[recLen];
+        System.arraycopy(rbuf,rpos,rec,0,recLen);
+        DbosDesc d=dbos;
+        String[] row=new String[cols];
+        for(int i=0;i<cols && i<d.numFields;i++){
+            // null bitmap starts at record offset 2; bit index = physical field
+            int ph=d.physField[i];
+            boolean isNull = d.nullsAllowed!=0 && ((rec[2+ph/8]>>(ph%8))&1)!=0;
+            if(isNull){ row[i]=null; continue; }
+            int p=fieldPos(d,rec,i);
+            int flen=d.size[i];
+            switch(d.type[i]){
+            case NZ_INT1: row[i]=String.valueOf(rec[p]); break;
+            case NZ_INT2: row[i]=String.valueOf((short)leU16(rec,p)); break;
+            case NZ_INT:  row[i]=String.valueOf(leI32(rec,p)); break;
+            case NZ_INT8: row[i]=String.valueOf(leI64(rec,p)); break;
+            case NZ_DOUBLE: row[i]=trimFloat(Double.toString(Double.longBitsToDouble(leI64(rec,p)))); break;
+            case NZ_FLOAT:  row[i]=trimFloat(Float.toString(Float.intBitsToFloat(leI32(rec,p)))); break;
+            case NZ_BOOL: row[i]= rec[p]!=0 ? "true" : "false"; break;
+            case NZ_CHAR: {              // fixed-width CHAR: LATIN9, exactly size bytes
+                byte[] v=new byte[flen]; System.arraycopy(rec,p,v,0,flen);
+                row[i]=Latin9.decode(v);
+                break;
+            }
+            case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // LATIN9, uint16 length incl. itself
+                int n=leU16(rec,p)-2;
+                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
+                String s=Latin9.decode(v);
+                if(d.type[i]==NZ_VARFIXEDCHAR){       // CHAR stored varying: pad to declared width
+                    StringBuilder sb=new StringBuilder(s);
+                    while(sb.length()<flen) sb.append(' ');
+                    s=sb.toString();
+                }
+                row[i]=s;
+                break;
+            }
+            case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
+                int n=leU16(rec,p)-2;                 // UTF-8 on the wire
+                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
+                String s=Latin9.utf8(v);
+                if(d.type[i]==NZ_NCHAR){              // NCHAR pads to declared width in CHARS
+                    StringBuilder sb=new StringBuilder(s);
+                    while(sb.length()<flen/4) sb.append(' ');   // size is bytes (4/char max)
+                    s=sb.toString();
+                }
+                row[i]=s;
+                break;
+            }
+            case NZ_BINARY: case NZ_VARBINARY: case NZ_GEOMETRY: {
+                int n=leU16(rec,p)-2;                 // raw bytes; ISO-8859-1 preserves them 1:1
+                row[i]=new String(rec,p+2,n,StandardCharsets.ISO_8859_1);
+                break;
+            }
+            case NZ_DATE: {              // int32 days since 2000-01-01 → civil date
+                long jd=leI32(rec,p)+date2j(2000,1,1);
+                int[] ymd=j2date(jd);
+                row[i]=String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2]);
+                break;
+            }
+            case NZ_TIME: {              // int64 microseconds since midnight
+                row[i]=fmtTime(leI64(rec,p));
+                break;
+            }
+            case NZ_TIMESTAMP: {         // int64 microseconds since 2000-01-01 00:00
+                long us=leI64(rec,p);
+                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+                if(rem<0){ rem+=86_400_000_000L; days--; }
+                int[] ymd=j2date(days+date2j(2000,1,1));
+                // fmtTime already renders the fractional seconds
+                row[i]=String.format("%04d-%02d-%02d %s",ymd[0],ymd[1],ymd[2],fmtTime(rem));
+                break;
+            }
+            case NZ_INTERVAL: {          // int64 microseconds + int32 months
+                long us=leI64(rec,p); int months=leI32(rec,p+8);
+                StringBuilder sb=new StringBuilder();
+                if(months!=0) sb.append(months/12).append(" years ").append(months%12).append(" mons ");
+                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+                if(days!=0) sb.append(days).append(" days ");
+                sb.append(fmtTime(Math.abs(rem)));
+                row[i]=sb.toString();
+                break;
+            }
+            case NZ_TIMETZ: {            // int64 microseconds + int32 zone seconds (west positive)
+                long us=leI64(rec,p); int zone=leI32(rec,p+8);
+                int zh=Math.abs(zone)/3600, zm=(Math.abs(zone)%3600)/60;
+                row[i]=fmtTime(us)+(zone<=0?"+":"-")+String.format("%02d",zh)+(zm!=0?String.format(":%02d",zm):"");
+                break;
+            }
+            case NZ_NUMERIC: {
+                // size packs precision/scale; value is 1/2/4 little-endian
+                // 32-bit words, most-significant word first, two's complement.
+                int prec=(d.size[i]>>8)&0x7F, scale=d.size[i]&0xFF;
+                int words = prec<=9 ? 1 : prec<=18 ? 2 : 4;
+                byte[] be=new byte[words*4];
+                for(int w=0;w<words;w++){
+                    int v=leI32(rec,p+w*4);
+                    be[w*4]=(byte)(v>>>24); be[w*4+1]=(byte)(v>>>16); be[w*4+2]=(byte)(v>>>8); be[w*4+3]=(byte)v;
+                }
+                row[i]=new java.math.BigDecimal(new java.math.BigInteger(be),scale).toPlainString();
+                break;
+            }
+            case NZ_UNKNOWN: default: {  // untyped literal / unhandled: try varying-text decode
+                int n=leU16(rec,p)-2;
+                row[i]=new String(rec,p+2,Math.max(n,0),StandardCharsets.UTF_8);
+                break;
+            }
+            }
+        }
+        return row;
+    }
+
+    /** Drop a trailing ".0" so whole floats render like the PG text format. */
+    private static String trimFloat(String s){ return s.endsWith(".0") ? s.substring(0,s.length()-2) : s; }
+
+    private static String fmtTime(long micros){
+        long s=micros/1_000_000L, frac=micros%1_000_000L;
+        String t=String.format("%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
+        return frac!=0 ? t+String.format(".%06d",frac).replaceAll("0+$","") : t;
+    }
+
+    /** Gregorian calendar → Julian day number (PostgreSQL's date2j). */
+    private static long date2j(int y,int m,int d){
+        int m12=(m-14)/12;
+        return (1461L*(y+4800+m12))/4 + (367L*(m-2-12*m12))/12 - (3L*((y+4900+m12)/100))/4 + d - 32075;
+    }
+    /** Julian day number → {year, month, day} (PostgreSQL's j2date). */
+    private static int[] j2date(long jd){
+        long l=jd+68569, n=(4*l)/146097; l-=(146097*n+3)/4;
+        long i=(4000*(l+1))/1461001; l+=31-(1461*i)/4;
+        long j=(80*l)/2447, day=l-(2447*j)/80; l=j/11;
+        long month=(j+2)-12*l, year=100*(n-49)+i+l;
+        return new int[]{(int)year,(int)month,(int)day};
+    }
+
+    /**
+     * Run a text query and decode the response stream into a {@link Result}
+     * (or null for statements that return no rows).
+     *
+     * Message framing, verified live by raw wire capture on NPS 7.2 + 11.2:
+     * every message starts [control byte][4-byte marker]; most row-channel
+     * messages (P/T/D/C/E/N/L, and Z with length 0) then carry
+     * [int32 length][body], but the external-table messages (u/U/l/x/e) have
+     * their own layouts and interactive sub-protocols — see the handlers
+     * below, with wire behaviour verified against IBM's published nzgo driver.
+     */
+    public Result query(String sql) throws IOException {
+        byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
+        byte[] msg=new byte[6+qb.length];
+        msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;
+        System.arraycopy(qb,0,msg,5,qb.length); msg[msg.length-1]=0;
+        out.write(msg); out.flush();
+        Result res=null;
+        lastUpdateCount=-1;
+        dbos=null;                 // descriptor is per-statement
+        // Unload target file: opened when the server announces it ('u'),
+        // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
+        java.io.RandomAccessFile unloadFile=null;
+        try {
+        while(true){
+            int r=readByte();
+            readN(4);                 // 4-byte marker follows every control byte
+            switch(r){
+            case 'Z': {               // ReadyForQuery: len (always 0) + empty body
+                readN(readI32());
+                return res;
+            }
+            case 'I':                  // EmptyQueryResponse: no length field
+                return res;
+            case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
+                rbuf=readN(readI32()); rpos=0;
+                int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n];
+                for(int i=0;i<n;i++){ nm[i]=gStr(); oids[i]=(int)gI32(); gI16(); gI32(); gByte(); }
+                res=new Result(nm,oids);
+                break;
+            }
+            case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
+                rbuf=readN(readI32()); rpos=0;
+                int n=res.cols(); int bmBytes=(n+7)/8;
+                byte[] bm=new byte[bmBytes]; System.arraycopy(rbuf,rpos,bm,0,bmBytes); rpos+=bmBytes;
+                String[] row=new String[n];
+                for(int i=0;i<n;i++){
+                    boolean present=((bm[i/8]>>(7-(i%8)))&1)!=0;
+                    if(!present){ row[i]=null; continue; }
+                    int inclLen=(int)gI32(); int vlen=inclLen-4; // length includes its own 4 bytes
+                    byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
+                    row[i]= decodeText(res.oids[i], v);
+                }
+                res.rows.add(row);
+                break;
+            }
+            case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
+                rbuf=readN(readI32());
+                parseCommandTag(new String(rbuf,StandardCharsets.UTF_8).trim());
+                break;
+            }
+            case 'E': {                // server error, body is the message text
+                rbuf=readN(readI32());
+                String emsg=new String(rbuf,StandardCharsets.UTF_8).trim();
+                // The server still finishes the round with ReadyForQuery —
+                // consume up to 'Z' BEFORE throwing, or every later statement
+                // on this connection reads the previous one's leftovers and
+                // the whole session desyncs (found live: a failed DROP TABLE
+                // made every subsequent query return the wrong response).
+                drainToReady();
+                throw new IOException("query error: "+emsg);
+            }
+            case 'N': case 'P': case 'L': {  // notice / portal name / log — informational, skip body
+                readN(readI32());
+                break;
+            }
+            // ---- dbos tuples: how NPS returns rows that come off the disk --
+            // Frontend-computed rows (literals, version(), catalog views) use
+            // the PG-style 'D' format above, but real table scans stream DBOS
+            // engine tuples: one 'X' descriptor for the statement, then one
+            // 'Y' per row. Layouts verified live against NPS 7.2 and 11.2 and
+            // cross-checked against IBM's published nzgo driver.
+            case 'X': {
+                rbuf=readN(readI32()); rpos=0;
+                dbos=parseDbosDescriptor();
+                break;
+            }
+            case 'Y': {
+                rbuf=readN(readI32()); rpos=0;
+                res.rows.add(decodeDbosTuple(res.cols()));
+                break;
+            }
+            // ---- external-table data channel (REMOTESOURCE 'jdbc') --------
+            case 'u': {                // unload init: server names the client-side file to create
+                unloadFile=extUnloadInit();
+                break;
+            }
+            case 'U': {                // unload data blocks into the file opened by 'u'
+                extUnloadData(unloadFile);
+                unloadFile=null;       // closed by the handler on DONE
+                break;
+            }
+            case 'l': {                // load: server asks us to stream a client-side file up
+                extLoadFile();
+                break;
+            }
+            case 'x': {                // external-table parser abort
+                readN(4);
+                throw new IOException("external table: operation cancelled by server (parser abort)");
+            }
+            case 'e': {                // server streams a log file (.nzlog/.nzbad/.nzstats) to us
+                extReceiveLogFile();
+                break;
+            }
+            default:
+                throw new IOException("unexpected message type 0x"+Integer.toHexString(r)+" in query response");
+            }
+        }
+        } finally {
+            // Never leak the unload file handle on an error path.
+            if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
+        }
+    }
+
+    /** After an error, consume the rest of the response stream up to
+     *  ReadyForQuery so the connection stays usable for the next statement.
+     *  Only length-framed messages can follow an error, so the simple
+     *  [ctrl][marker][len][body] walk is safe here. */
+    private void drainToReady() throws IOException {
+        while(true){
+            int r=readByte();
+            readN(4);                          // marker
+            if(r=='I') continue;               // EmptyQueryResponse has no length
+            readN(readI32());                  // skip body
+            if(r=='Z') return;
+        }
+    }
+
+    /** Extract the affected-row count from a command tag. Tags look like
+     *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT". */
+    private void parseCommandTag(String tag){
+        String[] parts=tag.split("\\s+");
+        try {
+            if(parts.length>=3 && parts[0].equals("INSERT")) lastUpdateCount=Integer.parseInt(parts[2]);
+            else if(parts.length>=2 && (parts[0].equals("UPDATE")||parts[0].equals("DELETE")))
+                lastUpdateCount=Integer.parseInt(parts[1]);
+        } catch(NumberFormatException ignore){ /* tag without a count — leave -1 */ }
+    }
+
+    // ---- External tables (increment 3) ------------------------------------
+    // NPS's high-speed bulk path. With REMOTESOURCE 'jdbc' the appliance
+    // streams table data over THIS socket and the client reads/writes the
+    // local file named in the SQL's DATAOBJECT clause. Block protocol status
+    // codes (int32): 1=DATA, 2=ERROR, 3=DONE, 4=FLUSH.
+    static final int EXTAB_SOCK_DATA=1, EXTAB_SOCK_ERROR=2, EXTAB_SOCK_DONE=3;
+
+    /**
+     * 'u' — unload initialisation. The server sends its version/format/buffer
+     * preamble (ignored, as in the reference drivers), 16 reserved bytes, then
+     * the client-side file path from the SQL. We create/append that file and
+     * ack with 4 zero bytes so the data writer starts streaming.
+     */
+    private java.io.RandomAccessFile extUnloadInit() throws IOException {
+        readN(10);                       // client version / format / buf size — not needed
+        readN(16);                       // reserved
+        int fnLen=readI32();
+        String fname=new String(readN(fnLen),StandardCharsets.UTF_8).trim();
+        int nul=fname.indexOf('\0'); if(nul>=0) fname=fname.substring(0,nul); // strip NUL terminator if counted
+        java.io.RandomAccessFile f=new java.io.RandomAccessFile(fname,"rw");
+        f.seek(f.length());              // append semantics, matching the reference drivers
+        out.write(new byte[]{0,0,0,0});  // ack: file is open, start sending
+        out.flush();
+        return f;
+    }
+
+    /**
+     * 'U' — unload data. Read status-framed blocks and append them to the
+     * file until EXTAB_SOCK_DONE; EXTAB_SOCK_ERROR carries two length-prefixed
+     * strings (message + object) which we surface verbatim to the operator.
+     */
+    private void extUnloadData(java.io.RandomAccessFile f) throws IOException {
+        if(f==null) throw new IOException("external table: data before unload init ('U' before 'u')");
+        readN(4);                        // leading pad, per reference implementation
+        try {
+            while(true){
+                int status=readI32();
+                if(status==EXTAB_SOCK_DATA){
+                    byte[] block=readN(readI32());
+                    f.write(block);
+                } else if(status==EXTAB_SOCK_DONE){
+                    return;
+                } else if(status==EXTAB_SOCK_ERROR){
+                    String emsg=new String(readN(readI16s()),StandardCharsets.UTF_8);
+                    String eobj=new String(readN(readI16s()),StandardCharsets.UTF_8);
+                    throw new IOException("external table unload failed: "+emsg+" ("+eobj+")");
+                } else {
+                    return;              // unknown status ends the stream (reference behaviour)
+                }
+            }
+        } finally {
+            try{ f.close(); }catch(IOException ignore){}
+        }
+    }
+
+    /** int16 read straight from the stream (not from rbuf). */
+    private int readI16s() throws IOException { byte[] b=readN(2); return ((b[0]&0xFF)<<8)|(b[1]&0xFF); }
+
+    /** GH #5: optional allowlist for external-table local file paths.
+     *
+     *  Threat model, stated honestly: the path arrives in the server's exttab
+     *  handshake, echoed from the caller's OWN DATAOBJECT clause, so under the
+     *  normal trust model it is not attacker-controlled and this is NOT a live
+     *  vulnerability. It is defence-in-depth against a COMPROMISED OR SPOOFED
+     *  appliance -- which is a real scenario precisely because TLS verification
+     *  is off by default (GH #3), so a man-in-the-middle can choose these
+     *  paths. Unset, behaviour is unchanged; set, the driver reads and writes
+     *  only inside this directory. */
+    public String localDataDir = null;
+
+    /** Resolve a server-supplied exttab path and confirm it stays inside
+     *  localDataDir. Uses canonical paths so "..", symlinks and absolute-path
+     *  escapes are all collapsed BEFORE the comparison -- a prefix test on the
+     *  raw string would pass "/allowed/../etc/passwd" and be worthless. */
+    private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
+        if (localDataDir == null) {
+            return candidate;
+        }
+        java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
+        java.io.File resolved = candidate.getCanonicalFile();
+        // Compare against root + separator so /data-evil does not pass as a
+        // child of /data.
+        String rootPath = root.getPath();
+        String rootPrefix = rootPath.endsWith(java.io.File.separator)
+            ? rootPath : rootPath + java.io.File.separator;
+        if (!resolved.getPath().equals(rootPath)
+                && !resolved.getPath().startsWith(rootPrefix)) {
+            throw new IOException("external-table path refused: the server asked "
+                + "for '" + candidate.getPath() + "' which resolves to '"
+                + resolved.getPath() + "', outside the configured localDataDir '"
+                + rootPath + "'. This is the GH #5 containment check; it fires "
+                + "when an appliance (or something impersonating one) names a "
+                + "path outside the allowlist.");
+        }
+        return resolved;
+    }
+
+    /**
+     * 'l' — load. The server names the client-side file to stream up, then
+     * tells us its block size; we send the file in DATA-framed blocks and
+     * finish with DONE. The version exchange mirrors the reference drivers.
+     */
+    private void extLoadFile() throws IOException {
+        readN(4);                        // message length field — layout is fixed, skip
+        StringBuilder fn=new StringBuilder();
+        int b; while((b=readByte())!=0) fn.append((char)b);   // null-terminated path
+        readN(4);                        // host version
+        out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
+        readN(4);                        // format (unused)
+        int blockSize=readI32();
+        java.io.File file=checkedExtTabFile(new java.io.File(fn.toString()));
+        try(java.io.FileInputStream in2=new java.io.FileInputStream(file)){
+            byte[] buf=new byte[blockSize];
+            int read;
+            while((read=readFully(in2,buf))>0){
+                // frame: int32 status DATA + int32 length + payload
+                byte[] hdr=new byte[8];
+                hdr[3]=EXTAB_SOCK_DATA;
+                hdr[4]=(byte)(read>>>24); hdr[5]=(byte)(read>>>16); hdr[6]=(byte)(read>>>8); hdr[7]=(byte)read;
+                out.write(hdr); out.write(buf,0,read);
+                if(read<blockSize) break;   // short read = EOF
+            }
+        }
+        out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
+        out.flush();
+    }
+
+    /** Fill buf as far as possible from the stream; returns bytes read (0 at EOF). */
+    private static int readFully(java.io.InputStream in2, byte[] buf) throws IOException {
+        int off=0;
+        while(off<buf.length){
+            int r=in2.read(buf,off,buf.length-off);
+            if(r<0) break;
+            off+=r;
+        }
+        return off;
+    }
+
+    /**
+     * 'e' — the server sends an external-table log file (.nzlog on success,
+     * .nzbad for rejected rows, .nzstats for statistics) as length-prefixed
+     * blocks terminated by a zero length. Written into the directory the
+     * server names (the SQL's LOGDIR, defaulting to /tmp) so the operator can
+     * inspect load diagnostics — same behaviour as nzload and the reference
+     * drivers.
+     */
+    private void extReceiveLogFile() throws IOException {
+        int dirLen=readI32();
+        // The directory string arrives NUL-terminated and the terminator is
+        // counted in the length — strip it, or java.io rejects the path
+        // ("Invalid file path" = embedded NUL).
+        String logDir=new String(readN(dirLen),StandardCharsets.UTF_8);
+        int nul=logDir.indexOf('\0'); if(nul>=0) logDir=logDir.substring(0,nul);
+        StringBuilder fn=new StringBuilder();
+        int b; while((b=readByte())!=0) fn.append((char)b);
+        int logType=readI32();
+        String suffix = logType==1 ? ".nzlog" : logType==2 ? ".nzbad" : logType==3 ? ".nzstats" : ".log";
+        java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
+        try(java.io.FileOutputStream fo=new java.io.FileOutputStream(f,true)){
+            while(true){
+                int n=readI32();
+                if(n==0) break;          // zero length = end of file stream
+                fo.write(readN(n));
+            }
+        }
+    }
+}

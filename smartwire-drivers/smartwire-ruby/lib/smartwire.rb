@@ -1,0 +1,1007 @@
+# smartwire.rb — Smart Associates pure-Ruby driver for IBM Netezza (NPS).
+#
+# Implements the NPS wire protocol over a plain TCPSocket (upgraded in place
+# by OpenSSL::SSL::SSLSocket when the appliance negotiates TLS), using ONLY
+# the Ruby standard library — no gems, no ODBC, no native client packages.
+#
+# Ported from Smart Associates' fully-debugged JDBC/Rust/.NET/Perl drivers
+# and verified live against NPS 7.2 (CP_VERSION 3, MD5 auth) and NPS 11.2
+# (CP_VERSION 5, SHA-256 auth). Every framing rule was confirmed by raw wire
+# capture — see the program's PROTOCOL.md for the byte-level spec.
+#
+#   require 'smartwire'
+#   c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
+#                               user: 'admin', password: 'secret')
+#   res = c.query('SELECT id, name FROM customers')
+#   res.rows.each { |r| puts r.inspect }        # values are Strings, nil = NULL
+#   c.query_params('SELECT * FROM t WHERE name = ?', ["O'Brien"])
+#   n = c.do('UPDATE t SET active = false')     # affected-row count
+
+require 'socket'
+require 'digest'
+require 'base64'
+require 'openssl'
+require_relative 'smartwire/kerberos'
+
+module SmartWire
+  # The one error type: the server's message (or a clear client-side one)
+  # verbatim — never a generic wrapper hiding the actual problem.
+  class Error < StandardError; end
+
+  Column = Struct.new(:name, :oid)
+
+  # A decoded result set: columns (name+oid) and rows of Strings (nil = NULL).
+  class Result
+    attr_reader :columns, :rows
+    def initialize
+      @columns = []
+      @rows = []
+    end
+
+    # Column index by case-insensitive name (unquoted identifiers fold to
+    # upper case on NPS, so this is what callers expect).
+    def column_index(name)
+      @columns.index { |c| c.name.casecmp?(name) }
+    end
+  end
+
+  class Client
+    # ---- HSV2 handshake opcodes / auth codes / the master key --------------
+    HSV2_CLIENT_BEGIN  = 1
+    HSV2_DB            = 2
+    HSV2_USER          = 3
+    HSV2_REMOTE_PID    = 6
+    HSV2_CLIENT_TYPE   = 8
+    HSV2_PROTOCOL      = 9
+    HSV2_SSL_NEGOTIATE = 11
+    HSV2_SSL_CONNECT   = 12
+    HSV2_64BIT_VARLENA = 17
+    HSV2_CLIENT_DONE   = 1000
+    CP_VERSION_5       = 5
+
+    # THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+    # client type and the appliance treats us as trusted on EVERY generation
+    # — external tables, describes and decoding all work through one code
+    # path. This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+    CLIENT_TYPE_ODBC = 2
+
+    AUTH_REQ_OK = 0
+    AUTH_REQ_PASSWORD = 3
+    AUTH_REQ_MD5 = 5
+    AUTH_REQ_SHA256 = 6
+    # Kerberos: code 2 is the legacy krb5_sendauth exchange (the path THIS
+    # driver actually takes — it announces CLIENT_TYPE_ODBC, same as the C
+    # reference driver, and the live matrix puts ODBC on code 2); code 7 is
+    # the PostgreSQL-style GSS-API exchange, implemented for completeness
+    # in case a differently configured appliance offers it instead. See
+    # netezza/kerberos.rb and #kerberos_sendauth/#kerberos_gss below.
+    AUTH_REQ_KRB5 = 2
+    AUTH_REQ_GSS = 7
+    AUTH_REQ_GSS_CONTINUE = 8
+
+    # external-table block protocol statuses
+    EXTAB_SOCK_DATA  = 1
+    EXTAB_SOCK_ERROR = 2
+    EXTAB_SOCK_DONE  = 3
+
+    # dbos field type codes (the DBOS engine enum, not PG OIDs)
+    SW_DOUBLE = 2; SW_INT = 3; SW_FLOAT = 4; SW_DATE = 6; SW_NUMERIC = 7
+    SW_TIME = 8; SW_TIMESTAMP = 9; SW_INTERVAL = 10; SW_TIMETZ = 11
+    SW_BOOL = 12; SW_INT1 = 13; SW_BINARY = 14; SW_CHAR = 15; SW_VARCHAR = 16
+    SW_UNKNOWN = 18; SW_INT2 = 19; SW_INT8 = 20; SW_VARFIXEDCHAR = 21
+    SW_GEOMETRY = 22; SW_VARBINARY = 23; SW_NCHAR = 25; SW_NVARCHAR = 26
+    SW_JSON = 30; SW_JSONB = 31; SW_JSONPATH = 32
+
+    # Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.
+    attr_reader :last_update_count
+    attr_reader :host, :database, :user
+
+    # security_level: 0 prefer unsecured (default), 1 only unsecured,
+    # 2 prefer TLS, 3 only TLS.
+    #
+    # kerberos: true authenticates from the caller's Kerberos ticket cache
+    # (kinit) instead of a password — password is ignored in this mode. An
+    # explicit opt-in: a caller who did not pass kerberos: true gets a
+    # clear error if the server offers a Kerberos auth code anyway (never
+    # a silent GSSAPI attempt behind a supplied password), and a caller
+    # who did gets a clear error if the server does not offer one (e.g.
+    # this user is not Kerberos-mapped on this appliance). Kerberos is a
+    # RUNTIME capability only (fiddle against the system
+    # libgssapi_krb5.so.2) — it is never required to install or use this
+    # driver for password auth.
+    # ssl_verify (GH #3): 'none' (default), 'ca' or 'full'.
+    #   none -- encrypt without verifying the certificate
+    #   ca   -- validate the chain against ssl_root_cert, or the system trust
+    #           store when that is not given
+    #   full -- 'ca' plus hostname/IP checking
+    # ssl_root_cert: PEM file holding the appliance certificate or its CA;
+    # setting it implies ssl_verify: 'ca' (never 'full').
+    #
+    # The default is 'none' for COMPATIBILITY, not preference: appliances ship
+    # certificates that no trust store contains and which are, in the field,
+    # long expired, so verifying by default would break every working
+    # security_level 2/3 connection the moment someone upgraded this driver.
+    # Unverified TLS gives confidentiality against a passive observer but NO
+    # protection against an active man-in-the-middle, so it warns once per
+    # process. Three-way rather than a boolean because a stock appliance
+    # certificate cannot satisfy hostname checking, so a boolean 'verify' would
+    # offer a secure mode that is impossible to use.
+    # local_data_dir (GH #5): confine external-table local file I/O to this
+    # directory. nil (the default) leaves behaviour unchanged. Honest threat
+    # model: the path arrives in the appliance's external-table handshake, echoed
+    # from the caller's OWN DATAOBJECT clause, so under the normal trust model it
+    # is not attacker-controlled and this is NOT a live vulnerability. It is
+    # defence-in-depth against a COMPROMISED OR SPOOFED appliance — a real
+    # scenario precisely because certificate verification is off by default,
+    # which lets a man-in-the-middle choose these paths.
+    def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
+                     kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
+                     local_data_dir: nil)
+      new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
+               ssl_verify, ssl_root_cert, local_data_dir)
+    end
+
+    private_class_method :new
+
+    # ---- query channel ------------------------------------------------------
+
+    # Run a SQL statement. Returns a Result for row-returning statements,
+    # nil for DDL/DML (check #last_update_count).
+    def query(sql)
+      # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+      @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
+      @s.flush
+
+      res = nil
+      @last_update_count = -1
+      @dbos = nil # descriptor is per-statement
+      unload_file = nil
+
+      loop do
+        r = read_byte
+        read_n(4) # 4-byte marker follows every control byte
+        case r
+        when 'Z' # ReadyForQuery: length (always 0) + empty body
+          read_body
+          # GH #5: the server is ready again, so the connection is back in sync
+          # and a recorded containment refusal can now be surfaced as this
+          # statement's failure.
+          if @ext_refused
+            why = @ext_refused
+            @ext_refused = nil
+            raise Error, why
+          end
+          return res
+        when 'I' # EmptyQueryResponse: no length field
+          return res
+        when 'T' # row descriptor
+          body = read_body
+          pos = 2
+          n = body[0, 2].unpack1('s>')
+          res = Result.new
+          n.times do
+            z = body.index("\0", pos)
+            name = body[pos...z]
+            pos = z + 1
+            oid = body[pos, 4].unpack1('l>')
+            pos += 4 + 2 + 4 + 1 # oid, typlen, atttypmod, format
+            res.columns << Column.new(name.force_encoding('UTF-8'), oid)
+          end
+        when 'D' # PG-style row: null bitmap (MSB first) + len-prefixed values
+          body = read_body
+          raise Error, "'D' before 'T'" unless res
+          n = res.columns.size
+          bm = body[0, (n + 7) / 8]
+          pos = bm.size
+          row = Array.new(n)
+          n.times do |i|
+            present = (bm.getbyte(i / 8) >> (7 - i % 8)) & 1
+            next if present.zero?
+            incl = body[pos, 4].unpack1('l>')
+            pos += 4
+            # on our UTF-8 session every 'D'-format value is UTF-8
+            row[i] = body[pos, incl - 4].force_encoding('UTF-8')
+            pos += incl - 4
+          end
+          res.rows << row
+        when 'X' # dbos tuple descriptor (real-table scans)
+          @dbos = DbosDesc.parse(read_body)
+        when 'Y' # dbos data tuple
+          body = read_body
+          raise Error, "'Y' before 'T'" unless res
+          raise Error, "'Y' before 'X'" unless @dbos
+          res.rows << @dbos.decode_tuple(body, res.columns.size)
+        when 'C' # CommandComplete: tag like "INSERT 0 5"
+          parse_command_tag(read_body)
+        when 'E'
+          # Server error. Drain to ReadyForQuery BEFORE raising, or the
+          # connection desyncs one message per statement (found live).
+          emsg = read_body.split("\0").first.to_s.strip
+          drain_to_ready
+          raise Error, emsg
+        when 'N', 'P', 'L' # notice / portal / log
+          read_body
+        # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
+        when 'u'
+          unload_file = ext_unload_init
+        when 'U'
+          raise Error, "'U' before 'u'" unless unload_file
+          ext_unload_data(unload_file)
+          unload_file = nil
+        when 'l'
+          ext_load_file
+        when 'x'
+          read_n(4)
+          raise Error, 'external table: cancelled by server (parser abort)'
+        when 'e'
+          ext_receive_log_file
+        else
+          raise Error, format('unexpected message type 0x%02x', r.ord)
+        end
+      end
+    ensure
+      unload_file&.close # never leak the handle on an error path
+    end
+
+    # DDL/DML helper: the affected-row count (0 when the tag carries none).
+    def do(sql)
+      query(sql)
+      [last_update_count, 0].max
+    end
+
+    # Injection-safe '?' parameter binding by client-side interpolation
+    # (NPS's simple-query channel has no server-side binds). Strings are
+    # single-quoted with every quote doubled — on NPS a backslash is a
+    # literal character, so quote-doubling is the complete defence.
+    # Placeholders inside string literals in the template are untouched.
+    def query_params(sql, params)
+      out = +''
+      in_str = false
+      p = 0
+      sql.each_char do |ch|
+        in_str = !in_str if ch == "'"
+        if ch == '?' && !in_str
+          raise Error, "parameter #{p + 1} not supplied" if p >= params.size
+          out << literal(params[p])
+          p += 1
+        else
+          out << ch
+        end
+      end
+      raise Error, "#{params.size} parameters supplied but #{p} placeholders" if p != params.size
+      query(out)
+    end
+
+    def close
+      @s&.close
+      @s = nil
+    end
+
+    private
+
+    # ---- connect ------------------------------------------------------------
+
+    def do_connect(host, port, database, user, password, security_level, kerberos,
+                   ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil)
+      @ssl_verify = ssl_verify
+      @ssl_root_cert = ssl_root_cert
+      @local_data_dir = local_data_dir
+      @ext_refused = nil
+      @host = host
+      @database = database
+      @user = user
+      @last_update_count = -1
+      @s = TCPSocket.new(host, port)
+      @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+
+      # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+      version = 6
+      send_msg([HSV2_CLIENT_BEGIN, version].pack('n n'))
+      hs_version = loop do
+        case (r = read_byte)
+        when 'N' then break version
+        when 'M'
+          version = read_byte.ord - '0'.ord
+          send_msg([HSV2_CLIENT_BEGIN, version].pack('n n'))
+        when 'E' then raise Error, "version negotiation: authentication failed: #{read_error_body} (frame 'E')"
+        else raise Error, format('version negotiation: byte 0x%02x', r.ord)
+        end
+      end
+
+      # 2. database (string payloads are NUL-terminated)
+      send_msg([HSV2_DB].pack('n') + database.b + "\0")
+      expect_n('send_database')
+
+      # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
+      # upgrade the socket in place); 'N' = proceed in the clear.
+      send_msg([HSV2_SSL_NEGOTIATE, security_level].pack('n N'))
+      case (sec = read_byte)
+      when 'N' # unsecured session
+      when 'S'
+        send_msg([HSV2_SSL_CONNECT, 0].pack('n N'))
+        upgrade_tls
+      when 'E'
+        raise Error, "secure_session: authentication failed: #{read_error_body} (frame 'E', security_level #{security_level})"
+      else
+        raise Error, format('secure_session: byte 0x%02x (security_level %d)', sec.ord, security_level)
+      end
+
+      # 4. HSV2 handshake
+      send_msg([HSV2_USER].pack('n') + user.b + "\0")
+      expect_n('USER')
+      send_msg([HSV2_PROTOCOL, 3, 5].pack('n n n'))
+      expect_n('PROTOCOL')
+      send_msg([HSV2_REMOTE_PID, Process.pid].pack('n N'))
+      expect_n('REMOTE_PID')
+      send_msg([HSV2_CLIENT_TYPE, CLIENT_TYPE_ODBC].pack('n n'))
+      expect_n('CLIENT_TYPE')
+      if hs_version == CP_VERSION_5
+        send_msg([HSV2_64BIT_VARLENA, 1].pack('n n'))
+        expect_n('64BIT_VARLENA')
+      end
+      send_msg([HSV2_CLIENT_DONE].pack('n') + "\0") # no ack follows
+
+      # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+      # base64 with trailing '=' stripped.
+      t = read_byte
+      t = read_byte if t == 'N'
+      raise Error, "auth: authentication failed: #{read_error_body} (frame 'E')" if t == 'E'
+      raise Error, "auth: expected 'R' got #{t.inspect}" unless t == 'R'
+      case (code = read_i32)
+      when AUTH_REQ_KRB5, AUTH_REQ_GSS
+        # Kerberos-mapped user. Never silently fall back to a supplied
+        # password when the server demanded a ticket — and never
+        # silently attempt GSSAPI when the caller didn't ask for it.
+        unless kerberos
+          raise Error, "server requires Kerberos authentication for user '#{user}' " \
+                       "(auth code #{code}) — pass kerberos: true to SmartWire::Client.connect instead of a password"
+        end
+        code == AUTH_REQ_KRB5 ? kerberos_sendauth : kerberos_gss
+        # Both exchanges consume their own 'R'+AUTH_OK on success; the
+        # post-auth drain loop below resumes exactly as it does for
+        # password auth.
+      when AUTH_REQ_OK # nothing
+        raise Error, "kerberos: true was requested but the server offered auth code #{code} " \
+                     "for user '#{user}' — this user is not Kerberos-mapped on this appliance" if kerberos
+      when AUTH_REQ_PASSWORD
+        if kerberos
+          raise Error, "kerberos: true was requested but the server offered password auth code #{code} " \
+                       "for user '#{user}' — this user is not Kerberos-mapped on this appliance"
+        end
+        raise Error, "server requires a password for user '#{user}'" unless password
+        send_msg(password.b + "\0")
+      when AUTH_REQ_MD5, AUTH_REQ_SHA256
+        if kerberos
+          raise Error, "kerberos: true was requested but the server offered password auth code #{code} " \
+                       "for user '#{user}' — this user is not Kerberos-mapped on this appliance"
+        end
+        raise Error, "server requires a password for user '#{user}'" unless password
+        salt = read_n(2)
+        digest = code == AUTH_REQ_MD5 ? Digest::MD5.digest(salt + password) \
+                                      : Digest::SHA256.digest(salt + password)
+        send_msg(Base64.strict_encode64(digest).delete('=') + "\0")
+      else
+        raise Error, "unsupported auth code #{code}"
+      end
+      # consume the auth response stream up to ReadyForQuery
+      loop do
+        r = read_byte
+        read_n(8) unless %w[R N E].include?(r)
+        case r
+        when 'R' then read_n(4)
+        when 'K' then read_n(8)
+        when 'Z' then break
+        when 'E'
+          e = @s.readpartial(500) rescue ''
+          raise Error, "authentication failed: #{e.split("\0").first.to_s.strip}"
+        end
+      end
+
+      # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+      # keep the stored encoding — see decode paths) + ISO dates.
+      query("set nz_encoding to 'utf8'")
+      query("set DateStyle to 'ISO'")
+      self
+    end
+
+    # Upgrade the socket to TLS in place. Verification is controlled by
+    # ssl_verify/ssl_root_cert (GH #3) and is OFF by default — see .connect.
+    # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present (modern
+    # OpenSSL defaults reject them outright); that governs PARAMETER STRENGTH,
+    # not whether the certificate is checked.
+    def upgrade_tls
+      mode = (@ssl_verify || 'none').to_s.strip.downcase
+      # Naming a certificate to trust and then not verifying against it is never
+      # what anyone means, so a root cert on its own implies 'ca'.
+      mode = 'ca' if mode == 'none' && @ssl_root_cert
+      unless %w[none ca full].include?(mode)
+        raise Error, "ssl_verify must be none, ca or full (got #{@ssl_verify.inspect}). " \
+                     "Use 'ca' with ssl_root_cert for a self-signed appliance certificate; " \
+                     "'full' also checks the hostname and cannot pass against a stock " \
+                     'appliance certificate.'
+      end
+
+      ctx = OpenSSL::SSL::SSLContext.new
+      ctx.ciphers = 'DEFAULT@SECLEVEL=0'
+      if mode == 'none'
+        ctx.verify_mode = OpenSSL::SSL::VERIFY_NONE
+        warn_unverified_tls_once
+      else
+        ctx.verify_mode = OpenSSL::SSL::VERIFY_PEER
+        ctx.verify_hostname = (mode == 'full')
+        if @ssl_root_cert
+          begin
+            store = OpenSSL::X509::Store.new
+            store.add_file(@ssl_root_cert)
+            # Treat the pinned certificate as a trust ANCHOR in its own right.
+            # Appliance certificates are not necessarily self-signed (one
+            # measured is a leaf CN=PSPL issued by CN=NTZA, sent with no
+            # intermediate), so without this the chain cannot be built to
+            # anything trusted and pinning what the appliance actually presented
+            # fails. Same reason the C/Rust ports set X509_V_FLAG_PARTIAL_CHAIN.
+            if defined?(OpenSSL::X509::V_FLAG_PARTIAL_CHAIN)
+              store.flags = OpenSSL::X509::V_FLAG_PARTIAL_CHAIN
+            end
+            ctx.cert_store = store
+          rescue OpenSSL::OpenSSLError, SystemCallError => e
+            raise Error, "ssl_root_cert=#{@ssl_root_cert.inspect} could not be loaded " \
+                         "as a PEM certificate: #{e.message}"
+          end
+        else
+          ctx.cert_store = OpenSSL::X509::Store.new.tap(&:set_default_paths)
+        end
+      end
+      ssl = OpenSSL::SSL::SSLSocket.new(@s, ctx)
+      ssl.hostname = @host # SNI, harmless and helps middleboxes
+      ssl.sync_close = true
+      begin
+        ssl.connect
+      rescue OpenSSL::SSL::SSLError => e
+        raise e if mode == 'none'
+
+        raise Error, "TLS certificate verification failed for #{@host} " \
+                     "(ssl_verify=#{mode}): #{e.message}. Appliances ship certificates " \
+                     'that no system trust store contains — pass ssl_root_cert pointing ' \
+                     'at the appliance certificate (copy it from ' \
+                     '<data-dir>/security/server-cert.pem). A stock appliance certificate ' \
+                     'has no subjectAltName and is long expired, so neither ca nor full ' \
+                     'can pass against one until it is rotated.'
+      end
+      @s = ssl
+    end
+
+    # Once per PROCESS, not per connection: a pool opening hundreds of
+    # connections must not bury the log, but the operator must still be told the
+    # channel is unauthenticated.
+    def warn_unverified_tls_once
+      return if self.class.instance_variable_get(:@tls_warned)
+
+      self.class.instance_variable_set(:@tls_warned, true)
+      $stderr.puts 'smartwire: WARNING - TLS is encrypting this connection but NOT ' \
+                   'verifying the server certificate, so it is not protected against ' \
+                   "an active man-in-the-middle. Fix: ssl_verify: 'ca' with " \
+                   'ssl_root_cert: <pem>, pinning the appliance certificate from ' \
+                   '<data-dir>/security/server-cert.pem.'
+    end
+
+    # ---- low-level reads/writes (message envelope is BIG-endian) -----------
+
+    def send_msg(payload)
+      # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+      @s.write([payload.bytesize + 4].pack('N') + payload)
+      @s.flush
+    end
+
+    def read_byte
+      b = @s.read(1)
+      raise Error, 'connection closed by server' unless b
+      b
+    end
+
+    def read_n(n)
+      buf = +''.b
+      while buf.bytesize < n
+        chunk = @s.read(n - buf.bytesize)
+        raise Error, 'connection closed mid-message' unless chunk
+        buf << chunk
+      end
+      buf
+    end
+
+    def read_i32 = read_n(4).unpack1('l>')
+    def read_body = read_n(read_i32)
+
+    # ---- Kerberos -------------------------------------------------------
+    # ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange below, each
+    # int32 length counts ONLY the bytes that follow it. Every other
+    # message on this socket (#send_msg, and the GSS token framing in
+    # #kerberos_gss) uses a length that INCLUDES its own four bytes.
+    # Confusing the two corrupts every length in the sendauth exchange
+    # and hangs the server waiting for bytes that never arrive — kept as
+    # two separate tiny helpers rather than one "clever" shared one so
+    # that mistake can't happen by accident.
+    def write_lp(payload)
+      @s.write([payload.bytesize].pack('N') + payload)
+      @s.flush
+    end
+
+    def read_lp
+      n = read_i32
+      n.zero? ? ''.b : read_n(n)
+    end
+
+    # AUTH_REQ_KRB5 (code 2) — the legacy krb5_sendauth exchange this
+    # driver actually takes. Idiomatic port of smartwire.c's
+    # krb_auth_sendauth, byte-for-byte identical on the wire; see that
+    # function's comments for the full narrative. Everything
+    # Kerberos-side that can fail happens before the first byte goes out,
+    # so a failure here never leaves a half-written token on the wire.
+    def kerberos_sendauth
+      ctx = SmartWire::Kerberos::Context.new(@host)
+      begin
+        token, = ctx.step(''.b)
+        ap_req = SmartWire::Kerberos.strip_gss(token)
+
+        # Two SEPARATE length-prefixed fields, not one blob, both
+        # carrying their trailing NUL inside the counted length (19 and
+        # 8) — exactly what MIT's krb5_sendauth() puts on the wire.
+        write_lp("KRB5_SENDAUTH_V1.0\0".b)
+        write_lp("netezza\0".b)
+
+        # ★ ONE ACK BYTE, easy to miss: the server answers the two
+        # strings with a single byte (0 = accepted) before it will even
+        # look at the AP-REQ. Skip it and every later read is one byte
+        # out of phase — a nonsense AP-REP length, then a hang.
+        ack = read_byte.ord
+        if ack != 0
+          raise Error, format('Kerberos: server rejected the sendauth handshake (ack byte 0x%02x) ' \
+                               '— the appliance may not have Kerberos enabled for this database/user', ack)
+        end
+
+        write_lp(ap_req)
+
+        status = read_i32
+        if status != 0
+          raise Error, "Kerberos: appliance rejected the AP-REQ (status #{status}) — the ticket is for " \
+                       "the wrong service principal, or the appliance's keytab does not match the KDC"
+        end
+
+        ap_rep = read_lp
+        if ap_rep.empty? || ap_rep.getbyte(0) != 0x6f
+          got = ap_rep.empty? ? '0 bytes' : format('%d bytes starting 0x%02x', ap_rep.bytesize, ap_rep.getbyte(0))
+          raise Error, "Kerberos: expected a bare AP-REP (tag 0x6f), got #{got}"
+        end
+
+        # Complete mutual auth. The server already accepted our AP-REQ by
+        # this point (it could not have produced an AP-REP otherwise), so
+        # a hiccup here does not make the connection unusable — but it
+        # must never be silently swallowed.
+        begin
+          ctx.step(SmartWire::Kerberos.wrap_gss(ap_rep))
+        rescue SmartWire::Kerberos::Error => e
+          warn "netezza.rb: warning: Kerberos AP-REP mutual-auth verification failed: #{e.message}"
+        end
+      ensure
+        ctx.close
+      end
+    end
+
+    # AUTH_REQ_GSS (code 7) — PostgreSQL-style GSS-API exchange. Not the
+    # path this driver takes today (CLIENT_TYPE_ODBC gets code 2 on
+    # NPS 7.2) but implemented so a differently configured appliance
+    # offering it still authenticates. Tokens travel in NORMAL message
+    # framing (length includes itself); server reply tokens come back
+    # [int32 len][token] with the length EXCLUDING itself, after an
+    # 'R' + AUTH_REQ_GSS_CONTINUE header.
+    def kerberos_gss
+      ctx = SmartWire::Kerberos::Context.new(@host)
+      begin
+        token, = ctx.step(''.b)
+        send_msg(token)
+        loop do
+          tag = read_byte
+          raise Error, "GSS auth: authentication failed: #{read_error_body} (frame 'E')" if tag == 'E'
+          raise Error, format("GSS auth: expected 'R' continuation, got 0x%02x", tag.ord) unless tag == 'R'
+
+          code = read_i32
+          return if code == AUTH_REQ_OK
+          raise Error, "GSS auth: unexpected auth code #{code} (expected 8 or 0)" unless code == AUTH_REQ_GSS_CONTINUE
+
+          token_in = read_lp
+          token_out, = ctx.step(token_in)
+          send_msg(token_out) if token_out
+        end
+      ensure
+        ctx.close
+      end
+    end
+
+    # A handshake/auth step that expects a specific frame and gets 'E'
+    # instead is being handed the server's own explanation of why — read
+    # the ErrorResponse body and return it, instead of reporting only the
+    # frame letter. Live case: GSS auth against a user pinned to AUTH LOCAL
+    # surfaced only "expected 'R' continuation, got 0x45", hiding the
+    # appliance's own message and costing four rounds of guessing before
+    # the real cause (visible in that discarded text) was found by hand.
+    # Reused at every handshake/auth "unexpected frame" site below.
+    def read_error_body
+      read_body.split("\0").first.to_s.strip
+    end
+
+    def expect_n(step)
+      r = read_byte
+      return if r == 'N'
+      raise Error, "#{step}: authentication failed: #{read_error_body} (frame 'E')" if r == 'E'
+      raise Error, format('%s: expected N got 0x%02x', step, r.ord)
+    end
+
+    # After a server error: consume the stream up to ReadyForQuery so the
+    # connection stays usable for the next statement.
+    def drain_to_ready
+      loop do
+        r = read_byte
+        read_n(4)
+        next if r == 'I'
+        read_body
+        return if r == 'Z'
+      end
+    end
+
+    def parse_command_tag(tag)
+      parts = tag.split("\0").first.to_s.split
+      @last_update_count =
+        if parts[0] == 'INSERT' && parts[2] then parts[2].to_i
+        elsif %w[UPDATE DELETE].include?(parts[0]) && parts[1] then parts[1].to_i
+        else -1
+        end
+    end
+
+    # Render a bound parameter as a SQL literal. The simple-query wire
+    # message is the SQL text followed by a single trailing NUL (see
+    # send_msg's "P" frame), so the appliance reads the query as a
+    # NUL-terminated string. A parameter value containing "\0" would
+    # truncate the rendered SQL at that byte -- silently dropping
+    # everything after it, including the closing quote and any trailing
+    # predicate an application relies on for authorization (e.g.
+    # "... AND owner_id = '<param>' AND deleted = false"). That is a
+    # NUL-truncation injection vector, not merely data corruption, so it
+    # is refused rather than passed through.
+    def literal(v)
+      case v
+      when nil then 'NULL'
+      when true then 'true'
+      when false then 'false'
+      when Numeric then v.to_s
+      else
+        s = v.to_s
+        raise Error, "parameter value contains a NUL byte, which would truncate the query on the wire" if s.include?("\0")
+        "'#{s.gsub("'", "''")}'"
+      end
+    end
+
+    # ---- external tables ----------------------------------------------------
+    # The appliance streams table data over THIS socket; the client
+    # reads/writes the local file named in the SQL's DATAOBJECT clause.
+
+    # ---- external-table path containment (GH #5) ---------------------------
+
+    # Record a containment refusal without disturbing the wire.
+    #
+    # It cannot be raised where it happens: the external-table channel is
+    # mid-conversation, and abandoning it leaves the connection one message out of
+    # phase for every later statement (the same desync trap as surfacing a server
+    # 'E' without draining to 'Z'). So the refusal is recorded, the protocol
+    # carried to its normal end with the data discarded, and the statement failed
+    # once the server is ready again.
+    def ext_refuse(message)
+      @ext_refused ||= message # keep the FIRST reason
+      nil
+    end
+
+    # Resolve a server-supplied exttab path; nil when refused.
+    #
+    # Compares CANONICAL paths. A string-prefix test is worthless: it passes
+    # '..', an absolute path, a symlink pointing out, and a sibling directory that
+    # merely shares the prefix ('/allowedevil' vs '/allowed'). The path often does
+    # not exist yet (an unload creates it), so the PARENT is resolved and the file
+    # name re-attached.
+    def checked_ext_path(candidate)
+      return candidate if @local_data_dir.nil? || @local_data_dir.empty?
+
+      root = begin
+        File.realpath(@local_data_dir)
+      rescue SystemCallError => e
+        return ext_refuse("external-table containment: local_data_dir " \
+                          "#{@local_data_dir.inspect} cannot be resolved: #{e.message}")
+      end
+      base = File.basename(candidate)
+      if base.empty? || ['.', '..'].include?(base)
+        return ext_refuse("external-table path refused: the server asked for " \
+                          "#{candidate.inspect}, whose final component is not a file name")
+      end
+      parent = File.dirname(candidate)
+      resolved = begin
+        File.join(File.realpath(parent), base)
+      rescue SystemCallError => e
+        return ext_refuse("external-table path refused: the server asked for " \
+                          "#{candidate.inspect}, whose directory cannot be resolved: #{e.message}")
+      end
+      unless resolved == root || resolved.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
+        return ext_refuse(
+          "external-table path refused: the server asked for #{candidate.inspect}, which " \
+          "resolves to #{resolved.inspect}, outside the configured local_data_dir " \
+          "#{root.inspect}. This is the GH #5 containment check; it fires when an appliance " \
+          '(or something impersonating one) names a path outside the allowlist.'
+        )
+      end
+      resolved
+    end
+
+    def ext_unload_init
+      read_n(10)
+      read_n(16)
+      # path may arrive NUL-terminated with the NUL counted — strip it
+      path = read_n(read_i32).split("\0").first.to_s.strip
+      # Refused: keep speaking the protocol -- ack and stream as usual -- but send
+      # the bytes to the null device so nothing lands outside the allowlist and no
+      # temp litter is left. The statement fails at 'Z'.
+      target = checked_ext_path(path)
+      f = File.open(target || File::NULL, 'ab')
+      @s.write("\0\0\0\0") # ack: file open, start sending
+      @s.flush
+      f
+    end
+
+    def ext_unload_data(f)
+      read_n(4) # leading pad, per reference implementation
+      loop do
+        case read_i32
+        when EXTAB_SOCK_DATA then f.write(read_n(read_i32))
+        when EXTAB_SOCK_DONE then break
+        when EXTAB_SOCK_ERROR
+          emsg = read_n(read_n(2).unpack1('n'))
+          eobj = read_n(read_n(2).unpack1('n'))
+          raise Error, "external table unload failed: #{emsg} (#{eobj})"
+        else break # unknown status ends the stream (reference behaviour)
+        end
+      end
+    ensure
+      f.close
+    end
+
+    def ext_load_file
+      read_n(4) # fixed pad
+      name = +''
+      while (b = read_byte) != "\0"
+        name << b
+      end
+      read_n(4) # host version
+      @s.write([1].pack('N')) # client version = 1
+      @s.flush
+      read_n(4) # format (unused)
+      block_size = read_i32
+      load_from = checked_ext_path(name)
+      if load_from.nil?
+        # The version exchange has happened and the server is waiting for data
+        # blocks, so send an immediate DONE rather than abandoning the
+        # conversation; an early return would desync the connection.
+        @s.write([EXTAB_SOCK_DONE].pack('N'))
+        @s.flush
+        return
+      end
+      File.open(load_from, 'rb') do |f|
+        loop do
+          data = f.read(block_size) || ''
+          unless data.empty?
+            @s.write([EXTAB_SOCK_DATA, data.bytesize].pack('N N') + data)
+          end
+          break if data.bytesize < block_size # short block = EOF
+        end
+      end
+      @s.write([EXTAB_SOCK_DONE].pack('N'))
+      @s.flush
+    end
+
+    def ext_receive_log_file
+      dir = read_n(read_i32).split("\0").first.to_s.strip # NUL counted in len
+      name = +''
+      while (b = read_byte) != "\0"
+        name << b
+      end
+      suffix = { 1 => '.nzlog', 2 => '.nzbad', 3 => '.nzstats' }.fetch(read_i32, '.log')
+      # A refusal must NOT return early: the log stream is already in flight and
+      # abandoning it mid-message desyncs the connection. Drain to the terminator
+      # either way and write nothing.
+      log_to = checked_ext_path(File.join(dir, name + suffix))
+      File.open(log_to || File::NULL, 'ab') do |f|
+        loop do
+          n = read_i32
+          break if n.zero? # zero length = end of file stream
+          f.write(read_n(n))
+        end
+      end
+    end
+  end
+
+  # ---- dbos tuple decoding ---------------------------------------------------
+  # DBOS is the appliance's storage/execution engine. Its tuples are
+  # LITTLE-endian (unlike the big-endian envelope): fixed-size fields at byte
+  # offsets from record start; variable-size fields appended after
+  # fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
+  # its own two bytes, padded to even length. Null bitmap at record offset 2,
+  # bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
+  # STORED encoding (LATIN9) regardless of session nz_encoding; N-types and
+  # JSON are UTF-8.
+  class DbosDesc
+    # LATIN9 == LATIN1 except these EIGHT positions.
+    LATIN9_MAP = { 0xA4 => '€', 0xA6 => 'Š', 0xA8 => 'š', 0xB4 => 'Ž',
+                   0xB8 => 'ž', 0xBC => 'Œ', 0xBD => 'œ', 0xBE => 'Ÿ' }.freeze
+
+    def self.parse(body)
+      d = allocate
+      w = body[0, 36].unpack('l>9')
+      d.instance_variable_set(:@nulls_allowed, w[1])
+      d.instance_variable_set(:@fixed_fields_size, w[6])
+      num = w[8]
+      d.instance_variable_set(:@num_fields, num)
+      type = []; size = []; offset = []; phys = []; fixed = []
+      pos = 36
+      num.times do
+        f = body[pos, 36].unpack('l>9')
+        pos += 36
+        type << f[0]; size << f[1]; offset << f[3]; phys << f[4]; fixed << (f[7] != 0)
+      end
+      # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
+      d.instance_variable_set(:@type, type)
+      d.instance_variable_set(:@size, size)
+      d.instance_variable_set(:@offset, offset)
+      d.instance_variable_set(:@phys, phys)
+      d.instance_variable_set(:@fixed, fixed)
+      d
+    end
+
+    def field_pos(rec, i)
+      return @offset[i] if @fixed[i]
+      p = @fixed_fields_size
+      @offset[i].times do # offset holds the varying INDEX here
+        len = rec[p, 2].unpack1('v')
+        p += len.even? ? len : len + 1 # records pad to even
+      end
+      p
+    end
+
+    C = SmartWire::Client # bring the NZ_* type constants into scope
+
+    def decode_tuple(body, cols)
+      rec_len = body[0, 4].unpack1('l>')
+      rec = body[4, rec_len]
+      row = Array.new(cols)
+      [cols, @num_fields].min.times do |i|
+        ph = @phys[i]
+        if @nulls_allowed != 0 && ((rec.getbyte(2 + ph / 8) >> (ph % 8)) & 1) == 1
+          next # stays nil = SQL NULL
+        end
+        pos = field_pos(rec, i)
+        flen = @size[i]
+        row[i] =
+          case @type[i]
+          when C::SW_INT1 then rec[pos, 1].unpack1('c').to_s
+          when C::SW_INT2 then rec[pos, 2].unpack1('s<').to_s
+          when C::SW_INT then rec[pos, 4].unpack1('l<').to_s
+          when C::SW_INT8 then rec[pos, 8].unpack1('q<').to_s
+          when C::SW_DOUBLE then trim_float(rec[pos, 8].unpack1('E'))
+          when C::SW_FLOAT then trim_float(rec[pos, 4].unpack1('e'))
+          when C::SW_BOOL then rec.getbyte(pos).zero? ? 'false' : 'true'
+          when C::SW_CHAR then latin9(rec[pos, flen])
+          when C::SW_VARCHAR, C::SW_VARFIXEDCHAR
+            len = rec[pos, 2].unpack1('v') - 2 # length includes itself
+            s = latin9(rec[pos + 2, len])
+            s = s.ljust(flen) if @type[i] == C::SW_VARFIXEDCHAR
+            s
+          when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
+            len = rec[pos, 2].unpack1('v') - 2
+            s = rec[pos + 2, len].force_encoding('UTF-8')
+            s = s.ljust(flen / 4) if @type[i] == C::SW_NCHAR # size = bytes, 4/char
+            s
+          when C::SW_BINARY, C::SW_VARBINARY, C::SW_GEOMETRY
+            len = rec[pos, 2].unpack1('v') - 2
+            rec[pos + 2, len] # raw bytes, unmodified
+          when C::SW_DATE # int32 days since 2000-01-01
+            jd = rec[pos, 4].unpack1('l<') + date2j(2000, 1, 1)
+            format('%04d-%02d-%02d', *j2date(jd))
+          when C::SW_TIME then fmt_time(rec[pos, 8].unpack1('q<'))
+          when C::SW_TIMESTAMP # int64 µs since 2000-01-01
+            us = rec[pos, 8].unpack1('q<')
+            days, rem = us.divmod(86_400_000_000) # Ruby divmod floors: rem >= 0
+            format('%04d-%02d-%02d %s', *j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
+          when C::SW_INTERVAL # int64 µs + int32 months
+            us = rec[pos, 8].unpack1('q<')
+            months = rec[pos + 8, 4].unpack1('l<')
+            s = +''
+            s << "#{months / 12} years #{months % 12} mons " unless months.zero?
+            days = us / 86_400_000_000
+            rem = us % 86_400_000_000
+            s << "#{days} days " unless days.zero?
+            s << fmt_time(rem.abs)
+            s
+          when C::SW_TIMETZ # int64 µs + int32 zone seconds (west positive)
+            us = rec[pos, 8].unpack1('q<')
+            zone = rec[pos + 8, 4].unpack1('l<')
+            zh, zm = zone.abs / 3600, zone.abs % 3600 / 60
+            fmt_time(us) + (zone <= 0 ? '+' : '-') + format('%02d', zh) +
+              (zm.zero? ? '' : format(':%02d', zm))
+          when C::SW_NUMERIC
+            # size packs precision/scale; value is 1/2/4 little-endian 32-bit
+            # words, MOST significant word first, two's complement. Ruby
+            # integers are arbitrary precision, so assemble directly.
+            prec = (@size[i] >> 8) & 0x7F
+            scale = @size[i] & 0xFF
+            words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4
+            acc = 0
+            words.times do |w|
+              word = rec[pos + w * 4, 4].unpack1('V')
+              acc = w.zero? ? word : (acc << 32) | word
+            end
+            acc -= 1 << (32 * words) if acc >= 1 << (32 * words - 1) # sign
+            fmt_decimal(acc, scale)
+          else # SW_UNKNOWN and anything unhandled: varying text
+            len = [rec[pos, 2].unpack1('v') - 2, 0].max
+            rec[pos + 2, len].force_encoding('UTF-8')
+          end
+      end
+      row
+    end
+
+    private
+
+    def latin9(bytes)
+      bytes.each_byte.map { |b| LATIN9_MAP[b] || b.chr(Encoding::UTF_8) }.join
+    rescue RangeError
+      # bytes >= 0x80 need the LATIN1→Unicode identity, not chr(UTF_8)
+      bytes.each_byte.map { |b| LATIN9_MAP[b] || [b].pack('U') }.join
+    end
+
+    def trim_float(f)
+      s = f.to_s
+      s.end_with?('.0') ? s[0..-3] : s
+    end
+
+    def fmt_decimal(v, scale)
+      return v.to_s if scale.zero?
+      neg = v.negative?
+      abs = v.abs.to_s.rjust(scale + 1, '0')
+      split = abs.length - scale
+      "#{neg ? '-' : ''}#{abs[0...split]}.#{abs[split..]}"
+    end
+
+    def fmt_time(micros)
+      s, frac = micros.divmod(1_000_000)
+      t = format('%02d:%02d:%02d', s / 3600, s % 3600 / 60, s % 60)
+      frac.zero? ? t : "#{t}.#{format('%06d', frac).sub(/0+$/, '')}"
+    end
+
+    # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm
+    # needs C-style truncation toward zero; Ruby's / floors for negatives,
+    # so use .fdiv(..).truncate via integer ops (all operands here are
+    # positive in practice for years >= 1, but be exact anyway).
+    def tdiv(a, b) = (a.to_f / b).truncate
+
+    def date2j(y, m, d)
+      m12 = tdiv(m - 14, 12)
+      tdiv(1461 * (y + 4800 + m12), 4) + tdiv(367 * (m - 2 - 12 * m12), 12) -
+        tdiv(3 * tdiv(y + 4900 + m12, 100), 4) + d - 32075
+    end
+
+    def j2date(jd)
+      l = jd + 68569
+      n = tdiv(4 * l, 146097)
+      l -= tdiv(146097 * n + 3, 4)
+      i = tdiv(4000 * (l + 1), 1461001)
+      l += 31 - tdiv(1461 * i, 4)
+      j = tdiv(80 * l, 2447)
+      day = l - tdiv(2447 * j, 80)
+      l = tdiv(j, 11)
+      [100 * (n - 49) + i + l, j + 2 - 12 * l, day]
+    end
+  end
+end

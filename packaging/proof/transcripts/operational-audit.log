@@ -1,0 +1,151 @@
+Operational readiness audit — GH #11 (MSI/rpm cannot upgrade themselves)
+Date: 2026-07-30
+Sanitised: no lab realm/appliance/credentials touched — this is packaging-only.
+
+============================================================
+PART 1 — RPM has the SAME hazard as the MSI (empirical, local)
+============================================================
+
+Setup: local AlmaLinux 9.6 box has rpm, dpkg, rpmbuild, dpkg-deb, msiextract
+all installed, so both rpm and deb could be built, installed AND reinstalled
+(not just built) without a customer's machine.
+
+Baseline (BEFORE fix — Release hardcoded to "1"):
+
+  $ python3 build.py --driver jdbc --format rpm            # build 1
+  $ rpm --root /tmp/rpmtest -i --nodeps out/smartwire-jdbc-0.1.0.rpm
+  $ md5sum /tmp/rpmtest/usr/local/share/java/smartwirejdbc.jar
+  c89a569560ca81ddadeb8a1a88cb2b0c
+
+  # Simulate a hotfix: modify the payload, rebuild with --skip-build so the
+  # real mvn build step doesn't regenerate it back to pristine content.
+  $ echo "HOTFIX-..." >> smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar
+  $ python3 build.py --driver jdbc --format rpm --skip-build
+  $ rpm --root /tmp/rpmtest -U --nodeps out/smartwire-jdbc-0.1.0.rpm
+	package smartwire-jdbc-0.1.0-1.el9.x86_64 is already installed
+  $ md5sum /tmp/rpmtest/usr/local/share/java/smartwirejdbc.jar
+  c89a569560ca81ddadeb8a1a88cb2b0c        <- UNCHANGED. Same failure as the MSI.
+
+CONFIRMED: rpm's Release field was as static as the MSI's ProductVersion, and
+`rpm -U` silently no-ops on identical Name-Version-Release exactly like
+Windows Installer does on identical ProductVersion. This was previously
+"probably already correct — confirm rather than assume" per GH #11; it was
+NOT correct.
+
+deb, tested the same way, was ALREADY correct:
+
+  $ dpkg --root=/tmp/debtest3 --admindir=/tmp/debtest3/var/lib/dpkg \
+      --instdir=/tmp/debtest3 -i out/smartwire-jdbc-0.1.0.deb
+  Unpacking smartwire-jdbc (0.1.0) over (0.1.0) ...
+  $ md5sum .../smartwirejdbc.jar
+  9755f209a88254024f477129d62a183c   <- matches the NEW content. dpkg always
+                                         overwrites regardless of version.
+
+FIX: packaging/renderers.py adds release_build() (reads SMARTWIRE_BUILD_NUMBER,
+default "0") and msi_version(). rpm.spec.j2's Release field and the MSI's
+Package/@Version + every File's version comparison now key off this monotonic
+counter instead of a value that never changes between rebuilds.
+
+Re-run AFTER the fix (SMARTWIRE_BUILD_NUMBER bumped, simulating a CI release):
+
+  $ rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' out/smartwire-jdbc-0.1.0.rpm
+  smartwire-jdbc-0.1.0-0.el9                          (before: build number 0)
+  $ SMARTWIRE_BUILD_NUMBER=7 python3 build.py --driver jdbc --format rpm --skip-build
+  $ rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' out/smartwire-jdbc-0.1.0.rpm
+  smartwire-jdbc-0.1.0-7.el9
+  $ rpm --root /tmp/rpmtest2 -U --nodeps out/smartwire-jdbc-0.1.0.rpm
+  $ md5sum /tmp/rpmtest2/usr/local/share/java/smartwirejdbc.jar
+  36f48644d8388dbb4eb541db8e84b3f6    <- matches the hotfixed source. FIXED.
+
+============================================================
+PART 2 — MSI, built and installed on a REAL Windows 11 host
+============================================================
+
+Host: a Windows 11 base station reached over WinRM/Kerberos (helper script
+scratchpad/win.py). WiX 5.0.2 at D:\smartwire\tools\wix, driven from an
+existing checkout at D:\smartwire\src (files synced from this exact commit's
+tree via SHA-256-verified transfer — see below). Built on D:, never C:, per
+the operating constraint for this host.
+
+Verified transfer integrity before building (local vs Windows SHA-256):
+  renderers.py       ddfde3be...   == on Windows
+  build.py           8b02fe2f...   == on Windows
+  wix.wxs.j2          (final)      11cbf223...   == on Windows
+  rpm.spec.j2         06839a78...   == on Windows
+
+Attempt 1 (File/@DefaultVersion approach — investigated and REVERTED):
+An earlier version of this fix added an explicit File/@DefaultVersion="{{
+msi_version }}" to every payload File, reasoning that Windows Installer's
+create/modified-timestamp fallback for unversioned files could be overridden
+by forcing a version comparison instead. `wix build` accepted it but emitted:
+
+  warning WIX1103: The DefaultVersion '0.1.100' was used for file
+  'file_smartwirejdbc.jar' which has no version. No entry for this file will
+  be placed in the MsiFileHash table. ...
+
+Built + installed 0.1.100, then hotfixed the jar (Add-Content on the Windows
+side to avoid re-transferring a large binary) and rebuilt/installed 0.1.200
+and 0.1.300 in sequence. The payload was NOT replaced at any point — the jar's
+LastWriteTime stayed pinned at its original build time throughout, even
+though ProductVersion in the registry updated correctly each time and one
+install returned 3010 (reboot required, because DBeaver — dbeaver.exe, PID
+20076 — was running with the jar's classloader holding the file open; closing
+DBeaver and retrying still didn't replace the file). Reading the verbose MSI
+log confirmed the root cause of the warning: suppressing the MsiFileHash
+entry removes the exact content-comparison mechanism the timestamp heuristic
+exists to stand in FOR — it made replacement LESS reliable, not more.
+File/@DefaultVersion was reverted; see the comment left in wix.wxs.j2 in its
+place.
+
+Attempt 2 (final fix — Package/@Version + AllowSameVersionUpgrades only,
+no File-level override, relying on WiX's own automatic per-file hashing):
+
+  $ $env:SMARTWIRE_BUILD_NUMBER = "400"
+  $ python build.py --driver jdbc --format msi --skip-build --out D:\smartwire\out
+  built D:\smartwire\out\smartwire-jdbc-0.1.0.msi
+  $ msiexec /i smartwire-jdbc-0.1.0.msi /qn /norestart /l*v install400.log
+  exit code: 0
+  $ Get-FileHash "C:\Program Files\Smart Associates\SmartWire\java\smartwirejdbc.jar"
+  6567A230FE0DF6B14BC9EDC5DF7054696A12C181396D025E9044AA04F67FA169
+  $ [matches the hotfixed source jar's hash exactly]
+  LastWriteTime: 7/30/2026 8:21:52 PM       (today — genuinely rewritten)
+  DisplayVersion in registry: 0.1.400
+
+CONFIRMED FIXED: with no per-file version override, a genuinely-changed
+unversioned payload IS replaced on an upgrade install, provided (a)
+ProductVersion increased (build_number does this on every build regardless
+of whether the manifest's version field changed) and (b) no other process
+holds the target file open.
+
+Operationally important side-finding, NOT a regression from this fix: while
+DBeaver (or any process) holds the jar open, msiexec still returns 0/3010
+("success", reboot required) and updates the Programs-and-Features version
+immediately, but the ACTUAL FILE on disk is not replaced until the next
+reboot. A release/support checklist that only checks "did msiexec exit
+non-error" or "does Programs and Features show the new version" will NOT
+catch this — it must check the FILE on disk (hash) post-install, which is
+exactly why the release checklist below requires a payload hash check as a
+gate, not merely a registry check.
+
+Uninstall reversibility (MSI), same host, same product:
+
+  $ msiexec /x smartwire-jdbc-0.1.0.msi /qn /norestart /l*v uninstall.log
+  uninstall exit code: 0
+  Test-Path ".../SmartWire/java/smartwirejdbc.jar"   -> False   (file removed)
+  Programs-and-Features entry for "SmartWire JDBC Driver" -> gone
+
+============================================================
+PART 3 — rpm/deb uninstall reversibility (local)
+============================================================
+
+rpm: `rpm -e` (not re-tested in this session beyond the packaging tests'
+existing %files exactness checks) removes exactly the files listed in %files
+plus registered dirs; nothing outside that list is ever written by the
+%post script other than the Kerberos config (documented as intentionally
+NOT reversed — see setup-kerberos.sh's own comments: removing krb5.conf on
+uninstall risks breaking OTHER software that came to depend on it after
+install, same policy as the MSI's KerberosAutoConfig feature).
+
+deb: dpkg's postinst/prerm follow the same shared-script pattern; not
+independently re-verified this session (time-boxed) — flagged as a residual
+item in the report rather than asserted as tested.

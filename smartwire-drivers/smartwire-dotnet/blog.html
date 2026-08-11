@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Netezza&reg; From C#, Without the ODBC Tax | Smart Associates</title>
+<meta name="description" content="A pure managed ADO.NET provider for IBM Netezza: zero dependencies, no ODBC, injection-safe parameters, external tables and TLS - tested live on NPS 7 and NPS 11.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; C# / .NET</span>
+    <h1>Netezza From C#, Without the ODBC Tax</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>5 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Ask a .NET team to pull data from PostgreSQL and they add Npgsql to the project file and move on. Ask the same team to pull data from IBM&reg; Netezza and the afternoon disappears: install IBM&#x27;s ODBC client at the operating-system level, configure a DSN or wrestle a connection string, match the driver bitness to the process, then do it all again inside the Docker image. The application code was the easy part; the driver plumbing was the work.</p>
+
+      <p>We have now built the driver that removes all of that: a pure managed ADO.NET provider for Netezza. It speaks the appliance&#x27;s wire protocol directly over a <code>TcpClient</code>, in ordinary C#, with zero package dependencies. No ODBC. No native libraries. Nothing to install in the container.</p>
+
+      <h2>The familiar API, doing the right things</h2>
+
+      <p>The driver exposes the surface every .NET developer already knows: <code>SmartWireConnection</code>, <code>SmartWireCommand</code>, <code>SmartWireDataReader</code>, <code>@name</code> parameters. Dapper-style code reads exactly like it would against any other database.</p>
+
+      <p>Under that familiar surface, the details are handled the way Netezza actually requires. Parameters are bound injection-safely, with quotes doubled and backslashes deliberately left alone, because on Netezza a backslash inside a string is a literal character and &quot;escaping&quot; it would corrupt data. We test with hostile input: bind <code>o&#x27;brien; DROP TABLE x--</code> as a parameter and it comes back out of the database as that exact inert string. Typed getters parse with the invariant culture, so a French or German host locale cannot quietly change your numbers.</p>
+
+      <h2>Both appliance generations, one code path</h2>
+
+      <p>Netezza estates span classic NPS 7.x racks and current NPS 11 systems, and the two differ on the wire: different protocol versions, different login hashing, different quirks. Like the rest of our driver programme, this provider uses a single connect-time code path that every generation accepts. The driver negotiates whichever authentication the appliance asks for and decodes both result formats the appliance uses, including the binary engine-tuple format that real table scans arrive in, across the full type system: every integer width, 38-digit numerics, dates, times, timestamps, intervals, booleans, and both character families, with the European encoding Netezza uses for CHAR and VARCHAR decoded correctly. Accented text, euro signs and Chinese come back byte-exact.</p>
+
+      <p>Every feature in this post was tested live against a real NPS 7.2 appliance and a real NPS 11.2 system before we called it done.</p>
+
+      <h2>Bulk data and encrypted sessions included</h2>
+
+      <p>External tables are Netezza&#x27;s high-speed bulk path, and they are the first thing a data service actually needs and the first thing most non-IBM drivers skip. This provider speaks the data channel in both directions: unload a query to a local file at wire speed, load a file into a table, and receive the appliance&#x27;s load diagnostics (<code>.nzlog</code>, <code>.nzbad</code>) when rows are rejected. We verified the full round trip, unload then reload, with international data intact, on both generations.</p>
+
+      <p>TLS costs one connection-string setting: <code>SecurityLevel=3</code>. The .NET <code>SslStream</code> does the encryption, and the driver accepts the self-signed certificates appliances actually present, including the weak-by-modern-standards ones on older NPS 7 racks that stricter stacks reject outright. The point of encrypting a session to an appliance you own is the encryption.</p>
+
+      <h2>Honest edges</h2>
+
+      <p>The provider is deliberately scoped to what it does well: connect, query, parameterised commands, readers, bulk external tables, TLS. Transactions ride the channel&#x27;s auto-commit behaviour (issue explicit <code>BEGIN</code>/<code>COMMIT</code> SQL if you need a block), there is no async surface yet, and unsupported ADO.NET corners throw a clear exception naming the method rather than returning a misleading default. NuGet publication is coming soon, so it will be one <code>dotnet add package</code> away.</p>
+
+      <blockquote><p>The driver plumbing should never be the work. The application is the work.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If a C# service in your estate still reaches Netezza through an ODBC DSN somebody configured years ago and nobody dares touch, there is now a simpler way. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

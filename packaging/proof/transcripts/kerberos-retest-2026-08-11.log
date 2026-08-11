@@ -1,0 +1,17 @@
+# smartwire Kerberos (GSSAPI) — retest 2026-08-11
+# Realm/principal/host sanitised. Ticket: kinit <principal>@<REALM> (FILE ccache),
+# no password passed to any driver. Appliance: NPS 7.2.1.11 (Kerberos-mapped user).
+#
+# All 9 Kerberos-capable drivers authenticate and CURRENT_USER matches the
+# ticket principal (identity verified, not just 'connected'):
+#   JDBC   [KRB5] CURRENT_USER = <principal>   (pure Java GSSAPI, code 7)
+#   C      [KRB5] CURRENT_USER = <principal>   (legacy krb5_sendauth, code 2)
+#   PHP    [KRB5-PHP] [OK] matches ticket principal   (FFI over libsmartwire)
+#   .NET   CURRENT_USER = <principal>   (NegotiateAuthentication, code 7)
+#   Rust   [identity] [OK]   (dlopen libgssapi, zero deps)
+#   Ruby   [identity] [OK]   (fiddle, stdlib)
+#   Julia  [identity] [OK]   (ccall, builtin)
+#   nzpy   CURRENT_USER = <principal>   (python sync fork smart.6)
+#   async  CURRENT_USER = <principal>   (python-async, ctypes)
+#
+# R / Perl / Elixir / Go: honestly UNSUPPORTED by design (no FFI path) — unchanged.

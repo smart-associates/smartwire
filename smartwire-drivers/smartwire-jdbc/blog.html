@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Pure-Java JDBC Driver for Netezza&reg;, So DBeaver Just Connects | Smart Associates</title>
+<meta name="description" content="Every JVM tool speaks JDBC, but Netezza ships no bundled driver. Smart Associates built a pure-Java JDBC driver: one small jar, auto-discovered, working on NPS 7 and NPS 11.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Java / JDBC</span>
+    <h1>A Pure-Java JDBC Driver for Netezza, So DBeaver Just Connects</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>6 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Every JVM tool a data team touches speaks JDBC. DBeaver, DataGrip, Trino, Spark, Flink, Spring Boot, the reporting stack, the migration script someone wrote in Groovy at 2am. Point any of them at PostgreSQL, or MySQL, or SQL Server, and connecting is a two-minute job: pick the database, type a host, done. The tool ships the driver.</p>
+
+      <p>Point one at IBM&reg; Netezza and the experience falls off a cliff. There is no bundled driver. You go and find IBM's <code>nzjdbc.jar</code>, work out which version matches your appliance, download it from behind a support login, drop it into a folder DBeaver can see, register it by hand, and hope. Do it again on the next machine. Do it again in the Docker image. For a platform that still runs a great deal of the world's analytical workload, connecting a SQL tool to it is needlessly hard.</p>
+
+      <p>So we built the driver that should have existed all along: a pure-Java JDBC driver for Netezza that any JVM tool discovers on its own. Drop one small jar on the classpath and DBeaver connects. No IBM download, no native libraries, no per-machine ritual.</p>
+
+      <h2>What "pure Java" buys you</h2>
+      <p>The driver is a single 52 KB jar with no dependencies. It implements the Netezza wire protocol directly in Java over a plain socket, so there is nothing to install at the operating-system level: no ODBC layer, no client packages, no <code>LD_LIBRARY_PATH</code>. That matters most in the two places teams feel the pain today.</p>
+      <p>In a desktop tool, it means the jar is portable. Copy it between machines, check it into the team's tooling repo, and every analyst gets the same working setup. In a container, it means the driver ships inside your application jar and runs on a scratch image under any UID, which is exactly what Spark executors and Spring Boot services on Kubernetes need.</p>
+      <p>Because it implements JDBC 4.0's service-discovery contract, the tool finds it automatically. There is no class name to remember and no <code>Class.forName</code> to call. DBeaver sees the jar, recognizes it as a driver for Netezza&reg;, and offers it.</p>
+
+      <h2>One code path for NPS 7 and NPS 11</h2>
+      <p>Netezza appliances in the field span a wide range of versions, from classic NPS 7.x racks to current NPS 11 systems, and they do not all behave the same way on the wire. A driver that only tests against the newest appliance tends to fail in surprising ways against the older ones that are still doing real work.</p>
+      <p>We took a different route. At connect time the driver negotiates a single code path that every generation accepts: the same handshake, the same authentication (older appliances negotiate one scheme, newer ones another, and the driver handles both), and the same result decoding. We tested every step live against both a classic NPS 7.2 appliance and a current NPS 11.2 system. Connecting, querying and reading typed results work identically on both, from the same jar, with no configuration flag telling it which appliance it is talking to.</p>
+
+      <h2>Text comes back correct</h2>
+      <p>Netezza stores its national-character types as UTF-8 and its ordinary CHAR and VARCHAR in a European encoding, and a naive driver hands those bytes straight to Java and corrupts anything outside plain ASCII. We have fixed this class of bug in the Netezza Python and Go drivers before, and the appliance behaves the same regardless of the language talking to it.</p>
+      <p>This driver sets the session to UTF-8 at connect and decodes accordingly, so a euro sign, an accented French name, and a column of Chinese all come back byte-exact. We confirmed it by reading mixed varchar and national-character columns straight through the JDBC result set: <code>caf&eacute; &euro;</code> and <code>&#25968;&#25454; &euro;</code> arrive as themselves, not as mojibake.</p>
+
+      <h2>Parameters that are safe by construction</h2>
+      <p>Any driver worth using has to make <code>PreparedStatement</code> safe, because that is the method every framework relies on to keep user input out of the SQL grammar. Ours binds parameters by careful client-side interpolation with the one rule Netezza actually requires: single quotes doubled, backslashes left alone (Netezza treats them as literal characters, so escaping them would corrupt data). Numbers go in bare, nulls become the keyword, dates become typed literals.</p>
+      <p>The test we care about is the hostile one. Bind the string <code>o'brien; DROP TABLE x--</code> as a parameter and it comes back out of the database as that exact text, an inert value that never touches the SQL parser as code. Placeholders that happen to sit inside a string literal in your query are left untouched. It behaves the way a JDBC developer expects, on both appliance generations.</p>
+
+      <h2>The bulk path and the encrypted path</h2>
+      <p>Two capabilities separate a driver you can demo from a driver you can run in production, and both are in.</p>
+      <p>External tables are Netezza's high-speed bulk mechanism: a single SQL statement that unloads a query result to a client-side file, or loads a file into a table, at wire speed. The driver speaks the full data-channel protocol in both directions, including retrieval of the appliance's load diagnostics (the <code>.nzlog</code> and <code>.nzbad</code> files an operator needs when rows are rejected). We verified a complete round trip, unload then reload, with accented, Chinese and quoted text intact, on both appliance generations.</p>
+      <p>TLS is the other one. Set one connection property and the session is encrypted, on NPS 11 and equally on older NPS 7 racks, whose self-signed certificates modern Java runtimes normally refuse on algorithm-strength grounds. The driver handles that case deliberately, because the point of an encrypted session to an appliance you own is the encryption.</p>
+
+      <h2>Tools can browse, not just query</h2>
+      <p>A JDBC driver without catalogue metadata gives you a SQL console and nothing else. This one implements the reflection layer against Netezza's system views, so DBeaver and DataGrip show the actual tree: databases, schemas, tables and views, columns with their types and nullability, and primary keys. Every entry the tree shows was read live from the appliance catalogue, on both generations, before we called it done.</p>
+
+      <h2>An honest status</h2>
+      <p>Everything above is tested live against a classic NPS 7.2 appliance and a current NPS 11.2 system, end to end, from <code>DriverManager.getConnection</code> to typed results: queries against real tables across the full type system (integers of every width, 38-digit numerics, dates, times, timestamps, intervals, booleans, and every character type), prepared statements under hostile input, external tables in both directions, TLS at both security levels, and the metadata layer. What is not implemented throws a clear exception naming the method, never a silent wrong answer: scrollable cursors, updatable result sets, batch execution, and stored-procedure calls are the current edges.</p>
+      <p>The driver is a Maven project and publication to Maven Central is coming soon, so it will be one dependency line away.</p>
+
+      <h2>Where the ODBC comparison lands</h2>
+      <p>IBM's ODBC and JDBC drivers are capable and there is a place for them, particularly if you already run the IBM client stack or need a feature we have not reached yet. But for the everyday job of connecting a JVM tool to Netezza, a pure-Java driver the tool can discover on its own removes an entire category of setup friction. There is no native library to match to an operating system, nothing to reinstall per container, and nothing to download from behind a login. That is the whole point.</p>
+
+      <blockquote><p>Connecting a SQL tool to a database should take two minutes. For Netezza it never did. Now it can.</p></blockquote>
+
+      <h2>Where you get it</h2>
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If your team has ever lost an afternoon wrestling <code>nzjdbc.jar</code> into DBeaver, or given up on running a JVM data tool against Netezza because the driver was too much trouble to deploy, it is worth a fresh look. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

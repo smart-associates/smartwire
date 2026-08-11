@@ -1,0 +1,181 @@
+# Single source of truth for all 20 driver packages. Adding a packaged driver
+# is an entry here, not a new build script. Formats: rpm, deb, pkg, msi.
+#
+# TLS asymmetry is deliberate and documented in the design spec: Linux ships
+# TLS on (openssl dep / static link); Windows ships -DSMARTWIRE_NO_TLS in v1
+# because there is no system OpenSSL. macOS joined Windows in that position
+# 2026-07-29 (no OpenSSL dev headers on the packaging Mac, Homebrew not
+# authorised) — documented honestly rather than silently downgraded.
+drivers:
+
+  libnz:
+    version: "0.1.0"
+    package: "smartwire"
+    display_name: "SmartWire C Library"
+    summary: "Smart Associates C client library for IBM® Netezza® (NPS)"
+    license: MIT
+    # msi stays in the tls matrix (documents the intended TLS story if the
+    # Windows build ever lands) even though msi has no buildable payload —
+    # tls is independent of buildability.
+    # pkg (macOS) flipped to false 2026-07-29: the macOS packaging host has
+    # no OpenSSL dev headers and Homebrew is not authorised to install one,
+    # so the macOS build compiles with -DSMARTWIRE_NO_TLS (see Makefile) —
+    # same reasoning as the existing Windows/msi position, not a regression.
+    tls: {rpm: true, deb: true, pkg: false, msi: false}
+    build:
+      rpm: "make -C smartwire-drivers/smartwire-c clean all"
+      deb: "make -C smartwire-drivers/smartwire-c clean all"
+      pkg: "make -C smartwire-drivers/smartwire-c clean all"
+    # msi removed (2026-07-28): smartwire.c is POSIX-only (unconditional netdb.h /
+    # sys/socket.h / netinet/*.h / unistd.h, zero _WIN32 guards) — a mingw
+    # cross-compile fails with "fatal error: netdb.h: No such file or
+    # directory" before it ever reaches link. Porting the socket layer to
+    # Winsock is real transport work, tracked as issue #7, out of scope here.
+    # Declared explicitly under `unsupported` below so the gap reads as a
+    # documented decision, not a missing manifest entry.
+    unsupported:
+      msi: "smartwire.c has no Windows portability (POSIX-only sockets) — see issue #7"
+    payloads:
+      rpm:
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
+        - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+      deb:
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
+        - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+      pkg:
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.dylib", dest: "/usr/local/lib/libsmartwire.dylib", mode: "0755"}
+        - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
+        - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+      # pkg builds on the macOS CI leg (needs the Apple toolchain/SDK to
+      # produce .dylib), not on this Linux build host — not a defect.
+
+  php:
+    version: "0.1.0"
+    package: "smartwire-php"
+    display_name: "SmartWire for PHP"
+    summary: "Smart Associates PHP FFI driver for IBM® Netezza® (requires libnz)"
+    license: MIT
+    depends: [libnz]
+    # pkg (macOS) flipped to false 2026-07-29 in lockstep with libnz above:
+    # php is a pure passthrough over libnz's TLS behavior, so it must never
+    # claim a TLS story libnz itself doesn't have on this platform.
+    tls: {rpm: true, deb: true, pkg: false, msi: false}
+    # msi removed (2026-07-28): php is an FFI binding over libnz — even
+    # though Netezza.php itself is pure, portable PHP, it is unusable on
+    # Windows without libnz's DLL, which does not exist (see libnz above).
+    unsupported:
+      msi: "FFI binding over libnz; no Windows DLL available — see issue #7"
+    build:
+      # PHP payload is a single pure-PHP source file (lib/libsmartwire.so was
+      # removed in Task 3 — the FFI binding loads smartwire via its own
+      # dependency on the libnz package at install time), so there is
+      # nothing to compile.
+      rpm: "true"
+      deb: "true"
+      pkg: "true"
+    payloads:
+      rpm:
+        - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
+      deb:
+        - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
+      pkg:
+        - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
+
+  jdbc:
+    version: "0.1.0"
+    package: "smartwire-jdbc"
+    display_name: "SmartWire JDBC Driver"
+    summary: "Smart Associates pure-Java Type-4 JDBC driver for IBM® Netezza®"
+    license: MIT
+    tls: {rpm: true, deb: true, pkg: true, msi: true}
+    build:
+      rpm: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      deb: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      pkg: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      # The msi build additionally cross-compiles the optional Windows SSPI
+      # helper (mingw, x86_64-w64-mingw32-gcc) -- a small, standalone .exe,
+      # NOT a build-time dependency of the jar itself (the jar remains
+      # pure-Java/zero-dependency; see KerberosAuth.java + SspiHelperClient.
+      # java's doc comments for why this is a SEPARATE process, not JNI).
+      # Windows-only payload: no rpm/deb/pkg equivalent, and no `unsupported`
+      # entry is needed since it is optional payload, not a driver format.
+      msi: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package && x86_64-w64-mingw32-gcc -O2 -Wall -o smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.c -lsecur32 -ladvapi32"
+    payloads:
+      rpm:
+        - {src: "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", dest: "/usr/local/share/java/smartwirejdbc.jar", mode: "0644"}
+      deb:
+        - {src: "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", dest: "/usr/local/share/java/smartwirejdbc.jar", mode: "0644"}
+      pkg:
+        - {src: "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", dest: "/usr/local/share/java/smartwirejdbc.jar", mode: "0644"}
+      msi:
+        - {src: "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", dest: "C:/Program Files/Smart Associates/SmartWire/java/smartwirejdbc.jar", mode: "0644"}
+        # Sibling of the jar -- SspiHelperClient.tryLocate's first search step
+        # (next to the running jar's own directory) and the MSI's
+        # SMARTWIRE_HOME/java/<exe> fallback both resolve to this same path.
+        - {src: "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe", dest: "C:/Program Files/Smart Associates/SmartWire/java/smartwire-sso-helper.exe", mode: "0755"}
+
+    windows_env:
+      - {name: "CLASSPATH", value: "$INSTALLDIR\\java\\smartwirejdbc.jar", action: "set", part: "last"}
+      - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
+  dotnet:
+    version: "0.1.0"
+    package: "smartwire-dotnet"
+    display_name: "SmartWire for .NET"
+    summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
+    license: MIT
+    tls: {rpm: true, deb: true, pkg: true, msi: true}
+    build:
+      rpm: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
+      deb: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
+      pkg: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
+      msi: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
+    payloads:
+      rpm:
+        - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll", mode: "0644"}
+      deb:
+        - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll", mode: "0644"}
+      pkg:
+        - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll", mode: "0644"}
+      msi:
+        - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "C:/Program Files/Smart Associates/SmartWire/lib/SmartAssociates.SmartWire.dll", mode: "0644"}
+
+    windows_env:
+      - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
+  rust:
+    version: "0.1.0"
+    package: "smartwire-rust"
+    display_name: "SmartWire Rust Library"
+    summary: "Smart Associates Rust driver for IBM® Netezza® (FFI shared library)"
+    license: MIT
+    tls: {rpm: false, deb: false, pkg: false, msi: false}
+    build:
+      rpm: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
+      deb: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
+      pkg: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
+      # Correction (2026-07-28): the msi payload is netezza.dll, which only
+      # exists under the Windows-GNU cross target's own target/ subdir, not
+      # target/release/ (that's the host build). Requires
+      # `rustup target add x86_64-pc-windows-gnu` on the build host.
+      msi: "cargo build --release --target x86_64-pc-windows-gnu --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
+    payloads:
+      # Artifact name is libsmartwire_rs.* (Cargo.toml [lib] name), NOT
+      # libsmartwire.* — that filename is already claimed by the C driver in
+      # /usr/local/lib, and cargo would otherwise emit an identical name for
+      # a crate literally named "smartwire".
+      rpm:
+        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
+      deb:
+        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
+      # pkg builds on the macOS CI leg (needs the Apple toolchain/SDK to
+      # produce .dylib), not on this Linux build host — not a defect.
+      pkg:
+        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib", dest: "/usr/local/lib/libsmartwire_rs.dylib", mode: "0755"}
+      msi:
+        # Corrected src: the windows-gnu cross-target's own output dir, not
+        # target/release/smartwire_rs.dll (which does not exist on a Linux host).
+        - {src: "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll", dest: "C:/Program Files/Smart Associates/SmartWire/bin/smartwire_rs.dll", mode: "0755"}
+    windows_env:
+      - {name: "PATH", value: "$INSTALLDIR\\bin", action: "set", part: "last"}
+      - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}

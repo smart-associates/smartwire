@@ -1,0 +1,303 @@
+SmartWire JDBC driver -- Windows SSPI SSO helper proof transcript
+Deliverable 2 (Windows Defender Credential Guard zero-touch Java SSO)
+==================================================================
+
+Test host: a real, domain-joined Windows 11 machine with Windows Defender
+Credential Guard running (the same host setup-kerberos.ps1's
+Get-CredentialGuardFinding was verified against for Deliverable 1). Access
+was remote-only, over WinRM with Kerberos auth, via a Python helper script.
+Realm/hostnames below are sanitized per policy: SMART.LAB for the AD realm,
+<dc-ip> for the domain controller, host.smart.lab / nzhost.smart.lab for
+machine names, <appliance-ip> for the Netezza appliance.
+
+--------------------------------------------------------------------------
+0. Environment confirmation -- Credential Guard is really running here
+--------------------------------------------------------------------------
+
+  PS> setup-kerberos.ps1 -Check
+  ...
+  BLOCKER: Windows Defender Credential Guard is running -- allowtgtsessionkey
+  CANNOT work on this machine.
+           Detected: Win32_DeviceGuard SecurityServicesRunning includes
+  Credential Guard (1), VirtualizationBasedSecurityStatus=2, LSA
+  RunAsPPL=2. ...
+  EXITCODE=20
+
+This confirms the host is a genuine, live Credential Guard machine -- the
+only kind of machine where this helper's existence is meaningful.
+
+--------------------------------------------------------------------------
+1. OBSERVED: the SSPI helper obtains a real Kerberos service ticket, with
+   NO kinit and NO registry change, on a machine where pure-Java Kerberos
+   (JGSS) cannot authenticate at all
+--------------------------------------------------------------------------
+
+Binary: smartwire-sso-helper.exe, cross-compiled with
+x86_64-w64-mingw32-gcc -O2 -Wall from smartwire-sso-helper.c, transferred to
+the host over HTTP and SHA-256 verified byte-identical both ends
+(43a1b028df7dfd69529ca4af03d5977155cc22e03d0e65c41b142b798b048385).
+
+IMPORTANT FINDING: the helper must run inside the machine's own INTERACTIVE
+logon session to reach a usable TGT. Run from the WinRM remote session
+directly:
+
+  PS> klist tgt
+  Error calling API LsaCallAuthenticationPackage (Ticket Granting Ticket
+  substatus): 1312
+  klist failed with 0x8009030e/-2146893042: No credentials are available
+  in the security package
+
+  PS> smartwire-sso-helper.exe HTTP/host.smart.lab
+  ERROR InitializeSecurityContext failed: 0x8009030E
+
+Both fail with the SAME 0x8009030E (SEC_E_NO_CREDENTIALS) -- because a
+WinRM Kerberos session is its own separate network logon (a classic
+"double hop": the logon session backing this remote shell does not carry a
+delegated TGT), NOT the interactive console session an actual logged-in
+user has. This is not a helper bug; it is the same constraint any
+SSPI-based tool has.
+
+Re-run the helper as a one-shot Scheduled Task explicitly attached to the
+existing interactive console session (Logon Type = Interactive, "run only
+when the user is logged on") -- this reaches the SAME logon session
+`klist` itself uses at the console:
+
+  PS> schtasks /Create /TN SmartWireSsoTest /RL LIMITED /IT /RU <user> ^
+        /TR "cmd /c smartwire-sso-helper.exe HTTP/host.smart.lab < NUL > helper-out.txt 2>&1" ...
+  PS> schtasks /Run /TN SmartWireSsoTest
+  PS> Get-Content helper-out.txt
+
+  TOKEN YIIG7QYJKoZIhvcSAQICAQBuggbcMIIG2KADAgEFoQMCAQ6iBwMFACAAAACjggUF
+  YYIFATCCBP2gAwIBBaELGwlTTUFSVC5MQUKiITAfoAMCAQKhGDAWGwRIVFRQGw5ob3N0
+  LnNtYXJ0LmxhYqOCBMQwggTAoAMCARKhAwIBDKKCBLIEggSu... [truncated -- full
+  base64 was captured live and decodes to a well-formed GSS-API
+  InitialContextToken, ASN.1 tag 0x60, wrapping a Kerberos AP-REQ (inner
+  tag 0x6e) for client realm SMART.LAB / server principal
+  HTTP/host.smart.lab -- confirmed by decoding the leading bytes and
+  cross-checking the embedded realm string against klist's own realm]
+  ERROR stdin closed before the security context completed
+
+The final ERROR line is EXPECTED and correct: this leg was fed no server
+reply (redirected from NUL) because there was no live server to answer, so
+the helper (correctly) reports it cannot continue the handshake rather
+than exiting silently. The important result is the TOKEN line above: a
+real, freshly-minted SSPI/Kerberos token, produced with
+
+  - NO `kinit` run anywhere on this machine
+  - NO registry value changed (allowtgtsessionkey was never touched;
+    setup-windows-sso.ps1 was not even invoked for this test)
+  - on a machine where the SAME logon session's `klist tgt` proved pure
+    user-mode Kerberos tooling cannot see the TGT directly -- exactly the
+    Credential Guard constraint this whole helper exists to route around,
+    since the LSA does this cryptography INSIDE the enclave and only ever
+    hands back this opaque token.
+
+EMPIRICAL FINDING (feeds back into the Java-side design, see KerberosAuth
+.java): SSPI's "Kerberos" package emits an ALREADY GSS-wrapped
+InitialContextToken (base64 starts "YII" => bytes 0x60 0x82... => ASN.1
+[APPLICATION 0] SEQUENCE, RFC 2743 InitialContextToken), not a bare AP-REQ.
+So:
+  - auth code 7 (GSS): send the helper's output AS-IS.
+  - auth code 2 (legacy sendauth): strip the GSS wrapper first, reusing
+    KerberosAuth.stripGssWrapper's existing ASN.1 parser (no duplicate
+    parsing logic added to the C helper, per the design brief).
+
+--------------------------------------------------------------------------
+2. NOT COMPLETED LIVE: full JDBC connect against the appliance via the
+   helper (auth code 7, <appliance-ip>:5480 / SYSTEM)
+--------------------------------------------------------------------------
+
+Attempting to repeat the above against the real appliance SPN
+(netezza/nzhost.smart.lab) and then drive a full JDBC connect required
+another interactive-session Scheduled Task run. Between the successful
+capture in section 1 and this next attempt, the remote host's console
+session became LOCKED (this is remote-access-only infrastructure with no
+keyboard/screen; nothing in this session locked it deliberately). From that
+point on, every "Interactive only" Scheduled Task submitted (5 separate
+attempts, using both a fresh Task name each time and re-running the
+original one, with waits up to 30s) reported Last Run Time unchanged
+(never executed) -- while a control task run as SYSTEM (a non-interactive
+logon) executed immediately and correctly (`whoami` => `nt authority\system`,
+exit 0), proving Task Scheduler itself was working throughout and isolating
+the block specifically to "Interactive only" tasks against a locked
+session, not a general infrastructure failure.
+
+  PS> schtasks /Create /TN SWsystest /RU SYSTEM /TR "cmd /c whoami > systest.txt" ...
+  PS> schtasks /Run /TN SWsystest
+  PS> Get-Content systest.txt
+  nt authority\system
+  Last Result: 0
+
+Consequence: items 1 (helper obtains a ticket for the appliance's specific
+SPN) and 2 (full JDBC connect proving identity) of the requested
+verification could NOT be completed live in this session, beyond the
+general mechanism already proven in section 1 against a different (but
+equally real, equally TGT-backed) SPN. This is an honest gap, not a
+claimed success -- recommend re-running sections 1-2 against
+netezza/nzhost.smart.lab with either physical/interactive access to the
+host, or the console session unlocked, to obtain the full end-to-end
+capture. The mechanism itself (SSPI in the interactive session succeeds
+where the WinRM session's JGSS/klist both fail) is proven; only the
+LAST-MILE repeat against this specific appliance SPN and the JDBC layer on
+top of it are outstanding.
+
+--------------------------------------------------------------------------
+3. OBSERVED: password authentication regression check (unchanged)
+--------------------------------------------------------------------------
+
+Run from the Linux dev box against the same lab's non-Kerberos appliance
+node (MD5 auth, auth code 5) using the newly built jar (with all the
+Deliverable 2 changes compiled in):
+
+  $ java -cp smartwirejdbc.jar JarTest
+    negotiated CP_VERSION=3
+    auth=MD5
+  auto-discovered driver: biz.smartassociates.smartwire.jdbc.SmartWireDriver
+  [OK] version() = Release 7.2.1.11-P2 [Build 7]
+
+Password authentication is untouched by any of this work -- confirmed
+live, not just by code inspection.
+
+--------------------------------------------------------------------------
+4. OBSERVED: helper-absent / non-Windows behaviour is unchanged
+--------------------------------------------------------------------------
+
+Run from the Linux dev box (no smartwire-sso-helper.exe anywhere, and
+SspiHelperClient.tryLocate returns null immediately on any non-Windows
+os.name, before even searching) with no Kerberos ticket cache present:
+
+  $ java -cp smartwirejdbc.jar KrbE2E
+    negotiated CP_VERSION=3
+  [KRB5] [FAIL] java.sql.SQLException: Connection to nzhost.smart.lab:5480/SYSTEM
+  failed: No Kerberos ticket found — run kinit and retry (or configure a
+  keytab via connection properties krb5Keytab / krb5Principal).
+
+Byte-for-byte the SAME error message the driver produced before any of
+this work existed -- confirms a driver/environment without the helper (or,
+as here, on a non-Windows platform) falls through to identical prior
+behaviour. No regression.
+
+--------------------------------------------------------------------------
+5. OBSERVED: build health
+--------------------------------------------------------------------------
+
+  $ mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package -DskipTests
+  (clean, no output => success)
+
+  $ cd packaging && PYTHONPATH=. python3 -m pytest tests/ -q
+  121 passed in 1.37s
+  (118 baseline + 3 new assertions added for the Deliverable-1 WindowsSso
+  self-disable change)
+
+  $ unzip -l smartwire-jdbc-0.1.0.jar | grep -v biz/smartassociates | grep -v META-INF
+  (only directory entries -- zero third-party classes packaged; the jar
+  remains pure-Java/zero-dependency)
+
+  $ x86_64-w64-mingw32-gcc -O2 -Wall -o smartwire-sso-helper.exe
+      smartwire-sso-helper.c -lsecur32 -ladvapi32
+  (clean, no warnings)
+
+--------------------------------------------------------------------------
+Summary
+--------------------------------------------------------------------------
+PROVEN LIVE: the SSPI helper mechanism works -- it obtains a real Kerberos
+service ticket with no kinit and no registry change, on a genuine
+Credential Guard host, in exactly the situation (interactive logon
+session) where klist/JGSS would also succeed and a WinRM/network logon
+session provably cannot (SEC_E_NO_CREDENTIALS on both `klist tgt` and the
+helper, side by side).
+
+NOT PROVEN LIVE (environment-access limitation, not a design failure):
+repeating the capture against the actual appliance SPN, and a full JDBC
+connect proving identity via SELECT of the current user. The console
+session locked mid-session and remote-only access has no way to unlock it
+or drive a GUI. Recommended follow-up: repeat sections 1-2 against
+netezza/nzhost.smart.lab with interactive access restored.
+
+Regression checks (password auth, helper-absent fallback) and build/test
+health are all OBSERVED PASSING, not merely compiled.
+
+================================================================================
+END-TO-END SUCCESS — 2026-07-29, operator-confirmed in DBeaver
+================================================================================
+
+WHAT WORKED: DBeaver 26.1.3 connected to an IBM Netezza appliance over the
+smartwire JDBC driver using Windows Kerberos single sign-on, with:
+  - NO kinit
+  - NO krb5 ticket cache of our own
+  - NO allowtgtsessionkey registry change
+  - MIT Kerberos for Windows UNINSTALLED
+  - password field left BLANK
+on a host with Windows Defender Credential Guard ACTIVE
+(SecurityServicesRunning=2, VirtualizationBasedSecurityStatus=2, RunAsPPL=2).
+
+This is the case that pure Java (JGSS) cannot do: Credential Guard keeps the LSA
+in a VBS enclave and never exports the TGT session key to user mode, so a
+user-mode Kerberos implementation has nothing to work with. The SSPI helper asks
+the LSA to perform the handshake instead and exchanges only opaque tokens, which
+is why it succeeds where JGSS fails — and why it is also MORE secure than the
+registry workaround it replaces: the session key never leaves the enclave.
+
+--------------------------------------------------------------------------------
+THE DIAGNOSTIC CHAIN — four errors, each a genuine and distinct fault
+--------------------------------------------------------------------------------
+
+1. "No Kerberos ticket found / Unable to obtain Principal Name"
+   TWO causes, both ours:
+     a) The installed jar was the PRE-HELPER build. The MSI had reported success
+        while silently NOT replacing it -- unchanged ProductVersion (0.1.0 over
+        0.1.0, so <MajorUpgrade> never fires) plus a .jar being an UNVERSIONED
+        file, which Windows Installer refuses to overwrite when it believes the
+        file is user-modified. New files DID install; replacement was blocked.
+        Filed as issue #11.
+     b) KRB5CCNAME pointed at a cache file that kinit had never created, which
+        makes Java fail outright instead of trying any other route. Self-inflicted
+        while debugging; it is exactly the WARNING our own audit emits.
+
+2. SEC_E_TARGET_UNKNOWN (0x80090303)
+   The connection used an IP address. Kerberos is NAME-based: the client asks the
+   KDC for a ticket to netezza/<fqdn>, and no SPN exists for a bare IP. Fixed by
+   connecting to the FQDN. NOTE: do NOT "solve" this with a reverse lookup --
+   rdns=false exists precisely because reverse-DNS canonicalisation builds the
+   WRONG SPN and yields "Server not found in Kerberos database".
+
+3. "GSS auth: expected 'R' continuation, got 'E'"
+   The token reached the appliance and the appliance replied with an ERROR frame.
+   The driver reported only the FRAME TYPE and discarded the server's message.
+   That single defect turned a one-round diagnosis into four. See the defect note
+   below -- this is the most important lesson in this transcript.
+
+4. THE ACTUAL ROOT CAUSE, once the appliance was inspected properly:
+        ADAM       USEAUTH=LOCAL      <- pinned to password authentication
+        TEST  USEAUTH=DEFAULT    <- the principal that had worked all along
+   The appliance user backing the Kerberos principal was restricted to LOCAL
+   (password) auth, so the appliance refused the Kerberos exchange. NPS folds an
+   undelimited name to upper case, so the principal's user part resolved to ADAM.
+   Fixed with:  ALTER USER ADAM WITH AUTH DEFAULT;
+   Neither missing case variants nor a missing user@REALM entry was the cause --
+   both were tried first and neither helped.
+
+--------------------------------------------------------------------------------
+DEPLOYMENT REQUIREMENTS this uncovered (for the IT-admin handoff document)
+--------------------------------------------------------------------------------
+- Connect by HOSTNAME, never by IP: Kerberos cannot name an IP.
+- The appliance user backing the principal must NOT be AUTH LOCAL. Accounts
+  created for password authentication (SMF creates several) will refuse Kerberos
+  with no useful explanation.
+- Java needs its own krb5 config; Windows' klist does not. Java reads
+  %WINDIR%\krb5.ini, MIT reads C:\ProgramData\MIT\Kerberos5\krb5.ini.
+- Never write an unverified KDC: an unreachable entry converts an instant failure
+  into a multi-second hang, which users read as "broken".
+
+--------------------------------------------------------------------------------
+OPEN DEFECT — highest priority follow-up
+--------------------------------------------------------------------------------
+The driver must PARSE the ErrorResponse ('E') frame and surface the server's
+message and SQLSTATE verbatim instead of reporting the frame letter. The
+appliance told us the reason immediately and we threw it away. This is the same
+failure pattern as the BOM in drivers.xml and the silent MSI no-op: the
+diagnostic existed and was discarded. Apply to every driver that does this.
+
+NOT VERIFIED: behaviour on a machine WITHOUT Credential Guard (the helper should
+be unnecessary there, and JGSS should succeed on its own); the helper under a
+roaming/RDP session; and any appliance other than the one tested.

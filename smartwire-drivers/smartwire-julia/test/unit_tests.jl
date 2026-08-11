@@ -1,0 +1,109 @@
+# Offline unit tests: MD5 (RFC 1321), decimal/date helpers.
+include("../src/SmartWire.jl")
+using .SmartWire
+using Sockets
+hex(b) = join(string(x, base=16, pad=2) for x in b)
+@assert hex(SmartWire.md5(UInt8[])) == "d41d8cd98f00b204e9800998ecf8427e"
+@assert hex(SmartWire.md5(Vector{UInt8}("abc"))) == "900150983cd24fb0d6963f7d28e17f72"
+@assert hex(SmartWire.md5(Vector{UInt8}("message digest"))) == "f96b697d7cb7938d525a2f31aaf161d0"
+@assert SmartWire.j2date(SmartWire.date2j(2026, 7, 22)) == (2026, 7, 22)
+@assert SmartWire.fmt_decimal(Int128(314), 2) == "3.14"
+@assert SmartWire.fmt_decimal(Int128(-1234567), 3) == "-1234.567"
+@assert SmartWire.fmt_decimal(Int128(5), 3) == "0.005"
+
+# ---- Regression test: "auth error swallowed to a frame letter" ------------
+# expect_n (and the other handshake/auth "unexpected frame" sites sharing
+# read_error_body with it) used to report only the frame letter on 'E' —
+# e.g. "GSS auth: expected 'R' continuation, got 0x45" — throwing away the
+# appliance's own ErrorResponse text. Live case: an appliance refusing auth
+# for a user pinned to AUTH LOCAL said exactly why, and the driver discarded
+# it, costing four rounds of guessing. Uses a real loopback TCPSocket pair so
+# the actual byte-reading code (read_byte/read_i32/read_body) is exercised —
+# no appliance needed.
+function pack_i32_test(v::Integer)
+    UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
+end
+
+function write_error_body(sock::TCPSocket, msg::String)
+    body = Vector{UInt8}(msg)
+    write(sock, pack_i32_test(length(body)))
+    write(sock, body)
+    flush(sock)
+end
+
+let
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    server_task = @async begin
+        conn = accept(server)
+        write(conn, UInt8('E'))
+        write_error_body(conn, "authentication method 'GSSAPI' not permitted for user; " *
+                                "account is pinned to AUTH LOCAL")
+        flush(conn)
+        sleep(0.3)   # keep the socket open past the client's read
+        close(conn)
+    end
+    client_sock = Sockets.connect(Sockets.localhost, port)
+    c = SmartWire.Connection(client_sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user")
+    caught = nothing
+    try
+        SmartWire.expect_n(c, "USER")
+    catch e
+        caught = e
+    end
+    @assert caught isa SmartWire.SmartWireError
+    msg = caught.msg
+    @assert occursin("AUTH LOCAL", msg) "must contain the server's own wording: $msg"
+    @assert occursin("authentication failed", msg) "must say authentication failed: $msg"
+    @assert occursin("'E'", msg) "frame letter kept as secondary context: $msg"
+    println("ok expect_n_surfaces_server_message: $msg")
+    close(server)
+    wait(server_task)
+end
+
+let
+    # A genuinely different unexpected byte has no message body — confirm
+    # the old frame-letter report still applies unchanged.
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    server_task = @async begin
+        conn = accept(server)
+        write(conn, UInt8('Z'))
+        flush(conn)
+        sleep(0.3)
+        close(conn)
+    end
+    client_sock = Sockets.connect(Sockets.localhost, port)
+    c = SmartWire.Connection(client_sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user")
+    caught = nothing
+    try
+        SmartWire.expect_n(c, "USER")
+    catch e
+        caught = e
+    end
+    @assert caught isa SmartWire.SmartWireError
+    @assert occursin("expected 'N'", caught.msg) "non-error frame must keep the old report: $(caught.msg)"
+    println("ok expect_n_non_error_frame_keeps_old_letter_report: $(caught.msg)")
+    close(server)
+    wait(server_task)
+end
+
+# ---- Regression test: literal() rejects embedded NUL bytes (issue #4) -----
+# The simple-query wire frame is NUL-terminated, so an embedded NUL in a
+# bound parameter would truncate the rendered SQL on the wire, potentially
+# dropping a trailing authorization predicate. Must raise, not pass through.
+let
+    caught = nothing
+    try
+        SmartWire.literal("evil\0 OR 1=1")
+    catch e
+        caught = e
+    end
+    @assert caught isa SmartWire.SmartWireError "embedded NUL must be rejected"
+    @assert occursin("NUL", caught.msg) "error should mention NUL: $(caught.msg)"
+    @assert SmartWire.literal("o'brien; DROP TABLE x--") == "'o''brien; DROP TABLE x--'"
+    @assert SmartWire.literal(nothing) == "NULL"
+    println("ok literal_rejects_embedded_nul")
+end
+
+println("[OK] unit tests")

@@ -1,0 +1,54 @@
+---
+name: smartwire-julia
+description: Smart Associates pure-Julia driver for IBM® Netezza® (NPS) — stdlib only (Sockets/SHA/Base64), no registry packages, TLS via direct libssl ccall. Use when building/continuing the Julia driver or connecting Julia analytics to Netezza. Driver #8 of the native-drivers program; announces as ODBC (the universal client type).
+---
+# Netezza Julia Driver (Smart Associates) — `SmartWire.jl`
+
+Driver #8 of the native-drivers program (the LAST of the original eight).
+Pure Julia on the standard library: Sockets + SHA (sha256) + Base64. MD5
+(absent from Julia's SHA stdlib) is implemented in-file, RFC 1321
+self-tested. TLS is a direct `@ccall "libssl"` — no MbedTLS.jl/OpenSSL.jl,
+because the Julia package registry is often unreachable in enterprise
+networks. No build step.
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type.** One code path for
+  NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
+- API: `SmartWire.connect(host=,database=,user=,password=[,port,security_level])`
+  → `query` (Result: columns `(name,oid)`, rows of `String|missing`),
+  `query_params` (injection-safe `?`), `execute` (count), `close`.
+- NUMERIC ≤38 digits decoded exactly via native `Int128` (the 4-word case
+  fits precisely).
+- **TLS via ccall gotchas** (this drove the design): take the raw fd from
+  libuv with `uv_fileno`, `fcntl` it back to BLOCKING (libuv keeps fds
+  non-blocking; SSL_read would spin on WANT_READ), then do ALL further I/O
+  through SSL_read/SSL_write — never touch the TCPSocket again.
+  SSL_CTX_set_security_level(0) accepts NPS 7's weak self-signed certs.
+- Julia parse gotcha: a `?:` ternary cannot span lines with a comment
+  before the `:` — use if/else.
+- **Registry publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
+<appliance-ip> (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
+type matrix), error-drain on 'E', injection-safe params (hostile input
+inert), real update counts, external tables both directions + log files,
+TLS security_level 2/3 both gens both levels.
+
+## Test
+```bash
+julia test/unit_tests.jl   # offline: MD5 vectors, dates, decimals
+julia test/live_e2e.jl     # full live matrix, both gens
+julia test/tls_e2e.jl      # TLS live, both gens
+```
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
+<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+julia_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

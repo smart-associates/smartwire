@@ -1,0 +1,98 @@
+# nzgo - Smart Associates build for IBM® Netezza® (`12.0.12+smart.3`)
+
+A maintained build of **[IBM/nzgo](https://github.com/IBM/nzgo)**, the
+open-source Go driver for IBM Netezza, carrying fixes for six defects.
+Wires into Go's standard `database/sql`. Verified live against classic
+**NPS 7.2** (MD5 auth) and current **NPS 11.2** (SHA-256 auth).
+
+We do not write Go ourselves. We found these while fixing the equivalent
+defects in the Python drivers, discovered most of them were present here
+too, and fixed them because they were worth fixing.
+
+## What this build fixes
+
+| Defect | Stock nzgo | This build |
+|---|---|---|
+| Parameter escaping | `fmt.Sprintf("'%s'", arg)` with no escaping at all: `O'Brien` produced broken SQL, and a crafted value could break out of its string literal | Single quotes doubled; backslashes left alone, since NPS treats them as literal characters |
+| Parameter types | `nil`, `bool` and `time.Time` all failed with "unknown type of parameter" | All render correctly |
+| Parameterised queries on NPS 7.x | Failed outright: the prepare/describe round-trip is refused by NPS below 11 for Go clients | Server generation probed once per connection and cached; the describe is skipped where it is refused |
+| CHAR/VARCHAR character set | Returned as invalid UTF-8, corrupting `€ Š ž` and accented European text | Decoded as LATIN9 (ISO 8859-15) via a dependency-free table |
+| Containers under an arbitrary UID | Two connect-time `user.Current()` results dereferenced without a nil check, so the driver **panicked on every connection** where the process user has no passwd entry. The normal case on OpenShift and scratch images | Guarded |
+| Quoted identifiers | The whole statement was lowercased for a keyword check, so `"MyTable"` became `"mytable"` and the query failed | Only a throwaway copy is lowercased; the executed SQL is untouched |
+| External tables on NPS 7.x | Failed outright, same compiled-in `REMOTESOURCE` client literal list as the Python driver | The literal is adapted to the server generation; load and unload verified on both |
+
+## Use
+
+```go
+import _ "github.com/IBM/nzgo/v12"   // this build, vendored
+
+db, err := sql.Open("nzgo", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // sslmode=disable was removed upstream (Feb 2025)
+rows, err := db.Query("SELECT id, name FROM customers WHERE name = ?", "O'Brien")
+```
+
+The API is unchanged from stock nzgo, so existing code needs no
+modification.
+
+## Kerberos
+
+**Not supported in this build, on purpose.** Kerberos authentication
+requires calling `gss_init_sec_context()` in the system GSSAPI C library,
+and Go's only way to call an arbitrary existing C function is **cgo**.
+This fork deliberately avoids cgo already — `conn.go` has a guarded
+`user.Current()` fallback specifically so the driver works "in a container
+whose arbitrary UID has no passwd entry (OpenShift/scratch images
+**without cgo**)" (see the comment above `userCurrent()`), i.e. staying
+cgo-free on `CGO_ENABLED=0` builds is an existing, load-bearing design
+goal, not an oversight. Turning on cgo just for Kerberos would:
+- require a C compiler and `CGO_ENABLED=1` at every build, including the
+  scratch/OpenShift containers this driver is explicitly built to run in
+  today with no C toolchain present;
+- break static, fully self-contained cross-compilation (`GOOS=linux
+  GOARCH=amd64 go build` producing one binary that runs anywhere) — cgo
+  binaries dynamically link libc and the target's GSSAPI library, so a
+  binary built on one distro can fail to run on another;
+- apply to every consumer of this package, not just the ones who need
+  Kerberos, since cgo is a whole-binary compilation mode, not a
+  per-feature opt-in.
+
+An external, Kerberos-capable module (calling into `golang.org/x/net/`
+style OS-specific hooks, or invoking `kinit`-populated tickets via a
+separate GSSAPI wrapper package with its own cgo/build tag) is a
+legitimate design for a DIFFERENT package, but it is not "add Kerberos to
+this zero-cgo driver" — it is a second driver with a different
+dependency profile. Out of scope here.
+
+Two honest workarounds:
+1. **Password authentication** - fully supported today (MD5 and
+   SHA-256, negotiated automatically).
+2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
+   or Rust smartwire drivers all implement it live against NPS.
+
+## Licence and attribution
+
+This is a derivative work of IBM/nzgo, used and redistributed under the
+**MIT Licence**. The upstream `LICENSE.md` is retained in the source tree
+with its copyright notices intact:
+
+```
+Copyright (c) 2019 IBM Corp.
+Copyright (c) 2011-2013, 'pq' Contributors
+Portions Copyright (C) 2011 Blake Mizerany
+```
+
+MIT requires that the copyright notice and permission notice travel with
+the software, which they do. `README-SMART.md` in the source tree records
+what we changed.
+
+The `+smart.N` version suffix marks this as a modified build and keeps it
+distinguishable from any upstream release.
+
+We would rather these fixes were upstream than carried here. See the
+Netezza community post for the contribution offer.
+
+---
+
+Built and maintained by [Smart Associates](https://smart-associates.biz) -
+IBM Netezza engineering since 2003. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

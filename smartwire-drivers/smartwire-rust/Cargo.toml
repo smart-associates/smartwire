@@ -1,0 +1,28 @@
+[package]
+name = "smartwire"
+version = "0.1.0"
+edition = "2021"
+description = "Smart Associates pure-Rust driver for IBM Netezza (NPS) — no ODBC, no C libraries. Implements the NPS wire protocol over a plain TcpStream."
+license = "MIT"
+authors = ["Smart Associates Limited <info@smart-associates.biz>"]
+# Zero runtime dependencies by design: MD5/SHA-256 for the handshake are
+# implemented in-crate (they are tiny), so the driver builds anywhere Rust
+# builds, including fully offline environments.
+
+# cdylib is what makes this crate packageable as an FFI shared library (the
+# reason it is in the installer set); staticlib serves embedders; rlib is kept
+# so normal Rust consumers and examples/ continue to build unchanged.
+#
+# name = "smartwire_rs" avoids a filename collision: the C driver now installs
+# as libsmartwire.so/.a in /usr/local/lib, and a crate literally named
+# "smartwire" would otherwise emit an identically-named libsmartwire.so here.
+[lib]
+name = "smartwire_rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+
+[features]
+# TLS via the system OpenSSL (see src/tls.rs). Off by default so the
+# zero-dependency core builds everywhere; enable for securityLevel 2/3.
+tls = []

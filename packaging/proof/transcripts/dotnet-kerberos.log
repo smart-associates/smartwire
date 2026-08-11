@@ -1,0 +1,45 @@
+=== 1. Kerberos E2E (ambient ticket, no password) ===
+$ export KRB5CCNAME=FILE:/tmp/krb5cc_smartwire
+$ printf '<password>' | env -u LD_LIBRARY_PATH kinit TEST@SMART.LAB
+Password for TEST@SMART.LAB: 
+$ env -u LD_LIBRARY_PATH klist
+Ticket cache: FILE:/tmp/krb5cc_smartwire
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/28/26 18:03:03  07/29/26 04:03:03  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/04/26 18:03:03
+
+$ cd smartwire-drivers/smartwire-dotnet/tests/KrbE2E && dotnet run -c Release -- nzhost.smart.lab
+auth_code_offered=7
+CURRENT_USER=TEST
+
+=== 2. Auth code negotiated: server sent AUTH_REQ_GSS = 7 (not the
+    PROTOCOL.md-documented legacy AUTH_REQ_KRB5 = 2). Recorded via
+    WireProtocol.LastKerberosAuthCode, printed above as auth_code_offered=7.
+
+=== 3. Password-auth regression, both NPS generations (unmodified LiveE2E) ===
+$ cd smartwire-drivers/smartwire-dotnet/tests/LiveE2E && dotnet run -c Release
+[<appliance-ip-nps7-md5>] [OK]
+[<appliance-ip-nps11-sha256>] [OK]
+
+=== 4. dotnet build -c Release (main driver project) ===
+MSBuild version 17.8.49+7806cbf7b for .NET
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  SmartAssociates.SmartWire -> <repo>/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll
+
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:00.57
+
+=== 5. Error path: after kdestroy, actionable message (not a raw exception dump) ===
+$ env -u LD_LIBRARY_PATH kdestroy -c FILE:/tmp/krb5cc_smartwire
+$ cd smartwire-drivers/smartwire-dotnet/tests/KrbE2E && dotnet run -c Release -- nzhost.smart.lab
+Unhandled exception. SmartAssociates.SmartWire.SmartWireException (0x80004005): No Kerberos ticket found — run kinit and retry (or configure an explicit principal/password via the KerberosUsername/KerberosPassword connection-string properties for unattended use). [status=GenericFailure]
+   at SmartAssociates.SmartWire.Protocol.WireProtocol.DoGssApiAuth() in <repo>/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/Protocol/WireProtocol.cs:line 300
+   at SmartAssociates.SmartWire.Protocol.WireProtocol.Connect(String host, Int32 port, String database, String user, String password, Int32 securityLevel, String krb5Username, String krb5Password, String krb5Domain) in <repo>/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/Protocol/WireProtocol.cs:line 246
+   at SmartAssociates.SmartWire.SmartWireConnection.Open() in <repo>/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartWireConnection.cs:line 86
+   at Program.<Main>$(String[] args) in <repo>/smartwire-drivers/smartwire-dotnet/tests/KrbE2E/Program.cs:line 8

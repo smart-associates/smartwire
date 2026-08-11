@@ -1,0 +1,67 @@
+---
+name: smartwire-python-async
+description: smartwire_async — Smart Associates async-native (asyncio) Python driver for IBM® Netezza®. Pure stdlib, zero deps, no threads (what asyncpg is to PostgreSQL). Use when connecting FastAPI/Quart/aiohttp services to Netezza or continuing the async driver. Phase-2 item #2; announces as ODBC (the universal client type).
+---
+# smartwire_async (Smart Associates) — async-native Python driver for Netezza
+
+Phase-2 #2 of the native-drivers program. nzpy is PEP-249/synchronous — in
+an async service every query burns a thread via run_in_executor. smartwire_async
+implements the NPS wire protocol directly on asyncio streams: no threads,
+no ODBC, ZERO dependencies (asyncio/hashlib/base64/ssl are stdlib),
+Python ≥3.9.
+
+## API
+`await smartwire_async.connect(host=,database=,user=,password=[,port,
+security_level,kerberos])` → `await conn.query(sql)` (Result: columns
+[(name,oid)], rows of str|None, update_count), `await conn.query_params(sql,
+[..])` (injection-safe `?`), `await conn.execute(sql)` (count),
+`await conn.close()`. One in-flight statement per connection — gather over
+multiple connections for concurrency (asyncpg model).
+
+## Kerberos (`kerberos=True`)
+Authenticate from the caller's ticket cache instead of a password.
+`_kerberos.py` holds the GSSAPI plumbing (ctypes against system
+`libgssapi_krb5.so.2`/Heimdal `libgssapi.so.3` — never the `gssapi` PyPI
+package, so this stays a zero-hard-dependency driver); the wire exchange
+itself (`Connection._kerberos_sendauth` / `_kerberos_gss`) lives in
+`__init__.py` next to the rest of the handshake. This driver announces
+`CLIENT_TYPE_ODBC` (2), which the live auth-code matrix puts on the
+**legacy `krb5_sendauth` exchange (code 2)** — not the GSS path (code 7,
+also implemented, for a differently configured appliance). Two gotchas
+ported byte-for-byte from the smartwire-c reference: the server's single
+`0x00` ack byte between the two sendauth strings and the AP-REQ (skip it
+and every later read desyncs by one byte), and the sendauth fields'
+length-EXCLUSIVE framing vs. every other message's length-INCLUSIVE
+framing on the same socket. Live-verified on NPS 7.2 with a
+Kerberos-mapped user (`current_user` matches the ticket principal); no
+Kerberos claim for NPS 11.2 (lab user there isn't Kerberos-mapped).
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type**; REMOTESOURCE
+  'odbc' in external-table SQL.
+- TLS upgrade mid-stream on Python 3.9: `loop.start_tls(transport,
+  protocol, ctx)` then repoint `writer._transport`/`reader._transport`
+  (StreamWriter.start_tls only exists from 3.11). ctx: CERT_NONE +
+  `DEFAULT@SECLEVEL=0` ciphers for NPS 7's weak self-signed certs.
+- External-table file I/O is plain blocking disk I/O between socket reads
+  (same trade asyncpg makes for COPY).
+- Ported from the debugged reference drivers — passed the full live E2E on
+  the first run, with both generations exercised CONCURRENTLY via gather.
+- **PyPI publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
+SHA-256), run concurrently on one event loop: full type matrix (D + dbos),
+injection-safe params, update counts, external tables round-trip + log
+files, TLS levels 2+3 (4 concurrent TLS sessions), error-drain on 'E'.
+
+## Test
+```bash
+python3 test/live_e2e.py   # both gens CONCURRENTLY (asyncio.gather)
+python3 test/tls_e2e.py    # 4 TLS combos concurrently
+```
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

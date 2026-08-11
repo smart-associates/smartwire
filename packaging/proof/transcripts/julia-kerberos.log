@@ -1,0 +1,106 @@
+SmartWire Julia driver (Netezza.jl) — Kerberos authentication proof transcript
+(sanitised: realm -> SMART.LAB, principal -> TEST, appliance FQDN ->
+ nzhost.smart.lab, appliance addresses -> <appliance-ip> (NPS 7.2.1.11) and
+ <appliance-ip-2> (NPS 11.2.1.10); password never shown, typed or committed)
+
+Ported idiomatically from the live-proven C/Rust/Python drivers
+(smartwire-c/src/smartwire.c, smartwire-python-async/aionetezza/_kerberos.py):
+the GSSAPI surface lives in a new src/Kerberos.jl module (Libdl.dlopen-cached
+handle resolved once per process, ccall against the resolved function
+pointers — `ccall` is a Julia LANGUAGE FEATURE, so this needed zero registry
+packages), and the sendauth wire exchange is two new functions
+(kerberos_sendauth!/kerberos_gss!) in src/Netezza.jl reusing the connection's
+existing read/write primitives.
+
+=== 0. No new dependency ===
+Project.toml's [deps] is unchanged (Sockets, SHA, Base64 stdlib only).
+Kerberos.jl resolves libgssapi_krb5.so.2 (falling back to .so, then Heimdal's
+libgssapi.so.3) via Libdl.dlopen the first time a caller actually passes
+kerberos=true to Netezza.connect(). A host with no Kerberos runtime at all
+still `include()`s the driver with no error; only an actual Kerberos connect
+attempt fails, with a clear message.
+
+=== 1. Existing test suite — green (not broken by the Kerberos change) ===
+$ julia test/unit_tests.jl
+[OK] unit tests
+
+$ julia test/live_e2e.jl
+[<appliance-ip>] [OK]
+[<appliance-ip-2>] [OK]
+
+=== 2. Kerberos E2E, NPS 7.2.1.11: SELECT CURRENT_USER, no password ===
+Ambient ticket cache (NZ kit shadows the system krb5 — run kinit/klist with
+LD_LIBRARY_PATH unset):
+
+$ LD_LIBRARY_PATH= klist -c FILE:/tmp/smartwire_e2e_cc
+Ticket cache: FILE:/tmp/smartwire_e2e_cc
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/29/26 07:41:29  07/29/26 17:41:29  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/05/26 07:41:28
+07/29/26 07:43:31  07/29/26 17:41:29  netezza/nzhost.smart.lab@SMART.LAB
+	renew until 08/05/26 07:41:28
+
+$ export KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc
+$ export SMARTWIRE_KRB_HOST=nzhost.smart.lab SMARTWIRE_KRB_DB=SYSTEM SMARTWIRE_KRB_USER=TEST
+$ LD_LIBRARY_PATH= julia test/kerberos_e2e.jl identity
+connected via Kerberos, no password sent
+CURRENT_USER = TEST
+identity verified: CURRENT_USER matches the ticket principal
+[identity] [OK]
+  (Netezza.jl announces CLIENT_TYPE_ODBC (2), same as the C driver; NPS 7.2
+   offered auth code 2 — the legacy krb5_sendauth exchange, kerberos_sendauth!
+   — matching PROTOCOL.md's client-type-to-auth-code matrix. AUTH_GSS (7) is
+   implemented in kerberos_gss!/Kerberos.jl, but was never offered by either
+   appliance to this client type, so it is NOT claimed as live-verified here
+   — see section 5.)
+
+=== 3. Password-auth regression, BOTH generations (proves the Kerberos
+       change did not break the pre-existing MD5/SHA-256 path) ===
+$ export SMARTWIRE_PW_PASSWORD=****
+$ LD_LIBRARY_PATH= julia test/kerberos_e2e.jl pw nzhost.smart.lab
+password auth OK, CURRENT_USER = ADMIN
+[pw] [OK]
+
+$ LD_LIBRARY_PATH= julia test/kerberos_e2e.jl pw <appliance-ip-2>
+password auth OK, CURRENT_USER = ADMIN
+[pw] [OK]
+
+=== 4. Negative test: bogus KRB5CCNAME ===
+$ LD_LIBRARY_PATH= julia test/kerberos_e2e.jl negative
+got expected failure: KerberosError: no Kerberos ticket — run kinit and retry
+(context initialisation: No Kerberos credentials available (default cache:
+FILE:/tmp/smartwire_e2e_cc_bogus_does_not_exist))
+[negative] [OK]
+  (Kerberos.Context(host) — the SPN import/init_sec_context leg — runs and
+   fails entirely before kerberos_sendauth! calls write_lp for the first
+   time, so nothing was written to the socket. The shared ambient ticket
+   cache at KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc was NOT touched — the
+   negative test only re-points its own process's KRB5CCNAME env var to a
+   path that does not exist; no kdestroy was run.)
+
+=== 5. Scope note (honesty gate) ===
+- Live Kerberos is proven on NPS 7.2.1.11 (nzhost.smart.lab) ONLY, via auth
+  code 2 (kerberos_sendauth!, the legacy krb5_sendauth exchange). Identity
+  was verified by SELECT CURRENT_USER matching the ticket principal exactly.
+- NPS 11.2.1.10 (<appliance-ip-2>) was NOT tested for Kerberos: the test user
+  is not Kerberos-mapped there per the task brief, so it would only ever
+  offer a password auth code. No Kerberos claim of any kind is made for
+  11.2 — that is an environment limitation, not a driver result.
+- The GSSAPI (code 7) branch (kerberos_gss! in Netezza.jl, sharing
+  Kerberos.Context) is implemented and loads without error, but neither
+  appliance offered code 7 to CLIENT_TYPE_ODBC (2), so it is UNVERIFIED live
+  in this driver — same scope note as the C/Rust drivers' transcripts.
+- Kerberos + TLS in combination is untested (this exchange ran over plaintext
+  TCP, security_level 0), as is the appliance's failure-path wire behaviour
+  for a rejected AP-REQ (status != 0) — the driver reports both, but neither
+  was triggered live.
+- Keytab-based (unattended) credentials are not exposed by this API: it uses
+  the ambient credential cache only (KRB5CCNAME). A keytab can still be used
+  by pointing KRB5CCNAME at a cache populated by `kinit -k`.
+- Mutual-auth verification (re-wrapping the AP-REP and completing the GSS
+  context) produced no warning in the identity run above, i.e. the server's
+  AP-REP verified; a failure there is downgraded to a Julia @warn rather than
+  a connection failure (matching the C/Rust drivers), since the server
+  already accepted our AP-REQ by that point.

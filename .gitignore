@@ -1,0 +1,16 @@
+
+# --- smartwire build outputs (never committed) ---
+# commit Manifest.toml, only applications pin one. Generated locally by
+*.pyc
+.DS_Store
+__pycache__/
+packaging/out/
+smartwire-drivers/*/*/bin/
+smartwire-drivers/*/*/obj/
+smartwire-drivers/*/bin/
+smartwire-drivers/*/obj/
+smartwire-drivers/*/target/
+smartwire-drivers/smartwire-c/build/
+smartwire-drivers/smartwire-go/**/nzgolang_*.log
+smartwire-drivers/smartwire-jdbc/setup/sso-helper/*.exe
+smartwire-drivers/smartwire-julia/Manifest.toml

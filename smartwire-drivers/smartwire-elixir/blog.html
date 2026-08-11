@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elixir Meets Netezza&reg;: A Driver With Zero Dependencies | Smart Associates</title>
+<meta name="description" content="A pure-Elixir driver for IBM Netezza on the OTP standard library: no hex deps, no NIFs, no ODBC. External tables and TLS included, tested live on NPS 7 and NPS 11.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Elixir</span>
+    <h1>Elixir Meets Netezza: A Driver With Zero Dependencies</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>4 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Elixir has carved out a serious place in data infrastructure: Phoenix dashboards over live data, Broadway pipelines feeding warehouses, GenStage systems that shuttle events all day without dropping one. What Elixir never had was a way to talk to IBM&reg; Netezza. There is no hex package for it, no Ecto adapter, nothing. Teams bridged the gap with ODBC ports or HTTP sidecars, both of which add a moving part precisely where you least want one.</p>
+
+      <p>So we wrote the driver: pure Elixir, built entirely on what ships with Erlang/OTP. <code>:gen_tcp</code> carries the appliance&#x27;s wire protocol, <code>:crypto</code> handles the login hashing, <code>:ssl</code> does TLS. The dependency list in <code>mix.exs</code> is empty, which means it builds on an air-gapped machine and adds nothing to your supply-chain surface.</p>
+
+      <h2>Binary pattern matching was made for this</h2>
+
+      <p>A wire protocol decoder is where Elixir shows off. Netezza&#x27;s real table scans arrive as the appliance engine&#x27;s binary tuples, little-endian, with a null bitmap and packed fields, and destructuring them with binary pattern matching reads almost like the protocol specification itself. The driver decodes the full type system: every integer width, 38-digit numerics (arbitrary-precision integers make the four-word case trivial), dates, times, timestamps, intervals, and both character families, including the European encoding Netezza uses for CHAR and VARCHAR on disk. Accents, euro signs and Chinese come back byte-exact, verified live.</p>
+
+      <p>Parameters are bound injection-safely, quotes doubled, backslashes deliberately untouched because on Netezza a backslash inside a string is a literal character. Bind <code>o&#x27;brien; DROP TABLE x--</code> and it comes back as exactly that inert string.</p>
+
+      <h2>Old racks taught us two OTP lessons</h2>
+
+      <p>Like the rest of our driver programme, this one uses a single connect-time code path that classic NPS 7.x racks and current NPS 11 systems both accept, and every feature was tested live against both before we called it done. External tables, the appliance&#x27;s high-speed bulk load and unload, work in both directions, log-file diagnostics included.</p>
+
+      <p>TLS surfaced two details worth writing down. First, a plain <code>elixir script.exs</code> run does not start the <code>:ssl</code> application for you; the driver now ensures it. Second, and more interesting: OTP 26&#x27;s default TLS client hello is modern enough that an old NPS 7 rack simply refuses it, because the appliance wants legacy protocol versions and cipher suites that current defaults no longer offer. The driver offers the full range explicitly when the appliance asks for TLS, so <code>security_level: 3</code> encrypts the session on a 2014 rack and a current system alike.</p>
+
+      <h2>Honest edges</h2>
+
+      <p>This is the wire layer done properly, not an Ecto adapter; that can come later on top of it. The connection is a plain struct used from one process at a time, because the protocol itself is strictly request/response; wrap it in a GenServer or a pool when you need sharing, the way you would wrap any resource. Publication to hex.pm is coming soon. Until then it is two source files.</p>
+
+      <blockquote><p>An empty deps list is not minimalism for its own sake. It is what lets the same code build in the locked-down environments where these appliances actually live.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If your Elixir pipeline has been reaching Netezza through an ODBC port that falls over on redeploys, the moving part is gone. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

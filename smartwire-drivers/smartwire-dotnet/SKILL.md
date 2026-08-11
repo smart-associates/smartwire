@@ -1,0 +1,62 @@
+---
+name: smartwire-dotnet
+description: Smart Associates pure .NET ADO.NET driver for IBM® Netezza® (NPS) — no ODBC, no native libraries. Use when building/continuing the .NET driver or connecting C#/.NET services to Netezza. Driver #3 of the native-drivers program; implements the wire protocol in ../smartwire-drivers-program/PROTOCOL.md, announcing client type 3 (the universal client type).
+---
+# SmartWire .NET Driver (Smart Associates) — `SmartAssociates.SmartWire`
+
+Driver #3 of the native-drivers program. Pure managed .NET 8 ADO.NET
+provider with **zero package dependencies** — MD5/SHA-256 come from the BCL,
+TLS from `SslStream`. `dotnet add package` (when published) or a project
+reference; no ODBC layer, no native client libraries, runs on any UID in
+any container.
+
+## Design decisions (locked)
+- **Announce client type 3 (jdbc/dotnet family) — the universal client type.** One code
+  path for NPS 7 and NPS 11; `REMOTESOURCE 'jdbc'` in external-table SQL.
+- **ADO.NET surface**: SmartWireConnection (DbConnection), SmartWireCommand
+  (DbCommand, `@name` params via injection-safe client-side interpolation),
+  SmartWireDataReader (DbDataReader, invariant-culture typed getters),
+  SmartWireParameter(Collection), SmartWireException (server text verbatim).
+- **Ported from the fully-debugged JDBC driver** — passed its full live E2E
+  on the first run on both generations.
+- **NuGet publication is GATED** — nothing outside our GitHub until the user
+  explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
+<appliance-ip> (NPS 11.2, SHA-256):
+- connect/auth/bootstrap; both result formats (PG 'D' + dbos 'X'/'Y' full
+  type matrix incl numeric ≤38 via BigInteger, LATIN9 char/varchar, UTF-8
+  n-types); error-drain on 'E'.
+- `@name` parameters injection-safe (hostile input inert); ExecuteNonQuery
+  returns real counts; ExecuteScalar/ExecuteReader.
+- External tables both directions + log files; NUL-in-path handled.
+- TLS SecurityLevel 2/3 via `SslStream` with trust-all callback — .NET's
+  callback bypass accepts NPS 7's weak self-signed certs (no Java-style
+  algorithm-constraint workaround needed). Both gens, both levels.
+
+## Build / test
+```bash
+dotnet build src/SmartAssociates.SmartWire
+dotnet run --project tests/LiveE2E     # full live matrix, both gens
+dotnet run --project tests/TlsE2E     # TLS live, both gens
+```
+
+## Layout
+- `src/SmartAssociates.SmartWire/Protocol/WireProtocol.cs` — wire client
+  (handshake/auth/query/exttab)
+- `src/SmartAssociates.SmartWire/Protocol/DbosDesc.cs` — dbos tuple decoder
+- `src/SmartAssociates.SmartWire/Protocol/Latin9.cs` — LATIN9 decode
+- `src/SmartAssociates.SmartWire/SmartWire{Connection,Command,DataReader,Parameter,Exception}.cs`
+  — the ADO.NET surface
+- `tests/LiveE2E`, `tests/TlsE2E` — the live acceptance tests
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
+LATIN9; external tables both gens; injection-safe params; TLS; container-
+safe. Lab: devnz <appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT,
+admin/password; clean up dotnet_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

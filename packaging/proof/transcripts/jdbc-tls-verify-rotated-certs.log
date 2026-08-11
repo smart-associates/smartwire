@@ -1,0 +1,23 @@
+# smartwire drivers verified against ROTATED appliance certificates
+#
+# Appliance addresses substituted with placeholders. Generations: NPS 7.2.1.11
+# (<appliance-a>) and NPS 11.2.1.10 (<appliance-b>). Date: 2026-07-31.
+#
+# Certificates in use: self-signed, RSA 2048, SHA-256, SAN = FQDN + short name
+# + IP, valid to 2036 (replacing the expired factory certificates).
+
+## JDBC -- sslVerify proven to VERIFY (TlsVerifyTest), both generations
+[<appliance-a>] [OK] sslVerify unset (default none) -> connected and verified
+[<appliance-a>] [OK] sslVerify=ca, unpinned -> refused, as it must be
+[<appliance-a>] [OK] sslVerify=ca + pinned certificate -> connected and verified
+[<appliance-a>] [OK] sslRootCert alone (implies ca) -> connected and verified
+[<appliance-a>] [OK] sslVerify=full + pinned -> connected (certificate name matches "<appliance-a>")
+[<appliance-a>] [OK] sslVerify=<invalid> -> refused, as it must be
+[<appliance-b>] [OK] sslVerify unset (default none) -> connected and verified
+[<appliance-b>] [OK] sslVerify=ca, unpinned -> refused, as it must be
+[<appliance-b>] [OK] sslVerify=ca + pinned certificate -> connected and verified
+[<appliance-b>] [OK] sslRootCert alone (implies ca) -> connected and verified
+[<appliance-b>] [OK] sslVerify=full + pinned -> connected (certificate name matches "<appliance-b>")
+[<appliance-b>] [OK] sslVerify=<invalid> -> refused, as it must be
+
+all checks passed

@@ -1,0 +1,93 @@
+# smartwire-jdbc - Smart Associates pure-Java JDBC driver for IBM® Netezza®
+
+A Type 4 JDBC driver for IBM Netezza (NPS) that **any JVM tool discovers on
+its own**. One small jar on the classpath, no JNI, no OS-level ODBC, no
+manual driver registration. DBeaver, DataGrip, Trino, Spark, Flink and
+Spring Boot pick it up through the JDBC 4.0 service-discovery contract.
+
+Today, connecting a JVM tool to Netezza means fetching `nzjdbc.jar` from
+IBM, matching the version to the appliance, dropping it somewhere the tool
+can see, and registering it by hand, on every machine and in every container
+image. This removes that.
+
+Verified live against classic **NPS 7.2** (MD5 auth) and current **NPS 11.2**
+(SHA-256 auth), from the same jar with no configuration flag.
+
+## Quick start
+
+```java
+// No Class.forName needed - JDBC 4.0 auto-discovery finds the driver
+Connection c = DriverManager.getConnection(
+    "jdbc:smartwire://nps-host:5480/DEVELOPMENT?user=admin&password=...");
+
+try (PreparedStatement ps = c.prepareStatement(
+        "SELECT id, name FROM customers WHERE name = ?")) {
+    ps.setString(1, "O'Brien");          // bound safely, never parsed as SQL
+    ResultSet rs = ps.executeQuery();
+}
+```
+
+URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
+
+## Feature matrix (all live-tested on NPS 7.2 and 11.2)
+
+| Capability | Status |
+|---|---|
+| Connect + authenticate (MD5 / SHA-256, negotiated) | Yes |
+| Full type decoding, real-table scans (dbos tuples) | Yes: every integer width, numeric to 38 digits, float, bool, date/time/timestamp/interval, char/varchar (LATIN9), nchar/nvarchar/json (UTF-8) |
+| `PreparedStatement` with injection-safe binding | Yes, verified against hostile input |
+| External tables (bulk load and unload) + `.nzlog`/`.nzbad` retrieval | Yes, both directions |
+| TLS (`securityLevel` 2/3), including old self-signed appliance certificates | Yes |
+| `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
+| JDBC 4.0 auto-discovery | Yes |
+
+## Honest edges
+
+What is not implemented throws a clear exception naming the method, never a
+silent wrong answer. The current edges are scrollable cursors, updatable
+result sets, batch execution and stored-procedure calls.
+
+## One-click DBeaver setup
+
+The jar self-registers with DBeaver -- no hand-typed class name or URL
+template, no separate download:
+
+```
+java -jar smartwirejdbc.jar --install-dbeaver
+```
+
+No Java on PATH? Use the equivalent setup scripts instead (see
+[DBEAVER.md](DBEAVER.md) for full details, all platforms, and the
+Kerberos/"leave the password empty" walkthrough):
+
+```
+setup/setup-dbeaver.sh --install-dbeaver      # macOS / Linux, no Java required
+setup\setup-dbeaver.ps1 -InstallDbeaver        # Windows, no Java required
+```
+
+All three configure DBeaver for the **current user only** (no admin/root,
+never another user's profile), refuse to run while DBeaver is open (it
+would silently discard the change on next exit), and never touch DBeaver's
+own bundled `netezza` driver entry.
+
+## Licence and attribution
+
+The driver implements the NPS wire protocol described in
+`../smartwire-drivers-program/PROTOCOL.md`, which was compiled from the
+published open-source Netezza drivers and from the observed behaviour of
+appliances we have access to. No IBM proprietary binary was decompiled,
+disassembled or inspected, and no non-public IBM material was used.
+
+This is an independent implementation. It contains no code from any other
+driver, and its protocol behaviour was verified against IBM's published
+nzgo and nzpy drivers.
+
+> **Not yet published.** No jar has been released to Maven Central or
+> anywhere else, and the published artifact coordinates are not yet fixed.
+
+---
+
+Built and maintained by [Smart Associates](https://smart-associates.biz) -
+IBM Netezza engineering since 2003. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

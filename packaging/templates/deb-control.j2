@@ -1,0 +1,16 @@
+Package: {{ name }}
+Version: {{ driver.version }}
+Section: libs
+Priority: optional
+Architecture: amd64
+Maintainer: Smart Associates Limited <info@smart-associates.biz>
+Homepage: https://smart-associates.biz
+{% set ns = namespace(deps=[]) %}
+{% if tls %}{% set ns.deps = ns.deps + ['libssl3'] %}{% endif %}
+{% for dep_name, dep_version in depends %}{% set ns.deps = ns.deps + [dep_name ~ ' (>= ' ~ dep_version ~ ')'] %}{% endfor %}
+{% if ns.deps %}
+Depends: {{ ns.deps | join(', ') }}
+{% endif %}
+Description: {{ driver.summary }}
+ Part of the Smart Associates native Netezza driver programme: speaks the NPS
+ wire protocol directly, with no ODBC layer and no IBM client binaries.

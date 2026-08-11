@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartwire-arrow"
+version = "0.1.0"
+description = "Apache Arrow / Polars / DuckDB integration for IBM Netezza — pull query results straight into columnar memory, no row-by-row tax."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+requires-python = ">=3.9"
+dependencies = ["pyarrow>=10"]
+
+[project.optional-dependencies]
+polars = ["polars>=0.20"]
+duckdb = ["duckdb>=0.9"]

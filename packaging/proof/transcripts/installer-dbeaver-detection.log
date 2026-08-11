@@ -1,0 +1,212 @@
+Installer DBeaver-detection + drivers.xml validation-gate proof transcript
+===========================================================================
+Date: 2026-07-29
+Host: real Windows 11 box (PowerShell 5.1), reached over WinRM/Kerberos.
+DBeaver on this host: Microsoft Store/MSIX package (DBeaverCorp.DBeaverCE).
+
+Motivating bug (recap): a UTF-8 BOM ahead of <?xml in drivers.xml makes
+DBeaver's SAX parser throw "Content is not allowed in prolog"; DBeaver then
+discards the ENTIRE file and silently falls back to built-in drivers,
+dropping any pre-existing override too. Two fixes: (A) detect a running
+DBeaver in the installers so configuration is never attempted while it
+would be discarded on exit; (B) a post-write validation gate in every
+writer so a bad file is never mistaken for a successful write.
+
+
+PART 1 — code changes (all reviewed via `git log`/`git show` on branch
+driver-native-packages, not reproduced verbatim here):
+
+  1. DriversXmlEditor.writeAndVerify(doc, file, expectSmartWireEntry) now
+     checks (in order): no UTF-8 BOM on the actual bytes written, a real
+     re-parse succeeds, and the smartwire driver id is present/absent in
+     the RE-PARSED document exactly as expected. Callers in Cli.java pass
+     true (install) / false (uninstall). New test
+     testWriteAndVerifyRejectsEntryStateMismatch asserts a deliberate
+     mismatch is refused and leaves no live file behind.
+
+  2. setup-dbeaver.sh: same three checks added to both the python3 path
+     (byte-level BOM check + minidom re-parse + find_driver() presence
+     check on the re-parsed document) and the perl fallback (byte-level
+     BOM check + substring presence check, since the fallback has no real
+     DOM to re-parse).
+
+  3. setup-dbeaver.ps1: same three checks added around the existing
+     XmlWriter save (byte-level BOM read, XmlDocument re-parse, and
+     Find-DriverElement presence check against the re-parsed $verify doc).
+     BUG FOUND AND FIXED live on Windows during this verification: the
+     script assigned to `$home`, which collided with PowerShell's own
+     automatic (effectively read-only in this context) $Home variable —
+     "Cannot overwrite variable HOME because it is read-only or constant."
+     This had never been caught before because the script had never been
+     run on real Windows. Renamed to $dbeaverHome throughout.
+
+  4. compare-implementations.sh extended to re-parse each implementation's
+     output and confirm the smartwire entry is readable in it, on top of
+     the existing BOM-freeness assertion.
+
+  5. wix.wxs.j2 (MSI): added util:CloseApplication for both dbeaver64.exe
+     and dbeaver.exe, PromptToContinue="yes", NO TerminateProcess attribute
+     — detects and informs via the standard Windows Installer "files in
+     use" dialog, never kills DBeaver. Message explains WHY: DBeaver
+     rewrites drivers.xml from memory on exit, discarding any edit made
+     while it was open. build.py's _build_msi now also passes
+     "-ext WixToolset.Util.wixext" alongside the existing UI extension.
+
+  6. build.py (_preinstall_script, PKG/macOS): extended the existing
+     dependency-guard preinstall with a DBeaver-running check that only
+     WARNS (never aborts) — installer(8) runs preinstall non-interactively,
+     so a hard abort on an otherwise-fine install would be worse than the
+     problem. The pre-existing dependency-missing hard-refusal is
+     unchanged and re-verified still working (see PART 2).
+
+
+PART 2 — Linux-side automated verification (before touching Windows):
+
+  $ cd smartwire-drivers/smartwire-jdbc && mvn -q package -DskipTests
+  $ java -cp target/classes:target/test-classes \
+      biz.smartassociates.smartwire.jdbc.DbeaverInstallerTest
+  [OK] DbeaverInstallerTest: 46 checks passed
+    (was 44 before this work; +2 for the new entry-state-mismatch test)
+
+  $ sh setup/tests/compare-implementations.sh
+  [OK] all three implementations produced equivalent driver attributes
+  [OK] bundled netezza entry survived in all three implementations
+  [OK] java/python/perl output is BOM-free
+  [OK] java/python/perl output parses and the smartwire entry is present
+       and readable   <-- new assertions
+
+  Manual install/reinstall/uninstall exercise of setup-dbeaver.sh against
+  a scratch drivers.xml fixture: install -> rc=0; reinstall -> rc=0
+  (idempotent, still exactly 1 netezza + 1 smartwire entry); uninstall ->
+  rc=0, BOM-free, netezza survives, smartwire gone.
+
+  $ cd packaging && python3 -m pytest tests/ -q
+  100 passed        (was 94 before; +6 new MSI CloseApplication tests)
+
+  $ python3 build.py --driver jdbc --format msi --render-only
+  ... renders cleanly, util:CloseApplication present with
+      PromptToContinue="yes" and no TerminateProcess, xmlns:util declared.
+
+  $ python3 -c "from build import _preinstall_script; ..."   (php driver,
+      which has depends_resolved)
+  Generated preinstall syntax-checked with `sh -n` (OK). Ran it with a
+  fake `pgrep` on PATH that always reports "not running":
+    - dependency file present, DBeaver "not running"  -> rc=0 (installs)
+    - dependency file ABSENT                          -> rc=1, refuses
+      with the original "requires ... which is not installed" message
+      (regression check: unchanged from before this work)
+
+
+PART 3 — real Windows verification (the actual deliverable; everything
+above was necessary groundwork, this is the part that matters most
+because setup-dbeaver.ps1 had never run on real Windows before):
+
+  Host: the Windows base station (win.py's target, Windows 11 / PowerShell
+  5.1). Confirmed DBeaver was NOT running
+  before any write (Get-Process dbeaver -> no rows) -- this check gates
+  every step below; the run would have been aborted if it had returned a
+  process.
+
+  drivers.xml location (Windows Store/MSIX layout):
+    %LOCALAPPDATA%\Packages\DBeaverCorp.DBeaverCE_<hash>\LocalCache\
+      Roaming\DBeaverData\workspace6\.metadata\.config\drivers.xml
+
+  Pre-existing state confirmed: 3256 bytes, first 3 bytes 3C 3F 78 (no
+  BOM), two <driver> elements: id="netezza" (DBeaver's own, untouched) and
+  id="smartwire" (SMF's, library path
+  C:\Program Files\Smart Associates\SmartWire\java\smartwirejdbc.jar).
+  Pre-existing backups confirmed present and untouched throughout:
+    drivers.xml.bak, drivers.xml.claude-preedit.bak,
+    drivers.xml.before-smartwire, drivers.xml.bom-broken
+
+  Transfer: setup-dbeaver.ps1 served over HTTP from the Linux dev box
+  (python3 -m http.server on a firewalld port opened WITHOUT --permanent
+  and closed again immediately after, no --reload ever issued), fetched
+  with Invoke-WebRequest into D:\smartwire\verify\, SHA-256 verified
+  identical to the repo copy both before and after the $Home-collision fix
+  (fixed the script, re-served, re-fetched, re-verified).
+
+  My own backup taken before any write:
+    drivers.xml.claude-preverify-20260729-105016.bak
+
+  1) INSTALL
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+       D:\smartwire\verify\setup-dbeaver.ps1 -InstallDbeaver
+       -DbeaverConfig <path> -JarPath D:\smartwire\verify\fake-smartwirejdbc.jar
+     Exit code: 0. Script created its own timestamped backup
+       (drivers.xml.20260729-105202.bak) before writing.
+     Post-write checks: first 3 bytes 3C 3F 78 (no BOM); [xml] parses
+       cleanly; both id="netezza" and id="smartwire" present.
+
+  2) IDEMPOTENT RE-RUN (same command again)
+     Exit code: 0. New backup drivers.xml.20260729-105221.bak created.
+     Post-write: exactly 1 smartwire + 1 netezza <driver> element (no
+       duplicate appended).
+
+  3) UNINSTALL
+     powershell.exe ... -UninstallDbeaver -DbeaverConfig <path>
+     Exit code: 0. Backup drivers.xml.20260729-105232.bak created.
+     Post-write: first 3 bytes 3C 3F 78 (no BOM); parses cleanly;
+       smartwire-count=0, netezza-count=1 (bundled entry untouched).
+
+  RESTORE: the file was restored from the pre-verification backup
+    (drivers.xml.claude-preverify-20260729-105016.bak) to return the host
+    to EXACTLY its starting state -- both entries present, original
+    library path (C:\Program Files\...\smartwirejdbc.jar, not the fake
+    verification path), BOM-free, parses cleanly. Confirmed by re-reading
+    the file and its first 3 bytes after the restore.
+
+  Cleanup: D:\smartwire\verify (script copy + fake jar) removed entirely.
+  All pre-existing backups (.bak, .before-smartwire, .bom-broken)
+  confirmed untouched (original timestamps). New backups created by this
+  run (my own claude-preverify-* backup, and the three timestamped backups
+  the script itself made during install/reinstall/uninstall) were left in
+  place -- they are exactly the kind of safety backups the tool is
+  designed to produce and are evidence of the verification having run;
+  none of them were deleted or need to be for the host to be "as found".
+
+
+PART 4 — MSI rebuild with the Util extension on the same Windows host:
+
+  Installed the extension (same pattern as the existing UI extension):
+    $env:WIX_EXTENSIONS = "D:\smartwire\tools\wix-ext"
+    wix.exe extension add -g WixToolset.Util.wixext/5.0.2
+    wix.exe extension list -g
+      -> WixToolset.UI.wixext 5.0.2
+      -> WixToolset.Util.wixext 5.0.2
+
+  Re-rendered the three shipping .wxs sources on Linux with the updated
+  wix.wxs.j2 (python3 build.py --driver {jdbc,dotnet,rust} --format msi
+  --render-only), transferred them over the same firewalld-port HTTP
+  pattern, SHA-256 verified identical on both sides, and compiled on
+  Windows against the pre-existing payload files already staged under
+  D:\smartwire\src\smartwire-drivers\... (smartwirejdbc.jar,
+  SmartAssociates.SmartWire.dll, smartwire_rs.dll):
+
+    wix.exe build -arch x64 -ext WixToolset.UI.wixext
+      -ext WixToolset.Util.wixext -o <out>.msi <name>.wxs
+
+    jdbc exit=0, dotnet exit=0, rust exit=0
+
+  Resulting .msi files (D:\smartwire\out\) all show fresh timestamps
+  matching the rebuild time:
+    smartwire-jdbc-0.1.0.msi    856064 bytes
+    smartwire-dotnet-0.1.0.msi  753664 bytes
+    smartwire-rust-0.1.0.msi   1163264 bytes
+
+
+NOT VERIFIED (explicitly):
+  - The util:CloseApplication dialog was never observed firing against a
+    REAL running DBeaver during an actual MSI install (that would require
+    starting DBeaver, then running an interactive `msiexec /i` GUI install
+    on this host, which was out of scope for this pass -- the compile-time
+    proof above (extension present, element renders, exit=0) is what was
+    verified; the runtime prompt behavior rests on WiX's documented
+    behavior for PromptToContinue, not on an observed dialog here).
+  - The macOS .pkg preinstall's DBeaver-warning branch was verified with a
+    STUBBED pgrep on Linux, not on a real Mac with real DBeaver.app running
+    (no macOS host was available in this task).
+  - No end-to-end `msiexec /i smartwire-jdbc-0.1.0.msi` install was run on
+    this pass (out of scope; the MSI's pre-existing payload-install
+    behavior was already proven correct in earlier work on this branch;
+    this pass targeted the new CloseApplication element specifically).

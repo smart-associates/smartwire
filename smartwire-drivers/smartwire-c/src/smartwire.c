@@ -1,0 +1,2164 @@
+/*
+ * smartwire.c — Smart Associates open-source C client library for IBM Netezza.
+ *
+ * The whole library is this one file (plus include/smartwire.h) so FFI
+ * consumers can vendor it directly. Ported from Smart Associates'
+ * fully-debugged JDBC/Rust/.NET/Perl/Ruby/Elixir/R/Julia drivers and
+ * verified live against NPS 7.2 (MD5 auth) and NPS 11.2 (SHA-256 auth).
+ * Every framing rule here was confirmed by raw wire capture — see the
+ * program's PROTOCOL.md for the byte-level specification.
+ *
+ * Build:  cc -O2 -fPIC -shared -o libsmartwire.so src/smartwire.c -Iinclude -lssl -lcrypto -ldl
+ * or without TLS support:  cc -DSMARTWIRE_NO_TLS -O2 ... (no OpenSSL needed)
+ *
+ * MD5 and SHA-256 for the login handshake are implemented in-file (they
+ * hash ~20 bytes once per connection) so the SMARTWIRE_NO_TLS build has zero
+ * dependencies whatsoever.
+ *
+ * Kerberos (smartwire_connect_kerberos) is a RUNTIME capability, never a
+ * build-time one: the GSSAPI library is dlopen()ed on first use, so this file
+ * compiles and password auth works identically on a host with no Kerberos
+ * development headers, runtime, or configuration at all. (-ldl is part of
+ * glibc itself — it adds no package dependency; on glibc >= 2.34 dlopen lives
+ * in libc and the flag is a no-op kept for older systems.)
+ */
+
+#include "smartwire.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifndef SMARTWIRE_NO_TLS
+#include <openssl/ssl.h>
+/* X509_VERIFY_PARAM_* and the X509_CHECK_FLAG_* hostname flags used by
+ * ssl_verify="full" live here, not in ssl.h. */
+#include <openssl/x509v3.h>
+#include <openssl/err.h>   /* real handshake failure reasons, not "handshake failed" */
+#endif
+
+/* ---- wire constants ------------------------------------------------------ */
+
+enum {
+    HSV2_CLIENT_BEGIN = 1, HSV2_DB = 2, HSV2_USER = 3, HSV2_REMOTE_PID = 6,
+    HSV2_CLIENT_TYPE = 8, HSV2_PROTOCOL = 9, HSV2_SSL_NEGOTIATE = 11,
+    HSV2_SSL_CONNECT = 12, HSV2_64BIT_VARLENA = 17, HSV2_CLIENT_DONE = 1000,
+    CP_VERSION_5 = 5,
+};
+
+/*
+ * THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+ * client type and the appliance treats us as trusted on EVERY generation —
+ * external tables, describes and decoding all work through one code path.
+ * smartwire announces ODBC (2); use REMOTESOURCE 'odbc' in external-table SQL.
+ */
+enum { CLIENT_TYPE_ODBC = 2 };
+
+/*
+ * Auth codes. Two Kerberos codes exist and BOTH are implemented: the
+ * appliance picks which one it offers from the announced CLIENT_TYPE, and
+ * because smartwire announces ODBC (2) it is offered the LEGACY code 2 on
+ * NPS 7.2 (a live client-type sweep showed only types 3 and 11 get code 7).
+ * Code 7 is still implemented so the driver keeps working if a future
+ * appliance/hba combination offers it — see krb_auth_sendauth/krb_auth_gss.
+ */
+enum { AUTH_OK = 0, AUTH_KRB5 = 2, AUTH_PASSWORD = 3, AUTH_MD5 = 5,
+       AUTH_SHA256 = 6, AUTH_GSS = 7, AUTH_GSS_CONTINUE = 8 };
+enum { EXTAB_DATA = 1, EXTAB_ERROR = 2, EXTAB_DONE = 3 };
+
+/* dbos field type codes (the DBOS engine enum, not PG OIDs) */
+enum {
+    T_DOUBLE = 2, T_INT = 3, T_FLOAT = 4, T_DATE = 6, T_NUMERIC = 7,
+    T_TIME = 8, T_TIMESTAMP = 9, T_INTERVAL = 10, T_TIMETZ = 11, T_BOOL = 12,
+    T_INT1 = 13, T_BINARY = 14, T_CHAR = 15, T_VARCHAR = 16, T_UNKNOWN = 18,
+    T_INT2 = 19, T_INT8 = 20, T_VARFIXEDCHAR = 21, T_GEOMETRY = 22,
+    T_VARBINARY = 23, T_NCHAR = 25, T_NVARCHAR = 26, T_JSON = 30,
+    T_JSONB = 31, T_JSONPATH = 32,
+};
+
+/* ---- structs ------------------------------------------------------------- */
+
+typedef struct { /* per-statement dbos descriptor from the 'X' message */
+    int nulls_allowed, fixed_fields_size, num_fields;
+    int32_t *ftype, *fsize, *foffset, *fphys, *ffixed;
+} nz_dbos;
+
+struct smartwire_conn {
+    int fd;
+#ifndef SMARTWIRE_NO_TLS
+    SSL_CTX *ssl_ctx;
+    SSL *ssl;      /* non-NULL once the session is TLS */
+#endif
+    long long update_count;
+    char err[512];
+    nz_dbos dbos;  /* valid while dbos.ftype != NULL */
+    /* GH #5: owned copy — the caller's opts struct may be stack memory that is
+     * gone by the time an external-table statement runs. NULL = unrestricted. */
+    char *local_data_dir;
+    /* A containment refusal cannot abandon the statement where it happens: the
+     * external-table data channel is mid-conversation, and returning early
+     * leaves the connection one message out of phase for every later statement
+     * (the same desync trap as surfacing a server 'E' without draining to 'Z').
+     * So the refusal is RECORDED, the protocol is carried to its normal end
+     * with the data discarded, and the statement fails once the server is
+     * ready again. */
+    int ext_refused;
+    char ext_refused_err[512];
+};
+
+/* Record an external-table containment refusal without disturbing the wire. */
+static void ext_refuse(smartwire_conn *c)
+{
+    if (!c->ext_refused) {                 /* keep the FIRST reason */
+        c->ext_refused = 1;
+        snprintf(c->ext_refused_err, sizeof c->ext_refused_err, "%s", c->err);
+    }
+}
+
+struct smartwire_result {
+    int ncols, nrows, cap;
+    char **names;
+    int32_t *oids;
+    char ***rows;  /* rows[r][c] — malloc'd UTF-8, NULL = SQL NULL */
+};
+
+/* ---- small helpers ------------------------------------------------------- */
+
+static void nz_set_err(smartwire_conn *c, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(c->err, sizeof c->err, fmt, ap);
+    va_end(ap);
+}
+
+/* ---- transport (message envelope is BIG-endian) --------------------------- */
+
+static int raw_write(smartwire_conn *c, const void *buf, size_t n)
+{
+#ifndef SMARTWIRE_NO_TLS
+    if (c->ssl) {
+        while (n) {
+            int w = SSL_write(c->ssl, buf, (int)n);
+            if (w <= 0) { nz_set_err(c, "SSL_write failed"); return -1; }
+            buf = (const char *)buf + w; n -= (size_t)w;
+        }
+        return 0;
+    }
+#endif
+    while (n) {
+        ssize_t w = write(c->fd, buf, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            nz_set_err(c, "write: %s", strerror(errno));
+            return -1;
+        }
+        buf = (const char *)buf + w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_n(smartwire_conn *c, void *buf, size_t n)
+{
+#ifndef SMARTWIRE_NO_TLS
+    if (c->ssl) {
+        while (n) {
+            int r = SSL_read(c->ssl, buf, (int)n);
+            if (r <= 0) { nz_set_err(c, "SSL_read failed"); return -1; }
+            buf = (char *)buf + r; n -= (size_t)r;
+        }
+        return 0;
+    }
+#endif
+    while (n) {
+        ssize_t r = read(c->fd, buf, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { nz_set_err(c, "connection closed mid-message"); return -1; }
+        buf = (char *)buf + r; n -= (size_t)r;
+    }
+    return 0;
+}
+
+static int read_byte(smartwire_conn *c)
+{
+    unsigned char b;
+    return read_n(c, &b, 1) ? -1 : (int)b;
+}
+
+static int read_i32(smartwire_conn *c, int32_t *out)
+{
+    unsigned char b[4];
+    if (read_n(c, b, 4)) return -1;
+    *out = (int32_t)(((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                     ((uint32_t)b[2] << 8) | b[3]);
+    return 0;
+}
+
+/* Read a length-framed body into a malloc'd buffer (caller frees). */
+static unsigned char *read_body(smartwire_conn *c, int32_t *len_out)
+{
+    int32_t len;
+    if (read_i32(c, &len) || len < 0) return NULL;
+    unsigned char *buf = malloc((size_t)len + 1);
+    if (!buf) { nz_set_err(c, "out of memory"); return NULL; }
+    if (len && read_n(c, buf, (size_t)len)) { free(buf); return NULL; }
+    buf[len] = 0;
+    *len_out = len;
+    return buf;
+}
+
+/* An auth step that expects one specific frame byte and gets 'E' instead is
+ * being handed the exact reason authentication failed — read the
+ * ErrorResponse body and surface it, instead of just printing the frame
+ * letter. Live case that motivated this: "GSS auth: expected 'R'
+ * continuation, got 'E'" hid "user is pinned to AUTH LOCAL" behind a single
+ * letter, costing four rounds of guessing before the real message was found
+ * by hand. Any other unexpected byte still falls back to the old
+ * frame-letter report — there is no message body to read in that case. */
+static void nz_report_unexpected_frame(smartwire_conn *c, const char *step, char expected, int got)
+{
+    if (got == 'E') {
+        int32_t len;
+        unsigned char *body = read_body(c, &len);
+        if (body) {
+            char *nl = (char *)body;
+            nl[strcspn(nl, "\r\n")] = 0;
+            nz_set_err(c, "%s: authentication failed: %s (frame 'E')", step, nl);
+            free(body);
+        } else {
+            nz_set_err(c, "%s: authentication failed, and the ErrorResponse body "
+                          "could not be read: %s", step, c->err);
+        }
+        return;
+    }
+    nz_set_err(c, "%s: expected '%c', got 0x%02x", step, expected, got);
+}
+
+/* wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes */
+static int send_msg(smartwire_conn *c, const void *payload, size_t n)
+{
+    unsigned char hdr[4];
+    uint32_t total = (uint32_t)n + 4;
+    hdr[0] = (unsigned char)(total >> 24); hdr[1] = (unsigned char)(total >> 16);
+    hdr[2] = (unsigned char)(total >> 8);  hdr[3] = (unsigned char)total;
+    if (raw_write(c, hdr, 4)) return -1;
+    return raw_write(c, payload, n);
+}
+
+static void put_i16(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
+static void put_i32(unsigned char *p, uint32_t v)
+{ p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+
+static int expect_n(smartwire_conn *c, const char *step)
+{
+    int r = read_byte(c);
+    if (r == 'N') return 0;
+    /* The handshake can be refused mid-stream (bad database name, user not
+     * found, etc.) — if the server sent 'E' here, surface its message
+     * instead of the frame letter, same as every other auth expect-site. */
+    nz_report_unexpected_frame(c, step, 'N', r);
+    return -1;
+}
+
+/* ---- MD5 (RFC 1321) — login handshake only -------------------------------- */
+
+static void nz_md5(const unsigned char *data, size_t len, unsigned char out[16])
+{
+    static const uint32_t K[64] = {
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+        0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+        0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+        0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+        0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+        0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+        0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391 };
+    static const int S[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21 };
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    unsigned char *msg = calloc(1, total);
+    memcpy(msg, data, len);
+    msg[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) msg[total - 8 + i] = (unsigned char)(bits >> (8 * i));
+    uint32_t h[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; i++)
+            M[i] = (uint32_t)msg[off+i*4] | ((uint32_t)msg[off+i*4+1] << 8) |
+                   ((uint32_t)msg[off+i*4+2] << 16) | ((uint32_t)msg[off+i*4+3] << 24);
+        uint32_t a = h[0], b = h[1], cc = h[2], d = h[3];
+        for (int i = 0; i < 64; i++) {
+            uint32_t f; int g;
+            if (i < 16)      { f = (b & cc) | (~b & d);   g = i; }
+            else if (i < 32) { f = (d & b) | (~d & cc);   g = (5*i + 1) % 16; }
+            else if (i < 48) { f = b ^ cc ^ d;            g = (3*i + 5) % 16; }
+            else             { f = cc ^ (b | ~d);         g = (7*i) % 16; }
+            uint32_t tmp = d; d = cc; cc = b;
+            uint32_t x = a + f + K[i] + M[g];
+            b = b + ((x << S[i]) | (x >> (32 - S[i])));
+            a = tmp;
+        }
+        h[0] += a; h[1] += b; h[2] += cc; h[3] += d;
+    }
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 4; k++) out[i*4+k] = (unsigned char)(h[i] >> (8*k));
+    free(msg);
+}
+
+/* ---- SHA-256 (FIPS 180-4) — login handshake only --------------------------- */
+
+static void nz_sha256(const unsigned char *data, size_t len, unsigned char out[32])
+{
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+        0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+        0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+        0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+        0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+        0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+        0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+        0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+        0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+#define ROTR(x,n) (((x) >> (n)) | ((x) << (32 - (n))))
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    unsigned char *msg = calloc(1, total);
+    memcpy(msg, data, len);
+    msg[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) msg[total - 1 - i] = (unsigned char)(bits >> (8 * i));
+    uint32_t h[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                      0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 };
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((uint32_t)msg[off+i*4] << 24) | ((uint32_t)msg[off+i*4+1] << 16) |
+                   ((uint32_t)msg[off+i*4+2] << 8) | msg[off+i*4+3];
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = ROTR(w[i-15],7) ^ ROTR(w[i-15],18) ^ (w[i-15] >> 3);
+            uint32_t s1 = ROTR(w[i-2],17) ^ ROTR(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],cc=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = ROTR(e,6) ^ ROTR(e,11) ^ ROTR(e,25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = ROTR(a,2) ^ ROTR(a,13) ^ ROTR(a,22);
+            uint32_t mj = (a & b) ^ (a & cc) ^ (b & cc);
+            uint32_t t2 = S0 + mj;
+            hh=g; g=f; f=e; e=d+t1; d=cc; cc=b; b=a; a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b;h[2]+=cc;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+    }
+    for (int i = 0; i < 8; i++)
+        for (int k = 0; k < 4; k++) out[i*4+k] = (unsigned char)(h[i] >> (24 - 8*k));
+    free(msg);
+#undef ROTR
+}
+
+/* base64 (RFC 4648); caller provides out[ >= 4*ceil(n/3)+1 ] */
+static void nz_b64(const unsigned char *in, size_t n, char *out)
+{
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)in[i+1] << 8;
+        if (i + 2 < n) v |= in[i+2];
+        out[o++] = T[(v >> 18) & 63];
+        out[o++] = T[(v >> 12) & 63];
+        out[o++] = (i + 1 < n) ? T[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < n) ? T[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+/* ---- growable string buffer ----------------------------------------------- */
+
+typedef struct { char *p; size_t len, cap; } nz_buf;
+
+static int buf_put(nz_buf *b, const void *data, size_t n)
+{
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 256;
+        while (cap < b->len + n + 1) cap *= 2;
+        char *np = realloc(b->p, cap);
+        if (!np) return -1;
+        b->p = np; b->cap = cap;
+    }
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
+    b->p[b->len] = 0;
+    return 0;
+}
+static int buf_putc(nz_buf *b, char ch) { return buf_put(b, &ch, 1); }
+static int buf_puts(nz_buf *b, const char *s) { return buf_put(b, s, strlen(s)); }
+
+/* Append one Unicode code point as UTF-8. */
+static int buf_put_cp(nz_buf *b, uint32_t cp)
+{
+    char t[4];
+    if (cp < 0x80) { t[0] = (char)cp; return buf_put(b, t, 1); }
+    if (cp < 0x800) {
+        t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 0x3F));
+        return buf_put(b, t, 2);
+    }
+    t[0] = (char)(0xE0 | (cp >> 12));
+    t[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    t[2] = (char)(0x80 | (cp & 0x3F));
+    return buf_put(b, t, 3);
+}
+
+/*
+ * LATIN9 (ISO 8859-15) bytes → UTF-8. Netezza stores CHAR/VARCHAR in
+ * LATIN9 on disk and serves them so inside dbos tuples regardless of the
+ * session nz_encoding. LATIN9 == LATIN1 (code points map 1:1 to Unicode)
+ * except EIGHT positions.
+ */
+static void latin9_utf8(nz_buf *b, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t cp;
+        switch (p[i]) {
+        case 0xA4: cp = 0x20AC; break; /* € */
+        case 0xA6: cp = 0x0160; break; /* Š */
+        case 0xA8: cp = 0x0161; break; /* š */
+        case 0xB4: cp = 0x017D; break; /* Ž */
+        case 0xB8: cp = 0x017E; break; /* ž */
+        case 0xBC: cp = 0x0152; break; /* Œ */
+        case 0xBD: cp = 0x0153; break; /* œ */
+        case 0xBE: cp = 0x0178; break; /* Ÿ */
+        default:   cp = p[i];          /* LATIN1 == first 256 code points */
+        }
+        buf_put_cp(b, cp);
+    }
+}
+
+/* ---- Julian date helpers (PostgreSQL's date2j/j2date) ---------------------- */
+/* C's integer division truncates toward zero — exactly what these need.    */
+
+static long date2j(long y, long m, long d)
+{
+    long m12 = (m - 14) / 12;
+    return 1461L*(y + 4800 + m12)/4 + 367L*(m - 2 - 12*m12)/12
+         - 3L*((y + 4900 + m12)/100)/4 + d - 32075;
+}
+static void j2date(long jd, long *y, long *m, long *d)
+{
+    long l = jd + 68569;
+    long n = 4*l/146097; l -= (146097*n + 3)/4;
+    long i = 4000*(l + 1)/1461001; l += 31 - 1461*i/4;
+    long j = 80*l/2447; *d = l - 2447*j/80; l = j/11;
+    *m = j + 2 - 12*l; *y = 100*(n - 49) + i + l;
+}
+
+static void fmt_time_us(nz_buf *b, long long us)
+{
+    long long s = us / 1000000, frac = us % 1000000;
+    char t[64];
+    snprintf(t, sizeof t, "%02lld:%02lld:%02lld", s/3600, (s%3600)/60, s%60);
+    buf_puts(b, t);
+    if (frac) {
+        snprintf(t, sizeof t, "%06lld", frac);
+        size_t e = strlen(t);
+        while (e && t[e-1] == '0') t[--e] = 0;
+        buf_putc(b, '.');
+        buf_puts(b, t);
+    }
+}
+
+/* ---- little-endian reads from a dbos record -------------------------------- */
+
+static uint16_t le16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static int32_t  le32(const unsigned char *p)
+{ return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)); }
+static int64_t  le64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return (int64_t)v;
+}
+static int32_t be32(const unsigned char *p)
+{ return (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]); }
+
+/* ---- dbos descriptor + tuple decode ----------------------------------------
+ * DBOS is the appliance's storage/execution engine. Real table scans do NOT
+ * use the PG-style 'D' row format — they stream engine tuples: LITTLE-endian
+ * records, fixed fields at byte offsets, varying fields after
+ * fixed_fields_size each prefixed with an LE u16 that INCLUDES its own two
+ * bytes (padded to even length), null bitmap at record offset 2 (bit k =
+ * PHYSICAL field k, LSB-first per byte). CHAR/VARCHAR carry the STORED
+ * encoding (LATIN9); N-types and JSON are UTF-8.
+ */
+
+static void dbos_free(nz_dbos *d)
+{
+    free(d->ftype); free(d->fsize); free(d->foffset); free(d->fphys); free(d->ffixed);
+    memset(d, 0, sizeof *d);
+}
+
+static int dbos_parse(nz_dbos *d, const unsigned char *b, int32_t len)
+{
+    (void)len;
+    dbos_free(d);
+    d->nulls_allowed = be32(b + 4);
+    d->fixed_fields_size = be32(b + 24);
+    d->num_fields = be32(b + 32);
+    int n = d->num_fields;
+    d->ftype = malloc(sizeof(int32_t) * n); d->fsize = malloc(sizeof(int32_t) * n);
+    d->foffset = malloc(sizeof(int32_t) * n); d->fphys = malloc(sizeof(int32_t) * n);
+    d->ffixed = malloc(sizeof(int32_t) * n);
+    if (!d->ftype || !d->fsize || !d->foffset || !d->fphys || !d->ffixed) return -1;
+    const unsigned char *p = b + 36;
+    for (int i = 0; i < n; i++, p += 36) {
+        d->ftype[i] = be32(p); d->fsize[i] = be32(p + 4);
+        d->foffset[i] = be32(p + 12); d->fphys[i] = be32(p + 16);
+        d->ffixed[i] = be32(p + 28) != 0;
+    }
+    /* trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped */
+    return 0;
+}
+
+static size_t dbos_field_pos(const nz_dbos *d, const unsigned char *rec, int i)
+{
+    if (d->ffixed[i]) return (size_t)d->foffset[i];
+    size_t p = (size_t)d->fixed_fields_size;
+    for (int32_t v = 0; v < d->foffset[i]; v++) {  /* offset = varying INDEX */
+        uint16_t len = le16(rec + p);
+        p += (len % 2 == 0) ? len : len + 1u;      /* records pad to even */
+    }
+    return p;
+}
+
+/* Decode one field into buf; returns 0, or -1 only on OOM. */
+static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
+                             int i, nz_buf *b)
+{
+    size_t pos = dbos_field_pos(d, rec, i);
+    int flen = d->fsize[i];
+    char t[128];
+    switch (d->ftype[i]) {
+    case T_INT1: snprintf(t, sizeof t, "%d", (int)(int8_t)rec[pos]); return buf_puts(b, t);
+    case T_INT2: snprintf(t, sizeof t, "%d", (int)(int16_t)le16(rec + pos)); return buf_puts(b, t);
+    case T_INT:  snprintf(t, sizeof t, "%d", le32(rec + pos)); return buf_puts(b, t);
+    case T_INT8: snprintf(t, sizeof t, "%lld", (long long)le64(rec + pos)); return buf_puts(b, t);
+    case T_DOUBLE: {
+        double v; uint64_t u = (uint64_t)le64(rec + pos);
+        memcpy(&v, &u, 8);
+        snprintf(t, sizeof t, "%.15g", v);
+        return buf_puts(b, t);
+    }
+    case T_FLOAT: {
+        float v; uint32_t u = (uint32_t)le32(rec + pos);
+        memcpy(&v, &u, 4);
+        snprintf(t, sizeof t, "%g", (double)v);
+        return buf_puts(b, t);
+    }
+    case T_BOOL: return buf_puts(b, rec[pos] ? "true" : "false");
+    case T_CHAR: latin9_utf8(b, rec + pos, (size_t)flen); return 0;  /* fixed width */
+    case T_VARCHAR:
+    case T_VARFIXEDCHAR: {
+        size_t n = (size_t)le16(rec + pos) - 2;  /* length includes itself */
+        latin9_utf8(b, rec + pos + 2, n);
+        if (d->ftype[i] == T_VARFIXEDCHAR)       /* CHAR stored varying: pad */
+            for (size_t k = n; k < (size_t)flen; k++) buf_putc(b, ' ');
+        return 0;
+    }
+    case T_NCHAR:
+    case T_NVARCHAR: case T_JSON: case T_JSONB: case T_JSONPATH: {
+        size_t n = (size_t)le16(rec + pos) - 2;  /* UTF-8 on the wire */
+        buf_put(b, rec + pos + 2, n);
+        if (d->ftype[i] == T_NCHAR) {            /* pad in CHARS (size=bytes, 4/char) */
+            /* count code points already present */
+            size_t cps = 0;
+            for (size_t k = 0; k < n; k++)
+                if ((rec[pos + 2 + k] & 0xC0) != 0x80) cps++;
+            for (size_t k = cps; k < (size_t)flen / 4; k++) buf_putc(b, ' ');
+        }
+        return 0;
+    }
+    case T_BINARY: case T_VARBINARY: case T_GEOMETRY: {
+        size_t n = (size_t)le16(rec + pos) - 2;  /* raw bytes, unmodified */
+        return buf_put(b, rec + pos + 2, n);
+    }
+    case T_DATE: {
+        long y, m, dd;
+        j2date(le32(rec + pos) + date2j(2000, 1, 1), &y, &m, &dd);
+        snprintf(t, sizeof t, "%04ld-%02ld-%02ld", y, m, dd);
+        return buf_puts(b, t);
+    }
+    case T_TIME: fmt_time_us(b, le64(rec + pos)); return 0;
+    case T_TIMESTAMP: {
+        long long us = le64(rec + pos);
+        long long days = us / 86400000000LL, rem = us % 86400000000LL;
+        if (rem < 0) { rem += 86400000000LL; days--; }
+        long y, m, dd;
+        j2date((long)days + date2j(2000, 1, 1), &y, &m, &dd);
+        snprintf(t, sizeof t, "%04ld-%02ld-%02ld ", y, m, dd);
+        buf_puts(b, t);
+        fmt_time_us(b, rem);
+        return 0;
+    }
+    case T_INTERVAL: {
+        long long us = le64(rec + pos);
+        int32_t months = le32(rec + pos + 8);
+        if (months) {
+            snprintf(t, sizeof t, "%d years %d mons ", months / 12, months % 12);
+            buf_puts(b, t);
+        }
+        long long days = us / 86400000000LL, rem = us % 86400000000LL;
+        if (days) { snprintf(t, sizeof t, "%lld days ", days); buf_puts(b, t); }
+        fmt_time_us(b, rem < 0 ? -rem : rem);
+        return 0;
+    }
+    case T_TIMETZ: {
+        long long us = le64(rec + pos);
+        int32_t zone = le32(rec + pos + 8);  /* west positive */
+        fmt_time_us(b, us);
+        int za = zone < 0 ? -zone : zone;
+        snprintf(t, sizeof t, "%c%02d", zone <= 0 ? '+' : '-', za / 3600);
+        buf_puts(b, t);
+        if ((za % 3600) / 60) {
+            snprintf(t, sizeof t, ":%02d", (za % 3600) / 60);
+            buf_puts(b, t);
+        }
+        return 0;
+    }
+    case T_NUMERIC: {
+        /* size packs precision/scale; value is 1/2/4 LE 32-bit words,
+         * MOST significant word first, two's complement. GCC/clang
+         * __int128 covers the 4-word case exactly. */
+        int prec = (d->fsize[i] >> 8) & 0x7F;
+        int scale = d->fsize[i] & 0xFF;
+        int words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4;
+        __int128 acc = 0;
+        for (int w = 0; w < words; w++) {
+            uint32_t word = (uint32_t)le32(rec + pos + w * 4);
+            if (w == 0) acc = (int32_t)word;             /* sign-extend MSW */
+            else        acc = (acc << 32) | word;
+        }
+        /* render decimal with scale */
+        int neg = acc < 0;
+        unsigned __int128 a = neg ? (unsigned __int128)(-acc) : (unsigned __int128)acc;
+        char digits[64]; int nd = 0;
+        do { digits[nd++] = (char)('0' + (int)(a % 10)); a /= 10; } while (a);
+        while (nd <= scale) digits[nd++] = '0';          /* 0.xxx padding */
+        if (neg) buf_putc(b, '-');
+        for (int k = nd - 1; k >= 0; k--) {
+            if (k == scale - 1 && scale) buf_putc(b, '.');
+            buf_putc(b, digits[k]);
+        }
+        return 0;
+    }
+    default: {  /* T_UNKNOWN and anything unhandled: varying text */
+        int n = (int)le16(rec + pos) - 2;
+        if (n > 0) buf_put(b, rec + pos + 2, (size_t)n);
+        return 0;
+    }
+    }
+}
+
+/* ---- result construction ---------------------------------------------------- */
+
+static smartwire_result *result_new(void)
+{
+    return calloc(1, sizeof(smartwire_result));
+}
+
+static int result_add_row(smartwire_result *r, char **row)
+{
+    if (r->nrows == r->cap) {
+        int cap = r->cap ? r->cap * 2 : 64;
+        char ***nr = realloc(r->rows, sizeof(char **) * (size_t)cap);
+        if (!nr) return -1;
+        r->rows = nr; r->cap = cap;
+    }
+    r->rows[r->nrows++] = row;
+    return 0;
+}
+
+void smartwire_result_free(smartwire_result *r)
+{
+    if (!r) return;
+    for (int i = 0; i < r->nrows; i++) {
+        for (int c = 0; c < r->ncols; c++) free(r->rows[i][c]);
+        free(r->rows[i]);
+    }
+    free(r->rows);
+    for (int c = 0; c < r->ncols; c++) free(r->names[c]);
+    free(r->names);
+    free(r->oids);
+    free(r);
+}
+
+int smartwire_ncols(const smartwire_result *r) { return r ? r->ncols : 0; }
+int smartwire_nrows(const smartwire_result *r) { return r ? r->nrows : 0; }
+const char *smartwire_col_name(const smartwire_result *r, int col) { return r->names[col]; }
+int smartwire_col_oid(const smartwire_result *r, int col) { return (int)r->oids[col]; }
+const char *smartwire_value(const smartwire_result *r, int row, int col) { return r->rows[row][col]; }
+long long smartwire_update_count(const smartwire_conn *c) { return c->update_count; }
+const char *smartwire_error(const smartwire_conn *c) { return c->err; }
+
+/* ---- external tables ---------------------------------------------------------
+ * The appliance streams table data over THIS socket; the client reads/writes
+ * the local file named in the SQL's DATAOBJECT clause.
+ */
+
+/* strip a counted NUL terminator + whitespace from a server path string */
+static void clean_path(char *s)
+{
+    char *z = strchr(s, '\0');  /* s is already NUL-terminated by read_body */
+    (void)z;
+    size_t n = strlen(s);
+    while (n && (s[n-1] == ' ' || s[n-1] == '\n' || s[n-1] == '\r')) s[--n] = 0;
+}
+
+/*
+ * GH #5: confirm a server-supplied external-table path stays inside
+ * local_data_dir. Returns 0 when allowed (including when containment is not
+ * configured), -1 with c->err set when refused.
+ *
+ * Compares CANONICAL paths. A prefix test on the raw string is worthless: it
+ * passes "/allowed/../etc/passwd", an absolute path, a symlink pointing out,
+ * and a sibling directory that merely shares the prefix ("/allowedevil" vs
+ * "/allowed"). Canonicalising both sides collapses all of those first, and the
+ * comparison appends a '/' to the root so the sibling case cannot slip past.
+ *
+ * The path often does NOT exist yet (an unload creates it), and realpath()
+ * fails on a missing file, so the DIRECTORY is canonicalised and the basename
+ * re-attached — the same approach as the JDBC driver's getCanonicalFile().
+ */
+static int ext_path_allowed(smartwire_conn *c, const char *path)
+{
+    if (!c->local_data_dir) return 0;          /* unset: behaviour unchanged */
+
+    char root[PATH_MAX];
+    if (!realpath(c->local_data_dir, root)) {
+        nz_set_err(c, "external-table containment: local_data_dir \"%s\" cannot "
+                   "be resolved: %s", c->local_data_dir, strerror(errno));
+        return -1;
+    }
+
+    /* split into directory + basename without mutating the caller's string */
+    char dirbuf[PATH_MAX], resolved[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    const char *base;
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen == 0) dlen = 1;               /* "/file" -> dir "/" */
+        if (dlen >= sizeof dirbuf) {
+            nz_set_err(c, "external-table containment: path too long");
+            return -1;
+        }
+        memcpy(dirbuf, path, dlen);
+        dirbuf[dlen] = 0;
+        base = slash + 1;
+    } else {
+        snprintf(dirbuf, sizeof dirbuf, ".");  /* bare filename -> CWD */
+        base = path;
+    }
+    /* "." and ".." as the final component would escape a canonicalised parent,
+     * and neither is ever a real data file name. */
+    if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
+                   "whose final component is not a file name", path);
+        return -1;
+    }
+    char dirreal[PATH_MAX];
+    if (!realpath(dirbuf, dirreal)) {
+        nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
+                   "whose directory cannot be resolved: %s", path, strerror(errno));
+        return -1;
+    }
+    if (snprintf(resolved, sizeof resolved, "%s/%s", dirreal, base) >= (int)sizeof resolved) {
+        nz_set_err(c, "external-table containment: resolved path too long");
+        return -1;
+    }
+
+    size_t rlen = strlen(root);
+    int inside;
+    if (rlen && root[rlen - 1] == '/')         /* root is "/" */
+        inside = strncmp(resolved, root, rlen) == 0;
+    else
+        inside = strncmp(resolved, root, rlen) == 0 && resolved[rlen] == '/';
+    if (!inside) {
+        nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
+                   "which resolves to \"%s\", outside the configured "
+                   "local_data_dir \"%s\". This is the GH #5 containment check; "
+                   "it fires when an appliance (or something impersonating one) "
+                   "names a path outside the allowlist.", path, resolved, root);
+        return -1;
+    }
+    return 0;
+}
+
+static FILE *ext_unload_init(smartwire_conn *c)
+{
+    unsigned char skip[26];
+    if (read_n(c, skip, 26)) return NULL;               /* 10 preamble + 16 reserved */
+    int32_t fn_len;
+    if (read_i32(c, &fn_len)) return NULL;
+    char *path = malloc((size_t)fn_len + 1);
+    if (!path || read_n(c, path, (size_t)fn_len)) { free(path); return NULL; }
+    path[fn_len] = 0;                                   /* NUL may be counted in len */
+    clean_path(path);
+    FILE *f;
+    if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
+        /* Refused. Keep speaking the protocol -- ack and stream as usual -- but
+         * send the bytes to /dev/null so nothing lands outside the allowlist.
+         * The statement fails at 'Z'. POSIX-only, like the rest of this file. */
+        ext_refuse(c);
+        f = fopen("/dev/null", "ab");
+        if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
+    } else {
+        f = fopen(path, "ab");
+        if (!f) nz_set_err(c, "unload: cannot open %s: %s", path, strerror(errno));
+    }
+    free(path);
+    if (!f) return NULL;
+    unsigned char ack[4] = {0,0,0,0};                   /* file open, start sending */
+    if (raw_write(c, ack, 4)) { fclose(f); return NULL; }
+    return f;
+}
+
+static int ext_unload_data(smartwire_conn *c, FILE *f)
+{
+    unsigned char pad[4];
+    if (read_n(c, pad, 4)) { fclose(f); return -1; }    /* leading pad */
+    for (;;) {
+        int32_t status;
+        if (read_i32(c, &status)) { fclose(f); return -1; }
+        if (status == EXTAB_DATA) {
+            int32_t n;
+            if (read_i32(c, &n)) { fclose(f); return -1; }
+            unsigned char *blk = malloc((size_t)n);
+            if (!blk || read_n(c, blk, (size_t)n)) { free(blk); fclose(f); return -1; }
+            fwrite(blk, 1, (size_t)n, f);
+            free(blk);
+        } else if (status == EXTAB_DONE) {
+            fclose(f);
+            return 0;
+        } else if (status == EXTAB_ERROR) {
+            unsigned char l2[2]; char emsg[256] = "", eobj[256] = "";
+            if (!read_n(c, l2, 2)) {
+                uint16_t n = (uint16_t)((l2[0] << 8) | l2[1]);
+                if (n < sizeof emsg) { read_n(c, emsg, n); emsg[n] = 0; }
+            }
+            if (!read_n(c, l2, 2)) {
+                uint16_t n = (uint16_t)((l2[0] << 8) | l2[1]);
+                if (n < sizeof eobj) { read_n(c, eobj, n); eobj[n] = 0; }
+            }
+            fclose(f);
+            nz_set_err(c, "external table unload failed: %s (%s)", emsg, eobj);
+            return -1;
+        } else {
+            fclose(f);          /* unknown status ends the stream */
+            return 0;
+        }
+    }
+}
+
+static int ext_load_file(smartwire_conn *c)
+{
+    unsigned char pad[4];
+    if (read_n(c, pad, 4)) return -1;                   /* fixed pad */
+    nz_buf name = {0};
+    for (;;) {
+        int b = read_byte(c);
+        if (b < 0) { free(name.p); return -1; }
+        if (b == 0) break;
+        buf_putc(&name, (char)b);
+    }
+    if (read_n(c, pad, 4)) { free(name.p); return -1; } /* host version */
+    unsigned char one[4]; put_i32(one, 1);              /* client version = 1 */
+    if (raw_write(c, one, 4)) { free(name.p); return -1; }
+    if (read_n(c, pad, 4)) { free(name.p); return -1; } /* format (unused) */
+    int32_t block;
+    if (read_i32(c, &block)) { free(name.p); return -1; }
+    if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
+        /* Refused. The version exchange has already happened and the server is
+         * waiting for data blocks, so send an immediate DONE rather than
+         * abandoning the conversation: an early return would desync the
+         * connection. Nothing is read from the refused path and the statement
+         * fails at 'Z'. */
+        ext_refuse(c);
+        free(name.p);
+        unsigned char done[4];
+        put_i32(done, EXTAB_DONE);
+        return raw_write(c, done, 4) ? -1 : 0;
+    }
+    FILE *f = fopen(name.p ? name.p : "", "rb");
+    if (!f) {
+        nz_set_err(c, "load: cannot open %s: %s", name.p, strerror(errno));
+        free(name.p);
+        return -1;
+    }
+    free(name.p);
+    unsigned char *buf = malloc((size_t)block);
+    for (;;) {
+        size_t got = fread(buf, 1, (size_t)block, f);
+        if (got > 0) {
+            unsigned char hdr[8];
+            put_i32(hdr, EXTAB_DATA); put_i32(hdr + 4, (uint32_t)got);
+            if (raw_write(c, hdr, 8) || raw_write(c, buf, got)) {
+                free(buf); fclose(f); return -1;
+            }
+        }
+        if (got < (size_t)block) break;                 /* short block = EOF */
+    }
+    free(buf);
+    fclose(f);
+    unsigned char done[4]; put_i32(done, EXTAB_DONE);
+    return raw_write(c, done, 4);
+}
+
+static int ext_receive_log(smartwire_conn *c)
+{
+    int32_t dl;
+    if (read_i32(c, &dl)) return -1;
+    char *dir = malloc((size_t)dl + 1);
+    if (!dir || read_n(c, dir, (size_t)dl)) { free(dir); return -1; }
+    dir[dl] = 0;
+    clean_path(dir);                                    /* NUL counted in len */
+    nz_buf name = {0};
+    for (;;) {
+        int b = read_byte(c);
+        if (b < 0) { free(dir); free(name.p); return -1; }
+        if (b == 0) break;
+        buf_putc(&name, (char)b);
+    }
+    int32_t type;
+    if (read_i32(c, &type)) { free(dir); free(name.p); return -1; }
+    const char *suffix = type == 1 ? ".nzlog" : type == 2 ? ".nzbad"
+                       : type == 3 ? ".nzstats" : ".log";
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
+    free(dir); free(name.p);
+    /* GH #5. A refusal must NOT return early: the log-file stream is already in
+     * flight, and abandoning it mid-message leaves the connection one message
+     * out of phase for every later statement. So drain to the terminator
+     * either way, write nothing, and report the refusal afterwards — c->err was
+     * set by ext_path_allowed(). */
+    int refused = ext_path_allowed(c, path) != 0;
+    if (refused) ext_refuse(c);
+    FILE *f = refused ? NULL : fopen(path, "ab");
+    for (;;) {
+        int32_t n;
+        if (read_i32(c, &n)) { if (f) fclose(f); return -1; }
+        if (n == 0) break;                              /* zero length = end */
+        unsigned char *blk = malloc((size_t)n);
+        if (!blk || read_n(c, blk, (size_t)n)) { free(blk); if (f) fclose(f); return -1; }
+        if (f) fwrite(blk, 1, (size_t)n, f);
+        free(blk);
+    }
+    if (f) fclose(f);
+    return 0;                  /* refusal reported at 'Z', not here */
+}
+
+/* ---- query channel ------------------------------------------------------------ */
+
+/* After a server error: consume the stream up to ReadyForQuery so the
+ * connection stays usable for the next statement. */
+static int drain_to_ready(smartwire_conn *c)
+{
+    for (;;) {
+        int r = read_byte(c);
+        if (r < 0) return -1;
+        unsigned char marker[4];
+        if (read_n(c, marker, 4)) return -1;
+        if (r == 'I') continue;
+        int32_t len;
+        unsigned char *body = read_body(c, &len);
+        if (!body) return -1;
+        free(body);
+        if (r == 'Z') return 0;
+    }
+}
+
+smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
+{
+    c->err[0] = 0;
+    c->update_count = -1;
+    dbos_free(&c->dbos);                                /* per-statement */
+
+    /* ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message */
+    size_t slen = strlen(sql);
+    unsigned char *msg = malloc(slen + 6);
+    if (!msg) { nz_set_err(c, "out of memory"); return NULL; }
+    msg[0] = 'P'; memset(msg + 1, 0xFF, 4);
+    memcpy(msg + 5, sql, slen);
+    msg[slen + 5] = 0;
+    int werr = raw_write(c, msg, slen + 6);
+    free(msg);
+    if (werr) return NULL;
+
+    smartwire_result *res = result_new();
+    FILE *unload = NULL;
+    if (!res) { nz_set_err(c, "out of memory"); return NULL; }
+
+    for (;;) {
+        int r = read_byte(c);
+        if (r < 0) goto fail;
+        unsigned char marker[4];
+        if (read_n(c, marker, 4)) goto fail;            /* marker follows every byte */
+
+        if (r == 'Z') {                                 /* ReadyForQuery: len 0 + body */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
+            /* GH #5: the server is ready again, so the connection is back in
+             * sync and a recorded containment refusal can now be surfaced as
+             * the statement's failure. */
+            if (c->ext_refused) {
+                c->ext_refused = 0;
+                nz_set_err(c, "%s", c->ext_refused_err);
+                goto fail;
+            }
+            return res;
+        } else if (r == 'I') {                          /* EmptyQuery: no length */
+            return res;
+        } else if (r == 'T') {                          /* row descriptor */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            const unsigned char *p = body;
+            int n = (p[0] << 8) | p[1];
+            p += 2;
+            res->ncols = n;
+            res->names = calloc((size_t)n, sizeof(char *));
+            res->oids = calloc((size_t)n, sizeof(int32_t));
+            for (int i = 0; i < n; i++) {
+                size_t nl = strlen((const char *)p);
+                res->names[i] = strdup((const char *)p);
+                p += nl + 1;
+                res->oids[i] = be32(p);
+                p += 4 + 2 + 4 + 1;                     /* oid, typlen, atttypmod, fmt */
+            }
+            free(body);
+        } else if (r == 'D') {                          /* PG-style row */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            int n = res->ncols;
+            const unsigned char *bm = body;
+            const unsigned char *p = body + (n + 7) / 8;
+            char **row = calloc((size_t)n, sizeof(char *));
+            for (int i = 0; i < n; i++) {
+                int present = (bm[i / 8] >> (7 - i % 8)) & 1;
+                if (!present) continue;                 /* stays NULL = SQL NULL */
+                int32_t incl = be32(p);
+                p += 4;
+                /* on our UTF-8 session every 'D'-format value is UTF-8 */
+                row[i] = malloc((size_t)incl - 3);
+                memcpy(row[i], p, (size_t)incl - 4);
+                row[i][incl - 4] = 0;
+                p += incl - 4;
+            }
+            result_add_row(res, row);
+            free(body);
+        } else if (r == 'X') {                          /* dbos descriptor */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            int perr = dbos_parse(&c->dbos, body, len);
+            free(body);
+            if (perr) { nz_set_err(c, "out of memory"); goto fail; }
+        } else if (r == 'Y') {                          /* dbos data tuple */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            if (!c->dbos.ftype) {
+                free(body);
+                nz_set_err(c, "'Y' before 'X'");
+                goto fail;
+            }
+            const unsigned char *rec = body + 4;        /* skip int32 recLen */
+            int n = res->ncols;
+            char **row = calloc((size_t)n, sizeof(char *));
+            int lim = n < c->dbos.num_fields ? n : c->dbos.num_fields;
+            for (int i = 0; i < lim; i++) {
+                int ph = c->dbos.fphys[i];
+                int isnull = c->dbos.nulls_allowed &&
+                             ((rec[2 + ph / 8] >> (ph % 8)) & 1);
+                if (isnull) continue;
+                nz_buf vb = {0};
+                dbos_decode_field(&c->dbos, rec, i, &vb);
+                row[i] = vb.p ? vb.p : strdup("");
+            }
+            result_add_row(res, row);
+            free(body);
+        } else if (r == 'C') {                          /* CommandComplete tag */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            long long v;
+            if (sscanf((const char *)body, "INSERT %*d %lld", &v) == 1)
+                c->update_count = v;
+            else if (sscanf((const char *)body, "UPDATE %lld", &v) == 1 ||
+                     sscanf((const char *)body, "DELETE %lld", &v) == 1)
+                c->update_count = v;
+            free(body);
+        } else if (r == 'E') {
+            /* Server error. Drain to ReadyForQuery BEFORE returning, or the
+             * connection desyncs one message per statement (found live). */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (body) {
+                char *nl = (char *)body;
+                nl[strcspn(nl, "\r\n")] = 0;
+                nz_set_err(c, "%s", nl);
+                free(body);
+            }
+            drain_to_ready(c);
+            smartwire_result_free(res);
+            if (unload) fclose(unload);
+            return NULL;
+        } else if (r == 'N' || r == 'P' || r == 'L') {  /* notice/portal/log */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
+        /* ---- external-table data channel (REMOTESOURCE 'odbc') ---------- */
+        } else if (r == 'u') {
+            unload = ext_unload_init(c);
+            if (!unload) goto fail;
+        } else if (r == 'U') {
+            if (!unload) { nz_set_err(c, "'U' before 'u'"); goto fail; }
+            int uerr = ext_unload_data(c, unload);
+            unload = NULL;                              /* closed by handler */
+            if (uerr) goto fail;
+        } else if (r == 'l') {
+            if (ext_load_file(c)) goto fail;
+        } else if (r == 'x') {
+            unsigned char skip[4];
+            read_n(c, skip, 4);
+            nz_set_err(c, "external table: cancelled by server (parser abort)");
+            goto fail;
+        } else if (r == 'e') {
+            if (ext_receive_log(c)) goto fail;
+        } else {
+            nz_set_err(c, "unexpected message type 0x%02x", r);
+            goto fail;
+        }
+    }
+
+fail:
+    if (unload) fclose(unload);
+    smartwire_result_free(res);
+    return NULL;
+}
+
+/* ---- injection-safe parameter interpolation -----------------------------------
+ *
+ * On NUL bytes in parameters (GH #4): every other smartwire port rejects an
+ * embedded NUL here, because the simple-query message is the SQL text plus a
+ * trailing NUL and a NUL inside a parameter truncates the statement on the
+ * wire. This API cannot make that check and does not pretend to: params are
+ * NUL-TERMINATED char*, so an embedded NUL is not representable in the input
+ * — a value containing one has already been cut short before we are called,
+ * and no inspection of a char* can recover the fact. The guard therefore
+ * belongs in every length-aware caller that binds over this API; the PHP
+ * binding in this programme does exactly that (see SmartWire::queryParams),
+ * as it is the last layer that still knows the true byte length.
+ *
+ * A length-aware C entry point (smartwire_query_params_n taking sizes) would
+ * let the check live here; it is not added speculatively, but that is the
+ * shape it would take.
+ */
+
+smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
+                           int nparams, const char *const *params)
+{
+    nz_buf out = {0};
+    int in_str = 0, p = 0;
+    for (const char *s = sql; *s; s++) {
+        if (*s == '\'') in_str = !in_str;
+        if (*s == '?' && !in_str) {
+            if (p >= nparams) {
+                nz_set_err(c, "parameter %d not supplied", p + 1);
+                free(out.p);
+                return NULL;
+            }
+            const char *v = params[p++];
+            if (!v) {
+                buf_puts(&out, "NULL");
+            } else {
+                /* single-quote with every embedded quote doubled — the
+                 * complete injection defence on NPS (backslash is literal) */
+                buf_putc(&out, '\'');
+                for (const char *q = v; *q; q++) {
+                    if (*q == '\'') buf_putc(&out, '\'');
+                    buf_putc(&out, *q);
+                }
+                buf_putc(&out, '\'');
+            }
+        } else {
+            buf_putc(&out, *s);
+        }
+    }
+    if (p != nparams) {
+        nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, p);
+        free(out.p);
+        return NULL;
+    }
+    smartwire_result *r = smartwire_query(c, out.p ? out.p : sql);
+    free(out.p);
+    return r;
+}
+
+/* ---- Kerberos ------------------------------------------------------------------
+ * Two wire flavours, both implemented, chosen by the code the server offers:
+ *
+ *   code 2  (AUTH_REQ_KRB5) — the legacy MIT krb5_sendauth() exchange that
+ *           predates GSS-API. Three length-prefixed fields go out
+ *           ("KRB5_SENDAUTH_V1.0\0", "netezza\0", bare AP-REQ) and a status
+ *           word + bare AP-REP come back. THIS is the path smartwire actually
+ *           takes on NPS 7.2, because it announces CLIENT_TYPE ODBC (2).
+ *   code 7  (AUTH_REQ_GSS) — PostgreSQL-style GSS-API token exchange, tokens
+ *           passed through verbatim in normal message framing.
+ *
+ * ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange each int32 length
+ * counts ONLY the bytes that follow it. In every other message on this socket
+ * (send_msg) the int32 length INCLUDES its own four bytes. Using send_msg for
+ * the sendauth fields corrupts all three lengths and the server hangs waiting
+ * for four bytes that never come — hence the separate krb_write_lp() below.
+ * Do not "simplify" one into the other.
+ */
+
+/*
+ * Minimal, ABI-compatible restatement of the GSSAPI types we call. We must NOT
+ * #include <gssapi/gssapi.h>: that would turn krb5-devel into a BUILD
+ * dependency of a driver whose shipped promise (and whose rpm/deb manifests)
+ * declare no Kerberos dependency at all. These layouts are the GSSAPI v2 C
+ * bindings (RFC 2744) as implemented by MIT krb5 and Heimdal and have not
+ * changed in either since; the library itself is loaded at runtime.
+ */
+typedef uint32_t sw_om32;
+typedef struct { size_t length; void *value; } sw_gbuf;
+typedef struct { sw_om32 length; void *elements; } sw_goid_desc;
+typedef sw_goid_desc *sw_goid;
+typedef void *sw_gname;
+typedef void *sw_gctx;
+
+enum {
+    SW_GSS_MUTUAL_FLAG = 2,          /* ap-options mutual-required, matching the
+                                        real capture PROTOCOL.md documents */
+    SW_GSS_CONTINUE_NEEDED = 1,      /* supplementary bit 0 of the major status */
+    SW_GSS_ERROR_MASK = 0xFFFF0000u, /* routine + calling error fields */
+    SW_GSS_CODE = 1, SW_MECH_CODE = 2 /* status_type for display_status */
+};
+
+/* DER-encoded OID bodies, spelled out so no GSSAPI *data* symbol has to be
+ * dlsym'd (data exports are the least portable part of the GSSAPI ABI). */
+static const unsigned char SW_OID_KRB5[]   = /* 1.2.840.113554.1.2.2 */
+    { 0x2a,0x86,0x48,0x86,0xf7,0x12,0x01,0x02,0x02 };
+static const unsigned char SW_OID_HOSTSVC[] = /* 1.2.840.113554.1.2.1.4 */
+    { 0x2a,0x86,0x48,0x86,0xf7,0x12,0x01,0x02,0x01,0x04 };
+
+typedef struct {
+    void *lib;
+    sw_om32 (*import_name)(sw_om32 *, sw_gbuf *, sw_goid, sw_gname *);
+    sw_om32 (*init_sec_context)(sw_om32 *, void *, sw_gctx *, sw_gname, sw_goid,
+                                sw_om32, sw_om32, void *, sw_gbuf *, sw_goid *,
+                                sw_gbuf *, sw_om32 *, sw_om32 *);
+    sw_om32 (*delete_sec_context)(sw_om32 *, sw_gctx *, sw_gbuf *);
+    sw_om32 (*release_name)(sw_om32 *, sw_gname *);
+    sw_om32 (*release_buffer)(sw_om32 *, sw_gbuf *);
+    sw_om32 (*display_status)(sw_om32 *, sw_om32, int, sw_goid, sw_om32 *, sw_gbuf *);
+} sw_gssapi;
+
+/* Resolved once per process: dlopen/dlsym are not free and a connection pool
+ * would otherwise pay for them on every single connect. */
+static sw_gssapi GSSAPI;
+
+typedef struct { sw_gctx ctx; sw_gname target; } krb_state;
+
+static int krb_load(smartwire_conn *c)
+{
+    if (GSSAPI.lib) return 0;
+    /* Versioned soname first: it is what every distribution actually ships and
+     * it survives a host that has the runtime but not the -devel symlink. */
+    void *h = dlopen("libgssapi_krb5.so.2", RTLD_LAZY);
+    if (!h) h = dlopen("libgssapi_krb5.so", RTLD_LAZY);
+    if (!h) h = dlopen("libgssapi.so.3", RTLD_LAZY);   /* Heimdal */
+    if (!h) {
+        /* dlerror() CLEARS the error on read, so it must be called exactly
+         * once — calling it twice (e.g. inside a ternary) always reported
+         * "(null)" and threw away the real reason. */
+        const char *why = dlerror();
+        nz_set_err(c, "Kerberos requested but the system GSSAPI runtime could "
+                      "not be loaded (%s) — install it (RHEL/CentOS: krb5-libs; "
+                      "Debian/Ubuntu: libgssapi-krb5-2), or connect with a "
+                      "password instead", why ? why : "dlopen failed");
+        return -1;
+    }
+    sw_gssapi g = {0};
+    g.lib = h;
+    /* One cast site per symbol; a missing symbol means we loaded something
+     * that is not a GSSAPI library, which must be a loud failure rather than a
+     * NULL call later. */
+    *(void **)&g.import_name        = dlsym(h, "gss_import_name");
+    *(void **)&g.init_sec_context   = dlsym(h, "gss_init_sec_context");
+    *(void **)&g.delete_sec_context = dlsym(h, "gss_delete_sec_context");
+    *(void **)&g.release_name       = dlsym(h, "gss_release_name");
+    *(void **)&g.release_buffer     = dlsym(h, "gss_release_buffer");
+    *(void **)&g.display_status     = dlsym(h, "gss_display_status");
+    if (!g.import_name || !g.init_sec_context || !g.delete_sec_context ||
+        !g.release_name || !g.release_buffer || !g.display_status) {
+        dlclose(h);
+        nz_set_err(c, "loaded a GSSAPI library but it is missing the standard "
+                      "gss_* entry points — check that libgssapi_krb5.so.2 on "
+                      "this host is the MIT/Heimdal runtime");
+        return -1;
+    }
+    GSSAPI = g;
+    return 0;
+}
+
+/* Collect one GSSAPI status chain into a caller buffer (the mech-specific
+ * chain carries the krb5 text an operator can actually act on). */
+static void krb_status_text(sw_om32 code, int type, char *out, size_t outlen)
+{
+    sw_om32 ctxid = 0, minor = 0;
+    size_t used = 0;
+    out[0] = 0;
+    do {
+        sw_gbuf msg = {0, NULL};
+        if (GSSAPI.display_status(&minor, code, type, NULL, &ctxid, &msg) & SW_GSS_ERROR_MASK)
+            return;
+        if (msg.value && used + msg.length + 2 < outlen) {
+            if (used) { out[used++] = ';'; out[used++] = ' '; }
+            memcpy(out + used, msg.value, msg.length);
+            used += msg.length;
+            out[used] = 0;
+        }
+        GSSAPI.release_buffer(&minor, &msg);
+    } while (ctxid);
+}
+
+/*
+ * Turn a GSSAPI failure into the message an operator needs. The single most
+ * common cause by far is "no ticket / expired ticket", and the raw GSSAPI text
+ * for it ("No Kerberos credentials available", "No credentials cache found")
+ * tells a DBA nothing about what to do — so those two cases get an explicit
+ * "run kinit" instruction. Everything else is reported verbatim, both status
+ * chains, so nothing is ever swallowed.
+ */
+static int krb_fail(smartwire_conn *c, const char *what, sw_om32 maj, sw_om32 min)
+{
+    char gtext[256], mtext[256];
+    krb_status_text(maj, SW_GSS_CODE, gtext, sizeof gtext);
+    krb_status_text(min, SW_MECH_CODE, mtext, sizeof mtext);
+    if (strstr(mtext, "credentials cache") || strstr(mtext, "No credentials") ||
+        strstr(gtext, "No credentials") || strstr(mtext, "not found in cache"))
+        nz_set_err(c, "no Kerberos ticket — run kinit and retry (%s: %s)", what, mtext);
+    else if (strstr(mtext, "expired") || strstr(gtext, "expired"))
+        nz_set_err(c, "Kerberos ticket expired — run kinit and retry (%s: %s)", what, mtext);
+    else if (strstr(mtext, "Server not found"))
+        nz_set_err(c, "Kerberos: SPN netezza/<host> is not in the KDC — the host "
+                      "must be the appliance FQDN exactly as it appears in the "
+                      "appliance's own keytab (%s: %s)", what, mtext);
+    else if (strstr(mtext, "Clock skew"))
+        nz_set_err(c, "Kerberos: clock skew between this host and the KDC is too "
+                      "great (%s: %s)", what, mtext);
+    else
+        nz_set_err(c, "Kerberos %s failed: %s / %s", what, gtext, mtext);
+    return -1;
+}
+
+/* Import the target name and take the first leg of the context. The SPN's
+ * service component is the literal "netezza" — the same constant sent in
+ * plaintext as the sendauth service name, and the sole entry in the
+ * appliance's keytab. */
+static int krb_begin(smartwire_conn *c, const char *host, krb_state *k)
+{
+    memset(k, 0, sizeof *k);
+    if (krb_load(c)) return -1;
+    char spn[512];
+    snprintf(spn, sizeof spn, "netezza@%s", host);   /* GSS host-based-service form */
+    sw_gbuf nb;
+    nb.value = spn;
+    nb.length = strlen(spn);
+    sw_goid_desc hostsvc = { (sw_om32)sizeof SW_OID_HOSTSVC, (void *)SW_OID_HOSTSVC };
+    sw_om32 maj, min;
+    maj = GSSAPI.import_name(&min, &nb, &hostsvc, &k->target);
+    if (maj & SW_GSS_ERROR_MASK) return krb_fail(c, "SPN import", maj, min);
+    return 0;
+}
+
+/*
+ * One init_sec_context leg. *out is malloc'd (caller frees) because the GSS
+ * buffer must be released back to the library before we do any socket I/O —
+ * holding library-owned memory across a blocking write is how leaks and
+ * use-after-free creep into GSS code.
+ */
+static int krb_step(smartwire_conn *c, krb_state *k,
+                    const unsigned char *in, size_t inlen,
+                    unsigned char **out, size_t *outlen, int *complete)
+{
+    sw_gbuf inbuf = { inlen, (void *)in }, outbuf = {0, NULL};
+    sw_om32 maj, min, flags = 0;
+    sw_goid_desc krb5 = { (sw_om32)sizeof SW_OID_KRB5, (void *)SW_OID_KRB5 };
+    *out = NULL; *outlen = 0;
+    maj = GSSAPI.init_sec_context(&min, NULL, &k->ctx, k->target, &krb5,
+                                  SW_GSS_MUTUAL_FLAG, 0, NULL,
+                                  inlen ? &inbuf : NULL, NULL, &outbuf,
+                                  &flags, NULL);
+    if (maj & SW_GSS_ERROR_MASK) {
+        sw_om32 ignore;
+        if (outbuf.value) GSSAPI.release_buffer(&ignore, &outbuf);
+        return krb_fail(c, "context initialisation", maj, min);
+    }
+    if (outbuf.length) {
+        *out = malloc(outbuf.length);
+        if (*out) { memcpy(*out, outbuf.value, outbuf.length); *outlen = outbuf.length; }
+    }
+    sw_om32 ignore;
+    if (outbuf.value) GSSAPI.release_buffer(&ignore, &outbuf);
+    if (outbuf.length && !*out) { nz_set_err(c, "out of memory"); return -1; }
+    *complete = (maj & SW_GSS_CONTINUE_NEEDED) ? 0 : 1;
+    return 0;
+}
+
+static void krb_end(krb_state *k)
+{
+    sw_om32 ignore;
+    if (k->ctx) GSSAPI.delete_sec_context(&ignore, &k->ctx, NULL);
+    if (k->target) GSSAPI.release_name(&ignore, &k->target);
+}
+
+/* ---- ASN.1 / GSS-token surgery for the legacy sendauth path ----------------
+ * gss_init_sec_context() can only emit a GSS-API InitialContextToken:
+ *     0x60 <BER len> 06 <oid len> <mech OID> <2-byte token id> <AP-REQ>
+ * krb5_sendauth() wants the *bare* AP-REQ with no envelope at all. We parse
+ * the BER lengths properly (definite short AND long form) instead of skipping
+ * a fixed offset: a hardcoded "byte 18 onward" happens to be right for the
+ * 9-byte krb5 mech OID with a 2-byte long-form length, and silently wrong the
+ * moment either changes. The AP-REQ tag check at the end is the tripwire that
+ * proves the parse landed where we think it did.
+ */
+
+/* Read one BER definite length, advancing *pos. Returns -1 on a truncated or
+ * indefinite-form length (neither can appear in a valid GSS token). */
+static long asn1_len(const unsigned char *b, size_t n, size_t *pos)
+{
+    if (*pos >= n) return -1;
+    unsigned first = b[(*pos)++];
+    if (!(first & 0x80)) return (long)first;
+    unsigned cnt = first & 0x7F;
+    if (cnt == 0 || cnt > 4 || *pos + cnt > n) return -1;
+    long len = 0;
+    while (cnt--) len = (len << 8) | b[(*pos)++];
+    return len;
+}
+
+/* Point *ap at the bare AP-REQ inside a GSS InitialContextToken. */
+static int krb_strip_gss(smartwire_conn *c, const unsigned char *tok, size_t n,
+                         const unsigned char **ap, size_t *aplen)
+{
+    size_t p = 1;
+    if (n < 2 || tok[0] != 0x60) {
+        nz_set_err(c, "Kerberos: GSS token starts with 0x%02x, expected 0x60 "
+                      "(InitialContextToken)", n ? tok[0] : 0);
+        return -1;
+    }
+    if (asn1_len(tok, n, &p) < 0) { nz_set_err(c, "Kerberos: bad GSS token length"); return -1; }
+    if (p >= n || tok[p] != 0x06) { nz_set_err(c, "Kerberos: GSS token has no mech OID"); return -1; }
+    p++;
+    long oidlen = asn1_len(tok, n, &p);
+    if (oidlen < 0 || p + (size_t)oidlen + 2 > n) {
+        nz_set_err(c, "Kerberos: truncated GSS token");
+        return -1;
+    }
+    p += (size_t)oidlen + 2;          /* mech OID, then the 2-byte token id */
+    if (tok[p] != 0x6e) {
+        nz_set_err(c, "Kerberos: stripped token starts with 0x%02x, not the "
+                      "AP-REQ tag 0x6e — the GSS wrapper parse is wrong", tok[p]);
+        return -1;
+    }
+    *ap = tok + p;
+    *aplen = n - p;
+    return 0;
+}
+
+/* Re-wrap the server's bare AP-REP as a GSS token so init_sec_context() —
+ * which only understands its own format — can complete mutual auth with it. */
+static unsigned char *krb_wrap_gss(const unsigned char *ap, size_t n, size_t *outlen)
+{
+    static const unsigned char tokid[2] = { 0x02, 0x00 };  /* AP-REP, RFC 1964 */
+    size_t inner = 2 + sizeof SW_OID_KRB5 + sizeof tokid + n;  /* 06 <len> OID id AP-REP */
+    unsigned char lenb[5];
+    size_t lenn;
+    if (inner < 0x80) { lenb[0] = (unsigned char)inner; lenn = 1; }
+    else if (inner <= 0xFF) { lenb[0] = 0x81; lenb[1] = (unsigned char)inner; lenn = 2; }
+    else { lenb[0] = 0x82; lenb[1] = (unsigned char)(inner >> 8); lenb[2] = (unsigned char)inner; lenn = 3; }
+    unsigned char *out = malloc(1 + lenn + inner);
+    if (!out) return NULL;
+    size_t p = 0;
+    out[p++] = 0x60;
+    memcpy(out + p, lenb, lenn); p += lenn;
+    out[p++] = 0x06;
+    out[p++] = (unsigned char)sizeof SW_OID_KRB5;
+    memcpy(out + p, SW_OID_KRB5, sizeof SW_OID_KRB5); p += sizeof SW_OID_KRB5;
+    memcpy(out + p, tokid, sizeof tokid); p += sizeof tokid;
+    memcpy(out + p, ap, n); p += n;
+    *outlen = p;
+    return out;
+}
+
+/* [int32 len][payload] where len EXCLUDES itself — the sendauth convention.
+ * See the section header: send_msg() would add 4 to every length here. */
+static int krb_write_lp(smartwire_conn *c, const void *payload, size_t n)
+{
+    unsigned char hdr[4];
+    put_i32(hdr, (uint32_t)n);
+    if (raw_write(c, hdr, 4)) return -1;
+    return raw_write(c, payload, n);
+}
+
+/* Read one [int32 len][payload] field with the same exclusive convention. */
+static unsigned char *krb_read_lp(smartwire_conn *c, int32_t *len_out)
+{
+    int32_t len;
+    if (read_i32(c, &len)) return NULL;
+    if (len < 0 || len > (1 << 20)) {
+        nz_set_err(c, "Kerberos: implausible field length %d from server", len);
+        return NULL;
+    }
+    unsigned char *buf = malloc((size_t)len + 1);
+    if (!buf) { nz_set_err(c, "out of memory"); return NULL; }
+    if (len && read_n(c, buf, (size_t)len)) { free(buf); return NULL; }
+    *len_out = len;
+    return buf;
+}
+
+/*
+ * AUTH_REQ_KRB5 (code 2) — the legacy krb5_sendauth exchange. Everything
+ * Kerberos-side is done BEFORE the first byte goes out: PROTOCOL.md is
+ * explicit that a driver must fail rather than leave a half-written token on
+ * the wire, which would desync the socket and make the server's error
+ * unreadable.
+ */
+static int krb_auth_sendauth(smartwire_conn *c, const char *host)
+{
+    krb_state k;
+    if (krb_begin(c, host, &k)) return -1;
+    unsigned char *tok = NULL;
+    size_t toklen = 0;
+    int complete = 0;
+    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete)) { krb_end(&k); return -1; }
+    const unsigned char *ap;
+    size_t aplen;
+    if (krb_strip_gss(c, tok, toklen, &ap, &aplen)) { free(tok); krb_end(&k); return -1; }
+
+    /* The two strings are two SEPARATE length-prefixed fields, not one blob,
+     * and both carry their trailing NUL inside the counted length (19 and 8) —
+     * that is literally what MIT's krb5_sendauth() puts on the wire and what
+     * NPS parses. */
+    int werr = krb_write_lp(c, "KRB5_SENDAUTH_V1.0", 19)
+            || krb_write_lp(c, "netezza", 8);
+    if (werr) { free(tok); krb_end(&k); return -1; }
+
+    /*
+     * ★ ONE ACK BYTE, and it is easy to miss. The server answers the two
+     * strings with a SINGLE byte (0 = accepted) before it will look at the
+     * AP-REQ — confirmed by probing the socket between each write against
+     * NPS 7.2. PROTOCOL.md originally documented only a 4-byte status word for
+     * this whole direction (its capture had the ack byte folded into that
+     * word); skipping this byte leaves every subsequent read one byte out of
+     * phase, which shows up as a nonsense AP-REP length and then a hang. The
+     * doc has been corrected to match these bytes.
+     */
+    int ack = read_byte(c);
+    if (ack != 0) {
+        nz_set_err(c, "Kerberos: server rejected the sendauth handshake "
+                      "(ack byte 0x%02x) — the appliance may not have Kerberos "
+                      "enabled for this database/user", ack);
+        free(tok);
+        krb_end(&k);
+        return -1;
+    }
+    werr = krb_write_lp(c, ap, aplen);
+    free(tok);
+    if (werr) { krb_end(&k); return -1; }
+
+    /* Then a status int32 (0 = the AP-REQ was accepted), then the AP-REP as a
+     * length-prefixed field. A nonzero status means the ticket was refused;
+     * report the code rather than blocking on an AP-REP that is not coming. */
+    int32_t status;
+    if (read_i32(c, &status)) { krb_end(&k); return -1; }
+    if (status != 0) {
+        nz_set_err(c, "Kerberos: appliance rejected the AP-REQ (status %d) — the "
+                      "ticket is for the wrong service principal, or the "
+                      "appliance's keytab does not match the KDC", status);
+        krb_end(&k);
+        return -1;
+    }
+    int32_t replen = 0;
+    unsigned char *aprep = krb_read_lp(c, &replen);
+    if (!aprep) { krb_end(&k); return -1; }
+    if (replen == 0 || aprep[0] != 0x6f) {
+        /* The reply must be a bare AP-REP ([APPLICATION 15]). Anything else
+         * means the framing above drifted — fail loudly here instead of
+         * feeding garbage to GSSAPI and blaming Kerberos for a wire bug. */
+        nz_set_err(c, "Kerberos: expected a bare AP-REP (tag 0x6f), got %d bytes "
+                      "starting 0x%02x", replen, replen ? aprep[0] : 0);
+        free(aprep);
+        krb_end(&k);
+        return -1;
+    }
+
+    /* Complete mutual auth against the AP-REP. By this point the server has
+     * already accepted our AP-REQ (it could not have produced an AP-REP
+     * otherwise), so a hiccup here does not make the connection unusable —
+     * warn and let the following 'R' + AUTH_REQ_OK be the verdict. Silence
+     * would be worse: a failure here can indicate a spoofed acceptor. */
+    size_t wraplen = 0;
+    unsigned char *wrapped = krb_wrap_gss(aprep, (size_t)replen, &wraplen);
+    if (wrapped) {
+        unsigned char *more = NULL;
+        size_t morelen = 0;
+        char saved[512];
+        snprintf(saved, sizeof saved, "%s", c->err);
+        if (krb_step(c, &k, wrapped, wraplen, &more, &morelen, &complete))
+            fprintf(stderr, "smartwire: warning: Kerberos AP-REP mutual-auth "
+                            "verification failed: %s\n", c->err);
+        snprintf(c->err, sizeof c->err, "%s", saved);   /* not a connection error */
+        free(more);
+        free(wrapped);
+    }
+    free(aprep);
+    krb_end(&k);
+    return 0;   /* caller reads the standard 'R' + AUTH_REQ_OK next */
+}
+
+/*
+ * AUTH_REQ_GSS (code 7) — PostgreSQL-style GSS-API exchange. Not the path
+ * smartwire takes today (announcing CLIENT_TYPE ODBC gets code 2 on NPS 7.2),
+ * implemented so a differently-configured appliance that offers 7 still works
+ * instead of dying on "unsupported auth code 7". Tokens go out in NORMAL
+ * message framing (send_msg, length includes itself); the server's reply
+ * tokens come back as [int32 len][token] with the length excluding itself,
+ * after an 'R' + AUTH_REQ_GSS_CONTINUE header.
+ */
+static int krb_auth_gss(smartwire_conn *c, const char *host)
+{
+    krb_state k;
+    if (krb_begin(c, host, &k)) return -1;
+    unsigned char *tok = NULL;
+    size_t toklen = 0;
+    int complete = 0;
+    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete)) { krb_end(&k); return -1; }
+    if (send_msg(c, tok, toklen)) { free(tok); krb_end(&k); return -1; }
+    free(tok);
+
+    for (;;) {
+        int t = read_byte(c);
+        if (t != 'R') {
+            nz_report_unexpected_frame(c, "GSS auth", 'R', t);
+            krb_end(&k);
+            return -1;
+        }
+        int32_t code;
+        if (read_i32(c, &code)) { krb_end(&k); return -1; }
+        /* Context established. The caller's post-auth loop copes with the
+         * stream resuming at 'K' rather than 'R' because this branch has
+         * already consumed the AUTH_REQ_OK header. */
+        if (code == AUTH_OK) { krb_end(&k); return 0; }
+        if (code != AUTH_GSS_CONTINUE) {
+            nz_set_err(c, "GSS auth: unexpected auth code %d (expected 8 or 0)", code);
+            krb_end(&k);
+            return -1;
+        }
+        int32_t inlen = 0;
+        unsigned char *in = krb_read_lp(c, &inlen);
+        if (!in) { krb_end(&k); return -1; }
+        unsigned char *out = NULL;
+        size_t outlen = 0;
+        int serr = krb_step(c, &k, in, (size_t)inlen, &out, &outlen, &complete);
+        free(in);
+        if (serr) { krb_end(&k); return -1; }
+        if (outlen && send_msg(c, out, outlen)) { free(out); krb_end(&k); return -1; }
+        free(out);
+    }
+}
+
+/* ---- connect -------------------------------------------------------------------- */
+
+static int send_hs(smartwire_conn *c, unsigned opcode, const void *payload, size_t n)
+{
+    unsigned char buf[512];
+    if (n + 2 > sizeof buf) { nz_set_err(c, "handshake message too long"); return -1; }
+    put_i16(buf, opcode);
+    memcpy(buf + 2, payload, n);
+    return send_msg(c, buf, n + 2);
+}
+
+/*
+ * The one real connect. `use_krb5` only says "the caller asked for Kerberos";
+ * WHICH Kerberos exchange runs is decided by the code the server offers, so a
+ * Kerberos connection to a password-configured user still fails with the
+ * server's own message rather than a client-side guess.
+ */
+/* ---- TLS verification mode (GH #3) ---------------------------------------
+ * Only compiled into a TLS-capable build: with -DSMARTWIRE_NO_TLS there is no
+ * TLS path to verify, and an unused static would break the -Wall -Wextra clean
+ * build that the zero-dependency variant is expected to keep. */
+#ifndef SMARTWIRE_NO_TLS
+
+#define TLS_VERIFY_NONE 0
+#define TLS_VERIFY_CA   1
+#define TLS_VERIFY_FULL 2
+
+/* Map the ssl_verify string to a mode, or -1 if it is not a recognised value.
+ * NULL means "not set": ssl_root_cert on its own implies "ca", because naming a
+ * certificate to trust and then not verifying against it is never intended. */
+static int tls_verify_mode(const char *ssl_verify, const char *ssl_root_cert)
+{
+    if (!ssl_verify || !*ssl_verify)
+        return ssl_root_cert ? TLS_VERIFY_CA : TLS_VERIFY_NONE;
+    if (strcmp(ssl_verify, "none") == 0) return TLS_VERIFY_NONE;
+    if (strcmp(ssl_verify, "ca")   == 0) return TLS_VERIFY_CA;
+    if (strcmp(ssl_verify, "full") == 0) return TLS_VERIFY_FULL;
+    return -1;
+}
+
+/* Emitted once per PROCESS, not per connection: a pool opening hundreds of
+ * connections must not bury the rest of the log, but the operator must still be
+ * told the channel is unauthenticated. */
+static void warn_unverified_tls_once(void)
+{
+    static int warned = 0;
+    if (warned) return;
+    warned = 1;
+    fprintf(stderr, "smartwire: WARNING - TLS is encrypting this connection but "
+            "NOT verifying the server certificate, so it is not protected "
+            "against an active man-in-the-middle. Fix: set ssl_verify=\"ca\" "
+            "and ssl_root_cert=<pem> in smartwire_opts, pinning the appliance "
+            "certificate from <data-dir>/security/server-cert.pem.\n");
+}
+
+#endif /* !SMARTWIRE_NO_TLS */
+
+static smartwire_conn *nz_connect(const char *host, int port, const char *database,
+                    const char *user, const char *password, int use_krb5,
+                    int security_level, const char *ssl_verify,
+                    const char *ssl_root_cert, const char *local_data_dir,
+                    char *errbuf, size_t errlen)
+{
+#define FAIL(...) do { \
+        snprintf(errbuf, errlen, __VA_ARGS__); \
+        if (c) { smartwire_close(c); } else if (fd >= 0) close(fd); \
+        return NULL; } while (0)
+
+    smartwire_conn *c = NULL;
+    int fd = -1;
+    if (port <= 0) port = 5480;
+#ifdef SMARTWIRE_NO_TLS
+    /* Accepted and ignored in the zero-dependency build: there is no TLS path
+     * to verify, and the server-requires-TLS case already fails explicitly
+     * below. Keeping the parameters means one signature for both variants. */
+    (void)ssl_verify;
+    (void)ssl_root_cert;
+#endif
+
+    /* resolve + connect */
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_socktype = SOCK_STREAM;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    int gerr = getaddrinfo(host, portstr, &hints, &ai);
+    if (gerr) FAIL("resolve %s: %s", host, gai_strerror(gerr));
+    fd = socket(ai->ai_family, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, ai->ai_addr, ai->ai_addrlen) < 0) {
+        freeaddrinfo(ai);
+        FAIL("connect %s:%d: %s", host, port, strerror(errno));
+    }
+    freeaddrinfo(ai);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+
+    c = calloc(1, sizeof *c);
+    if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
+    c->fd = fd;
+    c->update_count = -1;
+    if (local_data_dir) {
+        /* Own the string: the caller's opts struct is often stack memory that
+         * is gone by the time an external-table statement runs. */
+        c->local_data_dir = strdup(local_data_dir);
+        if (!c->local_data_dir) FAIL("out of memory");
+    }
+
+    /* 1. version negotiation: propose 6, walk down on 'M' + ASCII digit */
+    unsigned char v2[2];
+    int version = 6, hs_version = 0;
+    put_i16(v2, (unsigned)version);
+    if (send_hs(c, HSV2_CLIENT_BEGIN, v2, 2)) FAIL("%s", c->err);
+    for (;;) {
+        int r = read_byte(c);
+        if (r == 'N') { hs_version = version; break; }
+        if (r == 'M') {
+            version = read_byte(c) - '0';
+            put_i16(v2, (unsigned)version);
+            if (send_hs(c, HSV2_CLIENT_BEGIN, v2, 2)) FAIL("%s", c->err);
+        } else FAIL("version negotiation: byte 0x%02x", r);
+    }
+
+    /* 2. database (string payloads are NUL-terminated) */
+    if (send_hs(c, HSV2_DB, database, strlen(database) + 1)) FAIL("%s", c->err);
+    if (expect_n(c, "send_database")) FAIL("%s", c->err);
+
+    /* 3. secure session: 'S' = TLS (send SSL_CONNECT then upgrade in place);
+     * 'N' = proceed in the clear. */
+    unsigned char lvl[4];
+    put_i32(lvl, (uint32_t)security_level);
+    if (send_hs(c, HSV2_SSL_NEGOTIATE, lvl, 4)) FAIL("%s", c->err);
+    int sec = read_byte(c);
+    if (sec == 'S') {
+#ifdef SMARTWIRE_NO_TLS
+        FAIL("server requires TLS: rebuild smartwire without -DSMARTWIRE_NO_TLS");
+#else
+        unsigned char zero[4] = {0,0,0,0};
+        if (send_hs(c, HSV2_SSL_CONNECT, zero, 4)) FAIL("%s", c->err);
+        /* GH #3. Verification is OPT-IN, and the reason is compatibility rather
+         * than preference: appliances ship SELF-SIGNED certificates, so
+         * verifying by default would break every existing security_level 2/3
+         * connection the moment someone upgraded the library. Security level 0
+         * accepts the weak certs old NPS 7 racks present. */
+        int verify_mode = tls_verify_mode(ssl_verify, ssl_root_cert);
+        if (verify_mode < 0)
+            FAIL("ssl_verify must be \"none\", \"ca\" or \"full\" (got \"%s\"). "
+                 "Use \"ca\" with ssl_root_cert for a self-signed appliance; "
+                 "\"full\" additionally checks the hostname and cannot pass "
+                 "against a stock appliance certificate (CN=dashDB, no SAN).",
+                 ssl_verify);
+        c->ssl_ctx = SSL_CTX_new(TLS_client_method());
+        if (!c->ssl_ctx) FAIL("SSL_CTX_new failed");
+        /* Talk to appliances as they actually are, not as a modern default
+         * assumes. Measured live: one 7.2 rack offers a protocol version that
+         * OpenSSL 3 declines outright ("unsupported protocol") before any
+         * certificate is even considered, so the connection failed at
+         * securityLevel 2/3 and the caller's only remaining option was
+         * PLAINTEXT. Refusing legacy TLS here does not produce a more secure
+         * connection, it produces an unencrypted one.
+         *
+         * security level 0 permits the small RSA/DH parameters and MD5/SHA-1
+         * signatures these racks use; the explicit minimum version re-enables
+         * the older protocol versions that OpenSSL 3 and distribution crypto
+         * policies disable by default. Both are deliberate compatibility
+         * choices, and neither weakens VERIFICATION: ssl_verify still decides
+         * whether the certificate is checked. What they buy is that the
+         * encrypted path is available at all on every generation. */
+        SSL_CTX_set_security_level(c->ssl_ctx, 0);
+        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_VERSION);
+        /* @SECLEVEL=0 in the cipher string is also required: on distributions
+         * whose default cipher list has the level baked in, set_security_level()
+         * alone leaves no acceptable ciphersuite for these servers. */
+        SSL_CTX_set_cipher_list(c->ssl_ctx, "ALL:@SECLEVEL=0");
+        if (verify_mode == TLS_VERIFY_NONE) {
+            SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
+            warn_unverified_tls_once();
+        } else {
+            SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_PEER, NULL);
+            if (ssl_root_cert) {
+                /* Pin the appliance's own certificate (or its CA). The system
+                 * trust store will never contain a self-signed appliance cert,
+                 * so this is the workable path -- and pinning the leaf defeats
+                 * an active MITM regardless of the hostname check. */
+                if (SSL_CTX_load_verify_locations(c->ssl_ctx, ssl_root_cert, NULL) != 1)
+                    FAIL("ssl_root_cert=\"%s\" could not be loaded as a PEM "
+                         "certificate (check the path is readable and the file "
+                         "holds a PEM-encoded X.509 certificate)", ssl_root_cert);
+                /* Treat whatever was pinned as a trust ANCHOR in its own right.
+                 * Without this, pinning only works if the pinned certificate is
+                 * self-signed -- and appliance certificates are not: measured
+                 * live, the leaf is CN=PSPL ISSUED BY CN=NTZA, and the
+                 * appliance sends the leaf alone with no intermediate. Default
+                 * OpenSSL chain building then walks up looking for CN=NTZA,
+                 * cannot find it, and fails with "unable to get local issuer
+                 * certificate" even though the exact certificate the appliance
+                 * presented is sitting in the trust store. PARTIAL_CHAIN stops
+                 * the walk at any trusted certificate, which is what pinning
+                 * means and what the JDBC driver gets implicitly from adding
+                 * the certificate to a KeyStore as a trust entry. It also keeps
+                 * the option working for a site that pins a real CA instead. */
+                X509_VERIFY_PARAM *cp = SSL_CTX_get0_param(c->ssl_ctx);
+                X509_VERIFY_PARAM_set_flags(cp, X509_V_FLAG_PARTIAL_CHAIN);
+            } else if (SSL_CTX_set_default_verify_paths(c->ssl_ctx) != 1) {
+                FAIL("ssl_verify=\"%s\" was requested with no ssl_root_cert and "
+                     "the system trust store could not be loaded", ssl_verify);
+            }
+        }
+        c->ssl = SSL_new(c->ssl_ctx);
+        if (!c->ssl) FAIL("SSL_new failed");
+        SSL_set_tlsext_host_name(c->ssl, host);          /* SNI, harmless */
+        if (verify_mode == TLS_VERIFY_FULL) {
+            /* Chain validation alone still accepts a certificate issued for a
+             * DIFFERENT host, so "full" adds the name check. Not the default:
+             * a stock appliance certificate can never satisfy it. */
+            X509_VERIFY_PARAM *vp = SSL_get0_param(c->ssl);
+            X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            /* An IP address must be checked against the certificate's iPAddress
+             * SAN, which is a DIFFERENT call: set1_host() only ever compares DNS
+             * names, so dialling by IP against a certificate that legitimately
+             * carries "IP Address:x.x.x.x" was refused as a hostname mismatch.
+             * Found live once an appliance had a certificate with real SANs --
+             * the previous code could not be caught by any appliance whose
+             * certificate had no SAN at all. */
+            int is_ip = X509_VERIFY_PARAM_set1_ip_asc(vp, host) == 1;
+            if (!is_ip && X509_VERIFY_PARAM_set1_host(vp, host, 0) != 1)
+                FAIL("could not set the expected certificate hostname \"%s\"", host);
+        }
+        SSL_set_fd(c->ssl, fd);
+        if (SSL_connect(c->ssl) != 1) {
+            if (verify_mode != TLS_VERIFY_NONE) {
+                long vr = SSL_get_verify_result(c->ssl);
+                /* The bare OpenSSL reason ("self signed certificate") sends
+                 * people hunting the wrong thing on an appliance. */
+                FAIL("TLS certificate verification failed for %s "
+                     "(ssl_verify=\"%s\"): %s. Appliances ship SELF-SIGNED "
+                     "certificates that no system trust store contains -- pass "
+                     "ssl_root_cert pointing at the appliance certificate "
+                     "(copy it from <data-dir>/security/server-cert.pem). If "
+                     "this reports a hostname mismatch, note that stock "
+                     "appliance certificates use CN=dashDB with no "
+                     "subjectAltName, so ssl_verify=\"full\" cannot pass "
+                     "against one: use \"ca\" with the certificate pinned, "
+                     "which still defeats an active man-in-the-middle.",
+                     host, ssl_verify ? ssl_verify : "none",
+                     X509_verify_cert_error_string(vr));
+            }
+            /* Never report just "handshake failed": OpenSSL already knows WHY,
+             * and throwing that away is what turns a five-minute fix into an
+             * afternoon. The queue carries the real reason (protocol version,
+             * cipher/DH strength, alert from the server, ...). */
+            {
+                unsigned long ec = ERR_peek_last_error();
+                char ebuf[256] = "";
+                if (ec) ERR_error_string_n(ec, ebuf, sizeof ebuf);
+                FAIL("TLS handshake failed with %s%s%s. Old appliances offer "
+                     "legacy protocol versions and weak DH/RSA parameters that "
+                     "modern OpenSSL declines by default; if this reports an "
+                     "unsupported protocol or a key/DH size, the client policy "
+                     "is refusing the server rather than the server refusing us.",
+                     host, ec ? ": " : "", ebuf);
+            }
+        }
+#endif
+    } else if (sec != 'N') {
+        FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
+    }
+
+    /* 4. HSV2 handshake */
+    if (send_hs(c, HSV2_USER, user, strlen(user) + 1)) FAIL("%s", c->err);
+    if (expect_n(c, "USER")) FAIL("%s", c->err);
+    unsigned char proto[4];
+    put_i16(proto, 3); put_i16(proto + 2, 5);
+    if (send_hs(c, HSV2_PROTOCOL, proto, 4)) FAIL("%s", c->err);
+    if (expect_n(c, "PROTOCOL")) FAIL("%s", c->err);
+    unsigned char pid[4];
+    put_i32(pid, (uint32_t)getpid());
+    if (send_hs(c, HSV2_REMOTE_PID, pid, 4)) FAIL("%s", c->err);
+    if (expect_n(c, "REMOTE_PID")) FAIL("%s", c->err);
+    unsigned char ct[2];
+    put_i16(ct, CLIENT_TYPE_ODBC);
+    if (send_hs(c, HSV2_CLIENT_TYPE, ct, 2)) FAIL("%s", c->err);
+    if (expect_n(c, "CLIENT_TYPE")) FAIL("%s", c->err);
+    if (hs_version == CP_VERSION_5) {
+        unsigned char v[2];
+        put_i16(v, 1);
+        if (send_hs(c, HSV2_64BIT_VARLENA, v, 2)) FAIL("%s", c->err);
+        if (expect_n(c, "64BIT_VARLENA")) FAIL("%s", c->err);
+    }
+    if (send_hs(c, HSV2_CLIENT_DONE, "", 1)) FAIL("%s", c->err);  /* no ack */
+
+    /* 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+     * base64 with trailing '=' stripped. */
+    int t = read_byte(c);
+    if (t == 'N') t = read_byte(c);
+    if (t != 'R') { nz_report_unexpected_frame(c, "auth", 'R', t); FAIL("%s", c->err); }
+    int32_t code;
+    if (read_i32(c, &code)) FAIL("%s", c->err);
+    /* A Kerberos-mapped user is offered code 2 or 7 (which one depends on the
+     * announced CLIENT_TYPE — see the AUTH_* enum). Refuse to continue if the
+     * caller did not ask for Kerberos: silently doing a GSSAPI exchange for a
+     * smartwire_connect() caller who passed a password would hide the fact
+     * that the password was never used. */
+    if (code == AUTH_KRB5 || code == AUTH_GSS) {
+        if (!use_krb5)
+            FAIL("server requires Kerberos authentication for user '%s' (auth code "
+                 "%d) — use smartwire_connect_kerberos() instead of a password", user, code);
+        int kerr = code == AUTH_KRB5 ? krb_auth_sendauth(c, host)
+                                     : krb_auth_gss(c, host);
+        if (kerr) FAIL("%s", c->err);
+    } else if (use_krb5 && code != AUTH_OK) {
+        /* Asked for Kerberos, offered a password code: there is no ticket-based
+         * path here at all, so say so instead of prompting for a password we
+         * were never given. */
+        FAIL("Kerberos requested but the server offered password auth code %d for "
+             "user '%s' — this user is not Kerberos-mapped on this appliance", code, user);
+    } else if (code == AUTH_PASSWORD) {
+        if (send_msg(c, password, strlen(password) + 1)) FAIL("%s", c->err);
+    } else if (code == AUTH_MD5 || code == AUTH_SHA256) {
+        unsigned char salt[2], digest[32];
+        if (read_n(c, salt, 2)) FAIL("%s", c->err);
+        size_t plen = strlen(password);
+        unsigned char *input = malloc(plen + 2);
+        memcpy(input, salt, 2);
+        memcpy(input + 2, password, plen);
+        size_t dlen = code == AUTH_MD5 ? 16 : 32;
+        if (code == AUTH_MD5) nz_md5(input, plen + 2, digest);
+        else nz_sha256(input, plen + 2, digest);
+        free(input);
+        char b64[64];
+        nz_b64(digest, dlen, b64);
+        char *eq = strchr(b64, '=');
+        if (eq) *eq = 0;                               /* strip '=' padding */
+        if (send_msg(c, b64, strlen(b64) + 1)) FAIL("%s", c->err);
+    } else if (code != AUTH_OK) {
+        FAIL("unsupported auth code %d", code);
+    }
+    /* consume the auth response stream up to ReadyForQuery */
+    for (;;) {
+        int r = read_byte(c);
+        if (r < 0) FAIL("%s", c->err);
+        unsigned char skip[8];
+        if (r != 'R' && r != 'N' && r != 'E' && read_n(c, skip, 8)) FAIL("%s", c->err);
+        if (r == 'R') { if (read_n(c, skip, 4)) FAIL("%s", c->err); }
+        else if (r == 'K') { if (read_n(c, skip, 8)) FAIL("%s", c->err); }
+        else if (r == 'Z') break;
+        else if (r == 'E') {
+            char e[256] = {0};
+            /* The ssl and ssl_ctx fields (lines 76-79) are only defined when
+             * SMARTWIRE_NO_TLS is false, so c->ssl cannot appear in ANY branch of
+             * this code when that flag is set. The Windows package is built
+             * with -DSMARTWIRE_NO_TLS, so the entire ternary must be moved inside
+             * the conditional to avoid a compile error when ssl doesn't exist
+             * in the struct. */
+#ifndef SMARTWIRE_NO_TLS
+            ssize_t n = c->ssl ?
+                SSL_read(c->ssl, e, sizeof e - 1) :
+                read(c->fd, e, sizeof e - 1);
+#else
+            ssize_t n = read(c->fd, e, sizeof e - 1);
+#endif
+            (void)n;
+            e[strcspn(e, "\r\n")] = 0;
+            FAIL("authentication failed: %s", e);
+        }
+    }
+
+    /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+     * keep the stored encoding) + ISO dates. */
+    smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
+    smartwire_result *r2 = smartwire_query(c, "set DateStyle to 'ISO'");
+    if (!r1 || !r2) {
+        if (r1) smartwire_result_free(r1);
+        if (r2) smartwire_result_free(r2);
+        FAIL("session bootstrap failed: %s", c->err);
+    }
+    smartwire_result_free(r1);
+    smartwire_result_free(r2);
+    return c;
+#undef FAIL
+}
+
+smartwire_conn *smartwire_connect(const char *host, int port, const char *database,
+                    const char *user, const char *password,
+                    int security_level, char *errbuf, size_t errlen)
+{
+    /* Password auth stays the default and the zero-configuration path: nothing
+     * Kerberos-related is loaded or attempted for this entry point. */
+    return nz_connect(host, port, database, user, password, 0,
+                      security_level, NULL, NULL, NULL, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
+                    char *errbuf, size_t errlen)
+{
+    if (!o) {
+        snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        return NULL;
+    }
+    /* kerberos = 1 ignores password by contract, so pass NULL rather than
+     * whatever happened to be in the struct. */
+    return nz_connect(o->host, o->port, o->database, o->user,
+                      o->kerberos ? NULL : o->password, o->kerberos,
+                      o->security_level, o->ssl_verify, o->ssl_root_cert,
+                      o->local_data_dir, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
+                    const char *user, int security_level, char *errbuf, size_t errlen)
+{
+    /* host doubles as the SPN's host component (netezza/<host>@<REALM>), so it
+     * must be the appliance FQDN as it appears in the appliance's own keytab —
+     * an IP address or short name yields "Server not found in Kerberos
+     * database" from the KDC, which krb_fail explains. */
+    return nz_connect(host, port, database, user, NULL, 1,
+                      security_level, NULL, NULL, NULL, errbuf, errlen);
+}
+
+void smartwire_close(smartwire_conn *c)
+{
+    if (!c) return;
+#ifndef SMARTWIRE_NO_TLS
+    if (c->ssl) SSL_free(c->ssl);
+    if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);
+#endif
+    if (c->fd >= 0) close(c->fd);
+    dbos_free(&c->dbos);
+    free(c->local_data_dir);
+    free(c);
+}
+
+char *smartwire_tls_peer_cert_pem(smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    if (!c || !c->ssl) return NULL;            /* not a TLS session */
+    X509 *cert = SSL_get1_peer_certificate(c->ssl);
+    if (!cert) return NULL;
+    char *out = NULL;
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio && PEM_write_bio_X509(bio, cert)) {
+        char *data = NULL;
+        long n = BIO_get_mem_data(bio, &data);
+        if (n > 0 && (out = malloc((size_t)n + 1))) {
+            memcpy(out, data, (size_t)n);
+            out[n] = 0;
+        }
+    }
+    if (bio) BIO_free(bio);
+    X509_free(cert);
+    return out;
+#endif
+}
+
+void smartwire_free_string(char *s) { free(s); }
+
+/* See smartwire.h — deliberately a function, not a macro, so it survives into
+ * the built library and can be probed after installation. */
+const char *smartwire_libversion(void) { return SMARTWIRE_VERSION; }

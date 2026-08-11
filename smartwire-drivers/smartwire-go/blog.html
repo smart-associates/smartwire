@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Meets Netezza&reg;: Four Defects in the Open-Source Driver, Fixed | Smart Associates</title>
+<meta name="description" content="IBM&#x27;s open-source Go driver for Netezza had unescaped parameters, failed on NPS 7, corrupted characters and panicked in containers. Smart Associates fixed it all, external tables included.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 780px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.compare { width: 100%; border-collapse: collapse; margin: 24px 0; font-size: 15px; }
+.compare th { background: var(--dark-blue); color: #fff; text-align: left; padding: 12px 16px; font-weight: 600; }
+.compare td { border: 1px solid var(--rule); padding: 12px 16px; vertical-align: top; line-height: 1.6; }
+.compare tr:nth-child(even) td { background: var(--light-bg); }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Go</span>
+    <h1>Go Meets Netezza: Four Defects in the Open-Source Driver, Fixed</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>6 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Go has quietly become the language of data infrastructure: Kubernetes operators, ETL services, CLI tools, the plumbing that moves data around a modern estate. So when a team wants one of those to talk to IBM&reg; Netezza, they reach for <code>nzgo</code>, IBM&#x27;s open-source Go driver, wire it into Go's standard <code>database/sql</code>, and expect it to just work.</p>
+
+      <p>It mostly doesn't. We put the driver through the same engineering pass we recently gave the Python driver and the SQLAlchemy dialect, tested it live against both classic NPS 7.x racks and current NPS 11 systems, and found a stack of defects ranging from annoying to genuinely dangerous. We've fixed them all in an enhanced build.</p>
+
+      <h2>The one that should worry you: SQL injection</h2>
+      <p>The driver's parameter handling - the <code>?</code> placeholders every Go developer uses with <code>db.Query</code> - substituted values into SQL with no escaping whatsoever. A name as ordinary as <code>O'Brien</code> produced broken SQL. More seriously, any value containing a quote could break out of its string literal: a textbook SQL-injection vector, in the exact code path applications rely on to be safe. <code>nil</code>, booleans and timestamps errored out entirely.</p>
+      <p>Our build escapes parameters correctly (quotes doubled, verified against hostile inputs) and handles the full range of Go types. If you have any Go code passing user input to Netezza through this driver, this fix alone is the reason to switch.</p>
+
+      <h2>Parameterised queries simply didn't work on NPS 7</h2>
+      <p>On classic NPS 7.x appliances - still a large part of the installed base - every parameterised query failed outright with a cryptic error about ANALYZE and prepared statements. The driver was asking the server to describe the query in a way NPS 7 refuses from a Go client. We detect the appliance generation once at connect and take the right path for each; parameterised queries now work everywhere.</p>
+
+      <h2>Character corruption, quietly</h2>
+      <p>Netezza stores CHAR and VARCHAR in LATIN9, and the driver handed those bytes to Go as-is, so <code>&euro;</code>, <code>&Scaron;</code>, <code>&zcaron;</code> and accented European text came back as garbage - the same class of bug we found in the Python driver, because the appliance behaves identically regardless of language. Fixed: a full multilingual round-trip (Cyrillic, Arabic, Hebrew, Chinese, Japanese, Korean, Danish, emoji) now comes back byte-exact.</p>
+
+      <h2>The one that bites you on Kubernetes</h2>
+      <p>The driver looked up the OS user at connect time and dereferenced the result without checking for failure. In a container running under an arbitrary UID with no passwd entry - the normal case on OpenShift and scratch images - that lookup returns nothing and the driver <strong>panics on every single connection</strong>. For anyone deploying Go services in modern container platforms, the driver was a non-starter. Now guarded.</p>
+
+      <h2>The hard one we didn't give up on: external tables on NPS 7</h2>
+      <p>External tables are Netezza's high-speed bulk load/unload mechanism, and they're exactly what a Go ETL service wants. On NPS 7 they appeared completely broken - the appliance rejected the Go client's request outright.</p>
+      <p>Our first pass concluded it couldn't be fixed cleanly. We were wrong, and we went back and proved it properly against the appliance. The truth: NPS 7's SQL parser doesn't recognise the literal the Go driver sends to name itself, but the appliance is perfectly willing to serve the standard external-table data stream - which the driver already knows how to read - once you name the client with a literal it does recognise. The driver now detects the appliance generation and adapts automatically. Unload and reload work on both NPS 7 and NPS 11, international data intact. (The earlier "0 bytes" result that fooled us turned out to be an empty source table - NPS 7 doesn't support the multi-row <code>VALUES</code> syntax our first test used. A good reminder that a failing test and a failing feature are not the same thing.)</p>
+
+      <h2>nzgo or the ODBC driver?</h2>
+      <p>The honest comparison. IBM ships an ODBC driver that works well, and there's a place for it: if you already run the IBM ODBC stack, or need features beyond straight <code>database/sql</code>, use it. But it means installing and configuring native ODBC client libraries at the OS level on every machine and in every container image - a real burden for Go's single-static-binary deployment model. The enhanced <code>nzgo</code> is pure Go: <code>go get</code>, one import, no OS-level driver, a binary you can drop into a scratch container. For the world where Go actually lives, that difference is the whole point.</p>
+
+      <blockquote><p>A failing test and a failing feature are not the same thing. It's worth the extra hour to tell them apart.</p></blockquote>
+
+      <h2>Where you get it</h2>
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. If your team tried <code>nzgo</code> against Netezza and hit the injection bug, the NPS 7 wall, or a container panic and moved on - it's worth another look. The wall is gone. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+        </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

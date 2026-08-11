@@ -1,0 +1,274 @@
+//! TLS upgrade via the system OpenSSL (`tls` cargo feature).
+//!
+//! Rust's standard library has no TLS, and this crate is deliberately
+//! dependency-free (crates.io may be unreachable in the customer
+//! environments we ship to), so the `tls` feature binds the handful of
+//! libssl functions we need directly. Every EL/Debian-family host — and the
+//! Netezza world runs on them — ships libssl.so.3.
+//!
+//! Verification policy (GH #3): certificate verification is available via
+//! `ConnectOpts::ssl_verify` / `ssl_root_cert` and is **off by default**. That
+//! default is compatibility, not preference — appliances ship certificates no
+//! trust store contains (and which are, in the field, long expired), so
+//! verifying by default would break every working securityLevel 2/3 connection
+//! the moment someone upgraded the crate. Unverified TLS gives confidentiality
+//! against a passive observer but NO protection against an active
+//! man-in-the-middle, so it warns once per process.
+//!
+//! OpenSSL's security level is dropped to 0 regardless, because classic NPS 7
+//! racks present certificates (small keys, MD5/SHA-1) that modern defaults
+//! reject outright. That governs PARAMETER STRENGTH, not whether the
+//! certificate is checked — the same distinction our JDBC driver draws with
+//! X509ExtendedTrustManager.
+
+use std::io::{Read, Write};
+use std::os::raw::{c_int, c_long, c_ulong, c_void};
+
+use crate::conn::{Error, Result};
+
+// ---- minimal libssl FFI surface --------------------------------------------
+
+#[allow(non_camel_case_types)]
+type SSL_CTX = c_void;
+#[allow(non_camel_case_types)]
+type SSL = c_void;
+#[allow(non_camel_case_types)]
+type SSL_METHOD = c_void;
+
+#[link(name = "ssl")]
+#[link(name = "crypto")]
+extern "C" {
+    fn TLS_client_method() -> *const SSL_METHOD;
+    fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
+    fn SSL_CTX_free(ctx: *mut SSL_CTX);
+    fn SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, cb: *const c_void);
+    fn SSL_CTX_set_security_level(ctx: *mut SSL_CTX, level: c_int);
+    fn SSL_new(ctx: *mut SSL_CTX) -> *mut SSL;
+    fn SSL_free(ssl: *mut SSL);
+    fn SSL_set_fd(ssl: *mut SSL, fd: c_int) -> c_int;
+    fn SSL_connect(ssl: *mut SSL) -> c_int;
+    fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
+    fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
+    fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
+    fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+    // --- certificate verification (GH #3) ---------------------------------
+    fn SSL_CTX_load_verify_locations(ctx: *mut SSL_CTX, file: *const i8, path: *const i8) -> c_int;
+    fn SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int;
+    fn SSL_CTX_get0_param(ctx: *mut SSL_CTX) -> *mut c_void;
+    fn X509_VERIFY_PARAM_set_flags(param: *mut c_void, flags: c_ulong) -> c_int;
+    fn X509_VERIFY_PARAM_set1_host(param: *mut c_void, name: *const i8, len: usize) -> c_int;
+    fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut c_void, ip: *const i8) -> c_int;
+    fn SSL_get_verify_result(ssl: *mut SSL) -> c_long;
+    fn X509_verify_cert_error_string(n: c_long) -> *const i8;
+}
+
+const SSL_VERIFY_NONE: c_int = 0;
+const SSL_VERIFY_PEER: c_int = 1;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55; // SSL_set_tlsext_host_name macro
+/// Treat any certificate in the trust store as a trust ANCHOR, not just a
+/// self-signed root. Required for pinning: appliance certificates are not
+/// necessarily self-signed (one measured is a leaf CN=PSPL issued by CN=NTZA,
+/// sent with no intermediate), so without this OpenSSL hunts for an issuer it
+/// will never find and pinning the certificate the appliance actually presented
+/// fails with "unable to get local issuer certificate".
+const X509_V_FLAG_PARTIAL_CHAIN: c_ulong = 0x80000;
+
+/// How much of the certificate to check (GH #3).
+///
+/// Three-way rather than a boolean because a stock appliance certificate cannot
+/// satisfy hostname checking, so a boolean would offer a "secure" mode that is
+/// impossible to use — which pushes people back to no verification at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SslVerify {
+    /// Encrypt, do not verify. The default, for compatibility: appliances ship
+    /// certificates no trust store contains, so verifying by default would
+    /// break every working securityLevel 2/3 connection on upgrade.
+    None,
+    /// Validate the chain against `ssl_root_cert` (or the system trust store).
+    Ca,
+    /// `Ca` plus hostname/IP checking.
+    Full,
+}
+
+impl SslVerify {
+    /// Parse `"none" | "ca" | "full"`; an unrecognised value is an error rather
+    /// than silently treated as off.
+    pub fn parse(s: &str) -> Result<SslVerify> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(SslVerify::None),
+            "ca" => Ok(SslVerify::Ca),
+            "full" => Ok(SslVerify::Full),
+            other => Err(Error(format!(
+                "ssl_verify must be none, ca or full (got {other:?}). Use ca with \
+                 ssl_root_cert for a self-signed appliance certificate; full also \
+                 checks the hostname and cannot pass against a stock appliance \
+                 certificate."))),
+        }
+    }
+}
+
+/// Emitted once per PROCESS: a pool opening hundreds of connections must not
+/// bury the log, but the operator must still be told the channel is
+/// unauthenticated.
+static TLS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn warn_unverified_tls_once() {
+    if !TLS_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "smartwire: WARNING - TLS is encrypting this connection but NOT verifying \
+             the server certificate, so it is not protected against an active \
+             man-in-the-middle. Fix: ssl_verify=\"ca\" with ssl_root_cert=<pem>, \
+             pinning the appliance certificate from <data-dir>/security/server-cert.pem.");
+    }
+}
+
+/// An established TLS session over an existing TCP socket. Owns both the
+/// OpenSSL handles and the original stream (so the fd stays open for the
+/// session's lifetime) and implements Read/Write for the protocol layer.
+pub struct SslStream {
+    ctx: *mut SSL_CTX,
+    ssl: *mut SSL,
+    /// Keeps the underlying TcpStream (and its fd) alive.
+    _keep: Box<dyn ReadWriteAny>,
+}
+
+/// Object-safe Read+Write bound so the stream box can be held generically.
+pub trait ReadWriteAny: Read + Write {}
+impl<T: Read + Write> ReadWriteAny for T {}
+
+// The raw pointers are used from one thread at a time (the Connection is
+// !Sync by design of the protocol — one in-flight statement per connection).
+unsafe impl Send for SslStream {}
+
+impl SslStream {
+    /// Perform the TLS client handshake on `fd`, verifying the certificate as
+    /// `verify` requires (GH #3).
+    pub fn connect_verified(fd: c_int, host: &str, keep: Box<dyn ReadWriteAny>,
+                            verify: &SslVerify, root_cert: Option<&str>)
+                            -> Result<SslStream> {
+        unsafe {
+            let ctx = SSL_CTX_new(TLS_client_method());
+            if ctx.is_null() { return Err(Error("SSL_CTX_new failed".into())); }
+            // Accept the weak self-signed certs old NPS 7 appliances present.
+            // This governs PARAMETER STRENGTH, not whether we verify; ssl_verify
+            // below is what decides that.
+            SSL_CTX_set_security_level(ctx, 0);
+            // Naming a certificate to trust and then not verifying against it is
+            // never intended, so a root cert on its own implies Ca.
+            let effective = match (verify, root_cert) {
+                (SslVerify::None, Some(_)) => SslVerify::Ca,
+                (v, _) => v.clone(),
+            };
+            if effective == SslVerify::None {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, std::ptr::null());
+                warn_unverified_tls_once();
+            } else {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, std::ptr::null());
+                match root_cert {
+                    Some(path) => {
+                        let cpath = std::ffi::CString::new(path)
+                            .map_err(|_| Error("ssl_root_cert path contains a NUL byte".into()))?;
+                        if SSL_CTX_load_verify_locations(ctx, cpath.as_ptr(), std::ptr::null()) != 1 {
+                            SSL_CTX_free(ctx);
+                            return Err(Error(format!(
+                                "ssl_root_cert={path:?} could not be loaded as a PEM \
+                                 certificate (check the path is readable and holds a \
+                                 PEM-encoded X.509 certificate)")));
+                        }
+                        // Pinned certificate becomes a trust anchor in its own right.
+                        let p = SSL_CTX_get0_param(ctx);
+                        if !p.is_null() {
+                            X509_VERIFY_PARAM_set_flags(p, X509_V_FLAG_PARTIAL_CHAIN);
+                        }
+                    }
+                    None => {
+                        if SSL_CTX_set_default_verify_paths(ctx) != 1 {
+                            SSL_CTX_free(ctx);
+                            return Err(Error(
+                                "ssl_verify was requested with no ssl_root_cert and the \
+                                 system trust store could not be loaded".into()));
+                        }
+                    }
+                }
+                if effective == SslVerify::Full {
+                    let p = SSL_CTX_get0_param(ctx);
+                    if !p.is_null() {
+                        if let Ok(chost) = std::ffi::CString::new(host) {
+                            // An IP must be matched against the iPAddress SAN, a
+                            // DIFFERENT call: set1_host only ever compares DNS
+                            // names, so dialling by IP against a certificate that
+                            // legitimately carries IP:x.x.x.x would be refused as
+                            // a hostname mismatch.
+                            if X509_VERIFY_PARAM_set1_ip_asc(p, chost.as_ptr()) != 1 {
+                                X509_VERIFY_PARAM_set1_host(p, chost.as_ptr(), 0);
+                            }
+                        }
+                    }
+                }
+            }
+            let ssl = SSL_new(ctx);
+            if ssl.is_null() { SSL_CTX_free(ctx); return Err(Error("SSL_new failed".into())); }
+            // SNI is harmless and helps any middlebox; ignore failure.
+            if let Ok(chost) = std::ffi::CString::new(host) {
+                SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, chost.as_ptr() as *mut c_void);
+            }
+            if SSL_set_fd(ssl, fd) != 1 {
+                SSL_free(ssl); SSL_CTX_free(ctx);
+                return Err(Error("SSL_set_fd failed".into()));
+            }
+            let rc = SSL_connect(ssl);
+            if rc != 1 {
+                let code = SSL_get_error(ssl, rc);
+                // Report the VERIFICATION reason when we asked to verify: the bare
+                // SSL_get_error code sends people hunting the wrong thing.
+                let detail = if effective != SslVerify::None {
+                    let vr = SSL_get_verify_result(ssl);
+                    let s = X509_verify_cert_error_string(vr);
+                    let reason = if s.is_null() { String::new() }
+                                 else { std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned() };
+                    format!(
+                        "TLS certificate verification failed for {host}: {reason}. \
+                         Appliances ship certificates that no system trust store contains \
+                         — pass ssl_root_cert pointing at the appliance certificate (copy \
+                         it from <data-dir>/security/server-cert.pem). A stock appliance \
+                         certificate has no subjectAltName and is long expired, so neither \
+                         ca nor full can pass against one until it is rotated.")
+                } else {
+                    format!("TLS handshake failed (SSL_get_error {code})")
+                };
+                SSL_free(ssl); SSL_CTX_free(ctx);
+                return Err(Error(detail));
+            }
+            Ok(SslStream { ctx, ssl, _keep: keep })
+        }
+    }
+}
+
+impl Read for SslStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = unsafe { SSL_read(self.ssl, buf.as_mut_ptr() as *mut c_void, buf.len() as c_int) };
+        if n < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "SSL_read failed"));
+        }
+        Ok(n as usize)
+    }
+}
+impl Write for SslStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = unsafe { SSL_write(self.ssl, buf.as_ptr() as *const c_void, buf.len() as c_int) };
+        if n <= 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "SSL_write failed"));
+        }
+        Ok(n as usize)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) } // SSL_write does not buffer
+}
+
+impl Drop for SslStream {
+    fn drop(&mut self) {
+        unsafe {
+            SSL_free(self.ssl);
+            SSL_CTX_free(self.ctx);
+        }
+    }
+}

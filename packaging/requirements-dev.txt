@@ -1,0 +1,9 @@
+# Dependencies for running packaging/tests/ and packaging/build.py --render-only.
+# Deliberately NOT pinned to exact patch versions -- these are widely-used,
+# stable libraries and the test suite (123 tests) is itself the check that a
+# newer minor version hasn't broken anything, which is more useful here than
+# a version pin that goes stale silently.
+Jinja2>=3.1
+PyYAML>=6.0
+pytest>=8.0
+defusedxml>=0.7

@@ -1,0 +1,128 @@
+SmartWire Rust driver (smartwire_rs) — Kerberos authentication proof transcript
+(sanitised: realm -> SMART.LAB, principal -> TEST, appliance FQDN ->
+ nzhost.smart.lab, appliance addresses -> <appliance-ip> (NPS 7.2.1.11) and
+ <appliance-ip-2> (NPS 11.2.1.10); password never shown, typed or committed)
+
+Ported idiomatically from the live-proven C driver (smartwire-c/src/smartwire.c,
+commit e738c63) — not a transliteration: the GSSAPI dlopen surface lives in a
+new src/kerberos.rs module (OnceLock-cached handle, safe Rust wrappers around
+the unsafe FFI calls, `?`-based error propagation), and the sendauth wire
+exchange is two new methods on `Connection` (krb_auth_sendauth / krb_auth_gss)
+reusing the connection's existing read/write primitives instead of a parallel
+C-style byte-twiddling layer.
+
+=== 0. Build: clean, and NO new build-time dependency ===
+$ cargo build
+   Compiling smartwire v0.1.0 (.../smartwire-rust)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.68s
+
+$ cargo build --release --features tls
+    Finished `release` profile [optimized] target(s) in 0.80s
+  ^ Cargo.toml [dependencies] section is still EMPTY — no gssapi/libgssapi-sys/
+    cross-krb5 crate was added. src/kerberos.rs dlopen()s libgssapi_krb5.so.2
+    (falling back to .so, then Heimdal's libgssapi.so.3) at runtime, the first
+    time a caller actually sets ConnectOpts.kerberos = true; dlopen/dlsym/dlerror
+    are declared `extern "C"` with no #[link(...)] attribute because they live in
+    libc itself on every target this driver ships to. A host with no Kerberos
+    runtime at all still builds and links this crate; it only fails, with a
+    clear message, on an actual Kerberos connection attempt.
+
+=== 1. cargo test — green ===
+$ cargo test
+running 10 tests
+test conn::tests::decimal_formatting ... ok
+test conn::tests::julian_roundtrip ... ok
+test conn::tests::literal_escaping ... ok
+test hash::tests::base64_vectors ... ok
+test hash::tests::md5_vectors ... ok
+test hash::tests::sha256_vectors ... ok
+test kerberos::tests::strip_gss_wrapper_roundtrips_wrap ... ok
+test kerberos::tests::strip_gss_wrapper_rejects_bad_tag ... ok
+test kerberos::tests::wrap_gss_aprep_starts_with_gss_tag ... ok
+test latin9::tests::latin9_specials_roundtrip ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+   Doc-tests smartwire_rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+=== 2. Kerberos E2E, NPS 7.2.1.11: SELECT CURRENT_USER, no password ===
+Ambient ticket cache (NZ kit shadows the system krb5 — run kinit/klist with
+LD_LIBRARY_PATH unset, or `undefined symbol: krb5int_labeled_open` results):
+
+$ env -u LD_LIBRARY_PATH klist
+Ticket cache: FILE:/tmp/krb5cc_smartwire
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/29/26 07:41:29  07/29/26 17:41:29  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/05/26 07:41:28
+07/29/26 07:43:31  07/29/26 17:41:29  netezza/nzhost.smart.lab@SMART.LAB
+	renew until 08/05/26 07:41:28
+  ^ a service ticket for the target SPN was already cached from a prior probe;
+    the identity run below still drives a fresh gss_init_sec_context() leg.
+
+$ export KRB5CCNAME=FILE:/tmp/krb5cc_smartwire
+$ export SMARTWIRE_KRB_HOST=nzhost.smart.lab SMARTWIRE_KRB_DB=SYSTEM SMARTWIRE_KRB_USER=TEST
+$ cargo run --example kerberos_e2e -- identity
+connected via Kerberos, no password sent
+CURRENT_USER = TEST
+identity verified: CURRENT_USER matches the ticket principal
+[identity] [OK]
+  (announced CLIENT_TYPE_ODBC (2), same as the C driver; NPS 7.2 offered auth
+   code 2 — the legacy krb5_sendauth exchange, krb_auth_sendauth() — matching
+   PROTOCOL.md's client-type-to-auth-code matrix. AUTH_REQ_GSS (7) is
+   implemented in src/kerberos.rs's shared GssContext + conn.rs's
+   krb_auth_gss(), but was never offered by either appliance to this client
+   type, so it is NOT claimed as live-verified here — see section 5.)
+
+=== 3. Password-auth regression, BOTH generations (proves Kerberos changes
+       did not break the pre-existing MD5/SHA-256 path) ===
+$ export SMARTWIRE_PW_USER=admin SMARTWIRE_PW_PASSWORD=**** SMARTWIRE_PW_DB=SYSTEM
+$ cargo run --example kerberos_e2e -- pw nzhost.smart.lab
+password auth OK, CURRENT_USER = Some("ADMIN")
+[pw] [OK]
+
+$ cargo run --example kerberos_e2e -- pw <appliance-ip-2>
+password auth OK, CURRENT_USER = Some("ADMIN")
+[pw] [OK]
+
+=== 4. Negative test: bogus KRB5CCNAME ===
+$ cargo run --example kerberos_e2e -- negative
+got expected failure: no Kerberos ticket — run kinit and retry (context
+initialisation: No Kerberos credentials available (default cache:
+FILE:/tmp/smartwire_e2e_cc_bogus_does_not_exist))
+[negative] [OK]
+  (exit 0 for the test harness — the harness itself asserts failure — but the
+   underlying Connection::connect() call returned Err, mentions kinit, and
+   nothing was written to the socket: GssContext::begin()/step() run entirely
+   before krb_auth_sendauth's first krb_write_lp() call, so a Kerberos failure
+   never leaves a half-written token on the wire. The shared ambient ticket
+   cache at KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc was NOT touched — the
+   negative test only re-points its own process's KRB5CCNAME env var to a
+   path that does not exist; no kdestroy was run.)
+
+=== 5. Scope note (honesty gate) ===
+- Live Kerberos is proven on NPS 7.2.1.11 (nzhost.smart.lab) ONLY, via auth
+  code 2 (krb_auth_sendauth, the legacy krb5_sendauth exchange). Identity was
+  verified by SELECT CURRENT_USER matching the ticket principal exactly.
+- NPS 11.2.1.10 (<appliance-ip-2>) was NOT tested for Kerberos: the test user
+  is not Kerberos-mapped there per the task brief, so it would only ever
+  offer a password auth code. No Kerberos claim of any kind is made for
+  11.2 — that is an environment limitation, not a driver result.
+- The GSSAPI (code 7) branch (krb_auth_gss in conn.rs, sharing GssContext
+  from kerberos.rs) is implemented and compiles, but neither appliance
+  offered code 7 to CLIENT_TYPE_ODBC (2), so it is UNVERIFIED live in this
+  driver — same scope note as the C driver's transcript.
+- Kerberos + TLS in combination is untested (this exchange ran over plaintext
+  TCP, security_level 0), as is the appliance's failure-path wire behaviour
+  for a rejected AP-REQ (status != 0) — the driver reports both, but neither
+  was triggered live.
+- Keytab-based (unattended) credentials are not exposed by this API: it uses
+  the ambient credential cache only (KRB5CCNAME). A keytab can still be used
+  by pointing KRB5CCNAME at a cache populated by `kinit -k`.
+- Mutual-auth verification (re-wrapping the AP-REP and completing the GSS
+  context) ran with no warning printed in the identity test above, i.e. the
+  server's AP-REP verified; a failure there is downgraded to a stderr warning
+  rather than a connection failure (matching the C driver), since the server
+  already accepted our AP-REQ by that point.

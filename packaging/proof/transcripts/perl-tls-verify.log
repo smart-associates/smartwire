@@ -1,0 +1,16 @@
+# smartwire-perl: ssl_verify proven to VERIFY (GH #3)
+# Appliance addresses substituted. NPS 7.2.1.11 / 11.2.1.10, rotated certs. 2026-07-31.
+
+[<appliance-a>] [OK] ssl_verify unset (default none) -> connected and verified
+[<appliance-a>] [OK] ssl_verify=ca, unpinned -> refused, as it must be
+[<appliance-a>] [OK] ssl_verify=ca + pinned cert -> connected and verified
+[<appliance-a>] [OK] ssl_root_cert alone (implies ca) -> connected and verified
+[<appliance-a>] [OK] ssl_verify=full + pinned -> connected (cert names this host)
+[<appliance-a>] [OK] ssl_verify=<invalid> -> refused, as it must be
+[<appliance-b>] [OK] ssl_verify unset (default none) -> connected and verified
+[<appliance-b>] [OK] ssl_verify=ca, unpinned -> refused, as it must be
+[<appliance-b>] [OK] ssl_verify=ca + pinned cert -> connected and verified
+[<appliance-b>] [OK] ssl_root_cert alone (implies ca) -> connected and verified
+[<appliance-b>] [OK] ssl_verify=full + pinned -> connected (cert names this host)
+[<appliance-b>] [OK] ssl_verify=<invalid> -> refused, as it must be
+all checks passed

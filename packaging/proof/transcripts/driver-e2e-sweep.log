@@ -1,0 +1,85 @@
+Driver E2E regression sweep — 2026-07-29
+Branch: driver-native-packages
+Appliances: "appliance A" = NPS 7.2 (Kerberos-mapped test user), "appliance B" = NPS 11.2
+(password-auth only test user -- no Kerberos claim made for appliance B).
+Auth: password auth uses user admin; Kerberos legs use the caller's existing
+ticket cache (kinit'd separately, not part of this run).
+Environment note: this host's NZ client kit shadows the system krb5 libs, so
+every krb5-linked run below used `env -u LD_LIBRARY_PATH`. This host also has
+no en_US.UTF-8 locale installed (only C.utf8) -- R/Perl/Elixir multilingual
+column checks needed LC_ALL=C.utf8 to run at all; this is a host quirk, not
+a driver defect.
+
+=== Priority 1: smartwire-airbyte (known gap) ===
+
+Gap: Kerberos support was patched into the connector's aionetezza call but
+never run live, and the Airbyte JSON spec still listed "password" under a
+flat `required: [...]`, so the Airbyte UI could not express a Kerberos-only
+connection (a user would be forced to enter a password even when the intent
+is to authenticate from the ticket cache).
+
+Fix: netezza_airbyte/connector.py _SPEC now uses a draft-07 if/then/else --
+password is required unless `kerberos: true` is set. First attempt used
+`"if": {"properties": {"kerberos": {"const": true}}}` alone, which matches
+vacuously for configs that omit "kerberos" entirely (JSON Schema's
+"properties" keyword only constrains keys that ARE present) -- verified this
+failure mode against a real jsonschema validator before shipping the fix,
+which adds `"required": ["kerberos"]` inside the if-schema. Re-validated
+three cases after the fix: kerberos=true+no password -> valid; kerberos
+omitted+no password -> correctly rejected; kerberos=false+no password ->
+correctly rejected; normal password config -> valid.
+
+Live run, password path, both appliances (test/live_e2e.py -- spec / check /
+discover / read on the source, read->write round-trip through the
+destination):
+  [appliance-A] [OK] (spec/check/discover/read + read->write round-trip)
+  [appliance-B] [OK] (spec/check/discover/read + read->write round-trip)
+
+Live run, Kerberos path (appliance A only -- appliance B's test user is not
+Kerberos-mapped, no claim made there), driving the connector's own
+check/discover/read commands with `{"kerberos": true}` and NO password key
+in the config at all:
+  [check]  {'status': 'SUCCEEDED'}
+  [read]   CURRENT_USER = <kerberos-principal>   (matches the ticket's principal)
+Identity proven end-to-end through the connector, not just the underlying
+driver.
+
+=== Priority 2: regression sweep, drivers with no transcript this session ===
+
+driver          | appliance A       | appliance B       | Kerberos                | fixed
+----------------|-------------------|-------------------|--------------------------|-------
+arrow           | OK (Arrow typed + DuckDB aggregation) | OK | inherited (confirmed via python-async) | -
+singer          | OK (tap->Singer messages->target round-trip) | OK | inherited (confirmed via python-async) | -
+sqlalchemy      | OK (connect + typed round-trip + reflection; ad-hoc check, no live_e2e.py harness exists in this driver) | OK | inherited, re-confirmed directly (CURRENT_USER matched principal) | -
+python-async    | OK (live_e2e.py concurrent both hosts; tls_e2e.py security_level 2/3 both hosts) | OK | done (direct kerberos=True connect, CURRENT_USER matched principal) | -
+r               | OK (live_e2e.R; needed LC_ALL=C.utf8, host has no en_US.UTF-8) | OK | unsupported (README/SKILL.md confirmed accurate) | -
+perl            | OK (live_e2e.pl + tls_e2e.pl, security_level 2/3) | OK | unsupported (README/SKILL.md confirmed accurate) | -
+elixir          | OK (live_e2e.exs + tls_e2e.exs, security_level 2/3) | OK | unsupported (README/SKILL.md confirmed accurate) | -
+go              | OK (ad-hoc live_e2e_manual.go, no live_e2e.go harness exists in this driver) | OK | unsupported (README/SKILL.md confirmed accurate) | numeric decode bug (below)
+
+Real bug found and fixed: smartwire-go / nzgo-src/numeric32.go
+`get_str_from_var`'s fractional-digit copy loop was `for i := 0; i <= dscale;
+i++`, one iteration too many -- it copied the NUL terminator sitting right
+after the last fractional digit in `work[]` into the decoded string, so
+every NUMERIC-typed column came back as e.g. "1.50\x00" instead of "1.50".
+Reproduced on BOTH appliance generations with a minimal CREATE TABLE ...
+numeric(12,2) round-trip (Go's database/sql then panicked trying to
+strconv.ParseFloat the trailing NUL). Fixed to `for i := 0; i < dscale;
+i++`. Re-ran the reduced repro and the full ad-hoc E2E on both appliances
+after the fix -- both pass, numeric values decode cleanly including the
+injection-safe parameter-escaping check.
+
+sqlalchemy and go have no test/live_e2e.* (or .go) harness in the repo,
+unlike the other seven drivers -- ad-hoc scripts were written for this run
+covering connect+auth, a typed round-trip, and (sqlalchemy) reflection /
+(go) parameter escaping, then discarded from the driver directories (only
+smartwire-go/test/live_e2e_manual.go was kept, being the reproducer for the
+fixed bug plus a general regression check for a driver with no prior
+harness at all).
+
+All test tables created during this sweep (arrow_e2e_t, singer_src/dst,
+r_e2e_t + external table temp files, aio_e2e_t + aio_e2e_dst, airbyte_src/
+dst, sqlalchemy_e2e_t, go_e2e_t) were dropped by their own test scripts;
+none left behind on either appliance.
+
+packaging/tests: 121 passed (run from repo's packaging/ directory).

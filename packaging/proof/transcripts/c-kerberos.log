@@ -1,0 +1,143 @@
+SmartWire C driver (libsmartwire) — Kerberos authentication proof transcript
+(sanitised: realm -> SMART.LAB, principal -> TEST, appliance FQDN ->
+ nzhost.smart.lab, appliance addresses -> <appliance-ip> (NPS 7.2.1.11) and
+ <appliance-ip-2> (NPS 11.2.1.10); password never shown, typed or committed)
+
+=== 0. Build: clean, no new warnings, and NO link-time Kerberos dependency ===
+$ make -C smartwire-drivers/smartwire-c clean all
+cc -O2 -Wall -Wextra -fPIC -Iinclude -c -o build/smartwire.o src/smartwire.c
+cc -shared -o build/libsmartwire.so build/smartwire.o -lssl -lcrypto -ldl
+ar rcs build/libsmartwire.a build/smartwire.o
+
+$ ldd build/libsmartwire.so
+	linux-vdso.so.1
+	libssl.so.3 => /lib64/libssl.so.3
+	libcrypto.so.3 => /lib64/libcrypto.so.3
+	libc.so.6 => /lib64/libc.so.6
+	libz.so.1 => /lib64/libz.so.1
+	/lib64/ld-linux-x86-64.so.2
+  ^ no libgssapi_krb5: GSSAPI is dlopen()ed at RUNTIME, so packaging/manifest.yaml
+    still declares no Kerberos dependency for libnz. -ldl is inside glibc.
+
+$ cc -DSMARTWIRE_NO_TLS -O2 -Wall -Wextra -fPIC -Iinclude -c -o /tmp/nt.o src/smartwire.c
+NO_TLS compile OK (no warnings)
+
+$ nm -D build/libsmartwire.so | grep -c smartwire_
+14                          # 13 pre-existing + smartwire_connect_kerberos
+
+=== 1. Kerberos E2E, NPS 7.2.1.11: SELECT CURRENT_USER, no password ===
+$ export KRB5CCNAME=FILE:/tmp/krb5cc_smartwire      # KCM keyring cache is unreadable here
+$ env -u LD_LIBRARY_PATH klist                       # ambient ticket (NZ kit shadows system krb5)
+Ticket cache: FILE:/tmp/krb5cc_smartwire
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/28/26 18:03:37  07/29/26 04:03:37  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/04/26 18:03:37
+
+$ make -C smartwire-drivers/smartwire-c build/krb_e2e
+$ env -u LD_LIBRARY_PATH ./build/krb_e2e nzhost.smart.lab SYSTEM TEST
+[KRB5] CURRENT_USER = TEST
+  (exit 0; no password argument exists on smartwire_connect_kerberos at all,
+   and no mutual-auth warning was printed — the server's AP-REP verified)
+
+Service ticket acquired for the SPN, proving the exchange was real Kerberos:
+$ env -u LD_LIBRARY_PATH klist | grep netezza
+07/28/26 20:50:59  07/29/26 04:03:37  netezza/nzhost.smart.lab@SMART.LAB
+
+=== 2. Which auth code each generation actually offered ===
+Instrumented build printing the code read at the 'R' + int32 step:
+$ env -u LD_LIBRARY_PATH /tmp/krb_code nzhost.smart.lab SYSTEM TEST
+auth_code_offered=2                      # LEGACY AUTH_REQ_KRB5 — the sendauth path
+[KRB5] CURRENT_USER = TEST
+
+$ env -u LD_LIBRARY_PATH /tmp/krb_code <appliance-ip-2> SYSTEM TEST
+auth_code_offered=6                      # SHA256 — NPS 11.2 offered no Kerberos at all
+[KRB5] [FAIL] Kerberos requested but the server offered password auth code 6 for
+user 'TEST' — this user is not Kerberos-mapped on this appliance
+
+As predicted by the client-type sweep in PROTOCOL.md: smartwire announces
+CLIENT_TYPE ODBC (2), so NPS 7.2 offers the LEGACY code 2, not the code 7 that
+JDBC/.NET (client type 3) were offered. The C driver is therefore the first of
+ours to walk the legacy sendauth path live. Code 7 is implemented too
+(krb_auth_gss) but was never offered by either appliance, so it is NOT claimed
+as live-verified — see section 6.
+
+=== 3. PROTOCOL.md's documented code-2 framing vs the real bytes: ONE BYTE OFF ===
+The documented exchange has an 8-byte preamble between the AP-REQ and the
+AP-REP (int32 status + int32 length). Live it is NINE bytes. Blind dump of the
+server's reply after writing the AP-REQ:
+
+$ /tmp/krb_dbg2 nzhost.smart.lab SYSTEM TEST
+DBG raw reply: 00 00 00 00 00 00 00 00 83 6f 81 80 30 7e a0 03 02 01 05 a1 03 02 01 0f ...
+
+131 = 0x83 is exactly the AP-REP length (6f 81 80 = tag + 128 content bytes),
+so the length word is bytes 6-9 and FIVE bytes precede it, not four. Probing
+the socket between each write (SO_RCVTIMEO 3s) identified the extra byte:
+
+$ /tmp/krb_dbg3 nzhost.smart.lab SYSTEM TEST
+DBG after version-string: read=-1              # nothing yet
+DBG after service-name:   read=1 00            # ONE ack byte, 0 = strings accepted
+DBG after ap-req:         read=4 00 00 00 00   # then the int32 status
+
+So the real framing is: two length-prefixed strings -> 1 ack byte -> AP-REQ ->
+int32 status -> [int32 len][bare AP-REP]. Skipping the ack byte leaves every
+later read one byte out of phase: the zero-length "AP-REP" is read from the
+status word's tail and the driver then blocks forever (observed before the
+fix). PROTOCOL.md §4 has been CORRECTED in this commit with these bytes.
+Everything else the doc documents for code 2 matched exactly: the two
+separate length-prefixed strings with their NULs counted (19 and 8), the
+length-prefix-excludes-itself convention, the bare AP-REQ tag 0x6e, the bare
+AP-REP tag 0x6f, and the terminating 'R' + AUTH_REQ_OK.
+
+=== 4. Password-auth regression, BOTH generations (unmodified live suite) ===
+$ env -u LD_LIBRARY_PATH make -C smartwire-drivers/smartwire-c test
+./build/live_e2e && ./build/tls_e2e
+[<appliance-ip>] [OK]                      # NPS 7.2, MD5 auth
+[<appliance-ip-2>] [OK]                    # NPS 11.2, SHA-256 auth
+[<appliance-ip>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip>] security_level=3 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=2 -> SELECT 1 = 1
+[<appliance-ip-2>] security_level=3 -> SELECT 1 = 1
+(live_e2e covers typed dbos decode, NUMERIC(38), LATIN9/UTF-8, NULL,
+ injection-safe params and external-table load+unload on both generations.)
+
+=== 5. Negative tests ===
+(a) No Kerberos ticket. KRB5CCNAME points at a cache file that does not exist,
+    which is equivalent to a kdestroy'd cache without destroying the shared
+    ambient ticket this sandbox's other drivers also rely on:
+$ KRB5CCNAME=FILE:/tmp/krb5cc_absent env -u LD_LIBRARY_PATH ./build/krb_e2e nzhost.smart.lab SYSTEM TEST
+[KRB5] [FAIL] no Kerberos ticket — run kinit and retry (context initialisation:
+No Kerberos credentials available (default cache: FILE:/tmp/krb5cc_absent))
+  (exit 1 — a clean actionable message, no crash and no hang; nothing was
+   written to the socket, so the appliance never saw a partial token.)
+
+(b) GSSAPI runtime absent. Same code path, built with the three dlopen sonames
+    renamed to a library that does not exist on any host:
+$ /tmp/krb_nogss nzhost.smart.lab SYSTEM TEST
+[KRB5] [FAIL] Kerberos requested but the system GSSAPI runtime could not be
+loaded (libgssapi_absent_test.so.3: cannot open shared object file: No such
+file or directory) — install it (RHEL/CentOS: krb5-libs; Debian/Ubuntu:
+libgssapi-krb5-2), or connect with a password instead
+
+(c) Kerberos-mapped user reached without asking for Kerberos: see section 2's
+    NPS 11.2 output for the mirror case. smartwire_connect() (password entry
+    point) refuses a code 2/7 offer with "use smartwire_connect_kerberos()"
+    rather than silently ignoring the password it was given.
+
+=== 6. Scope note (honesty gate) ===
+- Live Kerberos is proven on NPS 7.2.1.11 (nzhost.smart.lab) ONLY, via auth
+  code 2. NPS 11.2.1.10 offered SHA256 (6) for this principal, i.e. that
+  appliance/user is not Kerberos-mapped — an ENVIRONMENT limitation, not a
+  driver result. No Kerberos success is claimed for NPS 11.2 anywhere here.
+- The GSSAPI (code 7) branch is implemented and compiles, but NEITHER appliance
+  offered code 7 to client type 2, so it is UNVERIFIED live in C. (The same
+  exchange is live-verified in the JDBC and .NET drivers, which announce client
+  type 3 and are offered 7.)
+- Kerberos + TLS in combination is untested (this exchange ran over plaintext
+  TCP, security_level 0), as is the appliance's failure-path wire behaviour for
+  a rejected AP-REQ (status != 0) — the driver reports both, but neither was
+  triggered.
+- Keytab-based (unattended) credentials are not exposed by the C API: it uses
+  the ambient credential cache only. A keytab can still be used by pointing
+  KRB5CCNAME at a cache populated by kinit -k.

@@ -1,0 +1,60 @@
+---
+name: smartwire-perl
+description: Smart Associates pure-Perl driver for IBM® Netezza® (NPS) — Smart::Wire::Client wire protocol + DBD::SmartWire DBI adapter, no ODBC, no XS. Use when building/continuing the Perl driver or connecting Perl scripts/ETL to Netezza. Driver #4 of the native-drivers program; announces as ODBC (the universal client type).
+---
+# Netezza Perl Driver (Smart Associates) — `Smart::Wire::Client` + `DBD::SmartWire`
+
+Driver #4 of the native-drivers program. Two layers, both pure Perl (no XS,
+no compiler, no CPAN build chain):
+- **`Smart::Wire::Client`** — the NPS wire protocol over IO::Socket::INET using
+  only core modules (Digest::MD5/SHA, MIME::Base64, Math::BigInt);
+  IO::Socket::SSL (an RPM on every distro) for optional TLS.
+- **`DBD::SmartWire`** — a thin DBI adapter over it, so existing DBI code and
+  tooling work unchanged (`dbi:SmartWire:host=...;database=...`).
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type.** One code path for
+  NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
+- Ported from the fully-debugged JDBC/Rust/.NET references — passed the full
+  live E2E on the first run.
+- **CPAN publication is GATED** — nothing outside our GitHub until the user
+  explicitly says. The blog says "coming soon".
+- **Kerberos honestly unavailable** (2026-07-29 audit): core Perl has no
+  FFI mechanism to call `gss_init_sec_context()` in libgssapi; the only
+  path is the non-core CPAN module `FFI::Platypus`, which would add
+  exactly the CPAN/compiler dependency this driver is built to avoid. See
+  README.md's "Kerberos" section for the two workarounds (password auth;
+  a Kerberos-capable driver).
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
+<appliance-ip> (NPS 11.2, SHA-256):
+- connect/auth/bootstrap; both result formats (PG 'D' + dbos 'X'/'Y' full
+  type matrix, numeric ≤38 via Math::BigInt with manual two's-complement
+  sign, LATIN9 char/varchar, UTF-8 n-types); error-drain on 'E'.
+- `query_params` injection-safe '?' binding (hostile input inert).
+- `do()` returns real affected-row counts from command tags.
+- External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
+- TLS security_level 2/3 via IO::Socket::SSL with
+  `SSL_cipher_list => 'DEFAULT@SECLEVEL=0'` (accepts NPS 7's weak
+  self-signed certs — same OpenSSL seclevel fix as the Rust driver).
+- DBI layer: prepare/execute/fetchrow/selectall/do/ping, NUM_OF_FIELDS/
+  NAME attrs, AutoCommit honesty (refuses AutoCommit=0), DESTROY finishes
+  prefetched handles (no "cleared whilst still active" warnings).
+
+## Test
+```bash
+perl test/live_e2e.pl   # full live matrix (Smart::Wire::Client), both gens
+perl test/dbi_e2e.pl    # DBI layer, both gens
+perl test/tls_e2e.pl    # TLS live, both gens
+```
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
+<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+perl_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

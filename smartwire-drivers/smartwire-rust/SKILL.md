@@ -1,0 +1,65 @@
+---
+name: smartwire-rust
+description: Smart Associates pure-Rust driver for IBM® Netezza® (NPS) — zero dependencies, no ODBC, no C client libraries. Use when building/continuing the Rust driver or connecting Rust services/CLIs to Netezza. Driver #2 of the native-drivers program; implements the wire protocol in ../smartwire-drivers-program/PROTOCOL.md, announcing as ODBC (the universal client type).
+---
+# Netezza Rust Driver (Smart Associates) — crate `smartwire`
+
+Driver #2 of the native-drivers program. Pure-Rust, **zero runtime
+dependencies** (MD5/SHA-256 for the handshake are implemented in-crate, with
+official test vectors), so it builds fully offline and produces static/musl
+binaries for scratch containers. TLS is an optional `tls` cargo feature that
+binds the system OpenSSL directly (~10 FFI functions, no crates).
+
+## Design decisions (locked)
+- **Announce as ODBC (client type 2) — the universal client type.** One code path for
+  NPS 7 and NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
+- **Ported from the fully-debugged JDBC driver** (../smartwire-jdbc)
+  — every framing rule was verified there by raw wire capture, so this port
+  passed its full live E2E on the first run.
+- **Values are `Option<String>`** (None = SQL NULL), rendered by the dbos
+  decoder exactly like the appliance's own text format; `Rows::column_index`
+  for name lookup. No ORM ambitions — this is the honest wire layer.
+- **crates.io publication is GATED** — nothing outside our GitHub until the
+  user explicitly says. The blog says "coming soon".
+
+## Status — COMPLETE & live-tested (2026-07-22)
+All verified on BOTH devnz <appliance-ip> (NPS 7.2, CP_VERSION 3, MD5) and
+devcp4d <appliance-ip> (NPS 11.2, CP_VERSION 5, SHA-256):
+- connect/auth/bootstrap; version negotiation walks 6 → server pick.
+- `query()` — both result formats: PG-style 'D' rows AND dbos 'X'/'Y' tuples
+  (full type matrix: int1/2/4/8, float4/8, numeric ≤38 digits via i128,
+  bool, date/time/timestamp/interval/timetz, char/varchar LATIN9,
+  nchar/nvarchar/json UTF-8); error-drain on 'E' (connection stays usable).
+- `execute()` — affected-row counts from command tags.
+- `query_params()` — injection-safe `?` binding (quote doubling; hostile
+  input round-trips as inert data; placeholders inside literals untouched).
+- External tables both directions + `.nzlog`/`.nzbad` retrieval; NUL-in-path
+  gotcha handled.
+- TLS securityLevel 2/3 (`--features tls`): OpenSSL FFI, SSL_CTX security
+  level 0 to accept NPS 7's weak self-signed certs. Both gens, both levels.
+
+## Build / test
+```bash
+cargo test                                  # unit tests incl. hash vectors
+cargo test --features tls
+cargo run --example live_e2e                # full live matrix, both gens
+cargo run --features tls --example tls_e2e  # TLS live, both gens
+```
+
+## Layout
+- `src/conn.rs` — protocol: handshake/auth/query/dbos/exttab (the core)
+- `src/hash.rs` — in-crate MD5/SHA-256/base64 (RFC/FIPS test vectors)
+- `src/latin9.rs` — LATIN9 decode (8 substitutions over LATIN1)
+- `src/tls.rs` — OpenSSL FFI (feature `tls`)
+- `examples/live_e2e.rs`, `examples/tls_e2e.rs` — the live acceptance tests
+
+## Acceptance bar (met)
+Connect + query + params on NPS 7.2 AND NPS 11; multilingual round-trip
+(incl. LATIN9 CHAR/VARCHAR); external tables both gens; injection-safe
+params; TLS; container-safe (no OS user lookups, no C libs in core).
+Lab: devnz <appliance-ip>, devcp4d <appliance-ip>; admin/password; clean up
+rust_* test tables after E2E.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

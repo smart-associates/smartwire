@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartwire_async"
+version = "0.2.0"
+description = "Async-native (asyncio) driver for IBM Netezza — pure stdlib, no ODBC, no threads. What asyncpg is to PostgreSQL."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+requires-python = ">=3.9"
+# Zero dependencies by design: asyncio/hashlib/base64/ssl/ctypes are
+# stdlib. Kerberos (optional, kerberos=True) calls the system
+# libgssapi_krb5.so.2 via ctypes at runtime -- never the 'gssapi' PyPI
+# package, which needs krb5-devel and a compiler to install.
+dependencies = []

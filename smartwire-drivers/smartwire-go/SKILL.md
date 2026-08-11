@@ -1,0 +1,99 @@
+---
+name: smartwire-go
+description: Use the Smart Associates internal nzgo build (12.0.12+smart.x) whenever Go's database/sql talks to IBM® Netezza®. Stock IBM nzgo has an injection-grade parameter bug, crashes parameterised queries on NPS 7.x, corrupts LATIN9 CHAR/VARCHAR characters, mangles quoted identifiers, panics on connect in passwd-less containers, and can't do external tables on NPS 7.x. Covers what's fixed (incl. external tables on both NPS generations) and how to consume the fork.
+---
+# nzgo — Smart Associates internal build
+
+## When this applies
+Any Go program using `database/sql` against IBM Netezza via the `nzgo`
+driver. **Always use the internal build, never stock IBM
+nzgo** — stock has an injection-grade parameter bug and does not work with
+parameterised queries on NPS 7.x.
+
+## Canonical version: `12.0.12+smart.3`
+(`nzgo.SmartVersion`; the wire-level `nzgo_client_version` stays "Release
+12.0.5.0" — the server parses it.) Verified live on NPS 7.2.1.11 and
+NPS 11.2.1.10.
+
+## Where to get it
+- **This skill vendors the full fork source**: `nzgo-src/` (drop-in Go
+  module). Fork source of record: `/root/nzgo-smart`, branch
+  `smart/nps7-charset-params`. `nzgo-src/README-SMART.md` has full detail.
+- NOT in SMF (SMF is Python — uses nzpy directly). This is for Go projects.
+
+## What's fixed (verified live NPS 7.2 + 11.2)
+
+- **Parameterised queries on NPS 7.x**: `prepareTo` sent `<query> ANALYZE`
+  to fetch the row description, which NPS < 11 refuses from a golang client
+  (`ANALYZE is supported only with ODBC, JDBC, OLE-DB Prepared Statements`).
+  Every `?`-parameterised query failed. Now the appliance major version is
+  probed once per connection (cached) and the describe is skipped on
+  NPS < 11; execution supplies the row description.
+- **SQL-injection-grade escaping**: interpolation was
+  `fmt.Sprintf("'%s'", arg)` with no escaping (`O'Brien` broke SQL / was an
+  injection vector) and errored on nil/bool/time. Now single quotes are
+  doubled and nil/bool/time.Time render correctly.
+- **Quoted-identifier corruption**: `prepareTo` lowercased the WHOLE query
+  (`"MyTable"` → `"mytable"` → relation does not exist). Now only a
+  throwaway copy is lowercased for the prefix check.
+- **Row-description bug on the fixed path**: `query()` returned an empty
+  `st.rowsHeader` ("expected 0 destination arguments in Scan"); now returns
+  the rows execution produced.
+- **LATIN9 CHAR/VARCHAR corruption**: dbos-tuple decoder did
+  `string(bytes)`, so `€ Š ž œ Ÿ` + accented Latin came back as invalid
+  UTF-8. Now decoded via a dependency-free LATIN9 table; NCHAR/NVARCHAR/
+  TEXT/JSON stay UTF-8. Full multilingual round-trip verified.
+- **Container nil-deref panic**: two connect-time `user.Current()` sites
+  dereferenced a nil on passwd-less arbitrary-UID containers (OpenShift/
+  scratch). Guarded with `userCurrent()` ($USER → "unknown" fallback).
+
+## External tables (smart.2): work on BOTH generations
+`adaptRemoteSource` rewrites the `REMOTESOURCE` literal per NPS generation
+('odbc' on NPS < 11, 'golang' on 11+, gated on the version probed at
+connect). Write `REMOTESOURCE 'golang'` as the docs show and the driver
+adapts. Full unload + reload round-trip verified on NPS 7.2.1.11 and
+11.2.1.10, charset intact. (NPS 7's compiled parser rejects the 'golang'
+literal but serves the standard external-table data channel — which the
+driver already speaks — under 'odbc'.) The version probe is eager, at
+connect, so it never re-enters the connection mid-query.
+
+## Usage
+```go
+import ( "database/sql"; _ "github.com/IBM/nzgo/v12" )
+db, _ := sql.Open("nzgo", "host=HOST port=5480 user=U password=P dbname=DB sslmode=require")
+```
+Consume the fork via a Go module `replace` directive to `nzgo-src/`, vendor
+it, or publish under a Smart Associates module path. NOTE: upstream's
+phantom v13/v14 tags without go.mod break `go get` (IBM #57) and v12 files
+import `github.com/IBM/nzgo/v12/oid` — a clean SA module path avoids both.
+
+## Performance
+No measurable overhead added: the version probe is one cached query per
+connection; escaping is a single string pass. 200 parameterised queries
+run ~4s over the lab WAN on both generations (network-bound, unchanged).
+
+## Maintenance
+- Fixes go into the fork ONLY — never PR upstream (same policy as nzpy).
+- Re-run the E2E matrix after any change: connect + `?` params +
+  injection-escape + NVARCHAR/VARCHAR multilingual round-trip on an NPS 7.2
+  box AND an NPS 11 box (lab: devnz <appliance-ip>, devcp4d <appliance-ip>;
+  admin/password).
+
+## Kerberos: deliberately unsupported (2026-07-29 audit)
+Calling `gss_init_sec_context()` needs cgo, and this fork is already
+committed to staying cgo-free (see `conn.go`'s guarded `userCurrent()` and
+its "OpenShift/scratch images without cgo" comment). Enabling cgo just for
+Kerberos would force a C toolchain + `CGO_ENABLED=1` onto every consumer
+and break static cross-compilation — judged NOT worth it for a build whose
+whole value is "one static Go binary, no C toolchain required." See
+README.md's "Kerberos" section for the full reasoning and the two
+workarounds (password auth; a Kerberos-capable driver).
+
+## External-facing write-up
+Commercial blog post: `blog.html` (SA web theme) + `blog.md` (GitHub twin) —
+the driver's defects, the fixes (incl. external tables on NPS 7), and the
+nzgo-vs-ODBC decision.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async Python for Netezza&reg;: No Threads, No ODBC, No Waiting | Smart Associates</title>
+<meta name="description" content="aionetezza is what asyncpg is to PostgreSQL: the Netezza wire protocol implemented natively on asyncio. Zero dependencies, TLS, external tables - tested live on NPS 7 and NPS 11.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; Python / asyncio</span>
+    <h1>Async Python for Netezza: No Threads, No ODBC, No Waiting</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>4 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>Modern Python web services are async to the core: FastAPI endpoints, Quart apps, aiohttp workers, all built on one event loop that never blocks. And then they need a number out of IBM&reg; Netezza, and the whole design springs a leak. The existing Python drivers are synchronous DB-API implementations, so every query has to be pushed onto a thread pool with <code>run_in_executor</code> - one parked thread per in-flight query, a hard ceiling on concurrency, and a scheduling tax on every await. PostgreSQL solved this years ago when asyncpg reimplemented the wire protocol natively on asyncio. Netezza never got its asyncpg. Now it has one.</p>
+
+      <p>aionetezza implements the NPS wire protocol directly on asyncio streams. A query awaits on the socket, not on a thread; a thousand concurrent requests need a thousand cheap coroutines, not a thousand threads. And in keeping with the rest of our driver programme, it has zero dependencies - asyncio, hashlib and ssl all ship with Python - so it installs on the locked-down hosts where enterprise Python actually runs.</p>
+
+      <h2>The asyncpg model, deliberately</h2>
+
+      <p>The API will feel immediately familiar to anyone who has used asyncpg: <code>connect</code>, <code>query</code>, <code>query_params</code>, <code>execute</code>, all awaitable, one in-flight statement per connection, open several connections and <code>gather</code> them for parallelism. Our live test suite makes the point by running its entire matrix against a classic NPS 7.2 rack and a current NPS 11.2 system concurrently, on one event loop, including four simultaneous TLS sessions. Zero threads were involved.</p>
+
+      <p>Underneath sits the same protocol engine we have now hardened across ten languages: both result formats the appliance uses (including the binary engine-tuple format real table scans arrive in), the full type system with 38-digit numerics decoded exactly through Python&#x27;s arbitrary-precision integers, correct handling of the European encoding Netezza uses for CHAR and VARCHAR, injection-safe parameter binding verified against hostile input, and external tables in both directions for bulk work.</p>
+
+      <h2>TLS on an event loop, without the folklore</h2>
+
+      <p>Encrypting a Netezza session from asyncio has a wrinkle: the TLS handshake happens mid-connection, after the protocol negotiates it, and Python only grew a public API for stream-level mid-connection TLS in 3.11. aionetezza supports Python 3.9, so it performs the upgrade at the transport layer directly - the documented recipe, wrapped in the driver so you never see it. One keyword argument and the session is encrypted, against current appliances and against older NPS 7 racks whose self-signed certificates modern OpenSSL settings would otherwise reject.</p>
+
+      <h2>Honest edges</h2>
+
+      <p>Results are fully fetched per statement rather than cursor-streamed; for the request/response workloads async services run, that is almost always what you want, and external tables cover the genuinely huge transfers. File writes during an external-table unload are ordinary disk writes between socket reads, the same pragmatic trade asyncpg makes for COPY. PyPI publication is coming soon. Until then it is a single pure-Python package.</p>
+
+      <blockquote><p>An async service should await its warehouse, not thread-pool around it.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We built this for the Netezza community rather than as a product of our own. If your FastAPI service talks to Netezza through a thread pool, you can delete the thread pool. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,201 @@
+---
+name: smartwire-python
+description: Use the Smart Associates internal nzpy build (1.17.6+smart.x) whenever Python code talks to Netezza® — especially for external tables (CETA / SELECT FROM EXTERNAL), which stock nzpy cannot do on NPS 7.x. Covers why the fork exists, where the wheel lives, how the REMOTESOURCE auto-adaptation works, and the smart.2 parameterized-query (ANALYZE) + escaping fixes.
+---
+# nzpy — Smart Associates internal build
+
+## When this applies
+Any Python project connecting to Netezza with nzpy, on any NPS generation.
+**Always install the internal build, never stock PyPI nzpy** — stock nzpy
+cannot do client-side external tables on NPS 7.x, and legacy SQL written
+with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
+
+## Canonical version: `1.17.6+smart.6`
+This is THE nzpy build to use in every Smart Associates project until a
+newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
+
+## Where to get it
+- **This skill ships it**: `wheels/nzpy-1.17.6+smart.6-py3-none-any.whl`
+  (alongside this SKILL.md) — copy into any project.
+- Fork source: `/root/nzpy-smart` (branch `smart/remotesource-nps7`),
+  wheel also at `dist/`.
+- Vendored in SMF: `pg_smf/vendor/wheels/` plus its full dep closure
+  (scramp, asn1crypto, looseversion) so customer container builds
+  install it fully offline — the wheel is PRE-BUILT and copied, never
+  built inside customer containers. Installed into the smf-base image,
+  pinned in every module requirements.txt. **As of this writing pg_smf
+  still vendors `+smart.5` (no Kerberos)** — bump it to `+smart.6` in a
+  separate pg_smf-side change when SMF needs Kerberos-authenticated
+  Netezza connections; this skill/team-skills copy is the `+smart.6`
+  source of truth.
+- Install: `pip install <wheel>` (add `--no-deps` on air-gapped hosts that
+  already have scramp + looseversion). Note: the fork relaxes upstream's
+  `scramp==1.4.12` pin (requires Python ≥3.10, uninstallable on 3.9) to
+  `scramp>=1.4.5`.
+
+## The problem it fixes (verified live, July 2026)
+
+The valid literals for the external-table `REMOTESOURCE` option are
+**compiled into the NPS backend** (`et::ETOptions::setRemoteSource` in
+`/nz/kit/sbin/postgres`) — NOT configurable via any system table or view
+(`_T_EXTTABALLOW` is a directory allow-list, `_T_CLIENT_COMPATIBILITY` is
+CLI tool versioning; both checked, both unrelated):
+
+| Server | `REMOTESOURCE 'python'` | `'odbc'`/`'jdbc'` from nzpy |
+|---|---|---|
+| NPS 7.2.x | ✗ literal unknown ("invalid value") | ✓ works — the option↔client-type cross-check doesn't know client type 13 (python), so nothing restricts it |
+| NPS 11.x | ✓ works | ✗ "not defined to load/unload using a python client" — cross-check enforced |
+
+No single literal works on both generations. nzpy's data-channel code was
+never the problem — the backend-driven unload/load protocol is identical.
+
+## What the patch does
+`Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
+connected server accepts from a python client:
+- NPS major ≥ 11 → `'python'`
+- NPS major < 11 → `'odbc'`
+
+Server major version is probed once per connection
+(`SELECT system_software_version FROM _v_system_info`), lazily — only when
+an external-table statement is seen — and cached. Probe failure leaves the
+SQL untouched (stock behaviour, real error surfaces).
+
+**Write `REMOTESOURCE 'python'` in application code and it works on every
+NPS generation.** Opt out: `nzpy.core.REMOTESOURCE_AUTOADAPT = False`.
+
+## Usage pattern
+```python
+import nzpy
+assert '+smart' in nzpy.__version__   # guard against stock nzpy sneaking in
+
+conn = nzpy.connect(user=..., password=..., host=..., port=5480, database=...)
+conn.autocommit = True
+cur = conn.cursor()
+
+# Unload to a file on THIS machine (client-side):
+cur.execute("""CREATE EXTERNAL TABLE '/data/out.csv'
+               USING (REMOTESOURCE 'python' DELIMITER ',')
+               AS SELECT * FROM "MY_TABLE" """)
+
+# Load back from a local file:
+cur.execute("""INSERT INTO "MY_TABLE_2" SELECT * FROM EXTERNAL '/data/out.csv'
+               USING (REMOTESOURCE 'python' DELIMITER ',')""")
+```
+
+## smart.2: parameterized queries fixed too
+Stock nzpy's qmark parameters fail on NPS 7 (`ANALYZE is supported only
+with ODBC, JDBC, OLE-DB Prepared Statements`) — nzpy interpolates
+client-side and only a preliminary `<query> ANALYZE` describe hits the
+server; NPS < 11 refuses it from python clients (same compiled gating as
+REMOTESOURCE). smart.2 skips that describe on NPS < 11, so `?` parameters
+work everywhere. It also fixes upstream's missing parameter escaping
+(`O'Brien` produced broken SQL / an injection vector — single quotes now
+doubled; backslashes verified literal on Netezza and left alone).
+Verified: parameterized SELECT/INSERT + nasty-string round-trips PASS on
+NPS 7.2.1.11 and 11.2.1.10.
+
+## smart.3: fixes adopted from the upstream issue tracker
+- **#67**: `getpass.getuser()` KeyError in arbitrary-UID containers
+  (OpenShift/k8s) killed the handshake — telemetry-only value now falls
+  back to env/'unknown'. Verified by forcing getuser() to raise.
+- **#61**: DBOS 4-byte abstime (OID 702 — OBJCREATED/OBJMODIFIED,
+  backup/restore/qryhist catalog timestamps) decoded as epoch seconds
+  (upstream `pass` reused the previous field's value).
+- Minor: unload per-block log INFO→debug, `cursor.description` decodes
+  names with the client encoding, WITH-clause plain+parameterized
+  E2E-verified on NPS 7.2 + 11.2.
+
+## Maintenance rules
+- Rebase the fork when IBM® releases a new nzpy; bump the local version
+  (`1.17.x+smart.N`) in BOTH `setup.py` and `nzpy/_version.py`; rebuild the
+  wheel; refresh `pg_smf/vendor/wheels/` and every `nzpy==` pin.
+- Re-run the E2E matrix after any rebase: unload+load with
+  `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
+  (lab: devnz <appliance-ip> = 7.2.1.11-P2, devcp4d <appliance-ip> = 11.2.1.10,
+  Striper <appliance-ip> = 7.2.1.11-P4; DB creds admin/password).
+- The `+smart` local version can never be published to / resolved from
+  PyPI — installs must reference the wheel file (or a find-links dir).
+
+## smart.6: Kerberos authentication
+
+`nzpy.connect(..., kerberos=True)` authenticates from the caller's
+Kerberos ticket cache instead of a password (`password=` is ignored in
+this mode). Requires `kinit` to have been run for a principal the
+appliance maps to a database user.
+
+- New `nzpy/kerberos.py`: GSSAPI via `ctypes` against the system
+  `libgssapi_krb5.so.2` (Heimdal fallback `libgssapi.so.3`) — **not**
+  the `gssapi` PyPI package (needs krb5-devel + a compiler to install,
+  unacceptable as a new hard dependency for a vendored driver). Password
+  auth and plain import are unaffected on a host with no Kerberos
+  runtime at all.
+- nzpy announces `NPSCLIENT_TYPE_PYTHON` (13) → the appliance offers the
+  **legacy `krb5_sendauth` exchange (auth code 2)**, per the live
+  auth-code matrix in `smartwire-drivers-program/PROTOCOL.md` (only
+  client types 3/11 get the GSS code-7 path). Both codes are
+  implemented; this driver actually exercises code 2.
+- Idiomatic Python port of the exact byte sequence already live-proven
+  in `smartwire-c/src/smartwire.c`'s `krb_auth_sendauth` — including the
+  single `0x00` ack byte between the two `krb5_sendauth` strings and the
+  AP-REQ (easy to miss; skipping it desyncs every later read) and the
+  two DISTINCT length conventions on that socket (sendauth fields
+  exclude their own 4-byte length prefix; every other message includes
+  it).
+- `host=` doubles as the SPN's host component: `netezza/<host>@<REALM>`,
+  so it must be the appliance's FQDN exactly as it appears in its own
+  keytab, not an IP or short name.
+- **Live-verified** on NPS 7.2 with a Kerberos-mapped test user: connect
+  with no password, `select current_user` returns the ticket principal.
+  Password-auth regression re-verified on both NPS 7.2 and 11.2 after
+  this change. **No Kerberos claim for NPS 11.2** — the lab's 11.2 test
+  user isn't Kerberos-mapped there (environment limitation, not a
+  driver failure).
+
+## smart.4: charset correctness (the BEC-class conversion issues)
+`char_varchar_encoding` now defaults to **latin9** — Netezza stores
+CHAR/VARCHAR as LATIN9 (ISO 8859-15); upstream's latin-1 default silently
+corrupted every differing code point on read (€→¤, Š→¦, ž→¸, œ→½, Ÿ→¾ —
+verified live). Pass `char_varchar_encoding='latin'` only to reproduce the
+old broken behaviour.
+
+**Verified charset matrix (NPS 7.2.1.11 + 11.2.1.10, July 2026):**
+cyrillic, Arabic (RTL), Hebrew (RTL), kanji, katakana, Chinese simplified
++ traditional, hangul, bidi-mixed, combining marks, Greek, 4-byte emoji,
+Danish æøå — byte-exact through literal INSERT, parameterized INSERT,
+`WHERE = ?` lookups, and external-table **load + unload** in both text and
+`FORMAT 'internal' COMPRESS true` (backup-style binary). Also verified
+independent of the appliance host locale (da_DK.iso885915 and en_US/latin1
+locales with full NPS restarts — nzpy talks the wire protocol with
+explicit encodings, so host locale does not affect driver fidelity).
+
+**Server rules every app must know (NOT driver-fixable):**
+1. **NFC required**: NPS rejects non-NFC UTF-8 ("Characters not in NFC
+   format"). Data from macOS/HFS or anything NFD-decomposed must be
+   normalized first: `unicodedata.normalize('NFC', s)`.
+2. **Silent `?` substitution**: inserting characters outside LATIN9 into a
+   CHAR/VARCHAR column does NOT error — the server silently stores `?`.
+   Anything beyond LATIN9 belongs in NCHAR/NVARCHAR.
+3. **Mixed-encoding unload files**: text-format external table files
+   contain VARCHAR columns as LATIN9 bytes and NVARCHAR columns as UTF-8
+   in the same file. nzpy round-trips this correctly; external tools
+   post-processing those files must handle per-column encodings.
+
+## Performance: verified no impact vs stock
+Interleaved 3-round benchmark, stock upstream vs smart.4, against Striper
+(physical NPS 7.2.1.11-P4, WAN) and devnz (NPS 7.2.1.11-P2, LAN):
+simple-query loops, 100KB-SQL statements (worst case for the per-execute
+REMOTESOURCE regex scan), and 9.7k-row fetches are all **within ±1–4%
+noise, both directions**. Parameterized queries: stock CRASHES on NPS 7
+(ANALYZE error); smart runs them (60 queries: 0.22s LAN / 2.9s WAN) — on
+NPS 11+ behaviour and cost are unchanged from stock. The per-connection
+version probe fires only when REMOTESOURCE/param statements are actually
+used and is cached.
+
+## External-facing write-up
+Commercial blog post (Smart Associates theme, ready for publication):
+`blog.html` (in this skill directory) — the defects, fixes and
+customer value story without internal test detail.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

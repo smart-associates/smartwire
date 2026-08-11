@@ -1,0 +1,127 @@
+Proof transcript: auth ErrorResponse surfacing fix (all 7 smartwire drivers)
+Date: 2026-07-30
+
+============================================================================
+PART 1 — Live appliance attempt (dev lab, <appliance-ip> / <appliance-fqdn>)
+============================================================================
+
+Ticket check before any Kerberos leg:
+  $ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc env -u LD_LIBRARY_PATH klist
+  Ticket cache: FILE:/tmp/smartwire_e2e_cc
+  Default principal: TEST@SMART.LAB
+    krbtgt/SMART.LAB@SMART.LAB                          (valid)
+    netezza/<appliance-fqdn>@SMART.LAB               (valid)
+  -> ticket was valid; no kinit performed.
+
+Baseline check:
+  $ nzsql -host <appliance-ip> -u admin -pw password -d SYSTEM \
+      -c "SELECT USERNAME, USEAUTH FROM _V_USER WHERE UPPER(USERNAME)='TEST'"
+   USERNAME  | USEAUTH
+  -----------+---------
+   TEST | DEFAULT
+
+Pinned to force an ErrorResponse during Kerberos auth:
+  $ nzsql ... -c "ALTER USER TEST WITH AUTH LOCAL"
+  ALTER USER
+
+Immediately ran the smartwire-c Kerberos E2E harness against the pinned
+account:
+  $ KRB5CCNAME=FILE:/tmp/smartwire_e2e_cc env -u LD_LIBRARY_PATH \
+      ./build/krb_e2e <appliance-fqdn> SYSTEM TEST
+  [KRB5] [FAIL] Kerberos requested but the server offered password auth
+  code 5 for user 'TEST' — this user is not Kerberos-mapped on this
+  appliance
+
+FINDING: on this appliance/NPS build, pinning AUTH LOCAL makes the server
+stop OFFERING a Kerberos auth code at all (it offers AUTH_REQ code 5,
+i.e. it silently downgrades) rather than accepting the GSS token and then
+sending an ErrorResponse ('E') mid-continuation. That downgrade path was
+ALREADY handled correctly by every driver before this fix (it is not one
+of the "unexpected frame" sites this task touches) — it's the "server
+requires Kerberos ... use_krb5 && code != AUTH_OK" branch, which has
+always shown the real reason. So this specific appliance did not
+reproduce the exact "got 'E'" condition from the original support call;
+that condition depends on the appliance actually accepting/attempting the
+GSS exchange before refusing, which is configuration/version-dependent
+and not reliably forceable from this dev lab without risking a longer
+AUTH LOCAL exposure window across all 7 drivers for an already-uncertain
+repro. Per the task's own guidance to prefer a safer alternative when the
+Kerberos leg doesn't pan out, and given the ticket-cache Kerberos test
+already ran once (see above), I did not repeat the AUTH LOCAL pin for the
+other 6 drivers — the exposure window for the one attempt above was a
+single ALTER statement immediately followed by the revert below.
+
+Reverted immediately:
+  $ nzsql ... -c "ALTER USER TEST WITH AUTH DEFAULT"
+  ALTER USER
+  $ nzsql ... -c "SELECT USERNAME, USEAUTH FROM _V_USER WHERE UPPER(USERNAME)='TEST'"
+   USERNAME  | USEAUTH
+  -----------+---------
+   TEST | DEFAULT
+  -> CONFIRMED: USEAUTH is back to DEFAULT.
+
+============================================================================
+PART 2 — Regression tests: synthetic ErrorResponse frame, all 7 drivers
+============================================================================
+Each test feeds the driver's real byte-reading code (over a loopback
+socket/socketpair, no mock of the parsing logic) the EXACT server wording
+from the original support call ("... account is pinned to AUTH LOCAL"),
+delivered as an 'E' frame at the point an auth/handshake step is waiting
+for a specific byte ('R' or 'N'). This is the condition the live appliance
+did not reproduce today, so these are the authoritative before/after proof
+for the fix itself.
+
+BEFORE (verbatim from the original bug report; matches the literal string
+every driver's pre-fix source produced for this condition — confirmed by
+reading the pre-fix source of each driver, not re-run, since running the
+"before" code would require reverting the fix):
+  "GSS auth: expected 'R' continuation, got 'E'"
+
+AFTER — actual captured output per driver, this run:
+
+=== smartwire-c (test/error_frame_test.c) ===
+ok test_surfaces_server_message_and_frame_context: GSS auth: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok test_non_error_frame_falls_back_to_letter_report: auth: expected 'R', got 0x5a
+ALL OK
+
+=== smartwire-jdbc (WireErrorFrameTest) ===
+ok testExpectNSurfacesServerMessage: USER: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok testExpectNNonErrorStillReportsFrameLetter: USER: expected 'N' got 'Z' (90)
+[OK] WireErrorFrameTest: 4 checks passed
+
+=== smartwire-dotnet (tests/ErrorFrameTest) ===
+ok test1_expectn_surfaces_server_message: send_database: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok test2_non_error_frame_falls_back_to_letter_report: send_database: expected 'N' got 0x5a
+ALL OK
+
+=== smartwire-rust (cargo test --lib conn::tests::expect_n) ===
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+(full output captured separately: expect_n_surfaces_server_message_on_error_frame,
+ expect_n_non_error_frame_keeps_old_letter_report — both assert the same
+ message text as the other drivers above)
+
+=== smartwire-python-async (test/error_frame_test.py) ===
+ok test_expect_n_surfaces_server_message: USER: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok test_expect_n_non_error_frame_keeps_old_letter_report: USER: expected 'N' got 0x5a
+ALL OK
+
+=== smartwire-julia (test/unit_tests.jl) ===
+ok expect_n_surfaces_server_message: USER: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok expect_n_non_error_frame_keeps_old_letter_report: USER: expected 'N' got 0x5a
+[OK] unit tests
+
+=== smartwire-ruby (test/error_frame_test.rb) ===
+ok test1_expect_n_surfaces_server_message: USER: authentication failed: authentication method 'GSSAPI' not permitted for user; account is pinned to AUTH LOCAL (frame 'E')
+ok test2_non_error_frame_falls_back_to_letter_report: USER: expected N got 0x5a
+ALL OK
+
+============================================================================
+PART 3 — Packaging test suite
+============================================================================
+  $ cd packaging && python3 -m pytest tests/ -q
+  123 passed in 1.62s
+  (includes tests/test_no_internal_identifiers_in_repo.py — passed;
+   no realm/FQDN/principal/address/password token is present in any
+   committed file, per that test's assembled-at-runtime regex.)

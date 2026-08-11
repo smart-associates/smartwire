@@ -1,0 +1,12 @@
+name = "SmartWire"
+uuid = "b1f9a1e0-6c2a-4e6e-9b3a-8f2f6f0e7a01"
+authors = ["Smart Associates Limited <info@smart-associates.biz>"]
+version = "0.1.0"
+
+[deps]
+Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
+
+[compat]
+julia = "1.6"

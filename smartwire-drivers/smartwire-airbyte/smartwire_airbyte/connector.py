@@ -1,0 +1,339 @@
+# smartwire-airbyte — Smart Associates Airbyte source + destination for IBM
+# Netezza (NPS).
+#
+# Airbyte is the open-source standard for data integration. This module
+# implements the Airbyte protocol (https://docs.airbyte.com/understanding-
+# airbyte/airbyte-protocol) directly — spec / check / discover / read for the
+# SOURCE, and write for the DESTINATION — as stdio JSON, on our smartwire_async
+# driver (no ODBC). Package it in the tiny Airbyte Dockerfile and it drops
+# into any Airbyte / Airbyte-Cloud deployment; run it bare for testing.
+#
+# One executable, mode chosen by argv[1]:
+#   python -m smartwire_airbyte spec
+#   python -m smartwire_airbyte check     --config cfg.json
+#   python -m smartwire_airbyte discover  --config cfg.json
+#   python -m smartwire_airbyte read      --config cfg.json --catalog cat.json
+#   python -m smartwire_airbyte write     --config cfg.json --catalog cat.json  (destination; RECORDs on stdin)
+#
+# Verified live against NPS 7.2 and NPS 11.2: spec/check/discover/read and a
+# read->write round-trip all exercised on the appliance.
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+try:
+    import smartwire_async
+except ImportError:  # dev-checkout convenience
+    import os
+    sys.path.insert(0, os.path.join(
+        os.path.dirname(__file__), "..", "..",
+        "smartwire-python-async"))
+    import smartwire_async
+
+# PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
+_INT = {21, 23, 20}
+_NUM = {700, 701, 1700}
+_BOOL = {16}
+_DATE = {1082}
+_TS = {1114}
+
+
+def _json_schema(oid: int) -> Dict[str, Any]:
+    if oid in _INT:
+        return {"type": ["null", "integer"]}
+    if oid in _NUM:
+        return {"type": ["null", "number"]}
+    if oid in _BOOL:
+        return {"type": ["null", "boolean"]}
+    if oid in _DATE:
+        return {"type": ["null", "string"], "format": "date"}
+    if oid in _TS:
+        return {"type": ["null", "string"], "format": "date-time"}
+    return {"type": ["null", "string"]}
+
+
+def _emit(msg: Dict[str, Any]) -> None:
+    """Write one AirbyteMessage as a JSON line to stdout."""
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def _log(level: str, message: str) -> None:
+    _emit({"type": "LOG", "log": {"level": level, "message": message}})
+
+
+# ---- connector specification (the config form Airbyte renders) --------------
+
+_SPEC = {
+    "documentationUrl": "https://smart-associates.biz",
+    "connectionSpecification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "IBM Netezza",
+        "type": "object",
+        # password is NOT unconditionally required -- see the if/then/else
+        # below. A Kerberos deployment (kerberos: true) authenticates from
+        # the caller's ticket cache and supplies no password at all; the
+        # UI must be able to express that connection without forcing an
+        # empty/dummy password into the form.
+        "required": ["host", "database", "user"],
+        "properties": {
+            "host": {"type": "string", "title": "Host", "order": 0},
+            "port": {"type": "integer", "title": "Port", "default": 5480, "order": 1},
+            "database": {"type": "string", "title": "Database", "order": 2},
+            "user": {"type": "string", "title": "Username", "order": 3},
+            "password": {"type": "string", "title": "Password", "airbyte_secret": True, "order": 4},
+            "kerberos": {"type": "boolean", "title": "Use Kerberos authentication "
+                         "(caller's ticket cache; password not required)",
+                         "default": False, "order": 5},
+            "security_level": {"type": "integer", "title": "Security level (0 plain, 2/3 TLS)",
+                               "default": 0, "order": 6},
+            # SOURCE-only: streams to extract. Each {name, sql|table}.
+            "streams": {"type": "array", "title": "Streams (source)",
+                        "items": {"type": "object"}, "order": 7},
+        },
+        # draft-07 conditional: password is required UNLESS kerberos=true.
+        # "required": ["kerberos"] in the if-schema is load-bearing --
+        # "properties" alone only constrains a key that IS present, so
+        # without it this "if" would match vacuously (and thus skip the
+        # password requirement) for configs that omit "kerberos" entirely.
+        "if": {"properties": {"kerberos": {"const": True}}, "required": ["kerberos"]},
+        "then": {},
+        "else": {"required": ["password"]},
+    },
+    # This one artifact serves as both source and destination; Airbyte reads
+    # supportsIncremental/supported_destination_sync_modes as needed.
+    "supportsIncremental": False,
+    "supported_destination_sync_modes": ["overwrite", "append"],
+}
+
+
+# ---- shared connection helper ----------------------------------------------
+
+async def _connect(cfg: Dict[str, Any]):
+    return await smartwire_async.connect(
+        host=cfg["host"], database=cfg["database"], user=cfg["user"],
+        # password is optional when "kerberos": true -- the caller's
+        # ticket cache (kinit) authenticates instead. The connector spec's
+        # if/then/else makes "password" conditionally required in the
+        # Airbyte UI/schema validator too (not required when kerberos is
+        # set), so this matches what the UI will actually accept.
+        password=cfg.get("password"), port=cfg.get("port", 5480),
+        security_level=cfg.get("security_level", 0),
+        kerberos=cfg.get("kerberos", False))
+
+
+def _streams(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    out = []
+    for s in cfg.get("streams", []):
+        name = s.get("name") or s.get("stream") or s.get("table")
+        sql = s.get("sql") or f'SELECT * FROM {s["table"]}'
+        out.append({"name": name, "sql": sql})
+    return out
+
+
+# ---- SOURCE: spec / check / discover / read --------------------------------
+
+def cmd_spec() -> int:
+    _emit({"type": "SPEC", "spec": _SPEC})
+    return 0
+
+
+def cmd_check(cfg: Dict[str, Any]) -> int:
+    async def go():
+        c = await _connect(cfg)
+        await c.query("SELECT 1")
+        await c.close()
+    try:
+        asyncio.run(go())
+        status = {"status": "SUCCEEDED"}
+    except Exception as e:                       # report, don't crash
+        status = {"status": "FAILED", "message": str(e)}
+    _emit({"type": "CONNECTION_STATUS", "connectionStatus": status})
+    return 0
+
+
+def cmd_discover(cfg: Dict[str, Any]) -> int:
+    async def go():
+        c = await _connect(cfg)
+        streams = []
+        try:
+            for s in _streams(cfg):
+                res = await c.query(s["sql"] + " LIMIT 1")
+                props = {col: _json_schema(oid) for col, oid in res.columns}
+                streams.append({
+                    "name": s["name"],
+                    "json_schema": {"type": "object", "properties": props},
+                    "supported_sync_modes": ["full_refresh"],
+                })
+        finally:
+            await c.close()
+        return streams
+    streams = asyncio.run(go())
+    _emit({"type": "CATALOG", "catalog": {"streams": streams}})
+    return 0
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _coerce(oid: int, v: Optional[str]) -> Any:
+    if v is None:
+        return None
+    if oid in _INT:
+        return int(v)
+    if oid in _NUM:
+        try:
+            return float(v)
+        except ValueError:
+            return v
+    if oid in _BOOL:
+        return v.strip() in ("t", "true", "1", "T", "TRUE")
+    return v
+
+
+def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> int:
+    # which streams did the user select in the configured catalog?
+    selected = {s["stream"]["name"]: s for s in catalog.get("streams", [])}
+    by_name = {s["name"]: s for s in _streams(cfg)}
+
+    async def go():
+        c = await _connect(cfg)
+        try:
+            for name in selected:
+                spec = by_name.get(name)
+                if not spec:
+                    _log("WARN", f"stream {name} not in source config; skipped")
+                    continue
+                res = await c.query(spec["sql"])
+                cols = [col for col, _ in res.columns]
+                oids = [oid for _, oid in res.columns]
+                for row in res.rows:
+                    data = {cols[i]: _coerce(oids[i], row[i]) for i in range(len(cols))}
+                    _emit({"type": "RECORD",
+                           "record": {"stream": name, "data": data,
+                                      "emitted_at": emitted_at}})
+                _emit({"type": "STATE",
+                       "state": {"data": {name: {"rows": len(res.rows)}}}})
+        finally:
+            await c.close()
+    asyncio.run(go())
+    return 0
+
+
+# ---- DESTINATION: write -----------------------------------------------------
+
+def _sql_type(prop: Dict[str, Any]) -> str:
+    types = prop.get("type", ["string"])
+    if isinstance(types, str):
+        types = [types]
+    non_null = [t for t in types if t != "null"]
+    t = non_null[0] if non_null else "string"
+    fmt = prop.get("format")
+    if t == "integer":
+        return "bigint"
+    if t == "number":
+        return "numeric(38,10)"
+    if t == "boolean":
+        return "boolean"
+    if fmt == "date":
+        return "date"
+    if fmt == "date-time":
+        return "timestamp"
+    return "nvarchar(4000)"
+
+
+def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
+    # Build target tables from the configured catalog, honouring sync mode.
+    async def go():
+        c = await _connect(cfg)
+        cols_by_stream: Dict[str, List[str]] = {}
+        try:
+            for s in catalog.get("streams", []):
+                name = s["stream"]["name"]
+                props = s["stream"]["json_schema"].get("properties", {})
+                cols = list(props.keys())
+                cols_by_stream[name] = cols
+                mode = s.get("destination_sync_mode", "append")
+                ddl = ", ".join(f'"{col}" {_sql_type(props[col])}' for col in cols)
+                if mode == "overwrite":
+                    try:
+                        await c.execute(f"DROP TABLE {name}")
+                    except smartwire_async.SmartWireError:
+                        pass
+                try:
+                    await c.execute(f"CREATE TABLE {name} ({ddl})")
+                except smartwire_async.SmartWireError as e:
+                    if "already exists" not in str(e).lower():
+                        raise
+            # stream the RECORD/STATE messages from stdin
+            for line in stream_in:
+                line = line.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                if msg.get("type") == "RECORD":
+                    rec = msg["record"]
+                    name = rec["stream"]
+                    data = rec["data"]
+                    cols = cols_by_stream.get(name)
+                    if cols is None:
+                        continue
+                    collist = ", ".join(f'"{col}"' for col in cols)
+                    ph = ", ".join("?" for _ in cols)
+                    await c.query_params(
+                        f'INSERT INTO {name} ({collist}) VALUES ({ph})',
+                        [data.get(col) for col in cols])
+                elif msg.get("type") == "STATE":
+                    _emit(msg)     # destinations echo STATE once durable
+        finally:
+            await c.close()
+    asyncio.run(go())
+    return 0
+
+
+# ---- entry point ------------------------------------------------------------
+
+def _load(path: Optional[str]) -> Dict[str, Any]:
+    if not path:
+        return {}
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        _log("FATAL", "usage: <spec|check|discover|read|write> [--config ...] [--catalog ...]")
+        return 2
+    command = argv[0]
+    ap = argparse.ArgumentParser(prog="smartwire-airbyte")
+    ap.add_argument("--config")
+    ap.add_argument("--catalog")
+    ap.add_argument("--state")
+    args = ap.parse_args(argv[1:])
+
+    cfg = _load(args.config)
+    catalog = _load(args.catalog)
+
+    if command == "spec":
+        return cmd_spec()
+    if command == "check":
+        return cmd_check(cfg)
+    if command == "discover":
+        return cmd_discover(cfg)
+    if command == "read":
+        # emitted_at is passed in by callers/tests for determinism
+        return cmd_read(cfg, catalog, _now_ms())
+    if command == "write":
+        return cmd_write(cfg, catalog, sys.stdin)
+    _log("FATAL", f"unknown command: {command}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1011 @@
+# smartwire_async — Smart Associates async-native Python driver for IBM Netezza.
+#
+# What asyncpg did for PostgreSQL, this does for Netezza: a pure-asyncio
+# implementation of the NPS wire protocol, so FastAPI/Quart/aiohttp services
+# stream Netezza data with NO thread pools and NO blocking DB-API shims
+# (nzpy is PEP-249/synchronous; wrapping it in run_in_executor burns a
+# thread per query). Standard library only — asyncio, hashlib, base64, ssl —
+# so it installs anywhere Python 3.9+ runs, including air-gapped hosts.
+#
+# Ported from Smart Associates' fully-debugged native drivers (JDBC/Rust/
+# .NET/Perl/Ruby/Elixir/R/Julia/libnz) and verified live against NPS 7.2
+# (CP_VERSION 3, MD5 auth) and NPS 11.2 (CP_VERSION 5, SHA-256 auth). Every
+# framing rule was confirmed by raw wire capture — see the program's
+# PROTOCOL.md.
+#
+#     import smartwire_async
+#
+#     conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
+#                                     user="admin", password="secret")
+#     res = await conn.query("SELECT id, name FROM customers")
+#     for row in res.rows:              # values are str; None = SQL NULL
+#         print(row)
+#     res = await conn.query_params(
+#         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
+#     n = await conn.execute("UPDATE customers SET active = false")
+#     await conn.close()
+#
+# One in-flight statement per connection (the protocol is strictly
+# request/response) — open several connections and asyncio.gather() them
+# for concurrency, exactly like asyncpg.
+
+import asyncio
+import base64
+import hashlib
+import os as _os
+import ssl as _ssl
+import sys as _sys
+import struct
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence, Tuple
+
+from smartwire_async import _kerberos
+
+__version__ = "0.2.0"
+__all__ = ["connect", "Connection", "Result", "SmartWireError"]
+
+# ---- HSV2 handshake opcodes / auth codes / the master key -------------------
+
+_HSV2_CLIENT_BEGIN = 1
+_HSV2_DB = 2
+_HSV2_USER = 3
+_HSV2_REMOTE_PID = 6
+_HSV2_CLIENT_TYPE = 8
+_HSV2_PROTOCOL = 9
+_HSV2_SSL_NEGOTIATE = 11
+_HSV2_SSL_CONNECT = 12
+_HSV2_64BIT_VARLENA = 17
+_HSV2_CLIENT_DONE = 1000
+_CP_VERSION_5 = 5
+
+# THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+# client type and the appliance treats us as trusted on EVERY generation —
+# external tables, describes and decoding all work through one code path.
+# This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+_CLIENT_TYPE_ODBC = 2
+
+_AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
+# Kerberos: code 2 is the legacy krb5_sendauth exchange (the path THIS
+# driver actually takes — it announces CLIENT_TYPE_ODBC, same as the C
+# reference driver, and the live matrix puts ODBC on code 2); code 7 is
+# the PostgreSQL-style GSS-API exchange, implemented for completeness in
+# case a differently configured appliance offers it instead. See
+# _kerberos.py and Connection._kerberos_sendauth/_kerberos_gss.
+_AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
+_EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
+
+# dbos field type codes (the DBOS engine enum, not PG OIDs)
+_T_DOUBLE, _T_INT, _T_FLOAT, _T_DATE, _T_NUMERIC = 2, 3, 4, 6, 7
+_T_TIME, _T_TIMESTAMP, _T_INTERVAL, _T_TIMETZ, _T_BOOL = 8, 9, 10, 11, 12
+_T_INT1, _T_BINARY, _T_CHAR, _T_VARCHAR, _T_UNKNOWN = 13, 14, 15, 16, 18
+_T_INT2, _T_INT8, _T_VARFIXEDCHAR, _T_GEOMETRY = 19, 20, 21, 22
+_T_VARBINARY, _T_NCHAR, _T_NVARCHAR = 23, 25, 26
+_T_JSON, _T_JSONB, _T_JSONPATH = 30, 31, 32
+
+# LATIN9 (ISO 8859-15) == LATIN1 except these EIGHT positions. Netezza
+# stores CHAR/VARCHAR as LATIN9 and serves them so inside dbos tuples
+# regardless of the session nz_encoding.
+_LATIN9 = {0xA4: "€", 0xA6: "Š", 0xA8: "š", 0xB4: "Ž",
+           0xB8: "ž", 0xBC: "Œ", 0xBD: "œ", 0xBE: "Ÿ"}
+
+
+def _latin9(b: bytes) -> str:
+    return "".join(_LATIN9.get(x, chr(x)) for x in b)
+
+
+class SmartWireError(Exception):
+    """The server's error text (or a clear client-side message), verbatim."""
+
+
+@dataclass
+class Result:
+    """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
+    lists of str (None = SQL NULL) rendered exactly as the appliance's text
+    format. `update_count` is the affected-row count for DML (-1 if the
+    command tag carried none)."""
+    columns: List[Tuple[str, int]] = field(default_factory=list)
+    rows: List[List[Optional[str]]] = field(default_factory=list)
+    update_count: int = -1
+
+
+class _Dbos:
+    """Per-statement dbos tuple descriptor ('X' message) + row decoder.
+
+    DBOS is the appliance's storage/execution engine. Real table scans do
+    NOT use the PG-style 'D' row format — they stream engine tuples:
+    LITTLE-endian records, fixed fields at byte offsets, varying fields
+    after fixed_fields_size each prefixed with an LE u16 that INCLUDES its
+    own two bytes (padded to even length), null bitmap at record offset 2
+    (bit k = PHYSICAL field k, LSB-first per byte)."""
+
+    __slots__ = ("nulls_allowed", "fixed_fields_size", "num_fields",
+                 "ftype", "fsize", "foffset", "fphys", "ffixed")
+
+    def __init__(self, body: bytes):
+        hdr = struct.unpack(">9i", body[:36])
+        self.nulls_allowed = hdr[1]
+        self.fixed_fields_size = hdr[6]
+        self.num_fields = hdr[8]
+        self.ftype, self.fsize, self.foffset, self.fphys, self.ffixed = \
+            [], [], [], [], []
+        pos = 36
+        for _ in range(self.num_fields):
+            f = struct.unpack(">9i", body[pos:pos + 36])
+            pos += 36
+            self.ftype.append(f[0])
+            self.fsize.append(f[1])
+            self.foffset.append(f[3])
+            self.fphys.append(f[4])
+            self.ffixed.append(f[7] != 0)
+        # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
+
+    def _pos(self, rec: bytes, i: int) -> int:
+        if self.ffixed[i]:
+            return self.foffset[i]
+        p = self.fixed_fields_size
+        for _ in range(self.foffset[i]):     # offset holds the varying INDEX
+            ln = rec[p] | (rec[p + 1] << 8)
+            p += ln if ln % 2 == 0 else ln + 1   # records pad to even
+        return p
+
+    def decode(self, body: bytes, cols: int) -> List[Optional[str]]:
+        rec_len = struct.unpack(">i", body[:4])[0]
+        rec = body[4:4 + rec_len]
+        row: List[Optional[str]] = [None] * cols
+        for i in range(min(cols, self.num_fields)):
+            ph = self.fphys[i]
+            if self.nulls_allowed and (rec[2 + ph // 8] >> (ph % 8)) & 1:
+                continue                      # stays None = SQL NULL
+            row[i] = self._field(rec, i)
+        return row
+
+    def _varying(self, rec: bytes, p: int) -> bytes:
+        ln = (rec[p] | (rec[p + 1] << 8)) - 2   # length includes itself
+        return rec[p + 2:p + 2 + ln]
+
+    def _field(self, rec: bytes, i: int) -> str:
+        p = self._pos(rec, i)
+        flen = self.fsize[i]
+        t = self.ftype[i]
+        if t == _T_INT1:
+            return str(struct.unpack_from("b", rec, p)[0])
+        if t == _T_INT2:
+            return str(struct.unpack_from("<h", rec, p)[0])
+        if t == _T_INT:
+            return str(struct.unpack_from("<i", rec, p)[0])
+        if t == _T_INT8:
+            return str(struct.unpack_from("<q", rec, p)[0])
+        if t == _T_DOUBLE:
+            return _trim_float(repr(struct.unpack_from("<d", rec, p)[0]))
+        if t == _T_FLOAT:
+            return _trim_float(repr(struct.unpack_from("<f", rec, p)[0]))
+        if t == _T_BOOL:
+            return "true" if rec[p] else "false"
+        if t == _T_CHAR:                       # fixed width, LATIN9
+            return _latin9(rec[p:p + flen])
+        if t in (_T_VARCHAR, _T_VARFIXEDCHAR):
+            s = _latin9(self._varying(rec, p))
+            return s.ljust(flen) if t == _T_VARFIXEDCHAR else s
+        if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
+            s = self._varying(rec, p).decode("utf-8", "replace")
+            return s.ljust(flen // 4) if t == _T_NCHAR else s  # size=bytes, 4/char
+        if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
+            return self._varying(rec, p).decode("latin-1")     # raw bytes 1:1
+        if t == _T_DATE:                       # int32 days since 2000-01-01
+            days = struct.unpack_from("<i", rec, p)[0]
+            y, m, d = _j2date(days + _date2j(2000, 1, 1))
+            return f"{y:04d}-{m:02d}-{d:02d}"
+        if t == _T_TIME:
+            return _fmt_time(struct.unpack_from("<q", rec, p)[0])
+        if t == _T_TIMESTAMP:                  # int64 µs since 2000-01-01
+            us = struct.unpack_from("<q", rec, p)[0]
+            days, rem = divmod(us, 86_400_000_000)  # Python divmod floors
+            y, m, d = _j2date(days + _date2j(2000, 1, 1))
+            return f"{y:04d}-{m:02d}-{d:02d} {_fmt_time(rem)}"
+        if t == _T_INTERVAL:                   # int64 µs + int32 months
+            us = struct.unpack_from("<q", rec, p)[0]
+            months = struct.unpack_from("<i", rec, p + 8)[0]
+            s = f"{months // 12} years {months % 12} mons " if months else ""
+            days = int(us / 86_400_000_000)    # C-style truncation
+            rem = us - days * 86_400_000_000
+            if days:
+                s += f"{days} days "
+            return s + _fmt_time(abs(rem))
+        if t == _T_TIMETZ:                     # int64 µs + int32 zone secs (west+)
+            us = struct.unpack_from("<q", rec, p)[0]
+            zone = struct.unpack_from("<i", rec, p + 8)[0]
+            zh, zm = abs(zone) // 3600, abs(zone) % 3600 // 60
+            out = _fmt_time(us) + ("+" if zone <= 0 else "-") + f"{zh:02d}"
+            return out + (f":{zm:02d}" if zm else "")
+        if t == _T_NUMERIC:
+            # size packs precision/scale; value is 1/2/4 LE 32-bit words,
+            # MOST significant word first, two's complement. Python ints
+            # are arbitrary precision — assemble directly.
+            prec = (self.fsize[i] >> 8) & 0x7F
+            scale = self.fsize[i] & 0xFF
+            words = 1 if prec <= 9 else 2 if prec <= 18 else 4
+            acc = 0
+            for w in range(words):
+                word = struct.unpack_from("<I", rec, p + w * 4)[0]
+                acc = (acc << 32) | word
+            if acc >= 1 << (32 * words - 1):   # sign
+                acc -= 1 << (32 * words)
+            return _fmt_decimal(acc, scale)
+        # _T_UNKNOWN and anything unhandled: varying text
+        return self._varying(rec, p).decode("utf-8", "replace")
+
+
+def _trim_float(s: str) -> str:
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _fmt_decimal(v: int, scale: int) -> str:
+    if scale == 0:
+        return str(v)
+    sign, a = ("-", -v) if v < 0 else ("", v)
+    digits = str(a).rjust(scale + 1, "0")
+    return f"{sign}{digits[:-scale]}.{digits[-scale:]}"
+
+
+def _fmt_time(us: int) -> str:
+    s, frac = divmod(us, 1_000_000)
+    t = f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return t + ("." + f"{frac:06d}".rstrip("0") if frac else "")
+
+
+# Julian day conversions (PostgreSQL's date2j/j2date). The algorithm needs
+# C-style truncation toward zero; Python's // floors, so use int(a/b) —
+# every operand here is small enough for exact float division.
+def _tdiv(a: int, b: int) -> int:
+    return int(a / b)
+
+
+def _date2j(y: int, m: int, d: int) -> int:
+    m12 = _tdiv(m - 14, 12)
+    return (_tdiv(1461 * (y + 4800 + m12), 4)
+            + _tdiv(367 * (m - 2 - 12 * m12), 12)
+            - _tdiv(3 * _tdiv(y + 4900 + m12, 100), 4) + d - 32075)
+
+
+def _j2date(jd: int) -> Tuple[int, int, int]:
+    li = jd + 68569
+    n = _tdiv(4 * li, 146097)
+    li -= _tdiv(146097 * n + 3, 4)
+    i = _tdiv(4000 * (li + 1), 1461001)
+    li += 31 - _tdiv(1461 * i, 4)
+    j = _tdiv(80 * li, 2447)
+    day = li - _tdiv(2447 * j, 80)
+    li = _tdiv(j, 11)
+    return 100 * (n - 49) + i + li, j + 2 - 12 * li, day
+
+
+class Connection:
+    """One NPS connection. One in-flight statement at a time — hold it in a
+    pool or open one per task for concurrency."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                 host: str, database: str, user: str):
+        self._r = reader
+        self._w = writer
+        self.host = host
+        self.database = database
+        self.user = user
+        self._dbos: Optional[_Dbos] = None
+
+    # ---- transport (message envelope is BIG-endian) ------------------------
+
+    async def _send(self, payload: bytes) -> None:
+        # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+        self._w.write(struct.pack(">i", len(payload) + 4) + payload)
+        await self._w.drain()
+
+    async def _read_n(self, n: int) -> bytes:
+        try:
+            return await self._r.readexactly(n)
+        except asyncio.IncompleteReadError as e:
+            raise SmartWireError("connection closed mid-message") from e
+
+    async def _read_byte(self) -> int:
+        return (await self._read_n(1))[0]
+
+    async def _read_i32(self) -> int:
+        return struct.unpack(">i", await self._read_n(4))[0]
+
+    async def _read_body(self) -> bytes:
+        return await self._read_n(await self._read_i32())
+
+    async def _read_error_body(self) -> str:
+        """A handshake/auth step that expects a specific frame and gets 'E'
+        instead is being handed the server's own explanation of why — read
+        the ErrorResponse body and surface it, instead of reporting only
+        the frame letter. Live case: GSS auth against a user pinned to AUTH
+        LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
+        the appliance's own message and costing four rounds of guessing
+        before the real cause (visible in that discarded text) was found by
+        hand. Reused at every handshake/auth "unexpected frame" site below."""
+        body = await self._read_body()
+        return body.split(b"\0")[0].decode("utf-8", "replace").strip()
+
+    async def _expect_n(self, step: str) -> None:
+        r = await self._read_byte()
+        if r == ord("E"):
+            msg = await self._read_error_body()
+            raise SmartWireError(f"{step}: authentication failed: {msg} (frame 'E')")
+        if r != ord("N"):
+            raise SmartWireError(f"{step}: expected 'N' got 0x{r:02x}")
+
+    # ---- Kerberos ------------------------------------------------------------
+    # ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange below, each
+    # int32 length counts ONLY the bytes that follow it. Every other
+    # message on this socket (_send, and the GSS token framing in
+    # _kerberos_gss) uses a length that INCLUDES its own four bytes.
+    # Confusing the two corrupts every length in the sendauth exchange
+    # and hangs the server waiting for bytes that never arrive — kept as
+    # two separate tiny helpers rather than one "clever" shared one so
+    # that mistake can't happen by accident.
+
+    async def _write_lp(self, payload: bytes) -> None:
+        self._w.write(struct.pack(">i", len(payload)) + payload)
+        await self._w.drain()
+
+    async def _read_lp(self) -> bytes:
+        n = await self._read_i32()
+        if n < 0 or n > (1 << 20):
+            raise SmartWireError(f"Kerberos: implausible field length {n} from server")
+        return await self._read_n(n) if n else b""
+
+    async def _kerberos_sendauth(self) -> None:
+        """AUTH_REQ_KRB5 (code 2) — the legacy krb5_sendauth exchange this
+        driver actually takes. Idiomatic port of smartwire.c's
+        krb_auth_sendauth, byte-for-byte identical on the wire; see that
+        function's comments for the full narrative. Everything
+        Kerberos-side that can fail happens before the first byte goes
+        out, so a failure here never leaves a half-written token on the
+        wire."""
+        ctx = _kerberos.Context(self.host)
+        try:
+            token, _complete = ctx.step(b"")
+            ap_req = _kerberos.strip_gss(token)
+
+            # Two SEPARATE length-prefixed fields, not one blob, both
+            # carrying their trailing NUL inside the counted length (19
+            # and 8) — exactly what MIT's krb5_sendauth() puts on the wire.
+            await self._write_lp(b"KRB5_SENDAUTH_V1.0\x00")
+            await self._write_lp(b"netezza\x00")
+
+            # ★ ONE ACK BYTE, easy to miss: the server answers the two
+            # strings with a single byte (0 = accepted) before it will
+            # even look at the AP-REQ. Skip it and every later read is one
+            # byte out of phase — a nonsense AP-REP length, then a hang.
+            ack = await self._read_byte()
+            if ack != 0:
+                raise SmartWireError(
+                    "Kerberos: server rejected the sendauth handshake "
+                    f"(ack byte 0x{ack:02x}) — the appliance may not have "
+                    "Kerberos enabled for this database/user")
+
+            await self._write_lp(ap_req)
+
+            status = await self._read_i32()
+            if status != 0:
+                raise SmartWireError(
+                    f"Kerberos: appliance rejected the AP-REQ (status {status}) "
+                    "— the ticket is for the wrong service principal, or the "
+                    "appliance's keytab does not match the KDC")
+
+            ap_rep = await self._read_lp()
+            if not ap_rep or ap_rep[0] != 0x6f:
+                got = f"{len(ap_rep)} bytes starting 0x{ap_rep[0]:02x}" if ap_rep else "0 bytes"
+                raise SmartWireError(
+                    f"Kerberos: expected a bare AP-REP (tag 0x6f), got {got}")
+
+            # Complete mutual auth. The server already accepted our AP-REQ
+            # by this point (it could not have produced an AP-REP
+            # otherwise), so a hiccup here does not make the connection
+            # unusable — but it must never be silently swallowed.
+            try:
+                ctx.step(_kerberos.wrap_gss(ap_rep))
+            except _kerberos.KerberosError as e:
+                import sys
+                print(f"smartwire_async: warning: Kerberos AP-REP mutual-auth "
+                      f"verification failed: {e}", file=sys.stderr)
+        finally:
+            ctx.close()
+
+    async def _kerberos_gss(self) -> None:
+        """AUTH_REQ_GSS (code 7) — PostgreSQL-style GSS-API exchange.
+        Not the path this driver takes today (CLIENT_TYPE_ODBC gets code
+        2 on NPS 7.2) but implemented so a differently configured
+        appliance offering it still authenticates. Tokens travel in
+        NORMAL message framing (length includes itself); server reply
+        tokens come back [int32 len][token] with the length EXCLUDING
+        itself, after an 'R' + AUTH_GSS_CONTINUE header."""
+        ctx = _kerberos.Context(self.host)
+        try:
+            token, _complete = ctx.step(b"")
+            await self._send(token)
+            while True:
+                tag = await self._read_byte()
+                if tag == ord("E"):
+                    msg = await self._read_error_body()
+                    raise SmartWireError(f"GSS auth: authentication failed: {msg} (frame 'E')")
+                if tag != ord("R"):
+                    raise SmartWireError(
+                        f"GSS auth: expected 'R' continuation, got 0x{tag:02x}")
+                code = await self._read_i32()
+                if code == _AUTH_OK:
+                    return
+                if code != _AUTH_GSS_CONTINUE:
+                    raise SmartWireError(
+                        f"GSS auth: unexpected auth code {code} (expected 8 or 0)")
+                token_in = await self._read_lp()
+                token_out, _complete = ctx.step(token_in)
+                if token_out:
+                    await self._send(token_out)
+        finally:
+            ctx.close()
+
+    # ---- public API ---------------------------------------------------------
+
+    async def query(self, sql: str) -> Result:
+        """Run a SQL statement. Row-returning statements fill columns/rows;
+        DDL/DML set update_count. Raises SmartWireError on server error (the
+        connection remains usable — the driver drains to ready)."""
+        # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+        self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
+        await self._w.drain()
+
+        res = Result()
+        self._dbos = None            # descriptor is per-statement
+        unload = None
+        try:
+            while True:
+                r = await self._read_byte()
+                await self._read_n(4)  # 4-byte marker follows every control byte
+                ch = chr(r)
+                if ch == "Z":          # ReadyForQuery: len (always 0) + body
+                    await self._read_body()
+                    # GH #5: the server is ready again, so the connection is back
+                    # in sync and a recorded containment refusal can now be
+                    # surfaced as this statement's failure.
+                    refused = getattr(self, "_ext_refused", None)
+                    if refused is not None:
+                        self._ext_refused = None
+                        raise SmartWireError(refused)
+                    return res
+                if ch == "I":          # EmptyQueryResponse: no length field
+                    return res
+                if ch == "T":          # row descriptor
+                    body = await self._read_body()
+                    n = struct.unpack(">h", body[:2])[0]
+                    p = 2
+                    for _ in range(n):
+                        z = body.index(0, p)
+                        name = body[p:z].decode()
+                        p = z + 1
+                        oid = struct.unpack(">i", body[p:p + 4])[0]
+                        p += 4 + 2 + 4 + 1   # oid, typlen, atttypmod, format
+                        res.columns.append((name, oid))
+                elif ch == "D":        # PG-style row: bitmap + len-prefixed values
+                    body = await self._read_body()
+                    n = len(res.columns)
+                    bm = body[:(n + 7) // 8]
+                    p = len(bm)
+                    row: List[Optional[str]] = [None] * n
+                    for i in range(n):
+                        if not (bm[i // 8] >> (7 - i % 8)) & 1:
+                            continue
+                        incl = struct.unpack(">i", body[p:p + 4])[0]
+                        p += 4
+                        # on our UTF-8 session every 'D' value is UTF-8
+                        row[i] = body[p:p + incl - 4].decode()
+                        p += incl - 4
+                    res.rows.append(row)
+                elif ch == "X":        # dbos tuple descriptor (real tables)
+                    self._dbos = _Dbos(await self._read_body())
+                elif ch == "Y":        # dbos data tuple
+                    body = await self._read_body()
+                    if self._dbos is None:
+                        raise SmartWireError("'Y' before 'X'")
+                    res.rows.append(self._dbos.decode(body, len(res.columns)))
+                elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
+                    tag = (await self._read_body()).split(b"\0")[0].split()
+                    if len(tag) >= 3 and tag[0] == b"INSERT":
+                        res.update_count = int(tag[2])
+                    elif len(tag) >= 2 and tag[0] in (b"UPDATE", b"DELETE"):
+                        res.update_count = int(tag[1])
+                elif ch == "E":
+                    # Server error. Drain to ReadyForQuery BEFORE raising, or
+                    # the connection desyncs one message per statement.
+                    emsg = (await self._read_body()).split(b"\0")[0]
+                    await self._drain_to_ready()
+                    raise SmartWireError(emsg.decode("utf-8", "replace").strip())
+                elif ch in "NPL":      # notice / portal / log
+                    await self._read_body()
+                # ---- external-table data channel (REMOTESOURCE 'odbc') -----
+                elif ch == "u":
+                    unload = await self._ext_unload_init()
+                elif ch == "U":
+                    if unload is None:
+                        raise SmartWireError("'U' before 'u'")
+                    await self._ext_unload_data(unload)
+                    unload = None
+                elif ch == "l":
+                    await self._ext_load_file()
+                elif ch == "x":
+                    await self._read_n(4)
+                    raise SmartWireError("external table: cancelled by server (parser abort)")
+                elif ch == "e":
+                    await self._ext_receive_log()
+                else:
+                    raise SmartWireError(f"unexpected message type 0x{r:02x}")
+        finally:
+            if unload is not None:
+                unload.close()         # never leak the handle on an error path
+
+    async def execute(self, sql: str) -> int:
+        """DDL/DML helper: the affected-row count (0 when the tag has none)."""
+        return max((await self.query(sql)).update_count, 0)
+
+    async def query_params(self, sql: str, params: Sequence) -> Result:
+        """Injection-safe '?' binding by client-side interpolation (NPS's
+        simple-query channel has no server-side binds). Strings are
+        single-quoted with every quote doubled — on NPS a backslash is a
+        literal character, so quote-doubling is the complete defence.
+        Placeholders inside string literals in the template are untouched."""
+        out = []
+        in_str = False
+        p = 0
+        for ch in sql:
+            if ch == "'":
+                in_str = not in_str
+            if ch == "?" and not in_str:
+                if p >= len(params):
+                    raise SmartWireError(f"parameter {p + 1} not supplied")
+                out.append(_literal(params[p]))
+                p += 1
+            else:
+                out.append(ch)
+        if p != len(params):
+            raise SmartWireError(f"{len(params)} parameters supplied but {p} placeholders")
+        return await self.query("".join(out))
+
+    async def close(self) -> None:
+        self._w.close()
+        try:
+            await self._w.wait_closed()
+        except Exception:      # closing a torn connection must never raise
+            pass
+
+    # After a server error: consume the stream up to ReadyForQuery so the
+    # connection stays usable for the next statement.
+    async def _drain_to_ready(self) -> None:
+        while True:
+            r = await self._read_byte()
+            await self._read_n(4)
+            if r == ord("I"):
+                continue
+            await self._read_body()
+            if r == ord("Z"):
+                return
+
+    # ---- external tables ----------------------------------------------------
+    # The appliance streams table data over THIS socket; the client
+    # reads/writes the local file named in the SQL's DATAOBJECT clause.
+    # File I/O here is the ordinary blocking kind — these are local disk
+    # writes between socket reads, the same trade asyncpg makes for COPY.
+
+    # ---- external-table path containment (GH #5) ---------------------------
+
+    def _ext_refuse(self, message: str) -> None:
+        """Record a containment refusal without disturbing the wire.
+
+        It cannot be raised where it happens: the external-table channel is
+        mid-conversation, and abandoning it leaves the connection one message out
+        of phase for every later statement (the same desync trap as surfacing a
+        server 'E' without draining to 'Z'). So the refusal is recorded, the
+        protocol carried to its normal end with the data discarded, and the
+        statement failed once the server is ready again.
+        """
+        if getattr(self, "_ext_refused", None) is None:
+            self._ext_refused = message          # keep the FIRST reason
+
+    def _checked_ext_path(self, candidate: str):
+        """Resolve a server-supplied exttab path; None when refused.
+
+        Compares CANONICAL paths. A string-prefix test is worthless: it passes
+        "..", an absolute path, a symlink pointing out, and a sibling directory
+        that merely shares the prefix ("/allowedevil" vs "/allowed"). The path
+        often does not exist yet (an unload creates it), so the PARENT is resolved
+        and the file name re-attached.
+        """
+        root_cfg = getattr(self, "_local_data_dir", None)
+        if not root_cfg:
+            return candidate                     # unset: behaviour unchanged
+        try:
+            root = _os.path.realpath(root_cfg)
+        except OSError as e:
+            self._ext_refuse(f"external-table containment: local_data_dir "
+                             f"{root_cfg!r} cannot be resolved: {e}")
+            return None
+        base = _os.path.basename(candidate)
+        if not base or base in (".", ".."):
+            self._ext_refuse(f"external-table path refused: the server asked for "
+                             f"{candidate!r}, whose final component is not a file name")
+            return None
+        parent = _os.path.dirname(candidate) or "."
+        try:
+            resolved = _os.path.join(_os.path.realpath(parent), base)
+        except OSError as e:
+            self._ext_refuse(f"external-table path refused: the server asked for "
+                             f"{candidate!r}, whose directory cannot be resolved: {e}")
+            return None
+        if resolved != root and not resolved.startswith(root.rstrip(_os.sep) + _os.sep):
+            self._ext_refuse(
+                f"external-table path refused: the server asked for {candidate!r}, "
+                f"which resolves to {resolved!r}, outside the configured "
+                f"local_data_dir {root!r}. This is the GH #5 containment check; it "
+                f"fires when an appliance (or something impersonating one) names a "
+                f"path outside the allowlist.")
+            return None
+        return resolved
+
+    async def _ext_unload_init(self):
+        await self._read_n(26)                    # 10 preamble + 16 reserved
+        raw = await self._read_n(await self._read_i32())
+        # path may arrive NUL-terminated with the NUL counted — strip it
+        path = raw.split(b"\0")[0].decode().strip()
+        # Refused: keep speaking the protocol -- ack and stream as usual -- but
+        # send the bytes to os.devnull so nothing lands outside the allowlist and
+        # no temp litter is left. The statement fails at 'Z'.
+        target = self._checked_ext_path(path)
+        f = open(target if target is not None else _os.devnull, "ab")
+        self._w.write(b"\0\0\0\0")                # ack: file open, start sending
+        await self._w.drain()
+        return f
+
+    async def _ext_unload_data(self, f) -> None:
+        await self._read_n(4)                     # leading pad
+        try:
+            while True:
+                status = await self._read_i32()
+                if status == _EXTAB_DATA:
+                    f.write(await self._read_n(await self._read_i32()))
+                elif status == _EXTAB_DONE:
+                    return
+                elif status == _EXTAB_ERROR:
+                    l1 = struct.unpack(">H", await self._read_n(2))[0]
+                    emsg = (await self._read_n(l1)).decode("utf-8", "replace")
+                    l2 = struct.unpack(">H", await self._read_n(2))[0]
+                    eobj = (await self._read_n(l2)).decode("utf-8", "replace")
+                    raise SmartWireError(f"external table unload failed: {emsg} ({eobj})")
+                else:
+                    return                        # unknown status ends the stream
+        finally:
+            f.close()
+
+    async def _ext_load_file(self) -> None:
+        await self._read_n(4)                     # fixed pad
+        name = bytearray()
+        while (b := await self._read_byte()) != 0:
+            name.append(b)
+        await self._read_n(4)                     # host version
+        self._w.write(struct.pack(">i", 1))       # client version = 1
+        await self._w.drain()
+        await self._read_n(4)                     # format (unused)
+        block = await self._read_i32()
+        load_from = self._checked_ext_path(bytes(name).decode())
+        if load_from is None:
+            # The version exchange has happened and the server is waiting for
+            # data blocks, so send an immediate DONE rather than abandoning the
+            # conversation; an early return would desync the connection.
+            self._w.write(struct.pack(">i", _EXTAB_DONE))
+            await self._w.drain()
+            return
+        with open(load_from, "rb") as f:
+            while True:
+                data = f.read(block)
+                if data:
+                    self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
+                    await self._w.drain()
+                if len(data) < block:
+                    break                         # short block = EOF
+        self._w.write(struct.pack(">i", _EXTAB_DONE))
+        await self._w.drain()
+
+    async def _ext_receive_log(self) -> None:
+        raw = await self._read_n(await self._read_i32())
+        directory = raw.split(b"\0")[0].decode().strip()   # NUL counted in len
+        name = bytearray()
+        while (b := await self._read_byte()) != 0:
+            name.append(b)
+        log_type = await self._read_i32()
+        suffix = {1: ".nzlog", 2: ".nzbad", 3: ".nzstats"}.get(log_type, ".log")
+        # A refusal must NOT return early: the log stream is already in flight
+        # and abandoning it mid-message desyncs the connection. Drain to the
+        # terminator either way and write nothing.
+        log_to = self._checked_ext_path(
+            _os.path.join(directory, bytes(name).decode() + suffix))
+        with open(log_to if log_to is not None else _os.devnull, "ab") as f:
+            while True:
+                n = await self._read_i32()
+                if n == 0:
+                    break                         # zero length = end of stream
+                f.write(await self._read_n(n))
+
+
+def _literal(v) -> str:
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    s = str(v)
+    # The simple-query wire message is the SQL text followed by a single
+    # trailing NUL, so the appliance reads the query as a NUL-terminated
+    # string. A parameter value containing '\0' would truncate the rendered
+    # SQL at that byte -- silently dropping everything after it, including
+    # the closing quote and any trailing predicate an application relies on
+    # for authorization (e.g. "... AND owner_id = '<param>' AND deleted =
+    # false"). That's a NUL-truncation injection vector, so it is refused
+    # rather than passed through.
+    if "\0" in s:
+        raise SmartWireError("parameter value contains a NUL byte, which would truncate the query on the wire")
+    s = s.replace("'", "''")
+    return f"'{s}'"
+
+
+# --- TLS certificate verification (GH #3) -----------------------------------
+
+_TLS_WARNED = False
+
+
+def _warn_unverified_tls_once() -> None:
+    """Once per PROCESS, not per connection: a pool opening hundreds of
+    connections must not bury the log, but the operator must still be told the
+    channel is unauthenticated."""
+    global _TLS_WARNED
+    if _TLS_WARNED:
+        return
+    _TLS_WARNED = True
+    print("smartwire: WARNING - TLS is encrypting this connection but NOT "
+          "verifying the server certificate, so it is not protected against an "
+          "active man-in-the-middle. Fix: ssl_verify=\"ca\" with "
+          "ssl_root_cert=<pem>, pinning the appliance certificate from "
+          "<data-dir>/security/server-cert.pem.", file=_sys.stderr)
+
+
+def _build_ssl_context(ssl_verify, ssl_root_cert):
+    """Build the client SSL context for the requested verification mode."""
+    mode = (ssl_verify or "none").strip().lower()
+    # Naming a certificate to trust and then not verifying against it is never
+    # what anyone means, so a root cert on its own implies "ca".
+    if mode == "none" and ssl_root_cert:
+        mode = "ca"
+    if mode not in ("none", "ca", "full"):
+        raise SmartWireError(
+            f'ssl_verify must be none, ca or full (got {ssl_verify!r}). Use "ca" '
+            'with ssl_root_cert for a self-signed appliance certificate; "full" '
+            "also checks the hostname and cannot pass against a stock appliance "
+            "certificate.")
+
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present (modern
+    # OpenSSL defaults reject them outright). This governs PARAMETER STRENGTH,
+    # not whether the certificate is checked — ssl_verify decides that.
+    ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+
+    if mode == "none":
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        _warn_unverified_tls_once()
+        return ctx
+
+    # check_hostname must be cleared BEFORE verify_mode is set, or Python
+    # refuses the combination.
+    ctx.check_hostname = (mode == "full")
+    ctx.verify_mode = _ssl.CERT_REQUIRED
+    if ssl_root_cert:
+        try:
+            ctx.load_verify_locations(cafile=ssl_root_cert)
+        except OSError as e:
+            raise SmartWireError(
+                f"ssl_root_cert={ssl_root_cert!r} could not be loaded as a PEM "
+                f"certificate: {e}") from e
+        # Treat the pinned certificate as a trust ANCHOR in its own right.
+        # Appliance certificates are not necessarily self-signed (one measured
+        # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
+        # without this the chain cannot be built to anything trusted and pinning
+        # the certificate the appliance actually presented fails. Same reason
+        # the C and Rust ports set X509_V_FLAG_PARTIAL_CHAIN.
+        if hasattr(_ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+            ctx.verify_flags |= _ssl.VERIFY_X509_PARTIAL_CHAIN
+    else:
+        ctx.load_default_certs()
+    return ctx
+
+
+async def connect(*, host: str, database: str, user: str, password: str = None,
+                  port: int = 5480, security_level: int = 0,
+                  kerberos: bool = False,
+                  ssl_verify: str = "none",
+                  ssl_root_cert: str = None,
+                  local_data_dir: str = None) -> Connection:
+    """Open a connection. security_level: 0 prefer unsecured (default),
+    1 only unsecured, 2 prefer TLS, 3 only TLS.
+
+    ssl_verify (GH #3): "none" (default), "ca" or "full".
+      none -- encrypt without verifying the certificate.
+      ca   -- validate the chain against ssl_root_cert, or the system trust
+              store when that is not given.
+      full -- "ca" plus hostname/IP checking.
+    ssl_root_cert: PEM file holding the appliance certificate or its CA;
+      setting it implies ssl_verify="ca" (never "full").
+
+    local_data_dir (GH #5): confine external-table local file I/O to this
+      directory. None (the default) leaves behaviour unchanged. Honest threat
+      model: the path arrives in the appliance's external-table handshake, echoed
+      from the caller's OWN DATAOBJECT clause, so under the normal trust model it
+      is not attacker-controlled and this is NOT a live vulnerability. It is
+      defence-in-depth against a COMPROMISED OR SPOOFED appliance — a real
+      scenario precisely because certificate verification is off by default,
+      which lets a man-in-the-middle choose these paths.
+
+    The default is "none" for COMPATIBILITY, not preference: appliances ship
+    certificates that no trust store contains and which are, in the field,
+    long expired, so verifying by default would break every working
+    security_level 2/3 connection the moment someone upgraded this package.
+    Unverified TLS gives confidentiality against a passive observer but NO
+    protection against an active man-in-the-middle, so it warns once per
+    process. A three-way rather than a boolean because a stock appliance
+    certificate cannot satisfy hostname checking, so a boolean "verify" would
+    offer a secure mode that is impossible to use.
+
+    kerberos=True: authenticate from the caller's Kerberos ticket cache
+    (kinit) instead of a password — password is ignored in this mode. An
+    explicit opt-in: a caller who did not pass kerberos=True gets a clear
+    error if the server offers a Kerberos auth code anyway (never a
+    silent GSSAPI attempt behind a supplied password), and a caller who
+    did gets a clear error if the server does not offer one (e.g. this
+    user is not Kerberos-mapped on this appliance). Kerberos is a RUNTIME
+    capability only (ctypes against the system libgssapi_krb5.so.2) — it
+    adds no new hard dependency; a host with no Kerberos runtime still
+    connects with a password identically to before."""
+    reader, writer = await asyncio.open_connection(host, port)
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        import socket as _socket
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+    c = Connection(reader, writer, host, database, user)
+    c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
+    c._ext_refused = None
+
+    # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+    version = 6
+    await c._send(struct.pack(">hh", _HSV2_CLIENT_BEGIN, version))
+    while True:
+        r = await c._read_byte()
+        if r == ord("N"):
+            hs_version = version
+            break
+        if r == ord("M"):
+            version = await c._read_byte() - ord("0")
+            await c._send(struct.pack(">hh", _HSV2_CLIENT_BEGIN, version))
+        elif r == ord("E"):
+            msg = await c._read_error_body()
+            raise SmartWireError(f"version negotiation: authentication failed: {msg} (frame 'E')")
+        else:
+            raise SmartWireError(f"version negotiation: byte 0x{r:02x}")
+
+    # 2. database (string payloads are NUL-terminated)
+    await c._send(struct.pack(">h", _HSV2_DB) + database.encode() + b"\0")
+    await c._expect_n("send_database")
+
+    # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
+    # upgrade the transport in place); 'N' = proceed in the clear.
+    await c._send(struct.pack(">hi", _HSV2_SSL_NEGOTIATE, security_level))
+    sec = await c._read_byte()
+    if sec == ord("S"):
+        await c._send(struct.pack(">hi", _HSV2_SSL_CONNECT, 0))
+        ctx = _build_ssl_context(ssl_verify, ssl_root_cert)
+        loop = asyncio.get_event_loop()
+        transport = writer.transport
+        protocol = transport.get_protocol()
+        new_transport = await loop.start_tls(transport, protocol, ctx,
+                                             server_hostname=host)
+        # Python 3.9 has no StreamWriter.start_tls(); repointing the
+        # transports is the documented recipe for stream-level STARTTLS.
+        writer._transport = new_transport          # noqa: SLF001
+        reader._transport = new_transport          # type: ignore[attr-defined]
+    elif sec == ord("E"):
+        msg = await c._read_error_body()
+        raise SmartWireError(f"secure_session: authentication failed: {msg} "
+                           f"(frame 'E', security_level {security_level})")
+    elif sec != ord("N"):
+        raise SmartWireError(f"secure_session: byte 0x{sec:02x} "
+                           f"(security_level {security_level})")
+
+    # 4. HSV2 handshake
+    await c._send(struct.pack(">h", _HSV2_USER) + user.encode() + b"\0")
+    await c._expect_n("USER")
+    await c._send(struct.pack(">hhh", _HSV2_PROTOCOL, 3, 5))
+    await c._expect_n("PROTOCOL")
+    import os
+    await c._send(struct.pack(">hi", _HSV2_REMOTE_PID, os.getpid()))
+    await c._expect_n("REMOTE_PID")
+    await c._send(struct.pack(">hh", _HSV2_CLIENT_TYPE, _CLIENT_TYPE_ODBC))
+    await c._expect_n("CLIENT_TYPE")
+    if hs_version == _CP_VERSION_5:
+        await c._send(struct.pack(">hh", _HSV2_64BIT_VARLENA, 1))
+        await c._expect_n("64BIT_VARLENA")
+    await c._send(struct.pack(">h", _HSV2_CLIENT_DONE) + b"\0")  # no ack
+
+    # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+    # base64 with trailing '=' stripped.
+    t = await c._read_byte()
+    if t == ord("N"):
+        t = await c._read_byte()
+    if t == ord("E"):
+        msg = await c._read_error_body()
+        raise SmartWireError(f"auth: authentication failed: {msg} (frame 'E')")
+    if t != ord("R"):
+        raise SmartWireError(f"auth: expected 'R' got 0x{t:02x}")
+    code = await c._read_i32()
+    # A Kerberos-mapped user is offered code 2 or 7, which one depending
+    # on the CLIENT_TYPE this connect() announced above (see the _AUTH_KRB5
+    # comment). Handle these BEFORE the password branches: doing a
+    # GSSAPI exchange for a caller who explicitly passed a password (and
+    # didn't ask for Kerberos) would silently discard that password.
+    if code in (_AUTH_KRB5, _AUTH_GSS):
+        if not kerberos:
+            raise SmartWireError(
+                f"server requires Kerberos authentication for user "
+                f"'{user}' (auth code {code}) — pass kerberos=True to "
+                "smartwire_async.connect() instead of a password")
+        if code == _AUTH_KRB5:
+            await c._kerberos_sendauth()
+        else:
+            await c._kerberos_gss()
+        # Both exchanges consume their own 'R'+AUTH_OK on success; the
+        # post-auth drain loop below resumes exactly as it does for
+        # password auth.
+    elif kerberos:
+        # Asked for Kerberos, offered a password code: there is no
+        # ticket-based path here at all — say so instead of silently
+        # trying a password that may not even have been supplied.
+        raise SmartWireError(
+            f"kerberos=True was requested but the server offered password "
+            f"auth code {code} for user '{user}' — this user is not "
+            "Kerberos-mapped on this appliance")
+    elif code == _AUTH_PASSWORD:
+        await c._send(password.encode() + b"\0")
+    elif code in (_AUTH_MD5, _AUTH_SHA256):
+        salt = await c._read_n(2)
+        alg = hashlib.md5 if code == _AUTH_MD5 else hashlib.sha256
+        digest = alg(salt + password.encode()).digest()
+        b64 = base64.b64encode(digest).decode().rstrip("=")
+        await c._send(b64.encode() + b"\0")
+    elif code != _AUTH_OK:
+        raise SmartWireError(f"unsupported auth code {code}")
+    # consume the auth response stream up to ReadyForQuery
+    while True:
+        r = await c._read_byte()
+        if r not in (ord("R"), ord("N"), ord("E")):
+            await c._read_n(8)
+        if r == ord("R"):
+            await c._read_n(4)
+        elif r == ord("K"):
+            await c._read_n(8)
+        elif r == ord("Z"):
+            break
+        elif r == ord("E"):
+            e = await c._r.read(500)
+            raise SmartWireError("authentication failed: "
+                               + e.split(b"\0")[0].decode("utf-8", "replace").strip())
+
+    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+    # keep the stored encoding — see decode paths) + ISO dates.
+    await c.query("set nz_encoding to 'utf8'")
+    await c.query("set DateStyle to 'ISO'")
+    return c

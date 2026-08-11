@@ -1,0 +1,243 @@
+defmodule SmartWire.Dbos do
+  @moduledoc """
+  dbos tuple decoding.
+
+  DBOS is the appliance's storage/execution engine. Real table scans do NOT
+  use the PG-style 'D' row format (only frontend-computed rows do) — they
+  stream DBOS engine tuples: one 'X' descriptor per statement, one 'Y' per
+  row. Records are LITTLE-endian (unlike the big-endian message envelope):
+  fixed-size fields sit at byte offsets from record start; variable-size
+  fields are appended after `fixed_fields_size`, each prefixed with a
+  little-endian u16 that INCLUDES its own two bytes, padded to even length.
+  The null bitmap starts at record offset 2, bit k = PHYSICAL field k,
+  LSB-first within each byte. CHAR/VARCHAR carry the STORED encoding
+  (LATIN9) regardless of the session nz_encoding; N-types and JSON are UTF-8.
+
+  Verified live against NPS 7.2 and 11.2 (full type matrix E2E).
+  """
+
+  import Bitwise
+
+  # dbos field type codes (the DBOS engine enum, not PG OIDs)
+  @sw_double 2
+  @sw_int 3
+  @sw_float 4
+  @sw_date 6
+  @sw_numeric 7
+  @sw_time 8
+  @sw_timestamp 9
+  @sw_interval 10
+  @sw_timetz 11
+  @sw_bool 12
+  @sw_int1 13
+  @sw_binary 14
+  @sw_char 15
+  @sw_varchar 16
+  @sw_int2 19
+  @sw_int8 20
+  @sw_varfixedchar 21
+  @sw_geometry 22
+  @sw_varbinary 23
+  @sw_nchar 25
+  @sw_nvarchar 26
+  @sw_json 30
+  @sw_jsonb 31
+  @sw_jsonpath 32
+
+  defstruct nulls_allowed: 0, fixed_fields_size: 0, num_fields: 0, fields: []
+
+  @doc "Parse the 'X' descriptor body."
+  def parse(body) do
+    <<_version::signed-32, nulls::signed-32, _sw::32, _sws::32, _nff::32, _nvf::32,
+      ffs::signed-32, _max::32, num::signed-32, rest::binary>> = body
+
+    {fields, _} =
+      Enum.reduce(1..num//1, {[], rest}, fn _, {acc, bin} ->
+        <<type::signed-32, size::signed-32, _true_size::32, offset::signed-32,
+          phys::signed-32, _log::32, _null_ok::32, fixed::signed-32, _spring::32,
+          bin::binary>> = bin
+        {[%{type: type, size: size, offset: offset, phys: phys, fixed: fixed != 0} | acc], bin}
+      end)
+
+    # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped; we
+    # render dates ourselves.
+    %__MODULE__{nulls_allowed: nulls, fixed_fields_size: ffs, num_fields: num,
+                fields: Enum.reverse(fields)}
+  end
+
+  @doc "Decode one 'Y' message body into a row (nil = SQL NULL)."
+  def decode_tuple(%__MODULE__{} = d, body, cols) do
+    <<rec_len::signed-32, rec::binary-size(rec_len), _::binary>> = body
+
+    d.fields
+    |> Enum.take(min(cols, d.num_fields))
+    |> Enum.map(fn f ->
+      null? =
+        d.nulls_allowed != 0 and
+          band(bsr(:binary.at(rec, 2 + div(f.phys, 8)), rem(f.phys, 8)), 1) == 1
+      if null?, do: nil, else: decode_field(d, rec, f)
+    end)
+  end
+
+  # Byte offset of a field: fixed fields directly by offset; varying fields
+  # by walking the even-padded length-prefixed chain (offset = varying INDEX).
+  defp field_pos(_d, _rec, %{fixed: true, offset: o}), do: o
+  defp field_pos(d, rec, %{offset: idx}), do: walk_varying(rec, d.fixed_fields_size, idx)
+
+  defp walk_varying(_rec, p, 0), do: p
+  defp walk_varying(rec, p, n) do
+    <<_::binary-size(p), len::little-16, _::binary>> = rec
+    len = if rem(len, 2) == 0, do: len, else: len + 1 # records pad to even
+    walk_varying(rec, p + len, n - 1)
+  end
+
+  defp decode_field(d, rec, f) do
+    pos = field_pos(d, rec, f)
+    flen = f.size
+
+    case f.type do
+      @sw_int1 ->
+        <<_::binary-size(pos), v::signed-8, _::binary>> = rec
+        to_string(v)
+      @sw_int2 ->
+        <<_::binary-size(pos), v::little-signed-16, _::binary>> = rec
+        to_string(v)
+      @sw_int ->
+        <<_::binary-size(pos), v::little-signed-32, _::binary>> = rec
+        to_string(v)
+      @sw_int8 ->
+        <<_::binary-size(pos), v::little-signed-64, _::binary>> = rec
+        to_string(v)
+      @sw_double ->
+        <<_::binary-size(pos), v::little-float-64, _::binary>> = rec
+        trim_float(v)
+      @sw_float ->
+        <<_::binary-size(pos), v::little-float-32, _::binary>> = rec
+        trim_float(v)
+      @sw_bool ->
+        if :binary.at(rec, pos) == 0, do: "false", else: "true"
+      @sw_char ->
+        latin9(:binary.part(rec, pos, flen)) # fixed width, LATIN9
+      t when t in [@sw_varchar, @sw_varfixedchar] ->
+        s = latin9(varying(rec, pos))
+        if t == @sw_varfixedchar, do: String.pad_trailing(s, flen), else: s
+      t when t in [@sw_nchar, @sw_nvarchar, @sw_json, @sw_jsonb, @sw_jsonpath] ->
+        s = varying(rec, pos) # UTF-8 on the wire
+        if t == @sw_nchar, do: String.pad_trailing(s, div(flen, 4)), else: s
+      t when t in [@sw_binary, @sw_varbinary, @sw_geometry] ->
+        varying(rec, pos) # raw bytes, unmodified
+      @sw_date ->
+        <<_::binary-size(pos), days::little-signed-32, _::binary>> = rec
+        {y, m, dd} = j2date(days + date2j(2000, 1, 1))
+        pad4(y) <> "-" <> pad2(m) <> "-" <> pad2(dd)
+      @sw_time ->
+        <<_::binary-size(pos), us::little-signed-64, _::binary>> = rec
+        fmt_time(us)
+      @sw_timestamp ->
+        <<_::binary-size(pos), us::little-signed-64, _::binary>> = rec
+        days = Integer.floor_div(us, 86_400_000_000)
+        rem_us = us - days * 86_400_000_000
+        {y, m, dd} = j2date(days + date2j(2000, 1, 1))
+        pad4(y) <> "-" <> pad2(m) <> "-" <> pad2(dd) <> " " <> fmt_time(rem_us)
+      @sw_interval ->
+        <<_::binary-size(pos), us::little-signed-64, months::little-signed-32, _::binary>> = rec
+        prefix = if months != 0,
+          do: "#{div(months, 12)} years #{rem(months, 12)} mons ", else: ""
+        days = div(us, 86_400_000_000)
+        rem_us = rem(us, 86_400_000_000)
+        mid = if days != 0, do: "#{days} days ", else: ""
+        prefix <> mid <> fmt_time(abs(rem_us))
+      @sw_timetz ->
+        <<_::binary-size(pos), us::little-signed-64, zone::little-signed-32, _::binary>> = rec
+        zh = div(abs(zone), 3600)
+        zm = div(rem(abs(zone), 3600), 60)
+        sign = if zone <= 0, do: "+", else: "-" # west-positive convention
+        fmt_time(us) <> sign <> pad2(zh) <> if zm != 0, do: ":" <> pad2(zm), else: ""
+      @sw_numeric ->
+        # size packs precision/scale; value is 1/2/4 little-endian 32-bit
+        # words, MOST significant word first, two's complement. Elixir
+        # integers are arbitrary precision, so assemble directly.
+        prec = band(bsr(f.size, 8), 0x7F)
+        scale = band(f.size, 0xFF)
+        words = cond do
+          prec <= 9 -> 1
+          prec <= 18 -> 2
+          true -> 4
+        end
+        acc =
+          Enum.reduce(0..(words - 1), 0, fn w, acc ->
+            <<_::binary-size(pos + w * 4), word::little-unsigned-32, _::binary>> = rec
+            bor(bsl(acc, 32), word)
+          end)
+        acc = if acc >= bsl(1, 32 * words - 1), do: acc - bsl(1, 32 * words), else: acc
+        fmt_decimal(acc, scale)
+      _ ->
+        # unrecognised dbos type code (formerly NZ_UNKNOWN) and anything unhandled: varying text
+        varying(rec, pos)
+    end
+  end
+
+  # A varying field: little-endian u16 length that INCLUDES its own 2 bytes.
+  defp varying(rec, pos) do
+    <<_::binary-size(pos), len::little-16, _::binary>> = rec
+    :binary.part(rec, pos + 2, len - 2)
+  end
+
+  # LATIN9 (ISO 8859-15) → String. LATIN9 == LATIN1 except EIGHT positions.
+  @latin9_map %{0xA4 => "€", 0xA6 => "Š", 0xA8 => "š", 0xB4 => "Ž",
+                0xB8 => "ž", 0xBC => "Œ", 0xBD => "œ", 0xBE => "Ÿ"}
+  defp latin9(bytes) do
+    for <<b <- bytes>>, into: "" do
+      Map.get(@latin9_map, b) || <<b::utf8>> # LATIN1 == first 256 code points
+    end
+  end
+
+  defp trim_float(v) do
+    s = to_string(v)
+    if String.ends_with?(s, ".0"), do: binary_part(s, 0, byte_size(s) - 2), else: s
+  end
+
+  defp fmt_decimal(v, 0), do: to_string(v)
+  defp fmt_decimal(v, scale) do
+    neg = v < 0
+    abs = v |> abs() |> to_string() |> String.pad_leading(scale + 1, "0")
+    split = byte_size(abs) - scale
+    (if neg, do: "-", else: "") <>
+      binary_part(abs, 0, split) <> "." <> binary_part(abs, split, scale)
+  end
+
+  defp fmt_time(micros) do
+    s = div(micros, 1_000_000)
+    frac = rem(micros, 1_000_000)
+    t = pad2(div(s, 3600)) <> ":" <> pad2(div(rem(s, 3600), 60)) <> ":" <> pad2(rem(s, 60))
+    if frac == 0 do
+      t
+    else
+      t <> "." <> (frac |> Integer.to_string() |> String.pad_leading(6, "0")
+                        |> String.trim_trailing("0"))
+    end
+  end
+
+  defp pad2(n), do: n |> Integer.to_string() |> String.pad_leading(2, "0")
+  defp pad4(n), do: n |> Integer.to_string() |> String.pad_leading(4, "0")
+
+  # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm needs
+  # C-style truncation toward zero — Elixir's `div/2` truncates, matching.
+  defp date2j(y, m, d) do
+    m12 = div(m - 14, 12)
+    div(1461 * (y + 4800 + m12), 4) + div(367 * (m - 2 - 12 * m12), 12) -
+      div(3 * div(y + 4900 + m12, 100), 4) + d - 32075
+  end
+
+  defp j2date(jd) do
+    l = jd + 68569
+    n = div(4 * l, 146_097)
+    l = l - div(146_097 * n + 3, 4)
+    i = div(4000 * (l + 1), 1_461_001)
+    l = l + 31 - div(1461 * i, 4)
+    j = div(80 * l, 2447)
+    day = l - div(2447 * j, 80)
+    l = div(j, 11)
+    {100 * (n - 49) + i + l, j + 2 - 12 * l, day}
+  end
+end

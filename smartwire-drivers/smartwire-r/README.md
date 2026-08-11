@@ -1,0 +1,85 @@
+# netezza.R - pure base-R driver for IBM® Netezza®
+
+Query IBM Netezza (NPS) from R with **zero packages**: no CRAN installs, no
+ODBC, no RJDBC/Java. The NPS wire protocol is implemented in one base-R
+file - including the login-handshake hashes, because base R has no
+raw-bytes digest and enterprise networks often cannot reach CRAN.
+
+Verified live against classic **NPS 7.2** (MD5 auth) and current
+**NPS 11.2** (SHA-256 auth) from the same code path.
+
+## Quick start
+
+```r
+source("R/smartwire.R")
+
+con <- sw_connect("nps-host", "DEVELOPMENT", "admin", "secret")
+
+df <- sw_query(con, "SELECT id, name FROM customers")
+# a data.frame of character columns; NA = SQL NULL; attr(df, "oids") has types
+
+# injection-safe '?' parameters
+df <- sw_query_params(con, "SELECT * FROM customers WHERE name = ?",
+                      list("O'Brien"))
+
+n <- sw_execute(con, "UPDATE customers SET active = false WHERE id = 42")
+
+sw_close(con)
+```
+
+## Feature matrix (all live-tested on NPS 7.2 and 11.2)
+
+| Capability | Status |
+|---|---|
+| Connect + authenticate (MD5 / SHA-256, negotiated) | ✅ |
+| Full type decoding incl. real-table scans (dbos tuples) | ✅ exact BIGINT + NUMERIC(38) via digit arithmetic |
+| Injection-safe `?` parameters | ✅ |
+| Affected-row counts | ✅ |
+| External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
+| Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
+| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+
+## Kerberos
+
+**Not supported, on purpose.** Kerberos authentication requires calling
+into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
+`gss_init_sec_context()` handshake - there is no pure-R way to do this.
+Base R's dynamic-loading primitives (`dyn.load`, `.C`, `.Call`) load a
+*compiled shared object that already exports R-callable entry points* -
+they cannot call an arbitrary existing C function (like `gss_init_sec_context`,
+which takes several struct-by-pointer arguments) without first writing and
+**compiling** a small C (or C++/Rcpp) glue layer that marshals R values
+into those structs. That compile step is exactly the dependency this
+driver is built to avoid (a C toolchain, `R CMD SHLIB`, a per-platform
+build artifact) - the opposite of "one `.R` file, `source()` it, works
+anywhere." Julia's `ccall` and Ruby's `fiddle` can call `gss_init_sec_context`
+directly with no compile step because calling an arbitrary C function
+by address is a language/stdlib feature in those runtimes; it is not one
+in base R.
+
+Two honest workarounds:
+1. **Password authentication** - fully supported today (MD5 and
+   SHA-256, negotiated automatically).
+2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
+   or Rust smartwire drivers all implement it live against NPS.
+
+External tables (`REMOTESOURCE 'odbc'`):
+
+```r
+sw_execute(con, paste0(
+  "CREATE EXTERNAL TABLE '/data/out.dat' ",
+  "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t"))
+```
+
+Values arrive as character columns rendered exactly like the appliance's
+text output - coerce with `as.integer`/`as.numeric`/`as.Date` per
+`attr(df, "oids")` as your analysis needs.
+
+Packaged publication coming soon. Until then: `source()` the single file.
+
+---
+Built by [Smart Associates](https://smart-associates.biz) - two decades of
+IBM Netezza engineering. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

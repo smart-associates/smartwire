@@ -1,0 +1,459 @@
+SmartWire Kerberos auto-config + DBeaver auto-registration -- proof transcript
+Branch: driver-native-packages
+Date: 2026-07-29
+
+All real domain/realm/hostname values below are replaced with the placeholders
+SMART.LAB / smart.lab per project sanitisation policy. Discovery logic ran for
+real against this session's actual lab domain and the Windows base host's
+actual domain in every case; only the printed value has been substituted here.
+
+================================================================================
+1. setup-kerberos.sh -- Linux, using --root overrides (never touched the real
+   /etc/krb5.conf, which is in active use for other lab testing)
+================================================================================
+
+--- No file exists yet: created cleanly, no BOM ---
+$ sh setup-kerberos.sh --configure --root /tmp/krbtest/root
+Wrote Kerberos config to: /tmp/krbtest/root/etc/krb5.conf
+Discovered realm: SMART.LAB (dns_lookup_realm/dns_lookup_kdc will resolve KDCs at runtime)
+Recorded what was configured to: <handoff-root>/SmartWire-IT-Request/README-WHAT-WAS-CONFIGURED.md
+rc=0
+$ od -An -tx1 -N3 /tmp/krbtest/root/etc/krb5.conf
+ 5b 6c 69      # "[li" -- no EF BB BF BOM prefix
+
+--- File exists, missing our realm entirely: surgical merge, diff proves
+    everything pre-existing was left untouched ---
+before:
+    [libdefaults]
+        dns_lookup_realm = true
+
+$ sh setup-kerberos.sh --configure --root /tmp/krbtest/root
+Found an existing Kerberos config at: /tmp/krbtest/root/etc/krb5.conf
+Backed up existing config to: /tmp/krbtest/root/etc/krb5.conf.20260729-113449.bak
+Added (everything pre-existing was left untouched):
+  - [libdefaults] default_realm = SMART.LAB
+  - [libdefaults] dns_lookup_kdc = true
+  - [libdefaults] rdns = false
+  - [libdefaults] udp_preference_limit = 1
+  - [libdefaults] forwardable = true
+  - [realms] section with SMART.LAB stanza
+  - [domain_realm] section with smart.lab mapping
+Recorded what was configured/found to: <handoff-root>/SmartWire-IT-Request/README-WHAT-WAS-CONFIGURED.md
+rc=0
+
+diff -u before after:
+ [libdefaults]
++    default_realm = SMART.LAB  # added by the SmartWire installer
++    dns_lookup_kdc = true  # added by the SmartWire installer
++    rdns = false  # added by the SmartWire installer
++    udp_preference_limit = 1  # added by the SmartWire installer
++    forwardable = true  # added by the SmartWire installer
+     dns_lookup_realm = true
++
++[realms]
++    SMART.LAB = {
++        # added by the SmartWire installer -- kdc/admin_server are
++        # discovered via DNS SRV records (dns_lookup_kdc=true), so
++        # none are listed explicitly here.
++    }
++
++[domain_realm]
++    .smart.lab = SMART.LAB  # added by the SmartWire installer
++    smart.lab = SMART.LAB  # added by the SmartWire installer
+
+--- Idempotency: run --configure again on the merged file ---
+$ sh setup-kerberos.sh --configure --root /tmp/krbtest/root
+Found an existing Kerberos config at: /tmp/krbtest/root/etc/krb5.conf
+Already has everything this driver needs -- left completely untouched.
+rc=0
+$ diff after1.conf after2.conf
+(no output -- byte-identical, confirmed)
+
+--- Conflicting value: an existing default_realm/rdns/udp_preference_limit
+    that DIFFER from our recommendation are kept, never overwritten,
+    and reported as conflicts, plus everything still-missing is merged ---
+before:
+    [libdefaults]
+        default_realm = OTHER.EXAMPLE.COM
+        rdns = true
+        udp_preference_limit = 0
+
+$ sh setup-kerberos.sh --configure --root /tmp/krbtest2/root
+Found an existing Kerberos config at: /tmp/krbtest2/root/etc/krb5.conf
+Backed up existing config to: ...bak
+Added (everything pre-existing was left untouched):
+  - [libdefaults] dns_lookup_realm = true
+  - [libdefaults] dns_lookup_kdc = true
+  - [libdefaults] forwardable = true
+  - [realms] section with SMART.LAB stanza
+  - [domain_realm] section with smart.lab mapping
+Existing values kept as-is (differ from our recommendation):
+  - your config sets default_realm = OTHER.EXAMPLE.COM; this driver works best with SMART.LAB, because identifies which realm Java should authenticate against by default. We have NOT changed your setting -- please review.
+  - your config sets rdns = true; this driver works best with false, because without this, the client canonicalises the target host via reverse DNS and builds the WRONG service principal, producing "Server not found in Kerberos database". We have NOT changed your setting -- please review.
+  - your config sets udp_preference_limit = 0; this driver works best with 1, because an AS-REP carrying an AD PAC (Privilege Attribute Certificate) exceeds the usual UDP datagram limit and truncates silently over UDP, appearing as a misleading preauth error. We have NOT changed your setting -- please review.
+WARNING: rdns is set to 'true' (recommended: false).
+WARNING: udp_preference_limit is 0 (recommended: 1, to force TCP).
+rc=10
+after (excerpt): OTHER.EXAMPLE.COM / rdns=true / udp_preference_limit=0 ALL
+                 STILL PRESENT UNCHANGED; only the missing keys/sections were added.
+
+--- --check on the same file: reports identically, WRITES NOTHING ---
+$ sh setup-kerberos.sh --check --root /tmp/krbtest2/root
+Auditing: /tmp/krbtest2/root/etc/krb5.conf
+Existing values kept as-is (differ from our recommendation): [... same 3 lines as above ...]
+WARNING: rdns is set to 'true' ...
+WARNING: udp_preference_limit is 0 ...
+rc=10
+$ diff -q check-before.conf check-after.conf
+(no output -- --check wrote nothing, confirmed)
+
+================================================================================
+2. --check severities (all 5 required cases), each against a temp fixture
+================================================================================
+
+--- BLOCKER: UTF-8 BOM ahead of [libdefaults] ---
+$ printf '\xef\xbb\xbf[libdefaults]\n    default_realm = SMART.LAB\n' > krb5.conf
+$ sh setup-kerberos.sh --check --root ...
+BLOCKER: The config file starts with a UTF-8 byte-order mark (BOM).
+         Consequence: the parser fails on line 1 -- both MIT's and Java's
+         Kerberos config readers reject a BOM ahead of the first section
+         header (the identical bug class this project shipped once already,
+         in a different file, drivers.xml). Fix: re-save the file as UTF-8
+         WITHOUT a byte-order mark.
+BLOCKER: No default_realm set in [libdefaults].   <- BOM also hides the section
+         from our own scanner, exactly like a real parser
+rc=20
+
+--- BLOCKER: missing default_realm, otherwise clean ---
+[libdefaults]
+    rdns = false
+    udp_preference_limit = 1
+$ sh setup-kerberos.sh --check ...
+BLOCKER: No default_realm set in [libdefaults].
+         Expected: default_realm = <YOUR-REALM> (we would use SMART.LAB).
+         Consequence: the JDBC/Java driver reports "No Kerberos ticket found"
+         and JGSS reports "Unable to obtain Principal Name for
+         authentication", even while `klist` shows plenty of healthy
+         tickets ...
+rc=20
+
+--- WARNING: rdns = true (already shown above in the conflict scenario) ---
+--- WARNING: udp_preference_limit = 0 (already shown above) ---
+
+--- Clean bill of health: fully correct file ---
+[libdefaults]
+    default_realm = SMART.LAB
+    dns_lookup_realm = true
+    dns_lookup_kdc = true
+    rdns = false
+    udp_preference_limit = 1
+    forwardable = true
+[realms]
+    SMART.LAB = { }
+$ sh setup-kerberos.sh --check ...
+Auditing: .../krb5.conf
+Would add if --configure were run:
+  - [domain_realm] section with smart.lab mapping   <- only missing piece
+Clean bill of health -- no findings.
+rc=0
+
+================================================================================
+3. --check run READ-ONLY against THIS HOST'S REAL /etc/krb5.conf
+   (never modified -- sha256sum before/after proves it)
+================================================================================
+$ sha256sum /etc/krb5.conf > before.sha256
+$ sh setup-kerberos.sh --check
+Auditing: /etc/krb5.conf
+Clean bill of health -- no findings.
+rc=0
+$ sha256sum -c before.sha256
+/etc/krb5.conf: OK
+REAL /etc/krb5.conf UNCHANGED -- confirmed.
+
+================================================================================
+4. setup-dbeaver.sh -- ps -ef/ps ax fallback when pgrep is unavailable
+================================================================================
+Test harness: setup/tests/test-dbeaver-detection-fallback.sh. Builds a
+minimal PATH with no pgrep-providing directory, launches a genuinely
+separate-process-group ("setsid") long-lived process whose path contains
+"dbeaver", and proves setup-dbeaver.sh --install-dbeaver still detects it via
+the ps -ef fallback and refuses (rather than silently proceeding, which would
+lose the edit to DBeaver's own on-exit rewrite).
+
+$ sh setup/tests/test-dbeaver-detection-fallback.sh
+PASS: ps-fallback detection (no pgrep on PATH) correctly found the running
+DBeaver-like process and refused.
+
+Also re-ran the pre-existing three-implementation (Java/python3/perl)
+equivalence test after this change -- still green, no regression:
+$ sh setup/tests/compare-implementations.sh
+[OK] all three implementations produced equivalent driver attributes
+[OK] bundled netezza entry survived in all three implementations
+[OK] java/python/perl output is BOM-free
+[OK] java/python/perl output parses and the smartwire entry is present
+
+================================================================================
+5. Windows host (base.SMART.LAB) -- setup-kerberos.ps1
+================================================================================
+Both %WINDIR%\krb5.ini and C:\ProgramData\MIT\Kerberos5\krb5.ini ALREADY
+EXISTED on this host before this session touched anything (created by the
+operator earlier the same day for exactly this test). Neither was modified,
+deleted, or replaced by anything in this work.
+
+$ powershell -File setup-kerberos.ps1 -Configure
+Found an existing Kerberos config at (Java/JGSS): C:\WINDOWS\krb5.ini
+Leaving it completely untouched -- this location is already configured, which is the goal.
+Found an existing Kerberos config at (MIT Kerberos for Windows): C:\ProgramData\MIT\Kerberos5\krb5.ini
+Leaving it completely untouched -- this location is already configured, which is the goal.
+
+Discovered realm: SMART.LAB (dns_lookup_realm/dns_lookup_kdc will resolve KDCs at runtime -- no KDC address is stored).
+
+SHA-256 of both files, BEFORE and AFTER the run above: IDENTICAL in both cases
+(confirmed via Get-FileHash). No SmartWire-IT-Request folder was created
+(nothing was blocked, nothing was configured -- correctly no litter).
+
+$ powershell -File setup-kerberos.ps1 -Configure -DryRun
+DRY RUN -- discovered realm: SMART.LAB
+Would target (Java/JGSS): C:\WINDOWS\krb5.ini [EXISTS -- would be left untouched]
+Would target (MIT Kerberos for Windows): C:\ProgramData\MIT\Kerberos5\krb5.ini [EXISTS -- would be left untouched]
+
+NOTE (honesty gap, disclosed): setup-kerberos.ps1 was NOT updated with the
+surgical merge (section 1 above) / --check audit logic that setup-kerberos.sh
+now has -- it still uses the original "respect and skip entirely" behaviour.
+This is a real, acknowledged gap between the two platform scripts, left
+this way due to time budget; the Linux/macOS/rpm/deb path (which all share
+setup-kerberos.sh) has the full merge+audit behaviour, Windows does not yet.
+
+================================================================================
+6. MSI (WiX v5) -- compiled for real on the Windows host, not just rendered
+================================================================================
+Built smartwire-jdbc, smartwire-dotnet and smartwire-rust MSIs via
+D:\smartwire\tools\wix\wix.exe (5.0.2) after fixing two real bugs found only
+by actually compiling on Windows (both fixed in packaging/build.py and
+packaging/templates/wix.wxs.j2, see their commit messages):
+  1. WiX v4/v5's <Custom> sequencing element takes its condition as a
+     Condition= ATTRIBUTE, not inner text (WIX0400 "illegal inner text").
+  2. build.py's control-file writers had no explicit encoding, so an em
+     dash in the WindowsSso description became "?" under this host's
+     default codepage, corrupting the .wxs (WIX0104).
+
+All three MSIs compiled cleanly after both fixes. Inspected the COMPILED
+smartwire-jdbc-0.1.0.msi's own tables via the WindowsInstaller.Installer COM
+object (not just re-reading the .wxs source):
+
+Feature table:
+  Main                | SmartWire JDBC Driver                                          | Level 1
+  WindowsSso           | Enable native Windows single sign-on (changes a system setting)| Level 1000
+  KerberosAutoConfig   | Automatically configure Kerberos single sign-on for Java tools | Level 1
+  DbeaverAutoRegister  | Automatically register this driver in DBeaver                  | Level 1
+
+CustomAction table (relevant rows):
+  RunKerberosSetup | type 3170 | dir_Smart_Associates_SmartWire | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "[dir_Smart_Associates_SmartWire]setup-kerberos.ps1" -Configure
+  RunDbeaverSetup  | type 1122 | dir_Smart_Associates_SmartWire | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "[dir_Smart_Associates_SmartWire]setup-dbeaver.ps1" -InstallDbeaver
+
+InstallExecuteSequence table (relevant rows):
+  RunKerberosSetup | NOT REMOVE~="ALL" AND &KerberosAutoConfig=3 | sequence 4001
+  RunDbeaverSetup  | NOT REMOVE~="ALL" AND &DbeaverAutoRegister=3 | sequence 4002
+
+NOT PERFORMED (disclosed): an actual `msiexec /i` install of this MSI on the
+Windows host, which would be needed to observe the two deferred custom
+actions ACTUALLY EXECUTE (as opposed to merely being present, correctly
+typed, and correctly sequenced in the compiled database, which is what was
+verified above). This was a deliberate choice to avoid installing persistent
+software / changing system state on a shared lab host without the
+operator's explicit go-ahead. Treat "the CustomAction runs and does what
+setup-kerberos.ps1/-dbeaver.ps1 do standalone" as inferred from (a) the MSI
+table verification above, (b) the standalone .ps1 scripts being verified
+working directly on this exact host (section 5), and (c) the packaging
+test suite -- not as directly observed during a real MSI install.
+
+================================================================================
+7. rpm / deb -- built for real on this Linux host
+================================================================================
+$ python3 build.py --driver jdbc --format deb --skip-build --out /tmp/pkgout
+built /tmp/pkgout/smartwire-jdbc-0.1.0.deb
+$ dpkg-deb -c smartwire-jdbc-0.1.0.deb | grep smartwire/setup
+  .../usr/local/share/smartwire/setup/setup-dbeaver.sh
+  .../usr/local/share/smartwire/setup/setup-kerberos.sh
+$ dpkg-deb -e ... postinst  &&  sh -n postinst   -> syntax OK
+
+$ python3 build.py --driver jdbc --format rpm --skip-build --out /tmp/pkgout
+built /tmp/pkgout/smartwire-jdbc-0.1.0.rpm
+$ rpm -qlp smartwire-jdbc-0.1.0.rpm
+  /usr/local/share/java/smartwirejdbc.jar
+  /usr/local/share/smartwire/setup/setup-dbeaver.sh
+  /usr/local/share/smartwire/setup/setup-kerberos.sh
+$ rpm -q --scripts -p smartwire-jdbc-0.1.0.rpm    -> %post present, calls
+  setup-kerberos.sh --configure, prints the DBeaver manual command.
+
+$ python3 build.py --driver rust --format deb --skip-build --out /tmp/pkgout2
+$ dpkg-deb -c smartwire-rust-0.1.0.deb | grep smartwire/setup
+  .../usr/local/share/smartwire/setup/setup-kerberos.sh   (Kerberos only --
+  no setup-dbeaver.sh, correctly, since DBeaver never loads a non-JDBC driver)
+
+NOT PERFORMED (disclosed): an actual `rpm -i` / `apt install` of either
+package (would require a matching container/VM and modify real system
+state); the %post/postinst scriptlets were verified with `sh -n` (syntax)
+and by direct inspection of their generated content, not by an actual
+package-manager-driven execution.
+
+================================================================================
+8. macOS .pkg
+================================================================================
+NOT PERFORMED at all: this session has no macOS host. pkgbuild/productbuild
+are macOS-only tools; packaging/build.py's own _build_pkg already documents
+this and, on this Linux host, only emits the reviewable distribution XML.
+The postinstall script content (_postinstall_script in build.py) was unit-
+verified by generating it directly for both a DBeaver-shipping (jdbc) and a
+non-DBeaver driver (libnz) and running `sh -n` against both -- syntax
+verified, never executed via installer(8).
+
+================================================================================
+9. Full automated test suite
+================================================================================
+$ cd packaging && python3 -m pytest -q
+118 passed (was 100 before this feature; +18 new tests: 15 for the
+Kerberos/DBeaver MSI features, 2 for rpm %post, 1 for deb postinst)
+
+================================================================================
+10. setup-kerberos.ps1 brought to parity with setup-kerberos.sh/merge-krb5.py
+================================================================================
+Goal: the .ps1 had NEITHER the surgical merge nor the --check audit mode
+that the shell script gained earlier -- it only supported "leave an
+existing file completely alone". Rewrote it as a native PowerShell port of
+merge-krb5.py's merge()/audit() (no python3 dependency assumed on a
+Windows client), applied independently to BOTH the Java/JGSS
+(%WINDIR%\krb5.ini) and MIT Kerberos for Windows
+(C:\ProgramData\MIT\Kerberos5\krb5.ini, only when MIT is installed)
+targets. Exit codes match setup-kerberos.sh exactly: 0 ok / 10 warnings /
+20 blockers / 30 no realm / 1 usage-or-internal-failure.
+
+All testing below was performed LIVE on the real Windows 11 host over
+WinRM (Kerberos auth, no password), PowerShell 5.1, via
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script> (never
+changed the machine-wide execution policy). File transfer was HTTP
+(python3 -m http.server here, Invoke-WebRequest there), SHA-256 verified
+on both ends before every run; the firewall port used for transfer was
+opened with --add-port (no --permanent) and closed again immediately
+after each transfer, never --reload'd.
+
+--- Two real bugs found and fixed during live testing (both classic
+    PowerShell pitfalls, not present in the reference merge-krb5.py) ---
+
+1. PowerShell's automatic pipeline "unrolling": a function that builds a
+   System.Collections.Generic.List[string] and does `return $list` hands
+   the CALLER a fixed-size System.Object[] instead of the List -- every
+   later .Insert()/index-assignment on it then throws "Collection was of
+   a fixed size". Fix: `return ,$list` (leading comma) at every return
+   site, including early-return branches (missed the empty-string early
+   return the first time, which surfaces as "You cannot call a method on
+   a null-valued expression" instead, because unrolling an EMPTY
+   collection yields $null, not an empty array).
+
+2. `$ErrorActionPreference = 'Stop'` at script scope makes `Write-Error`
+   calls TERMINATING, not just error-stream writes -- a Write-Error
+   inside a foreach loop (intended only to report one target's merge
+   failure and `continue` to the next, independent target file) aborted
+   the entire script instead, skipping the second target entirely. Fixed
+   by adding `-ErrorAction Continue` to every Write-Error call that is
+   followed by explicit flow control (`continue`/`exit`) rather than
+   relying on it to also be the thing that stops execution.
+
+--- Real production files: proof of non-interference ---
+
+Both C:\WINDOWS\krb5.ini and C:\ProgramData\MIT\Kerberos5\krb5.ini
+pre-existed on this host, fully correct and identical to each other
+(SHA-256 B7A130411D8C199045691D6454625426F90CCF3499887D6BF5172F9068C6E8F1),
+and were actively in use. Backed up (timestamped copies) before any
+testing. After ALL fixture/live testing in this section, including a real
+non-dry-run `-Configure` against them:
+
+  java before=B7A13041...8C6E8F1  after=B7A13041...8C6E8F1  same=True
+  mit  before=B7A13041...8C6E8F1  after=B7A13041...8C6E8F1  same=True
+
+-Configure reported, correctly, "Already has everything this driver
+needs -- left completely untouched" for both -- proving the merge
+correctly recognises a fully-compliant file as a genuine no-op rather
+than rewriting it. -Check against the same files: both audited, exit 0,
+no findings.
+
+--- -Check exit codes / findings, by fixture (D:\smartwire-test\fixtures,
+    -Root override, realm = SMART.LAB, real domain, real DNS SRV) ---
+
+  no-file        (no config at all)         -> 20 (BLOCKER: no default_realm, no realm stanza + DNS SRV unresolved for the MIT-side path once created; the Java side alone would also be 20 before any file exists)
+  missing-realm  (default_realm=OTHER...)   -> 20 (BLOCKER: no realm stanza+DNS; CONFLICT reported for default_realm, not overwritten)
+  conflict       (rdns=true, udp_pref=5)    -> 20 (WARNINGs for both + BLOCKER for missing realm stanza; conflicts reported, not overwritten)
+  bom            (UTF-8 BOM'd file)         -> 20 (BLOCKER utf8-bom + BLOCKER no-default-realm, since a BOM'd file can't even be parsed for its keys)
+  rdns-true      (rdns=true only)           -> 20 (WARNING rdns + BLOCKER missing realm stanza)
+  udp-zero       (udp_preference_limit=0)   -> 20 (WARNING udp + BLOCKER missing realm stanza)
+  correct        (fully compliant, BOTH Java+MIT fixture files seeded) -> 0 (clean bill of health)
+  idempotent     (default_realm only)       -> 20 (BLOCKER missing realm stanza, as expected pre-configure)
+  mismatch       (Java-side file only, MIT installed, MIT-side missing) -> 20, including the
+                 Java-vs-MIT BLOCKER: "Java's krb5.ini exists but MIT Kerberos for Windows'
+                 krb5.ini does not." (Windows-only finding, no Linux/macOS equivalent)
+
+  KRB5CCNAME=FILE:D:\...\does-not-exist.ccache -> WARNING krb5ccname-missing, exit 10
+    (real production files are otherwise clean, so this WARNING alone drove
+    the exit code to 10 for that one probe)
+  allowtgtsessionkey: this host already has it =1 in the registry, so the
+    INFO finding correctly did NOT fire against the real files (verified
+    absence is correct, not an oversight) -- confirmed the registry value
+    directly: HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\Kerberos\Parameters
+    \allowtgtsessionkey = 1.
+
+--- -Configure exit codes / merge results, by fixture ---
+
+  no-file        -> 0, creates both targets fresh with the full default block
+  missing-realm  -> 0 (after merge: realm stanza added, so the earlier
+                       BLOCKER clears; default_realm conflict logged, kept
+                       as OTHER.EXAMPLE.COM, tagged additions inserted
+                       around it, pre-existing lines byte-for-byte intact)
+  conflict       -> 10 (WARNINGs remain post-merge: rdns=true and
+                        udp_preference_limit=5 both kept, as required)
+  bom            -> 1 (refuses to merge -- "merged result failed
+                        re-validation: malformed section header:
+                        '?[libdefaults]'" -- the BOM byte corrupts the
+                        very first line when read as text, so
+                        Test-RevalidateKrbConfig correctly rejects it
+                        BEFORE any write; original file confirmed
+                        byte-identical before/after; handoff folder
+                        written; MIT-side target for the same fixture
+                        still gets created independently, confirming one
+                        target's hard failure does not block the other)
+  rdns-true      -> 10 (rdns=true kept, WARNING remains)
+  udp-zero       -> 10 (udp_preference_limit=0 kept, WARNING remains)
+  correct        -> 0 ("Already has everything ... left completely
+                        untouched" for both targets)
+  idempotent     -> 0 (missing keys + both new sections added; second
+                        -Configure run byte-for-byte identical to the
+                        first -- idempotency proven directly by string
+                        comparison of the file content after run 1 vs
+                        run 2, for all 5 merge-exercising fixtures:
+                        missing-realm, conflict, rdns-true, udp-zero,
+                        idempotent -- all "run1==run2: True")
+
+-DryRun: verified zero files created/modified (SHA-256 list before/after
+a -Configure -DryRun run against an existing fixture: identical).
+
+--- NOT verified live ---
+
+- Exit code 30 (no realm determined): could not simulate on this host
+  without actually leaving the AD domain, which was out of scope
+  (destructive to the shared test host). Logic mirrors
+  setup-kerberos.sh's check_dns_srv-independent realm-discovery gate
+  exactly (Get-MachineRealm returns $null -> immediate exit 30, no
+  handoff folder, nothing written) and was read-reviewed line-by-line
+  against the shell version rather than executed in that specific state.
+- The Administrator-required privilege-denial path (exit 1 + handoff
+  folder when not elevated): the available WinRM Kerberos session runs
+  as a domain admin with a full (non-UAC-split) token in all cases tried,
+  and no second, non-admin credential was available on this host to
+  drive a genuinely unprivileged PowerShell session. The check itself
+  (WindowsPrincipal(...).IsInRole(Administrator)) is unchanged from the
+  pre-existing script, which this project had already exercised.
+- rmdir/undo of the SmartWire-IT-Request handoff folder format was
+  reviewed by inspection (content correctness) rather than by having an
+  admin actually follow its instructions end-to-end.
+
+Commit: c2a8e4c (branch driver-native-packages) --
+"setup-kerberos.ps1: bring to parity with the shell/merge-krb5.py pair".

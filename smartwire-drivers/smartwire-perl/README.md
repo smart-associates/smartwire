@@ -1,0 +1,80 @@
+# Smart::Wire::Client + DBD::SmartWire - pure-Perl driver for IBM® Netezza®
+
+Connect Perl to IBM Netezza (NPS) with no ODBC, no XS, no compiler: the NPS
+wire protocol implemented in pure Perl over a socket, plus a thin DBI
+adapter so existing DBI code works unchanged.
+
+Verified live against classic **NPS 7.2** (MD5 auth) and current
+**NPS 11.2** (SHA-256 auth) from the same code path.
+
+## DBI (recommended)
+
+```perl
+use DBI;
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT',
+                       'admin', 'secret', { RaiseError => 1 });
+
+my $sth = $dbh->prepare('SELECT id, name FROM customers WHERE name = ?');
+$sth->execute("O'Brien");                    # injection-safe binding
+while (my @row = $sth->fetchrow_array) { print "@row\n" }
+
+my $n = $dbh->do('UPDATE customers SET active = false WHERE id = 42');
+```
+
+## Direct client
+
+```perl
+use Smart::Wire::Client;
+my $c = Smart::Wire::Client->connect(host => 'nps-host',
+    database => 'DEVELOPMENT', user => 'admin', password => 'secret');
+my $res = $c->query('SELECT id, name FROM customers');
+# $res->{columns} = [{name=>...,oid=>...},...]; $res->{rows} = [[...],...]
+```
+
+## Feature matrix (all live-tested on NPS 7.2 and 11.2)
+
+| Capability | Status |
+|---|---|
+| Connect + authenticate (MD5 / SHA-256, negotiated) | ✅ |
+| Full type decoding incl. real-table scans (dbos tuples) | ✅ |
+| Injection-safe `?` parameters | ✅ |
+| Affected-row counts | ✅ |
+| External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
+| TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
+| Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+
+## Kerberos
+
+**Not supported, on purpose.** Kerberos authentication requires calling
+into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
+`gss_init_sec_context()` handshake. Core Perl has no FFI mechanism at all
+(no `dl`-style arbitrary-C-call in a modern, non-deprecated form) — the
+only way to call a C function from Perl without writing and compiling an
+XS/C extension is the CPAN module **`FFI::Platypus`**, which is not part
+of the core Perl distribution and would need to be installed (plus its own
+C compiler dependency to build, on most platforms). Adding it would break
+this driver's whole point: a locked-down box with a stock `perl` and
+nothing from CPAN can still `use lib '.../lib'` and connect today. That
+stops being true the moment Kerberos needs `FFI::Platypus`.
+
+Two honest workarounds:
+1. **Password authentication** - fully supported today (MD5 and
+   SHA-256, negotiated automatically).
+2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
+   or Rust smartwire drivers all implement it live against NPS.
+
+External tables example (`REMOTESOURCE 'odbc'`):
+
+```perl
+$c->do("CREATE EXTERNAL TABLE '/data/out.dat' " .
+       "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t");
+```
+
+CPAN publication coming soon. Until then: `use lib` this repo's `lib/`.
+
+---
+Built by [Smart Associates](https://smart-associates.biz) - two decades of
+IBM Netezza engineering. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

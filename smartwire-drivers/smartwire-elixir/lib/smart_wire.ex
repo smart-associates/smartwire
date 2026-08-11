@@ -1,0 +1,786 @@
+defmodule SmartWire do
+  @moduledoc """
+  Smart Associates pure-Elixir driver for IBM Netezza (NPS).
+
+  Implements the NPS wire protocol directly over `:gen_tcp` (upgraded in
+  place by `:ssl` when the appliance negotiates TLS) using only what ships
+  with Erlang/OTP — no ODBC, no NIFs, no hex dependencies, builds fully
+  offline.
+
+  Ported from Smart Associates' fully-debugged JDBC/Rust/.NET/Perl/Ruby
+  drivers and verified live against NPS 7.2 (CP_VERSION 3, MD5 auth) and
+  NPS 11.2 (CP_VERSION 5, SHA-256 auth). Every framing rule was confirmed
+  by raw wire capture — see the program's PROTOCOL.md.
+
+      {:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEVELOPMENT",
+                                    user: "admin", password: "secret")
+
+      {:ok, res} = SmartWire.query(conn, "SELECT id, name FROM customers")
+      # res.columns :: [{name, oid}] ; res.rows :: [[String | nil]]
+
+      {:ok, res} = SmartWire.query_params(conn,
+        "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
+
+      {:ok, n} = SmartWire.execute(conn, "UPDATE customers SET active = false")
+
+  The connection is a plain struct used from one process at a time (the
+  protocol is strictly request/response). Wrap it in your own GenServer or
+  pool if you need shared access.
+  """
+
+  defmodule Error do
+    @moduledoc "The server's error text (or a clear client-side message) verbatim."
+    defexception [:message]
+  end
+
+  defmodule Result do
+    @moduledoc """
+    A decoded result set. `columns` is a list of `{name, type_oid}`; `rows`
+    holds lists of `String.t() | nil` (nil = SQL NULL) rendered exactly as
+    the appliance's text format. `update_count` carries the affected-row
+    count for DML (-1 when the command tag had none).
+    """
+    defstruct columns: [], rows: [], update_count: -1
+  end
+
+  defstruct [:transport, :sock, :host, :database, :user]
+
+  # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
+
+  @hsv2_client_begin 1
+  @hsv2_db 2
+  @hsv2_user 3
+  @hsv2_remote_pid 6
+  @hsv2_client_type 8
+  @hsv2_protocol 9
+  @hsv2_ssl_negotiate 11
+  @hsv2_ssl_connect 12
+  @hsv2_64bit_varlena 17
+  @hsv2_client_done 1000
+  @cp_version_5 5
+
+  # THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
+  # client type and the appliance treats us as trusted on EVERY generation —
+  # external tables, describes and decoding all work through one code path.
+  # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
+  @client_type_odbc 2
+
+  @auth_req_ok 0
+  @auth_req_password 3
+  @auth_req_md5 5
+  @auth_req_sha256 6
+
+  # external-table block protocol statuses
+  @extab_data 1
+  @extab_error 2
+  @extab_done 3
+
+  # ---- public API ------------------------------------------------------------
+
+  @doc """
+  Open a connection. Options: `:host` (required), `:database` (required),
+  `:user` (required), `:password` (required), `:port` (default 5480),
+  `:security_level` (0 prefer unsecured [default], 1 only unsecured,
+  2 prefer TLS, 3 only TLS).
+  """
+  def connect(opts) do
+    host = Keyword.fetch!(opts, :host)
+    port = Keyword.get(opts, :port, 5480)
+    database = Keyword.fetch!(opts, :database)
+    user = Keyword.fetch!(opts, :user)
+    password = Keyword.fetch!(opts, :password)
+    level = Keyword.get(opts, :security_level, 0)
+
+    with {:ok, sock} <-
+           :gen_tcp.connect(String.to_charlist(host), port,
+             [:binary, active: false, nodelay: true], 10_000) do
+      conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host,
+                         database: database, user: user}
+      try do
+        {:ok, do_connect(conn, user, password, level, opts)}
+      rescue
+        e in Error ->
+          close(conn)
+          {:error, e.message}
+      end
+    end
+  end
+
+  @doc """
+  Fetch the certificate an appliance presents, as PEM — the bootstrap step for
+  `ssl_verify: "ca"`.
+
+  Pinning needs the appliance certificate in a local file, and the documented way
+  to get one is to copy `<data-dir>/security/server-cert.pem` off the appliance,
+  which needs shell access most callers do not have. This retrieves it over the
+  connection they already have, so the whole flow is:
+
+      {:ok, pem} = SmartWire.fetch_peer_certificate(host: "nzhost", database: "DEVELOPMENT",
+                                                    user: "admin", password: "...")
+      File.write!("/etc/smartwire/nzhost.pem", pem)
+
+      {:ok, c} = SmartWire.connect(host: "nzhost", database: "DEVELOPMENT",
+                                   user: "admin", password: "...",
+                                   security_level: 2, ssl_verify: "ca",
+                                   ssl_root_cert: "/etc/smartwire/nzhost.pem")
+
+  The fetch itself is UNVERIFIED — it has to be, since the point is that nothing
+  is trusted yet — so treat the result as trust-on-first-use: it is only as
+  trustworthy as the network at that moment. Check the fingerprint out of band
+  before relying on it in production:
+
+      openssl x509 -in nzhost.pem -noout -fingerprint -sha256
+
+  Passing `ssl_verify` here is pointless and is ignored; `security_level` is
+  forced to 2 (prefer TLS) because an unsecured session has no certificate to
+  return. Returns `{:error, reason}` if the appliance does not negotiate TLS.
+  """
+  def fetch_peer_certificate(opts) do
+    opts =
+      opts
+      |> Keyword.drop([:ssl_verify, :ssl_root_cert])
+      |> Keyword.put(:security_level, 2)
+
+    with {:ok, conn} <- connect(opts) do
+      result =
+        case conn.transport do
+          :ssl ->
+            case :ssl.peercert(conn.sock) do
+              {:ok, der} ->
+                {:ok, :public_key.pem_encode([{:Certificate, der, :not_encrypted}])}
+
+              {:error, reason} ->
+                {:error, "no peer certificate: #{inspect(reason)}"}
+            end
+
+          _ ->
+            {:error,
+             "the appliance did not negotiate TLS, so there is no certificate to fetch " <>
+               "(security_level 2 was requested; the appliance answered with an unsecured " <>
+               "session)"}
+        end
+
+      close(conn)
+      result
+    end
+  end
+
+  @doc "Close the connection."
+  def close(%__MODULE__{transport: t, sock: sock}) do
+    if t == :ssl, do: :ssl.close(sock), else: :gen_tcp.close(sock)
+    :ok
+  end
+
+  @doc """
+  Run a SQL statement. `{:ok, %Result{}}` — `rows` is `[]` and
+  `update_count` set for DDL/DML; `{:error, message}` on server error
+  (the connection remains usable).
+  """
+  def query(conn, sql) do
+    {:ok, run_query(conn, sql)}
+  rescue
+    e in Error -> {:error, e.message}
+  end
+
+  @doc """
+  Run a query with `?` placeholders bound by injection-safe client-side
+  interpolation (NPS's simple-query channel has no server-side binds).
+  Strings are single-quoted with every quote doubled — on NPS a backslash is
+  a literal character, so quote-doubling is the complete defence.
+  Placeholders inside string literals in the template are untouched.
+  """
+  def query_params(conn, sql, params) do
+    query(conn, interpolate(sql, params))
+  rescue
+    e in Error -> {:error, e.message}
+  end
+
+  @doc "DDL/DML helper: `{:ok, affected_row_count}` (0 when the tag has none)."
+  def execute(conn, sql) do
+    case query(conn, sql) do
+      {:ok, %Result{update_count: n}} -> {:ok, max(n, 0)}
+      err -> err
+    end
+  end
+
+  # ---- connect internals -------------------------------------------------------
+
+  defp do_connect(conn, user, password, level, tls_opts) do
+    # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+    send_msg(conn, <<@hsv2_client_begin::16, 6::16>>)
+    hs_version = negotiate_version(conn, 6)
+
+    # 2. database (string payloads are NUL-terminated)
+    send_msg(conn, <<@hsv2_db::16>> <> conn.database <> <<0>>)
+    expect_n(conn, "send_database")
+
+    # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
+    # upgrade the socket in place); 'N' = proceed in the clear.
+    send_msg(conn, <<@hsv2_ssl_negotiate::16, level::32>>)
+    conn =
+      case read_byte(conn) do
+        ?N -> conn
+        ?S ->
+          send_msg(conn, <<@hsv2_ssl_connect::16, 0::32>>)
+          upgrade_tls(conn, tls_opts)
+        other ->
+          raise Error, message: "secure_session: byte #{other} (security_level #{level})"
+      end
+
+    # 4. HSV2 handshake
+    send_msg(conn, <<@hsv2_user::16>> <> user <> <<0>>)
+    expect_n(conn, "USER")
+    send_msg(conn, <<@hsv2_protocol::16, 3::16, 5::16>>)
+    expect_n(conn, "PROTOCOL")
+    send_msg(conn, <<@hsv2_remote_pid::16, :erlang.unique_integer([:positive])::32>>)
+    expect_n(conn, "REMOTE_PID")
+    send_msg(conn, <<@hsv2_client_type::16, @client_type_odbc::16>>)
+    expect_n(conn, "CLIENT_TYPE")
+
+    if hs_version == @cp_version_5 do
+      send_msg(conn, <<@hsv2_64bit_varlena::16, 1::16>>)
+      expect_n(conn, "64BIT_VARLENA")
+    end
+
+    send_msg(conn, <<@hsv2_client_done::16, 0>>)
+
+    # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
+    # base64 with trailing '=' stripped.
+    authenticate(conn, password)
+
+    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
+    # keep the stored encoding — see decode paths) + ISO dates.
+    run_query(conn, "set nz_encoding to 'utf8'")
+    run_query(conn, "set DateStyle to 'ISO'")
+    conn
+  end
+
+  defp negotiate_version(conn, version) do
+    case read_byte(conn) do
+      ?N -> version
+      ?M ->
+        v = read_byte(conn) - ?0
+        send_msg(conn, <<@hsv2_client_begin::16, v::16>>)
+        negotiate_version(conn, v)
+      other -> raise Error, message: "version negotiation: byte #{other}"
+    end
+  end
+
+  defp authenticate(conn, password) do
+    t = case read_byte(conn) do
+      ?N -> read_byte(conn)
+      b -> b
+    end
+    if t != ?R, do: raise(Error, message: "auth: expected 'R' got #{t}")
+
+    <<code::signed-32>> = read_n(conn, 4)
+    cond do
+      code == @auth_req_ok -> :ok
+      code == @auth_req_password -> send_msg(conn, password <> <<0>>)
+      code in [@auth_req_md5, @auth_req_sha256] ->
+        salt = read_n(conn, 2)
+        alg = if code == @auth_req_md5, do: :md5, else: :sha256
+        digest = :crypto.hash(alg, salt <> password)
+        b64 = digest |> Base.encode64() |> String.trim_trailing("=")
+        send_msg(conn, b64 <> <<0>>)
+      true -> raise Error, message: "unsupported auth code #{code}"
+    end
+    auth_response(conn)
+  end
+
+  # Consume the auth response stream up to ReadyForQuery ('Z').
+  defp auth_response(conn) do
+    r = read_byte(conn)
+    unless r in [?R, ?N, ?E], do: read_n(conn, 8)
+    case r do
+      ?R -> read_n(conn, 4); auth_response(conn)
+      ?K -> read_n(conn, 8); auth_response(conn)
+      ?Z -> :ok
+      ?E ->
+        {:ok, e} = transport_recv(conn, 0)
+        raise Error, message: "authentication failed: " <>
+          (e |> :binary.split(<<0>>) |> hd() |> String.trim())
+      _ -> auth_response(conn)
+    end
+  end
+
+  # Upgrade the socket to TLS in place.
+  #
+  # Verification (GH #3) is opt-in via :ssl_verify / :ssl_root_cert and OFF by
+  # default. That is not a placeholder for "we will turn it on later": appliances
+  # in the field are NOT re-keyed to suit a client, so the driver has to work
+  # against whatever certificate is already there — commonly one that expired
+  # years ago. Encryption without verification is what is actually reachable on
+  # an untouched appliance, so it stays the default, and the operator is warned
+  # once per process rather than silently reassured.
+  defp upgrade_tls(%__MODULE__{sock: tcp} = conn, connect_opts) do
+    # Idempotent: under a Mix app :ssl is already up (extra_applications),
+    # but plain `elixir script.exs` runs need it started explicitly.
+    {:ok, _} = Application.ensure_all_started(:ssl)
+    # Old NPS 7 racks negotiate legacy TLS versions and RSA-key-exchange
+    # cipher suites that OTP's modern defaults no longer offer — the
+    # appliance answers the default ClientHello with handshake_failure.
+    # Offer the full range explicitly; verify_none also skips the
+    # signature-strength checks their weak self-signed certs would fail.
+    versions = [:"tlsv1.2", :"tlsv1.1", :tlsv1]
+    ciphers = Enum.flat_map(versions, &:ssl.cipher_suites(:all, &1)) |> Enum.uniq()
+    mode =
+      connect_opts
+      |> Keyword.get(:ssl_verify, "none")
+      |> to_string()
+      |> String.trim()
+      |> String.downcase()
+
+    root = Keyword.get(connect_opts, :ssl_root_cert)
+    # Naming a certificate to trust and then not verifying against it is never
+    # what anyone means, so a root cert on its own implies "ca".
+    mode = if mode == "none" and root != nil, do: "ca", else: mode
+
+    unless mode in ["none", "ca", "full"] do
+      raise Error,
+        message:
+          "ssl_verify must be none, ca or full (got #{inspect(mode)}). Use \"ca\" with " <>
+            "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " <>
+            "the hostname and cannot pass against a stock appliance certificate."
+    end
+
+    base = [
+      server_name_indication: String.to_charlist(conn.host),
+      versions: versions,
+      ciphers: ciphers
+    ]
+
+    opts =
+      if mode == "none" do
+        warn_unverified_tls_once()
+        base ++ [verify: :verify_none]
+      else
+        base ++ verify_opts(mode, root)
+      end
+
+    case :ssl.connect(tcp, opts, 10_000) do
+      {:ok, ssl} ->
+        %{conn | transport: :ssl, sock: ssl}
+
+      {:error, why} when mode == "none" ->
+        raise Error, message: "TLS handshake failed: #{inspect(why)}"
+
+      {:error, why} ->
+        raise Error,
+          message:
+            "TLS certificate verification failed for #{conn.host} (ssl_verify=#{mode}): " <>
+              "#{inspect(why)}. Appliances ship certificates that no system trust store " <>
+              "contains - pass ssl_root_cert pointing at the appliance certificate (copy " <>
+              "it from <data-dir>/security/server-cert.pem). A stock appliance certificate " <>
+              "has no subjectAltName and is long expired, so neither ca nor full can pass " <>
+              "against one until it is rotated - use ssl_verify: \"none\" to encrypt " <>
+              "without verifying, which is what an untouched appliance supports."
+    end
+  end
+
+  # Verification options for "ca"/"full".
+  #
+  # Erlang's :ssl is its OWN TLS implementation, not an OpenSSL binding, so the
+  # PARTIAL_CHAIN flag every other port uses has no counterpart here. OTP refuses
+  # a self-signed peer certificate supplied through cacerts on its own — verified
+  # OUTSIDE this driver with a plain :ssl client and server, where it fails
+  # identically at ssl_handshake.erl:2123 regardless of basicConstraints CA:TRUE
+  # or CA:FALSE.
+  #
+  # The route OTP does provide is verify_fun. It IS called for this case, with the
+  # atom :selfsigned_peer (NOT :selfsigned_peer_cert — matching the wrong name is
+  # why an earlier attempt looked like verify_fun was never consulted at all).
+  # Accepting it ONLY when the presented certificate is byte-identical to the one
+  # pinned is a stronger statement than chain validation, and is exactly what
+  # "pin this certificate" means.
+  defp verify_opts(mode, nil) do
+    # No pinned certificate: ordinary chain validation against the system store.
+    [verify: :verify_peer, depth: 10, cacerts: :public_key.cacerts_get()] ++
+      hostname_check(mode)
+  end
+
+  defp verify_opts(mode, root) do
+    # ssl_root_cert accepts a single path OR a list of paths, so several
+    # appliances can be trusted by one connection profile without maintaining a
+    # concatenated bundle by hand. Every certificate found across the files
+    # becomes a pin candidate.
+    pins =
+      root
+      |> List.wrap()
+      |> Enum.flat_map(fn path ->
+        case File.read(path) do
+          {:ok, pem} ->
+            case :public_key.pem_decode(pem) do
+              [] ->
+                raise Error, message: "ssl_root_cert=#{inspect(path)} contains no PEM certificate"
+
+              entries ->
+                Enum.map(entries, fn {_, der, _} -> der end)
+            end
+
+          {:error, reason} ->
+            raise Error,
+              message: "ssl_root_cert=#{inspect(path)} could not be read: #{inspect(reason)}"
+        end
+      end)
+
+    verify_fun =
+      {fn
+         # "I cannot tie this to a trust anchor" — accept ONLY an exact match
+         # against the pinned certificate.
+         cert, {:bad_cert, reason}, state
+         when reason in [:selfsigned_peer, :selfsigned_peer_cert, :unknown_ca] ->
+           if :public_key.pkix_encode(:OTPCertificate, cert, :otp) in state.pins do
+             {:valid, state}
+           else
+             {:fail, {:bad_cert, :pinned_certificate_mismatch}}
+           end
+
+         # Everything else stays a failure: expiry, bad signature, name mismatch.
+         _cert, {:bad_cert, reason}, _state ->
+           {:fail, {:bad_cert, reason}}
+
+         _cert, {:extension, _}, state ->
+           {:unknown, state}
+
+         _cert, :valid, state ->
+           {:valid, state}
+
+         _cert, :valid_peer, state ->
+           {:valid, state}
+       end, %{pins: pins}}
+
+    [verify: :verify_peer, depth: 10, cacerts: pins, verify_fun: verify_fun] ++
+      hostname_check(mode)
+  end
+
+  # Hostname checking is "full" only: a stock appliance certificate has no
+  # subjectAltName, so demanding a match in "ca" would make the only workable
+  # mode unusable. Under verify_peer OTP checks the name unless told otherwise.
+  defp hostname_check("full"),
+    do: [customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]]
+
+  defp hostname_check(_),
+    do: [customize_hostname_check: [match_fun: fn _ref, _pres -> true end]]
+
+  # Once per PROCESS, not per connection: a pool opening hundreds of connections
+  # must not bury the log, but the operator must still be told the channel is
+  # unauthenticated.
+  defp warn_unverified_tls_once do
+    if :persistent_term.get({__MODULE__, :tls_warned}, false) do
+      :ok
+    else
+      :persistent_term.put({__MODULE__, :tls_warned}, true)
+
+      IO.warn(
+        "smartwire: TLS is encrypting this connection but NOT verifying the server " <>
+          "certificate, so it is not protected against an active man-in-the-middle. " <>
+          "Fix: ssl_verify: \"ca\" with ssl_root_cert: <pem>, pinning the appliance " <>
+          "certificate from <data-dir>/security/server-cert.pem.",
+        []
+      )
+    end
+  end
+
+  # ---- query channel -----------------------------------------------------------
+
+  defp run_query(conn, sql) do
+    # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+    transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
+    recv_loop(conn, nil, nil, -1, nil)
+  end
+
+  # The response loop. State: result | dbos descriptor | update count |
+  # open unload file. Each message is [ctrl byte][4-byte marker][...].
+  defp recv_loop(conn, res, dbos, count, unload) do
+    r = read_byte(conn)
+    read_n(conn, 4)
+
+    case r do
+      ?Z ->
+        # ReadyForQuery: length (always 0) + empty body — statement done
+        read_body(conn)
+        %Result{columns: (res && res.columns) || [], rows: (res && Enum.reverse(res.rows)) || [],
+                update_count: count}
+        |> then(fn result -> if res == nil, do: %{result | columns: [], rows: []}, else: result end)
+
+      ?I ->
+        %Result{update_count: count}
+
+      ?T ->
+        body = read_body(conn)
+        <<n::16, rest::binary>> = body
+        {cols, _} =
+          Enum.reduce(1..n//1, {[], rest}, fn _, {acc, bin} ->
+            [name, bin] = :binary.split(bin, <<0>>)
+            <<oid::signed-32, _typlen::16, _mod::32, _fmt::8, bin::binary>> = bin
+            {[{name, oid} | acc], bin}
+          end)
+        recv_loop(conn, %Result{columns: Enum.reverse(cols), rows: []}, dbos, count, unload)
+
+      ?D ->
+        # PG-style row: null bitmap (MSB first) + length-prefixed values.
+        # On our UTF-8 session every 'D'-format value is UTF-8.
+        body = read_body(conn)
+        res || raise Error, message: "'D' before 'T'"
+        n = length(res.columns)
+        bm_bytes = div(n + 7, 8)
+        <<bm::binary-size(bm_bytes), rest::binary>> = body
+        {row, _} =
+          Enum.reduce(0..(n - 1), {[], rest}, fn i, {acc, bin} ->
+            present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
+            if present == 1 do
+              <<incl::signed-32, bin::binary>> = bin
+              vlen = incl - 4
+              <<v::binary-size(vlen), bin::binary>> = bin
+              {[v | acc], bin}
+            else
+              {[nil | acc], bin}
+            end
+          end)
+        recv_loop(conn, %{res | rows: [Enum.reverse(row) | res.rows]}, dbos, count, unload)
+
+      ?X ->
+        # dbos tuple descriptor (real-table scans use dbos, not 'D')
+        recv_loop(conn, res, SmartWire.Dbos.parse(read_body(conn)), count, unload)
+
+      ?Y ->
+        body = read_body(conn)
+        res || raise Error, message: "'Y' before 'T'"
+        dbos || raise Error, message: "'Y' before 'X'"
+        row = SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns))
+        recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
+
+      ?C ->
+        # CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
+        tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
+        recv_loop(conn, res, dbos, parse_tag(tag, count), unload)
+
+      ?E ->
+        # Server error. Drain to ReadyForQuery BEFORE raising, or the
+        # connection desyncs one message per statement (found live).
+        emsg = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
+        if unload, do: File.close(unload)
+        drain_to_ready(conn)
+        raise Error, message: emsg
+
+      x when x in [?N, ?P, ?L] ->
+        read_body(conn)
+        recv_loop(conn, res, dbos, count, unload)
+
+      # ---- external-table data channel (REMOTESOURCE 'odbc') ---------------
+      ?u ->
+        recv_loop(conn, res, dbos, count, ext_unload_init(conn))
+
+      ?U ->
+        unload || raise Error, message: "'U' before 'u'"
+        ext_unload_data(conn, unload)
+        recv_loop(conn, res, dbos, count, nil)
+
+      ?l ->
+        ext_load_file(conn)
+        recv_loop(conn, res, dbos, count, unload)
+
+      ?x ->
+        read_n(conn, 4)
+        raise Error, message: "external table: cancelled by server (parser abort)"
+
+      ?e ->
+        ext_receive_log_file(conn)
+        recv_loop(conn, res, dbos, count, unload)
+
+      other ->
+        raise Error, message: "unexpected message type #{other}"
+    end
+  end
+
+  # After a server error: consume the stream up to ReadyForQuery so the
+  # connection stays usable for the next statement.
+  defp drain_to_ready(conn) do
+    r = read_byte(conn)
+    read_n(conn, 4)
+    cond do
+      r == ?I -> drain_to_ready(conn)
+      true ->
+        read_body(conn)
+        if r == ?Z, do: :ok, else: drain_to_ready(conn)
+    end
+  end
+
+  defp parse_tag(tag, prev) do
+    case String.split(tag) do
+      ["INSERT", _oid, n | _] -> String.to_integer(n)
+      [op, n | _] when op in ["UPDATE", "DELETE"] -> String.to_integer(n)
+      _ -> prev
+    end
+  rescue
+    ArgumentError -> prev
+  end
+
+  # ---- parameter interpolation (the security boundary) -----------------------
+
+  defp interpolate(sql, params) do
+    {out, left, in_str} =
+      for <<ch::utf8 <- sql>>, reduce: {[], params, false} do
+        {acc, ps, in_str} ->
+          in_str = if ch == ?', do: !in_str, else: in_str
+          if ch == ?? and not in_str do
+            case ps do
+              [p | rest] -> {[literal(p) | acc], rest, in_str}
+              [] -> raise Error, message: "more placeholders than parameters"
+            end
+          else
+            {[<<ch::utf8>> | acc], ps, in_str}
+          end
+      end
+    _ = in_str
+    if left != [], do: raise(Error, message: "#{length(left)} parameters left unbound")
+    out |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp literal(nil), do: "NULL"
+  defp literal(true), do: "true"
+  defp literal(false), do: "false"
+  defp literal(v) when is_integer(v) or is_float(v), do: to_string(v)
+
+  # The simple-query wire message is the SQL text followed by a single
+  # trailing NUL, so the appliance reads the query as a NUL-terminated
+  # string. A parameter value containing "\0" would truncate the rendered
+  # SQL at that byte -- silently dropping everything after it, including
+  # the closing quote and any trailing predicate an application relies on
+  # for authorization. That's a NUL-truncation injection vector, so it is
+  # refused rather than passed through.
+  defp literal(v) do
+    s = to_string(v)
+
+    if String.contains?(s, "\0") do
+      raise(Error, message: "parameter value contains a NUL byte, which would truncate the query on the wire")
+    end
+
+    "'" <> String.replace(s, "'", "''") <> "'"
+  end
+
+  # ---- external tables ---------------------------------------------------------
+  # The appliance streams table data over THIS socket; the client
+  # reads/writes the local file named in the SQL's DATAOBJECT clause.
+
+  defp ext_unload_init(conn) do
+    read_n(conn, 10)
+    read_n(conn, 16)
+    <<fn_len::signed-32>> = read_n(conn, 4)
+    # path may arrive NUL-terminated with the NUL counted — strip it
+    path = read_n(conn, fn_len) |> :binary.split(<<0>>) |> hd() |> String.trim()
+    {:ok, f} = File.open(path, [:append, :binary])
+    transport_send(conn, <<0, 0, 0, 0>>)
+    f
+  end
+
+  defp ext_unload_data(conn, f) do
+    read_n(conn, 4) # leading pad, per reference implementation
+    ext_unload_blocks(conn, f)
+  end
+
+  defp ext_unload_blocks(conn, f) do
+    <<status::signed-32>> = read_n(conn, 4)
+    cond do
+      status == @extab_data ->
+        <<n::signed-32>> = read_n(conn, 4)
+        IO.binwrite(f, read_n(conn, n))
+        ext_unload_blocks(conn, f)
+      status == @extab_done ->
+        File.close(f)
+      status == @extab_error ->
+        <<l1::16>> = read_n(conn, 2)
+        emsg = read_n(conn, l1)
+        <<l2::16>> = read_n(conn, 2)
+        eobj = read_n(conn, l2)
+        File.close(f)
+        raise Error, message: "external table unload failed: #{emsg} (#{eobj})"
+      true ->
+        File.close(f) # unknown status ends the stream (reference behaviour)
+    end
+  end
+
+  defp ext_load_file(conn) do
+    read_n(conn, 4) # fixed pad
+    path = read_cstr(conn)
+    read_n(conn, 4) # host version
+    transport_send(conn, <<1::signed-32>>) # client version = 1
+    read_n(conn, 4) # format (unused)
+    <<block_size::signed-32>> = read_n(conn, 4)
+    {:ok, f} = File.open(path, [:read, :binary])
+    stream_file(conn, f, block_size)
+    File.close(f)
+    transport_send(conn, <<@extab_done::signed-32>>)
+  end
+
+  defp stream_file(conn, f, block_size) do
+    case IO.binread(f, block_size) do
+      :eof -> :ok
+      data ->
+        transport_send(conn, <<@extab_data::signed-32, byte_size(data)::signed-32>> <> data)
+        if byte_size(data) == block_size, do: stream_file(conn, f, block_size), else: :ok
+    end
+  end
+
+  defp ext_receive_log_file(conn) do
+    <<dir_len::signed-32>> = read_n(conn, 4)
+    dir = read_n(conn, dir_len) |> :binary.split(<<0>>) |> hd() |> String.trim()
+    name = read_cstr(conn)
+    <<log_type::signed-32>> = read_n(conn, 4)
+    suffix = %{1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats"} |> Map.get(log_type, ".log")
+    {:ok, f} = File.open(Path.join(dir, name <> suffix), [:append, :binary])
+    receive_log_blocks(conn, f)
+    File.close(f)
+  end
+
+  defp receive_log_blocks(conn, f) do
+    <<n::signed-32>> = read_n(conn, 4)
+    if n > 0 do
+      IO.binwrite(f, read_n(conn, n))
+      receive_log_blocks(conn, f)
+    end
+  end
+
+  defp read_cstr(conn) do
+    case read_byte(conn) do
+      0 -> ""
+      b -> <<b>> <> read_cstr(conn)
+    end
+  end
+
+  # ---- transport (message envelope is BIG-endian) ------------------------------
+
+  defp send_msg(conn, payload) do
+    # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+    transport_send(conn, <<byte_size(payload) + 4::32>> <> payload)
+  end
+
+  defp transport_send(%{transport: :gen_tcp, sock: s}, data), do: :ok = :gen_tcp.send(s, data)
+  defp transport_send(%{transport: :ssl, sock: s}, data), do: :ok = :ssl.send(s, data)
+
+  defp transport_recv(%{transport: :gen_tcp, sock: s}, n), do: :gen_tcp.recv(s, n, 30_000)
+  defp transport_recv(%{transport: :ssl, sock: s}, n), do: :ssl.recv(s, n, 30_000)
+
+  defp read_n(_conn, 0), do: <<>>
+  defp read_n(conn, n) do
+    case transport_recv(conn, n) do
+      {:ok, data} when byte_size(data) == n -> data
+      {:ok, data} -> data <> read_n(conn, n - byte_size(data))
+      {:error, why} -> raise Error, message: "recv: #{inspect(why)}"
+    end
+  end
+
+  defp read_byte(conn), do: read_n(conn, 1) |> :binary.first()
+  defp read_body(conn) do
+    <<len::signed-32>> = read_n(conn, 4)
+    read_n(conn, len)
+  end
+
+  defp expect_n(conn, step) do
+    case read_byte(conn) do
+      ?N -> :ok
+      other -> raise Error, message: "#{step}: expected 'N' got #{other}"
+    end
+  end
+end

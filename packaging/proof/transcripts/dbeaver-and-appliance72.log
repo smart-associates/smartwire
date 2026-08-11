@@ -1,0 +1,207 @@
+Proof transcript: appliance <appliance-ip> auth-code probe + DBeaver auto-populate driver
+Captured 2026-07-29 (UTC times below are as logged by the tools).
+Real hostnames/realm/IPs have been replaced throughout with the
+placeholders <appliance-ip>, <appliance-ip-control>, SMART.LAB, TEST,
+and <build-host> / <dev-box-ip> per project sanitisation policy (no
+real->placeholder mapping is recorded anywhere in this file).
+
+================================================================
+Deliverable A: raw HSV2 probe, announcing CLIENT_TYPE=3 (JDBC),
+against <appliance-ip>:5480/SYSTEM. Reused the exact framing from
+WireConnection.java (int32 length includes itself; single-byte 'N'
+handshake ack). Probe stops at the auth-code read after CLIENT_DONE
+and never completes authentication.
+================================================================
+
+=== 2026-07-29T07:35:25Z appliance probe (raw HSV2, CLIENT_TYPE=JDBC=3) ===
+--- user=admin ---
+=== probing <appliance-ip>:5480 db=SYSTEM user=admin (CLIENT_TYPE=3/JDBC) ===
+CONNECT FAILED: java.net.ConnectException: Connection refused
+
+--- user=TEST (kerberos principal) ---
+=== probing <appliance-ip>:5480 db=SYSTEM user=TEST (CLIENT_TYPE=3/JDBC) ===
+CONNECT FAILED: java.net.ConnectException: Connection refused
+
+=== sanity control: same probe against <appliance-ip-control> (known Kerberos-mapped, NPS 7.2) user=TEST ===
+=== probing <appliance-ip-control>:5480 db=SYSTEM user=TEST (CLIENT_TYPE=3/JDBC) ===
+negotiated CP_VERSION=3
+AUTH CODE = 7 (GSS)
+
+--- corroborating evidence, independent tool (nzsql, not just our own probe) ---
+$ env -u LD_LIBRARY_PATH nzsql -host <appliance-ip> -port 5480 -d SYSTEM -u admin -pw password -c "select 1"
+nzsql: connect: Connection refused
+Could not connect to the database server at '<appliance-ip>' on port 5480
+
+--- port sweep from the dev box (<dev-box-ip>), same subnet as the appliance ---
+icmp (ping): <appliance-ip> replies, ttl=64, rtt ~0.2ms (host is up, same L2 segment)
+tcp 22   (ssh)                       : OPEN
+tcp 80   (http)                      : Connection refused
+tcp 443  (https)                     : Connection refused
+tcp 5480 (NPS/SQL client, HSV2)      : Connection refused
+tcp 5481 (NPS, secondary)            : Connection refused
+tcp 5483 (NPS, BNR)                  : Connection refused
+tcp 8443, 9502                       : Connection refused
+Repeated 3x over 3s (no transient blip); RTT for the refusal is ~2ms
+(fast, consistent with a real host-level RST rather than a distant
+firewall silently dropping -- a silent drop would time out, not refuse).
+
+CONCLUSION (Deliverable A):
+<appliance-ip> is reachable at the network layer (ICMP + SSH both up)
+but nothing is listening on any of the NPS/Netezza client ports
+(5480/5481/5483) -- confirmed by three independent tools (raw Java
+probe reusing the driver's own wire framing, the reference nzsql
+client, and a plain TCP port sweep), all returning immediate
+"connection refused" rather than a timeout. This means the appliance
+never even reaches the HSV2 handshake step, so no auth code is ever
+offered -- the question "is <appliance-ip> Kerberos-capable" cannot be
+answered "yes" or "no" in the usual sense: there is no NPS/SQL service
+running on the standard client ports at all today. The operator's
+DBeaver "Invalid JDBC URL" error was a separate, real bug (the driver
+definition's URL template still said jdbc:netezza://, fixed in
+Deliverable B below) -- but even with a correct URL, a connection
+attempt to <appliance-ip>:5480 would fail at TCP connect, before auth
+of any kind (password or Kerberos) is ever attempted. This is
+DEFINITELY not "Kerberos-capable" today, but only because there is no
+service there to ask -- it says nothing about whether an NPS instance
+that might later be started on that host would honour Kerberos.
+
+The sanity control against <appliance-ip-control> (same probe binary,
+same CLIENT_TYPE=3 announcement) correctly reproduces the documented
+PROTOCOL.md result: auth code 7 (GSS) for the Kerberos-mapped TEST
+principal, confirming the probe itself is not the reason for the
+appliance's response -- the appliance really is not accepting
+connections.
+
+Per the task's own gate ("if it is not [Kerberos-capable], say so --
+that is a perfectly good answer"): no full JDBC Kerberos connect /
+SELECT CURRENT_USER was attempted against <appliance-ip>, because
+there is nothing there to connect to. Running KrbE2E.java against it
+would only reproduce the same Connection refused.
+
+================================================================
+Deliverable B: DBeaver auto-populated driver definition
+================================================================
+
+Host: Windows build host <build-host>, reached over WinRM (Kerberos
+auth, ambient ticket cache -- see /tmp/.../scratchpad/win.py).
+
+DBeaver install found: NOT a standalone installer -- it is the
+Microsoft Store / MSIX package "DBeaverCorp.DBeaverCE" (package id
+DBeaverCorp.DBeaverCE_1b7tdvn0p0f9y). Its workspace root:
+
+  C:\Users\adam.<realm>\AppData\Local\Packages\
+    DBeaverCorp.DBeaverCE_1b7tdvn0p0f9y\LocalCache\Roaming\DBeaverData\
+
+Global driver registry (what DBeaver reads at startup to populate the
+driver list -- this is the drop-in file):
+
+  ...\DBeaverData\workspace6\.metadata\.config\drivers.xml
+
+Per-project saved connections (NOT touched -- see below):
+
+  ...\DBeaverData\workspace6\General\.dbeaver\data-sources.json
+
+BEFORE (the operator's existing, broken entry -- left exactly as-is):
+
+  <driver id="netezza" categories="sql,analytic" name="Netezza"
+    class="biz.smartassociates.smartwire.jdbc.SmartWireDriver"
+    url="jdbc:netezza://{host}:{port}/{database}" port="5480"
+    description="Netezza database driver" custom="false"
+    allowsEmptyPassword="true">
+    <library type="jar" path="C:\Program Files\Smart Associates\
+      SmartWire\java\smartwirejdbc.jar" custom="true"/>
+    ... (dialect parameters unchanged)
+  </driver>
+
+This entry repurposes DBeaver's built-in "netezza" driver id/name
+(hence the connection presenting as an IBM driver) and its URL
+template still uses the dropped jdbc:netezza:// prefix (hence
+"Invalid JDBC URL" -- SmartWireDriver.acceptsURL() only accepts
+jdbc:smartwire:). Two LIVE saved connections in data-sources.json
+reference this driver by id ("netezza-...92e-...", "netezza-...bf...")
+-- renaming or deleting this entry would have broken them, so it was
+NOT touched, per the "leave the operator's machine usable" rule.
+
+ACTION TAKEN (additive, non-destructive):
+1. Backed up drivers.xml before any edit:
+     ...\workspace6\.metadata\.config\drivers.xml.claude-preedit.bak
+2. Cloned the existing (already-registered, same jar, same dialect
+   parameters) driver node and added a SECOND, independent entry to
+   the same <provider id="generic"> block:
+
+  <driver id="smartwire" categories="sql,analytic" name="SmartWire"
+    class="biz.smartassociates.smartwire.jdbc.SmartWireDriver"
+    url="jdbc:smartwire://{host}:{port}/{database}" port="5480"
+    description="SmartWire JDBC driver -- connects to IBM(R)
+      Netezza(R) appliances"
+    custom="true" allowsEmptyPassword="true">
+    <library type="jar" path="C:\Program Files\Smart Associates\
+      SmartWire\java\smartwirejdbc.jar" custom="true"/>
+    ... (same dialect parameters, unchanged from the working entry)
+  </driver>
+
+3. Verified the jar at C:\Program Files\Smart Associates\SmartWire\
+   java\smartwirejdbc.jar (last written 2026-07-29 09:13, 130379
+   bytes) contains biz/smartassociates/smartwire/jdbc/
+   SmartWireDriver.class -- the class attribute is not a dangling
+   reference.
+4. Verified the class's acceptsURL()/URL_PREFIX in source
+   (SmartWireDriver.java) only accepts "jdbc:smartwire:" -- matches
+   the new template exactly.
+5. drivers.xml was rewritten via .NET's [xml] object model
+   ($xml.Save()), which throws on malformed XML -- the save
+   succeeded without error, so the file is well-formed.
+6. The existing "netezza"-id entry, its dialect parameters, and BOTH
+   of the operator's saved SYSTEM connections in data-sources.json
+   were read but NOT modified -- confirmed identical before/after by
+   re-reading data-sources.json (unchanged) and by grep on
+   drivers.xml showing the original <driver id="netezza" ...> line
+   byte-for-byte unchanged, with the new <driver id="smartwire" ...>
+   appended as a sibling.
+
+WHAT WAS VERIFIED vs NOT VERIFIED:
+- Verified: drivers.xml is well-formed after the edit (XML DOM
+  round-trip succeeded); the new entry's class/jar/URL prefix are
+  each independently correct against the driver's own source and
+  compiled jar; the file was backed up; the operator's existing
+  driver entry and both saved connections are byte-identical to
+  before the edit.
+- NOT verified: whether DBeaver's running process (PID 36872,
+  started 2026-07-29 09:24:01, confirmed live via Get-Process at the
+  time of this edit) will show "SmartWire" in its New Connection
+  dialog. DBeaver/Eclipse-RCP applications load drivers.xml at
+  startup, not on a file-watch, so this requires an application
+  restart to pick up. The task's own instructions note "you cannot
+  see a GUI over WinRM" -- and additionally, a live DBeaver session
+  was running with unknown unsaved editor state; force-killing it
+  over WinRM to test a restart risked destroying the operator's
+  in-progress work, which the "leave the operator's machine usable"
+  rule is explicitly there to prevent. This was deliberately NOT
+  done. The dbeaver-debug.log from the CURRENT (pre-edit) session
+  shows "Total database drivers: 134 (134)" with no driver-load
+  errors, confirming the loader parses this exact drivers.xml
+  structure cleanly today; the new entry is a structural clone of an
+  entry from that same successfully-loaded file, so it is expected
+  (not proven) to load equally cleanly on the next restart.
+  RECOMMENDATION: next time the operator restarts DBeaver for any
+  other reason, they should see "SmartWire" in the driver list with
+  every field pre-filled (class, URL template jdbc:smartwire://
+  {host}:{port}/{database}, port 5480, Allow Empty Password already
+  on) -- nothing left to type by hand.
+
+Kerberos ticket routes on <build-host> (documented per task):
+  - HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\Kerberos\Parameters
+    \allowtgtsessionkey = 1 (confirmed present, value 1, on this host
+    today) -- the registry opt-in that lets the JVM's built-in
+    Kerberos (JGSS) obtain a usable session key from the Windows
+    LSA-managed ticket without a separate credential cache. This is
+    the route DBeaver/JDBC (a Java app) actually needs.
+  - MIT Kerberos for Windows is the alternative: it manages its own
+    ticket cache independent of the Windows LSA and needs no registry
+    change, at the cost of a separate klist/kinit workflow the
+    operator would have to run themselves alongside their domain
+    logon.
+
+No files were deleted. Only file touched on the operator's machine:
+  ...\workspace6\.metadata\.config\drivers.xml (backed up first to
+  ...\drivers.xml.claude-preedit.bak in the same directory).

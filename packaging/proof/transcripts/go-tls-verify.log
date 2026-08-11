@@ -1,0 +1,20 @@
+# smartwire-go: TLS matrix - off / unverified / verify-ca / verify-full (GH #3, #13)
+# Appliance addresses substituted. NPS 7.2.1.11 / 11.2.1.10, rotated certs. 2026-07-31.
+#
+# The WRONG-cert cases pin an unrelated self-signed certificate, so a pass
+# proves the pin is a pin rather than 'any certificate will do'.
+
+[<appliance-a>] [OK] securityLevel=1 (unsecured) -> connected
+[<appliance-a>] [OK] securityLevel=3 sslmode=require (unverified) -> connected
+[<appliance-a>] [OK] sslmode=verify-ca + pinned -> connected
+[<appliance-a>] [OK] sslmode=verify-full + pinned -> connected
+[<appliance-a>] [OK] sslmode=verify-ca + WRONG cert -> refused, as it must be
+[<appliance-a>] [OK] sslmode=verify-ca, NO cert -> refused, as it must be
+[<appliance-b>] [OK] securityLevel=1 (unsecured) -> connected
+[<appliance-b>] [OK] securityLevel=3 sslmode=require (unverified) -> connected
+[<appliance-b>] [OK] sslmode=verify-ca + pinned -> connected
+[<appliance-b>] [OK] sslmode=verify-full + pinned -> connected
+[<appliance-b>] [OK] sslmode=verify-ca + WRONG cert -> refused, as it must be
+[<appliance-b>] [OK] sslmode=verify-ca, NO cert -> refused, as it must be
+
+all checks passed

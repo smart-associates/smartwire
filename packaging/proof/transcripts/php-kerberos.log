@@ -1,0 +1,47 @@
+# Live proof — PHP FFI Kerberos binding (SmartWire::connectKerberos)
+#
+# Environment. Host names, realm, principal and appliance addresses in this
+# transcript are placeholders substituted for the lab's real values; the
+# substitution map itself is deliberately NOT recorded here, since writing it
+# down would defeat the point. Ran on 2026-07-29 from the driver-native-
+# packages worktree, libsmartwire.so rebuilt from smartwire-c HEAD (commit
+# e738c63) and installed at /usr/local/lib/libsmartwire.so. KRB5CCNAME points
+# at a pre-provisioned ticket cache with a valid TGT + service ticket for
+# netezza/nzhost.smart.lab@SMART.LAB. All commands run with LD_LIBRARY_PATH
+# unset (the NZ kit's LD_LIBRARY_PATH shadows the system krb5 libs and breaks
+# anything linking krb5 with "undefined symbol: krb5int_labeled_open").
+
+$ klist   # verify the pre-provisioned Kerberos ticket cache before running any tests
+Ticket cache: FILE:/tmp/smartwire_e2e_cc
+Default principal: TEST@SMART.LAB
+
+Valid starting     Expires            Service principal
+07/29/26 07:41:29  07/29/26 17:41:29  krbtgt/SMART.LAB@SMART.LAB
+	renew until 08/05/26 07:41:28
+07/29/26 07:43:31  07/29/26 17:41:29  netezza/nzhost.smart.lab@SMART.LAB
+	renew until 08/05/26 07:41:28
+
+$ bash test/run_krb_e2e.sh nzhost.smart.lab SYSTEM TEST   # 1. Kerberos connect, no password (appliance A / NPS 7.2, Kerberos-mapped)
+[KRB5-PHP] [OK] CURRENT_USER=TEST matches ticket principal TEST@SMART.LAB
+
+$ bash test/run_live_e2e.sh   # 2. password-auth regression, both appliances (NPS 7.2 + NPS 11.2) — proves the existing path still works
+[<appliance-ip>] [OK]
+[<appliance-ip>] [OK]
+
+$ bash test/run_krb_negative.sh nzhost.smart.lab SYSTEM TEST   # 3. negative test: bogus KRB5CCNAME (never kdestroy on the shared real cache)
+[KRB5-NEG] [OK] actionable error surfaced: no Kerberos ticket — run kinit and retry (context initialisation: No Kerberos credentials available (default cache: FILE:/tmp/smartwire_e2e_cc_DOES_NOT_EXIST_3566325))
+
+$ php -d ffi.enable=1 test/library_resolution_test.php   # regression: FFI library resolution behaviour unaffected by the new cdef entry
+ok vendored lib/libsmartwire.so is not present in the repo
+ok SMARTWIRE_LIB override is honoured verbatim (got [/tmp/libsmartwire_test_ph7uBV])
+skip: a candidate path exists on this host, cannot exercise the not-found message
+
+# Observed auth code: appliance A offers legacy KRB5 (code 2) to smartwire,
+# because the C driver announces CLIENT_TYPE_ODBC (see smartwire.c nz_connect
+# "server requires Kerberos authentication ... auth code %d" — confirmed 2 via
+# the C-level krb_e2e harness in smartwire-c, not re-printed here since this
+# transcript is scoped to the PHP binding).
+#
+# NOT verified: appliance B (NPS 11.2) Kerberos — the test user there is not
+# Kerberos-mapped and offers password auth only; this is an environment
+# limitation, not a driver failure, and no Kerberos claim is made for it.

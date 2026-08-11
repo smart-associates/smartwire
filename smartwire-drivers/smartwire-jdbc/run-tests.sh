@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+#
+# Run the smartwire-jdbc test suite.
+#
+# WHY THIS EXISTS (GH #12): the test classes are plain classes with
+# `public static void main`, and the pom declares no JUnit dependency and no
+# surefire configuration. Surefire matched the *Test class names, found no
+# framework, and reported "Tests run: 0 ... Failures: 0" as SUCCESS -- so
+# `mvn test` passed while executing nothing at all, including
+# WireErrorFrameTest, the regression guard for the decoded-ErrorResponse fix.
+# A suite that reports green while running nothing is worse than no suite,
+# because it reads as coverage.
+#
+# The main()-style tests are deliberate: the shipped jar has ZERO dependencies,
+# and customer hosts with restricted egress build offline (`mvn -o`), where a
+# test-scoped JUnit that must resolve from a remote repo is a liability. So
+# rather than add a framework, this script runs the checks the way they were
+# written and -- unlike surefire -- fails when one fails.
+#
+# Usage:
+#   ./run-tests.sh            offline checks only (what CI runs)
+#   ./run-tests.sh --live     also run the E2E checks against real appliances
+#
+# The E2E checks need a live appliance and are SKIPPED unless --live is passed
+# AND the env they read is set. They are never silently counted as passes:
+# every skip is printed, and the summary distinguishes skipped from passed.
+set -uo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+LIVE=0
+[ "${1:-}" = "--live" ] && LIVE=1
+
+# Checks that run anywhere: no appliance, no network, no credentials.
+OFFLINE_TESTS=(
+  biz.smartassociates.smartwire.jdbc.proto.WireErrorFrameTest
+  biz.smartassociates.smartwire.jdbc.SmartWirePreparedStatementLiteralTest
+  biz.smartassociates.smartwire.jdbc.DbeaverInstallerTest
+  biz.smartassociates.smartwire.jdbc.SslVerifyParamTest
+  biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
+)
+
+# Checks that need a real appliance. Each names the env var it requires so a
+# skip says WHY, not just that it happened.
+LIVE_TESTS=(
+  "JdbcE2E:SMARTWIRE_TEST_HOSTS"
+  "DbosE2E:SMARTWIRE_TEST_HOSTS"
+  "MetaE2E:SMARTWIRE_TEST_HOSTS"
+  "PrepE2E:SMARTWIRE_TEST_HOSTS"
+  "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
+  "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
+  "TlsTest:SMARTWIRE_TEST_HOSTS"
+  # Proves sslVerify actually verifies, which TlsTest does not: it only shows
+  # that TLS connects with verification OFF. Needs the appliance certificates on
+  # disk (one <host>.pem per appliance) because pinning is the entire point.
+  "TlsVerifyTest:SMARTWIRE_TEST_CERT_DIR"
+  "JarTest:SMARTWIRE_TEST_HOSTS"
+  "KrbE2E:SMARTWIRE_TEST_KRB_HOST"
+)
+
+echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
+if ! mvn -q -o test-compile; then
+  echo "FAIL: test-compile failed" >&2
+  exit 1
+fi
+
+CP="target/classes:target/test-classes"
+passed=0; failed=0; skipped=0
+declare -a FAILED_NAMES=()
+
+run_one() {
+  local cls="$1"
+  # Each check prints its own progress; capture output so a failure can be
+  # shown in full while a pass stays a single line.
+  local out
+  if out=$(java -cp "$CP" "$cls" 2>&1); then
+    echo "  PASS  $cls"
+    passed=$((passed + 1))
+  else
+    echo "  FAIL  $cls"
+    echo "$out" | sed 's/^/        /'
+    failed=$((failed + 1))
+    FAILED_NAMES+=("$cls")
+  fi
+}
+
+echo "=== offline checks ==="
+for cls in "${OFFLINE_TESTS[@]}"; do
+  run_one "$cls"
+done
+
+echo "=== live E2E checks ==="
+if [ "$LIVE" -eq 0 ]; then
+  echo "  SKIP  all ${#LIVE_TESTS[@]} E2E checks (no --live flag)"
+  skipped=$((skipped + ${#LIVE_TESTS[@]}))
+else
+  for entry in "${LIVE_TESTS[@]}"; do
+    cls="${entry%%:*}"; var="${entry##*:}"
+    if [ -z "${!var:-}" ]; then
+      echo "  SKIP  $cls ($var not set)"
+      skipped=$((skipped + 1))
+    else
+      run_one "$cls"
+    fi
+  done
+fi
+
+echo "=== summary ==="
+echo "  passed=$passed failed=$failed skipped=$skipped"
+if [ "$failed" -gt 0 ]; then
+  echo "  failing: ${FAILED_NAMES[*]}"
+  exit 1
+fi
+# A run where nothing executed must not look like success -- that is the exact
+# GH #12 failure mode this script replaces.
+if [ "$passed" -eq 0 ]; then
+  echo "  FAIL: zero checks executed (this is the GH #12 bug; do not treat as a pass)" >&2
+  exit 1
+fi
+echo "  OK"

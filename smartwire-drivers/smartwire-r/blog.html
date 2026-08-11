@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Querying Netezza&reg; From R, With Nothing but Base R | Smart Associates</title>
+<meta name="description" content="A pure base-R driver for IBM Netezza: zero CRAN packages, no ODBC, no Java. Exact BIGINT and NUMERIC(38), external tables, injection-safe parameters - tested live on NPS 7 and NPS 11.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --blue: #0099CC; --dark-blue: #006699; --charcoal: #1D1D1F; --body: #333333;
+  --grey: #86868B; --light-bg: #F5F5F7; --rule: #E8E8ED; --navy: #0D1B2A;
+  --white: #FFFFFF; --orange: #ED7D31; --radius: 6px;
+}
+html { scroll-behavior: smooth; }
+body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--body); line-height: 1.6; background: var(--white); }
+.container { max-width: 1100px; margin: 0 auto; padding: 0 30px; }
+.header { background: var(--white); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 200; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.header-logo img { height: 50px; width: auto; display: block; }
+.header-tag { font-size: 13px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--blue); }
+.post-hero { padding: 60px 0 40px; background: var(--light-bg); }
+.post-category { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1.5px; color: var(--blue); display: block; margin-bottom: 14px; }
+.post-hero h1 { font-size: 36px; font-weight: 700; color: var(--charcoal); line-height: 1.2; margin-bottom: 16px; max-width: 820px; }
+.post-meta { font-size: 14px; color: var(--grey); display: flex; gap: 10px; }
+.post-content { padding: 48px 0 60px; }
+.post-content-inner { max-width: 740px; margin: 0 auto; }
+.post-content-inner p { font-size: 16px; color: var(--body); line-height: 1.8; margin-bottom: 18px; }
+.post-content-inner h2 { font-size: 26px; font-weight: 700; color: var(--charcoal); margin: 40px 0 16px; }
+.post-content-inner h3 { font-size: 20px; font-weight: 600; color: var(--charcoal); margin: 32px 0 12px; }
+.post-content-inner blockquote { border-left: 4px solid var(--blue); margin: 28px 0; padding: 20px 28px; background: var(--light-bg); border-radius: 0 8px 8px 0; }
+.post-content-inner blockquote p { font-size: 17px; font-style: italic; color: var(--charcoal); margin-bottom: 0; }
+.post-content-inner a { color: var(--blue); text-decoration: none; }
+.post-content-inner a:hover { text-decoration: underline; }
+.post-content-inner ul, .post-content-inner ol { padding-left: 24px; margin-bottom: 18px; }
+.post-content-inner li { margin-bottom: 8px; line-height: 1.75; }
+.post-content-inner code { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 6px; color: var(--charcoal); }
+.codeblock { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 14px; background: var(--light-bg); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 24px; margin: 24px 0; color: var(--charcoal); overflow-x: auto; white-space: pre; }
+.callout { background: #EBF5FB; border-radius: 8px; padding: 22px 28px; margin: 28px 0; }
+.callout p { margin-bottom: 0; }
+.cta-band { background: var(--blue); padding: 56px 0; text-align: center; }
+.cta-band h2 { font-size: 30px; font-weight: 700; color: #fff; margin-bottom: 12px; }
+.cta-band p { color: rgba(255,255,255,0.92); font-size: 16px; max-width: 640px; margin: 0 auto 26px; }
+.btn-white { display: inline-block; background: #fff; color: var(--blue); font-size: 16px; font-weight: 600; padding: 14px 36px; border-radius: var(--radius); text-decoration: none; transition: opacity 0.2s; }
+.btn-white:hover { opacity: 0.9; }
+.footer { background: var(--navy); color: rgba(255,255,255,0.6); padding: 40px 0 28px; font-size: 13px; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 24px; flex-wrap: wrap; }
+.footer a { color: rgba(255,255,255,0.8); text-decoration: none; }
+.footer a:hover { color: #fff; }
+.footer img { height: 34px; filter: brightness(0) invert(1); }
+@media (max-width: 768px) {
+  .post-hero h1 { font-size: 26px; }
+  .cta-band h2 { font-size: 24px; }
+}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="container header-inner">
+    <a class="header-logo" href="https://smart-associates.biz">
+      <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    </a>
+    <span class="header-tag">Engineering Blog</span>
+  </div>
+</header>
+
+<section class="post-hero">
+  <div class="container">
+    <span class="post-category">Netezza &middot; R</span>
+    <h1>Querying Netezza From R, With Nothing but Base R</h1>
+    <div class="post-meta">
+      <span>By Smart Associates Engineering</span>
+      <span>&middot;</span>
+      <time datetime="2026-07-22">22 July 2026</time>
+      <span>&middot;</span>
+      <span>4 min read</span>
+    </div>
+  </div>
+</section>
+
+<section class="post-content">
+  <div class="container">
+    <div class="post-content-inner">
+      <p>R is where a great deal of Netezza data actually ends its journey: the analyst pulling a cohort into a data.frame, the risk model refreshed every morning, the report that runs quietly on a schedule. Yet connecting R to Netezza has always meant a stack of things that are not R: an ODBC driver manager and IBM&reg; client libraries, or RJDBC dragging a whole Java runtime along, plus the CRAN packages to glue it together. On a locked-down corporate workstation, where half the battle is that CRAN itself is unreachable, each layer is a ticket to IT.</p>
+
+      <p>We removed all the layers. Our new R driver is one file of base R. It opens a socket to the appliance, speaks Netezza&#x27;s wire protocol directly, and returns a data.frame. There are no CRAN dependencies at all - the driver even carries its own implementations of the login-handshake hash functions, self-tested against the official specification vectors, because base R has no way to hash raw bytes and we refuse to make a hash function the reason a driver needs an install ticket.</p>
+
+      <h2>A data.frame, decoded exactly</h2>
+
+      <p><code>nz_query</code> returns what an R user wants: a data.frame, column names from the appliance, NA for SQL NULL, and a type attribute for coercion. Underneath, the driver decodes both result formats Netezza uses, including the binary engine-tuple format that real table scans arrive in, across the full type system.</p>
+
+      <p>Two of those types deserve a sentence each. R has no 64-bit integer, and a double only holds 53 bits, so a large BIGINT or a NUMERIC(30,5) rendered through floating point silently corrupts its final digits. The driver renders both exactly, using digit-vector arithmetic instead of floating point. Our live test suite includes a 24-digit numeric precisely because an earlier draft got its last three digits wrong - floating point fails quietly, so we made it fail loudly, once, in our lab instead of in someone&#x27;s finance report.</p>
+
+      <p>Character data behaves too: the European encoding Netezza uses for CHAR and VARCHAR on disk is decoded properly, so accented names, euro signs and Chinese survive into the data.frame byte-exact. Parameters bind injection-safely through <code>nz_query_params</code>, quotes doubled, hostile input verified inert against live appliances.</p>
+
+      <h2>Both generations, bulk paths included</h2>
+
+      <p>Like every driver in our programme, this one uses a single connect-time code path that classic NPS 7.x racks and current NPS 11 systems both accept - the appliance chooses its login hashing, the driver follows. Every feature was tested live against both generations before we called it done.</p>
+
+      <p>That includes external tables, Netezza&#x27;s high-speed unload and load. For the analyst workflow - &quot;get this query&#x27;s result onto my disk, fast&quot; - a one-statement wire-speed unload beats fetching rows through any API, and the driver speaks that channel in both directions, diagnostics files included.</p>
+
+      <h2>One honest limitation</h2>
+
+      <p>Base R sockets cannot do TLS, so this driver cannot encrypt its session, and it says so: ask for a secured connection and you get a clear error suggesting an stunnel or ssh tunnel, never a silent downgrade. R work overwhelmingly happens inside the network perimeter where Netezza sessions run unencrypted anyway; when that changes, the tunnel is the honest answer until R itself grows a TLS socket.</p>
+
+      <blockquote><p>A driver for analysts has one extra requirement the others don&#x27;t: it must install on a machine where nothing can be installed. One file of base R does.</p></blockquote>
+
+      <h2>Where you get it</h2>
+
+      <p>We did not build this for ourselves. Our software is written in Python, so nothing in our stack uses it; it exists because the gap did, and because other teams kept falling into it. Packaged publication is coming soon. If your R scripts still reach Netezza through an ODBC DSN somebody set up in 2015, or worse, through a CSV export someone mails around, this is the one-file fix. Talk to us if you want it in your own estate.</p>
+      <p class="provenance"><em>Built from the published open source Netezza drivers (IBM/nzpy and IBM/nzalchemy under Apache-2.0, IBM/nzgo under MIT), verified live against both NPS 7.2 and NPS 11.2, and produced without decompiling, disassembling or inspecting any IBM proprietary binary.</em></p>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="container">
+    <h2>Running Netezza? Let's talk.</h2>
+    <p>Smart Associates has been engineering on IBM Netezza for two decades: disaster recovery, migrations, performance and the deep platform work in between. If any of the above sounds familiar, we can help.</p>
+    <a class="btn-white" href="mailto:info@smart-associates.biz">Get in touch</a>
+  </div>
+</section>
+
+<p class="trademark-notice"><em>IBM&reg; and Netezza&reg; are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.</em></p>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <img src="https://smart-associates.biz/wp-content/uploads/2025/03/SA-Logo6-tall.png" alt="Smart Associates">
+    <div>
+      <a href="https://smart-associates.biz">smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; <a href="mailto:info@smart-associates.biz">info@smart-associates.biz</a>
+      &nbsp;&middot;&nbsp; +44 (208) 133 6008
+    </div>
+    <div>&copy; 2026 Smart Associates Limited</div>
+  </div>
+</footer>
+
+</body>
+</html>

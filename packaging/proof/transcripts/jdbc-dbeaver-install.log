@@ -1,0 +1,296 @@
+smartwire-jdbc DBeaver self-registration (issue #9) -- proof transcript
+Captured 2026-07-29 on a Linux dev host (no live DBeaver install available
+in this environment; see report below for what remains unverified on
+actual Windows/macOS DBeaver installs).
+
+Scope verified here:
+  1. DbeaverInstallerTest (unit tests, plain-main convention matching the
+     rest of this project's test tree): per-OS candidate path selection,
+     idempotent upsert, bundled 'netezza' entry left untouched, removal,
+     fresh-workspace skeleton shape, malformed-XML handling, write+reparse
+     round-trip, URL-prefix-matches-driver-constant guard.
+  2. `mvn package` stays green; the built jar carries BOTH a Main-Class
+     (Cli) and the untouched JDBC 4.0 service descriptor -- i.e. it is
+     still an ordinary loadable JDBC driver, not just a CLI tool.
+  3. --version / --help.
+  4. Install onto an existing drivers.xml that already has a bundled
+     custom="false" id="netezza" entry: that entry survives byte-for-byte
+     (same class/url/custom/library), and a new custom="true" id="smartwire"
+     entry appears in the same <provider id="generic"> container.
+  5. Idempotency: running --install-dbeaver again against the same file
+     UPDATES the existing entry (one occurrence of id="smartwire" before
+     and after), never duplicates it.
+  6. Uninstall: removes only the smartwire entry; netezza entry intact.
+  7. Fresh-DBeaver-workspace case (issue #9 amendment, finding 2): a
+     workspace6/ directory exists but .metadata/.config/drivers.xml does
+     not -- the tool creates the directory chain and a minimal, valid
+     <drivers><provider id="generic"> skeleton, then adds the driver.
+  8. No-workspace-at-all case: clean refusal listing every path checked,
+     no directories fabricated.
+  9. Boundary refusal: an explicit --dbeaver-config path outside the
+     current user's home is refused with a clear message naming the home
+     directory being enforced.
+  10. Running-DBeaver refusal: a genuinely separate process (not this
+     tool's own invocation -- see report re: the self-match false-positive
+     bug this caught and fixed) whose command line contains "dbeaver" is
+     detected and the tool refuses to touch drivers.xml.
+  11-12. The POSIX shell implementation (setup-dbeaver.sh, python3 code
+     path) reproduces the exact same install/uninstall behaviour with no
+     Java involved at all.
+  13. Cross-implementation comparison (setup/tests/compare-implementations.sh):
+     Java, the shell script's python3 path, and its perl fallback fragment
+     all produce IDENTICAL driver attributes from the same starting
+     fixture (library path excluded from the comparison, since it
+     legitimately differs per invocation location), and all three leave
+     the bundled netezza entry intact. This is an automated assertion, not
+     three separately eyeballed runs.
+
+------------------------------------------------------------------------
+$ sh run.sh
+------------------------------------------------------------------------
+########## 1. Unit tests (DbeaverInstallerTest, plain-main convention) ##########
+[Fatal Error] :1:62: The end-tag for element type "driver" must end with a '>' delimiter.
+[OK] DbeaverInstallerTest: 44 checks passed
+
+########## 2. mvn package stays green, jar carries both Main-Class and the JDBC service descriptor ##########
+
+-------------------------------------------------------
+ T E S T S
+-------------------------------------------------------
+Running biz.smartassociates.smartwire.jdbc.DbeaverInstallerTest
+Tests run: 0, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.001 sec
+Running LiveConnectTest
+Tests run: 0, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0 sec
+Running TlsTest
+Tests run: 0, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0 sec
+Running JarTest
+Tests run: 0, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0 sec
+
+Results :
+
+Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+
+Manifest-Version: 1.0
+Archiver-Version: Plexus Archiver
+Created-By: Apache Maven 3.6.3
+Built-By: root
+Build-Jdk: 17.0.20
+Main-Class: biz.smartassociates.smartwire.jdbc.Cli
+Implementation-Version: 0.1.0
+
+--- META-INF/services/java.sql.Driver ---
+biz.smartassociates.smartwire.jdbc.SmartWireDriver
+
+########## 3. --help / --version ##########
+smartwire-jdbc 0.1.0
+smartwire-jdbc -- Smart Associates SmartWire JDBC driver
+
+Usage:
+  java -jar smartwirejdbc.jar --install-dbeaver [--dbeaver-config <path>]
+  java -jar smartwirejdbc.jar --uninstall-dbeaver [--dbeaver-config <path>]
+  java -jar smartwirejdbc.jar --version
+  java -jar smartwirejdbc.jar --help
+
+--install-dbeaver / --uninstall-dbeaver configure DBeaver for the CURRENT
+operating-system user ONLY. They never write to another user's profile,
+never touch anything machine-wide, and never require administrator or
+root privileges. Paths are resolved from this user's own environment
+(user.home / %APPDATA% / %LOCALAPPDATA%) -- never a hardcoded or globbed
+C:\Users\* path.
+
+DBeaver MUST be closed before running either command: DBeaver rewrites
+drivers.xml from its in-memory registry on exit, which silently discards
+any change made while it was still running.
+
+--dbeaver-config <path> overrides auto-discovery of drivers.xml (mainly
+for testing); the path must still resolve inside this user's own home.
+
+########## 4. Install: existing drivers.xml WITH bundled netezza entry ##########
+--- before ---
+<?xml version="1.0" encoding="UTF-8"?>
+<drivers>
+  <provider id="generic">
+    <driver id="netezza" name="Netezza" class="org.netezza.Driver" url="jdbc:netezza://{host}:{port}/{database}" port="5480" custom="false">
+      <library type="jar" path="/opt/dbeaver/drivers/nzjdbc.jar"/>
+    </driver>
+  </provider>
+</drivers>
+Using DBeaver config: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Backed up existing config to: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml.20260729-102202.bak
+Added the 'smartwire' driver entry in: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Library path: <redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar
+
+Next steps:
+  1. Start DBeaver and create a new connection using driver 'SmartWire'.
+  2. Leave the password field EMPTY to authenticate with your Kerberos
+     ticket (run kinit first); fill in a password for local-user auth.
+--- after (netezza untouched, smartwire added) ---
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<drivers>
+  <provider id="generic">
+    <driver class="org.netezza.Driver" custom="false" id="netezza" name="Netezza" port="5480" url="jdbc:netezza://{host}:{port}/{database}">
+      <library path="/opt/dbeaver/drivers/nzjdbc.jar" type="jar"/>
+    </driver>
+    <driver allowsEmptyPassword="true" categories="sql,analytic" class="biz.smartassociates.smartwire.jdbc.SmartWireDriver" custom="true" description="Smart Associates SmartWire driver for IBM Netezza (NPS) appliances" embedded="false" id="smartwire" name="SmartWire" port="5480" url="jdbc:smartwire://{host}:{port}/{database}">
+      <library path="<redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar" type="jar"/>
+    </driver>
+  </provider>
+</drivers>
+
+########## 5. Idempotency: install again must UPDATE, not duplicate ##########
+Using DBeaver config: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Backed up existing config to: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml.20260729-102202-1.bak
+Updated the 'smartwire' driver entry in: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Library path: <redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar
+
+Next steps:
+  1. Start DBeaver and create a new connection using driver 'SmartWire'.
+  2. Leave the password field EMPTY to authenticate with your Kerberos
+     ticket (run kinit first); fill in a password for local-user auth.
+--- driver count check ---
+1
+
+########## 6. Uninstall: removes only our entry ##########
+Using DBeaver config: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Backed up existing config to: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml.20260729-102203.bak
+Removed the 'smartwire' driver entry from: <redacted-home>/withnetezza/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<drivers>
+  <provider id="generic">
+    <driver class="org.netezza.Driver" custom="false" id="netezza" name="Netezza" port="5480" url="jdbc:netezza://{host}:{port}/{database}">
+      <library path="/opt/dbeaver/drivers/nzjdbc.jar" type="jar"/>
+    </driver>
+  </provider>
+</drivers>
+
+########## 7. Fresh-DBeaver-workspace case (workspace6/ exists, .metadata/.config/ does NOT) -- Java ##########
+Using DBeaver config: <redacted-home>/freshworkspace/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml (will be created)
+No existing drivers.xml found under this DBeaver workspace -- creating one.
+Added the 'smartwire' driver entry in: <redacted-home>/freshworkspace/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Library path: <redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar
+
+Next steps:
+  1. Start DBeaver and create a new connection using driver 'SmartWire'.
+  2. Leave the password field EMPTY to authenticate with your Kerberos
+     ticket (run kinit first); fill in a password for local-user auth.
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<drivers>
+  <provider id="generic">
+    <driver allowsEmptyPassword="true" categories="sql,analytic" class="biz.smartassociates.smartwire.jdbc.SmartWireDriver" custom="true" description="Smart Associates SmartWire driver for IBM Netezza (NPS) appliances" embedded="false" id="smartwire" name="SmartWire" port="5480" url="jdbc:smartwire://{host}:{port}/{database}">
+      <library path="<redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar" type="jar"/>
+    </driver>
+  </provider>
+</drivers>
+
+########## 8. No-workspace-at-all case -- clean refusal, Java ##########
+error: no DBeaver workspace found. Checked:
+  - <redacted-home>/nothinghere/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Start DBeaver at least once (so it creates its workspace), or pass
+--dbeaver-config <path> explicitly.
+
+########## 9. Boundary refusal: --dbeaver-config outside home, Java ##########
+error: resolved config path is outside your home directory:
+  /tmp/outside/drivers.xml
+This tool only configures DBeaver for the current user (<redacted-home>/withnetezza) and
+refuses to write anywhere else.
+
+########## 10. Running-DBeaver refusal (a genuine external process named 'dbeaver'), Java ##########
+error: DBeaver appears to be running.
+DBeaver rewrites drivers.xml from its in-memory registry on exit, which
+would silently discard this change. Close DBeaver completely, then retry.
+
+########## 11. shell script (setup-dbeaver.sh), same fixture, python3 path ##########
+Using DBeaver config: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Backed up existing config to: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml.20260729-102204.bak
+Added the 'smartwire' driver entry in: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Library path: <redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar
+
+Next steps:
+  1. Start DBeaver and create a new connection using driver 'SmartWire'.
+  2. Leave the password field EMPTY to authenticate with your Kerberos
+     ticket (run kinit first); fill in a password for local-user auth.
+<?xml version="1.0" ?>
+<drivers>
+  <provider id="generic">
+    <driver id="netezza" name="Netezza" class="org.netezza.Driver" url="jdbc:netezza://{host}:{port}/{database}" port="5480" custom="false">
+      <library type="jar" path="/opt/dbeaver/drivers/nzjdbc.jar"/>
+    </driver>
+    <driver id="smartwire" name="SmartWire" class="biz.smartassociates.smartwire.jdbc.SmartWireDriver" url="jdbc:smartwire://{host}:{port}/{database}" port="5480" categories="sql,analytic" embedded="false" custom="true" allowsEmptyPassword="true" description="Smart Associates SmartWire driver for IBM Netezza (NPS) appliances">
+      <library type="jar" path="<redacted-repo>/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar"/>
+    </driver>
+  </provider>
+</drivers>
+
+########## 12. shell script uninstall ##########
+Using DBeaver config: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+Backed up existing config to: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml.20260729-102204-1.bak
+Removed the 'smartwire' driver entry from: <redacted-home>/shexisting/.local/share/DBeaverData/workspace6/.metadata/.config/drivers.xml
+<?xml version="1.0" ?>
+<drivers>
+  <provider id="generic">
+    <driver id="netezza" name="Netezza" class="org.netezza.Driver" url="jdbc:netezza://{host}:{port}/{database}" port="5480" custom="false">
+      <library type="jar" path="/opt/dbeaver/drivers/nzjdbc.jar"/>
+    </driver>
+  </provider>
+</drivers>
+
+########## 13. Cross-implementation comparison (Java / sh-python3 / perl-fallback) ##########
+=== Java ===
+allowsEmptyPassword=true
+categories=sql,analytic
+class=biz.smartassociates.smartwire.jdbc.SmartWireDriver
+custom=true
+description=Smart Associates SmartWire driver for IBM Netezza (NPS) appliances
+embedded=false
+id=smartwire
+name=SmartWire
+port=5480
+url=jdbc:smartwire://{host}:{port}/{database}
+=== sh (python3) ===
+allowsEmptyPassword=true
+categories=sql,analytic
+class=biz.smartassociates.smartwire.jdbc.SmartWireDriver
+custom=true
+description=Smart Associates SmartWire driver for IBM Netezza (NPS) appliances
+embedded=false
+id=smartwire
+name=SmartWire
+port=5480
+url=jdbc:smartwire://{host}:{port}/{database}
+=== perl fragment ===
+allowsEmptyPassword=true
+categories=sql,analytic
+class=biz.smartassociates.smartwire.jdbc.SmartWireDriver
+custom=true
+description=Smart Associates SmartWire driver for IBM Netezza (NPS) appliances
+embedded=false
+id=smartwire
+name=SmartWire
+port=5480
+url=jdbc:smartwire://{host}:{port}/{database}
+[OK] all three implementations produced equivalent driver attributes
+[OK] bundled netezza entry survived in all three implementations
+
+########## DONE ##########
+
+------------------------------------------------------------------------
+NOT verified in this environment (no Windows/macOS host, no real DBeaver
+install available):
+  - setup-dbeaver.ps1 on actual Windows PowerShell 5.1 (no pwsh/powershell
+    binary present on this Linux dev box -- reviewed by hand only, one
+    real bug fixed during review: a backslash-escaped quote inside a
+    PowerShell double-quoted string, which PowerShell does not treat as an
+    escape -- rewritten to avoid nested quoting).
+  - The Windows Store/MSIX candidate-path glob and the standalone %APPDATA%
+    path, against a real DBeaverData folder.
+  - Actual DBeaver import/behavior: DBeaver reading the generated entry,
+    showing driver 'SmartWire', Allow Empty Password checkbox state, and a
+    live Kerberos connection against an appliance in realm SMART.LAB.
+  - The perl fallback's automatic selection when python3 is genuinely
+    absent from PATH: on this host both live in /usr/bin (a merged-/usr
+    system), so PATH cannot isolate one without breaking the other
+    utilities (ps, cp, date, etc.) the script also needs. The perl code
+    path was instead verified by extracting the embedded PLEOF fragment
+    and running it directly with perl (steps in section 13 above and in
+    setup/tests/compare-implementations.sh), which exercises the same
+    code but not the shell script's own python3-vs-perl selection logic.
