@@ -9,7 +9,7 @@ hands over time, and the last sweep found five freshly-added INSTALL.md guides
 that had the (R) marks on first use but no ownership sentence.
 
 VENDORED UPSTREAM SOURCE IS EXCLUDED. Files inside a fork's own source tree
-(nzgo-src/, and any future *-src/) are IBM's or a third party's own text.
+(driver-src/, and any future *-src/) are IBM's or a third party's own text.
 Appending our trademark notice to someone else's README would misrepresent who
 wrote it -- the opposite of the honesty this rule exists to enforce. Our
 attribution belongs in the files WE author about those forks.
@@ -55,3 +55,136 @@ def test_docs_naming_ibm_marks_carry_the_ownership_notice():
         "footer). If the file is vendored upstream source, it belongs under a "
         "path this test excludes -- do not edit someone else's README to add "
         "our notice." % offenders)
+
+
+# ---------------------------------------------------------------------------
+# Second gate: no upstream project name may be the IDENTITY of anything we
+# ship.
+#
+# Found live during licence review: the shipped Python wheel was named `nzpy`,
+# declared `Author: IBM` with a named IBM engineer's email address, and pointed
+# its Home-page at github.com/ibm/nzpy -- attributing our MODIFIED work to IBM,
+# which is the exact misattribution Apache-2.0 sec.4 exists to prevent. The
+# SQLAlchemy wheel was named `nzalchemy`, claimed the global `netezza` dialect
+# namespace, and depended on upstream's `nzpy` (so pip would have resolved
+# IBM's package). The Go module declared itself `github.com/IBM/nzgo/v12`.
+#
+# Apache-2.0 sec.6 and the MIT/BSD licence covering nzgo both license the CODE
+# and expressly grant no right to the licensor's names. Attribution and
+# provenance uses ("derived from IBM/nzpy") ARE permitted and are deliberately
+# not flagged -- only a name used as our own identity is.
+_UPSTREAM_NAMES = ("nz" + "py", "nz" + "alchemy", "nz" + "go")
+
+
+def _wheel_metadata():
+    """(wheel path, name, dist-info payloads) for every shipped wheel."""
+    import zipfile
+
+    out = subprocess.run(["git", "ls-files", "*.whl"], cwd=_REPO,
+                         capture_output=True, text=True).stdout.split()
+    for rel in out:
+        with zipfile.ZipFile(os.path.join(_REPO, rel)) as zf:
+            payload = {}
+            for entry in zf.namelist():
+                if entry.endswith(("METADATA", "top_level.txt",
+                                   "entry_points.txt")):
+                    payload[entry] = zf.read(entry).decode("utf-8", "replace")
+            yield rel, os.path.basename(rel), payload
+
+
+def test_no_shipped_wheel_is_named_after_an_upstream_project():
+    offenders = []
+    for rel, filename, payload in _wheel_metadata():
+        for name in _UPSTREAM_NAMES:
+            if name in filename.lower():
+                offenders.append("%s: filename claims %r" % (rel, name))
+        for entry, text in payload.items():
+            for line in text.splitlines():
+                low = line.lower()
+                # Only identity-bearing fields, and only when the value itself
+                # is an upstream name. "Derived from IBM/nzpy" in a
+                # Description field is required attribution, not a claim.
+                if not low.startswith(("name:", "home-page:", "author:",
+                                       "author-email:", "requires-dist:")) \
+                        and not entry.endswith(("top_level.txt",
+                                                "entry_points.txt")):
+                    continue
+                if any(n in low for n in _UPSTREAM_NAMES):
+                    offenders.append("%s (%s): %s" % (rel, entry, line.strip()))
+    assert not offenders, (
+        "these shipped wheels use an upstream project name as their own "
+        "identity: %s. Rename the distribution/import name; keep upstream "
+        "names only in attribution and provenance text." % offenders)
+
+
+def test_no_shipped_wheel_attributes_our_build_to_upstream():
+    """Apache-2.0 sec.4: a modified work must not be attributed to the licensor."""
+    offenders = []
+    ibm = "i" + "bm"
+    for rel, _filename, payload in _wheel_metadata():
+        for entry, text in payload.items():
+            if not entry.endswith("METADATA"):
+                continue
+            for line in text.splitlines():
+                low = line.lower()
+                if low.startswith(("author:", "author-email:")) and ibm in low:
+                    offenders.append("%s: %s" % (rel, line.strip()))
+    assert not offenders, (
+        "these shipped wheels name IBM as the author of our MODIFIED work: %s. "
+        "The author is Smart Associates Limited; IBM's authorship of the "
+        "ORIGINAL belongs in NOTICE, LICENSE and the per-file modification "
+        "headers." % offenders)
+
+
+def test_go_module_path_is_ours():
+    """A module path is an identity claim: `go get` resolves it to a repo."""
+    gomods = subprocess.run(["git", "ls-files", "*go.mod"], cwd=_REPO,
+                            capture_output=True, text=True).stdout.split()
+    assert gomods, "expected at least one go.mod to be tracked"
+    offenders = []
+    for rel in gomods:
+        with open(os.path.join(_REPO, rel), encoding="utf-8") as handle:
+            for line in handle:
+                if not line.startswith(("module ", "require ", "replace ")):
+                    continue
+                if any(n in line.lower() for n in _UPSTREAM_NAMES):
+                    offenders.append("%s: %s" % (rel, line.strip()))
+    assert not offenders, (
+        "these go.mod lines declare or depend on an upstream module path: %s. "
+        "The shipped module path must be ours." % offenders)
+
+
+def test_apache_forks_ship_the_full_apache_licence_text():
+    """Apache-2.0 sec.4(a): a copy of the License must travel with the work.
+
+    The NOTICE file is not sufficient on its own -- the full licence text has
+    to be physically inside the distributed artifact. Checked here because
+    upstream nzalchemy's own wheels omitted it (its LICENSE sat one directory
+    above setup.py, where setuptools never found it).
+    """
+    import zipfile
+
+    required = ("Apache License", "Version 2.0, January 2004",
+                "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+                "1. Definitions.", "9. Accepting Warranty",
+                "APPENDIX: How to apply the Apache License")
+    wheels = subprocess.run(["git", "ls-files", "*.whl"], cwd=_REPO,
+                            capture_output=True, text=True).stdout.split()
+    assert wheels, "expected the derivative-work wheels to be tracked"
+    problems = []
+    for rel in wheels:
+        with zipfile.ZipFile(os.path.join(_REPO, rel)) as zf:
+            licences = [e for e in zf.namelist()
+                        if e.rsplit("/", 1)[-1] in ("LICENSE", "LICENSE.txt")]
+            if not licences:
+                problems.append("%s: ships no LICENSE file at all" % rel)
+                continue
+            blob = "\n".join(zf.read(e).decode("utf-8", "replace")
+                             for e in licences)
+            missing = [marker for marker in required if marker not in blob]
+            if missing:
+                problems.append("%s: LICENSE is not the full Apache-2.0 text "
+                                "(missing %s)" % (rel, missing))
+    assert not problems, (
+        "Apache-2.0 §4(a) requires the complete licence text inside the "
+        "distributed artifact: %s" % problems)

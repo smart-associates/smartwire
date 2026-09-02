@@ -7,7 +7,7 @@
 
 If you connect to IBM® Netezza® from Python, there is a good chance every euro sign in your CHAR and VARCHAR columns has been coming back as `¤`. Not on some queries. On every single read, since the day you first installed the driver.
 
-We found this while hardening the Netezza integration inside our SMF platform, and it turned out to be one of four serious defects in the standard open-source Python driver (nzpy). We have fixed all of them in an enhanced build, and we validated the result against three different appliance generations, including a physical multi-rack system. This post explains what was broken, why nobody noticed, and what the fixed driver now does that the standard one cannot.
+We found this while hardening the Netezza integration inside our SMF platform, and it turned out to be one of four serious defects in the standard open-source Python driver (smartwire-python). We have fixed all of them in an enhanced build, and we validated the result against three different appliance generations, including a physical multi-rack system. This post explains what was broken, why nobody noticed, and what the fixed driver now does that the standard one cannot.
 
 ## The character set problem
 

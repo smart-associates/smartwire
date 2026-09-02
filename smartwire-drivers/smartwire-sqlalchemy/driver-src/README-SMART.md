@@ -1,0 +1,100 @@
+# nzalchemy — Smart Associates internal build (`11.1.1+smart.2`)
+
+Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
+dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
+internal `nzpy` build (`1.17.6+smart.x`), which carries the driver-level
+charset and external-table fixes underneath.
+
+## Why this exists
+
+Stock nzalchemy 11.1.1 targets the SQLAlchemy 1.x API and breaks on modern
+SQLAlchemy. Users hit "Can't load plugin", reflection crashes, and a
+log-file lock that stops two processes running at once. This build fixes
+all of that and is verified live on NPS 7.2 and NPS 11.2.
+
+## What's fixed
+
+**SQLAlchemy 2.0 compatibility (the headline).** Reflection was full of
+1.x-only calls that raise on 2.0:
+- bare SQL strings passed to `.execute()` (`get_schema_names`) →
+  `ObjectNotExecutableError`. Wrapped in `text()`.
+- kwarg-style bind parameters (`.execute(stmt, table_oid=x, schema=y)`) →
+  2.0 requires a params dict. Converted every call site.
+- `NetezzaInspector.get_view_names`/`get_table_oid` passed the Engine to a
+  dialect method that calls `connection.execute()` → `'Engine' has no
+  attribute 'execute'`. Now use the inspector's connection context.
+- `has_table`/`has_sequence` lacked `**kw`, so the 2.0 Inspector's
+  `info_cache=` kwarg crashed them. This is also IBM #11 ("has_table
+  returns wrong result"): the "wrong result" was the crash. Fixed.
+
+Result: connect, reflect (schemas/tables/views/columns/PK/FK/indexes/
+has_table), `MetaData.reflect`, Core DML, multi-row insert, parameterised
+queries and the ORM all work on SQLAlchemy 2.0 — verified against NPS 7.2
+and NPS 11.2.
+
+**IBM #14 — import-time log-file lock.** The module called
+`logging.basicConfig(filename='nzalchemy.log')` at import, writing to the
+process working directory. Two processes contended on one file lock, it
+polluted every app's CWD, and it hijacked the host app's root logger. Now
+a private module logger with a `NullHandler`; file logging is opt-in
+(`NZALCHEMY_LOG_FILE`, `NZALCHEMY_LOG_LEVEL`) and PID-suffixed so
+concurrent processes never collide.
+
+**IBM #4 — source install crash.** `setup.py` read `../README.md`, which
+is absent from the sdist, so `open(readme).read()` raised
+`FileNotFoundError` and aborted the install (which also skips entry-point
+registration, feeding the #15/#8 "Can't load plugin" reports). Read
+defensively now.
+
+**IBM #15 / #8 — "Can't load plugin".** Belt-and-braces: the bare
+`netezza://` name is registered as a dialect (defaulting to the pure-Python
+nzpy driver) via both entry points and `registry.register`, so
+`create_engine` resolves even on an odd install. `netezza+nzpy://` and
+`netezza+pyodbc://` keep working.
+
+**SQLAlchemy 2.0 deprecation.** `nzpy.py` used the deprecated
+`_ConnectionFairy.connection` (removed in 2.1) in `do_begin` /
+`set_isolation_level`. Now prefers `driver_connection` with a 1.4 fallback.
+
+**Packaging.** `install_requires` pins tested floors:
+`SQLAlchemy>=1.4`, `nzpy>=1.17` (our smart build).
+
+## Performance & tuning (reviewed, already correct)
+
+- `supports_statement_cache = True` — the main SQLAlchemy 2.0 performance
+  lever (compiled-statement cache). On, and verified engaging.
+- `supports_multivalues_insert = True` — batched `INSERT ... VALUES (...)`.
+- Reflection is `@reflection.cache` + info_cache backed.
+- For genuine bulk load/unload, use Netezza external tables through the
+  smart `nzpy` driver — orders of magnitude faster than row inserts, and
+  charset-correct across NPS generations.
+
+## Install
+
+```bash
+pip install nzpy-1.17.6+smart.5-py3-none-any.whl   # the smart driver first
+pip install nzalchemy-11.1.1+smart.2-py3-none-any.whl
+```
+
+```python
+from sqlalchemy import create_engine
+engine = create_engine("netezza+nzpy://user:pass@host:5480/DB")
+```
+
+## Verified E2E (July 2026)
+
+SQLAlchemy 2.0.51 AND 1.4.54, on NPS 7.2.1.11 (devnz) and NPS 11.2.1.10 (devcp4d):
+full reflection matrix, Core + ORM DML, and a multilingual round-trip
+(Cyrillic, Arabic, Hebrew, Chinese simplified + traditional, Japanese,
+Korean, Greek, Danish æøå, emoji) through parameterised inserts and
+`WHERE` lookups — byte-exact, carried by the smart nzpy charset fixes.
+
+## smart.2 (July 2026) — packaging compliance only, no code change
+
+The smart.1 wheel shipped without the Apache-2.0 LICENSE file — inherited
+from upstream's packaging, where LICENSE sits one directory above setup.py
+and `license="IBM"` is declared despite the Apache licence. The wheel now
+carries `dist-info/licenses/LICENSE`, declares `license="Apache-2.0"`, and
+every modified file carries a "Modified by Smart Associates" notice
+(Apache-2.0 §4(b)). Fork base unchanged: IBM master a844fbe (Nov 2025),
+which already supersedes the 11.1.1 and 11.1.2 PyPI releases.

@@ -13,6 +13,8 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 ```bash
 make            # build/libsmartwire.so + build/libsmartwire.a   (needs OpenSSL for TLS)
+make check      # offline checks — no appliance, no network, no credentials
+make test       # the above plus the live E2E matrix (needs SMARTWIRE_TEST_HOSTS)
 # or a ZERO-dependency build (TLS requests then fail cleanly):
 cc -DSMARTWIRE_NO_TLS -O2 -fPIC -shared -o libsmartwire.so src/smartwire.c -Iinclude
 ```

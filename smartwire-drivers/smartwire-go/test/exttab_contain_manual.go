@@ -17,7 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/IBM/nzgo/v12"
+	_ "biz.smartassociates/smartwire-go/v12"
 )
 
 func main() {
@@ -39,7 +39,7 @@ func main() {
 
 		dsn := fmt.Sprintf("host=%s port=5480 dbname=DEVELOPMENT user=admin password=password "+
 			"sslmode=disable securityLevel=1 localdatadir=%s", host, allowed)
-		db, err := sql.Open("nzgo", dsn)
+		db, err := sql.Open("smartwire", dsn)
 		if err != nil {
 			fmt.Printf("[%s] [FAIL] open -> %v\n", host, err)
 			failures++

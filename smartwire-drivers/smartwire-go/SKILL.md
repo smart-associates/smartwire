@@ -10,15 +10,16 @@ driver. **Always use the internal build, never stock IBM
 nzgo** — stock has an injection-grade parameter bug and does not work with
 parameterised queries on NPS 7.x.
 
-## Canonical version: `12.0.12+smart.3`
+## Canonical version: `12.0.12+smart.4`
 (`nzgo.SmartVersion`; the wire-level `nzgo_client_version` stays "Release
 12.0.5.0" — the server parses it.) Verified live on NPS 7.2.1.11 and
 NPS 11.2.1.10.
 
 ## Where to get it
-- **This skill vendors the full fork source**: `nzgo-src/` (drop-in Go
-  module). Fork source of record: `/root/nzgo-smart`, branch
-  `smart/nps7-charset-params`. `nzgo-src/README-SMART.md` has full detail.
+- **This skill vendors the full fork source**: `driver-src/` (drop-in Go
+  module) — `driver-src/` IS the distributed source. Upstream of it is the
+  out-of-tree fork repo `nzgo-smart`, branch `smart/nps7-charset-params`;
+  `driver-src/README-SMART.md` has the full change log.
 - NOT in SMF (SMF is Python — uses nzpy directly). This is for Go projects.
 
 ## What's fixed (verified live NPS 7.2 + 11.2)
@@ -59,13 +60,13 @@ connect, so it never re-enters the connection mid-query.
 
 ## Usage
 ```go
-import ( "database/sql"; _ "github.com/IBM/nzgo/v12" )
-db, _ := sql.Open("nzgo", "host=HOST port=5480 user=U password=P dbname=DB sslmode=require")
+import ( "database/sql"; _ "biz.smartassociates/smartwire-go/v12" )
+db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=require")
 ```
-Consume the fork via a Go module `replace` directive to `nzgo-src/`, vendor
+Consume the fork via a Go module `replace` directive to `driver-src/`, vendor
 it, or publish under a Smart Associates module path. NOTE: upstream's
 phantom v13/v14 tags without go.mod break `go get` (IBM #57) and v12 files
-import `github.com/IBM/nzgo/v12/oid` — a clean SA module path avoids both.
+import `biz.smartassociates/smartwire-go/v12/oid` — a clean SA module path avoids both.
 
 ## Performance
 No measurable overhead added: the version probe is one cached query per

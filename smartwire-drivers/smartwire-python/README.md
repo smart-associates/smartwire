@@ -1,4 +1,4 @@
-# nzpy - Smart Associates build for IBM® Netezza® (`1.17.6+smart.6`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.7`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -7,7 +7,7 @@ six defects we hit using it in production. Verified live against classic
 
 ## What this build fixes
 
-| Defect | Stock nzpy | This build |
+| Defect | Stock smartwire-python | This build |
 |---|---|---|
 | CHAR/VARCHAR character set | Decoded as Latin-1, silently corrupting `€ Š š Ž ž Œ œ Ÿ` on every read | Decoded as LATIN9 (ISO 8859-15), which is what the appliance stores |
 | Parameter escaping | No quote escaping: `O'Brien` produced broken SQL, and the same gap is an injection route | Single quotes doubled; backslashes left alone, since NPS treats them as literal characters |
@@ -15,12 +15,12 @@ six defects we hit using it in production. Verified live against classic
 | External tables on NPS 7.x | Failed outright: the backend accepts `REMOTESOURCE` only from a compiled-in list of client literals, and `'python'` is not in the 7.x list | The literal is adapted to the server generation, so the same SQL works on 7.x and 11.x, load and unload |
 | Install on Python 3.9 | The `scramp==1.4.12` pin requires Python 3.10+, so pip silently backtracks to a years-old nzpy release | Relaxed to `scramp>=1.4.5` |
 | Containers under an arbitrary UID | `getpass.getuser()` raises at import where the process user has no passwd entry, which is the OpenShift default | Guarded, plus an abstime handling fix |
-| No Kerberos support | Password/MD5/SHA-256 only — `AUTH_REQ_KRB5` was a silent no-op that hung the connection | `nzpy.connect(..., kerberos=True)` authenticates from the caller's ticket cache (`kinit`), no password needed |
+| No Kerberos support | Password/MD5/SHA-256 only — `AUTH_REQ_KRB5` was a silent no-op that hung the connection | `smartwire.connect(..., kerberos=True)` authenticates from the caller's ticket cache (`kinit`), no password needed |
 
 ## Kerberos authentication
 
 ```python
-conn = nzpy.connect(user="alice", host="nps-host.example.com", database="SYSTEM",
+conn = smartwire.connect(user="alice", host="nps-host.example.com", database="SYSTEM",
                     kerberos=True)   # uses the current KRB5CCNAME ticket cache
 ```
 
@@ -38,12 +38,22 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/nzpy-1.17.6+smart.6-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
-`looseversion`. The API is unchanged from stock nzpy, so existing code needs
-no modification.
+`looseversion`.
+
+**Migrating from `nzpy`:** the API is identical — every method, exception and
+DB-API name behaves exactly as before — but the **import name has changed**,
+because this build is distributed under a Smart Associates name rather than
+upstream's (see [`../../NOTICE`](../../NOTICE) for why). One line per module:
+
+```python
+import smartwire        # was: import nzpy
+```
+
+Nothing else in calling code changes.
 
 ## External tables (the reason most people want this build)
 
@@ -60,7 +70,7 @@ appliance generation it is connected to.
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`nzpy-1.17.6+smart.6.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.7.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Five files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `setup.py`);
 every changed hunk is commented, and `README-SMART.md` documents each

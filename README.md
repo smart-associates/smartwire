@@ -1,8 +1,15 @@
 # smartwire — native drivers for IBM® Netezza®
 
-A family of independent, clean-room database drivers that speak the NPS wire
-protocol directly — no ODBC layer, no vendor client install. One protocol,
-implemented natively in each language, verified live against real appliances.
+A family of database drivers that speak the NPS wire protocol directly — no
+ODBC layer, no vendor client install. One protocol, implemented natively in
+each language, verified live against real appliances.
+
+Fourteen of the seventeen are clean-room implementations written from the
+protocol. The remaining three — the Python driver, the SQLAlchemy dialect and
+the Go driver — are **derivative works of IBM code**, not clean-room: they are
+maintained forks under their own upstream licences. Which is which is stated
+per row in [`smartwire-drivers/README.md`](smartwire-drivers/README.md), and
+the full inventory is in [`NOTICE`](NOTICE).
 
 ## What's here
 
@@ -27,10 +34,17 @@ When you want the stronger guarantee, see
 
 ## Licence
 
-MIT for the code Smart Associates authored (see [`LICENSE`](LICENSE)). Three
-components are derivative works under their own upstream licences (Apache-2.0 for
-the nzpy and nzalchemy forks, MIT/BSD for the nzgo fork) — see [`NOTICE`](NOTICE)
-for the full third-party inventory.
+MIT for the code Smart Associates authored (see [`LICENSE`](LICENSE)).
+
+Three components are derivative works of IBM code under their own upstream
+licences, and those licences are **not all the same**: Apache-2.0 for the
+Python driver and the SQLAlchemy dialect, and a permissive MIT/BSD-style
+licence (lib/pq lineage) for the Go driver. For the two Apache-2.0 components
+the full Apache License 2.0 text ships inside the wheel itself and every
+modified file carries a §4(b) modification notice. All three are distributed
+under Smart Associates names — no upstream project name is used as the
+identity of anything we ship. See [`NOTICE`](NOTICE) for the full third-party
+inventory, the per-component list of modified files, and provenance.
 
 ---
 

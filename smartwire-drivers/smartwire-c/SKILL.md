@@ -42,7 +42,11 @@ library drains to ReadyForQuery).
 ## Build / test
 ```bash
 make                       # build/libsmartwire.so + build/libsmartwire.a
-make test                  # live E2E + TLS against both lab generations
+make check                 # offline checks: error-frame decode, exported version
+make test                  # check + live E2E + TLS against both lab generations
+make build/verify_e2e      # opt-in: proves ssl_verify + exttab containment are enforced
+                           #   SMARTWIRE_TEST_HOSTS="a,b" ./build/verify_e2e
+make build/krb_e2e         # opt-in: needs a kinit'd ticket and a Kerberos-mapped user
 cc -DSMARTWIRE_NO_TLS ...  # zero-dependency build (TLS requests then error cleanly)
 ```
 

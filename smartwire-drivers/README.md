@@ -7,25 +7,31 @@ PROTOCOL.md, ROADMAP.md and the master-key design note.
 
 ## The set
 
-| Deliverable | Directory | What it is | Live E2E |
-|---|---|---|---|
-| nzpy fork (1.17.6+smart.5) | `smartwire-python` | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
-| nzalchemy fork (11.1.1+smart.2) | `smartwire-sqlalchemy` | SQLAlchemy 2.0 dialect | ✅ both gens |
-| nzgo fork (12.0.12+smart.3) | `smartwire-go` | Go database/sql driver | ✅ both gens |
-| **JDBC** (`smartnzjdbc.jar`) | `smartwire-jdbc` | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
-| **Rust** (crate `netezza`) | `smartwire-rust` | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
-| **.NET** (`SmartAssociates.Netezza`) | `smartwire-dotnet` | Pure managed ADO.NET provider | ✅ both gens |
-| **Perl** | `smartwire-perl` | `Smart::Wire::Client` + `DBD::SmartWire` (DBI), pure Perl | ✅ both gens |
-| **Ruby** | `smartwire-ruby` | Single-file stdlib-only driver | ✅ both gens |
-| **Elixir** (`:smart_wire`) | `smartwire-elixir` | OTP-stdlib driver, binary pattern matching | ✅ both gens |
-| **R** | `smartwire-r` | One file of base R, zero CRAN packages; exact BIGINT/NUMERIC(38) | ✅ both gens (TLS honestly N/A in base R) |
-| **Julia** (`SmartWire.jl`) | `smartwire-julia` | Stdlib + in-file MD5; TLS via libssl ccall; Int128 numerics | ✅ both gens |
-| **libnz** (C) | `smartwire-c` | The "libpq of Netezza": one .c/.h pair, `-DNZ_NO_TLS` = zero deps; FFI foundation | ✅ both gens |
-| **PHP** | `smartwire-php` | FFI binding over libnz (no PDO_ODBC bridge) | ✅ both gens |
-| **smartwire_async** | `smartwire-python-async` | Async-native Python (asyncpg model), pure stdlib | ✅ both gens, concurrently |
-| **smartwire_arrow** | `smartwire-arrow` | Arrow columnar + Polars bridge + DuckDB in-process SQL | ✅ both gens (Polars API present; lab CPU lacks AVX2) |
-| **smartwire-singer** | `smartwire-singer` | `tap-smartwire` + `target-smartwire` (Meltano ELT) | ✅ round-trip both gens |
-| **smartwire-airbyte** | `smartwire-airbyte` | Airbyte source + destination (full protocol + Dockerfile) | ✅ spec/check/discover/read/write both gens |
+The **Origin** column is load-bearing: three of the seventeen are derivative
+works of IBM code under their own upstream licences (see [`../NOTICE`](../NOTICE));
+the other fourteen are clean-room implementations written from the protocol.
+All three derivative components ship under Smart Associates names — no upstream
+project name is used as the identity of anything shipped.
+
+| Deliverable | Directory | Origin | What it is | Live E2E |
+|---|---|---|---|---|
+| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.7) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.3) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
+| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.4) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
+| **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
+| **Rust** (crate `smartwire`, lib `smartwire_rs`) | `smartwire-rust` | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
+| **.NET** (`SmartAssociates.SmartWire`) | `smartwire-dotnet` | Clean-room | Pure managed ADO.NET provider | ✅ both gens |
+| **Perl** | `smartwire-perl` | Clean-room | `Smart::Wire::Client` + `DBD::SmartWire` (DBI), pure Perl | ✅ both gens |
+| **Ruby** | `smartwire-ruby` | Clean-room | Single-file stdlib-only driver | ✅ both gens |
+| **Elixir** (`:smart_wire`) | `smartwire-elixir` | Clean-room | OTP-stdlib driver, binary pattern matching | ✅ both gens |
+| **R** | `smartwire-r` | Clean-room | One file of base R, zero CRAN packages; exact BIGINT/NUMERIC(38) | ✅ both gens (TLS honestly N/A in base R) |
+| **Julia** (`SmartWire.jl`) | `smartwire-julia` | Clean-room | Stdlib + in-file MD5; TLS via libssl ccall; Int128 numerics | ✅ both gens |
+| **C** (`libsmartwire`) | `smartwire-c` | Clean-room | The "libpq of Netezza": one .c/.h pair, `-DSMARTWIRE_NO_TLS` = zero deps; FFI foundation | ✅ both gens |
+| **PHP** (`smart-associates/smartwire`) | `smartwire-php` | Clean-room | FFI binding over libnz (no PDO_ODBC bridge) | ✅ both gens |
+| **smartwire_async** | `smartwire-python-async` | Clean-room | Async-native Python (asyncpg model), pure stdlib | ✅ both gens, concurrently |
+| **smartwire_arrow** | `smartwire-arrow` | Clean-room | Arrow columnar + Polars bridge + DuckDB in-process SQL | ✅ both gens (Polars API present; lab CPU lacks AVX2) |
+| **smartwire-singer** | `smartwire-singer` | Clean-room | `tap-smartwire` + `target-smartwire` (Meltano ELT) | ✅ round-trip both gens |
+| **smartwire-airbyte** | `smartwire-airbyte` | Clean-room | Airbyte source + destination (full protocol + Dockerfile) | ✅ spec/check/discover/read/write both gens |
 
 Every driver ships: full live E2E tests (`test/`), SKILL.md (build/continue
 notes + gotchas), README (user-facing), and an SA-branded blog pair
