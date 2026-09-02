@@ -1,4 +1,4 @@
-# nzalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.2`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.3`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -27,29 +27,44 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 ## Install
 
 ```bash
-pip install wheels/nzpy-1.17.6+smart.6-py3-none-any.whl
-pip install wheels/nzalchemy-11.1.1+smart.2-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.3-py3-none-any.whl
 ```
 
 ```python
 from sqlalchemy import create_engine
-engine = create_engine("netezza+nzpy://user:pass@host:5480/DB")
+engine = create_engine("smartwire://user:pass@host:5480/DB")
 ```
 
 Install both. The dialect is the SQLAlchemy layer; the driver underneath
 carries the character set, external table and parameter escaping fixes, so
-SQLAlchemy code inherits all of them. See the `nzpy` build alongside this
-one.
+SQLAlchemy code inherits all of them. See the `smartwire-python` build alongside
+this one.
 
-### Kerberos authentication (inherited from nzpy `+smart.6`, live-verified)
+**Migrating from `nzalchemy`:** the dialect behaves identically, but the URL
+scheme has changed, because this build is distributed under a Smart Associates
+name rather than upstream's (see [`../../NOTICE`](../../NOTICE) for why).
+Upstream registered the global `netezza` dialect namespace; this build
+registers `smartwire`:
+
+| Was | Now |
+|---|---|
+| `netezza://…` | `smartwire://…` |
+| `netezza+nzpy://…` | `smartwire://…` or `smartwire+python://…` |
+| `netezza+pyodbc://…` | `smartwire+pyodbc://…` |
+
+Change the URL and nothing else. Alembic and pandas pick the new scheme up
+from the connection string with no further change.
+
+### Kerberos authentication (inherited from smartwire-python `+smart.6`, live-verified)
 
 `create_connect_args` forwards every extra DBAPI keyword straight to
-`nzpy.connect()`, so Kerberos needs no dialect code at all — pass it via
+`smartwire.connect()`, so Kerberos needs no dialect code at all — pass it via
 `connect_args` (not the URL query string, whose values are always
 strings, so `?kerberos=false` would still be truthy):
 
 ```python
-engine = create_engine("netezza+nzpy://alice@nps-host:5480/SYSTEM",
+engine = create_engine("smartwire://alice@nps-host:5480/SYSTEM",
                        connect_args={"kerberos": True})
 ```
 
@@ -59,11 +74,11 @@ the ticket principal, no password anywhere in the call.
 
 ## When to use the dialect, and when to use the driver directly
 
-Reach for **nzalchemy** when a third-party tool is involved (pandas,
+Reach for **smartwire-sqlalchemy** when a third-party tool is involved (pandas,
 Superset, Airflow, Alembic), when an application wants ORM models, when
 code must stay portable across databases, or for schema reflection.
 
-Reach for **nzpy** directly for bulk data movement through external tables,
+Reach for **smartwire-python** directly for bulk data movement through external tables,
 for appliance-specific work such as catalogue queries and maintenance
 operations, and for minimal-footprint deployments. Most estates use both.
 
@@ -72,7 +87,7 @@ operations, and for minimal-footprint deployments. Most estates use both.
 This is a derivative work of IBM/nzalchemy, used and redistributed under the
 **Apache License 2.0**. Upstream copyright and attribution notices are
 unmodified. Four files differ from IBM master (`__init__.py`, `base.py`,
-`nzpy.py`, `setup.py`); every changed hunk is commented, and
+`smartwire.py`, `setup.py`); every changed hunk is commented, and
 `README-SMART.md` documents each change in full.
 
 > **Packaging note.** Upstream's `setup.py` declares `license="IBM"`, sets

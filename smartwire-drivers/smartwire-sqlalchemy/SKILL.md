@@ -1,39 +1,39 @@
 ---
 name: smartwire-sqlalchemy
-description: Use the Smart Associates internal nzalchemy build (11.1.1+smart.x) whenever SQLAlchemy talks to IBM® Netezza®. Stock IBM/nzalchemy 11.1.1 is SQLAlchemy-1.x-only and breaks on SQLAlchemy 2.0 ("Can't load plugin", reflection crashes, has_table failures) plus an import-time log-file lock that stops multiple processes. Covers what's fixed, install, and the charset dependency on the smart nzpy driver.
+description: Use the Smart Associates internal smartwire-sqlalchemy build (11.1.1+smart.x) whenever SQLAlchemy talks to IBM® Netezza®. Stock IBM/nzalchemy 11.1.1 is SQLAlchemy-1.x-only and breaks on SQLAlchemy 2.0 ("Can't load plugin", reflection crashes, has_table failures) plus an import-time log-file lock that stops multiple processes. Covers what's fixed, install, and the charset dependency on the smart smartwire-python driver.
 ---
-# nzalchemy — Smart Associates internal build
+# smartwire-sqlalchemy — Smart Associates internal build
 
 ## When this applies
 Any Python project using **SQLAlchemy** (Core or ORM) against IBM Netezza —
 including anything using pandas `read_sql`/`to_sql`, Superset, Airflow, or
-Alembic through a `netezza+nzpy://` engine. **Always install the internal
+Alembic through a `smartwire://` engine. **Always install the internal
 build, never stock IBM/nzalchemy** — stock 11.1.1 does not work on
 SQLAlchemy 2.0.
 
-## Canonical version: `11.1.1+smart.2`
-Pairs with the smart nzpy driver (`nzpy 1.17.6+smart.x`) — install both.
-nzalchemy is the SQLAlchemy dialect layer; nzpy is the driver underneath
+## Canonical version: `11.1.1+smart.3`
+Pairs with the smart smartwire-python driver (`smartwire-python 1.17.6+smart.x`) — install both.
+smartwire-sqlalchemy is the SQLAlchemy dialect layer; smartwire-python is the driver underneath
 that carries the charset + external-table + parameter fixes. See
 `smartwire-python`.
 
 ## Where to get it
-- **This skill ships both wheels**: `wheels/nzalchemy-11.1.1+smart.2-py3-none-any.whl`
-  and `wheels/nzpy-1.17.6+smart.6-py3-none-any.whl`.
-- Fork source: `/root/nzalchemy-smart` (branch `smart/sqlalchemy2-compat`),
-  `README-SMART.md` has the full detail.
-- NOT vendored into SMF — SMF uses nzpy directly, not SQLAlchemy. This is
+- **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.3-py3-none-any.whl`
+  and `wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl`.
+- Fork source: the out-of-tree fork repo `smartwire-sqlalchemy-smart`, branch
+  `smart/sqlalchemy2-compat`; its `README-SMART.md` has the full detail.
+- NOT vendored into SMF — SMF uses smartwire-python directly, not SQLAlchemy. This is
   for other/external projects.
 
 ## Install
 ```bash
-pip install wheels/nzpy-1.17.6+smart.6-py3-none-any.whl
-pip install wheels/nzalchemy-11.1.1+smart.2-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.3-py3-none-any.whl
 ```
 ```python
 from sqlalchemy import create_engine
-engine = create_engine("netezza+nzpy://user:pass@host:5480/DB")
-# bare netezza:// also resolves (defaults to the nzpy driver)
+engine = create_engine("smartwire://user:pass@host:5480/DB")
+# bare smartwire:// also resolves (defaults to the smartwire-python driver)
 ```
 
 ## What's fixed (verified live NPS 7.2 + 11.2, SQLAlchemy 2.0.51 AND 1.4.54)
@@ -53,7 +53,7 @@ Connect, reflect (schemas/tables/views/columns/PK/FK/indexes/has_table),
 the ORM all work on 2.0.
 
 **IBM #14 (multi-process log lock)** — was `logging.basicConfig(
-filename='nzalchemy.log')` at import: file-lock contention between
+filename='smartwire-sqlalchemy.log')` at import: file-lock contention between
 processes, CWD pollution, root-logger hijack. Now a `NullHandler` module
 logger; file logging opt-in via `NZALCHEMY_LOG_FILE` (+ `NZALCHEMY_LOG_LEVEL`),
 PID-suffixed.
@@ -71,24 +71,24 @@ via entry point + `registry.register`; resolves even on odd installs.
 ## Charset / multilingual
 Correct international data (Cyrillic, Arabic, Hebrew, Chinese simpl.+trad.,
 Japanese, Korean, Greek, Danish æøå, emoji) round-trips byte-exact through
-Core, ORM and parameterised queries — because the underlying smart nzpy
+Core, ORM and parameterised queries — because the underlying smart smartwire-python
 decodes CHAR/VARCHAR as LATIN9 and escapes parameters correctly. Server
 rules still apply (NFC-normalise input; use NVARCHAR for non-LATIN9; see
-the nzpy skill).
+the smartwire-python skill).
 
 ## Performance & tuning (reviewed — already correct)
 - `supports_statement_cache = True` (verified engaging) — the main SA 2.0
   perf lever.
 - `supports_multivalues_insert = True` (batched inserts).
 - Reflection is cache-backed.
-- **Bulk load/unload: use Netezza external tables via smart nzpy**, not
+- **Bulk load/unload: use Netezza external tables via smart smartwire-python**, not
   row-by-row ORM inserts — far faster and charset-correct across NPS
   generations.
 
 ## Maintenance
-- Fixes go into the fork ONLY — never PR upstream (same policy as nzpy).
+- Fixes go into the fork ONLY — never PR upstream (same policy as smartwire-python).
 - Rebase on new IBM releases; bump `11.1.x+smart.N` in
-  `nzalchemy/__init__.py`; rebuild the wheel; refresh this skill's wheels.
+  `smartwire_sqlalchemy/__init__.py`; rebuild the wheel; refresh this skill's wheels.
 - Re-run the E2E matrix after any change: reflection + DML + multilingual
   round-trip on an NPS 7.2 box AND an NPS 11 box (lab: devnz <appliance-ip>,
   devcp4d <appliance-ip>; admin/password).

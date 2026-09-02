@@ -1,0 +1,157 @@
+# nzpy — Smart Associates internal build (`1.17.6+smart.5`)
+
+Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
+with one functional patch: **external tables work on NPS 7.x**.
+
+## The problem this fixes
+
+"nzpy doesn't support external tables on NPS 7" — verified July 2026 and
+root-caused. It is not nzpy's transfer code (that is fine); it is the
+`REMOTESOURCE` literal:
+
+| Server | `REMOTESOURCE 'python'` | `REMOTESOURCE 'odbc'/'jdbc'` from nzpy |
+|---|---|---|
+| NPS 7.2.1.11 (devnz, Striper) | ✗ rejected — literal unknown ("invalid value") | ✓ works — cross-check doesn't know client type 13 (python), so no restriction matches |
+| NPS 11.2.1.10 (devcp4d) | ✓ works | ✗ rejected — "not defined to load/unload using a python client" |
+
+No single literal works on both generations. The accepted-literal list is
+compiled into the appliance backend (`et::ETOptions::setRemoteSource` in
+`/nz/kit/sbin/postgres`) — it is **not** configurable via any system table
+or view (`_T_EXTTABALLOW` is a directory allow-list, `_T_CLIENT_COMPATIBILITY`
+is CLI tool versioning; both were checked and are unrelated).
+
+## The patch
+
+`nzpy/core.py`: `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'`
+to the literal the connected server accepts from a python client:
+
+- NPS major version **>= 11** → `'python'`
+- NPS major version **< 11** → `'odbc'`
+
+The server's major version is probed once per connection
+(`SELECT system_software_version FROM _v_system_info`) and cached — the
+probe only runs when an external-table statement containing REMOTESOURCE is
+actually executed; ordinary traffic pays nothing. If the probe fails, the
+SQL is left untouched (stock behaviour, real error surfaces).
+
+Write `REMOTESOURCE 'python'` in application code and it works everywhere.
+
+Opt out globally with:
+
+```python
+import nzpy.core
+nzpy.core.REMOTESOURCE_AUTOADAPT = False
+```
+
+## Install
+
+```bash
+pip install /path/to/nzpy-1.17.6+smart.5-py3-none-any.whl
+```
+
+## Verified E2E (July 2026)
+
+Round-trip unload (`CREATE EXTERNAL TABLE '<local file>' USING (REMOTESOURCE
+'python' ...) AS SELECT`) + load (`INSERT ... SELECT * FROM EXTERNAL`)
+against:
+
+- devnz — NPS 7.2.1.11-P2 ✓
+- Striper — NPS 7.2.1.11-P4 ✓ (unload)
+- devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
+  SQL auto-corrected)
+
+## smart.2 additions (July 2026)
+
+1. **Parameterized queries (qmark) now work on NPS 7.** nzpy interpolates
+   parameters client-side and the interpolated SQL is what executes; the
+   only server round-trip was a preliminary `<query> ANALYZE`
+   prepare/describe that NPS < 11 refuses from a python client (same
+   compiled client-type gating as REMOTESOURCE). The describe is now
+   skipped when the probed server major version is < 11; NPS 11+ and
+   unknown-version connections keep stock behaviour.
+2. **Parameter escaping fixed (all NPS versions).** Upstream interpolation
+   does no escaping at all — `O'Brien` produced broken SQL and an
+   injection vector. String-ish parameters now double single quotes.
+   Backslashes are left alone: verified by round-trip on NPS 7.2.1.11 and
+   11.2.1.10 that Netezza treats them literally in string literals.
+
+E2E (July 2026): parameterized SELECT/INSERT + nasty-string round-trips
+(`O'Brien`, `back\slash`, unicode) PASS on devnz 7.2 and devcp4d 11.2;
+full external-table matrix re-verified on all three lab systems.
+
+## smart.3 additions (July 2026) — from the upstream issue tracker review
+
+1. **#67 getuser guard**: `getpass.getuser()` raises `KeyError` when the
+   process UID has no passwd entry (OpenShift/k8s arbitrary-UID
+   containers), killing the handshake over telemetry-only metadata. Both
+   call sites now fall back to `$USER`/`$LOGNAME`/`'unknown'`. Verified by
+   forcing `getuser()` to raise: connect + query still work.
+2. **#61 abstime (OID 702)**: the DBOS 4-byte timestamp branch was `pass`
+   — the formatter reused the previous field's value (silently wrong) or
+   raised UnboundLocalError. Now decoded as Unix-epoch seconds. (Netezza
+   refuses user tables of type abstime, so this path could not be
+   triggered live; text-protocol catalog reads of abstime columns —
+   OBJMODIFIED etc. — verified correct.)
+3. Minor: per-8MB-block unload log line demoted INFO→debug (#52/#47
+   class); `cursor.description` decodes column names with the session's
+   client encoding (#32 residual); WITH-clause queries (plain and
+   parameterized) E2E-verified on NPS 7.2 + 11.2 (#60).
+
+## smart.4 additions (July 2026) — charset correctness
+
+Default `char_varchar_encoding` changed `latin` → `latin9`: Netezza stores
+CHAR/VARCHAR as LATIN9 (ISO 8859-15) and upstream's latin-1 default
+silently corrupted €/Š/ž/œ/Ÿ on every read. Full multilingual matrix
+(14/14 scripts incl. CJK, bidi, emoji via NVARCHAR) verified on NPS 7.2
+and 11.2 across literal/parameterized/external-table paths. Pass
+`char_varchar_encoding='latin'` to restore the old behaviour.
+
+## smart.6 (July 2026) — Kerberos authentication
+
+Added `kerberos=True` to `nzpy.connect()`: authenticate from the caller's
+Kerberos ticket cache (`kinit`) instead of a password. Idiomatic port of
+the exact wire exchange already live-proven in Smart Associates' C
+reference driver (`smartwire-drivers/smartwire-c/src/smartwire.c`) — see
+that file's "---- Kerberos ----" section for the byte-level narrative.
+
+- New module `nzpy/kerberos.py`. GSSAPI is called via `ctypes` against
+  the system `libgssapi_krb5.so.2` (Heimdal `libgssapi.so.3` fallback) —
+  **no** hard dependency on the `gssapi` PyPI package (which needs
+  krb5-devel + a compiler at install time). Importing nzpy on a host
+  with no Kerberos runtime is unaffected; only a `kerberos=True` connect
+  attempt on such a host fails, with an actionable message.
+- nzpy announces `NPSCLIENT_TYPE_PYTHON` (13); the live auth-code matrix
+  in PROTOCOL.md puts that on the **legacy `AUTH_REQ_KRB5` (code 2)**
+  path — the `krb5_sendauth()` exchange, not PostgreSQL-style GSS. Code
+  7 (`AUTH_REQ_GSS`) is also implemented for a differently configured
+  appliance, but is not the path a stock nzpy client actually takes.
+- The one easy-to-miss wire detail, corrected against real captures: the
+  server answers the two `krb5_sendauth` strings with a single `0x00`
+  ack byte *before* it will read the AP-REQ. Miss it and every later
+  read is one byte out of phase (a nonsense AP-REP length, then a hang).
+- Two length conventions coexist in this exchange: the `sendauth` fields
+  are length-EXCLUSIVE; every other message on the socket (including the
+  code-7 GSS token framing) is length-INCLUSIVE of its own 4 bytes.
+- `kerberos=True` is an explicit opt-in, matching every other Smart
+  Associates driver: a caller who didn't ask for Kerberos gets a clear
+  error if the server offers it anyway (never a silent GSSAPI attempt
+  behind a supplied password), and a caller who did ask gets a clear
+  error if the server does not offer it.
+- **Live-verified** against NPS 7.2 (Kerberos-mapped test user): connect
+  with `kerberos=True` and no password, then `select current_user`
+  returns the ticket's principal. Password-auth regression re-verified
+  on both NPS 7.2 and NPS 11.2 lab appliances. **Not verified** against
+  NPS 11.2 Kerberos — the lab's 11.2 test user is not Kerberos-mapped
+  there, so no Kerberos claim is made for that appliance (environment
+  limitation, neither a pass nor a fail).
+
+## smart.5 (July 2026) — version relabel only, no code change
+
+The version stub said `1.17.2+…` while the fork base was already IBM
+master commit 76434bb (v1.17.6 + housekeeping). Relabelled to
+`1.17.6+smart.5` so the base segment tells the truth; also added
+per-file modification notices (Apache-2.0 §4(b)) and corrected the
+wheel's licence metadata (`license="IBM"`/BSD classifier → Apache-2.0,
+matching the shipped LICENSE). Because the base was cut AFTER upstream's
+v1.17.6 security release (PR #111, eval() removal), this build was never
+affected by that CVE — the mislabel alone suggested otherwise.

@@ -1,24 +1,25 @@
 ---
 name: smartwire-python
-description: Use the Smart Associates internal nzpy build (1.17.6+smart.x) whenever Python code talks to Netezza® — especially for external tables (CETA / SELECT FROM EXTERNAL), which stock nzpy cannot do on NPS 7.x. Covers why the fork exists, where the wheel lives, how the REMOTESOURCE auto-adaptation works, and the smart.2 parameterized-query (ANALYZE) + escaping fixes.
+description: Use the Smart Associates internal smartwire-python build (1.17.6+smart.x) whenever Python code talks to Netezza® — especially for external tables (CETA / SELECT FROM EXTERNAL), which stock nzpy cannot do on NPS 7.x. Covers why the fork exists, where the wheel lives, how the REMOTESOURCE auto-adaptation works, and the smart.2 parameterized-query (ANALYZE) + escaping fixes.
 ---
-# nzpy — Smart Associates internal build
+# smartwire-python — Smart Associates internal build
 
 ## When this applies
-Any Python project connecting to Netezza with nzpy, on any NPS generation.
+Any Python project connecting to Netezza with smartwire-python, on any NPS generation.
 **Always install the internal build, never stock PyPI nzpy** — stock nzpy
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.6`
-This is THE nzpy build to use in every Smart Associates project until a
+## Canonical version: `1.17.6+smart.7`
+This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/nzpy-1.17.6+smart.6-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
-- Fork source: `/root/nzpy-smart` (branch `smart/remotesource-nps7`),
-  wheel also at `dist/`.
+- Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
+  `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
+  produced, and is the artifact of record here.
 - Vendored in SMF: `pg_smf/vendor/wheels/` plus its full dep closure
   (scramp, asn1crypto, looseversion) so customer container builds
   install it fully offline — the wheel is PRE-BUILT and copied, never
@@ -41,7 +42,7 @@ The valid literals for the external-table `REMOTESOURCE` option are
 (`_T_EXTTABALLOW` is a directory allow-list, `_T_CLIENT_COMPATIBILITY` is
 CLI tool versioning; both checked, both unrelated):
 
-| Server | `REMOTESOURCE 'python'` | `'odbc'`/`'jdbc'` from nzpy |
+| Server | `REMOTESOURCE 'python'` | `'odbc'`/`'jdbc'` from smartwire-python |
 |---|---|---|
 | NPS 7.2.x | ✗ literal unknown ("invalid value") | ✓ works — the option↔client-type cross-check doesn't know client type 13 (python), so nothing restricts it |
 | NPS 11.x | ✓ works | ✗ "not defined to load/unload using a python client" — cross-check enforced |
@@ -61,14 +62,14 @@ an external-table statement is seen — and cached. Probe failure leaves the
 SQL untouched (stock behaviour, real error surfaces).
 
 **Write `REMOTESOURCE 'python'` in application code and it works on every
-NPS generation.** Opt out: `nzpy.core.REMOTESOURCE_AUTOADAPT = False`.
+NPS generation.** Opt out: `smartwire.core.REMOTESOURCE_AUTOADAPT = False`.
 
 ## Usage pattern
 ```python
-import nzpy
-assert '+smart' in nzpy.__version__   # guard against stock nzpy sneaking in
+import smartwire
+assert '+smart' in smartwire.__version__   # guard against stock nzpy sneaking in
 
-conn = nzpy.connect(user=..., password=..., host=..., port=5480, database=...)
+conn = smartwire.connect(user=..., password=..., host=..., port=5480, database=...)
 conn.autocommit = True
 cur = conn.cursor()
 
@@ -84,7 +85,7 @@ cur.execute("""INSERT INTO "MY_TABLE_2" SELECT * FROM EXTERNAL '/data/out.csv'
 
 ## smart.2: parameterized queries fixed too
 Stock nzpy's qmark parameters fail on NPS 7 (`ANALYZE is supported only
-with ODBC, JDBC, OLE-DB Prepared Statements`) — nzpy interpolates
+with ODBC, JDBC, OLE-DB Prepared Statements`) — smartwire-python interpolates
 client-side and only a preliminary `<query> ANALYZE` describe hits the
 server; NPS < 11 refuses it from python clients (same compiled gating as
 REMOTESOURCE). smart.2 skips that describe on NPS < 11, so `?` parameters
@@ -106,9 +107,9 @@ NPS 7.2.1.11 and 11.2.1.10.
   E2E-verified on NPS 7.2 + 11.2.
 
 ## Maintenance rules
-- Rebase the fork when IBM® releases a new nzpy; bump the local version
-  (`1.17.x+smart.N`) in BOTH `setup.py` and `nzpy/_version.py`; rebuild the
-  wheel; refresh `pg_smf/vendor/wheels/` and every `nzpy==` pin.
+- Rebase the fork when IBM® releases a new nzpy upstream; bump the local version
+  (`1.17.x+smart.N`) in BOTH `setup.py` and `smartwire/_version.py`; rebuild the
+  wheel; refresh `pg_smf/vendor/wheels/` and every `smartwire-python==` pin.
 - Re-run the E2E matrix after any rebase: unload+load with
   `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
   (lab: devnz <appliance-ip> = 7.2.1.11-P2, devcp4d <appliance-ip> = 11.2.1.10,
@@ -118,18 +119,18 @@ NPS 7.2.1.11 and 11.2.1.10.
 
 ## smart.6: Kerberos authentication
 
-`nzpy.connect(..., kerberos=True)` authenticates from the caller's
+`smartwire.connect(..., kerberos=True)` authenticates from the caller's
 Kerberos ticket cache instead of a password (`password=` is ignored in
 this mode). Requires `kinit` to have been run for a principal the
 appliance maps to a database user.
 
-- New `nzpy/kerberos.py`: GSSAPI via `ctypes` against the system
+- New `smartwire/kerberos.py`: GSSAPI via `ctypes` against the system
   `libgssapi_krb5.so.2` (Heimdal fallback `libgssapi.so.3`) — **not**
   the `gssapi` PyPI package (needs krb5-devel + a compiler to install,
   unacceptable as a new hard dependency for a vendored driver). Password
   auth and plain import are unaffected on a host with no Kerberos
   runtime at all.
-- nzpy announces `NPSCLIENT_TYPE_PYTHON` (13) → the appliance offers the
+- smartwire-python announces `NPSCLIENT_TYPE_PYTHON` (13) → the appliance offers the
   **legacy `krb5_sendauth` exchange (auth code 2)**, per the live
   auth-code matrix in `smartwire-drivers-program/PROTOCOL.md` (only
   client types 3/11 get the GSS code-7 path). Both codes are
@@ -165,7 +166,7 @@ Danish æøå — byte-exact through literal INSERT, parameterized INSERT,
 `WHERE = ?` lookups, and external-table **load + unload** in both text and
 `FORMAT 'internal' COMPRESS true` (backup-style binary). Also verified
 independent of the appliance host locale (da_DK.iso885915 and en_US/latin1
-locales with full NPS restarts — nzpy talks the wire protocol with
+locales with full NPS restarts — smartwire-python talks the wire protocol with
 explicit encodings, so host locale does not affect driver fidelity).
 
 **Server rules every app must know (NOT driver-fixable):**
@@ -177,7 +178,7 @@ explicit encodings, so host locale does not affect driver fidelity).
    Anything beyond LATIN9 belongs in NCHAR/NVARCHAR.
 3. **Mixed-encoding unload files**: text-format external table files
    contain VARCHAR columns as LATIN9 bytes and NVARCHAR columns as UTF-8
-   in the same file. nzpy round-trips this correctly; external tools
+   in the same file. smartwire-python round-trips this correctly; external tools
    post-processing those files must handle per-column encodings.
 
 ## Performance: verified no impact vs stock

@@ -8,45 +8,68 @@ under different licences. This file exists to satisfy attribution/notice
 obligations for those components; it does not expand or waive any of
 their upstream terms.
 
-1. smartwire-python (fork of IBM/nzpy)
+1. smartwire-python (derived from IBM/nzpy)
 ---------------------------------------
 - Upstream: https://github.com/IBM/nzpy
 - Upstream licence: Apache License 2.0
 - Upstream copyright: Copyright (c) 2020 IBM; Copyright (c) 2007-2009
   Mathieu Fenniak
-- Fork maintained at: /root/nzpy-smart (branch smart/remotesource-nps7),
-  distributed here as smartwire-drivers/smartwire-python/wheels/
-- Modification notices: present as a header comment on every file Smart
-  Associates changed (nzpy/__init__.py, nzpy/core.py, nzpy/handshake.py,
-  nzpy/_version.py, setup.py; nzpy/kerberos.py is a wholly new file).
-  (setup.py is not shipped in the wheel, so this only ever affected the
-  source tree; the header was added in the fork on 2026-08-11.)
+- Fork point: IBM/nzpy master commit 76434bb (v1.17.6 + housekeeping).
+- Fork maintained out of tree (repo nzpy-smart, branch
+  smart/remotesource-nps7), distributed here as
+  smartwire-drivers/smartwire-python/wheels/
+- Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
+  distributed wheel at
+  smartwire_python-1.17.6+smart.7.dist-info/licenses/LICENSE (11,444 bytes,
+  all nine sections plus the appendix), together with upstream's copyright
+  line. Verified by reading the built artifact, not assumed.
+- Apache-2.0 §4(b) modification notices: present as a header comment on
+  every file Smart Associates changed. Verified against the built wheel by
+  tree comparison with the fork point, not from memory. Changed:
+  __init__.py, core.py, handshake.py, _version.py, setup.py; kerberos.py is
+  a wholly new file. numeric.py is carried UNCHANGED and therefore correctly
+  bears no notice. (setup.py is not shipped in the wheel, so its header only
+  ever affected the source tree.)
 - Provenance statement: README-SMART.md ("Smart Associates internal
   build") states the base commit and full change log.
-- Distributed as: PyPI-style wheel `nzpy-1.17.6+smart.6-py3-none-any.whl`
-  (upstream package/import name retained pending the cross-repo rename
-  tracked in docs/superpowers/specs/2026-07-28-smartwire-naming-rename-spec.md).
+- Distributed as: wheel `smartwire_python-1.17.6+smart.7-py3-none-any.whl`
+  — distribution name `smartwire-python`, import name `smartwire`. Upstream's
+  package and import name are NOT used (see "Naming" below).
 
-2. smartwire-sqlalchemy (fork of IBM/nzalchemy)
+2. smartwire-sqlalchemy (derived from IBM/nzalchemy)
 ------------------------------------------------
 - Upstream: https://github.com/IBM/nzalchemy (sqlalchemy-netezza)
 - Upstream licence: Apache License 2.0
 - Upstream copyright: Copyright (c) IBM
-- Fork maintained at: /root/nzalchemy-smart, distributed here as
+- Fork point: IBM/nzalchemy 11.1.1 (sqlalchemy-netezza).
+- Fork maintained out of tree (repo nzalchemy-smart, branch
+  smart/sqlalchemy2-compat), distributed here as
   smartwire-drivers/smartwire-sqlalchemy/wheels/ (also bundles the
   smartwire-python wheel as a runtime dependency)
-- Modification notices: present as a header comment on every file Smart
-  Associates changed (nzalchemy/__init__.py, nzalchemy/base.py,
-  nzalchemy/nzpy.py, setup.py).
+- Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
+  distributed wheel at
+  smartwire_sqlalchemy-11.1.1+smart.3.dist-info/licenses/LICENSE (11,358
+  bytes, all nine sections plus the appendix). Upstream's own wheels omit
+  it — its LICENSE sat one directory above setup.py, where setuptools never
+  found it — so this fork adds a local copy and declares license_files.
+- Apache-2.0 §4(b) modification notices: present as a header comment on
+  every file Smart Associates changed. Verified against the built wheel by
+  tree comparison with the fork point. Changed: __init__.py, base.py, the
+  DBAPI dialect module (upstream nzpy.py, now smartwire.py), pyodbc.py,
+  setup.py, and LICENSE (added). processors.py and requirements.py are
+  carried UNCHANGED and therefore correctly bear no notice.
 - Provenance statement: README-SMART.md.
-- Distributed as: wheel `nzalchemy-11.1.1+smart.2-py3-none-any.whl`
-  (upstream package/import name retained, same rename dependency as #1).
+- Distributed as: wheel `smartwire_sqlalchemy-11.1.1+smart.3-py3-none-any.whl`
+  — distribution name `smartwire-sqlalchemy`, import name
+  `smartwire_sqlalchemy`, SQLAlchemy URL scheme `smartwire://`. Upstream's
+  package name and the `netezza` dialect namespace are NOT used (see
+  "Naming" below).
 
-3. smartwire-go (fork of IBM/nzgo)
+3. smartwire-go (derived from IBM/nzgo)
 ------------------------------------
 - Upstream: https://github.com/IBM/nzgo
 - Upstream licence: a permissive MIT/BSD-style licence (see
-  smartwire-drivers/smartwire-go/nzgo-src/LICENSE.md) — NOT Apache-2.0.
+  smartwire-drivers/smartwire-go/driver-src/LICENSE.md) — NOT Apache-2.0.
   This corrects an assumption carried in prior internal notes that treated
   all three forks as Apache-2.0; nzgo's actual licence file traces to
   lib/pq's licence (Copyright (c) 2011-2013 'pq' Contributors; Portions
@@ -55,25 +78,65 @@ their upstream terms.
   retaining the copyright notice and licence text (done: LICENSE.md is
   carried verbatim) but does NOT impose an Apache-2.0-style per-file
   modification-notice requirement.
-- Fork maintained at: /root/nzgo-smart, distributed here as
-  smartwire-drivers/smartwire-go/nzgo-src/
-- Modification notices: NOT present as file-header comments on the
-  changed .go files (buf.go, conn.go, copy.go, doc.go, encode.go,
-  hstore/hstore.go, logger.go, notify.go, rows.go, ssl.go,
-  testInterfaces_test.go) — not a compliance gap under this licence, but
+- Distributed here as smartwire-drivers/smartwire-go/driver-src/ — that
+  directory IS the distributed source (modified, per the change log in
+  README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
+  it. Version 12.0.12+smart.4.
+- Distributed as: Go module `biz.smartassociates/smartwire-go/v12`, registering
+  the database/sql driver name `smartwire`. Upstream's module path
+  (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see
+  "Naming" below).
+- This tree is the copy of record. An out-of-tree fork repo (nzgo-smart)
+  exists and is kept in sync with it, but it was found BEHIND this tree, so
+  it must never be treated as the source to sync FROM.
+- Fork point: IBM/nzgo master 8c25d58 (= tag v12.0.12).
+- Files modified relative to that fork point, verified by tree comparison
+  rather than from memory: conn.go, encode.go, hstore/hstore.go, logger.go,
+  numeric32.go, testInterfaces_test.go, version.go, go.mod, go.sum, TESTS.md.
+  README-SMART.md is a wholly new file. Upstream's example/ directory is not
+  carried. Seven further files differ by `gofmt` output only, with no change
+  in behaviour: array.go, doc.go, notify.go, ssl.go, ssl_permissions.go,
+  ssl_windows.go, user_posix.go.
+- Modification notices: NOT present as file-header comments on the modified
+  .go files — not a compliance gap under this licence (unlike Apache-2.0 §4b,
+  a permissive MIT/BSD licence imposes no per-file modification notice), but
   recommended for consistency with the other two forks and left as an
-  optional improvement (not made here — outside this repository).
+  optional improvement.
 - Provenance statement: README-SMART.md.
 
-Trademark note (all three forks)
----------------------------------
-Apache License 2.0 §6 and the MIT/BSD-style licence above each grant no
-trademark licence. Retaining the upstream package/import names (`nzpy`,
-`nzalchemy`, `nzgo`) in distributed artifacts is licensed for the CODE but
-not for the NAME. This is tracked as the highest residual legal exposure
-in the programme (see docs/superpowers/specs/2026-07-28-smartwire-naming-rename-spec.md)
-and requires a cross-repo rename into pg_smf that is explicitly out of
-scope for this pass.
+Naming (all three components)
+------------------------------
+Apache License 2.0 §6 and the MIT/BSD-style licence covering nzgo each license
+the CODE and expressly grant no right to the licensor's trade names, trademarks
+or product names, beyond the reasonable and customary use needed to describe
+the origin of the work and to reproduce this NOTICE.
+
+All three components are therefore distributed under Smart Associates names.
+No distributed artifact in this repository uses an upstream project name as its
+own identity — not as a package name, an import name, a Go module path, a
+SQLAlchemy dialect scheme, or a registered driver name:
+
+  | Component            | Was                        | Ships as                            |
+  |----------------------|----------------------------|-------------------------------------|
+  | Python driver        | nzpy / import nzpy         | smartwire-python / import smartwire |
+  | SQLAlchemy dialect   | nzalchemy, netezza://      | smartwire-sqlalchemy, smartwire://  |
+  | Go driver            | github.com/IBM/nzgo/v12    | biz.smartassociates/smartwire-go/v12|
+  |                      | sql.Open("nzgo", …)        | sql.Open("smartwire", …)            |
+
+Two further defects were corrected at the same time: the nzpy-derived wheel had
+shipped with `Author: IBM` and a named IBM engineer's email address in its
+metadata, attributing our MODIFIED work to IBM — the precise misattribution
+Apache-2.0 §4 exists to prevent — and the nzalchemy-derived wheel declared a
+runtime dependency on upstream's `nzpy`, which would have resolved to IBM's own
+package. Both now name Smart Associates and our own distributions.
+
+Upstream names still appear in this repository, deliberately and only where
+they are required or permitted: in attribution and provenance ("derived from
+IBM/nzpy"), in the per-file modification notices, in retained upstream licence
+texts and copyright lines, and in this NOTICE. That is the "reasonable and
+customary use in describing the origin of the Work" the licences expressly
+allow. A regression test (packaging/tests/test_trademark_attribution.py)
+enforces the distinction.
 
 Dynamically-linked system libraries (not bundled/redistributed)
 ------------------------------------------------------------------
