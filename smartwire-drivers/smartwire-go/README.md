@@ -1,4 +1,4 @@
-# nzgo - Smart Associates build for IBM® Netezza® (`12.0.12+smart.3`)
+# nzgo - Smart Associates build for IBM® Netezza® (`12.0.12+smart.4`)
 
 A maintained build of **[IBM/nzgo](https://github.com/IBM/nzgo)**, the
 open-source Go driver for IBM Netezza, carrying fixes for six defects.
@@ -24,13 +24,22 @@ too, and fixed them because they were worth fixing.
 ## Use
 
 ```go
-import _ "github.com/IBM/nzgo/v12"   // this build, vendored
+import _ "biz.smartassociates/smartwire-go/v12"   // this build, vendored
 
-db, err := sql.Open("nzgo", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // sslmode=disable was removed upstream (Feb 2025)
+db, err := sql.Open("smartwire", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // sslmode=disable was removed upstream (Feb 2025)
 rows, err := db.Query("SELECT id, name FROM customers WHERE name = ?", "O'Brien")
 ```
 
-The API is unchanged from stock nzgo, so existing code needs no
+**Migrating from `nzgo`:** the API is identical, but the module path and the
+registered driver name are ours, because this build is distributed under a
+Smart Associates name rather than upstream's (see `../../NOTICE`):
+
+```go
+import _ "biz.smartassociates/smartwire-go/v12"   // was: github.com/IBM/nzgo/v12
+db, err := sql.Open("smartwire", dsn)              // was: sql.Open("nzgo", dsn)
+```
+
+Beyond those two lines the API is unchanged from stock nzgo, so existing code needs no
 modification.
 
 ## Kerberos

@@ -24,6 +24,16 @@ function pack_i32_test(v::Integer)
     UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
 end
 
+# Connection has no short-form constructor, so every field must be passed:
+# the trailing two are the GH #5 external-table containment state
+# (`local_data_dir = nothing` -- containment off, the default -- and
+# `ext_refused = nothing` -- no refusal recorded). Built through one helper so
+# a future field lands here once instead of drifting per call site: omitting a
+# field is a MethodError that aborts this file before any check below runs.
+test_conn(sock::TCPSocket) =
+    SmartWire.Connection(sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user",
+                         nothing, nothing)
+
 function write_error_body(sock::TCPSocket, msg::String)
     body = Vector{UInt8}(msg)
     write(sock, pack_i32_test(length(body)))
@@ -44,7 +54,7 @@ let
         close(conn)
     end
     client_sock = Sockets.connect(Sockets.localhost, port)
-    c = SmartWire.Connection(client_sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user")
+    c = test_conn(client_sock)
     caught = nothing
     try
         SmartWire.expect_n(c, "USER")
@@ -74,7 +84,7 @@ let
         close(conn)
     end
     client_sock = Sockets.connect(Sockets.localhost, port)
-    c = SmartWire.Connection(client_sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user")
+    c = test_conn(client_sock)
     caught = nothing
     try
         SmartWire.expect_n(c, "USER")

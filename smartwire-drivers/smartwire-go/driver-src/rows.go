@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/IBM/nzgo/v12/oid"
+	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
 const headerSize = 16

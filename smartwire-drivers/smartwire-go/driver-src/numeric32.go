@@ -37,16 +37,18 @@ func encodeNum(words []int64, low int64, hi int64) {
 	words[3] = int64(highPart(uint64(hi)))
 }
 
-/* Pack an array of 4 words into a two-word integer.
-   WORDS points to the array of words.
-   The integer is stored into *LOW and *HI as two `int64' pieces.
+/*
+Pack an array of 4 words into a two-word integer.
+
+	WORDS points to the array of words.
+	The integer is stored into *LOW and *HI as two `int64' pieces.
 */
 func decodeNum(words []int64, low *int64, hi *int64) {
 	*low = words[0] | words[1]*(int64(1)<<32)
 	*hi = words[2] | words[3]*(int64(1)<<32)
 }
 
-//Check if numeric variable value is negative
+// Check if numeric variable value is negative
 func isNumeric_Data_Negative(numdataP TNumericData) bool {
 	return (numdataP.digit[0] & 0x80000000) != 0
 }
@@ -67,7 +69,7 @@ func negate_128(arg *TNumericData) bool {
 	return inc_128(arg)
 }
 
-//for 2's complement
+// for 2's complement
 func inc_128(arg *TNumericData) bool {
 	i := MAX_NUMERIC_DIGIT_COUNT
 	var work int64
@@ -105,7 +107,7 @@ func div10_128(numeratorP *TNumericData, quotientP *TNumericData) int {
 	return (remainder)
 }
 
-//Get Numeric variable value represented in string format
+// Get Numeric variable value represented in string format
 func get_str_from_var(nvar *NumericVar, dscale int) string {
 	var workData TNumericData
 	var unbiasedDigits [NUMERIC_MAX_PRECISION]int
@@ -281,11 +283,13 @@ func round_var(nvar *NumericVar, scale int) bool {
 	return false
 }
 
-/* Multiply two doubleword integers with doubleword result.
-   Return nonzero if the operation overflows, assuming it's signed.
-   Each argument is given as two `int64' pieces.
-   One argument is L1 and H1; the other, L2 and H2.
-   The value is stored as two `int64' pieces in *LV and *HV.
+/*
+Multiply two doubleword integers with doubleword result.
+
+	Return nonzero if the operation overflows, assuming it's signed.
+	Each argument is given as two `int64' pieces.
+	One argument is L1 and H1; the other, L2 and H2.
+	The value is stored as two `int64' pieces in *LV and *HV.
 */
 func mul_double(l1 int64, h1 int64, l2 int64, h2 int64, lv *int64, hv *int64) bool {
 	var arg1 [4]int64
@@ -333,10 +337,12 @@ func mul_double(l1 int64, h1 int64, l2 int64, h2 int64, lv *int64, hv *int64) bo
 
 }
 
-/* Negate a doubleword integer with doubleword result.
-   Return nonzero if the operation overflows, assuming it's signed.
-   The argument is given as two `int64' pieces in L1 and H1.
-   The value is stored as two `int64' pieces in *LV and *HV.
+/*
+Negate a doubleword integer with doubleword result.
+
+	Return nonzero if the operation overflows, assuming it's signed.
+	The argument is given as two `int64' pieces in L1 and H1.
+	The value is stored as two `int64' pieces in *LV and *HV.
 */
 func neg_double(l1 int64, h1 int64, lv *int64, hv *int64) int {
 	if l1 == 0 {
@@ -362,10 +368,12 @@ func overflow_sum_sign(a int64, b int64, sum int64) int {
 	}
 }
 
-/* Add two doubleword integers with doubleword result.
-   Each argument is given as two `int64' pieces.
-   One argument is L1 and H1; the other, L2 and H2.
-   The value is stored as two `int64' pieces in *LV and *HV.
+/*
+Add two doubleword integers with doubleword result.
+
+	Each argument is given as two `int64' pieces.
+	One argument is L1 and H1; the other, L2 and H2.
+	The value is stored as two `int64' pieces in *LV and *HV.
 */
 func add_double(l1 int64, h1 int64, l2 int64, h2 int64, lv *int64, hv *int64) int {
 	var l, h int64
@@ -632,14 +640,16 @@ func div_128(numeratorP *TNumericData, denominatorP *TNumericData, resultP *TNum
 
 }
 
-/* Divide doubleword integer LNUM, HNUM by doubleword integer LDEN, HDEN
-   for a quotient (stored in *LQUO, *HQUO) and remainder (in *LREM, *HREM).
-   CODE is a tree code for a kind of division, one of
-   TRUNC_DIV_EXPR, FLOOR_DIV_EXPR, CEIL_DIV_EXPR, ROUND_DIV_EXPR
-   or EXACT_DIV_EXPR
-   It controls how the quotient is rounded to a integer.
-   Return nonzero if the operation overflows.
-   UNS nonzero says do unsigned division.
+/*
+Divide doubleword integer LNUM, HNUM by doubleword integer LDEN, HDEN
+
+	for a quotient (stored in *LQUO, *HQUO) and remainder (in *LREM, *HREM).
+	CODE is a tree code for a kind of division, one of
+	TRUNC_DIV_EXPR, FLOOR_DIV_EXPR, CEIL_DIV_EXPR, ROUND_DIV_EXPR
+	or EXACT_DIV_EXPR
+	It controls how the quotient is rounded to a integer.
+	Return nonzero if the operation overflows.
+	UNS nonzero says do unsigned division.
 */
 func div_and_round_double(uns int, lnum_orig int64, hnum_orig int64,
 	lden_orig int64, hden_orig int64,
@@ -812,4 +822,3 @@ finish_up:
 
 	return overflow
 }
-

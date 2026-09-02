@@ -17,11 +17,18 @@ appliance needed.
 Run: python3 test/error_frame_test.py
 """
 import asyncio
+import os
 import struct
 import sys
 
-import smartwire_async
-from smartwire_async import Connection, SmartWireError
+# Run straight from a checkout, no install step: a script's sys.path[0] is its
+# OWN directory (test/), not the cwd, so the documented `python3
+# test/error_frame_test.py` cannot see the package without this. Matches
+# test/literal_nul_test.py and test/live_e2e.py.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import smartwire_async  # noqa: E402
+from smartwire_async import Connection, SmartWireError  # noqa: E402
 
 
 async def _write_error_body(writer: asyncio.StreamWriter, msg: str) -> None:

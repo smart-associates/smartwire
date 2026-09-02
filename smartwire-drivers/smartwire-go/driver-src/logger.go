@@ -179,7 +179,13 @@ func (elog NZLogger) Fatalln(fname string, args ...interface{}) error {
 	Fatal.SetPrefix(prefixStr)
 
 	Fatal.Println(args...)
-	return fmt.Errorf("", args...)
+	// Fatalln's args are values, not a format string + operands, so the
+	// returned error must be rendered the same way Println just rendered
+	// them. `fmt.Errorf("", args...)` produced an error whose whole text was
+	// `%!(EXTRA ...)` -- the caller's reason was thrown away -- and it is a
+	// `go vet` failure, which blocks `go test` for the entire package.
+	// Sprint, not Sprintln: an error string must not carry a trailing newline.
+	return fmt.Errorf("%s", fmt.Sprint(args...))
 }
 
 /* Function name is determined from caller stack at runtime

@@ -7,12 +7,12 @@ using this package directly. For example:
 	import (
 		"database/sql"
 
-		_ "github.com/IBM/nzgo/v12"
+		_ "biz.smartassociates/smartwire-go/v12"
 	)
 
 	func main() {
 		connStr := "user=nz dbname=db1 sslmode=verify-full "
-		db, err := sql.Open("nzgo", connStr)
+		db, err := sql.Open("smartwire", connStr)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -22,7 +22,7 @@ using this package directly. For example:
 		…
 	}
 
-Logging
+# Logging
 
 nzgo defines a simple logger interface. Set logLevel to control logging verbosity and logPath to specify log file path.
 By default logging will be enabled with logLevel=Info and current directory as logPath.
@@ -38,7 +38,7 @@ logLevel=OFF can be used to turn off logging. It will turn of both internal and 
 
 These logger configuration parameters should be mentinoed in connection string.
 
-SecurityLevel
+# SecurityLevel
 
 The level of security (SSL/TLS) that the driver uses for the connection to the data store.
 
@@ -57,28 +57,27 @@ Client tries to connect with 'Only Unsecured' or 'Preferred Unsecured' mode whil
 
 Below are the securityLevel you can pass in connection string :
 
-	 0: Preferred Unsecured session
-	 1: Only Unsecured session
-	 2: Preferred Secured session
-	 3: Only Secured session
+	0: Preferred Unsecured session
+	1: Only Unsecured session
+	2: Preferred Secured session
+	3: Only Secured session
 
-
-Connection String
+# Connection String
 
 Use Open to create a database handle with connection parameters:
-	db, err := sql.Open("nzgo", "<connection string>")
+
+	db, err := sql.Open("smartwire", "<connection string>")
 
 The Go Netezza Driver supports the following connection syntaxes (or data source name formats):
 
- "host=localhost user=admin dbname=db1 port=5480 password=password sslmode=require sslrootcert=C:/Users/root31.crt securityLevel=3 logLevel=Info logPath=./ additionalLogFile=stdout"
+	"host=localhost user=admin dbname=db1 port=5480 password=password sslmode=require sslrootcert=C:/Users/root31.crt securityLevel=3 logLevel=Info logPath=./ additionalLogFile=stdout"
 
 In this case, application is running from NPS server itself so using 'localhost'.
 Golang driver should connect on port 5480(postgres port). The user is admin,
 password is password, database is db1, sslmode is require, and the location of the root
 certificate file is C:/Users/root31.crt with securityLevel as 'Only Secured session'
 
-
-Connection Parameters
+# Connection Parameters
 
 When establishing a connection using nzgo you are expected to
 supply a connection string containing zero or more parameters.
@@ -86,43 +85,42 @@ Below are subset of the connection parameters supported by nzgo.
 
 The following special connection parameters are supported:
 
-	* dbname - The name of the database to connect to
-	* user - The user to sign in as
-	* password - The user's password
-	* host - The host to connect to. Values that start with / are for unix
-	  domain sockets. (default is localhost)
-	* port - The port to bind to. (default is 5480)
-	* sslmode - Whether or not to use SSL (default is require)
-	* sslcert - Cert file location. The file must contain PEM encoded data.
-	* sslkey - Key file location. The file must contain PEM encoded data.
-	* sslrootcert - The location of the root certificate file. The file
-	  must contain PEM encoded data.
-	* logLevel - Log Level[Info/Debug/Fatal/Off]
-	* logPath - Path to write log files
-	* additionalLogPath - Additional log file can be mentioned here or stdout
+  - dbname - The name of the database to connect to
+  - user - The user to sign in as
+  - password - The user's password
+  - host - The host to connect to. Values that start with / are for unix
+    domain sockets. (default is localhost)
+  - port - The port to bind to. (default is 5480)
+  - sslmode - Whether or not to use SSL (default is require)
+  - sslcert - Cert file location. The file must contain PEM encoded data.
+  - sslkey - Key file location. The file must contain PEM encoded data.
+  - sslrootcert - The location of the root certificate file. The file
+    must contain PEM encoded data.
+  - logLevel - Log Level[Info/Debug/Fatal/Off]
+  - logPath - Path to write log files
+  - additionalLogPath - Additional log file can be mentioned here or stdout
 
 Valid values for sslmode are:
 
-	* disable - No SSL
-	* require - Always SSL (skip verification)
-	* verify-ca - Always SSL (verify that the certificate presented by the
-	  server was signed by a trusted CA)
+  - disable - No SSL
+  - require - Always SSL (skip verification)
+  - verify-ca - Always SSL (verify that the certificate presented by the
+    server was signed by a trusted CA)
 
 Use single quotes for values that contain whitespace:
 
-    "user=nz password='with spaces'"
+	"user=nz password='with spaces'"
 
 A backslash will escape the next character in values:
 
-    "user=space\ man password='it\'s valid'"
+	"user=space\ man password='it\'s valid'"
 
 Note that the connection parameter client_encoding (which sets the
 text encoding for the connection) may be set but must be "UTF8",
 matching with the same rules as Postgres. It is an error to provide
 any other value.
 
-
-Queries
+# Queries
 
 database/sql does not dictate any specific format for parameter markers
 in query strings, but nzgo uses the Netezza-specific parameter markers i.e. '?',
@@ -167,21 +165,19 @@ Transactions are started by calling Begin.
 		return err
 	}
 
-
-Supported Data Types
+# Supported Data Types
 
 This package returns the following types for values from the Netezza backend:
 
-	- integer types byteint, smallint, integer, and bigint are returned as int8, int 16, int 32 and int64 respectively
-	- floating-point types real and double precision are returned as float32 and float64 respectively
-	- character types char, varchar, nchar and nvarchar are returned as string
-	- temporal types date, time, timetz, timestamp, interval and timestamptz are
-	  returned as string
-	- numeric and geometry are returned as string
-	- the boolean type is returned as bool
+  - integer types byteint, smallint, integer, and bigint are returned as int8, int 16, int 32 and int64 respectively
+  - floating-point types real and double precision are returned as float32 and float64 respectively
+  - character types char, varchar, nchar and nvarchar are returned as string
+  - temporal types date, time, timetz, timestamp, interval and timestamptz are
+    returned as string
+  - numeric and geometry are returned as string
+  - the boolean type is returned as bool
 
-
-External table
+# External table
 
 You can unload data from an IBM Netezza database table on a Netezza host system to a remote client.
 This unload does not remove rows from the database but instead stores the unloaded data in a flat file
@@ -195,9 +191,7 @@ Below query would create a file 'et1.txt' on remote system from Netezza table t2
 		fmt.Println("External Table created successfully")
 	}
 
-
 See https://www.ibm.com/support/knowledgecenter/en/SSULQD_7.2.1/com.ibm.nz.load.doc/t_load_unloading_data_remote_client_sys.html
 for more information about external table
-
 */
 package nzgo

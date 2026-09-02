@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/IBM/nzgo/v12/oid"
+	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
 func binaryEncode(parameterStatus *parameterStatus, x interface{}) []byte {
@@ -86,8 +86,6 @@ func binaryDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (inte
 	default:
 		return nil, fmt.Errorf("don't know how to decode binary parameter of type %d", uint32(typ))
 	}
-
-	return nil, nil
 }
 
 func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interface{}, error) {

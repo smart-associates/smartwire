@@ -22,6 +22,10 @@
     <maven.compiler.source>11</maven.compiler.source>
     <maven.compiler.target>11</maven.compiler.target>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- Declared so antrun's <skip>${skipTests}</skip> on run-offline-checks
+         resolves to a boolean by default; -DskipTests still overrides it, and
+         it keeps `mvn -DskipTests verify` from running the checks anyway. -->
+    <skipTests>false</skipTests>
   </properties>
 
   <!-- Zero runtime dependencies: JDBC is in the JDK. -->
@@ -54,17 +58,64 @@
           </archive>
         </configuration>
       </plugin>
-      <!-- The packaging manifest (packaging/manifest.yaml) declares
-           dist/smartwirejdbc.jar as the payload for every package format.
-           `mvn package` alone only ever wrote target/<artifactId>-<version>.jar;
-           this copy step makes the manifest's declared build command
-           actually produce the file it promises, instead of relying on a
-           stale hand-placed copy. -->
+      <!-- GH #12: the test classes are plain `public static void main` classes
+           and this pom declares no JUnit (deliberately — the shipped jar has
+           ZERO dependencies, and customer hosts with restricted egress build
+           with `mvn -o`, where a test-scoped framework that must resolve from
+           a remote repo is a liability). Surefire matched the *Test class
+           NAMES, found no framework, and reported
+           "Tests run: 0, Failures: 0 ... BUILD SUCCESS" — a green build that
+           executed nothing, including WireErrorFrameTest, the regression
+           guard for the decoded-ErrorResponse fix. Skipping surefire removes
+           that misleading report; run-offline-checks below actually runs the
+           checks, and fails the build when one fails. ./run-tests.sh is the
+           same suite plus the opt-in live E2E leg (its `&#45;&#45;live` flag). -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <skip>true</skip>
+        </configuration>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-antrun-plugin</artifactId>
         <version>3.1.0</version>
         <executions>
+          <!-- The E2E classes are NOT listed: they need a live appliance and
+               credentials. They run only via run-tests.sh with its live flag, which
+               prints every skip with the env var it was missing rather than
+               counting it as a pass. -->
+          <execution>
+            <id>run-offline-checks</id>
+            <phase>test</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <skip>${skipTests}</skip>
+              <target>
+                <!-- failonerror: a non-zero exit from any check fails the
+                     build. Each class prints its own per-check lines. -->
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.WireErrorFrameTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.SmartWirePreparedStatementLiteralTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.DbeaverInstallerTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.SslVerifyParamTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+              </target>
+            </configuration>
+          </execution>
+          <!-- The packaging manifest (packaging/manifest.yaml) declares
+               dist/smartwirejdbc.jar as the payload for every package format.
+               `mvn package` alone only ever wrote
+               target/<artifactId>-<version>.jar; this copy step makes the
+               manifest's declared build command actually produce the file it
+               promises, instead of relying on a stale hand-placed copy. -->
           <execution>
             <id>copy-dist-jar</id>
             <phase>package</phase>

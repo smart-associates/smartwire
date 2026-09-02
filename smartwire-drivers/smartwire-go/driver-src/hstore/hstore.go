@@ -3,6 +3,7 @@ package hstore
 import (
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"strings"
 )
 
@@ -24,7 +25,12 @@ func hQuote(s interface{}) (string, error) {
 	case string:
 		str = v
 	default:
-		return "", elog.Fatalf(chopPath(funName()), "not a string or sql.NullString")
+		// `elog`/`chopPath`/`funName` live unexported in the parent `nzgo`
+		// package, so this file could not compile at all -- `go build ./...`
+		// failed on the whole hstore package. These are ordinary
+		// caller-facing errors, not driver-lifecycle events, so they are
+		// returned rather than routed through the driver's logger.
+		return "", fmt.Errorf("hstore: %T is not a string or sql.NullString", s)
 	}
 
 	str = strings.Replace(str, "\\", "\\\\", -1)
@@ -113,11 +119,11 @@ func (h Hstore) Value() (driver.Value, error) {
 	for key, val := range h.Map {
 		keyRes, err := hQuote(key)
 		if err != nil {
-			return nil, elog.Fatalf(chopPath(funName()), err.Error())
+			return nil, err
 		}
 		valRes, err := hQuote(val)
 		if err != nil {
-			return nil, elog.Fatalf(chopPath(funName()), err.Error())
+			return nil, err
 		}
 		thispart := keyRes + "=>" + valRes
 		parts = append(parts, thispart)

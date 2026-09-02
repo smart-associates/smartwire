@@ -7,29 +7,85 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"strings"
 	"testing"
 )
 
-const (
-	conninfo = "user= " +
-		"port= " +
-		"password= " +
-		"dbname= " +
-		"host= " +
-		"securityLevel= " +
-		"sslmode= " +
-		"logLevel= " +
-		"logPath= " +
-	 	"additionalLogFile= "
-)
+// Every test in this file needs a reachable Netezza appliance (see TESTS.md).
+// The connection string used to be a hardcoded const of EMPTY keys
+// ("user= port= password= ..."), which a developer was expected to edit in
+// place before running. Offline that produced the worst possible outcome: the
+// four tests that check their errors failed (TestRows_Next with a nil-pointer
+// panic), while ~20 others -- which discard errors, or report them with
+// fmt.Println instead of t.Fatal -- reported PASS having connected to
+// nothing. A suite that reports green while testing nothing is worse than no
+// suite, because it reads as coverage; the same conclusion GH #12 reached for
+// smartwire-jdbc.
+//
+// So the appliance now comes from the environment, using the same
+// SMARTWIRE_TEST_HOSTS convention as every other driver's harness in this
+// programme, and TestMain SKIPS the whole file (loudly, exit 0) when it is
+// not set. Nothing is hardcoded: no lab hostname or credential is committed.
+//
+//	SMARTWIRE_TEST_HOSTS=<appliance> go test -v ./...
+//
+// Optional overrides: SMARTWIRE_TEST_DB, SMARTWIRE_TEST_USER,
+// SMARTWIRE_TEST_PASSWORD, or SMARTWIRE_TEST_GO_CONNINFO to supply the entire
+// connection string verbatim.
+var conninfo = resolveConninfo()
+
+// requireAppliance is the first line of every test in this file. It must be
+// t.Skip and not an os.Exit(0) from TestMain: `go test` discards a passing
+// binary's stdout, so a printed banner would be invisible in a default run,
+// whereas `go test -v` names each skipped test and its reason, and test2json
+// emits a "skip" action CI can surface.
+func requireAppliance(t *testing.T) {
+	t.Helper()
+	if conninfo == "" {
+		t.Skip("no appliance configured: set SMARTWIRE_TEST_HOSTS (see TESTS.md)")
+	}
+}
+
+func resolveConninfo() string {
+	if dsn := os.Getenv("SMARTWIRE_TEST_GO_CONNINFO"); dsn != "" {
+		return dsn
+	}
+	hosts := os.Getenv("SMARTWIRE_TEST_HOSTS")
+	if hosts == "" {
+		return ""
+	}
+	// SMARTWIRE_TEST_HOSTS is a comma-separated list across the programme;
+	// this suite is single-connection, so it takes the first entry.
+	host := strings.TrimSpace(strings.Split(hosts, ",")[0])
+	if host == "" {
+		return ""
+	}
+	env := func(key, fallback string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	// logLevel=OFF: nzgo writes its log into the process CWD, so without this
+	// a test run litters the source tree with nzgolang_nz<pid>.log files (the
+	// old hardcoded conninfo passed a malformed "additionalLogFile= " token and
+	// dropped files literally named after it). Logging is not what this suite
+	// covers; set SMARTWIRE_TEST_GO_CONNINFO to exercise it deliberately.
+	return fmt.Sprintf("host=%s port=5480 dbname=%s user=%s password=%s sslmode=disable logLevel=OFF",
+		host,
+		env("SMARTWIRE_TEST_DB", "DEVELOPMENT"),
+		env("SMARTWIRE_TEST_USER", "admin"),
+		env("SMARTWIRE_TEST_PASSWORD", "password"))
+}
 
 func openTestConnConninfo(conninfostr string) (*sql.DB, error) {
-	return sql.Open("nzgo", conninfostr)
+	return sql.Open("smartwire", conninfostr)
 }
 
 func TestNewConnector_WorksWithOpenDB(t *testing.T) {
+	requireAppliance(t)
 	name := conninfo
 	c, err := NewConnector(name)
 	if err != nil {
@@ -47,6 +103,7 @@ func TestNewConnector_WorksWithOpenDB(t *testing.T) {
 }
 
 func TestNewConnector_Connect(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Connect()")
 	name := conninfo
 	c, err := NewConnector(name)
@@ -68,6 +125,7 @@ func TestNewConnector_Connect(t *testing.T) {
 }
 
 func TestNewConnector_Driver(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Driver()")
 	name := conninfo
 	c, err := NewConnector(name)
@@ -89,10 +147,11 @@ func TestNewConnector_Driver(t *testing.T) {
 }
 
 func TestRows_Next(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : rows->Next()")
 	db, err := openTestConnConninfo(conninfo)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 
@@ -116,10 +175,11 @@ func TestRows_Next(t *testing.T) {
 }
 
 func TestRows_Columns(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : rows->Columns()")
 	db, err := openTestConnConninfo(conninfo)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 
@@ -134,10 +194,11 @@ func TestRows_Columns(t *testing.T) {
 }
 
 func TestRows_Close(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : rows->Close(), Next()")
 	db, err := openTestConnConninfo(conninfo)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 
@@ -163,33 +224,36 @@ func TestRows_Close(t *testing.T) {
 }
 
 func TestPinger_Ping(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Ping()")
 	db, err := openTestConnConninfo(conninfo)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 
 	err = db.Ping()
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	fmt.Println("Ping Successful")
 }
 
 func TestDriver_Open(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check(Calls internally) : Open()")
 	db, err := openTestConnConninfo(conninfo) //calls interface internally
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 
 	fmt.Println("Open/Close connection success")
 }
 
-//Only first query gets executed on nps
+// Only first query gets executed on nps
 func TestRowsNextResultSet_MultipleResult(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : rows->HasNextResultSet(), rows->NextResultSet()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -224,6 +288,7 @@ func TestRowsNextResultSet_MultipleResult(t *testing.T) {
 }
 
 func TestConn_BeginCloseRollback(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Conn->Close(),Begin(); Tx->Rollback()")
 	conn, err := openTestConnConninfo(conninfo)
 	if err != nil {
@@ -250,6 +315,7 @@ func TestConn_BeginCloseRollback(t *testing.T) {
 }
 
 func TestTx_Commit(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Tx->Commit()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -302,6 +368,7 @@ func TestTx_Commit(t *testing.T) {
 }
 
 func TestResult_RowsAffected(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Conn->Exec(), Result->RowsAffected(), Result->LastInsertId()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -338,6 +405,7 @@ func TestResult_RowsAffected(t *testing.T) {
 }
 
 func TestExecerContext_ExecContext(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Conn->ExecContext()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -352,6 +420,7 @@ func TestExecerContext_ExecContext(t *testing.T) {
 }
 
 func TestQueryerContext_QueryContext(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Conn->QueryContext()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -364,6 +433,7 @@ func TestQueryerContext_QueryContext(t *testing.T) {
 }
 
 func TestConn_Prepare(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : Conn->Prepare()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -424,6 +494,7 @@ func TestConn_Prepare(t *testing.T) {
 }
 
 func TestRows_ColumnInfo(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check(Calls internally) : ColumnTypeLength(), ColumnTypePrecisionScale(), ColumnTypeScanType(), ColumnTypeDatabaseTypeName()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -438,6 +509,7 @@ func TestRows_ColumnInfo(t *testing.T) {
 }
 
 func TestStmt_QueryExecCloseNumInput(t *testing.T) {
+	requireAppliance(t)
 	fmt.Println("Interface Function check : stmt->Query(), stmt->Exec() ; Calls internally : stmt->NumInput(), stmt->close(), conn->Close()")
 	db, _ := openTestConnConninfo(conninfo)
 	defer db.Close()
@@ -725,6 +797,7 @@ func tearDownTable(db *sql.DB, table table, t *testing.T) {
 }
 
 func TestJsonpath(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 	checkErr(false, err, t)
 	defer db.Close()
@@ -739,6 +812,7 @@ func TestJsonpath(t *testing.T) {
 }
 
 func TestJson(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 	checkErr(false, err, t)
 	defer db.Close()
@@ -753,6 +827,7 @@ func TestJson(t *testing.T) {
 }
 
 func TestJsonb(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 	checkErr(false, err, t)
 	defer db.Close()
@@ -767,6 +842,7 @@ func TestJsonb(t *testing.T) {
 }
 
 func TestJsonbOperator(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 	checkErr(false, err, t)
 	defer db.Close()
@@ -800,6 +876,7 @@ func TestJsonbOperator(t *testing.T) {
 }
 
 func TestJsonOperator(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 	checkErr(false, err, t)
 	defer db.Close()
@@ -822,6 +899,7 @@ func TestJsonOperator(t *testing.T) {
 }
 
 func TestJsonClientVersion(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 
 	checkErr(false, err, t)
@@ -844,6 +922,7 @@ func TestJsonClientVersion(t *testing.T) {
 }
 
 func TestJsonBackwardCompatibility(t *testing.T) {
+	requireAppliance(t)
 	db, err := openTestConnConninfo(conninfo)
 
 	checkErr(false, err, t)

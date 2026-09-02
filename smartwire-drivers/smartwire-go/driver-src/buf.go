@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
-	"github.com/IBM/nzgo/v12/oid"
+	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
 type readBuf []byte

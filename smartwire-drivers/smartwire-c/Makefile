@@ -87,15 +87,41 @@ build/error_frame_test: test/error_frame_test.c src/smartwire.c include/smartwir
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/error_frame_test.c -ldl
 
+# Links the real library rather than including src/smartwire.c, because the
+# whole point is to prove the SHARED/STATIC artifact carries its version as an
+# exported symbol -- a unity build would only re-prove the header macro.
+build/version_test: test/version_test.c build/libsmartwire.a include/smartwire.h
+	$(CC) $(CFLAGS) -o $@ test/version_test.c build/libsmartwire.a $(LDLIBS)
+
 # Kerberos E2E is NOT part of `make test`: it needs a Kerberos-mapped user, a
 # kinit'd ticket and the appliance FQDN, none of which a plain build host has.
+# Build it explicitly: `make build/krb_e2e`.
 build/krb_e2e: test/krb_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/krb_e2e.c build/libsmartwire.a $(LDLIBS)
 
-test: build/live_e2e build/tls_e2e build/error_frame_test
-	./build/live_e2e && ./build/tls_e2e && ./build/error_frame_test
+# Negative-paired proof that ssl_verify and external-table path containment
+# are actually ENFORCED (GH #3, GH #5). Needs SMARTWIRE_TEST_HOSTS and the
+# appliance certificates on disk, so it is opt-in like krb_e2e above rather
+# than part of either default target: `make build/verify_e2e`.
+build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
+
+# `check` = everything that runs on a bare build host: no appliance, no
+# network, no credentials. Kept separate from `test` because `test` opens
+# real connections and so cannot pass anywhere the lab is unreachable --
+# which previously meant the offline checks never ran at all on a build host
+# (error_frame_test sat last in a && chain behind live_e2e), and version_test
+# had no build rule and was never compiled by anything. Same failure mode as
+# GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
+check: build/error_frame_test build/version_test
+	./build/error_frame_test && ./build/version_test
+
+# `test` = the live matrix. Runs `check` first so a local logic regression is
+# reported before anything blames the appliance.
+test: check build/live_e2e build/tls_e2e
+	./build/live_e2e && ./build/tls_e2e
 
 clean:
 	rm -rf build
 
-.PHONY: all test clean
+.PHONY: all check test clean

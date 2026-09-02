@@ -1,4 +1,4 @@
-module github.com/IBM/nzgo/v12
+module biz.smartassociates/smartwire-go/v12
 
 go 1.21
 

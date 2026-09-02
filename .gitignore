@@ -1,16 +1,36 @@
-
 # --- smartwire build outputs (never committed) ---
-# commit Manifest.toml, only applications pin one. Generated locally by
 *.pyc
 .DS_Store
 __pycache__/
 packaging/out/
-smartwire-drivers/*/*/bin/
-smartwire-drivers/*/*/obj/
 smartwire-drivers/*/bin/
 smartwire-drivers/*/obj/
+smartwire-drivers/*/*/bin/
+smartwire-drivers/*/*/obj/
 smartwire-drivers/*/target/
 smartwire-drivers/smartwire-c/build/
-smartwire-drivers/smartwire-go/**/nzgolang_*.log
+# nzgo writes its log into the process CWD. The `*nzgolang_*` glob (not
+# `nzgolang_*`) matters: upstream's own testInterfaces_test.go passes a
+# malformed conninfo token, so `go test` drops files literally named
+# `additionalLogFile=nzgolang_nz<pid>.log` — the un-anchored pattern catches
+# those too.
+smartwire-drivers/smartwire-go/**/*nzgolang_*.log
 smartwire-drivers/smartwire-jdbc/setup/sso-helper/*.exe
+
+# Julia resolves Manifest.toml from Project.toml on first use. Libraries do
+# not commit one — only applications pin an exact dependency graph — so this
+# file is generated locally and must not be tracked. (Project.toml IS
+# tracked; it is the dependency declaration, not the lockfile.)
 smartwire-drivers/smartwire-julia/Manifest.toml
+
+# Python wheel builds. The driver-src/ trees are built with `python3 setup.py
+# bdist_wheel`; the wheel that ships is the copy under wheels/, so the build
+# scratch must never be tracked.
+smartwire-drivers/*/driver-src/build/
+smartwire-drivers/*/driver-src/dist/
+smartwire-drivers/*/driver-src/*.egg-info/
+
+# `go build ./...` in the Go e2e harness dir emits a binary named after its
+# module (smartwire-go-e2e). The harnesses are //go:build ignore and meant to
+# be run with `go run`, so the binary is scratch.
+smartwire-drivers/smartwire-go/test/smartwire-go-e2e

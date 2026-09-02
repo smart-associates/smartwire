@@ -1,4 +1,4 @@
-# nzgo — Smart Associates internal build (`12.0.12+smart.3`)
+# nzgo — Smart Associates internal build (`12.0.12+smart.4`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -76,14 +76,14 @@ fork build is identified by `nzgo.SmartVersion`.
 
 ```go
 import ( "database/sql"; _ "github.com/abhishekjog/nzgo" )
-db, _ := sql.Open("nzgo", "host=HOST port=5480 user=U password=P dbname=DB sslmode=disable")
+db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=disable")
 ```
 
 Consume the fork via a Go module `replace` directive pointing at this
 tree, or vendor it, or publish under a Smart Associates module path (note:
 upstream's phantom v13/v14 tags without go.mod break `go get` — IBM #57 —
 so a clean SA module path is the robust option; also fix the
-`github.com/IBM/nzgo/v12/oid` import if you re-module).
+`biz.smartassociates/smartwire-go/v12/oid` import if you re-module).
 
 ## Verified E2E (July 2026)
 
@@ -97,14 +97,15 @@ external-table unload + reload round-trip — all on BOTH generations.
 The fork previously sat on `abhishekjog/nzgo` (a personal fork of IBM
 master @ Oct 2024 whose only extra commit renamed the go.mod module path
 into his namespace). Rebased our three commits onto IBM/nzgo master
-8c25d58 (= v12.0.12), which restores `module github.com/IBM/nzgo/v12`
+8c25d58 (= v12.0.12), which restores `module biz.smartassociates/smartwire-go/v12`
 and picks up IBM's VECTOR type support, the `sslmode=disable` removal,
 hard-fail on TLS-context init errors, and dead-code deletion. `go.sum` +
 a `require` section were added — upstream declares none, so pristine IBM
 master does not even `go build` (conn.go imports golang-jwt/jwt/v5 that
 go.mod never mentions) until `go mod tidy`; the hstore subpackage is
 also broken upstream (references the main package's elog without
-importing anything) — both pre-existing IBM defects, untouched here.
+importing anything). Both are pre-existing IBM defects; the go.mod one was
+fixed in smart.3, the hstore one in smart.4 below.
 
 Upstream bug audit (24 Jul 2026): every IBM release tag — v11.0.0,
 v11.1.0, v12.0.1, v12.0.3, v12.0.5–v12.0.12 — and current master still
@@ -116,3 +117,56 @@ parameter interpolation (SQL injection; O'Brien breaks), whole-statement
 containers), no LATIN9 CHAR/VARCHAR decode (mojibake for €/Š/ž/œ/Ÿ and
 accented Latin), and no REMOTESOURCE adaptation (external tables fail on
 NPS 7 for golang clients).
+
+## smart.4 (September 2026) — the module builds and the suite is honest
+
+Four defects that made `go build ./...`, `go vet ./...` and `go test ./...`
+all unusable. Every one is upstream's, present in IBM master and every
+release tag; none changes wire behaviour.
+
+- **`hstore/hstore.go` did not compile at all**, so `go build ./...` failed
+  for the whole module. It called `elog`, `chopPath` and `funName`, which are
+  *unexported* members of the parent `nzgo` package and unreachable from a
+  subpackage. The three call sites raised ordinary caller-facing errors, not
+  driver-lifecycle events, so they now return errors directly (`hQuote` names
+  the offending type; `Value` passes its `hQuote` error through unwrapped).
+- **`logger.go` — `Fatalln` returned a useless error.** `fmt.Errorf("", args...)`
+  rendered every such error as `%!(EXTRA …)`, discarding the caller's reason
+  entirely. Now `fmt.Errorf("%s", fmt.Sprint(args...))` — `Sprint`, not
+  `Sprintln`, because an error string must not carry a trailing newline. This
+  was also a `go vet` failure, which by itself blocked `go test` for the
+  entire package.
+- **Nine unreachable statements** in `conn.go` and `encode.go` — stray `break`
+  after `return` inside a `case`, and dead trailing returns after switches
+  where every branch returns. C-transliteration residue. All `go vet`
+  failures, so `go vet ./...` and `go test ./...` could not pass. Removed;
+  `go vet ./...` is now clean.
+- **`testInterfaces_test.go` reported green while testing nothing.** Its
+  connection string was a hardcoded const of *empty* keys
+  (`"user= port= password= …"`), meant to be edited in place before running.
+  Offline that gave the worst of both worlds: the four tests that check their
+  errors failed (`TestRows_Next` with a nil-pointer panic that aborted the
+  binary and destroyed every later result), while ~20 others — which discard
+  errors, or report them with `fmt.Println` instead of `t.Fatal` — reported
+  PASS having connected to nothing. The connection now comes from
+  `SMARTWIRE_TEST_HOSTS` (the programme-wide convention; nothing hardcoded,
+  no lab identifier or credential committed), all 24 tests `t.Skip` with a
+  reason when it is unset, and the six `panic(err)` sites are `t.Fatal(err)`
+  so one unreachable appliance no longer hides the rest. The composed string
+  sets `logLevel=OFF`: nzgo writes its log into the process CWD, and the old
+  malformed `"additionalLogFile= "` token made `go test` drop files literally
+  named `additionalLogFile=nzgolang_nz<pid>.log` into the source tree.
+  See TESTS.md.
+
+Also in smart.4: `gofmt -w` over the seven upstream files it had never been
+run on (array.go, doc.go, notify.go, ssl.go, ssl_permissions.go,
+ssl_windows.go, user_posix.go), so `gofmt -l` is now empty for the whole
+module. Comment reflow to the Go 1.19 doc-comment rules plus the modern
+`//go:build` constraint line alongside each legacy `// +build`; no behaviour
+change, and cross-compilation for linux/darwin/windows was re-checked to
+confirm the build tags still constrain as before.
+
+Verified: `go build ./...` clean, `go vet ./...` clean, `go test ./...` clean
+(24 documented skips), and — negative control — with `SMARTWIRE_TEST_HOSTS`
+pointing at a refused port the suite runs and fails with the real dial error
+instead of skipping.

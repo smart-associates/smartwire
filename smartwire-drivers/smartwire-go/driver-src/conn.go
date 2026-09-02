@@ -27,7 +27,7 @@ import (
 	"unicode"
 	"unsafe"
 
-	"github.com/IBM/nzgo/v12/oid"
+	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
 // remoteSourceRe matches the quoted REMOTESOURCE literal in a CREATE
@@ -316,7 +316,12 @@ func (d *Driver) Open(name string) (c driver.Conn, err error) {
 }
 
 func init() {
-	sql.Register("nzgo", &Driver{})
+	// The registered name is ours. Registering as "nzgo" put upstream's
+	// package name into every consumer's sql.Open call, which Apache-style
+	// and MIT/BSD licences alike leave unlicensed (neither grants any right
+	// to the upstream name). BREAKING: sql.Open("smartwire", ...) becomes
+	// sql.Open("smartwire", ...).
+	sql.Register("smartwire", &Driver{})
 }
 
 type parameterStatus struct {
@@ -349,9 +354,6 @@ func (s transactionStatus) String() string {
 		msg := fmt.Sprintf("unknown transactionStatus %d", s)
 		return msg
 	}
-	msg := "not reached"
-	elog.Debugln(msg)
-	return msg
 }
 
 // Dialer is the dialer interface. It can be used to obtain more control over
@@ -1077,7 +1079,6 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 				return res, commandTag, err
 			}
 			return res, commandTag, nil
-			break
 		case 'e':
 			length, _ := cn.recv_n_bytes(4)
 			logDir, _ := cn.recv_n_bytes(int(length.int32()))
@@ -1430,7 +1431,6 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 				return res, err
 			}
 			return res, nil
-			break
 		case 'e':
 			length, _ := cn.recv_n_bytes(4)
 			logDir, _ := cn.recv_n_bytes(int(length.int32()))
@@ -1454,7 +1454,6 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 				return nil, err
 			}
 			return nil, nil
-			break
 		}
 
 	}
@@ -1662,10 +1661,8 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 		default:
 			cn.bad = true
 			return nil, elog.Fatalf(chopPath(funName()), "Unexpected response for analyze query: %q", response)
-			break
 		}
 	}
-	return st, nil
 }
 
 func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
@@ -3607,7 +3604,6 @@ func (cn *conn) Conn_send_database(o values) (bool, error) {
 		return false, elog.Fatalf(chopPath(funName()), "Unknown response: %d", beresp)
 
 	}
-	return false, nil
 }
 
 /*
@@ -4464,7 +4460,6 @@ func (cn *conn) readReadyForQuery() error {
 		cn.bad = true
 		return elog.Fatalf(chopPath(funName()), "unexpected message %q; expected ReadyForQuery", t)
 	}
-	return nil
 }
 
 func (cn *conn) processBackendKeyData(r *readBuf) {

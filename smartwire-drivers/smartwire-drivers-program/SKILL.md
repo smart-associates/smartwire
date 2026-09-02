@@ -36,8 +36,9 @@ These cost real debugging in the three forks; bake them in from line one:
 7. The client version string must start with the word `Release`.
 
 ## Reference implementations to cross-check
-`/root/nzpy-smart` (Python), `/root/nzgo-smart` (Go), `/root/nzalchemy-smart`
-(SQLAlchemy). Lab: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>
+`../smartwire-python/` (Python), `../smartwire-go/driver-src/` (Go),
+`../smartwire-sqlalchemy/` (SQLAlchemy) — the fork sources and wheels as
+distributed here. Lab: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>
 (NPS 11.2.1.10), Striper <appliance-ip>; admin/password.
 
 ## Policy

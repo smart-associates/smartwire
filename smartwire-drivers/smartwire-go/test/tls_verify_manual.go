@@ -17,11 +17,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/IBM/nzgo/v12"
+	_ "biz.smartassociates/smartwire-go/v12"
 )
 
 func try(host, dsn string) error {
-	db, err := sql.Open("nzgo", dsn)
+	db, err := sql.Open("smartwire", dsn)
 	if err != nil {
 		return err
 	}

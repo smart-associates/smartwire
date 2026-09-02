@@ -16,8 +16,9 @@ because today they force a manual `nzjdbc.jar` download from IBM.
   prepare, and decoding all work with no version detection. See the program
   `PROTOCOL.md`.
 - **Reference:** independent implementation. Produces identical wire bytes
-  to the verified nzgo (`/root/nzgo-smart`) and nzpy (`/root/nzpy-smart`)
-  forks, verified against them; no source was copied from either. ("Ported
+  to the verified nzgo (`../smartwire-go/driver-src/`) and nzpy
+  (`../smartwire-python/`) forks, verified against them; no source was
+  copied from either. ("Ported
   byte-for-byte" previously appeared here and was misread as code reuse.)
 - **URL:** `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=0]`.
 - **Group/artifact:** `biz.smartassociates:smartwire-jdbc` (Maven Central target).
