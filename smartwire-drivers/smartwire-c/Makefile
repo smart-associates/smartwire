@@ -69,8 +69,11 @@ build/smartwire.o: src/smartwire.c include/smartwire.h
 build/libsmartwire.so: build/smartwire.o
 	$(CC) -shared -o $@ $< $(LDLIBS)
 
+# `D` = deterministic archive (zeroed timestamps/uid/gid), so rebuilding for a
+# second package format cannot produce a byte-different .a and trip the
+# payload-hash verification gate against an already-built artifact.
 build/libsmartwire.a: build/smartwire.o
-	ar rcs $@ $<
+	ar rcsD $@ $<
 endif
 
 build/live_e2e: test/live_e2e.c build/libsmartwire.a

@@ -110,10 +110,22 @@ def main(argv=None):
     # A checksums file next to the artifacts is the minimum integrity story for
     # UNSIGNED packages: a user who cannot verify a signature can at least verify
     # they downloaded what we built. Signing is tracked separately (issue #10).
+    #
+    # The file covers EVERY expected artifact currently present in the
+    # installers directory, hashed from disk -- not only the ones this run
+    # published. This command runs on each build host in turn (Linux for
+    # rpm/deb, Windows for msi, a Mac for pkg), and writing only this run's
+    # rows silently dropped every other host's artifacts from coverage: a
+    # Linux publish left the msi/pkg files present but unverifiable.
     if published:
+        covered = []
+        for name in sorted(expected):
+            path = os.path.join(args.installers, name)
+            if os.path.exists(path):
+                covered.append((name, _sha256(path)))
         sums_path = os.path.join(args.installers, "SHA256SUMS")
         with open(sums_path, "w") as handle:
-            for name, _size, digest in sorted(published):
+            for name, digest in covered:
                 handle.write("%s  %s\n" % (digest, name))
 
     for name, size, digest in sorted(published):

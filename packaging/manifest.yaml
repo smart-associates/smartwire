@@ -154,7 +154,7 @@ drivers:
       rpm: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
       deb: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
       pkg: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
-      # Correction (2026-07-28): the msi payload is netezza.dll, which only
+      # Correction (2026-07-28): the msi payload (smartwire_rs.dll) only
       # exists under the Windows-GNU cross target's own target/ subdir, not
       # target/release/ (that's the host build). Requires
       # `rustup target add x86_64-pc-windows-gnu` on the build host.
