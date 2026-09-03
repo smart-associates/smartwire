@@ -330,6 +330,14 @@ function connect(; host::String, database::String, user::String,
     # upgrade the socket in place); 'N' = proceed in the clear.
     send_msg(c, vcat(pack_i16(HSV2_SSL_NEGOTIATE), pack_i32(security_level)))
     sec = read_byte(c)
+    # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to 'N'
+    # and strip the TLS the caller demanded. Level 3 = "only secured
+    # session" -- fail closed rather than proceed in the clear.
+    if sec == UInt8('N') && security_level >= 3
+        throw(SmartWireError("server (or an on-path attacker) refused TLS " *
+            "('N') but security_level 3 requires a secured session; " *
+            "refusing to continue in cleartext"))
+    end
     if sec == UInt8('S')
         send_msg(c, vcat(pack_i16(HSV2_SSL_CONNECT), pack_i32(0)))
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
@@ -407,7 +415,12 @@ function connect(; host::String, database::String, user::String,
         elseif r == UInt8('K'); read_n(c, 8)
         elseif r == UInt8('Z'); break
         elseif r == UInt8('E')
-            e = String(read_n(c, 64))
+            # One partial read, NOT read_n(64): the error body is unframed
+            # and usually shorter than 64 bytes, so an exact read either
+            # failed ("connection closed mid-message", losing the server's
+            # reason) or blocked. Same approach as the C port's single
+            # short read.
+            e = String(readavailable(c.sock))
             throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
         end
     end
@@ -794,8 +807,12 @@ function ext_unload_data(c::Connection, io)
             elseif status == EXTAB_DONE
                 return
             elseif status == EXTAB_ERROR
-                l1 = (Int(read_n(c,2)[1]) << 8) | Int(read_n(c,0) == UInt8[] ? 0 : 0)
-                # (two u16-length-prefixed strings: message + object)
+                # (two u16-length-prefixed strings: message + object). The
+                # old l1 parse used only the FIRST byte of the u16 and OR'd a
+                # constant 0: length 300 (0x012C) computed as 256, truncating
+                # the message and leaving 44 bytes on the socket — every
+                # later statement then desynced.
+                a = read_n(c, 2); l1 = (Int(a[1]) << 8) | Int(a[2])
                 emsg = String(read_n(c, l1))
                 b = read_n(c, 2); l2 = (Int(b[1]) << 8) | Int(b[2])
                 eobj = String(read_n(c, l2))

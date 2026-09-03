@@ -1,3 +1,8 @@
+# Modified by Smart Associates (2026) from IBM/nzalchemy — see README-SMART.md
+# for the list of changes (the module previously DEFINED its converters inside
+# py_fallback() but never exported them, so every typed date/time/float fetch
+# raised AttributeError). Original work Copyright (c) IBM; licensed under the
+# Apache License 2.0 (see LICENSE).
 """defines generic type conversion functions, as used in bind and result
 processors.
 
@@ -50,7 +55,17 @@ def str_to_datetime_processor_factory(regexp, type_):
                     )
                 )
             else:
-                return type_(*list(map(int, m.groups(0))))
+                groups = list(m.groups(0))
+                # The trailing group of the DATETIME/TIME patterns captures
+                # fraction DIGITS, not microseconds: ".5" is half a second
+                # (500000 us), but int("5") fed straight to datetime meant
+                # 5 us -- off by up to 100000x for any fraction that is not
+                # exactly 6 digits, and the driver trims trailing zeros, so
+                # ".5" is routine. Right-pad to 6 digits before converting.
+                if len(groups) in (4, 7):
+                    frac = m.groups()[-1]
+                    groups[-1] = frac.ljust(6, "0")[:6] if frac is not None else 0
+                return type_(*list(map(int, groups)))
 
     return process
 
@@ -131,3 +146,13 @@ def py_fallback():
         DATE_RE, datetime.date
     )  # noqa
     return locals()
+
+
+# Upstream SQLAlchemy guarded a C-extension import and fell back with
+# globals().update(py_fallback()); when this file was derived, the C-extension
+# glue was dropped and the fallback CALL went with it — so str_to_datetime,
+# str_to_date, str_to_time, to_float and to_decimal_processor_factory were
+# defined inside py_fallback()'s locals and never exported, and every result
+# whose column type needed one of them crashed with AttributeError (proven
+# against the shipped wheel in the 2026-09 technical review). Export them.
+globals().update(py_fallback())

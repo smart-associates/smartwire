@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.4`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.5`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -181,3 +181,33 @@ Verified: `go build ./...` clean, `go vet ./...` clean, `go test ./...` clean
 (24 documented skips), and — negative control — with `SMARTWIRE_TEST_HOSTS`
 pointing at a refused port the suite runs and fails with the real dial error
 instead of skipping.
+
+## smart.5 (September 2026) — decode correctness + security hardening
+
+From the full technical + security review of 2026-09. Every fix is covered by
+the new offline suite (offline_regression_test.go) or verified by probe:
+
+- **NUMERIC(p,0) values decoded with a trailing NUL byte** ("123\x00"): the
+  scale-0 branch of get_str_from_var copied the terminator — the same
+  off-by-one fixed earlier in the fractional branch, missed here.
+- **Timestamp fractions were corrupted** for any value below 0.1s:
+  nanoseconds were printed with %02d, so 12:00:00.000123 rendered as
+  .123000 (1000x off). Now microseconds, %06d, trailing zeros trimmed —
+  matching the C reference and the other ports.
+- **nzInterpolate rewritten as a single quote-aware pass**: the old
+  strings.Replace loop re-scanned substituted text, so a bound value
+  containing '?' swallowed the next placeholder and planted the next value
+  inside the first one's quotes (corrupt SQL / second-order injection), and
+  '?' inside SQL string literals was substituted. Arity is now checked.
+- **[]byte parameters hex-encoded** (were printed raw inside X'...': a 0x27
+  byte closed the literal — injection-shaped; any binary was invalid SQL).
+- **VARFIXEDCHAR is LATIN9-decoded** (was raw bytes → invalid UTF-8 for any
+  non-ASCII); **NCHAR pads in characters, not bytes** (NCHAR(5) holding "ab"
+  came back with 18 trailing spaces instead of 3).
+- **security_level=3 fails closed** when the server (or an on-path attacker)
+  answers 'N' to the cleartext TLS negotiation.
+- **Logging is opt-in** (default OFF, was INFO — which wrote every SQL
+  statement to a file in the process CWD), the per-connection log fd leak is
+  closed, and the password is never logged at any level (DEBUG used to write
+  it in cleartext).
+

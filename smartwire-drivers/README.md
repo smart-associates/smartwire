@@ -15,9 +15,9 @@ project name is used as the identity of anything shipped.
 
 | Deliverable | Directory | Origin | What it is | Live E2E |
 |---|---|---|---|---|
-| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.7) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
-| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.3) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
-| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.4) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
+| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.8) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.4) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
+| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.5) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
 | **Rust** (crate `smartwire`, lib `smartwire_rs`) | `smartwire-rust` | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
 | **.NET** (`SmartAssociates.SmartWire`) | `smartwire-dotnet` | Clean-room | Pure managed ADO.NET provider | ✅ both gens |
@@ -118,10 +118,17 @@ beats four drivers claiming Kerberos that do not deliver it.
 (SmartScreen and Gatekeeper will warn; WDAC/AppLocker may refuse outright —
 [#10](https://github.com/smart-associates/smartwire/issues/10)); TLS is compiled out of
 the Windows and macOS builds of the C library because neither platform ships a
-linkable OpenSSL; and certificate verification is implemented in **JDBC, C, PHP
-and .NET only** so far — for the remaining drivers
-([#13](https://github.com/smart-associates/smartwire/issues/13)) treat the transport as
-encrypted but unauthenticated.
+linkable OpenSSL; and certificate verification (`ssl_verify` = none|ca|full,
+audited driver by driver in the 2026-09 security review) is implemented in
+**C, Rust, Go (`sslmode`), JDBC, .NET, smartwire_async, Ruby, Perl, Elixir and
+Julia**. It is NOT available in: **smartwire-python** (the nzpy-derived fork —
+use `ssl.ca_certs` for chain pinning; no hostname check) and therefore
+**smartwire-sqlalchemy**; **PHP** (the FFI binding does not yet expose the C
+API's `smartwire_connect_opts`); **R** (base R has no TLS at all — the driver
+refuses `security_level >= 2` rather than pretend); and the **arrow / singer /
+airbyte** integrations do not yet plumb it through
+([#13](https://github.com/smart-associates/smartwire/issues/13)). Where it is
+missing, treat the transport as at best encrypted but unauthenticated.
 
 **TLS certificates — read this before turning verification on.** Appliances ship
 a certificate that **expired years ago** (2008 on 7.x, 2025 on 11.x), served from

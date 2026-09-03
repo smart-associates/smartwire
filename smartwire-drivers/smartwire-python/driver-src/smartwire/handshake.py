@@ -331,7 +331,19 @@ class Handshake():
                                              "module not available in this "
                                              "python installation")
 
-                    except ssl.SSLError:
+                    except ssl.SSLError as ssl_err:
+                        # A broken TLS *configuration* (e.g. an unreadable or
+                        # malformed ca_certs pin file) must never silently
+                        # downgrade to a cleartext session when the caller
+                        # asked for verification or for "only secured":
+                        # that converted a typo in a filename into an
+                        # unencrypted connection. Only the
+                        # prefer-secured-no-verification case may fall back.
+                        if ca_certs is not None or currSecLevel >= 3:
+                            raise core.InterfaceError(
+                                "TLS setup failed (%s) and the connection is "
+                                "configured for verification/securityLevel 3; "
+                                "refusing to continue in cleartext" % ssl_err)
                         if currSecLevel == 2:
                             self.log.debug("Problem establishing "
                                            "secured session")
@@ -344,6 +356,16 @@ class Handshake():
                         return False
 
                 if beresp == b'N':
+                    # The answer byte arrives in CLEARTEXT, before any TLS
+                    # exists, so an on-path attacker can flip 'S' to 'N' and
+                    # strip the encryption the caller demanded. Level 3 means
+                    # "only secured session": accepting 'N' under it silently
+                    # voided that guarantee. Fail closed.
+                    if securityLevel >= 3:
+                        raise core.InterfaceError(
+                            "server (or an on-path attacker) refused TLS "
+                            "('N') but securityLevel=3 requires a secured "
+                            "session; refusing to continue in cleartext")
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")
                     information = 0

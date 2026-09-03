@@ -102,8 +102,16 @@ def _parse(oid: int, v: Optional[str]) -> Any:
     if oid == _OID_DATE:
         return _dt.date.fromisoformat(v)
     if oid == _OID_TIMESTAMP:
-        # "YYYY-MM-DD HH:MM:SS[.ffffff]" → datetime (fromisoformat wants 'T')
-        return _dt.datetime.fromisoformat(v.replace(" ", "T"))
+        # "YYYY-MM-DD HH:MM:SS[.ffffff]" → datetime. NOT fromisoformat: on
+        # Python 3.9/3.10 (this package declares >=3.9) it accepts only
+        # exactly 3 or 6 fraction digits, and the driver trims trailing
+        # zeros, so an ordinary "12:00:00.5" raised ValueError and lost the
+        # whole to_arrow() result. Pad the fraction to 6 digits first.
+        text = v.replace(" ", "T")
+        if "." in text:
+            head, frac = text.rsplit(".", 1)
+            text = head + "." + frac.ljust(6, "0")[:6]
+        return _dt.datetime.fromisoformat(text)
     return v  # strings (incl. TIME text) pass through
 
 

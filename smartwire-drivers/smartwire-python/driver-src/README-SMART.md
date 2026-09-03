@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.7`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.8`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -174,3 +174,27 @@ Two changes, one release:
   Such values now raise `InterfaceError` instead of being interpolated.
   (The previous published wheel predated this guard; every other driver in
   the programme already carried its equivalent.)
+
+## smart.8 (September 2026) — parameter binding rewritten; security hardening
+
+From the full technical + security review of 2026-09; every item verified by
+offline probe before and after:
+
+- **Parameter binding is now a single quote-aware pass.** The old sequential
+  `query.replace('?', literal, 1)` rescanned from the start each time, so a
+  bound value containing `?` swallowed the next placeholder (the next value
+  landed INSIDE the first one's quotes — corrupt SQL and a second-order
+  injection vector), and a `?` inside a string literal of the SQL was treated
+  as a placeholder. Arity mismatches now raise instead of warn.
+- **bytes parameters are hex-encoded.** They were interpolated RAW into
+  `x'...'`: a 0x27 byte closed the literal (direct SQL injection) and a 0x00
+  byte truncated the statement on the wire, bypassing the NUL guard.
+- **No silent TLS downgrade.** `security_level=3` now fails closed when the
+  server (or an on-path attacker) answers 'N'; a broken TLS configuration
+  (e.g. an unreadable ca_certs pin file) raises instead of silently retrying
+  in cleartext when verification was configured.
+- **TIMETZ west of UTC** rendered malformed text ("12:00+-5:30"); now
+  "12:00-05:30", sign explicit, minutes always present.
+- **round_var** grew a module-global list by 4 entries on every NUMERIC value
+  decoded, forever; now initialised once.
+

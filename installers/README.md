@@ -71,9 +71,13 @@ refused outright with no override available.** Code signing is tracked in
 - **TLS is disabled in the Windows and macOS builds of the C library.** There is
   no system OpenSSL on either platform. The Linux packages have TLS enabled.
   JDBC and .NET are unaffected — they use their own TLS stacks.
-- **Certificate verification is not yet implemented in any driver**
-  ([issue #3](https://github.com/smart-associates/smartwire/issues/3)). Treat the
-  connection as unauthenticated at the transport layer until that closes.
+- **Certificate verification is opt-in and OFF by default** in every driver
+  that implements it (see the per-driver capability matrix in
+  [`../smartwire-drivers/README.md`](../smartwire-drivers/README.md) — this
+  sentence previously said "not implemented in any driver", which predated
+  [issue #3](https://github.com/smart-associates/smartwire/issues/3) landing).
+  Until you configure `ssl_verify`/`sslVerify` with the appliance certificate,
+  treat the connection as unauthenticated at the transport layer.
 - **There is no Windows package for `smartwire` or `smartwire-php`** — the C
   library has no Windows port yet
   ([issue #7](https://github.com/smart-associates/smartwire/issues/7)).

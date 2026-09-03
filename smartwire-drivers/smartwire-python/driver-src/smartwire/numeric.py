@@ -1,3 +1,7 @@
+# Modified by Smart Associates (2026) from IBM/nzpy — see README-SMART.md
+# for the list of changes (round_var no longer grows the module-global
+# constant table on every call). Original work Copyright (c) 2020 IBM;
+# licensed under the Apache License 2.0 (see LICENSE).
 import ctypes
 
 NDIGIT_INT64 = False
@@ -157,10 +161,15 @@ def PYTHON_numeric_load_var(dataP, precision, scale, digitCount):
 #  overflow will return true.
 # ----------
 def round_var(nvar, scale):
-    for _ in range(MAX_NUMERIC_DIGIT_COUNT):
-        const_data_ten.append(0)
-
-    const_data_ten[MAX_NUMERIC_DIGIT_COUNT-1] = 10
+    # Initialise the shared constant ONCE. This ran unconditionally on every
+    # call -- and round_var runs for every NUMERIC value fetched -- growing
+    # the module-global list by 4 entries per decoded value, forever
+    # (verified: 4004 entries after 1001 decodes; a numeric-heavy result set
+    # of millions of rows leaked hundreds of MB that were never freed).
+    if not const_data_ten:
+        for _ in range(MAX_NUMERIC_DIGIT_COUNT):
+            const_data_ten.append(0)
+        const_data_ten[MAX_NUMERIC_DIGIT_COUNT-1] = 10
 
     aDD = scale - nvar.scale # additional decimal digits
     positive = not isNumeric_Data_Negative(nvar.data)

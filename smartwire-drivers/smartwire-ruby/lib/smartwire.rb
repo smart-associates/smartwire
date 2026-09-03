@@ -316,7 +316,14 @@ module SmartWire
       # upgrade the socket in place); 'N' = proceed in the clear.
       send_msg([HSV2_SSL_NEGOTIATE, security_level].pack('n N'))
       case (sec = read_byte)
-      when 'N' # unsecured session
+      when 'N' # unsecured session -- unless the caller demanded TLS: the
+        # answer byte is CLEARTEXT, so an on-path attacker can flip 'S' to
+        # 'N' and strip the encryption. Level 3 = "only secured session".
+        if security_level >= 3
+          raise Error, "server (or an on-path attacker) refused TLS ('N') " \
+                       'but security_level 3 requires a secured session; ' \
+                       'refusing to continue in cleartext'
+        end
       when 'S'
         send_msg([HSV2_SSL_CONNECT, 0].pack('n N'))
         upgrade_tls
@@ -527,6 +534,10 @@ module SmartWire
 
     def read_lp
       n = read_i32
+      # Auth tokens are small; a hostile server must not drive a huge
+      # allocation (or a negative length) from a wire word — the C, Rust
+      # and Python ports cap at 1 MB for the same reason.
+      raise Error, "auth token length #{n} out of range" if n.negative? || n > (1 << 20)
       n.zero? ? ''.b : read_n(n)
     end
 

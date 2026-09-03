@@ -51,6 +51,8 @@ extern "C" {
     fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
     fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
     fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+    fn SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+    fn SSL_CTX_set_cipher_list(ctx: *mut SSL_CTX, list: *const i8) -> c_int;
     // --- certificate verification (GH #3) ---------------------------------
     fn SSL_CTX_load_verify_locations(ctx: *mut SSL_CTX, file: *const i8, path: *const i8) -> c_int;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int;
@@ -65,6 +67,8 @@ extern "C" {
 const SSL_VERIFY_NONE: c_int = 0;
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55; // SSL_set_tlsext_host_name macro
+const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123; // SSL_CTX_set_min_proto_version macro
+const TLS1_VERSION: c_long = 0x0301;
 /// Treat any certificate in the trust store as a trust ANCHOR, not just a
 /// self-signed root. Required for pinning: appliance certificates are not
 /// necessarily self-signed (one measured is a leaf CN=PSPL issued by CN=NTZA,
@@ -153,6 +157,15 @@ impl SslStream {
             // This governs PARAMETER STRENGTH, not whether we verify; ssl_verify
             // below is what decides that.
             SSL_CTX_set_security_level(ctx, 0);
+            // Both of these are additionally REQUIRED, measured live on a real
+            // rack by the C driver (see smartwire.c's TLS notes): OpenSSL 3 and
+            // distro crypto policies refuse the appliance's legacy protocol
+            // before any certificate is even considered. set_security_level
+            // alone is not enough because the DEFAULT cipher list has the
+            // security level baked into it.
+            SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_VERSION, std::ptr::null_mut());
+            let ciphers = std::ffi::CString::new("ALL:@SECLEVEL=0").unwrap();
+            SSL_CTX_set_cipher_list(ctx, ciphers.as_ptr());
             // Naming a certificate to trust and then not verifying against it is
             // never intended, so a root cert on its own implies Ca.
             let effective = match (verify, root_cert) {
@@ -199,8 +212,16 @@ impl SslStream {
                             // names, so dialling by IP against a certificate that
                             // legitimately carries IP:x.x.x.x would be refused as
                             // a hostname mismatch.
-                            if X509_VERIFY_PARAM_set1_ip_asc(p, chost.as_ptr()) != 1 {
-                                X509_VERIFY_PARAM_set1_host(p, chost.as_ptr(), 0);
+                            if X509_VERIFY_PARAM_set1_ip_asc(p, chost.as_ptr()) != 1
+                                && X509_VERIFY_PARAM_set1_host(p, chost.as_ptr(), 0) != 1
+                            {
+                                // "full" with no expected name set is not
+                                // verification: fail rather than silently
+                                // skipping the hostname check (the C port
+                                // treats this as fatal for the same reason).
+                                SSL_CTX_free(ctx);
+                                return Err(Error(format!(
+                                    "could not set the expected certificate hostname {:?}", host)));
                             }
                         }
                     }

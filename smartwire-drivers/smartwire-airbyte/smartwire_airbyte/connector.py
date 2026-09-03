@@ -21,6 +21,7 @@
 import argparse
 import asyncio
 import json
+import re as _re
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -41,6 +42,26 @@ _BOOL = {16}
 _DATE = {1082}
 _TS = {1114}
 
+
+
+_IDENT_RE = _re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,127}$")
+
+
+def _safe_ident(name):
+    """Validate an identifier that arrives from OUTSIDE this process.
+
+    Stream and column names come from the upstream catalog/tap — attacker-
+    influenceable data — and were interpolated raw into DROP/CREATE/INSERT,
+    so a hostile stream name executed arbitrary SQL with the destination's
+    credentials (2026-09 security review). Quoting alone is not enough when
+    embedded quotes are not doubled; a strict allowlist is simpler and
+    matches what NPS identifiers can be anyway.
+    """
+    if not _IDENT_RE.match(name):
+        raise ValueError(
+            "refusing unsafe identifier %r: stream/column names must match "
+            "[A-Za-z_][A-Za-z0-9_$]* (this is a SQL-injection guard)" % (name,))
+    return name
 
 def _json_schema(oid: int) -> Dict[str, Any]:
     if oid in _INT:
@@ -256,7 +277,8 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
             for s in catalog.get("streams", []):
                 name = s["stream"]["name"]
                 props = s["stream"]["json_schema"].get("properties", {})
-                cols = list(props.keys())
+                name = _safe_ident(name)
+                cols = [_safe_ident(c) for c in props.keys()]
                 cols_by_stream[name] = cols
                 mode = s.get("destination_sync_mode", "append")
                 ddl = ", ".join(f'"{col}" {_sql_type(props[col])}' for col in cols)

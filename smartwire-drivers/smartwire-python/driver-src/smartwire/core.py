@@ -1879,24 +1879,14 @@ class Connection():
 
         statement, make_args = convert_paramstyle(smartwire.paramstyle, query)
         args = make_args(vals)
-        placeholderCount = query.count('?')
-        if placeholderCount == 0:
-            return query
-        if len(args) >= 65536:
-            self.log.warning("got %d parameters but PostgreSQL only "
-                             "supports 65535 parameters", len(args))
-        if len(args) != placeholderCount:
-            self.log.warning("got %d parameters but the statement "
-                             "requires %d", len(args), placeholderCount)
 
-        for arg in args:
-            if isinstance(arg, str) or isinstance(arg, datetime.time) or \
-                    isinstance(arg, datetime.date) or \
-                    isinstance(arg, datetime.datetime) or \
-                    isinstance(arg, dict):
-                strfmt = "'{}'"
+        def render(arg):
+            if arg is None:
+                return 'NULL'
+            if isinstance(arg, (str, datetime.time, datetime.date,
+                                datetime.datetime, dict)):
                 # This interpolated text is what actually executes, so quote
-                # characters in the value MUST be escaped — upstream smartwire
+                # characters in the value MUST be escaped — upstream nzpy
                 # doesn't, and a value like "O'Brien" produced broken SQL
                 # (and an injection vector). Only the single quote needs
                 # doubling: Netezza treats backslashes in string literals
@@ -1907,27 +1897,54 @@ class Connection():
                 # simple-query message is the SQL text followed by a single
                 # trailing NUL, so the backend reads it as a C string and
                 # executes only the prefix — silently dropping any trailing
-                # predicate (``... WHERE name = '<arg>' AND deleted = false``).
-                # That is a NUL-truncation injection, so it is refused rather
-                # than escaped: a NUL has no representation inside a Netezza
-                # string literal to escape it into.
+                # predicate (``... WHERE name = '<arg>' AND deleted =
+                # false``). That is a NUL-truncation injection, so it is
+                # refused rather than escaped: a NUL has no representation
+                # inside a Netezza string literal to escape it into.
                 if '\x00' in text:
                     raise InterfaceError(
                         "parameter value contains a NUL byte, which would "
                         "truncate the query on the wire")
-                safe = text.replace("'", "''")
-                query = query.replace('?', strfmt.format(safe), 1)
-            elif isinstance(arg, bytes):
-                bytfmt = "x'{}'"
-                query = \
-                    query.replace('?',
-                                  bytfmt.
-                                  format(arg.decode(self._client_encoding)),
-                                  1)
-            elif arg is None:
-                query = query.replace('?', 'NULL', 1)
+                return "'" + text.replace("'", "''") + "'"
+            if isinstance(arg, bytes):
+                # HEX-encode. The old code decoded the raw bytes straight
+                # into x'...': any 0x27 byte closed the literal (a direct
+                # injection vector, proven in the 2026-09 security review)
+                # and a 0x00 byte truncated the statement on the wire,
+                # bypassing the NUL guard above.
+                return "x'" + arg.hex() + "'"
+            return str(arg)
+
+        # ONE left-to-right pass with quote tracking, the same semantics as
+        # the C reference (smartwire_query_params) and every clean-room port.
+        # The old sequential query.replace('?', ..., 1) rescanned from the
+        # start each time, so (a) a bound value containing '?' swallowed the
+        # next placeholder and the next value landed INSIDE the first one's
+        # quotes — corrupt SQL and a second-order injection vector — and
+        # (b) a '?' inside a string literal of the SQL itself was treated as
+        # a placeholder. Both proven with live probes in the review.
+        out = []
+        in_str = False
+        bound = 0
+        for ch in query:
+            if ch == "'":
+                in_str = not in_str
+            if ch == '?' and not in_str:
+                if bound >= len(args):
+                    raise ProgrammingError(
+                        "statement has more ? placeholders than the %d "
+                        "parameters supplied" % len(args))
+                out.append(render(args[bound]))
+                bound += 1
             else:
-                query = query.replace('?', str(arg), 1)
+                out.append(ch)
+        if bound == 0:
+            return query
+        if bound != len(args):
+            raise ProgrammingError(
+                "got %d parameters but the statement has %d ? placeholders"
+                % (len(args), bound))
+        query = ''.join(out)
 
         if statement.find('select') == 0 or statement.find('SELECT') == 0:
             # The "<query> ANALYZE" round-trip is a prepare/describe that
@@ -3302,25 +3319,14 @@ def EncodeTimeOnly(tm, fusec, timetz_zone):
         str = str + str_sec.format(tm[2])
 
     if timetz_zone != 0:
-
+        # The zone is seconds WEST of UTC. The old template hard-coded "+"
+        # and formatted the signed hour into it, so any zone west of UTC
+        # rendered as malformed text like "12:00+-5:30". Render the sign
+        # explicitly and always include minutes, like every other port.
         hour = -int(timetz_zone / 3600)
-        temp = int(timetz_zone / 60)
-
-        if temp < 0:
-            temp = -temp
-
-        min = int(temp % 60)
-
-        if (hour == 0) and (timetz_zone > 0):
-            str_tz = "-00:{0:02d}"
-            str = str + str_tz.format(min)
-        else:
-            if min != 0:
-                str_tz = "+{0:02d}:{1:02d}"
-                str = str + str_tz.format(hour, min)
-            else:
-                str_tz = "+{0:02d}"
-                str = str + str_tz.format(hour)
+        minute = int(abs(int(timetz_zone / 60)) % 60)
+        sign = "-" if (hour < 0 or (hour == 0 and timetz_zone > 0)) else "+"
+        str = str + "{0}{1:02d}:{2:02d}".format(sign, abs(hour), minute)
 
     return str
 

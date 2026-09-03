@@ -3181,21 +3181,45 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			dest[field_lf] = decodeLatin9(byteBuf)
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
-		case NzTypeNChar:
-			fallthrough
 		case NzTypeVarFixedChar:
-			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2 //to ignore 2 bytes
-			fieldDataP.next(2)                                         //ignoring 2 bytes
-			dest[field_lf] = ""
+			// CHAR stored varying: LATIN9 on the wire, exactly like CHAR and
+			// VARCHAR (see the C reference, T_VARFIXEDCHAR). This case used to
+			// share the NCHAR block below and decode raw bytes -- invalid
+			// UTF-8 for every non-ASCII character the CHAR/VARCHAR fix (the
+			// fork's own LATIN9 change) already handles elsewhere. Pad with
+			// spaces to the declared width, in bytes (LATIN9 = 1 byte/char).
+			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
+			fieldDataP.next(2)
 			byteBuf := make([]byte, cursize)
-			copy(byteBuf, fieldDataP.next(cursize)) //make a copy
-
-			for cursize < fldlen {
-				byteBuf = append(byteBuf, ' ')
-				cursize++
+			copy(byteBuf, fieldDataP.next(cursize))
+			decoded := decodeLatin9(byteBuf)
+			for pad := cursize; pad < fldlen; pad++ {
+				decoded += " "
 			}
-			dest[field_lf] = string(byteBuf)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
+			dest[field_lf] = decoded
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+
+		case NzTypeNChar:
+			// UTF-8 on the wire; the declared size is BYTES at 4 per char, so
+			// pad to fldlen/4 CHARACTERS (code points), like the C reference.
+			// The old shared block padded to fldlen bytes: NCHAR(5) holding
+			// "ab" came back with 18 trailing spaces instead of 3.
+			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
+			fieldDataP.next(2)
+			byteBuf := make([]byte, cursize)
+			copy(byteBuf, fieldDataP.next(cursize))
+			cps := 0
+			for _, bb := range byteBuf {
+				if bb&0xC0 != 0x80 {
+					cps++
+				}
+			}
+			decoded := string(byteBuf)
+			for pad := cps; pad < fldlen/4; pad++ {
+				decoded += " "
+			}
+			dest[field_lf] = decoded
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeVarChar:
 			// Smart Associates fork: VARCHAR is LATIN9 — split out of the
@@ -3346,7 +3370,17 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 					//could not find any case for the same and hence not implemented yet
 					//abstime2struct(workspace, &timestamp_value)
 				}
-				dest[field_lf] = fmt.Sprintf("%02d-%02d-%02d %02d:%02d:%02d.%02d", timestamp_value.year, timestamp_value.month, timestamp_value.day, timestamp_value.hour, timestamp_value.minute, timestamp_value.second, timestamp_value.fraction)
+				// fraction is NANOseconds (timestamp2struct multiplies the wire's
+				// microseconds by 1000 for ODBC). %02d neither rescaled nor
+				// zero-padded it, so 12:00:00.000123 rendered as .123000 -- off by
+				// 1000x for any fraction with leading zeros. Render microseconds
+				// %06d with trailing zeros trimmed, exactly like the C reference
+				// (fmt_time_us) and the Rust/JDBC/.NET ports.
+				tsStr := fmt.Sprintf("%02d-%02d-%02d %02d:%02d:%02d", timestamp_value.year, timestamp_value.month, timestamp_value.day, timestamp_value.hour, timestamp_value.minute, timestamp_value.second)
+				if us := timestamp_value.fraction / 1000; us != 0 {
+					tsStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
+				}
+				dest[field_lf] = tsStr
 				fldlen = memsize
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 			}
@@ -3497,7 +3531,9 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugln(chopPath(funName()), "Password type PLAIN")
 		w := cn.writeBuf('p')
 		w.string(o["password"])
-		elog.Debugf(chopPath(funName()), "Password  %s\n", o["password"])
+		// Never log the password, at any level: DEBUG previously wrote the
+		// cleartext credential into a world-readable log file in the CWD.
+		elog.Debugf(chopPath(funName()), "Password  (redacted)\n")
 		err = cn.send(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
@@ -3703,6 +3739,19 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 					/* We failed to initialize SSL_context*/
 				}
 			case 'N':
+				// The negotiation answer arrives in CLEARTEXT, before any TLS
+				// exists, so an on-path attacker can flip 'S' to 'N' and strip
+				// the encryption the caller demanded. securityLevel 3 means
+				// "only secured session": accepting 'N' under it silently
+				// voided the one guarantee the option makes -- including when
+				// sslmode requested certificate verification, which then never
+				// ran. Fail closed instead.
+				if secLevel, _ := strconv.Atoi(cn.opts["securityLevel"]); secLevel >= 3 {
+					return false, fmterrorf(
+						"server (or an on-path attacker) refused TLS ('N') but " +
+							"securityLevel=3 requires a secured session; refusing to " +
+							"continue in cleartext")
+				}
 				if information == HSV2_SSL_NEGOTIATE {
 					elog.Infoln(chopPath(funName()), "Attempting Unsecured session")
 				}
@@ -4135,29 +4184,29 @@ func (st *stmt) Exec(v []driver.Value) (res driver.Result, err error) {
 // NPS 7.2 and 11.2 — so only the quote needs doubling), and nil/bool/time
 // are rendered correctly.
 func nzInterpolate(query string, arg []driver.Value) (string, error) {
-	const placeholder = "?"
 	if len(arg) >= 65536 {
 		return "", fmt.Errorf("got %d parameters but Netezza only supports 65535 parameters", len(arg))
 	}
-	for i := 0; i < len(arg); i++ {
-		var str string
-		switch v := arg[i].(type) {
+	renderArg := func(a driver.Value) (string, error) {
+		switch v := a.(type) {
 		case nil:
-			str = "NULL"
+			return "NULL", nil
 		case bool:
 			if v {
-				str = "true"
-			} else {
-				str = "false"
+				return "true", nil
 			}
+			return "false", nil
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-			str = fmt.Sprintf("%d", v)
+			return fmt.Sprintf("%d", v), nil
 		case []byte:
-			str = fmt.Sprintf("X'%s'", v)
+			// Hex-encode. The old %s printed the RAW bytes inside X'...':
+			// any non-hex-text payload was invalid SQL, and a 0x27 byte
+			// closed the literal early -- injection-shaped.
+			return fmt.Sprintf("X'%x'", v), nil
 		case float32, float64:
-			str = fmt.Sprintf("%v", v)
+			return fmt.Sprintf("%v", v), nil
 		case time.Time:
-			str = "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'"
+			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil
 		case string:
 			// GH #4. The simple-query wire message is the SQL text plus a
 			// single trailing NUL, so the appliance reads the statement as a C
@@ -4168,13 +4217,44 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			if strings.ContainsRune(v, 0) {
 				return "", fmt.Errorf("parameter value contains a NUL byte, which would truncate the query on the wire")
 			}
-			str = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+			return "'" + strings.ReplaceAll(v, "'", "''") + "'", nil
 		default:
-			return "", fmt.Errorf("unknown type of parameter: %T", arg[i])
+			return "", fmt.Errorf("unknown type of parameter: %T", a)
 		}
-		query = strings.Replace(query, placeholder, str, 1)
 	}
-	return query, nil
+	// One left-to-right pass with quote tracking, the same semantics as the C
+	// reference (smartwire_query_params): a ? inside a '...' literal is text,
+	// and substituted values are never re-scanned. The previous
+	// strings.Replace-in-a-loop restarted from the beginning each time, so a
+	// bound value containing '?' swallowed the next placeholder and the next
+	// value landed INSIDE the first one's quotes -- corrupt SQL, and a
+	// second-order injection vector.
+	var out strings.Builder
+	inStr := false
+	next := 0
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
+		if ch == '\'' {
+			inStr = !inStr
+		}
+		if ch == '?' && !inStr {
+			if next >= len(arg) {
+				return "", fmt.Errorf("statement has more ? placeholders than the %d parameters supplied", len(arg))
+			}
+			str, err := renderArg(arg[next])
+			if err != nil {
+				return "", err
+			}
+			next++
+			out.WriteString(str)
+			continue
+		}
+		out.WriteByte(ch)
+	}
+	if next != len(arg) {
+		return "", fmt.Errorf("got %d parameters but the statement has %d ? placeholders", len(arg), next)
+	}
+	return out.String(), nil
 }
 
 func (st *stmt) execQuery(arg []driver.Value) (r driver.Rows, err error) {
