@@ -163,7 +163,8 @@ Smart Associates', because neither upstream licence grants any right to
 upstream's names. Module path `github.com/IBM/nzgo/v12` →
 `biz.smartassociates/smartwire-go/v12`; registered database/sql driver name
 `"nzgo"` → `"smartwire"`; Go package identifier `package nzgo` → `package
-smartwire`; source directory `nzgo-src/` → `driver-src/`. BREAKING for
+smartwire`; source directory `nzgo-src/` → `driver-src/`; the log file the
+driver writes is now `smartwire_go_<pid>.log` (was `nzgolang_nz<pid>.log`). BREAKING for
 existing consumers — two lines change, see the migration note in
 `../README.md`. The wire-level client version value is untouched (the server
 parses it).

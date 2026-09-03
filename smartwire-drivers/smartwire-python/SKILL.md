@@ -25,10 +25,10 @@ newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
   install it fully offline — the wheel is PRE-BUILT and copied, never
   built inside customer containers. Installed into the smf-base image,
   pinned in every module requirements.txt. **As of this writing pg_smf
-  still vendors `+smart.5` (no Kerberos)** — bump it to `+smart.6` in a
-  separate pg_smf-side change when SMF needs Kerberos-authenticated
-  Netezza connections; this skill/team-skills copy is the `+smart.6`
-  source of truth.
+  still vendors `+smart.5` (no Kerberos, and under the old nzpy name)** —
+  bump it to the current wheel in a separate pg_smf-side change when SMF
+  needs Kerberos-authenticated Netezza connections; this repo's
+  `+smart.7` wheel is the source of truth.
 - Install: `pip install <wheel>` (add `--no-deps` on air-gapped hosts that
   already have scramp + looseversion). Note: the fork relaxes upstream's
   `scramp==1.4.12` pin (requires Python ≥3.10, uninstallable on 3.9) to

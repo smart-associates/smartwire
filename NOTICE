@@ -39,7 +39,9 @@ their upstream terms.
 - Upstream: https://github.com/IBM/nzalchemy (sqlalchemy-netezza)
 - Upstream licence: Apache License 2.0
 - Upstream copyright: Copyright (c) IBM
-- Fork point: IBM/nzalchemy 11.1.1 (sqlalchemy-netezza).
+- Fork point: IBM/nzalchemy master commit a844fbe (Nov 2025), which
+  supersedes the 11.1.1 and 11.1.2 PyPI releases; the 11.1.1 base segment
+  in the version tracks the last upstream release number.
 - Source maintained in this repository at
   smartwire-drivers/smartwire-sqlalchemy/driver-src/ (the wheel under
   wheels/ is built from it; wheels/ also bundles the smartwire-python wheel
@@ -86,7 +88,7 @@ their upstream terms.
 - Fork point: IBM/nzgo master 8c25d58 (= tag v12.0.12).
 - Files modified relative to that fork point: conn.go, encode.go,
   hstore/hstore.go, logger.go, numeric32.go, testInterfaces_test.go,
-  version.go, go.mod, go.sum, TESTS.md.
+  version.go, go.mod, go.sum, TESTS.md, README.md.
   (smart.4 also renames the Go package identifier to `package smartwire`,
   which touches every .go file's package clause.)
   README-SMART.md is a wholly new file. Upstream's example/ directory is not

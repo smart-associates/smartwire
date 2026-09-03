@@ -7,7 +7,7 @@ six defects we hit using it in production. Verified live against classic
 
 ## What this build fixes
 
-| Defect | Stock smartwire-python | This build |
+| Defect | Stock nzpy (upstream) | This build |
 |---|---|---|
 | CHAR/VARCHAR character set | Decoded as Latin-1, silently corrupting `€ Š š Ž ž Œ œ Ÿ` on every read | Decoded as LATIN9 (ISO 8859-15), which is what the appliance stores |
 | Parameter escaping | No quote escaping: `O'Brien` produced broken SQL, and the same gap is an injection route | Single quotes doubled; backslashes left alone, since NPS treats them as literal characters |

@@ -67,9 +67,9 @@ func (elog *NZLogger) Initialize(logLevel, logPath, additionalLogFile string) (e
 	}
 
 	if elog.LogPath != "" {
-		fname = elog.LogPath + fmt.Sprintf("nzgolang_nz%d.log", os.Getpid())
+		fname = elog.LogPath + fmt.Sprintf("smartwire_go_%d.log", os.Getpid())
 	} else {
-		fname = fmt.Sprintf("nzgolang_nz%d.log", os.Getpid())
+		fname = fmt.Sprintf("smartwire_go_%d.log", os.Getpid())
 	}
 
 	/* Open file with permissions USER:read and write; GROUP&OTHERS:read */
