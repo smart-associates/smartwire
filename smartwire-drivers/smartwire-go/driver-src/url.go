@@ -1,4 +1,4 @@
-package nzgo
+package smartwire
 
 import (
 	"fmt"

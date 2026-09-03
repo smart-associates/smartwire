@@ -1,4 +1,4 @@
-# nzalchemy — Smart Associates internal build (`11.1.1+smart.2`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.3`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,13 +72,13 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install nzpy-1.17.6+smart.5-py3-none-any.whl   # the smart driver first
-pip install nzalchemy-11.1.1+smart.2-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.7-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.3-py3-none-any.whl
 ```
 
 ```python
 from sqlalchemy import create_engine
-engine = create_engine("netezza+nzpy://user:pass@host:5480/DB")
+engine = create_engine("smartwire://user:pass@host:5480/DB")
 ```
 
 ## Verified E2E (July 2026)
@@ -98,3 +98,19 @@ carries `dist-info/licenses/LICENSE`, declares `license="Apache-2.0"`, and
 every modified file carries a "Modified by Smart Associates" notice
 (Apache-2.0 §4(b)). Fork base unchanged: IBM master a844fbe (Nov 2025),
 which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
+
+## smart.3 (September 2026) — distribution renamed; pyodbc dialect loads on 2.0
+
+- **Renamed off upstream's identity.** The wheel had shipped as `nzalchemy`,
+  registered the global `netezza` SQLAlchemy dialect namespace (an IBM
+  product mark), and declared a dependency on upstream's `nzpy` — which pip
+  would resolve to IBM's own package, silently bypassing every fix in the
+  paired driver fork. Now: distribution `smartwire-sqlalchemy`, import
+  `smartwire_sqlalchemy`, URL scheme `smartwire://` (+ `smartwire+python`,
+  `smartwire+pyodbc`), depending on `smartwire-python`. BREAKING:
+  `netezza://` URLs become `smartwire://`; nothing else changes.
+- **`smartwire+pyodbc` now imports on SQLAlchemy 2.0.** Upstream's pyodbc
+  module did `from sqlalchemy import processors`, removed in SQLAlchemy 2.0,
+  so the advertised pyodbc entry point could never load there. It now uses
+  the package's own `processors` module, the same way the pure-Python
+  dialect always has.

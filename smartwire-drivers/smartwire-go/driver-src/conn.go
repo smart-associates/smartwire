@@ -1,4 +1,4 @@
-package nzgo
+package smartwire
 
 import (
 	"bufio"
@@ -2264,7 +2264,7 @@ func (cn *conn) Conn_send_query() error {
 	if osUser == "" {
 		osUser = "unknown"
 	}
-	client_info := fmt.Sprintf("select version(), 'Netezza Golang Client Version: %s', '%s', 'OS Platform: %s', 'OS Username: %s'", nzgo_client_version, runtime.GOARCH, runtime.GOOS, osUser)
+	client_info := fmt.Sprintf("select version(), 'Netezza Golang Client Version: %s', '%s', 'OS Platform: %s', 'OS Username: %s'", smartwire_client_version, runtime.GOARCH, runtime.GOOS, osUser)
 	rows, err = cn.simpleQuery(client_info)
 	if err != nil {
 		return driver.ErrBadConn
@@ -2272,7 +2272,7 @@ func (cn *conn) Conn_send_query() error {
 	noofcols := make([]driver.Value, len(rows.Columns()))
 	rows.NextForCatalogueQuery(noofcols)
 
-	client_info = fmt.Sprintf("SET CLIENT_VERSION = '%s'", nzgo_client_version)
+	client_info = fmt.Sprintf("SET CLIENT_VERSION = '%s'", smartwire_client_version)
 	rows, err = cn.simpleQuery(client_info)
 	if err != nil {
 		return driver.ErrBadConn

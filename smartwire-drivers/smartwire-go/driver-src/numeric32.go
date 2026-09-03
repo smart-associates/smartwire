@@ -1,4 +1,4 @@
-package nzgo
+package smartwire
 
 const NDIGIT_INT64 bool = false
 const MAX_NUMERIC_DIGIT_COUNT = 4

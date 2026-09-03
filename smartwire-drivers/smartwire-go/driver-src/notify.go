@@ -1,6 +1,6 @@
-package nzgo
+package smartwire
 
-// Package nzgo is a pure Go Netezza driver for the database/sql package.
+// Package smartwire is a pure Go Netezza driver for the database/sql package.
 // This module contains support for Postgres LISTEN/NOTIFY.
 
 import (
