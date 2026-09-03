@@ -12,6 +12,15 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
+> **Rebuild status (2026-09-03):** the Linux `.rpm`/`.deb` installers are
+> current (build 6) and embed the updated LICENSE and NOTICE. The `.msi` and
+> `.pkg` files predate that update — an MSI can only be compiled on Windows
+> and a `.pkg` only on a Mac (see `packaging/RELEASE_CHECKLIST.md`), so they
+> still carry the previous licence text, and
+> `windows-smartwire-jdbc-0.1.0.msi` is additionally known to contain a
+> stale jar (fails `verify_artifact.py`). Rebuild both legs on their build
+> hosts with `SMARTWIRE_BUILD_NUMBER` ≥ 7 before shipping either to anyone.
+
 ## Which package do I want?
 
 | Package | What it is |
