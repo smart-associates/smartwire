@@ -12,15 +12,18 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-09-03, build 7):** the Linux `.rpm`/`.deb`
-> installers are current — they embed the updated LICENSE/NOTICE **and** the
-> fixes from the September technical/security review. The `.msi` and `.pkg`
-> files can only be compiled on Windows / a Mac (see
-> `packaging/RELEASE_CHECKLIST.md`) and predate BOTH: in particular,
-> **`windows-smartwire-dotnet-0.1.0.msi` still contains the certificate-
-> pinning bypass fixed in build 7 — do not ship it to anyone**, and
-> `windows-smartwire-jdbc-0.1.0.msi` has a known stale jar. Rebuild both
-> legs on their build hosts with `SMARTWIRE_BUILD_NUMBER` ≥ 8.
+> **Rebuild status (2026-09-03, build 8):** the Linux `.rpm`/`.deb` and the
+> macOS `.pkg` for **smartwire (C), smartwire-php and smartwire-rust** are
+> current — rebuilt through the documented pipeline with the September
+> review fixes in their payloads (all payload-hash-verified;
+> `verify_artifact.py` now verifies `.pkg` on a Mac host rather than
+> skipping). Still predating the review, because this repo has no Windows
+> host and no Mac with a JVM/.NET SDK reachable for the build:
+> **`windows-smartwire-dotnet-0.1.0.msi` — do not ship, it contains the
+> certificate-pinning bypass fixed in the review**; `windows-smartwire-*.msi`
+> and `macos-smartwire-{jdbc,dotnet}-0.1.0.pkg` (stale jar / pre-review .NET
+> and JDBC payloads). Rebuild those on a Windows host and on a Mac with
+> Temurin + the .NET 8 SDK installed, `SMARTWIRE_BUILD_NUMBER` ≥ 9.
 
 ## Which package do I want?
 

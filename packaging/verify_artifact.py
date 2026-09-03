@@ -84,7 +84,35 @@ def _extract_msi(artifact, workdir):
     return _resolve
 
 
-_EXTRACTORS = {"rpm": _extract_rpm, "deb": _extract_deb, "msi": _extract_msi}
+def _extract_pkg(artifact, workdir):
+    # macOS flat installer: `pkgutil --expand-full` unpacks the component
+    # package(s), each carrying its files under <component>.pkg/Payload/. The
+    # payload dest paths are absolute (/usr/local/...), rooted at Payload/.
+    if shutil.which("pkgutil") is None:
+        raise ManifestError(
+            "pkgutil not found — .pkg payloads can only be verified on macOS. "
+            "Run this on the Mac build host, or `pkgutil --expand-full` by hand.")
+    expanded = os.path.join(workdir, "expanded")
+    subprocess.check_call(["pkgutil", "--expand-full", artifact, expanded])
+    payload_roots = []
+    for root, dirs, _files in os.walk(expanded):
+        if os.path.basename(root) == "Payload":
+            payload_roots.append(root)
+
+    def _resolve(dest):
+        rel = dest.lstrip("/")
+        for proot in payload_roots:
+            candidate = os.path.join(proot, rel)
+            if os.path.isfile(candidate):
+                return candidate
+        # Return a definitely-absent path so the caller reports it MISSING
+        # rather than this raising.
+        return os.path.join(payload_roots[0] if payload_roots else expanded, rel)
+    return _resolve
+
+
+_EXTRACTORS = {"rpm": _extract_rpm, "deb": _extract_deb, "msi": _extract_msi,
+               "pkg": _extract_pkg}
 
 
 def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST):
@@ -98,10 +126,11 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST):
     if not payloads:
         raise ManifestError("driver %r has no payloads for format %r" % (driver_key, fmt))
 
-    if fmt == "pkg":
-        return (None, "SKIPPED (not FAILED) — .pkg payload hashes can only be verified "
-                       "with `pkgutil --expand-full` on macOS, which this project has no "
-                       "reachable host for. Run it by hand before publishing a .pkg.")
+    if fmt == "pkg" and shutil.which("pkgutil") is None:
+        return (None, "SKIPPED (not FAILED) — .pkg payload hashes need "
+                       "`pkgutil --expand-full`, which is macOS-only. Run this "
+                       "on the Mac build host to verify (it is no longer a "
+                       "hand step: _extract_pkg does it when pkgutil is present).")
 
     extractor = _EXTRACTORS.get(fmt)
     if extractor is None:
