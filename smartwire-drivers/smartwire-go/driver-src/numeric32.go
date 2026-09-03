@@ -173,7 +173,11 @@ func get_str_from_var(nvar *NumericVar, dscale int) string {
 			pos++
 		}
 	} else {
-		for i := 0; i <= tmp; i++ {
+		// Same off-by-one as the fractional branch above (fixed there in an
+		// earlier pass, missed here): "<= tmp" copied work[tmp] -- the NUL
+		// terminator -- so EVERY NUMERIC(p,0) value decoded with a trailing
+		// \x00 ("123\x00"), breaking strconv/ParseInt downstream.
+		for i := 0; i < tmp; i++ {
 			res[pos] = work[i]
 			pos++
 		}

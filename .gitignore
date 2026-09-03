@@ -15,6 +15,7 @@ smartwire-drivers/smartwire-c/build/
 # `additionalLogFile=nzgolang_nz<pid>.log` — the un-anchored pattern catches
 # those too.
 smartwire-drivers/smartwire-go/**/*nzgolang_*.log
+smartwire-drivers/smartwire-go/**/smartwire_go_*.log
 smartwire-drivers/smartwire-jdbc/setup/sso-helper/*.exe
 
 # Julia resolves Manifest.toml from Project.toml on first use. Libraries do

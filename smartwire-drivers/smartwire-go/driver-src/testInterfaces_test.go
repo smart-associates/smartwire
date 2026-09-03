@@ -69,7 +69,7 @@ func resolveConninfo() string {
 		return fallback
 	}
 	// logLevel=OFF: nzgo writes its log into the process CWD, so without this
-	// a test run litters the source tree with nzgolang_nz<pid>.log files (the
+	// a test run litters the source tree with smartwire_go_<pid>.log files (the
 	// old hardcoded conninfo passed a malformed "additionalLogFile= " token and
 	// dropped files literally named after it). Logging is not what this suite
 	// covers; set SMARTWIRE_TEST_GO_CONNINFO to exercise it deliberately.

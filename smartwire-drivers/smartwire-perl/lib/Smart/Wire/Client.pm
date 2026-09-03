@@ -203,7 +203,14 @@ sub connect {
               . "one until it is rotated.");
         }
     }
-    elsif ($sec ne 'N') {
+    elsif ($sec eq 'N') {
+        # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
+        # 'N' and strip the TLS the caller demanded. Level 3 = "only secured".
+        Carp::croak("server (or an on-path attacker) refused TLS ('N') but "
+              . "security_level 3 requires a secured session; refusing to "
+              . "continue in cleartext") if $lvl >= 3;
+    }
+    else {
         Carp::croak("secure_session: byte " . sprintf('0x%02x', ord $sec) . " (security_level $lvl)");
     }
 

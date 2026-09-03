@@ -351,6 +351,18 @@ impl Connection {
         self.s.read_exact(&mut buf)?;
         Ok(buf)
     }
+    /// One read() of at most `cap` bytes — for the auth-failure text, whose
+    /// length is not framed. read_exact here either hung (server holding the
+    /// socket open) or discarded the partial bytes via unwrap_or_default
+    /// (server closing after the error), reporting "authentication failed: "
+    /// with the reason lost. Same approach as the C port's single short read.
+    fn read_up_to(&mut self, cap: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; cap];
+        match self.s.read(&mut buf) {
+            Ok(n) => { buf.truncate(n); buf }
+            Err(_) => Vec::new(),
+        }
+    }
     fn read_i32(&mut self) -> Result<i32> {
         let b = self.read_n(4)?;
         Ok(i32::from_be_bytes(b.try_into().unwrap()))
@@ -555,7 +567,19 @@ impl Connection {
         // upgrade the socket in place; 'N' = proceed in the clear.
         c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &opts.security_level.to_be_bytes()[..]].concat())?;
         match c.read_byte()? {
-            b'N' => {}
+            b'N' => {
+                // The answer arrives in CLEARTEXT, before any TLS exists: an
+                // on-path attacker can flip 'S' to 'N' and strip the
+                // encryption the caller demanded. Level 3 means "only secured
+                // session" -- accepting 'N' under it silently voided that
+                // guarantee (and any ssl_verify with it). Fail closed.
+                if opts.security_level >= 3 {
+                    return Err(Error(
+                        "server (or an on-path attacker) refused TLS ('N') but \
+                         security_level 3 requires a secured session; refusing to \
+                         continue in cleartext".into()));
+                }
+            }
             b'S' => {
                 c.send(&[&HSV2_SSL_CONNECT.to_be_bytes()[..], &0i32.to_be_bytes()[..]].concat())?;
                 c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref())?;
@@ -652,7 +676,7 @@ impl Connection {
                 b'K' => { c.read_n(8)?; }
                 b'Z' => break,
                 b'E' => {
-                    let e = c.read_n(500).unwrap_or_default();
+                    let e = c.read_up_to(500);
                     return Err(Error(format!("authentication failed: {}",
                         String::from_utf8_lossy(&e).trim_matches('\0').trim())));
                 }

@@ -47,10 +47,14 @@ def _json_schema(oid: int) -> Dict[str, Any]:
     columns can carry NULL, and Singer represents that as a type union)."""
     if oid in _INT:
         return {"type": ["integer", "null"]}
+    if oid == 1700:
+        # NUMERIC travels as a JSON STRING, exactly: floats cannot hold
+        # NUMERIC(38) and the record values below emit the exact text. The
+        # schema previously declared plain "number" while the record emitted
+        # a string for any non-integral value — strict Singer targets
+        # validating records against the schema rejected every such row.
+        return {"type": ["string", "number", "null"]}
     if oid in _NUM:
-        # numbers with a format hint; NUMERIC stays exact by travelling as a
-        # JSON string is avoided — Singer's convention is number + multipleOf,
-        # but for portability we emit "number" and let the target keep text.
         return {"type": ["number", "null"]}
     if oid in _BOOL:
         return {"type": ["boolean", "null"]}
@@ -73,13 +77,17 @@ def _record_value(oid: int, v: Optional[str]) -> Any:
         return None
     if oid in _INT:
         return int(v)
-    if oid in _NUM:
-        # keep exactness for NUMERIC while still being valid JSON number:
-        # emit int/float when it round-trips, else a string the target keeps.
+    if oid == 1700:
+        # exact NUMERIC: integral values as JSON int, everything else as the
+        # exact string — both covered by the ["string","number"] schema.
         try:
-            f = float(v)
-            return int(f) if oid == 1700 and _decimal.Decimal(v) == int(f) else (
-                v if oid == 1700 else f)
+            d = _decimal.Decimal(v)
+            return int(d) if d == d.to_integral_value() else v
+        except _decimal.InvalidOperation:
+            return v
+    if oid in _NUM:
+        try:
+            return float(v)
         except ValueError:
             return v
     if oid in _BOOL:

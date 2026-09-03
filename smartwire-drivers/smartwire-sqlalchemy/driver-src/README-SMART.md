@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.3`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.4`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -114,3 +114,21 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   so the advertised pyodbc entry point could never load there. It now uses
   the package's own `processors` module, the same way the pure-Python
   dialect always has.
+
+## smart.4 (September 2026) — typed results actually work
+
+- **Every typed date/time/float-numeric fetch crashed as shipped** (upstream
+  defect carried through smart.3): processors.py defined str_to_datetime /
+  str_to_date / str_to_time / to_float / to_decimal_processor_factory inside
+  py_fallback() but never exported them — upstream SQLAlchemy's
+  `globals().update(py_fallback())` fallback call was lost when the module
+  was derived — so building the result processor for any DateTime / Date /
+  Time / float-Numeric column raised AttributeError. Now exported; verified
+  by driving the dialect's result_processor path directly.
+- **Fraction digits are now scaled correctly:** "12:00:00.5" parsed as 5 µs
+  instead of 500000 µs (the regex captures digits, not microseconds, and the
+  driver trims trailing zeros). Right-padded to 6 digits before conversion.
+- pyodbc.py carries its Apache-2.0 §4(b) modification header (it was
+  modified in smart.3 — URL scheme + the SQLAlchemy 2.0 processors import —
+  but the header was missed).
+

@@ -219,7 +219,20 @@ defmodule SmartWire do
     send_msg(conn, <<@hsv2_ssl_negotiate::16, level::32>>)
     conn =
       case read_byte(conn) do
-        ?N -> conn
+        ?N ->
+          # The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
+          # to 'N' and strip the TLS the caller demanded. Level 3 = "only
+          # secured session" -- fail closed rather than proceed in the clear.
+          if level >= 3 do
+            raise Error,
+              message:
+                "server (or an on-path attacker) refused TLS ('N') but " <>
+                  "security_level 3 requires a secured session; refusing " <>
+                  "to continue in cleartext"
+          end
+
+          conn
+
         ?S ->
           send_msg(conn, <<@hsv2_ssl_connect::16, 0::32>>)
           upgrade_tls(conn, tls_opts)

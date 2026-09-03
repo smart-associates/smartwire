@@ -200,6 +200,12 @@ final class SmartWire
     {
         $ffi = self::$ffi;
         $n = count($params);
+        // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
+        // Zero parameters means there is nothing to bind — same statement,
+        // same result — so degrade to the plain query path.
+        if ($n === 0) {
+            return $this->query($sql);
+        }
         // Build a C char*[] of the string-rendered params; null stays NULL
         // so smartwire emits SQL NULL. Keep the per-param buffers alive until
         // after the call (owned_strings) — FFI does not copy them.

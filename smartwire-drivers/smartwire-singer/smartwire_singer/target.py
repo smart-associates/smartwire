@@ -22,6 +22,7 @@
 import argparse
 import asyncio
 import json
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -36,6 +37,21 @@ except ImportError:  # dev-checkout convenience
 
 _DEFAULT_BATCH = 1000
 
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,127}$")
+
+
+def _safe_ident(name):
+    """SCHEMA messages arrive from the upstream tap — attacker-influenceable
+    data — and their stream/column names were interpolated raw into
+    CREATE/INSERT, so a hostile name executed arbitrary SQL with the
+    target's credentials (2026-09 security review). Strict allowlist."""
+    if not _IDENT_RE.match(name):
+        raise ValueError(
+            "refusing unsafe identifier %r: stream/column names must match "
+            "[A-Za-z_][A-Za-z0-9_$]* (this is a SQL-injection guard)" % (name,))
+    return name
 
 def _sql_type(prop: Dict[str, Any]) -> str:
     """JSON-Schema property → an NPS column type."""
@@ -96,8 +112,9 @@ class Target:
         # ACTIVATE_VERSION and other message types are ignored by design.
 
     async def _on_schema(self, msg: Dict[str, Any]) -> None:
-        name = msg["stream"]
-        props = msg["schema"].get("properties", {})
+        name = _safe_ident(msg["stream"])
+        props = {_safe_ident(c): t for c, t in
+                 msg["schema"].get("properties", {}).items()}
         st = _Stream(self._qualified(name), props)
         self._streams[name] = st
         cols_ddl = ", ".join(f'"{c}" {st.types[c]}' for c in st.cols)

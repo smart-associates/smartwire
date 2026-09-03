@@ -10,12 +10,12 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.7`
+## Canonical version: `1.17.6+smart.8`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.7-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.8-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -25,10 +25,10 @@ newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
   install it fully offline — the wheel is PRE-BUILT and copied, never
   built inside customer containers. Installed into the smf-base image,
   pinned in every module requirements.txt. **As of this writing pg_smf
-  still vendors `+smart.5` (no Kerberos)** — bump it to `+smart.6` in a
-  separate pg_smf-side change when SMF needs Kerberos-authenticated
-  Netezza connections; this skill/team-skills copy is the `+smart.6`
-  source of truth.
+  still vendors `+smart.5` (no Kerberos, and under the old nzpy name)** —
+  bump it to the current wheel in a separate pg_smf-side change when SMF
+  needs Kerberos-authenticated Netezza connections; this repo's
+  `+smart.7` wheel is the source of truth.
 - Install: `pip install <wheel>` (add `--no-deps` on air-gapped hosts that
   already have scramp + looseversion). Note: the fork relaxes upstream's
   `scramp==1.4.12` pin (requires Python ≥3.10, uninstallable on 3.9) to

@@ -254,6 +254,7 @@ public sealed class WireProtocol : IDisposable
         using var leaf = new X509Certificate2(cert);
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        X509Certificate2? pinned = null;
         if (SslRootCert is not null)
         {
             // CustomRootTrust makes the pinned certificate a trust ANCHOR in its
@@ -264,22 +265,51 @@ public sealed class WireProtocol : IDisposable
             // hunts for an issuer it will never find. This is the .NET
             // equivalent of OpenSSL's X509_V_FLAG_PARTIAL_CHAIN, which the C
             // port needed for exactly the same reason.
+            pinned = LoadPem(SslRootCert);
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            chain.ChainPolicy.CustomTrustStore.Add(LoadPem(SslRootCert));
+            chain.ChainPolicy.CustomTrustStore.Add(pinned);
         }
-        bool ok = chain.Build(leaf);
-        if (!ok)
+        try
         {
-            foreach (var st in chain.ChainStatus)
-            {
-                // A pinned leaf legitimately terminates the chain at itself.
-                if (SslRootCert is not null
-                    && st.Status == X509ChainStatusFlags.UntrustedRoot) continue;
-                if (st.Status != X509ChainStatusFlags.NoError) return false;
-            }
-            ok = true;
+            chain.Build(leaf);
+            return ChainAcceptable(chain, pinned);
         }
-        return ok;
+        finally
+        {
+            pinned?.Dispose();
+        }
+    }
+
+    /// <summary>The pin decision, separated so the offline test suite can drive
+    /// it with generated certificates.
+    ///
+    /// SECURITY: the previous logic skipped UntrustedRoot whenever a pin was
+    /// configured AT ALL. An attacker's self-signed certificate produces
+    /// exactly one status — UntrustedRoot — so ANY self-signed certificate
+    /// passed "ca" (and, with the hostname in its SAN, "full"): a total pin
+    /// bypass, proven with an executable PoC during the 2026-09 security
+    /// review. A root-shaped status is forgivable ONLY when the chain actually
+    /// terminates at the pinned certificate, byte for byte.</summary>
+    internal static bool ChainAcceptable(X509Chain chain, X509Certificate2? pinned)
+    {
+        bool endsAtPin = false;
+        if (pinned is not null && chain.ChainElements.Count > 0)
+        {
+            var terminal = chain.ChainElements[chain.ChainElements.Count - 1].Certificate;
+            endsAtPin = terminal.RawData.AsSpan().SequenceEqual(pinned.RawData);
+        }
+        foreach (var st in chain.ChainStatus)
+        {
+            if (st.Status == X509ChainStatusFlags.NoError) continue;
+            // A pinned certificate legitimately terminates the chain at itself
+            // (a leaf pin has no issuer to walk to; a non-self-signed pinned
+            // leaf reports UntrustedRoot or PartialChain) — but only when the
+            // terminating certificate IS the pin.
+            if (endsAtPin && (st.Status == X509ChainStatusFlags.UntrustedRoot
+                              || st.Status == X509ChainStatusFlags.PartialChain)) continue;
+            return false;
+        }
+        return true;
     }
 
     private static X509Certificate2 LoadPem(string path)
@@ -355,6 +385,15 @@ public sealed class WireProtocol : IDisposable
         // upgrade the stream in place; 'N' = proceed in the clear.
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
+        // The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
+        // 'N' and strip the TLS the caller demanded. Level 3 means "only
+        // secured session" — accepting 'N' under it silently voided that
+        // guarantee (and any SslVerify with it). Fail closed.
+        if (sec == 'N' && securityLevel >= 3)
+            throw new SmartWireException(
+                "server (or an on-path attacker) refused TLS ('N') but "
+              + "securityLevel=3 requires a secured session; refusing to "
+              + "continue in cleartext");
         if (sec == 'S')
         {
             Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));

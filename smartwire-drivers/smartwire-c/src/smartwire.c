@@ -518,12 +518,16 @@ static void dbos_free(nz_dbos *d)
 
 static int dbos_parse(nz_dbos *d, const unsigned char *b, int32_t len)
 {
-    (void)len;
     dbos_free(d);
+    /* The descriptor arrives from the wire: validate before trusting.
+     * 36-byte header + 36 bytes per field must fit in the body, and a
+     * negative/absurd field count would drive the mallocs below. */
+    if (len < 36) return -1;
     d->nulls_allowed = be32(b + 4);
     d->fixed_fields_size = be32(b + 24);
     d->num_fields = be32(b + 32);
     int n = d->num_fields;
+    if (n < 0 || n > 4096 || (int64_t)36 + (int64_t)36 * n > (int64_t)len) return -1;
     d->ftype = malloc(sizeof(int32_t) * n); d->fsize = malloc(sizeof(int32_t) * n);
     d->foffset = malloc(sizeof(int32_t) * n); d->fphys = malloc(sizeof(int32_t) * n);
     d->ffixed = malloc(sizeof(int32_t) * n);
@@ -577,7 +581,8 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
     case T_CHAR: latin9_utf8(b, rec + pos, (size_t)flen); return 0;  /* fixed width */
     case T_VARCHAR:
     case T_VARFIXEDCHAR: {
-        size_t n = (size_t)le16(rec + pos) - 2;  /* length includes itself */
+        uint16_t raw = le16(rec + pos);          /* length includes itself */
+        size_t n = raw >= 2 ? (size_t)raw - 2 : 0; /* wire value < 2 would underflow */
         latin9_utf8(b, rec + pos + 2, n);
         if (d->ftype[i] == T_VARFIXEDCHAR)       /* CHAR stored varying: pad */
             for (size_t k = n; k < (size_t)flen; k++) buf_putc(b, ' ');
@@ -585,7 +590,8 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
     }
     case T_NCHAR:
     case T_NVARCHAR: case T_JSON: case T_JSONB: case T_JSONPATH: {
-        size_t n = (size_t)le16(rec + pos) - 2;  /* UTF-8 on the wire */
+        uint16_t rawn = le16(rec + pos);         /* UTF-8 on the wire */
+        size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
         buf_put(b, rec + pos + 2, n);
         if (d->ftype[i] == T_NCHAR) {            /* pad in CHARS (size=bytes, 4/char) */
             /* count code points already present */
@@ -597,7 +603,8 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         return 0;
     }
     case T_BINARY: case T_VARBINARY: case T_GEOMETRY: {
-        size_t n = (size_t)le16(rec + pos) - 2;  /* raw bytes, unmodified */
+        uint16_t rawb = le16(rec + pos);         /* raw bytes, unmodified */
+        size_t n = rawb >= 2 ? (size_t)rawb - 2 : 0;
         return buf_put(b, rec + pos + 2, n);
     }
     case T_DATE: {
@@ -659,6 +666,9 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         /* render decimal with scale */
         int neg = acc < 0;
         unsigned __int128 a = neg ? (unsigned __int128)(-acc) : (unsigned __int128)acc;
+        /* scale comes from the wire descriptor: NUMERIC scale is at most 38
+         * on NPS, and a corrupt value up to 255 would overflow digits[]. */
+        if (scale < 0 || scale > 38) return buf_puts(b, "?");
         char digits[64]; int nd = 0;
         do { digits[nd++] = (char)('0' + (int)(a % 10)); a /= 10; } while (a);
         while (nd <= scale) digits[nd++] = '0';          /* 0.xxx padding */
@@ -817,6 +827,11 @@ static FILE *ext_unload_init(smartwire_conn *c)
     if (read_n(c, skip, 26)) return NULL;               /* 10 preamble + 16 reserved */
     int32_t fn_len;
     if (read_i32(c, &fn_len)) return NULL;
+    /* Wire-supplied length: a negative or absurd value would otherwise be
+     * cast to size_t and drive an unbounded read_n() past a tiny malloc --
+     * heap corruption on a hostile/corrupt server, which GH #5 treats as a
+     * real scenario precisely because TLS verification defaults off. */
+    if (fn_len < 0 || fn_len > 65536) { nz_set_err(c, "external table: bad path length %d", fn_len); return NULL; }
     char *path = malloc((size_t)fn_len + 1);
     if (!path || read_n(c, path, (size_t)fn_len)) { free(path); return NULL; }
     path[fn_len] = 0;                                   /* NUL may be counted in len */
@@ -850,6 +865,7 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
         if (status == EXTAB_DATA) {
             int32_t n;
             if (read_i32(c, &n)) { fclose(f); return -1; }
+            if (n < 0) { fclose(f); nz_set_err(c, "external table: bad block length %d", n); return -1; }
             unsigned char *blk = malloc((size_t)n);
             if (!blk || read_n(c, blk, (size_t)n)) { free(blk); fclose(f); return -1; }
             fwrite(blk, 1, (size_t)n, f);
@@ -858,14 +874,28 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
             fclose(f);
             return 0;
         } else if (status == EXTAB_ERROR) {
+            /* Read the full length even when it exceeds the buffers: the old
+             * `if (n < sizeof emsg)` skipped the READ too, leaving the
+             * payload on the socket -- and this connection is documented
+             * reusable after errors, so the next statement then parsed the
+             * leftover error text as frame bytes. Long messages are
+             * truncated for display but always drained from the wire. */
             unsigned char l2[2]; char emsg[256] = "", eobj[256] = "";
             if (!read_n(c, l2, 2)) {
                 uint16_t n = (uint16_t)((l2[0] << 8) | l2[1]);
-                if (n < sizeof emsg) { read_n(c, emsg, n); emsg[n] = 0; }
+                uint16_t keep = n < sizeof emsg ? n : (uint16_t)(sizeof emsg - 1);
+                if (read_n(c, emsg, keep) == 0) {
+                    emsg[keep] = 0;
+                    for (uint16_t skip = keep; skip < n; skip++) read_byte(c);
+                }
             }
             if (!read_n(c, l2, 2)) {
                 uint16_t n = (uint16_t)((l2[0] << 8) | l2[1]);
-                if (n < sizeof eobj) { read_n(c, eobj, n); eobj[n] = 0; }
+                uint16_t keep = n < sizeof eobj ? n : (uint16_t)(sizeof eobj - 1);
+                if (read_n(c, eobj, keep) == 0) {
+                    eobj[keep] = 0;
+                    for (uint16_t skip = keep; skip < n; skip++) read_byte(c);
+                }
             }
             fclose(f);
             nz_set_err(c, "external table unload failed: %s (%s)", emsg, eobj);
@@ -913,7 +943,11 @@ static int ext_load_file(smartwire_conn *c)
         return -1;
     }
     free(name.p);
+    /* block size comes from the wire; a negative or absurd value would be
+     * cast to size_t below (and the old code never checked the malloc). */
+    if (block <= 0 || block > (1 << 24)) { fclose(f); nz_set_err(c, "load: bad block size %d", block); return -1; }
     unsigned char *buf = malloc((size_t)block);
+    if (!buf) { fclose(f); nz_set_err(c, "out of memory"); return -1; }
     for (;;) {
         size_t got = fread(buf, 1, (size_t)block, f);
         if (got > 0) {
@@ -935,6 +969,7 @@ static int ext_receive_log(smartwire_conn *c)
 {
     int32_t dl;
     if (read_i32(c, &dl)) return -1;
+    if (dl < 0 || dl > 65536) { nz_set_err(c, "external table: bad log-dir length %d", dl); return -1; }
     char *dir = malloc((size_t)dl + 1);
     if (!dir || read_n(c, dir, (size_t)dl)) { free(dir); return -1; }
     dir[dl] = 0;
@@ -1068,8 +1103,21 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
                 if (!present) continue;                 /* stays NULL = SQL NULL */
                 int32_t incl = be32(p);
                 p += 4;
+                /* Wire-supplied length: incl < 4 underflowed the size_t
+                 * arithmetic below, and an oversized value read past the
+                 * message body -- hostile-server heap corruption. */
+                if (incl < 4 || p + (incl - 4) > body + len) {
+                    for (int k = 0; k < i; k++) free(row[k]);
+                    free(row); free(body);
+                    nz_set_err(c, "row value length %d out of range", incl);
+                    goto fail;
+                }
                 /* on our UTF-8 session every 'D'-format value is UTF-8 */
                 row[i] = malloc((size_t)incl - 3);
+                if (!row[i]) {
+                    for (int k = 0; k < i; k++) free(row[k]);
+                    free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                }
                 memcpy(row[i], p, (size_t)incl - 4);
                 row[i][incl - 4] = 0;
                 p += incl - 4;
@@ -1965,7 +2013,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             }
         }
 #endif
-    } else if (sec != 'N') {
+    } else if (sec == 'N') {
+        /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
+         * on-path attacker can flip 'S' to 'N' and strip the encryption the
+         * caller demanded. security_level 3 means "only secured session":
+         * accepting 'N' under it silently voided the one guarantee the
+         * option makes (and any ssl_verify with it). Fail closed. */
+        if (security_level >= 3)
+            FAIL("server (or an on-path attacker) refused TLS ('N') but "
+                 "security_level 3 requires a secured session; refusing to "
+                 "continue in cleartext");
+    } else {
         FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
     }
 

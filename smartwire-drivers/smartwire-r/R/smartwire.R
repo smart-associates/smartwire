@@ -102,7 +102,11 @@ sw_connect <- function(host, database, user, password,
   .sw_send(con, c(.pack_i16(.SW$HSV2_DB), charToRaw(database), as.raw(0)))
   .sw_expect_n(con, "send_database")
 
-  # 3. secure session (we only ever request an unsecured one — see above)
+  # 3. secure session (we only ever request an unsecured one — see above).
+  # Base R has no TLS at all, so a caller demanding a secured session (2/3)
+  # must be refused up front rather than silently connected in cleartext.
+  if (security_level >= 2)
+    stop("security_level >= 2 requests TLS, which this base-R driver honestly does not implement; use a TLS-capable driver")
   .sw_send(con, c(.pack_i16(.SW$HSV2_SSL_NEGOTIATE), .pack_i32(security_level)))
   sec <- .sw_byte(con)
   if (sec != 0x4E)                                           # 'N'
@@ -649,13 +653,16 @@ sw_query_params <- function(con, sql, params) {
         .latin9(rec[(pos + 1):(pos + flen)])         # fixed width, LATIN9
       } else if (t %in% c(.SW$T_VARCHAR, .SW$T_VARFIXEDCHAR)) {
         len <- .le16(rec, pos) - 2L                  # length includes itself
-        s <- .latin9(rec[(pos + 3):(pos + 2 + len)])
+        # len == 0 must yield "": R's a:b range DESCENDS when b < a, so the
+        # old slice returned two stray bytes (the next field's length) and
+        # every empty VARCHAR decoded as garbage.
+        s <- if (len > 0L) .latin9(rec[(pos + 3):(pos + 2 + len)]) else ""
         if (t == .SW$T_VARFIXEDCHAR) s <- formatC(s, width = -flen, flag = "-")
         s
       } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
                           .SW$T_JSONB, .SW$T_JSONPATH)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
-        s <- .r_utf8(rec[(pos + 3):(pos + 2 + len)])
+        s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
         if (t == .SW$T_NCHAR) {                      # pad in CHARS (size=bytes, 4/char)
           want <- flen %/% 4L
           while (nchar(s) < want) s <- paste0(s, " ")
@@ -663,7 +670,7 @@ sw_query_params <- function(con, sql, params) {
         s
       } else if (t %in% c(.SW$T_BINARY, .SW$T_VARBINARY, .SW$T_GEOMETRY)) {
         len <- .le16(rec, pos) - 2L
-        rawToChar(rec[(pos + 3):(pos + 2 + len)])    # raw bytes, unmodified
+        if (len > 0L) rawToChar(rec[(pos + 3):(pos + 2 + len)]) else ""  # raw bytes, unmodified
       } else if (t == .SW$T_DATE) {                  # int32 days since 2000-01-01
         ymd <- .j2date(.le32(rec, pos) + .date2j(2000, 1, 1))
         sprintf("%04d-%02d-%02d", ymd[1], ymd[2], ymd[3])
@@ -708,7 +715,7 @@ sw_query_params <- function(con, sql, params) {
         .fmt_decimal(s, scale, neg)
       } else {                                        # unknown: varying text
         len <- max(.le16(rec, pos) - 2L, 0L)
-        .r_utf8(rec[(pos + 3):(pos + 2 + len)])
+        if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
       }
   }
   row

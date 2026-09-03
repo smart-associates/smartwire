@@ -501,8 +501,8 @@ nchar=2522  nvarchar=2530  abstime=702  bool=16  bytea=17
   opt-in and, if file-based, PID-suffixed (multi-process safety).
 
 ## Reference implementations (ours, for cross-checking)
-- Python: `../smartwire-python/` (nzpy 1.17.6+smart.6)
-- Go: `../smartwire-go/driver-src/` (nzgo 12.0.12+smart.4)
+- Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.8)
+- Go: `../smartwire-go/driver-src/` (nzgo 12.0.12+smart.5)
 - SQLAlchemy dialect: `../smartwire-sqlalchemy/`
 Lab appliances: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>
 (NPS 11.2.1.10), Striper <appliance-ip> (NPS 7.2.1.11-P4); DB creds

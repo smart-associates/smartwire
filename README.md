@@ -22,10 +22,20 @@ the full inventory is in [`NOTICE`](NOTICE).
 
 ## Security
 
-Every driver supports optional TLS certificate verification (`ssl_verify` /
-`sslVerify` = `none` | `ca` | `full`), client-side literal NUL-byte rejection,
-and external-table local-path containment. Kerberos (GSSAPI) authentication is
-supported where the language allows it. See each driver's README.
+Client-side literal NUL-byte rejection and injection-safe parameter escaping
+are implemented in **every** driver (re-audited 2026-09, including the two
+IBM-derived forks). Optional TLS certificate verification (`ssl_verify` /
+`sslVerify` = `none` | `ca` | `full`) and external-table local-path
+containment are implemented in **most but not all** drivers — the per-driver
+capability matrix in
+[`smartwire-drivers/README.md`](smartwire-drivers/README.md) is the audited
+source of truth; notably the nzpy-derived `smartwire-python` (and therefore
+`smartwire-sqlalchemy`), PHP, and Elixir do not yet have containment, and see
+the matrix for which drivers verify certificates. When a driver is asked for
+`security_level=3` ("only secured"), every driver now fails closed if the
+server — or an on-path attacker — answers that TLS is unavailable. Kerberos
+(GSSAPI) authentication is supported where the language allows it. See each
+driver's README.
 
 **On TLS:** appliances ship an expired factory certificate, so verification is
 **opt-in and off by default** — a broken default must never stop you connecting.

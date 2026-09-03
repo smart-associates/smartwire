@@ -906,6 +906,15 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # upgrade the transport in place); 'N' = proceed in the clear.
     await c._send(struct.pack(">hi", _HSV2_SSL_NEGOTIATE, security_level))
     sec = await c._read_byte()
+    # The answer byte arrives in CLEARTEXT, before any TLS exists: an on-path
+    # attacker can flip 'S' to 'N' and strip the encryption the caller
+    # demanded. Level 3 means "only secured session" -- accepting 'N' under
+    # it silently voided that guarantee (and any ssl_verify with it).
+    if sec == ord("N") and security_level >= 3:
+        raise SmartWireError(
+            "server (or an on-path attacker) refused TLS ('N') but "
+            "security_level=3 requires a secured session; refusing to "
+            "continue in cleartext")
     if sec == ord("S"):
         await c._send(struct.pack(">hi", _HSV2_SSL_CONNECT, 0))
         ctx = _build_ssl_context(ssl_verify, ssl_root_cert)

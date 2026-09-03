@@ -335,6 +335,16 @@ def main(argv):
         sys.stderr.write("usage: merge-krb5.py <target> <realm> <domain_lower> <tmp_path> [--check]\n")
         return 1
     target, realm, domain_lower, tmp_path = argv
+    # The realm/domain reach this script from DNS/DHCP-derived discovery and
+    # from a user-supplied --realm flag, and are written into a root-owned
+    # krb5.conf. A newline (or an ini-special character) in either would
+    # inject arbitrary configuration directives. Enforce hostname shape.
+    import re as _re
+    for label, value in (("realm", realm), ("domain", domain_lower)):
+        if not _re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$", value):
+            sys.stderr.write("merge-krb5.py: refusing %s %r: must be a plain "
+                             "DNS-style name (injection guard)\n" % (label, value))
+            return 2
 
     if check_only and not os.path.exists(target):
         # --check against a machine with no config file yet is a legitimate,

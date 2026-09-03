@@ -1,0 +1,5 @@
+// The offline TLS-pin regression test drives the internal chain-acceptance
+// decision directly with generated certificates (tests/TlsPinTest).
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("TlsPinTest")]

@@ -200,7 +200,11 @@ check_dns_srv() {
 # below calls each try_* function via command substitution to capture its
 # printed realm, and a subshell's variable assignments never escape back to
 # the parent -- a plain variable would silently lose every log_source call.
-DISCOVERY_LOG_FILE="${TMPDIR:-/tmp}/smartwire-krb5-discovery.$$.log"
+# mktemp, not a predictable $$-suffixed name: this script runs as root from
+# the package postinstall, and a PID-sprayed symlink at a guessable path
+# would let an unprivileged local user redirect root's write (no
+# protected_symlinks on macOS at all).
+DISCOVERY_LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/smartwire-krb5-discovery.XXXXXX")"
 : > "$DISCOVERY_LOG_FILE"
 log_source() {
   # $1 = source name, $2 = outcome description

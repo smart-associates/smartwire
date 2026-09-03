@@ -54,7 +54,10 @@ public final class WireConnection {
     static byte[] str(String s){ byte[] b=s.getBytes(StandardCharsets.UTF_8); byte[] r=new byte[b.length+1]; System.arraycopy(b,0,r,0,b.length); return r; }
     static byte[] cat(byte[]... parts){ int n=0; for(byte[] p:parts)n+=p.length; byte[] r=new byte[n]; int i=0; for(byte[] p:parts){System.arraycopy(p,0,r,i,p.length); i+=p.length;} return r; }
     int readByte() throws IOException { int b=in.read(); if(b<0) throw new EOFException("closed"); return b; }
-    byte[] readN(int n) throws IOException { byte[] b=new byte[n]; int off=0; while(off<n){int r=in.read(b,off,n-off); if(r<0) throw new EOFException(); off+=r;} return b; }
+    byte[] readN(int n) throws IOException { if(n<0) throw new IOException("negative wire length "+n); byte[] b=new byte[n]; int off=0; while(off<n){int r=in.read(b,off,n-off); if(r<0) throw new EOFException(); off+=r;} return b; }
+    /** Auth tokens are small; a hostile server must not drive a 2 GB
+     *  allocation from a length word (the C/Rust/Python ports cap at 1 MB). */
+    byte[] readAuthToken() throws IOException { int n=readI32(); if(n<0||n>(1<<20)) throw new IOException("auth token length "+n+" out of range"); return readN(n); }
     int readI32() throws IOException { byte[] b=readN(4); return ((b[0]&0xFF)<<24)|((b[1]&0xFF)<<16)|((b[2]&0xFF)<<8)|(b[3]&0xFF); }
 
     /**
@@ -265,11 +268,18 @@ public final class WireConnection {
 
         writeLenPrefixed(str("KRB5_SENDAUTH_V1.0"));
         writeLenPrefixed(str("netezza"));
+        out.flush();
+        // ONE ack byte arrives after the two strings, BEFORE the AP-REQ may
+        // be sent -- PROTOCOL.md's 2026-07-28 correction, verified live by
+        // the C driver: a client that skips it is one byte out of phase and
+        // then blocks forever on the AP-REP read.
+        int krbAck=readByte();
+        if(krbAck!=0) throw new IOException("KRB5 sendauth: strings refused (ack byte "+krbAck+")");
         writeLenPrefixed(apReq.apReq);
         out.flush();
 
         readI32();                         // status word ahead of the AP-REP (observed 0 on success)
-        byte[] apRep=readN(readI32());
+        byte[] apRep=readAuthToken();
         try {
             KerberosAuth.verifyApRep(apReq, apRep);
         } catch (org.ietf.jgss.GSSException e) {
@@ -328,7 +338,7 @@ public final class WireConnection {
             if(code==AUTH_REQ_OK) return;         // let the caller's normal post-auth loop pick up from here
             if(code!=AUTH_REQ_GSS_CONTINUE)
                 throw new IOException("GSS auth: unexpected code "+code+" (expected GSS_CONTINUE=8 or OK=0)");
-            byte[] serverToken=readN(readI32());
+            byte[] serverToken=readAuthToken();
             byte[] next=KerberosAuth.continueGssApi(r, serverToken);
             if(next!=null && next.length>0) send(next);
         }
@@ -384,7 +394,17 @@ public final class WireConnection {
         // same socket. 'N' proceeds in the clear.
         send(cat(i16(HSV2_SSL_NEGOTIATE), i32(securityLevel)));
         int s=readByte();
-        if(s=='N'){ /* unsecured session */ }
+        if(s=='N'){
+            // The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
+            // to 'N' and strip the TLS the caller demanded. Level 3 means
+            // "only secured session" -- accepting 'N' under it silently
+            // voided that guarantee (and any sslVerify with it). Fail closed.
+            if(securityLevel>=3) throw new IOException(
+                "server (or an on-path attacker) refused TLS ('N') but "
+                +"securityLevel=3 requires a secured session; refusing to "
+                +"continue in cleartext");
+            /* unsecured session */
+        }
         else if(s=='S'){
             send(cat(i16(HSV2_SSL_CONNECT), i32(0)));
             upgradeToTls();
@@ -716,6 +736,8 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                if(extRefused!=null){ String m=extRefused; extRefused=null;
+                    throw new IOException(m); }
                 return res;
             }
             case 'I':                  // EmptyQueryResponse: no length field
@@ -854,9 +876,21 @@ public final class WireConnection {
         int fnLen=readI32();
         String fname=new String(readN(fnLen),StandardCharsets.UTF_8).trim();
         int nul=fname.indexOf('\0'); if(nul>=0) fname=fname.substring(0,nul); // strip NUL terminator if counted
-        java.io.RandomAccessFile f=new java.io.RandomAccessFile(fname,"rw");
-        f.seek(f.length());              // append semantics, matching the reference drivers
-        out.write(new byte[]{0,0,0,0});  // ack: file is open, start sending
+        // GH #5: the unload path WRITES the server-named file — the most
+        // dangerous direction — and was the one external-table path this
+        // check did not cover. A refusal (or open failure) is RECORDED, not
+        // thrown: the server is already mid-conversation, so we ack, drain
+        // the data blocks to nowhere, and fail the statement at 'Z' — the
+        // same record-and-continue discipline as the C/Go/Rust/.NET ports.
+        java.io.RandomAccessFile f=null;
+        try {
+            java.io.File checked=checkedExtTabFile(new java.io.File(fname));
+            f=new java.io.RandomAccessFile(checked,"rw");
+            f.seek(f.length());          // append semantics, matching the reference drivers
+        } catch (IOException refuse) {
+            if(extRefused==null) extRefused=refuse.getMessage();
+        }
+        out.write(new byte[]{0,0,0,0});  // ack: start sending (blocks are drained if refused)
         out.flush();
         return f;
     }
@@ -867,14 +901,14 @@ public final class WireConnection {
      * strings (message + object) which we surface verbatim to the operator.
      */
     private void extUnloadData(java.io.RandomAccessFile f) throws IOException {
-        if(f==null) throw new IOException("external table: data before unload init ('U' before 'u')");
+        if(f==null && extRefused==null) throw new IOException("external table: data before unload init ('U' before 'u')");
         readN(4);                        // leading pad, per reference implementation
         try {
             while(true){
                 int status=readI32();
                 if(status==EXTAB_SOCK_DATA){
                     byte[] block=readN(readI32());
-                    f.write(block);
+                    if(f!=null) f.write(block);   // refused: drain to nowhere, fail at 'Z' 
                 } else if(status==EXTAB_SOCK_DONE){
                     return;
                 } else if(status==EXTAB_SOCK_ERROR){
@@ -909,6 +943,12 @@ public final class WireConnection {
      *  localDataDir. Uses canonical paths so "..", symlinks and absolute-path
      *  escapes are all collapsed BEFORE the comparison -- a prefix test on the
      *  raw string would pass "/allowed/../etc/passwd" and be worthless. */
+    /** First containment refusal recorded mid-statement; surfaced at 'Z'
+     *  (throwing where it happens would leave the connection mid-protocol
+     *  and desync every later statement — same discipline as the other
+     *  ports' ext_refuse). */
+    private String extRefused;
+
     private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
         if (localDataDir == null) {
             return candidate;
@@ -945,18 +985,26 @@ public final class WireConnection {
         out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
         readN(4);                        // format (unused)
         int blockSize=readI32();
-        java.io.File file=checkedExtTabFile(new java.io.File(fn.toString()));
-        try(java.io.FileInputStream in2=new java.io.FileInputStream(file)){
-            byte[] buf=new byte[blockSize];
-            int read;
-            while((read=readFully(in2,buf))>0){
-                // frame: int32 status DATA + int32 length + payload
-                byte[] hdr=new byte[8];
-                hdr[3]=EXTAB_SOCK_DATA;
-                hdr[4]=(byte)(read>>>24); hdr[5]=(byte)(read>>>16); hdr[6]=(byte)(read>>>8); hdr[7]=(byte)read;
-                out.write(hdr); out.write(buf,0,read);
-                if(read<blockSize) break;   // short read = EOF
+        // Refusal (GH #5) or an unopenable file must not throw here: the
+        // version exchange has happened and the server is waiting for data
+        // blocks, so an early exit desyncs the connection for every later
+        // statement. Record, send an immediate DONE, fail at 'Z'.
+        try {
+            java.io.File file=checkedExtTabFile(new java.io.File(fn.toString()));
+            try(java.io.FileInputStream in2=new java.io.FileInputStream(file)){
+                byte[] buf=new byte[blockSize];
+                int read;
+                while((read=readFully(in2,buf))>0){
+                    // frame: int32 status DATA + int32 length + payload
+                    byte[] hdr=new byte[8];
+                    hdr[3]=EXTAB_SOCK_DATA;
+                    hdr[4]=(byte)(read>>>24); hdr[5]=(byte)(read>>>16); hdr[6]=(byte)(read>>>8); hdr[7]=(byte)read;
+                    out.write(hdr); out.write(buf,0,read);
+                    if(read<blockSize) break;   // short read = EOF
+                }
             }
+        } catch (IOException refuse) {
+            if(extRefused==null) extRefused=refuse.getMessage();
         }
         out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
         out.flush();
@@ -992,12 +1040,21 @@ public final class WireConnection {
         int b; while((b=readByte())!=0) fn.append((char)b);
         int logType=readI32();
         String suffix = logType==1 ? ".nzlog" : logType==2 ? ".nzbad" : logType==3 ? ".nzstats" : ".log";
-        java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-        try(java.io.FileOutputStream fo=new java.io.FileOutputStream(f,true)){
+        // Refusal must not throw mid-stream (see extLoadFile): record it,
+        // drain the blocks to nowhere, fail at 'Z'.
+        java.io.FileOutputStream sink=null;
+        try {
+            java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
+            sink=new java.io.FileOutputStream(f,true);
+        } catch (IOException refuse) {
+            if(extRefused==null) extRefused=refuse.getMessage();
+        }
+        try(java.io.FileOutputStream fo=sink){
             while(true){
                 int n=readI32();
                 if(n==0) break;          // zero length = end of file stream
-                fo.write(readN(n));
+                byte[] blk=readN(n);
+                if(fo!=null) fo.write(blk);
             }
         }
     }

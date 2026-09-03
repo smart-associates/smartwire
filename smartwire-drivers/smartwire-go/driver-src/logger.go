@@ -22,6 +22,7 @@ type NZLogger struct {
 	LogLevel          string
 	LogPath           string
 	AdditionalLogFile string
+	logFh             *os.File // current log file; closed on re-Initialize
 }
 
 var elog *NZLogger = &NZLogger{}
@@ -56,27 +57,41 @@ func (elog *NZLogger) Initialize(logLevel, logPath, additionalLogFile string) (e
 	if elog.LogLevel != "" {
 		elog.LogLevel = strings.ToUpper(elog.LogLevel)
 	} else {
-		/* Set loglevel here, invalid loglevel will discard all log messages */
-		elog.LogLevel = "INFO" //This is default log level
+		// Default OFF, not INFO: logging is opt-in. INFO logs every SQL
+		// statement, and with no logPath the file lands in the process CWD
+		// -- upstream's default silently wrote query logs onto every
+		// consumer's disk (and leaked an fd per pooled connection, see
+		// below). Set logLevel explicitly to enable logging.
+		elog.LogLevel = "OFF"
 	}
 
-	/* If Loglevel is OFF or anything other than DEBUG INFO OR FATAL then no log file would be created */
-	if elog.LogLevel == "OFF" && elog.LogLevel != "DEBUG" && elog.LogLevel != "INFO" && elog.LogLevel != "FATAL" {
+	// Anything that is not DEBUG/INFO/FATAL creates no log file at all. (The
+	// old condition was `== "OFF" && != DEBUG && ...`, a tautology that only
+	// matched the literal "OFF" and opened a banner-only file for any typo.)
+	if elog.LogLevel != "DEBUG" && elog.LogLevel != "INFO" && elog.LogLevel != "FATAL" {
 		Init() //It will initialize and discard all stream output. Log file won't be created
 		return
 	}
 
 	if elog.LogPath != "" {
-		fname = elog.LogPath + fmt.Sprintf("nzgolang_nz%d.log", os.Getpid())
+		fname = elog.LogPath + fmt.Sprintf("smartwire_go_%d.log", os.Getpid())
 	} else {
-		fname = fmt.Sprintf("nzgolang_nz%d.log", os.Getpid())
+		fname = fmt.Sprintf("smartwire_go_%d.log", os.Getpid())
 	}
 
+	// database/sql opens a new driver connection per pool slot and each one
+	// runs Initialize; without closing the previous handle every pooled
+	// connection leaked a log fd for the life of the process.
+	if elog.logFh != nil {
+		elog.logFh.Close()
+		elog.logFh = nil
+	}
 	/* Open file with permissions USER:read and write; GROUP&OTHERS:read */
 	fh, err := os.OpenFile(fname, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
 	if err != nil {
 		return err
 	}
+	elog.logFh = fh
 	var additionalFh *os.File
 	if elog.AdditionalLogFile != "" {
 		if strings.ToUpper(elog.AdditionalLogFile) == "STDOUT" {

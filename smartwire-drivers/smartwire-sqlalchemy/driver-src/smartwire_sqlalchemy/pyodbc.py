@@ -1,3 +1,8 @@
+# Modified by Smart Associates (2026) from IBM/nzalchemy — see README-SMART.md
+# for the list of changes (URL scheme rename; the processors import fixed to
+# load on SQLAlchemy 2.0). Original work Copyright (c) IBM; licensed under the
+# Apache License 2.0 (see LICENSE).
+#
 # smartwire_sqlalchemy/pyodbc.py
 # Copyright (C) 2005-2012 the SQLAlchemy authors and contributors <see AUTHORS file>
 #
