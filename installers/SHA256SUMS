@@ -14,5 +14,5 @@ dff0beaf36aa8d8f8547dda96c4b9ab3a4ed5c8e581e66c279c04c2ce49f3c8a  redhat_fedora-
 a2c25423cf46c4dfb472b835ab5edf62cacafb187eb3fd1458c3945babea4f76  ubuntu_debian-smartwire-php-0.1.0.deb
 892a0606f13915b41903bc27b2f79d172fd1caac6558b393019985ce197d827d  ubuntu_debian-smartwire-rust-0.1.0.deb
 544b3f708c78737ae7aabbf34e5c9ad911da386632e715bfd15ec9e8f766fb17  windows-smartwire-dotnet-0.1.0.msi
-ac47d1adac3f24f5b289553acbbf9c9844ba4a01a8b99a9b09187eab4da79ba1  windows-smartwire-jdbc-0.1.0.msi
-60e025c37263a025d98b6b4de1f7b24a4975d7427dbf9e567bcf8931397048e4  windows-smartwire-rust-0.1.0.msi
+d914dbb8cbf2c980931a5e5b31ff0957a27020a59b3ac51d55d36e7aa9476fb0  windows-smartwire-jdbc-0.1.0.msi
+dd9070daa6dd5c0193f7a0afc294eef1542685ea867d2f217b114a89061d9747  windows-smartwire-rust-0.1.0.msi
