@@ -12,18 +12,17 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-09-03, build 8):** the Linux `.rpm`/`.deb` and the
-> macOS `.pkg` for **smartwire (C), smartwire-php and smartwire-rust** are
-> current — rebuilt through the documented pipeline with the September
-> review fixes in their payloads (all payload-hash-verified;
-> `verify_artifact.py` now verifies `.pkg` on a Mac host rather than
-> skipping). Still predating the review, because this repo has no Windows
-> host and no Mac with a JVM/.NET SDK reachable for the build:
-> **`windows-smartwire-dotnet-0.1.0.msi` — do not ship, it contains the
-> certificate-pinning bypass fixed in the review**; `windows-smartwire-*.msi`
-> and `macos-smartwire-{jdbc,dotnet}-0.1.0.pkg` (stale jar / pre-review .NET
-> and JDBC payloads). Rebuild those on a Windows host and on a Mac with
-> Temurin + the .NET 8 SDK installed, `SMARTWIRE_BUILD_NUMBER` ≥ 9.
+> **Rebuild status (2026-09-03):** current, with the September review fixes
+> in their payloads — Linux `.rpm`/`.deb` (build 8), macOS `.pkg` for
+> smartwire (C) / php / rust (build 8), and **`windows-smartwire-dotnet-0.1.0.msi`
+> (build 9)** — the last rebuilt on the Windows host, its payload confirmed
+> byte-identical to a fresh build of the fixed source (the certificate-pinning
+> bypass is gone). Still predating the review, because they need a toolchain
+> not yet on a reachable build host: `windows-smartwire-{jdbc,rust}-0.1.0.msi`
+> (need Maven / a windows-gnu Rust target on the Windows box) and
+> `macos-smartwire-{jdbc,dotnet}-0.1.0.pkg` (need a JVM / .NET SDK on the Mac,
+> which has no internet). Rebuild those with `SMARTWIRE_BUILD_NUMBER` past the
+> current build once the toolchain is present.
 
 ## Which package do I want?
 
