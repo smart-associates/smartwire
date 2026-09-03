@@ -12,17 +12,16 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-09-03):** current, with the September review fixes
-> in their payloads — Linux `.rpm`/`.deb` (build 8), macOS `.pkg` for
-> smartwire (C) / php / rust (build 8), and **`windows-smartwire-dotnet-0.1.0.msi`
-> (build 9)** — the last rebuilt on the Windows host, its payload confirmed
-> byte-identical to a fresh build of the fixed source (the certificate-pinning
-> bypass is gone). Still predating the review, because they need a toolchain
-> not yet on a reachable build host: `windows-smartwire-{jdbc,rust}-0.1.0.msi`
-> (need Maven / a windows-gnu Rust target on the Windows box) and
-> `macos-smartwire-{jdbc,dotnet}-0.1.0.pkg` (need a JVM / .NET SDK on the Mac,
-> which has no internet). Rebuild those with `SMARTWIRE_BUILD_NUMBER` past the
-> current build once the toolchain is present.
+> **Rebuild status (2026-09-03):** all five macOS `.pkg`, all ten Linux
+> `.rpm`/`.deb`, and the Windows `.NET` MSI are current, with the September
+> review fixes verified inside their payloads (`verify_artifact.py` confirms
+> each; the .NET pkg dll carries the pin fix, the JDBC jar the fail-closed
+> TLS). The macOS jdbc/dotnet pkgs were built on the Mac with a user-local
+> Temurin 17 + .NET 8 SDK + Maven. Still stale: **`windows-smartwire-jdbc`
+> and `windows-smartwire-rust` `.msi`** — the Windows host is having Maven
+> and a windows-gnu Rust target installed; rebuild those two with the next
+> `SMARTWIRE_BUILD_NUMBER` once the toolchain is ready. (The Windows .NET
+> MSI, the one that carried the cert-pin bypass, is already rebuilt.)
 
 ## Which package do I want?
 
