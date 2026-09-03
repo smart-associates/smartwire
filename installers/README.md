@@ -12,16 +12,16 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-09-03):** all five macOS `.pkg`, all ten Linux
-> `.rpm`/`.deb`, and the Windows `.NET` MSI are current, with the September
-> review fixes verified inside their payloads (`verify_artifact.py` confirms
-> each; the .NET pkg dll carries the pin fix, the JDBC jar the fail-closed
-> TLS). The macOS jdbc/dotnet pkgs were built on the Mac with a user-local
-> Temurin 17 + .NET 8 SDK + Maven. Still stale: **`windows-smartwire-jdbc`
-> and `windows-smartwire-rust` `.msi`** — the Windows host is having Maven
-> and a windows-gnu Rust target installed; rebuild those two with the next
-> `SMARTWIRE_BUILD_NUMBER` once the toolchain is ready. (The Windows .NET
-> MSI, the one that carried the cert-pin bypass, is already rebuilt.)
+> **Rebuild status (2026-09-03): all 18 installers are current.** Every
+> `.rpm`, `.deb`, `.msi` and `.pkg` was rebuilt with the September
+> technical/security review fixes and payload-verified (`verify_artifact.py`,
+> which now covers `.pkg` too). The Windows MSIs were assembled with WiX 5 on
+> the Windows host from payloads cross-built on Linux (the Rust
+> `smartwire_rs.dll` via the windows-gnu target, the JDBC jar and SSO-helper
+> exe via mingw); the macOS `.pkg` on the Mac (user-local Temurin 17 + .NET 8
+> SDK + Maven). The certificate-pin fix rides in the .NET MSI and pkg, the
+> fail-closed TLS and containment fixes in the JDBC jar, the Rust TLS-legacy
+> fix in `smartwire_rs.dll`. Nothing is stale.
 
 ## Which package do I want?
 
