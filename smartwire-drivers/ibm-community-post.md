@@ -21,7 +21,7 @@ We are Smart Associates, a consultancy that has worked on IBM Netezza for two de
 - Packaging: the scramp==1.4.12 pin requires Python 3.10 or later, so on Python 3.9 pip silently backtracks to a years-old nzpy release. Relaxed to scramp>=1.4.5.
 - getpass.getuser() crashes at import in containers running under an arbitrary UID with no passwd entry (common on OpenShift), and an abstime handling fix.
 
-**nzgo** (github.com/abhishekjog/nzgo):
+**nzgo** (github.com/IBM/nzgo):
 
 - Parameter substitution had no escaping at all: O'Brien broke the SQL, and a crafted value could break out of its string literal, a textbook injection vector. nil, bool and timestamp parameters errored with "unknown type of parameter". All fixed.
 - Parameterised queries failed on NPS 7.x for the same prepare/describe reason as nzpy; fixed with a cached server-version probe.

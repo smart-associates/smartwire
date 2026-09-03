@@ -1,5 +1,5 @@
-// Package nzgo is a pure Go Postgres driver for the database/sql package.
-package nzgo
+// Package smartwire is a pure Go Postgres driver for the database/sql package.
+package smartwire
 
 import (
 	"path/filepath"

@@ -1,5 +1,5 @@
 /*
-Package nzgo is a pure Go language driver for the database/sql package to work with IBM PDA (aka Netezza)
+Package smartwire is a pure Go language driver for the database/sql package to work with IBM PDA (aka Netezza)
 
 In most cases clients will use the database/sql package instead of
 using this package directly. For example:
@@ -24,7 +24,7 @@ using this package directly. For example:
 
 # Logging
 
-nzgo defines a simple logger interface. Set logLevel to control logging verbosity and logPath to specify log file path.
+smartwire defines a simple logger interface. Set logLevel to control logging verbosity and logPath to specify log file path.
 By default logging will be enabled with logLevel=Info and current directory as logPath.
 
 You can configure logLevel and logPath (i.e. log file directory) as per your requirement.
@@ -79,9 +79,9 @@ certificate file is C:/Users/root31.crt with securityLevel as 'Only Secured sess
 
 # Connection Parameters
 
-When establishing a connection using nzgo you are expected to
+When establishing a connection using smartwire you are expected to
 supply a connection string containing zero or more parameters.
-Below are subset of the connection parameters supported by nzgo.
+Below are subset of the connection parameters supported by smartwire.
 
 The following special connection parameters are supported:
 
@@ -123,7 +123,7 @@ any other value.
 # Queries
 
 database/sql does not dictate any specific format for parameter markers
-in query strings, but nzgo uses the Netezza-specific parameter markers i.e. '?',
+in query strings, but smartwire uses the Netezza-specific parameter markers i.e. '?',
 as shown below.
 
 	rows, err := db.Query(`SELECT name FROM users WHERE favorite_fruit = ?
@@ -133,7 +133,7 @@ First parameter marker in the query would be replaced by first arguement,
 second parameter marker in the query would be replaced by second arguement
 and so on.
 
-nzgo supports the RowsAffected() method of the Result type in database/sql.
+smartwire supports the RowsAffected() method of the Result type in database/sql.
 
 	var row int
 	result, err := db.Exec(`INSERT INTO users(name, favorite_fruit, age)
@@ -143,7 +143,7 @@ nzgo supports the RowsAffected() method of the Result type in database/sql.
 	}
 
 For additional instructions on querying see the documentation for the database/sql package.
-nzgo also supports transaction queries as specified in database/sql package https://github.com/golang/go/wiki/SQLInterface.
+smartwire also supports transaction queries as specified in database/sql package https://github.com/golang/go/wiki/SQLInterface.
 
 Transactions are started by calling Begin.
 
@@ -194,4 +194,4 @@ Below query would create a file 'et1.txt' on remote system from Netezza table t2
 See https://www.ibm.com/support/knowledgecenter/en/SSULQD_7.2.1/com.ibm.nz.load.doc/t_load_unloading_data_remote_client_sys.html
 for more information about external table
 */
-package nzgo
+package smartwire

@@ -1,4 +1,4 @@
-# nzgo — Smart Associates internal build (`12.0.12+smart.4`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.4`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -70,20 +70,19 @@ both generations — network-bound, unchanged from stock.
 
 ## Usage
 
-The wire-level `nzgo_client_version` ("Release 12.0.5.0") is deliberately
+The wire-level client version string ("Release 12.0.5.0") is deliberately
 unchanged (the server parses it and requires the `Release X.Y` form). The
-fork build is identified by `nzgo.SmartVersion`.
+fork build is identified by `smartwire.SmartVersion`.
 
 ```go
-import ( "database/sql"; _ "github.com/abhishekjog/nzgo" )
+import ( "database/sql"; _ "biz.smartassociates/smartwire-go/v12" )
 db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=disable")
 ```
 
-Consume the fork via a Go module `replace` directive pointing at this
-tree, or vendor it, or publish under a Smart Associates module path (note:
-upstream's phantom v13/v14 tags without go.mod break `go get` — IBM #57 —
-so a clean SA module path is the robust option; also fix the
-`biz.smartassociates/smartwire-go/v12/oid` import if you re-module).
+Consume it via a Go module `replace` directive pointing at this tree, or
+vendor it. The module path is `biz.smartassociates/smartwire-go/v12` — a
+Smart Associates path, never upstream's (which also sidesteps upstream's
+phantom v13/v14 tags without go.mod that break `go get`, IBM #57).
 
 ## Verified E2E (July 2026)
 
@@ -97,7 +96,8 @@ external-table unload + reload round-trip — all on BOTH generations.
 The fork previously sat on `abhishekjog/nzgo` (a personal fork of IBM
 master @ Oct 2024 whose only extra commit renamed the go.mod module path
 into his namespace). Rebased our three commits onto IBM/nzgo master
-8c25d58 (= v12.0.12), which restores `module biz.smartassociates/smartwire-go/v12`
+8c25d58 (= v12.0.12), which at the time restored upstream's own
+`module github.com/IBM/nzgo/v12` path (since renamed — see smart.4)
 and picks up IBM's VECTOR type support, the `sslmode=disable` removal,
 hard-fail on TLS-context init errors, and dead-code deletion. `go.sum` +
 a `require` section were added — upstream declares none, so pristine IBM
@@ -157,6 +157,16 @@ release tag; none changes wire behaviour.
   malformed `"additionalLogFile= "` token made `go test` drop files literally
   named `additionalLogFile=nzgolang_nz<pid>.log` into the source tree.
   See TESTS.md.
+
+Also in smart.4 — the naming change: everything identity-bearing is now
+Smart Associates', because neither upstream licence grants any right to
+upstream's names. Module path `github.com/IBM/nzgo/v12` →
+`biz.smartassociates/smartwire-go/v12`; registered database/sql driver name
+`"nzgo"` → `"smartwire"`; Go package identifier `package nzgo` → `package
+smartwire`; source directory `nzgo-src/` → `driver-src/`. BREAKING for
+existing consumers — two lines change, see the migration note in
+`../README.md`. The wire-level client version value is untouched (the server
+parses it).
 
 Also in smart.4: `gofmt -w` over the seven upstream files it had never been
 run on (array.go, doc.go, notify.go, ssl.go, ssl_permissions.go,

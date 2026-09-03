@@ -1,4 +1,4 @@
-package nzgo
+package smartwire
 
 import (
 	"context"
@@ -79,7 +79,7 @@ func (cn *conn) Ping(ctx context.Context) error {
 	if finish := cn.watchCancel(ctx); finish != nil {
 		defer finish()
 	}
-	rows, err := cn.simpleQuery("SELECT 'nzgo ping test';")
+	rows, err := cn.simpleQuery("SELECT 'smartwire ping test';")
 	if err != nil {
 		return driver.ErrBadConn // https://golang.org/pkg/database/sql/driver/#Pinger
 	}

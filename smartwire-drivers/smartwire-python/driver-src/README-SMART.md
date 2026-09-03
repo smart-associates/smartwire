@@ -1,4 +1,4 @@
-# nzpy — Smart Associates internal build (`1.17.6+smart.5`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.7`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -39,14 +39,14 @@ Write `REMOTESOURCE 'python'` in application code and it works everywhere.
 Opt out globally with:
 
 ```python
-import nzpy.core
-nzpy.core.REMOTESOURCE_AUTOADAPT = False
+import smartwire.core
+smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ```
 
 ## Install
 
 ```bash
-pip install /path/to/nzpy-1.17.6+smart.5-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.7-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -155,3 +155,22 @@ wheel's licence metadata (`license="IBM"`/BSD classifier → Apache-2.0,
 matching the shipped LICENSE). Because the base was cut AFTER upstream's
 v1.17.6 security release (PR #111, eval() removal), this build was never
 affected by that CVE — the mislabel alone suggested otherwise.
+
+## smart.7 (September 2026) — distribution renamed; NUL-byte injection guard
+
+Two changes, one release:
+
+- **Renamed off upstream's identity.** The wheel had shipped as `nzpy` with
+  `Author: IBM`, an IBM engineer's personal email, and IBM's repository as
+  Home-page — attributing this MODIFIED build to IBM (the misattribution
+  Apache-2.0 §4 exists to prevent) under a name §6 does not license. Now:
+  distribution `smartwire-python`, import `smartwire`, authored by and
+  pointing at Smart Associates. BREAKING: `import nzpy` → `import smartwire`;
+  the API is otherwise identical.
+- **Literal NUL-byte rejection (issue #4).** On NPS < 11 parameters are
+  rendered client-side into the statement text, and the simple-query wire
+  frame is NUL-terminated — so a parameter value containing `\x00` would
+  truncate the query on the wire, silently dropping any trailing predicate.
+  Such values now raise `InterfaceError` instead of being interpolated.
+  (The previous published wheel predated this guard; every other driver in
+  the programme already carried its equivalent.)

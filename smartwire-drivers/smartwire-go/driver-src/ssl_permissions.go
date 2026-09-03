@@ -1,7 +1,7 @@
 //go:build !windows
 // +build !windows
 
-package nzgo
+package smartwire
 
 import "os"
 
