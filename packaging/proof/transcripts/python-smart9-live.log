@@ -1,0 +1,31 @@
+smartwire-python 1.17.6+smart.9: live end-to-end proof, 2026-10-07
+Driver: the installed wheel smartwire_python-1.17.6+smart.9-py3-none-any.whl (not driver-src).
+Hosts come from SMARTWIRE_TEST_HOSTS; names and addresses are replaced with <NPS7> and <NPS11>.
+
+### Run 1: default (the driver announces ODBC, client type 2)
+$ SMARTWIRE_TEST_INSTALLED=1 python test/live_e2e.py   -> exit 0
+[<NPS7>] NPS Release 7.2.1.11-P2 [Build 7] (major 7), driver 1.17.6+smart.9 from <site-packages>/smartwire, announces type 2
+[<NPS7>] [OK]   session_type: session 19940 type=sql-odbc
+[<NPS7>] [OK]   parameters: parameterised SELECT round trip
+[<NPS7>] [OK]   abort: DROP SESSION 19943 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS7>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+[<NPS11>] NPS Release 11.2.1.10 [Build 300] (major 11), driver 1.17.6+smart.9 from <site-packages>/smartwire, announces type 2
+[<NPS11>] [OK]   session_type: session 1193940 type=sql-odbc
+[<NPS11>] [OK]   parameters: parameterised SELECT round trip
+[<NPS11>] [OK]   abort: DROP SESSION 1193941 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS11>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+live_e2e: PASS on both generations
+
+### Run 2: NZPY_CLIENT_TYPE=python (client type 13, the announcement before smart.9)
+$ NZPY_CLIENT_TYPE=python SMARTWIRE_TEST_INSTALLED=1 python test/live_e2e.py   -> exit 0
+[<NPS7>] NPS Release 7.2.1.11-P2 [Build 7] (major 7), driver 1.17.6+smart.9 from <site-packages>/smartwire, announces type 13
+[<NPS7>] [OK]   session_type: session 19949 type=unknown
+[<NPS7>] [OK]   parameters: parameterised SELECT round trip
+[<NPS7>] [OK]   abort: type 13 session 19950: server refused DROP SESSION with 'invalid client type', as issue #10 states
+[<NPS7>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+[<NPS11>] NPS Release 11.2.1.10 [Build 300] (major 11), driver 1.17.6+smart.9 from <site-packages>/smartwire, announces type 13
+[<NPS11>] [OK]   session_type: session 1193948 type=sql-python
+[<NPS11>] [OK]   parameters: parameterised SELECT round trip
+[<NPS11>] [OK]   abort: DROP SESSION 1193950 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS11>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+live_e2e: PASS on both generations

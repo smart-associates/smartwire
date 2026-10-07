@@ -231,5 +231,13 @@ offline probe before and after:
   `test/handshake_server_test.py` and `test/client_type_test.py` (offline,
   run in CI) and `test/live_e2e.py`.
 
+Verified live from the installed wheel on one NPS 7.2 appliance and one
+NPS 11.2 system (transcript: `packaging/proof/transcripts/python-smart9-live.log`):
+session type `sql-odbc`; `DROP SESSION` ends the session and the client
+raises `ConnectionClosedError` at once; parameterised SELECT; external table
+unload with a quoted and an unquoted `REMOTESOURCE` value, and load. With
+`NZPY_CLIENT_TYPE=python`, NPS 7.2 refuses `DROP SESSION` with
+`invalid client type`.
+
 Not verified in this release: Kerberos login and TLS with the new client
 type, and a socket timeout during a read.
