@@ -1,0 +1,237 @@
+"""Live end-to-end test of smartwire-python against real appliances.
+
+Hosts and credentials come from the environment, so that no lab address or
+password is in the repository:
+
+    SMARTWIRE_TEST_HOSTS         comma-separated: one NPS 7.x and one NPS 11.x
+    SMARTWIRE_TEST_USER          a user that can create a table, create an
+                                 external table and drop a session
+    SMARTWIRE_TEST_PASSWORD
+    SMARTWIRE_TEST_DB            default DEVELOPMENT
+    SMARTWIRE_TEST_PORT          default 5480
+    SMARTWIRE_TEST_SKIP          optional, comma-separated step names
+    SMARTWIRE_TEST_ALLOW_PARTIAL 1 = do not require both generations
+    SMARTWIRE_TEST_INSTALLED     1 = import the installed wheel, not driver-src
+
+Run: python3 test/live_e2e.py
+
+Exit codes: 0 = every step ran and passed on both generations. 1 = a step
+failed. 2 = a required variable is not set. 3 = INCOMPLETE: no step failed,
+but a step was skipped or a generation is absent. Only 0 is a release proof.
+"""
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+
+# SMARTWIRE_TEST_INSTALLED=1 tests the installed wheel, not driver-src.
+if os.environ.get("SMARTWIRE_TEST_INSTALLED") != "1":
+    sys.path.insert(0, os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "driver-src"))
+import smartwire  # noqa: E402
+from smartwire import core, handshake  # noqa: E402
+
+USER = os.environ.get("SMARTWIRE_TEST_USER", "")
+PASSWORD = os.environ.get("SMARTWIRE_TEST_PASSWORD", "")
+DB = os.environ.get("SMARTWIRE_TEST_DB", "DEVELOPMENT")
+PORT = int(os.environ.get("SMARTWIRE_TEST_PORT", "5480"))
+SKIP = {s.strip() for s in os.environ.get("SMARTWIRE_TEST_SKIP", "").split(",")
+        if s.strip()}
+ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
+ODBC = handshake.ANNOUNCED_CLIENT_TYPE == handshake.NPSCLIENT_TYPE_ODBC
+HANG_LIMIT = 30
+
+
+class Hang(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise Hang("no answer in %d s: a read loop spins or waits" % HANG_LIMIT)
+
+
+def connect(host):
+    return smartwire.connect(user=USER, password=PASSWORD, host=host,
+                             port=PORT, database=DB, securityLevel=0,
+                             timeout=60)
+
+
+def one(conn, sql, params=None):
+    cur = conn.cursor()
+    if params:
+        cur.execute(sql, params)
+    else:
+        cur.execute(sql)
+    return cur.fetchall()
+
+
+def step_session_type(host, conn, major):
+    sid = one(conn, "SELECT CURRENT_SID")[0][0]
+    kind = str(one(conn, "SELECT TYPE FROM _V_SESSION WHERE ID = %d"
+                   % sid)[0][0]).strip()
+    if ODBC:
+        assert kind == "sql-odbc", "session %s has type %r" % (sid, kind)
+    else:
+        assert kind != "sql-odbc", "type 13 was requested, got %r" % kind
+    return "session %s type=%s" % (sid, kind)
+
+
+def step_parameters(host, conn, major):
+    rows = one(conn, "SELECT ?::INTEGER + 1, ?::VARCHAR(20)", (41, "O'Brien ?"))
+    assert rows[0][0] == 42 and rows[0][1] == "O'Brien ?", rows
+    return "parameterised SELECT round trip"
+
+
+def step_abort(host, conn, major):
+    """The server must be able to end a session of this driver, and the
+    victim must then raise at once (issues #10 and #9). A type 13 session on
+    NPS 7 is the opposite case: the server must REFUSE, which is the defect
+    that the ODBC announcement removes."""
+    victim = connect(host)
+    try:
+        vsid = one(victim, "SELECT CURRENT_SID")[0][0]
+        cur = conn.cursor()
+        if not ODBC and major < 11:
+            try:
+                cur.execute("DROP SESSION %d" % vsid)
+            except Exception as exc:
+                assert "invalid client type" in str(exc), exc
+                return ("type 13 session %s: server refused DROP SESSION "
+                        "with 'invalid client type', as issue #10 states"
+                        % vsid)
+            raise AssertionError("NPS %s dropped a type 13 session" % major)
+        cur.execute("DROP SESSION %d" % vsid)
+        started = time.time()
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(HANG_LIMIT)
+        try:
+            one(victim, "SELECT COUNT(*) FROM _V_TABLE")
+        except (core.ConnectionClosedError, ConnectionError) as exc:
+            seen = "%s in %.2fs" % (type(exc).__name__, time.time() - started)
+        else:
+            raise AssertionError("victim session %s still answers after "
+                                 "DROP SESSION" % vsid)
+        finally:
+            signal.alarm(0)
+        deadline = time.time() + 5
+        while one(conn, "SELECT COUNT(*) FROM _V_SESSION WHERE ID = %d"
+                  % vsid)[0][0]:
+            assert time.time() < deadline, "session %s is still listed" % vsid
+            time.sleep(0.5)
+        return "DROP SESSION %s ok; victim raised %s" % (vsid, seen)
+    finally:
+        try:
+            victim.close()
+        except Exception:
+            pass
+
+
+def step_exttab(host, conn, major):
+    table = "SW_PY_E2E_%d" % os.getpid()
+    workdir = tempfile.mkdtemp(prefix="sw_py_e2e_")
+    path = os.path.join(workdir, "unload.dat")
+    cur = conn.cursor()
+    try:
+        cur.execute("CREATE TABLE %s (I INTEGER, V VARCHAR(20))" % table)
+        cur.execute("INSERT INTO %s VALUES (1, 'one')" % table)
+        cur.execute("INSERT INTO %s VALUES (2, 'two')" % table)
+        # 'python' on purpose: the driver must rewrite it for this session.
+        # The second pass uses the value with no quotes.
+        for option in ("REMOTESOURCE 'python'", "REMOTESOURCE ODBC"):
+            if os.path.exists(path):
+                os.unlink(path)
+            cur.execute("CREATE EXTERNAL TABLE '%s' USING (%s DELIMITER '|') "
+                        "AS SELECT * FROM %s" % (path, option, table))
+            data = sorted(open(path).read().split())
+            assert data == ["1|one", "2|two"], (option, data)
+        cur.execute("DELETE FROM %s" % table)
+        cur.execute("INSERT INTO %s SELECT * FROM EXTERNAL '%s' "
+                    "SAMEAS %s USING (REMOTESOURCE 'python' DELIMITER '|')"
+                    % (table, path, table))
+        n = one(conn, "SELECT COUNT(*) FROM %s" % table)[0][0]
+        assert n == 2, n
+        return "unload (quoted and unquoted option) + load, 2 rows each way"
+    finally:
+        try:
+            cur.execute("DROP TABLE %s" % table)
+        except Exception as exc:  # report, do not hide the first error
+            print("  [warn] cleanup: DROP TABLE %s failed: %s" % (table, exc))
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+STEPS = [("session_type", step_session_type), ("parameters", step_parameters),
+         ("abort", step_abort), ("exttab", step_exttab)]
+
+
+def run(host):
+    """Return (failed, skipped, major) for one host."""
+    try:
+        conn = connect(host)
+    except Exception as exc:
+        print("[%s] [FAIL] connect: %s: %s" % (host, type(exc).__name__, exc))
+        return 1, 0, None
+    version = str(one(conn, "SELECT SYSTEM_SOFTWARE_VERSION "
+                      "FROM _V_SYSTEM_INFO")[0][0])
+    digits = "".join(ch if ch.isdigit() else " " for ch in version).split()
+    major = int(digits[0])
+    print("[%s] NPS %s (major %d), driver %s from %s, announces type %d" % (
+        host, version, major, smartwire.__version__,
+        os.path.dirname(smartwire.__file__), handshake.ANNOUNCED_CLIENT_TYPE))
+    failed = skipped = 0
+    for name, step in STEPS:
+        if name in SKIP:
+            skipped += 1
+            print("[%s] [SKIP] %s (SMARTWIRE_TEST_SKIP)" % (host, name))
+            continue
+        try:
+            print("[%s] [OK]   %s: %s" % (host, name, step(host, conn, major)))
+        except Exception as exc:
+            failed += 1
+            print("[%s] [FAIL] %s: %s: %s" % (host, name,
+                                               type(exc).__name__, exc))
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+    return failed, skipped, major
+
+
+def main():
+    hosts = [h.strip() for h in
+             os.environ.get("SMARTWIRE_TEST_HOSTS", "").split(",") if h.strip()]
+    if not hosts or not USER or not PASSWORD:
+        print("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and "
+              "SMARTWIRE_TEST_PASSWORD")
+        return 2
+    results = [run(h) for h in hosts]
+    failed = sum(r[0] for r in results)
+    skipped = sum(r[1] for r in results)
+    majors = {r[2] for r in results if r[2] is not None}
+    both = any(m < 11 for m in majors) and any(m >= 11 for m in majors)
+    if failed:
+        print("live_e2e: %d step(s) FAILED" % failed)
+        return 1
+    reasons = []
+    if skipped:
+        reasons.append("%d step(s) skipped" % skipped)
+    if not both:
+        reasons.append("need one NPS 7.x and one NPS 11.x host, got majors %s"
+                       % sorted(majors))
+    if reasons and not (ALLOW_PARTIAL and not skipped):
+        print("live_e2e: INCOMPLETE (%s)" % "; ".join(reasons))
+        return 3
+    if reasons:
+        print("live_e2e: PASS for one generation only (%s)" % reasons[0])
+        return 3
+    print("live_e2e: PASS on both generations")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
