@@ -3,7 +3,7 @@
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
 
-> As of `smart.9` the driver announces client type ODBC (2) and always sends `REMOTESOURCE 'odbc'`, with no version probe. The table and "The patch" below describe the driver with `NZPY_CLIENT_TYPE=python`, which was the only mode before `smart.9`. See the `smart.9` section at the end of this file.
+> As of `smart.9` the driver announces client type ODBC (2) and sends `odbc` for the `REMOTESOURCE` values `python`, `odbc` and `jdbc` in an external table statement, with no version probe (unless `REMOTESOURCE_AUTOADAPT = False`: then write `odbc` yourself). The table and "The patch" below describe the driver with `NZPY_CLIENT_TYPE=python`, which was the only mode before `smart.9`. See the `smart.9` section at the end of this file.
 
 ## The problem this fixes
 
@@ -218,24 +218,29 @@ offline probe before and after:
   the driver programme (see PROTOCOL.md). A session now shows as `sql-odbc`:
   change any monitoring that filters sessions by the type `python` or
   `unknown`. `NZPY_CLIENT_TYPE=python` (or `13`) restores the old
-  announcement. The driver reads it one time, at import, and warns about a
-  value that it does not know.
+  announcement. The driver reads it one time, at import. A value that it
+  does not know gives a `RuntimeWarning` and the driver announces ODBC; when
+  warnings are errors, that warning stops the import.
 - **`REMOTESOURCE` becomes `odbc` on every generation** while the driver
   announces ODBC, with no version probe. Both generations refuse `python`
   and `jdbc` from an ODBC session. The rewrite now also covers a value with
-  no quotes (`REMOTESOURCE PYTHON`). With `REMOTESOURCE_AUTOADAPT = False`,
-  write `odbc` in the SQL yourself.
+  no quotes (`REMOTESOURCE PYTHON`). Only a statement with the keyword
+  `EXTERNAL` is rewritten, so the same words in an ordinary string value, a
+  comment or an alias stay as they are. An open connection keeps the rule of
+  the type that it announced. With `REMOTESOURCE_AUTOADAPT = False`, write
+  `odbc` in the SQL yourself.
 - **A login that the server refuses after authentication reports the
   reason:** `ProgrammingError("Error in handshake: <reason>")`.
 - **First automated tests of this driver:** `test/closed_connection_test.py`,
-  `test/handshake_server_test.py` and `test/client_type_test.py` (offline,
-  run in CI) and `test/live_e2e.py`.
+  `test/handshake_server_test.py` and `test/client_type_test.py` (28 offline
+  tests, run in CI) and `test/live_e2e.py`.
 
 Verified live from the installed wheel on one NPS 7.2 appliance and one
 NPS 11.2 system (transcript: `packaging/proof/transcripts/python-smart9-live.log`):
 session type `sql-odbc`; `DROP SESSION` ends the session and the client
 raises `ConnectionClosedError` at once; parameterised SELECT; external table
-unload with a quoted and an unquoted `REMOTESOURCE` value, and load. With
+unload with a quoted `python` and an unquoted `JDBC` value for `REMOTESOURCE`,
+and load. With
 `NZPY_CLIENT_TYPE=python`, NPS 7.2 refuses `DROP SESSION` with
 `invalid client type`.
 

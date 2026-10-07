@@ -1684,6 +1684,16 @@ Two adversarial reviews ran on 2026-10-07 (runtime and wire behaviour; release m
 - **`smartwire-sqlalchemy/driver-src/README-SMART.md` names an old sqlalchemy wheel (`smart.3`).** It is a different package and is not part of this release.
 - **`core.py` comments near the `ANALYZE` prepare still say "python client".** The prepare rule depends on the server version, not on the client type, and the live step `parameters` passes on both generations as an ODBC session. The comments are in the follow-up list.
 
+## Second review round, after execution of Tasks 1 to 5 (2026-10-07)
+
+A third reviewer checked the amended plan while the tasks ran. These findings changed the code after the first live proof, before any push. The edit scripts above are therefore not the final source: the commits are.
+
+- **The `REMOTESOURCE` pattern also matched text that is not the option** (a string value such as `'REMOTESOURCE python'`, an alias, `remotesource.odbc`). The pattern now needs a word boundary on the left and a real end on the right, and `Cursor.execute` rewrites only a statement that has the keyword `EXTERNAL`.
+- **The rewrite read the module value at execute time.** A connection now records the type that it announced.
+- **The live test did not prove the rewrite of a value with no quotes.** Its second pass now sends `REMOTESOURCE JDBC`, which both generations refuse from an ODBC session.
+- New tests: `Cursor.execute` through the real method, `REMOTESOURCE_AUTOADAPT = False`, a reason that is not UTF-8, a wrong switch value with warnings as errors. Each test in `handshake_server_test.py` now runs under the 20-second alarm, and the fake server no longer waits 5 seconds.
+- Not adopted: atomic edit scripts and the PATH line in each block (the plan is executed); the note position in `SKILL.md`.
+
 ---
 
 IBM®, Netezza®, and PureData® are trademarks or registered trademarks of International Business Machines Corporation in the United States, other countries, or both. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.

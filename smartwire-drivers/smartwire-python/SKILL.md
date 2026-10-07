@@ -52,7 +52,7 @@ never the problem — the backend-driven unload/load protocol is identical.
 
 ## What the patch does
 
-> As of `smart.9` the driver announces client type ODBC (2) and always sends `REMOTESOURCE 'odbc'`, with no version probe. The rule below applies only with `NZPY_CLIENT_TYPE=python`. `REMOTESOURCE` with no quotes follows the same rule.
+> As of `smart.9` the driver announces client type ODBC (2) and sends `odbc` for the `REMOTESOURCE` values `python`, `odbc` and `jdbc` in an external table statement, with no version probe (unless `REMOTESOURCE_AUTOADAPT = False`: then write `odbc` yourself). The rule below applies only with `NZPY_CLIENT_TYPE=python`. `REMOTESOURCE` with no quotes follows the same rule.
 
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:

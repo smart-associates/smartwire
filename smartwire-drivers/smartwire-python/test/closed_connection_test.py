@@ -11,6 +11,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "driver-src"))
+# The developer's own setting must not change what this test observes.
+os.environ.pop("NZPY_CLIENT_TYPE", None)
 from smartwire import core, handshake  # noqa: E402
 
 READ_LIMIT = 200
@@ -158,7 +160,7 @@ def test_connect_to_a_server_that_closes_at_once():
         peer, _ = listener.accept()
         peer.recv(65536)
         peer.shutdown(socket.SHUT_WR)
-        peer.settimeout(5)
+        peer.settimeout(0.5)
         try:
             while peer.recv(65536):
                 pass

@@ -762,9 +762,17 @@ def int_in(data, offset, length):
 REMOTESOURCE_AUTOADAPT = True
 
 #  Group 2 is the opening quote. NPS also accepts the value with no quotes
-#  (REMOTESOURCE ODBC), so the quote is optional here.
+#  (REMOTESOURCE ODBC), so the quote is optional here. The keyword must be a
+#  word of its own, and a value with no quotes must be followed by white
+#  space, a comma, a bracket or the end: an identifier such as
+#  my_remotesource, remotesource.odbc or odbc_table is not the option.
 _REMOTESOURCE_RE = re.compile(
-    r"(remotesource\s*)(')?(python|odbc|jdbc)(?(2)'|\b)", re.IGNORECASE)
+    r"(?<![\w$.])(remotesource(?:\s*(?=')|\s+))(')?(python|odbc|jdbc)"
+    r"(?(2)'|(?![\w$.'-]))", re.IGNORECASE)
+#  REMOTESOURCE is an option of an external table. A statement with no
+#  EXTERNAL keyword is never rewritten, so that the text "remotesource python"
+#  inside an ordinary string value, a comment or an alias stays as it is.
+_EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
 
 
@@ -885,6 +893,7 @@ class Cursor():
             # what this server generation accepts from a python client (see
             # REMOTESOURCE_AUTOADAPT comment above for the why).
             if (REMOTESOURCE_AUTOADAPT and isinstance(operation, str)
+                    and _EXTERNAL_RE.search(operation)
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
@@ -939,7 +948,11 @@ class Cursor():
         the only value that both generations accept: NPS 7 and NPS 11
         refuse 'python' and 'jdbc' from an ODBC session. The value can have
         quotes or no quotes; the rewrite keeps the form that the SQL has."""
-        if handshake.ANNOUNCED_CLIENT_TYPE == handshake.NPSCLIENT_TYPE_ODBC:
+        #  The type that THIS connection announced, not the module value of
+        #  the moment: code can change the module value after the connect.
+        announced = getattr(self._c, "_announced_client_type",
+                            handshake.ANNOUNCED_CLIENT_TYPE)
+        if announced == handshake.NPSCLIENT_TYPE_ODBC:
             #  No version probe is necessary.
             target, major = 'odbc', 'any'
         else:
@@ -1680,6 +1693,7 @@ class Connection():
             COPY_IN_RESPONSE: self.handle_COPY_IN_RESPONSE,
             COPY_OUT_RESPONSE: self.handle_COPY_OUT_RESPONSE}
 
+        self._announced_client_type = handshake.ANNOUNCED_CLIENT_TYPE
         hs = handshake.Handshake(self._usock, self._sock, ssl, self.log,
                                  host=self.host, kerberos=self._kerberos)
         response = hs.startup(database, securityLevel,

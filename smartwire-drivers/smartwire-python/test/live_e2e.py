@@ -31,6 +31,8 @@ if os.environ.get("SMARTWIRE_TEST_INSTALLED") != "1":
     sys.path.insert(0, os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "driver-src"))
 import smartwire  # noqa: E402
+if os.environ.get("SMARTWIRE_TEST_INSTALLED") == "1":
+    assert "driver-src" not in smartwire.__file__, smartwire.__file__
 from smartwire import core, handshake  # noqa: E402
 
 USER = os.environ.get("SMARTWIRE_TEST_USER", "")
@@ -44,7 +46,7 @@ ODBC = handshake.ANNOUNCED_CLIENT_TYPE == handshake.NPSCLIENT_TYPE_ODBC
 HANG_LIMIT = 30
 
 
-class Hang(Exception):
+class Hang(BaseException):
     pass
 
 
@@ -139,7 +141,9 @@ def step_exttab(host, conn, major):
         cur.execute("INSERT INTO %s VALUES (2, 'two')" % table)
         # 'python' on purpose: the driver must rewrite it for this session.
         # The second pass uses the value with no quotes.
-        for option in ("REMOTESOURCE 'python'", "REMOTESOURCE ODBC"):
+        # JDBC with no quotes: both generations refuse it from an ODBC
+        # session, so this pass fails if the rewrite misses that form.
+        for option in ("REMOTESOURCE 'python'", "REMOTESOURCE JDBC"):
             if os.path.exists(path):
                 os.unlink(path)
             cur.execute("CREATE EXTERNAL TABLE '%s' USING (%s DELIMITER '|') "
@@ -223,13 +227,12 @@ def main():
     if not both:
         reasons.append("need one NPS 7.x and one NPS 11.x host, got majors %s"
                        % sorted(majors))
-    if reasons and not (ALLOW_PARTIAL and not skipped):
-        print("live_e2e: INCOMPLETE (%s)" % "; ".join(reasons))
-        return 3
     if reasons:
-        print("live_e2e: PASS for one generation only (%s)" % reasons[0])
+        note = " (one generation by request)" if ALLOW_PARTIAL else ""
+        print("live_e2e: INCOMPLETE%s: %s" % (note, "; ".join(reasons)))
         return 3
-    print("live_e2e: PASS on both generations")
+    print("live_e2e: PASS on both generations (the driver announced type %d)"
+          % handshake.ANNOUNCED_CLIENT_TYPE)
     return 0
 
 

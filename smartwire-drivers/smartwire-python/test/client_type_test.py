@@ -140,15 +140,90 @@ def test_unquoted_remotesource_is_rewritten_for_an_odbc_session():
               "USING (REMOTESOURCE odbc DELIMITER '|')"),
              ("using (remotesource  jdbc)", "using (remotesource  odbc)"),
              ("USING (REMOTESOURCE 'JDBC')", "USING (REMOTESOURCE 'odbc')"),
-             # Not the option: a longer word, and a string that names it.
-             ("USING (REMOTESOURCE PYTHONIC)", "USING (REMOTESOURCE PYTHONIC)"),
-             ("SELECT 'python' AS REMOTESOURCE_NAME",
-              "SELECT 'python' AS REMOTESOURCE_NAME")]
+             ("USING (REMOTESOURCE\n  python)", "USING (REMOTESOURCE\n  odbc)"),
+             ("USING (REMOTESOURCE python, DELIMITER '|')",
+              "USING (REMOTESOURCE odbc, DELIMITER '|')")]
+    # Text that is NOT the option must stay as it is.
+    for same in ("USING (REMOTESOURCE PYTHONIC)",
+                 "SELECT 'python' AS REMOTESOURCE_NAME",
+                 "SELECT a.remotesource odbc, b FROM t",
+                 "SELECT my_remotesource jdbc FROM t",
+                 "FROM remotesource odbc.tbl",
+                 "SELECT remotesourcepython FROM t",
+                 "USING (REMOTESOURCE python$x)",
+                 "USING (REMOTESOURCE odbc_table)",
+                 "USING (REMOTESOURCE='python')"):
+        cases.append((same, same))
     for sql, expected in cases:
-        assert core._REMOTESOURCE_RE.search(sql) is not None or sql == expected
         assert c._adapt_remotesource(sql) == expected, (
             sql, c._adapt_remotesource(sql))
     print("ok   %d quoted and unquoted REMOTESOURCE cases" % len(cases))
+
+
+class _StubConnection(object):
+    """Records the SQL that Cursor.execute hands to the connection."""
+
+    def __init__(self):
+        self.log = logging.getLogger("client-type-test")
+        self.in_transaction = True
+        self.autocommit = False
+        self._announced_client_type = handshake.NPSCLIENT_TYPE_ODBC
+        self._sock = object()
+        self.sent = []
+
+    def execute(self, cursor, operation, args):
+        self.sent.append(operation)
+
+
+def _execute(sql):
+    cur = core.Cursor(_StubConnection())      # the real constructor
+    cur.execute(sql)
+    assert len(cur._c.sent) == 1, cur._c.sent
+    return cur._c.sent[0]
+
+
+def test_execute_rewrites_only_an_external_table_statement():
+    # Through the real Cursor.execute, which holds the gate.
+    assert _execute(
+        "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE JDBC) AS SELECT 1"
+    ) == "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE odbc) AS SELECT 1"
+    assert "REMOTESOURCE 'odbc'" in _execute(
+        "INSERT INTO t SELECT * FROM EXTERNAL '/tmp/x' USING "
+        "(REMOTESOURCE 'python')")
+    # No EXTERNAL keyword: a value, a comment or an alias is not rewritten.
+    for same in ("INSERT INTO log VALUES ('use REMOTESOURCE JDBC here')",
+                 "SELECT * FROM t WHERE col = 'REMOTESOURCE python'",
+                 "COMMENT ON TABLE t IS 'unload with remotesource python'",
+                 "SELECT remotesource python FROM t",
+                 "SELECT 1 -- remotesource python"):
+        assert _execute(same) == same, (same, _execute(same))
+    print("ok   Cursor.execute rewrites external table statements only")
+
+
+def test_autoadapt_off_sends_the_statement_unchanged():
+    sql = "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE 'python') AS SELECT 1"
+    core.REMOTESOURCE_AUTOADAPT = False
+    try:
+        assert _execute(sql) == sql
+    finally:
+        core.REMOTESOURCE_AUTOADAPT = True
+    print("ok   REMOTESOURCE_AUTOADAPT = False sends the SQL unchanged")
+
+
+def test_rewrite_uses_the_type_that_the_connection_announced():
+    # The module value changes after the connect: the open ODBC connection
+    # must keep the ODBC rule.
+    cur = core.Cursor.__new__(core.Cursor)
+    cur._c = _StubConnection()
+    cur._nps_major_version = lambda: 11
+    old = handshake.ANNOUNCED_CLIENT_TYPE
+    handshake.ANNOUNCED_CLIENT_TYPE = handshake.NPSCLIENT_TYPE_PYTHON
+    try:
+        assert cur._adapt_remotesource(
+            "USING (REMOTESOURCE 'python')") == "USING (REMOTESOURCE 'odbc')"
+    finally:
+        handshake.ANNOUNCED_CLIENT_TYPE = old
+    print("ok   the rewrite follows the type that the connection announced")
 
 
 def test_remotesource_keeps_the_old_rule_for_a_python_session():
@@ -173,6 +248,27 @@ def test_remotesource_keeps_the_old_rule_for_a_python_session():
     finally:
         handshake.ANNOUNCED_CLIENT_TYPE = old
     print("ok   a python session keeps the per-generation rule")
+
+
+def test_unknown_switch_value_is_an_error_when_warnings_are_errors():
+    env = dict(os.environ, NZPY_CLIENT_TYPE="pyhton")
+    out = subprocess.run(
+        [sys.executable, "-W", "error", "-c",
+         "import sys; sys.path.insert(0, %r); import smartwire" % SRC],
+        capture_output=True, text=True, env=env)
+    assert out.returncode != 0 and "NZPY_CLIENT_TYPE" in out.stderr, out
+    print("ok   with warnings as errors, a wrong switch value stops the import")
+
+
+def test_server_reason_that_is_not_utf8_is_still_reported():
+    msg = b"bad \xff byte\x00"
+    stream = [b"E", b"\x00" * 4, core.i_pack(len(msg)), msg]
+    hs = object.__new__(handshake.Handshake)
+    hs.log = logging.getLogger("client-type-test")
+    hs.server_error = ""
+    assert hs.conn_connection_complete(lambda n: stream.pop(0)) is False
+    assert hs.server_error.startswith("bad ") and "byte" in hs.server_error
+    print("ok   a reason that is not UTF-8 is still reported")
 
 
 def test_refused_handshake_carries_the_server_reason():

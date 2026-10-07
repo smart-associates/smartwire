@@ -118,7 +118,7 @@ body { font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI',
 
       <p>Netezza's external tables are the fastest way to move serious data volumes in and out of an appliance, and the Python driver is supposed to support them without any ODBC or JDBC installation. In practice, it did not work at all on the NPS 7.x systems that still make up a large share of the installed base: the appliance rejects the syntax the driver requires. Rewrite your SQL for the old syntax and it breaks on NPS 11. There was no single statement that worked on both.</p>
 
-      <p>The enhanced driver resolves this the way a driver should: it detects the appliance generation once per connection and speaks whichever dialect that system accepts. Application code is written once and runs unmodified across a mixed estate of classic TwinFin-era racks and current CP4D deployments. We verified full round-trips (unload to a client-side file, reload, compare byte-for-byte) on both generations, in delimited text and in Netezza's compressed binary format, with the full international character matrix above.</p>
+      <p>The enhanced driver resolves this the way a driver should: it announces itself as an ODBC client, which every appliance generation accepts, and sends the one external-table dialect that works on all of them. Application code is written once and runs unmodified across a mixed estate of classic TwinFin-era racks and current CP4D deployments. We verified full round-trips (unload to a client-side file, reload, compare byte-for-byte) on both generations, in delimited text and in Netezza's compressed binary format, with the full international character matrix above.</p>
 
       <h2>Parameterised queries: broken, and unsafe</h2>
 

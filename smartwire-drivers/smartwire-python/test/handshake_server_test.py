@@ -56,6 +56,7 @@ def _fake_server(after_handshake):
             peer.sendall(after_handshake)
             seen["phase"] = "handshake-answered"
             peer.shutdown(socket.SHUT_WR)                 # clean end of file
+            peer.settimeout(0.5)       # the client does not close its end
             try:
                 while True:
                     chunk = peer.recv(65536)
@@ -84,7 +85,6 @@ def test_closed_after_a_complete_handshake():
     """Issue #9 itself: the handshake completes, then the server goes away.
     The first read after the handshake must raise. Stock nzpy spins here."""
     listener, thread, seen = _fake_server(b"Z" + b"\x00" * 8)
-    signal.alarm(20)          # a spin is a hang: make it a failure
     try:
         _connect(listener)
     except core.ConnectionClosedError as exc:
@@ -95,19 +95,16 @@ def test_closed_after_a_complete_handshake():
     else:
         raise AssertionError("no ConnectionClosedError")
     finally:
-        signal.alarm(0)
         listener.close()
 
 
 def test_real_connect_announces_odbc():
     listener, thread, seen = _fake_server(b"Z" + b"\x00" * 8)
-    signal.alarm(20)
     try:
         _connect(listener)
     except core.ConnectionClosedError:
         pass
     finally:
-        signal.alarm(0)
         thread.join(5)
         listener.close()
     assert seen["client_type"] == 2, seen
@@ -135,5 +132,13 @@ if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
-        t()
+        # A spin is a hang. The alarm ends the process with exit code 142
+        # (128 + SIGALRM): on the unchanged driver that is issue #9.
+        if hasattr(signal, "alarm"):
+            signal.alarm(20)
+        try:
+            t()
+        finally:
+            if hasattr(signal, "alarm"):
+                signal.alarm(0)
     print("handshake_server_test: %d passed" % len(tests))
