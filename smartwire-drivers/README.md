@@ -15,7 +15,7 @@ project name is used as the identity of anything shipped.
 
 | Deliverable | Directory | Origin | What it is | Live E2E |
 |---|---|---|---|---|
-| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.8) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.9) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
 | **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.4) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
 | **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.5) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
@@ -97,7 +97,7 @@ for that generation specifically; see
 [`smartwire-drivers-program/PROTOCOL.md`](smartwire-drivers-program/PROTOCOL.md)
 and [`packaging/proof/transcripts/kerberos-nps11.log`](../packaging/proof/transcripts/kerberos-nps11.log)
 for the per-driver auth code taken and the client-type sweep on both
-generations. C and Rust announce CLIENT_TYPE=ODBC(2) and are offered legacy
+generations. C, Rust and (from `smart.9`) Python announce CLIENT_TYPE=ODBC(2) and are offered legacy
 KRB5(2) on both generations — their GSS(7) code path exists but has still
 never been exercised on either generation. JDBC and .NET announce
 CLIENT_TYPE=3 and are the only two drivers whose GSS(7) path actually runs;

@@ -50,6 +50,13 @@ jobs:
         run: |
           python test/error_frame_test.py
           python test/literal_nul_test.py
+      - name: smartwire-python offline tests
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          pip install scramp looseversion
+          python test/closed_connection_test.py
+          python test/handshake_server_test.py
+          python test/client_type_test.py
       - name: rebuild both wheels from driver-src
         run: |
           pip install setuptools wheel

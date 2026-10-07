@@ -1,7 +1,9 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.8`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.9`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
+
+> As of `smart.9` the driver announces client type ODBC (2) and always sends `REMOTESOURCE 'odbc'`, with no version probe. The table and "The patch" below describe the driver with `NZPY_CLIENT_TYPE=python`, which was the only mode before `smart.9`. See the `smart.9` section at the end of this file.
 
 ## The problem this fixes
 
@@ -46,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.7-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.9-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -198,3 +200,36 @@ offline probe before and after:
 - **round_var** grew a module-global list by 4 entries on every NUMERIC value
   decoded, forever; now initialised once.
 
+## smart.9 (October 2026) — closed connection raises; ODBC client type
+
+- **A closed connection raises `ConnectionClosedError` at once.** A buffered
+  socket file returns fewer bytes than requested only at end of file. The
+  response loops did not check: they read `b""`, matched no message type and
+  read again with no pause, so one closed connection held one CPU core at
+  100% until the process stopped. A partial frame raised `struct.error`.
+  Each read now goes through `core._ExactFile`, in the handshake and after
+  it, on the plain socket and on the TLS socket. A connect to a server that
+  closes at once now raises `ConnectionClosedError`, not `ProgrammingError`.
+  This defect is in upstream.
+- **The driver announces client type ODBC (2), not PYTHON (13).** NPS 7.x
+  does not know type 13. It lists the session as `unknown`, and
+  `nzsession abort` and `DROP SESSION` refuse it with `invalid client type`,
+  so nobody can end a hung session. Type 2 is the universal client type of
+  the driver programme (see PROTOCOL.md). A session now shows as `sql-odbc`:
+  change any monitoring that filters sessions by the type `python` or
+  `unknown`. `NZPY_CLIENT_TYPE=python` (or `13`) restores the old
+  announcement. The driver reads it one time, at import, and warns about a
+  value that it does not know.
+- **`REMOTESOURCE` becomes `odbc` on every generation** while the driver
+  announces ODBC, with no version probe. Both generations refuse `python`
+  and `jdbc` from an ODBC session. The rewrite now also covers a value with
+  no quotes (`REMOTESOURCE PYTHON`). With `REMOTESOURCE_AUTOADAPT = False`,
+  write `odbc` in the SQL yourself.
+- **A login that the server refuses after authentication reports the
+  reason:** `ProgrammingError("Error in handshake: <reason>")`.
+- **First automated tests of this driver:** `test/closed_connection_test.py`,
+  `test/handshake_server_test.py` and `test/client_type_test.py` (offline,
+  run in CI) and `test/live_e2e.py`.
+
+Not verified in this release: Kerberos login and TLS with the new client
+type, and a socket timeout during a read.

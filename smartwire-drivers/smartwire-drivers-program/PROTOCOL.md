@@ -70,10 +70,10 @@ should simply **announce itself as ODBC (client type = 2) and always use
 This collapses the entire "detect server version → rewrite literal → skip
 ANALYZE" gymnastics (see §6/§7) into **one universal code path**. The
 appliance shows the session as ODBC; nobody downstream cares. Prefer this
-for all NEW drivers. (The existing nzpy/nzgo forks instead keep their
-native identity + version-gated adaptation — both approaches work; the
-ODBC-announce path is simply simpler and is the recommended default going
-forward.)
+for all NEW drivers. (The nzgo fork instead keeps its native identity + version-gated
+adaptation. The nzpy fork did the same until `1.17.6+smart.9`, which
+announces ODBC: NPS 7 cannot abort a session of a client type that it does
+not know, so the native identity left hung sessions that nobody could end.)
 
 ## 3. TLS
 If negotiating secured: send SSL_NEGOTIATE, read the server's single-byte
@@ -501,7 +501,7 @@ nchar=2522  nvarchar=2530  abstime=702  bool=16  bytea=17
   opt-in and, if file-based, PID-suffixed (multi-process safety).
 
 ## Reference implementations (ours, for cross-checking)
-- Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.8)
+- Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.9)
 - Go: `../smartwire-go/driver-src/` (nzgo 12.0.12+smart.5)
 - SQLAlchemy dialect: `../smartwire-sqlalchemy/`
 Lab appliances: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>

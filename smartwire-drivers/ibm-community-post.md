@@ -14,7 +14,7 @@ We are Smart Associates, a consultancy that has worked on IBM Netezza for two de
 
 **nzpy** (github.com/IBM/nzpy). We maintain an internal build with these fixes:
 
-- External tables fail outright on NPS 7.x: the backend accepts REMOTESOURCE only from a compiled-in list of client literals, and 'python' is not in the 7.x list. Our build detects the server generation once per connection and adapts the literal, so the same REMOTESOURCE 'python' SQL works on 7.x and 11.x, both unload and reload.
+- External tables fail outright on NPS 7.x: the backend accepts REMOTESOURCE only from a compiled-in list of client literals, and 'python' is not in the 7.x list. Our build announces the ODBC client type and sends REMOTESOURCE 'odbc', which both generations accept, so the same SQL works on 7.x and 11.x, both unload and reload.
 - Parameterised (qmark) queries fail on NPS 7.x: the driver's prepare/describe round-trip is refused by NPS below 11 for python clients. We skip it there; the client-side interpolated SQL is what executes anyway.
 - Parameter escaping: values containing a single quote (O'Brien) produced broken SQL, which is also an injection vector. Quotes are now doubled; backslashes are left alone because NPS treats them as literal characters.
 - CHAR/VARCHAR character corruption: Netezza stores these columns as LATIN9 (ISO 8859-15) but the driver decoded latin-1, silently corrupting the euro sign and Š, š, Ž, ž, Œ, œ, Ÿ on every read. The default decode is now LATIN9, verified with a multilingual test matrix on both generations.

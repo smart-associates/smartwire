@@ -10,12 +10,12 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.8`
+## Canonical version: `1.17.6+smart.9`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.8-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.9-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -28,7 +28,7 @@ newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
   still vendors `+smart.5` (no Kerberos, and under the old nzpy name)** —
   bump it to the current wheel in a separate pg_smf-side change when SMF
   needs Kerberos-authenticated Netezza connections; this repo's
-  `+smart.7` wheel is the source of truth.
+  current wheel is the source of truth.
 - Install: `pip install <wheel>` (add `--no-deps` on air-gapped hosts that
   already have scramp + looseversion). Note: the fork relaxes upstream's
   `scramp==1.4.12` pin (requires Python ≥3.10, uninstallable on 3.9) to
@@ -51,6 +51,9 @@ No single literal works on both generations. nzpy's data-channel code was
 never the problem — the backend-driven unload/load protocol is identical.
 
 ## What the patch does
+
+> As of `smart.9` the driver announces client type ODBC (2) and always sends `REMOTESOURCE 'odbc'`, with no version probe. The rule below applies only with `NZPY_CLIENT_TYPE=python`. `REMOTESOURCE` with no quotes follows the same rule.
+
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:
 - NPS major ≥ 11 → `'python'`
@@ -130,7 +133,8 @@ appliance maps to a database user.
   unacceptable as a new hard dependency for a vendored driver). Password
   auth and plain import are unaffected on a host with no Kerberos
   runtime at all.
-- smartwire-python announces `NPSCLIENT_TYPE_PYTHON` (13) → the appliance offers the
+- smartwire-python announces ODBC (2) by default (`NPSCLIENT_TYPE_PYTHON` (13) with
+  `NZPY_CLIENT_TYPE=python`); for both types the appliance offers the
   **legacy `krb5_sendauth` exchange (auth code 2)**, per the live
   auth-code matrix in `smartwire-drivers-program/PROTOCOL.md` (only
   client types 3/11 get the GSS code-7 path). Both codes are
@@ -189,8 +193,8 @@ REMOTESOURCE regex scan), and 9.7k-row fetches are all **within ±1–4%
 noise, both directions**. Parameterized queries: stock CRASHES on NPS 7
 (ANALYZE error); smart runs them (60 queries: 0.22s LAN / 2.9s WAN) — on
 NPS 11+ behaviour and cost are unchanged from stock. The per-connection
-version probe fires only when REMOTESOURCE/param statements are actually
-used and is cached.
+version probe fires only when a parameterised statement is actually used
+(and, with `NZPY_CLIENT_TYPE=python`, a REMOTESOURCE statement) and is cached.
 
 ## External-facing write-up
 Commercial blog post (Smart Associates theme, ready for publication):

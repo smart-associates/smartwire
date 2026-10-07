@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.8`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.9`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -12,7 +12,7 @@ six defects we hit using it in production. Verified live against classic
 | CHAR/VARCHAR character set | Decoded as Latin-1, silently corrupting `€ Š š Ž ž Œ œ Ÿ` on every read | Decoded as LATIN9 (ISO 8859-15), which is what the appliance stores |
 | Parameter escaping | No quote escaping: `O'Brien` produced broken SQL, and the same gap is an injection route | Single quotes doubled; backslashes left alone, since NPS treats them as literal characters |
 | Parameterised queries on NPS 7.x | Failed outright: the prepare/describe round-trip is refused by NPS below 11 for python clients | Server generation probed once per connection; the describe is skipped where it is refused |
-| External tables on NPS 7.x | Failed outright: the backend accepts `REMOTESOURCE` only from a compiled-in list of client literals, and `'python'` is not in the 7.x list | The literal is adapted to the server generation, so the same SQL works on 7.x and 11.x, load and unload |
+| External tables on NPS 7.x | Failed outright: the backend accepts `REMOTESOURCE` only from a compiled-in list of client literals, and `'python'` is not in the 7.x list | The driver announces client type ODBC and sends `REMOTESOURCE 'odbc'`, which both generations accept, so the same SQL works on 7.x and 11.x, load and unload |
 | Install on Python 3.9 | The `scramp==1.4.12` pin requires Python 3.10+, so pip silently backtracks to a years-old nzpy release | Relaxed to `scramp>=1.4.5` |
 | Containers under an arbitrary UID | `getpass.getuser()` raises at import where the process user has no passwd entry, which is the OpenShift default | Guarded, plus an abstime handling fix |
 | No Kerberos support | Password/MD5/SHA-256 only — `AUTH_REQ_KRB5` was a silent no-op that hung the connection | `smartwire.connect(..., kerberos=True)` authenticates from the caller's ticket cache (`kinit`), no password needed |
@@ -38,7 +38,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.8-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.9-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -62,17 +62,18 @@ cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
     USING (REMOTESOURCE 'python' DELIMITER '|') AS SELECT * FROM big_table""")
 ```
 
-Write it once, in one dialect. The driver adapts the literal to whichever
-appliance generation it is connected to.
+Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
+to `odbc`, which every appliance generation accepts from this driver.
 
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.8.dist-info/licenses/LICENSE`. Upstream copyright and
-attribution notices are unmodified. Five files differ from IBM master
-(`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `setup.py`);
+`smartwire_python-1.17.6+smart.9.dist-info/licenses/LICENSE`. Upstream copyright and
+attribution notices are unmodified. Six files differ from IBM master
+(`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
+`setup.py`); `kerberos.py` is a wholly new file;
 every changed hunk is commented, and `README-SMART.md` documents each
 change in full.
 

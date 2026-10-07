@@ -1476,6 +1476,8 @@ NEW=smartwire_python-1.17.6+smart.9-py3-none-any.whl
 OLD=smartwire_python-1.17.6+smart.8-py3-none-any.whl
 test -f "smartwire-drivers/smartwire-python/driver-src/dist/$NEW"
 git rm -q "smartwire-drivers/smartwire-python/wheels/$OLD" "smartwire-drivers/smartwire-sqlalchemy/wheels/$OLD"
+# git removes a directory when it removes the last file in it.
+mkdir -p smartwire-drivers/smartwire-python/wheels smartwire-drivers/smartwire-sqlalchemy/wheels
 cp "smartwire-drivers/smartwire-python/driver-src/dist/$NEW" smartwire-drivers/smartwire-python/wheels/
 cp "smartwire-drivers/smartwire-python/driver-src/dist/$NEW" smartwire-drivers/smartwire-sqlalchemy/wheels/
 python - <<'EOF'
