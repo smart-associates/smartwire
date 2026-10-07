@@ -249,6 +249,36 @@ class ConnectionClosedError(InterfaceError):
         super().__init__(msg if msg is not None else "connection is closed")
 
 
+class _ExactFile(object):
+    """The socket file object, with a read that never returns short.
+
+    On a blocking socket, or a socket with a timeout, a buffered socket file
+    returns fewer bytes than requested only at end of file: the server (or
+    the network) closed the connection. Stock nzpy did not check. Its
+    response loops read ``b""``, matched no message type and read again with
+    no pause, so one closed connection held one CPU core at 100% until the
+    process stopped (smartwire issue #9). Every read now raises
+    ConnectionClosedError in that case, in the handshake and after it.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def read(self, n=-1):
+        data = self._raw.read(n)
+        if n is not None and n > 0 and len(data) < n:
+            raise ConnectionClosedError(
+                "server closed the connection (wanted %d bytes, got %d)"
+                % (n, len(data)))
+        return data
+
+    def __getattr__(self, name):
+        if name == "_raw":
+            #  Not set yet (for example during copy): do not recurse.
+            raise AttributeError(name)
+        return getattr(self._raw, name)
+
+
 class DatabaseError(Error):
     """Generic exception raised for errors that are related to the database.
     This exception is currently never raised by smartwire.
@@ -1329,7 +1359,7 @@ class Connection():
             elif unix_sock is not None:
                 self._usock.connect(unix_sock)
 
-            self._sock = self._usock.makefile(mode="rwb")
+            self._sock = _ExactFile(self._usock.makefile(mode="rwb"))
             if tcp_keepalive:
                 self._usock.setsockopt(
                     socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
