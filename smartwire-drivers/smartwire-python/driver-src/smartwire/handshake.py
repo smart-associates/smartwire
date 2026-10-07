@@ -11,6 +11,7 @@ from os import environ, getpid, path
 from platform import system
 from socket import gethostname
 from sys import argv
+from warnings import warn
 
 from smartwire import core
 from smartwire import kerberos as _kerberos
@@ -58,8 +59,9 @@ AUTH_REQ_CRYPT = 4
 AUTH_REQ_MD5 = 5
 AUTH_REQ_SHA256 = 6
 #  PostgreSQL-style GSS-API exchange -- see smartwire/kerberos.py. Not the path
-#  smartwire takes today (it is offered AUTH_REQ_KRB5, code 2, because it
-#  announces NPSCLIENT_TYPE_PYTHON) but implemented so a differently
+#  smartwire takes today (it is offered AUTH_REQ_KRB5, code 2, for the ODBC
+#  and PYTHON client types that it can announce) but implemented so a
+#  differently
 #  configured appliance that offers it still authenticates.
 AUTH_REQ_GSS = 7
 AUTH_REQ_GSS_CONTINUE = 8
@@ -68,13 +70,47 @@ AUTH_REQ_GSS_CONTINUE = 8
 NPS_CLIENT = 0
 IPS_CLIENT = 1
 
+#  Client type ODBC / OLE-DB
+NPSCLIENT_TYPE_ODBC = 2
 #  Client type python
 NPSCLIENT_TYPE_PYTHON = 13
+
+
+def _announced_client_type(env=None):
+    """The CLIENT_TYPE this driver announces (smartwire issue #10).
+
+    Stock nzpy announces PYTHON (13). NPS 7.x predates that type: it lists
+    the session as "unknown", and ``nzsession abort`` and DROP SESSION refuse
+    it with 'invalid client type', so nobody can end a hung session. The
+    list of client types is compiled into the NPS backend, so only the client
+    can change. ODBC (2) is the universal client type of this driver
+    programme (see PROTOCOL.md): a first-class client on NPS 7 and NPS 11.
+
+    NZPY_CLIENT_TYPE=python (or 13) restores the stock announcement. This
+    is the switch that the NZC build of this change introduced; the driver
+    keeps that one name. The value is read one time, when this module is
+    imported. Code can also set handshake.ANNOUNCED_CLIENT_TYPE before it
+    connects.
+    """
+    env = environ if env is None else env
+    value = env.get("NZPY_CLIENT_TYPE", "").strip().lower()
+    if value in ("python", "13"):
+        return NPSCLIENT_TYPE_PYTHON
+    if value not in ("", "odbc", "2"):
+        #  A wrong value must not look like a working switch.
+        warn("smartwire: NZPY_CLIENT_TYPE=%r is not known (use 'python' "
+             "or 'odbc'); the driver announces ODBC" % value, RuntimeWarning)
+    return NPSCLIENT_TYPE_ODBC
+
+
+ANNOUNCED_CLIENT_TYPE = _announced_client_type()
 
 
 class Handshake():
 
     def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False):
+        #  The server's own reason for a refused connection, for the caller.
+        self.server_error = ""
         self._hsVersion = None
         self._protocol1 = None
         self._protocol2 = None
@@ -423,7 +459,7 @@ class Handshake():
 
                 if information == HSV2_CLIENT_TYPE:
                     val = bytearray(core.h_pack(information) +
-                                    core.h_pack(NPSCLIENT_TYPE_PYTHON))
+                                    core.h_pack(ANNOUNCED_CLIENT_TYPE))
                     if _hsVersion == CP_VERSION_5 or _hsVersion \
                             == CP_VERSION_6:
                         information = HSV2_64BIT_VARLENA_ENABLED
@@ -527,7 +563,7 @@ class Handshake():
 
                 if information == HSV2_CLIENT_TYPE:
                     val = bytearray(core.h_pack(information) +
-                                    core.h_pack(NPSCLIENT_TYPE_PYTHON))
+                                    core.h_pack(ANNOUNCED_CLIENT_TYPE))
                     if _hsVersion == CP_VERSION_5 or \
                             _hsVersion == CP_VERSION_6:
                         information = HSV2_64BIT_VARLENA_ENABLED
@@ -690,6 +726,7 @@ class Handshake():
                 return True
 
             if response == core.ERROR_RESPONSE:
-                error = str(_read(length), 'utf8')
+                error = str(_read(length), 'utf8', 'replace')
                 self.log.warning("Error occured, server response:%s", error)
+                self.server_error = error.strip().strip("\x00").strip()
                 return False

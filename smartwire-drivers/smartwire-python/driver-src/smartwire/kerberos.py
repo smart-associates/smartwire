@@ -3,8 +3,9 @@
 #
 # The appliance offers one of two Kerberos exchanges, chosen by the
 # CLIENT_TYPE the driver announced during the handshake — NOT by anything
-# the client asks for. smartwire announces NPSCLIENT_TYPE_PYTHON (13), which a
-# live sweep against NPS 7.2 puts on the AUTH_REQ_KRB5 (code 2) path (only
+# the client asks for. smartwire announces ODBC (2) by default (PYTHON (13)
+# with NZPY_CLIENT_TYPE=python). A live sweep against NPS 7.2 puts both
+# on the AUTH_REQ_KRB5 (code 2) path (only
 # client types 3 and 11 are offered the GSS path, code 7). Both are
 # implemented here — code 7 so a differently-configured appliance that
 # offers it still works instead of failing on "unsupported auth code 7".
@@ -301,8 +302,9 @@ def _read_lp(read):
 
 def sendauth_exchange(write, read, flush, host):
     """AUTH_REQ_KRB5 (code 2) — the legacy krb5_sendauth exchange smartwire
-    actually takes (it announces NPSCLIENT_TYPE_PYTHON, which the live
-    matrix puts on this path, same as the C driver's ODBC announcement).
+    actually takes (it announces ODBC by default, or PYTHON by request; the
+    live matrix puts both on this path, same as the C driver's ODBC
+    announcement).
     Raises KerberosError/KerberosUnavailable on any failure; never leaves
     a half-written token on the wire on the FIRST write (everything
     Kerberos-side that can fail happens before any byte goes out)."""

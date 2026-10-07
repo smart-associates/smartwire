@@ -754,10 +754,17 @@ def int_in(data, offset, length):
 # identical either way — the backend-driven 'u'/'U'/'l' message handlers
 # below don't depend on the literal. Set REMOTESOURCE_AUTOADAPT = False to
 # get stock smartwire behaviour.
+#
+# The python/odbc split above applies only while the driver announces PYTHON
+# (NZPY_CLIENT_TYPE=python). By default it announces ODBC (issue #10,
+# see handshake.ANNOUNCED_CLIENT_TYPE), and 'odbc' is then what both
+# generations accept. NPS 11 refuses 'python' from an ODBC session.
 REMOTESOURCE_AUTOADAPT = True
 
-_REMOTESOURCE_RE = re.compile(r"(remotesource\s*')(python|odbc|jdbc)(')",
-                              re.IGNORECASE)
+#  Group 2 is the opening quote. NPS also accepts the value with no quotes
+#  (REMOTESOURCE ODBC), so the quote is optional here.
+_REMOTESOURCE_RE = re.compile(
+    r"(remotesource\s*)(')?(python|odbc|jdbc)(?(2)'|\b)", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
 
 
@@ -926,13 +933,26 @@ class Cursor():
         connected server accepts from a python client: 'python' on NPS 11+
         (which enforces option == session client type), 'odbc' on older
         releases (which don't know 'python' but serve unknown client types
-        under the odbc literal)."""
-        major = self._nps_major_version()
-        if not major:
-            return operation
-        target = 'python' if major >= 11 else 'odbc'
-        rewritten = _REMOTESOURCE_RE.sub(
-            lambda m: m.group(1) + target + m.group(3), operation)
+        under the odbc literal).
+
+        The driver announces ODBC by default (issue #10). 'odbc' is then
+        the only value that both generations accept: NPS 7 and NPS 11
+        refuse 'python' and 'jdbc' from an ODBC session. The value can have
+        quotes or no quotes; the rewrite keeps the form that the SQL has."""
+        if handshake.ANNOUNCED_CLIENT_TYPE == handshake.NPSCLIENT_TYPE_ODBC:
+            #  No version probe is necessary.
+            target, major = 'odbc', 'any'
+        else:
+            major = self._nps_major_version()
+            if not major:
+                return operation
+            target = 'python' if major >= 11 else 'odbc'
+
+        def _replace(m):
+            quote = m.group(2) or ''
+            return m.group(1) + quote + target + quote
+
+        rewritten = _REMOTESOURCE_RE.sub(_replace, operation)
         if rewritten != operation:
             self._c.log.info(
                 "REMOTESOURCE auto-adapt: rewrote external-table "
@@ -1670,7 +1690,9 @@ class Connection():
             self._read = response.read
             self._write = response.write
         else:
-            raise ProgrammingError("Error in handshake")
+            why = hs.server_error
+            raise ProgrammingError(
+                "Error in handshake" + (": " + why if why else ""))
 
         self._cursor = self.cursor()
         #  code = self.error = None
