@@ -20,7 +20,6 @@ Exit codes: 0 = every step ran and passed on both generations. 1 = a step
 failed. 2 = a required variable is not set. 3 = INCOMPLETE: no step failed,
 but a step was skipped or a generation is absent. Only 0 is a release proof.
 """
-import datetime
 import math
 import os
 import sys
