@@ -6,7 +6,8 @@
 # pandas.api.types (_column_datatype) and splits an append into row slices,
 # which pandas 3 needs; writes each text in a catalog query or a procedure
 # call through utils.quote_string, and each uploaded column name through
-# utils.quote_identifier.
+# utils.quote_identifier; reconnect() keeps the autocommit setting; reads
+# the message of a pyodbc error from args; fixes a %-format in a TypeError.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -199,9 +200,15 @@ class IdaDataBase(object):
         if isinstance(dsn, dict)==False:
             for arg,name in zip([dsn, uid, pwd],['dsn','uid','pwd']):
               if not isinstance(arg, six.string_types):
-                raise TypeError("Argument '%s' of type %, expected : string type."%(name,type(arg)))
+                # Smart Associates: "%s," (upstream "%," raised ValueError:
+                # unsupported format character, in the place of this TypeError).
+                raise TypeError("Argument '%s' of type %s, expected : string type."%(name,type(arg)))
 
         self.data_source_name = dsn
+
+        # Smart Associates: kept for reconnect(), which upstream left at the
+        # driver's default (autocommit on for smartwire, off for pyodbc).
+        self._autocommit_setting = autocommit
 
 
         # default value for _database_system is db2
@@ -319,12 +326,8 @@ class IdaDataBase(object):
             SQL_DBCLOB to SQL_WLONGVARCHAR
             """
 
-            import pyodbc
             try:
-                self._con = pyodbc.connect(self._connection_string, autocommit=autocommit)
-                self._con.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8')
-                self._con.setdecoding(pyodbc.SQL_WCHAR, encoding='utf-8')
-                self._con.setencoding(encoding='utf-8')
+                self._con = self._connect_odbc()
             except Exception as e:
                 raise IdaDataBaseError(str(e))
             try:
@@ -1329,7 +1332,9 @@ class IdaDataBase(object):
                 self._prepare_and_execute(query)
             except Exception as e:
                 if self._con_type == "odbc":
-                    raise NameError(e.value[-1])
+                    # Smart Associates: args, not value: a pyodbc error has no
+                    # .value (pypyodbc's had), so this raised AttributeError.
+                    raise NameError(e.args[-1] if e.args else str(e))
                 else:
                     if self._is_netezza_system():
                         if "ERROR:  relation does not exist" in str(e.args[0]):
@@ -1749,10 +1754,11 @@ class IdaDataBase(object):
         try:
             self._check_connection()
         except IdaDataBaseError:
+            # Smart Associates: a reconnected session keeps the autocommit
+            # setting (and, for ODBC, the UTF-8 setup) of the first one.
             if self._con_type == 'odbc':
-                import pyodbc
                 try:
-                    self._con = pyodbc.connect(self._connection_string)
+                    self._con = self._connect_odbc()
                 except:
                     raise
                 else:
@@ -1761,6 +1767,7 @@ class IdaDataBase(object):
                 import smartwire as nzpy
                 try:
                     self._con = nzpy.connect(**(self._connection_string))
+                    self._con.autocommit = self._autocommit_setting
                 except:
                     raise
                 else:
@@ -2381,7 +2388,8 @@ class IdaDataBase(object):
             try:
                 self._con.cursor()
             except Exception as e:
-                raise IdaDataBaseError(e.value[-1])
+                # Smart Associates: args, not value (see rename).
+                raise IdaDataBaseError(e.args[-1] if e.args else str(e))
         elif self._con_type == "nzpy":
             try:
                 self._con.cursor().execute("select 1")
@@ -2402,6 +2410,21 @@ class IdaDataBase(object):
                     read_sql("SELECT TABLEID FROM SYSCAT.TABLES LIMIT 1", self._con)
             except Exception as e:
                 raise IdaDataBaseError("The connection is closed")
+
+    def _connect_odbc(self):
+        """
+        Open an ODBC connection with the autocommit setting given to
+        __init__ and UTF-8 text in both directions.
+        """
+        # Smart Associates: one place for __init__ and reconnect(). Upstream
+        # reconnected with neither the autocommit setting nor the UTF-8 setup.
+        import pyodbc
+        con = pyodbc.connect(self._connection_string,
+                             autocommit=self._autocommit_setting)
+        con.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8')
+        con.setdecoding(pyodbc.SQL_WCHAR, encoding='utf-8')
+        con.setencoding(encoding='utf-8')
+        return con
 
     def _retrieve_cache(self, cache):
         """

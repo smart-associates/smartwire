@@ -65,6 +65,7 @@ jobs:
           pip install "pandas>=3" numpy six lazy
           python test/upload_test.py
           python test/quoting_test.py
+          python test/connection_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py

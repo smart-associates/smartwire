@@ -275,9 +275,36 @@ def step_nza_canary(host, idadb, major):
             _drop(idadb, t)
 
 
+def step_reconnect(host, idadb, major):
+    """After reconnect(), autocommit=False still means a transaction."""
+    table = "SWPYIDA_E2E_RECONNECT"
+    _drop(idadb, table)
+    idadb.ida_query("CREATE TABLE %s (X INT)" % table)
+    tx = nzpyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
+                              "user": USER, "password": PASSWORD},
+                             autocommit=False)
+    try:
+        tx._con.close()
+        tx.reconnect()
+        # Upstream left the new session at the driver's default: autocommit
+        # on, so the INSERT below committed and rollback() undid nothing.
+        tx.ida_query("INSERT INTO %s VALUES (1)" % table)
+        tx.rollback()
+        count = int(idadb.ida_scalar_query("SELECT COUNT(*) FROM %s" % table))
+        assert count == 0, ("after reconnect and rollback the table has %d "
+                            "row(s): the session was in autocommit" % count)
+        return "autocommit=False kept by reconnect(): INSERT rolled back"
+    finally:
+        try:
+            tx._con.close()
+        except Exception:
+            pass
+        _drop(idadb, table)
+
+
 STEPS = [("upload", step_upload), ("chunked", step_chunked),
          ("series_stats", step_series_stats), ("quoting", step_quoting),
-         ("nza_canary", step_nza_canary)]
+         ("nza_canary", step_nza_canary), ("reconnect", step_reconnect)]
 
 
 def run(host):
