@@ -7,7 +7,8 @@
 # which pandas 3 needs; writes each text in a catalog query or a procedure
 # call through utils.quote_string, and each uploaded column name through
 # utils.quote_identifier; reconnect() keeps the autocommit setting; reads
-# the message of a pyodbc error from args; fixes a %-format in a TypeError.
+# the message of a pyodbc error from args; fixes a %-format in a TypeError;
+# says how to install pyodbc, which is now optional.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -2418,7 +2419,13 @@ class IdaDataBase(object):
         """
         # Smart Associates: one place for __init__ and reconnect(). Upstream
         # reconnected with neither the autocommit setting nor the UTF-8 setup.
-        import pyodbc
+        try:
+            import pyodbc
+        except ImportError:
+            raise ImportError("An ODBC connection needs pyodbc, which is the "
+                              "'odbc' extra of this package: pip install "
+                              "'nzpyida[odbc]'. A connection with a dict uses "
+                              "smartwire-python and needs no ODBC driver.")
         con = pyodbc.connect(self._connection_string,
                              autocommit=self._autocommit_setting)
         con.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8')

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
-# (import smartwire as nzpy) in the place of IBM nzpy.
+# (import smartwire as nzpy) in the place of IBM nzpy; pyodbc is the 'odbc'
+# extra and pypyodbc is not required.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -68,9 +69,13 @@ classifiers = [
       ]
 
 setup(name='nzpyida',
-      install_requires=['pandas','numpy','six','pypyodbc','pyodbc', 'lazy', 'smartwire-python'],
+      # Smart Associates: pyodbc is the 'odbc' extra (it needs the unixODBC
+      # library at run time, and the smartwire path does not use it);
+      # pypyodbc is not imported anywhere and is gone.
+      install_requires=['pandas','numpy','six', 'lazy', 'smartwire-python'],
 
       extras_require={
+        'odbc':['pyodbc'],
         'jdbc':['JayDeBeApi==1.*', 'Jpype1==0.6.3'],
         'test':['pytest', 'flaky==3.4.0'],
         'doc':['sphinx', 'ipython', 'numpydoc', 'sphinx_rtd_theme']
