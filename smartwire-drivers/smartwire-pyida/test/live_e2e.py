@@ -48,6 +48,9 @@ def connect(host):
 
 def _drop(idadb, table):
     try:
+        # exists_table reads a cache of the table list: refresh it, or a table
+        # left by an earlier run or made by a procedure is not seen.
+        idadb._reset_attributes("cache_show_tables")
         if idadb.exists_table(table):
             idadb.drop_table(table)
     except Exception as exc:
@@ -190,8 +193,91 @@ def step_series_stats(host, idadb, major):
         _drop(idadb, table)
 
 
+def step_quoting(host, idadb, major):
+    """Text with ' and % in a column name, a filter value and a loc index."""
+    table = "SWPYIDA_E2E_QUOTING"
+    _drop(idadb, table)
+    names = ["O'Brien", "50%", "a%%b", "x') OR ('1'='1", "plain"]
+    # A ' is legal in a Netezza column name (a " is not).
+    frame = pd.DataFrame({"KEY": names, "it's": [1.0, 2.0, 3.0, 4.0, 5.0]})
+    try:
+        idadf = nzpyida.IdaDataFrame(idadb, idadb.as_idadataframe(
+            frame, table).tablename, indexer="KEY")
+        assert list(idadf.columns) == ["KEY", "it's"], list(idadf.columns)
+        bad = []
+        for i, name in enumerate(names):
+            # Filter: upstream did not double the ', and get_state() used
+            # the text as a %-format.
+            got = idadf[idadf["KEY"] == name].head()
+            rows = [tuple(r) for r in got.itertuples(index=False, name=None)]
+            if rows != [(name, float(i + 1))]:
+                bad.append("filter %r: %r" % (name, rows))
+            # loc with one value: upstream wrote it between quotes as it was.
+            got = idadf.loc[name].head()
+            rows = [tuple(r) for r in got.itertuples(index=False, name=None)]
+            if rows != [(name, float(i + 1))]:
+                bad.append("loc %r: %r" % (name, rows))
+        # Upstream returned every row for this value (the WHERE was bypassed).
+        got = idadf[idadf["KEY"] == "nobody') OR ('1'='1"].head()
+        if len(got):
+            bad.append("filter injection returned %d rows" % len(got))
+        # loc with a list: upstream wrote the Python repr of the list.
+        got = idadf.loc[["O'Brien", "50%"]].head()
+        keys = sorted(got["KEY"])
+        if keys != ["50%", "O'Brien"]:
+            bad.append("loc list: %r" % keys)
+        mean = float(idadf["it's"].mean())
+        if mean != 3.0:
+            bad.append("mean of column it's: %r" % mean)
+        assert not bad, "; ".join(bad)
+        return "%d values with ' and %% via filter, loc and loc list; an " \
+               "injected OR matches nothing; column it's uploaded and " \
+               "averaged" % len(names)
+    finally:
+        _drop(idadb, table)
+
+
+def step_nza_canary(host, idadb, major):
+    """A crafted id cannot end the parameter literal of an NZA call.
+
+    With upstream code the payload's parameters reach NZA and, when the CALL
+    succeeds, the DROP runs. On the NPS 7.2 lab NZA fails to create its
+    output table (NZAUT-0199E, as for corr), so the DROP is not reached there
+    either: the step proves the fixed code (the payload arrives as the value
+    of a parameter), the filter check of step quoting proves the old defect.
+    """
+    from nzpyida.statistics import train_test_split
+    canary, table = "SWPYIDA_E2E_CANARY", "SWPYIDA_E2E_SPLIT"
+    for t in (canary, table, table + "_TRAIN", table + "_TEST"):
+        _drop(idadb, t)
+    idadb.ida_query("CREATE TABLE %s (X INT)" % canary)
+    # Upstream wrote the id into the parameter literal as it was. This id
+    # completes the parameters, ends the literal and the CALL, and drops the
+    # canary: with upstream code the CALL succeeds and the DROP runs.
+    payload = ("ID,traintable=%s_TRAIN,testtable=%s_TEST,fraction=0.5,seed=1,"
+               "outtabletype=table'); DROP TABLE %s; --" % (table, table, canary))
+    try:
+        idadf = idadb.as_idadataframe(pd.DataFrame({"ID": range(10)}), table)
+        error = None
+        try:
+            train_test_split(idadf, table + "_TRAIN", table + "_TEST",
+                             payload, 0.5, 1)
+        except Exception as exc:
+            error = "%s: %s" % (type(exc).__name__, str(exc).strip()[:90])
+        idadb._reset_attributes("cache_show_tables")
+        assert idadb.exists_table(canary), \
+            "the canary table was dropped: the id ran as SQL (%s)" % error
+        if error is None:
+            return "NZA accepted the id as text; canary intact"
+        return "canary intact; the call failed as one statement (%s)" % error
+    finally:
+        for t in (canary, table, table + "_TRAIN", table + "_TEST"):
+            _drop(idadb, t)
+
+
 STEPS = [("upload", step_upload), ("chunked", step_chunked),
-         ("series_stats", step_series_stats)]
+         ("series_stats", step_series_stats), ("quoting", step_quoting),
+         ("nza_canary", step_nza_canary)]
 
 
 def run(host):

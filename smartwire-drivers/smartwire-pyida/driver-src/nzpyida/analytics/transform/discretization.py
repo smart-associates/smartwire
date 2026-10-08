@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -16,6 +19,7 @@ information provided by the original attribute as possible. Data set discretizat
 should preserve the relationship between the class and the discretized attributes
 if the data set is to be used for creation of a classification model.
 """
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.base import IdaDataBase
 from nzpyida.analytics.utils import map_to_props, materialize_df, make_temp_table_name
@@ -118,7 +122,7 @@ class Discretization:
         })
 
         try:
-            self.idadb.ida_query(f'call NZA..APPLY_DISC(\'{params}\')')
+            self.idadb.ida_query(f'call NZA..APPLY_DISC({quote_string(params)})')
         finally:
             if need_delete:
                 self.idadb.drop_view(temp_view_name)

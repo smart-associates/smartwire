@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the table and schema names of
+# the catalog queries are SQL literals (nzpyida.utils.quote_string).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -998,8 +1000,8 @@ class IdaDataFrame(object):
         pk = NULL
         # on Netezza primary keys are not supported
         if not self._idadb._is_netezza_system():
-            pk = self.ida_query("SELECT NAME FROM SYSIBM.SYSCOLUMNS WHERE TBNAME = '" +
-                                name + "' AND KEYSEQ > 0 ORDER BY KEYSEQ ASC", first_row_only = True)
+            pk = self.ida_query("SELECT NAME FROM SYSIBM.SYSCOLUMNS WHERE TBNAME = " +
+                                nzpyida.utils.quote_string(name) + " AND KEYSEQ > 0 ORDER BY KEYSEQ ASC", first_row_only = True)
         if pk:
             return pk[0]
         else:
@@ -2361,13 +2363,13 @@ class IdaDataFrame(object):
                             "ELSE substr(TYPE_NAME, 1, strpos(TYPE_NAME,'(')-1) END AS TYPENAME " +
                             "FROM _V_SYS_COLUMNS ")
             # hidden Netezza columns are not included in the set of columns of this data frame
-            query_where1 = "WHERE TABLE_NAME = \'%s\' AND COLUMN_NAME NOT IN " + nz_hidden_columns
-            query_where2 = "AND SCHEMA = \'%s\' "
+            query_where1 = "WHERE TABLE_NAME = %s AND COLUMN_NAME NOT IN " + nz_hidden_columns
+            query_where2 = "AND SCHEMA = %s "
             query_order_by = "ORDER BY ORDINAL_POSITION "
         else:
             query_select = "SELECT COLNAME, TYPENAME FROM SYSCAT.COLUMNS "
-            query_where1 = "WHERE TABNAME = \'%s\' "
-            query_where2 = "AND TABSCHEMA = \'%s\' "
+            query_where1 = "WHERE TABNAME = %s "
+            query_where2 = "AND TABSCHEMA = %s "
             query_order_by = "ORDER BY COLNO"
 
         if name.find("TEMP_VIEW_") == 0:
@@ -2376,9 +2378,12 @@ class IdaDataFrame(object):
             #the IdaDataFrame, the schema name cannot be assumed as the same of
             #the IdaDataFrame. Also mind that the name of the temporary view
             #is thought to be random enough to avoid collisions
-            data = self.ida_query((query_select + query_where1 + query_order_by)%(name))
+            # Smart Associates: the names are SQL literals (utils.quote_string).
+            data = self.ida_query((query_select + query_where1 + query_order_by)%(
+                nzpyida.utils.quote_string(name)))
         else:
-            data = self.ida_query((query_select + query_where1 + query_where2 + query_order_by)%(name, self.schema))
+            data = self.ida_query((query_select + query_where1 + query_where2 + query_order_by)%(
+                nzpyida.utils.quote_string(name), nzpyida.utils.quote_string(self.schema)))
 
         # Workaround for some ODBC version which does not get the entire
         # string of the column name in the cursor descriptor.

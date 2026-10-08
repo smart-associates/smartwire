@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -8,6 +11,7 @@
 #
 # The full license is in the LICENSE file, distributed with this software.
 #-----------------------------------------------------------------------------
+from nzpyida.utils import quote_string
 from nzpyida.base import IdaDataBase
 from nzpyida.frame import IdaDataFrame
 from nzpyida.analytics.utils import map_to_props, call_proc_df_in_out
@@ -57,7 +61,7 @@ class ModelManager:
             True if the model with the given name exists, otherwise False
         """
 
-        ret = self.idadb.ida_query(f'call NZA..MODEL_EXISTS(\'model={name}\')')
+        ret = self.idadb.ida_query(f'call NZA..MODEL_EXISTS({quote_string("model=" + str(name))})')
         return not ret.empty and ret[0]
 
     def drop_model(self, name: str):
@@ -71,7 +75,7 @@ class ModelManager:
         """
 
         if self.model_exists(name):
-            self.idadb.ida_query(f'call NZA..DROP_MODEL(\'model={name}\')')
+            self.idadb.ida_query(f'call NZA..DROP_MODEL({quote_string("model=" + str(name))})')
     
     def copy_model(self, name: str, copy_name: str):
         """
@@ -88,7 +92,7 @@ class ModelManager:
             The name of the copy of the model to be created in the current database
         """
         
-        self.idadb.ida_query(f'call NZA..COPY_MODEL(\'model={name},copy={copy_name}\')')
+        self.idadb.ida_query(f'call NZA..COPY_MODEL({quote_string("model=" + str(name) + ",copy=" + str(copy_name))})')
     
 
     def alter_model(self, model: str, name: str=None, owner: str=None, description: str=None, 
@@ -137,7 +141,7 @@ class ModelManager:
         }
         params_s = map_to_props(params)
         if self.model_exists(model):
-            self.idadb.ida_query(f'call NZA..ALTER_MODEL(\'{params_s}\')')
+            self.idadb.ida_query(f'call NZA..ALTER_MODEL({quote_string(params_s)})')
         
     def grant_model(self, model: str, privilege: str, user: List[str]=None, 
                         group: List[str]=None, grant_option: bool=False):
@@ -169,7 +173,7 @@ class ModelManager:
         }
         params_s = map_to_props(params)
         if self.model_exists(model):
-            self.idadb.ida_query(f'call NZA..GRANT_MODEL(\'{params_s}\')')
+            self.idadb.ida_query(f'call NZA..GRANT_MODEL({quote_string(params_s)})')
 
     def revoke_model(self, model: str, privilege: List[str], user: List[str]=None, group: List[str]=None):
         """
@@ -196,7 +200,7 @@ class ModelManager:
         }
         params_s = map_to_props(params)
         if self.model_exists(model):
-            self.idadb.ida_query(f'call NZA..REVOKE_MODEL(\'{params_s}\')')
+            self.idadb.ida_query(f'call NZA..REVOKE_MODEL({quote_string(params_s)})')
 
     def list_privileges(self, user: str=None, grant: bool=False):
         """
@@ -218,6 +222,6 @@ class ModelManager:
         }
         cursor = self.idadb._con.cursor()
         params_s = map_to_props(params)
-        cursor.execute(f'call NZA..LIST_PRIVILEGES(\'{params_s}\')')
+        cursor.execute(f'call NZA..LIST_PRIVILEGES({quote_string(params_s)})')
         return ' ' + cursor.notices[0]
         # return self.idadb.ida_query(f'call NZA..LIST_PRIVILEGES(\'{params_s}\')')

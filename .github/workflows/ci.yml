@@ -64,8 +64,10 @@ jobs:
         run: |
           pip install "pandas>=3" numpy six lazy
           python test/upload_test.py
+          python test/quoting_test.py
           pip install "pandas<3"
           python test/upload_test.py
+          python test/quoting_test.py
       - name: rebuild both wheels from driver-src
         run: |
           pip install setuptools wheel

@@ -3,7 +3,8 @@
 # Modified by Smart Associates Limited, 2026: the single-column results of
 # quantile, mad, count, count_distinct, std, var, mean, ida_sum and median are
 # read by position (.iloc[0]), which pandas 3 needs; mad measures the
-# deviation from the mean, not from its absolute value.
+# deviation from the mean, not from its absolute value; the parameters of
+# train_test_split are one SQL literal (nzpyida.utils.quote_string).
 # -----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -823,8 +824,12 @@ def corr(idadf):
 def train_test_split(idadf, train_table, test_table, id, fraction, seed):
     table_name = idadf.internal_state.current_state
 
-    query = "CALL nza..SPLIT_DATA('intable = " + table_name + ",id = " + id + ",traintable = " + train_table + ",testtable= " + test_table + ",fraction= " + str(
-        fraction) + ",seed=" + str(seed) + ",outtabletype=table" + "');"
+    # Smart Associates: the parameter string is one SQL literal; upstream
+    # wrote id, train_table and test_table into it unquoted.
+    params = ("intable = " + table_name + ",id = " + id + ",traintable = " + train_table +
+              ",testtable= " + test_table + ",fraction= " + str(fraction) + ",seed=" + str(seed) +
+              ",outtabletype=table")
+    query = "CALL nza..SPLIT_DATA(%s);" % nzpyida.utils.quote_string(params)
 
     df = idadf.ida_query(query)
     idadf.commit()

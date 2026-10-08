@@ -32,6 +32,10 @@ Executables (custom Python code that runs inside the database).
 | The one-column results of `mean`, `std`, `var`, `median`, `sum`, `count`, `count_distinct`, `mad` and `quantile` are read with `.iloc[0]` | pandas 3 reads `series[0]` as a label, and these raised `KeyError` |
 | `mad` measures the deviation from the mean | Upstream measured it from `abs(mean)`: for a column with a negative mean the value was wrong (7.75 in the place of 2.125 in the live test) |
 | `tests/test_filtering.py` reads Series values with `.iloc[0]` | The same pandas 3 change, in IBM's own test |
+| Each text that goes between single quotes in SQL goes through `quote_string` in `utils.py`: filter values, `loc` index values, the parameter string of each NZA procedure call (21 calls in `analytics/`, `train_test_split`, `_call_stored_procedure`), catalog lookups, `concat` keys, `entropy` targets | A `'` is legal in a Netezza column, table, schema or model name. Upstream wrote such text between quotes as it was: a filter on `nobody') OR ('1'='1` returned every row of the table (live test, NPS 7.2), and a column name could end the parameter literal of an NZA call and append its own SQL |
+| A filter value and a `loc` index value have each `%` doubled | `get_state()` in `internals.py` uses the SQL of a view as a `%` format: a filter on `50%` raised an error, and one on `a%%b` silently became `a%b` |
+| `loc` writes a list of index values as SQL literals | Upstream wrote the Python repr of the list (`["O'Brien"]` became the identifier `"O'Brien"`), and its `replace("'", "\'")` changed nothing |
+| An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
 
 Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:
 connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
@@ -42,7 +46,8 @@ connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
 | Test | What it proves | Needs |
 |---|---|---|
 | `test/upload_test.py` | Each value type becomes the right SQL literal, and each pandas dtype the right column type | Nothing. Run it under pandas 2 and pandas 3 |
-| `test/live_e2e.py` | A round trip of hostile values, a chunked append, and the statistics of one column, on one NPS 7.x and one NPS 11.x system | `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`, `SMARTWIRE_TEST_PASSWORD` (see the file) |
+| `test/quoting_test.py` | A name or a text with a `'` in it stays one literal in a filter, an NZA call and `train_test_split` | Nothing |
+| `test/live_e2e.py` | A round trip of hostile values, a chunked append, the statistics of one column, text with `'` and `%` through filter and `loc`, and a crafted NZA parameter (a canary table must survive), on one NPS 7.x and one NPS 11.x system | `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`, `SMARTWIRE_TEST_PASSWORD` (see the file) |
 | `driver-src/nzpyida/tests/` | IBM's own suite: `pytest nzpyida/tests --hostname <host> --dsn <db> --uid <user> --pwd <password> --esri false` | A lab system. The geo tests need the ESRI sample tables `SAMPLES.GEO_*` |
 
 IBM's suite has failures that are not caused by this fork. With pandas 2 on

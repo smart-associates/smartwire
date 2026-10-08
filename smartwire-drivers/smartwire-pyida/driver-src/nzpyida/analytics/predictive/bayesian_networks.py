@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -28,6 +31,7 @@ qualitative description of the relationship structure observed in the data
 """
 
 from typing import Tuple, List
+from nzpyida.utils import quote_string
 from nzpyida.analytics.model_manager import ModelManager
 from nzpyida.frame import IdaDataFrame
 from nzpyida.base import IdaDataBase
@@ -380,7 +384,7 @@ class TreeBayesNetworkBase(PredictiveModeling):
         params_s = map_to_props(params)
 
         try:
-            in_df.ida_query(f'call NZA..TBNET1G(\'{params_s}\')')
+            in_df.ida_query(f'call NZA..TBNET1G({quote_string(params_s)})')
         finally:
             if need_delete:
                 in_df._idadb.drop_view(temp_view_name)

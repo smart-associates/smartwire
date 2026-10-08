@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
 # (import smartwire as nzpy) in the place of IBM nzpy; quotes each uploaded
-# value in one place (_sql_literal); chooses column types with
+# value in one place (utils.sql_literal); chooses column types with
 # pandas.api.types (_column_datatype) and splits an append into row slices,
-# which pandas 3 needs.
+# which pandas 3 needs; writes each text in a catalog query or a procedure
+# call through utils.quote_string, and each uploaded column name through
+# utils.quote_identifier.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -616,7 +618,7 @@ class IdaDataBase(object):
 
         where_part = ""
         if not show_all:
-            where_part = ("AND TABSCHEMA = '%s' " % self.current_schema)
+            where_part = ("AND TABSCHEMA = %s " % nzpyida.utils.quote_string(self.current_schema))
 
         if self._is_netezza_system():
             query = ("SELECT SCHEMA as TABSCHEMA, OBJNAME as TABNAME, OWNER, " +
@@ -818,17 +820,18 @@ class IdaDataBase(object):
 
         if self._is_netezza_system():
             # on Netezza the model schema part of the model name is ignored
-            modelquery = "SELECT count(*) FROM INZA.V_NZA_MODELS WHERE MODELNAME ='%s'"%modelname
+            modelquery = "SELECT count(*) FROM INZA.V_NZA_MODELS WHERE MODELNAME = %s" % nzpyida.utils.quote_string(modelname)
             modelexists = self.ida_scalar_query(modelquery) >= 1
             if modelexists:
                 return True
         else:
             # check if schema exists to avoid exception thrown by idax.list_models
-            schemaquery = "SELECT count(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = '%s'"%modelschema
+            schemaquery = "SELECT count(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = %s" % nzpyida.utils.quote_string(modelschema)
             schemaexists = self.ida_scalar_query(schemaquery) >= 1
             if not schemaexists:
                 return False
-            data = self.ida_query("call idax.list_models('schema=%s, where=MODELNAME=''%s''')" % (modelschema, modelname))
+            data = self.ida_query("call idax.list_models(%s)" % nzpyida.utils.quote_string(
+                "schema=%s, where=MODELNAME=%s" % (modelschema, nzpyida.utils.quote_string(modelname))))
             if not data.empty:
                 return True
 
@@ -2059,16 +2062,19 @@ class IdaDataBase(object):
         # otherwise we have to create it
         if self._is_netezza_system() & ("." in tablename):
             schemaname, tabname = tablename.split(".")
-            if self.ida_scalar_query("SELECT COUNT(*) FROM _V_SCHEMA WHERE SCHEMA='%s'"%schemaname) == 0:
+            if self.ida_scalar_query("SELECT COUNT(*) FROM _V_SCHEMA WHERE SCHEMA=%s" % nzpyida.utils.quote_string(schemaname)) == 0:
                 self.ida_query("CREATE SCHEMA " + schemaname)
 
         column_string = ''
         for column in dataframe.columns:
+            # Smart Associates: a name from the DataFrame is quoted with
+            # utils.quote_identifier, so a " in it cannot change the DDL.
             datatype = _column_datatype(dataframe[column])
+            name = nzpyida.utils.quote_identifier(str(column).strip())
             if column == primary_key:
-                column_string += "\"%s\" %s NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), datatype, str(column).strip())
+                column_string += "%s %s NOT NULL, PRIMARY KEY (%s)," % (name, datatype, name)
             else:
-                column_string += "\"%s\" %s," % (str(column).strip(), datatype)
+                column_string += "%s %s," % (name, datatype)
         if column_string[-1] == ',':
             column_string = column_string[:-1]
 
@@ -2195,7 +2201,9 @@ class IdaDataBase(object):
         if schema is None or schema.strip() == '':
             schema = self.current_schema
         tablename = nzpyida.utils.check_tablename(tablename, self._upper_cased)
-        column_string = '\"%s\"' % '\", \"'.join([str(x).strip() for x in dataframe.columns])
+        # Smart Associates: names from the DataFrame, quoted with
+        # utils.quote_names (see _create_table).
+        column_string = nzpyida.utils.quote_names([str(x).strip() for x in dataframe.columns])
         row_string = ''
 
         # Save in a list columns that are booleans
@@ -2215,11 +2223,11 @@ class IdaDataBase(object):
         row_separator = sepstr1
         for rows in dataframe.values:
             # Smart Associates: each value becomes a literal in one place,
-            # _sql_literal. Upstream replaced each backslash with an
+            # nzpyida.utils.sql_literal. Upstream replaced each backslash with an
             # apostrophe (C:\temp was stored as C:'temp) and put every value
             # that was not a str, bool or datetime into the SQL unquoted, so
             # the str() of such a value ran as SQL.
-            value_string = ','.join(_sql_literal(value, boolean_flaglist[colindex])
+            value_string = ','.join(nzpyida.utils.sql_literal(value, boolean_flaglist[colindex])
                                     for colindex, value in enumerate(rows))
             row_string += (row_separator + " %s ") % value_string
             row_separator = sepstr2
@@ -2283,10 +2291,10 @@ class IdaDataBase(object):
         if alg_name is None:
             alg_name = proc_name
         if self._is_netezza_system():
-            query = ("SELECT COUNT(*) FROM NZA.._V_PROCEDURE WHERE UPPER(PROCEDURE)='%s'") % proc_name
+            query = ("SELECT COUNT(*) FROM NZA.._V_PROCEDURE WHERE UPPER(PROCEDURE)=%s") % nzpyida.utils.quote_string(proc_name)
         else:
-            query = ("SELECT COUNT(*) FROM SYSCAT.ROUTINES WHERE ROUTINENAME='%s" +
-                     "' AND ROUTINEMODULENAME = 'IDAX'") % proc_name
+            query = ("SELECT COUNT(*) FROM SYSCAT.ROUTINES WHERE ROUTINENAME=%s" +
+                     " AND ROUTINEMODULENAME = 'IDAX'") % nzpyida.utils.quote_string(proc_name)
         flag = self.ida_scalar_query(query)
 
         if int(flag) == False:
@@ -2329,7 +2337,10 @@ class IdaDataBase(object):
             else:
                 tmp.append("%s=%s" % (key, value))
         try:
-            call = "CALL %s.%s('%s')" % (sp_schema, sp_name, ",".join(tmp))
+            # Smart Associates: the parameter string is one SQL literal, so a
+            # quote in a name or a value (legal in a Netezza identifier)
+            # cannot end it early.
+            call = "CALL %s.%s(%s)" % (sp_schema, sp_name, nzpyida.utils.quote_string(",".join(tmp)))
             result = self._prepare_and_execute(call)
         except:
             if self._is_netezza_system():
@@ -2469,46 +2480,3 @@ def _column_datatype(series):
         return "SMALLINT"
     return "VARCHAR(255)"
 
-
-# Smart Associates: one SQL literal for one uploaded value.
-# Numbers are written from int() or repr(float()), which can only produce
-# digits, a sign, a point and an exponent. Every other value is quoted, with
-# each ' doubled: Netezza reads a backslash in a string literal as itself
-# (verified on NPS 7.2 and NPS 11.2), so a backslash is left as it is.
-def _sql_literal(value, smallint=False):
-    """
-    Return the SQL literal for one value of a DataFrame that is uploaded.
-
-    Parameters
-    ----------
-    value : object
-        The value. None, NaN, NaT and pd.NA give NULL. An infinite float
-        gives 'Infinity'::DOUBLE or '-Infinity'::DOUBLE.
-    smallint : bool, default: False
-        True if the column is SMALLINT (see _column_datatype): a boolean
-        then gives 1 or 0, as upstream did.
-
-    Raises
-    ------
-    ValueError
-        The value is a string that contains a NUL character, which a
-        Netezza string cannot hold.
-    """
-    if value is None or (pd.api.types.is_scalar(value) and pd.isnull(value)):
-        return "NULL"
-    if isinstance(value, (bool, np.bool_)):
-        if smallint:
-            return "1" if value else "0"
-        return "'True'" if value else "'False'"
-    if isinstance(value, (six.integer_types, np.integer)):
-        return str(int(value))
-    if isinstance(value, (float, np.floating)):
-        if math.isinf(value):
-            # Typed, so that it unions with the numbers of the other rows.
-            return "'%sInfinity'::DOUBLE" % ("-" if value < 0 else "")
-        return repr(float(value))
-    text = str(value)
-    if "\x00" in text:
-        raise ValueError("Cannot upload %r: a Netezza string cannot hold a "
-                         "NUL character" % (text,))
-    return "'%s'" % text.replace("'", "''")

@@ -1,5 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: quote_identifier, quote_names,
+# quote_string and sql_literal, the one place where a name or a value becomes
+# SQL.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -16,9 +19,99 @@ import warnings
 from time import time
 from functools import wraps
 
+import math
+
+import numpy as np
 import six
 import pandas as pd
 from copy import deepcopy
+
+#-----------------------------------------------------------------------------
+# Smart Associates: SQL quoting.
+#
+# Upstream wrote names into SQL as '"' + name + '"' and text as "'" + text +
+# "'". A column name is not checked anywhere (it comes from the database
+# catalog or from a DataFrame), so a name such as  x", (select ...) as "y
+# ran as SQL inside an ordinary statistics call, and a filter value such as
+# O'Brien broke the statement. Each name and each text now becomes SQL here.
+
+def quote_identifier(name):
+    """
+    Return name as a delimited SQL identifier: in double quotes, with each
+    double quote inside it doubled. The case of name is kept.
+
+    Raises
+    ------
+    ValueError
+        name contains a NUL character, which no identifier can hold.
+    """
+    name = str(name)
+    if "\x00" in name:
+        raise ValueError("Identifier %r contains a NUL character" % name)
+    return '"%s"' % name.replace('"', '""')
+
+def quote_names(names):
+    """
+    Return the names, each one a delimited identifier, separated by ", ".
+    """
+    return ", ".join(quote_identifier(name) for name in names)
+
+def quote_string(text):
+    """
+    Return text as an SQL string literal: in single quotes, with each single
+    quote inside it doubled. Netezza reads a backslash in a string literal as
+    itself, so a backslash is left as it is.
+
+    Raises
+    ------
+    ValueError
+        text contains a NUL character, which a Netezza string cannot hold.
+    """
+    text = str(text)
+    if "\x00" in text:
+        raise ValueError("Cannot use %r in SQL: a Netezza string cannot hold "
+                         "a NUL character" % text)
+    return "'%s'" % text.replace("'", "''")
+
+# Smart Associates: one SQL literal for one value (an uploaded value, a filter
+# value, an index value of loc).
+# Numbers are written from int() or repr(float()), which can only produce
+# digits, a sign, a point and an exponent. Every other value is quoted, with
+# each ' doubled: Netezza reads a backslash in a string literal as itself
+# (verified on NPS 7.2 and NPS 11.2), so a backslash is left as it is.
+def sql_literal(value, smallint=False):
+    """
+    Return the SQL literal for one value.
+
+    Parameters
+    ----------
+    value : object
+        The value. None, NaN, NaT and pd.NA give NULL. An infinite float
+        gives 'Infinity'::DOUBLE or '-Infinity'::DOUBLE.
+    smallint : bool, default: False
+        True if the column is SMALLINT (see _column_datatype): a boolean
+        then gives 1 or 0, as upstream did.
+
+    Raises
+    ------
+    ValueError
+        The value is a string that contains a NUL character, which a
+        Netezza string cannot hold.
+    """
+    if value is None or (pd.api.types.is_scalar(value) and pd.isnull(value)):
+        return "NULL"
+    if isinstance(value, (bool, np.bool_)):
+        if smallint:
+            return "1" if value else "0"
+        return "'True'" if value else "'False'"
+    if isinstance(value, (six.integer_types, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if math.isinf(value):
+            # Typed, so that it unions with the numbers of the other rows.
+            return "'%sInfinity'::DOUBLE" % ("-" if value < 0 else "")
+        return repr(float(value))
+    return quote_string(value)
 
 #-----------------------------------------------------------------------------
 # Environment variable setter
