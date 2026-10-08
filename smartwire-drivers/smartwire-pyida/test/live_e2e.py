@@ -1,0 +1,259 @@
+"""Live end-to-end test of the smartwire-pyida corrections on real appliances.
+
+Hosts and credentials come from the environment, so that no lab address or
+password is in the repository:
+
+    SMARTWIRE_TEST_HOSTS         comma-separated: one NPS 7.x and one NPS 11.x
+    SMARTWIRE_TEST_USER          a user that can create and drop a table
+    SMARTWIRE_TEST_PASSWORD
+    SMARTWIRE_TEST_DB            default DEVELOPMENT
+    SMARTWIRE_TEST_PORT          default 5480
+    SMARTWIRE_TEST_SKIP          optional, comma-separated step names
+    SMARTWIRE_TEST_ALLOW_PARTIAL 1 = do not require both generations
+
+Run: python3 test/live_e2e.py
+
+Each step creates its own table, named SWPYIDA_E2E_<step>, and drops it at
+the end whether the step passed or not.
+
+Exit codes: 0 = every step ran and passed on both generations. 1 = a step
+failed. 2 = a required variable is not set. 3 = INCOMPLETE: no step failed,
+but a step was skipped or a generation is absent. Only 0 is a release proof.
+"""
+import datetime
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "driver-src"))
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import nzpyida  # noqa: E402
+
+USER = os.environ.get("SMARTWIRE_TEST_USER", "")
+PASSWORD = os.environ.get("SMARTWIRE_TEST_PASSWORD", "")
+DB = os.environ.get("SMARTWIRE_TEST_DB", "DEVELOPMENT")
+PORT = int(os.environ.get("SMARTWIRE_TEST_PORT", "5480"))
+SKIP = {s.strip() for s in os.environ.get("SMARTWIRE_TEST_SKIP", "").split(",")
+        if s.strip()}
+ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
+
+
+def connect(host):
+    return nzpyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
+                                "user": USER, "password": PASSWORD},
+                               autocommit=True)
+
+
+def _drop(idadb, table):
+    try:
+        if idadb.exists_table(table):
+            idadb.drop_table(table)
+    except Exception as exc:
+        print("    (cleanup of %s failed: %s)" % (table, exc))
+
+
+def _same(got, expected):
+    if isinstance(expected, float) and math.isnan(expected):
+        return got is None or (isinstance(got, float) and math.isnan(got))
+    if isinstance(expected, float):
+        return isinstance(got, (int, float)) and (
+            got == expected or abs(got - expected) <= 1e-12 * abs(expected))
+    return got == expected
+
+
+# Each row: (id, text, number, flag, when). The text values are the ones
+# upstream corrupted or ran as SQL.
+HOSTILE_TEXT = [
+    "C:\\temp\\new",            # upstream: C:'temp'new
+    "O'Brien",
+    "it''s \\' mixed",
+    "1); DROP TABLE X; --",
+    "€uro Š ž œ Ÿ",             # LATIN9, the encoding of a Netezza VARCHAR
+    "",
+    None,
+]
+
+
+def step_upload(host, idadb, major):
+    """as_idadataframe round trip of every value type the upload writes."""
+    table = "SWPYIDA_E2E_UPLOAD"
+    _drop(idadb, table)
+    n = len(HOSTILE_TEXT)
+    numbers = [0.1, -2.5e-300, float("inf"), float("-inf"), float("nan"),
+               1e300, 42.0]
+    frame = pd.DataFrame({
+        "ID": list(range(n)),
+        "TEXT": HOSTILE_TEXT,
+        "NUM": numbers,
+        "BIGNEG": [-3_000_000_000 + i for i in range(n)],
+        "FLAG": [i % 2 == 0 for i in range(n)],
+        "WHEN": pd.to_datetime(["2026-10-08 12:30:00"] * (n - 1) + [None]),
+    })
+    try:
+        idadb.as_idadataframe(frame, table)
+        got = idadb.ida_query('SELECT "ID", "TEXT", "NUM", "BIGNEG", "FLAG", '
+                              '"WHEN" FROM %s ORDER BY "ID"' % table)
+        rows = [tuple(r) for r in got.itertuples(index=False, name=None)]
+        assert len(rows) == n, "%d rows back, expected %d" % (len(rows), n)
+        bad = []
+        for i, row in enumerate(rows):
+            expected = (i, HOSTILE_TEXT[i], numbers[i], -3_000_000_000 + i,
+                        1 if i % 2 == 0 else 0,
+                        None if i == n - 1 else "2026-10-08 12:30:00")
+            for column, g, e in zip(("ID", "TEXT", "NUM", "BIGNEG", "FLAG",
+                                     "WHEN"), row, expected):
+                if isinstance(e, str) or e is None:
+                    ok = g == e or (e is None and g is not None and
+                                    isinstance(g, float) and math.isnan(g))
+                else:
+                    ok = _same(g, e)
+                if not ok:
+                    bad.append("row %d %s: got %r, expected %r"
+                               % (i, column, g, e))
+        assert not bad, "; ".join(bad)
+        return "%d rows: backslash, quotes, SQL text, LATIN9, inf, NaN, " \
+               "BIGINT < -2^31, bool, date all round-trip" % n
+    finally:
+        _drop(idadb, table)
+
+
+def step_chunked(host, idadb, major):
+    """append() in several UNION ALL chunks keeps every row."""
+    table = "SWPYIDA_E2E_CHUNKED"
+    _drop(idadb, table)
+    frame = pd.DataFrame({"ID": range(250),
+                          "TEXT": ["row \\ %d 'q'" % i for i in range(250)]})
+    try:
+        idadf = idadb.as_idadataframe(frame.iloc[:1], table)
+        idadb.append(idadf, frame.iloc[1:], maxnrow=40)
+        got = idadb.ida_query('SELECT "ID", "TEXT" FROM %s ORDER BY "ID"'
+                              % table)
+        rows = [(int(i), t) for i, t in got.itertuples(index=False, name=None)]
+        expected = list(zip(frame["ID"], frame["TEXT"]))
+        assert rows == expected, "%d rows back; first difference: %r" % (
+            len(rows), next((g, e) for g, e in zip(rows + [None] * 250,
+                                                   expected) if g != e))
+        return "250 rows in 7 chunks, each read back equal"
+    finally:
+        _drop(idadb, table)
+
+
+def step_series_stats(host, idadb, major):
+    """The single-column statistics return a number, as in pandas."""
+    table = "SWPYIDA_E2E_STATS"
+    _drop(idadb, table)
+    values = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]
+    # N has a negative mean: upstream mad measured from abs(mean).
+    frame = pd.DataFrame({"X": values, "N": [-v for v in values]})
+    local = pd.Series(values)
+    try:
+        idadf = idadb.as_idadataframe(frame, table)
+        # An IdaSeries: its statistics read the one-value result by
+        # position, which raised KeyError under pandas 3.
+        column = idadf["X"]
+        # (name, database result, pandas result). count and count_distinct
+        # are not pandas methods of these names; their values are plain.
+        checks = [
+            ("mean", column.mean(), local.mean()),
+            ("std", column.std(), local.std()),
+            ("var", column.var(), local.var()),
+            ("median", column.median(), local.median()),
+            ("sum", column.sum(), local.sum()),
+            ("count", column.count(), len(values)),
+            ("count_distinct", column.count_distinct(), local.nunique()),
+            ("quantile", column.quantile(0.5), None),
+        ]
+        bad = []
+        for name, got, expected in checks:
+            if isinstance(got, (pd.Series, pd.DataFrame)):
+                if len(got) != 1:
+                    bad.append("%s: %d values, expected one" % (name, len(got)))
+                    continue
+                got = got.iloc[0]
+            if not np.isscalar(got):
+                bad.append("%s: %r is not a number" % (name, got))
+            elif expected is not None and not _same(float(got), float(expected)):
+                bad.append("%s: got %r, expected %r" % (name, got, expected))
+        # mad needs two numeric columns (upstream documents this).
+        got = idadf[["X", "N"]].mad()
+        for name, signed in (("X", local), ("N", -local)):
+            expected = (signed - signed.mean()).abs().mean()
+            if not _same(float(got[name]), float(expected)):
+                bad.append("mad %s: got %r, expected %r"
+                           % (name, got[name], expected))
+        assert not bad, "; ".join(bad)
+        return "mean, std, var, median, sum, count, count_distinct, " \
+               "quantile of one column, mad of a negative column match pandas"
+    finally:
+        _drop(idadb, table)
+
+
+STEPS = [("upload", step_upload), ("chunked", step_chunked),
+         ("series_stats", step_series_stats)]
+
+
+def run(host):
+    try:
+        idadb = connect(host)
+    except Exception as exc:
+        print("[%s] [FAIL] connect: %s: %s" % (host, type(exc).__name__, exc))
+        return 1, 0, None
+    version = str(idadb.ida_scalar_query(
+        "SELECT SYSTEM_SOFTWARE_VERSION FROM _V_SYSTEM_INFO"))
+    digits = "".join(ch if ch.isdigit() else " " for ch in version).split()
+    major = int(digits[0])
+    print("[%s] NPS %s (major %d), pandas %s, nzpyida from %s" % (
+        host, version, major, pd.__version__,
+        os.path.dirname(nzpyida.__file__)))
+    failed = skipped = 0
+    for name, step in STEPS:
+        if name in SKIP:
+            skipped += 1
+            print("[%s] [SKIP] %s (SMARTWIRE_TEST_SKIP)" % (host, name))
+            continue
+        try:
+            print("[%s] [OK]   %s: %s" % (host, name, step(host, idadb, major)))
+        except Exception as exc:
+            failed += 1
+            print("[%s] [FAIL] %s: %s: %s" % (host, name,
+                                               type(exc).__name__, exc))
+    try:
+        idadb._con.close()
+    except Exception:
+        pass
+    return failed, skipped, major
+
+
+def main():
+    hosts = [h.strip() for h in
+             os.environ.get("SMARTWIRE_TEST_HOSTS", "").split(",") if h.strip()]
+    if not hosts or not USER or not PASSWORD:
+        print("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and "
+              "SMARTWIRE_TEST_PASSWORD")
+        return 2
+    results = [run(h) for h in hosts]
+    failed = sum(r[0] for r in results)
+    skipped = sum(r[1] for r in results)
+    majors = {r[2] for r in results if r[2] is not None}
+    both = any(m < 11 for m in majors) and any(m >= 11 for m in majors)
+    if failed:
+        print("live_e2e: %d step(s) FAILED" % failed)
+        return 1
+    reasons = []
+    if skipped:
+        reasons.append("%d step(s) skipped" % skipped)
+    if not both:
+        reasons.append("need one NPS 7.x and one NPS 11.x host, got majors %s"
+                       % sorted(majors))
+    if reasons:
+        note = " (one generation by request)" if ALLOW_PARTIAL else ""
+        print("live_e2e: INCOMPLETE%s: %s" % (note, "; ".join(reasons)))
+        return 3
+    print("live_e2e: PASS on both generations")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

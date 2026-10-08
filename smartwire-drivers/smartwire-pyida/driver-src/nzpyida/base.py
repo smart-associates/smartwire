@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
-# (import smartwire as nzpy) in the place of IBM nzpy.
+# (import smartwire as nzpy) in the place of IBM nzpy; quotes each uploaded
+# value in one place (_sql_literal); chooses column types with
+# pandas.api.types (_column_datatype) and splits an append into row slices,
+# which pandas 3 needs.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -1653,7 +1656,10 @@ class IdaDataBase(object):
 
         if df.shape[0] > 1.5 * maxnrow:
             split_into = math.ceil(df.shape[0] / maxnrow)
-            split = np.array_split(df, split_into)
+            # Smart Associates: row slices, not np.array_split, which relied
+            # on DataFrame.swapaxes and under pandas 3 returns plain arrays.
+            split = [df.iloc[start:start + maxnrow]
+                     for start in range(0, df.shape[0], maxnrow)]
             print("DataFrame will be splitted into " + str(split_into) +
                   " chunks. (" + str(maxnrow) + " rows per chunk)")
             for i, chunk in enumerate(split, 0):
@@ -2058,31 +2064,11 @@ class IdaDataBase(object):
 
         column_string = ''
         for column in dataframe.columns:
-            if dataframe.dtypes[column] in [object,bool]:
-                # Handle boolean type
-                if set(dataframe[column].unique()).issubset([True, False, 0, 1, np.nan]):
-                    column_string += "\"%s\" SMALLINT," % str(column).strip()
-                else:
-                    if column == primary_key:
-                        column_string += "\"%s\" VARCHAR(255) NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), str(column).strip())
-                    else:
-                        column_string += "\"%s\" VARCHAR(255)," % str(column).strip()
-            elif dataframe.dtypes[column] == np.dtype('datetime64[ns]'):
-                # This is a first patch for handling dates
-                # TODO: Dates as timestamp in the database
-                column_string += "\"%s\" VARCHAR(255)," % str(column).strip()
+            datatype = _column_datatype(dataframe[column])
+            if column == primary_key:
+                column_string += "\"%s\" %s NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), datatype, str(column).strip())
             else:
-                if dataframe.dtypes[column] in [np.int64, int, np.int8, np.int32]:
-                    if abs(dataframe[column].max()) < 2147483647/2: # might get bigger 
-                        datatype = "INT"
-                    else:
-                        datatype = "BIGINT"
-                else:
-                    datatype = "DOUBLE"
-                if column == primary_key:
-                    column_string += "\"%s\" %s NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), datatype, str(column).strip())
-                else:
-                    column_string += "\"%s\" %s," %(str(column.strip()), datatype)
+                column_string += "\"%s\" %s," % (str(column).strip(), datatype)
         if column_string[-1] == ',':
             column_string = column_string[:-1]
 
@@ -2213,12 +2199,9 @@ class IdaDataBase(object):
         row_string = ''
 
         # Save in a list columns that are booleans
-        boolean_flaglist = []
-        for column in dataframe.columns:
-            if set(dataframe[column].unique()).issubset([True, False, 0, 1, np.nan]):
-                boolean_flaglist.append(1)
-            else:
-                boolean_flaglist.append(0)
+        # Smart Associates: the same rule that chose SMALLINT in _create_table.
+        boolean_flaglist = [_column_datatype(dataframe[column]) == "SMALLINT"
+                            for column in dataframe.columns]
 
         if self._is_netezza_system():
             sepstr1 = 'SELECT '
@@ -2231,30 +2214,13 @@ class IdaDataBase(object):
 
         row_separator = sepstr1
         for rows in dataframe.values:
-            value_string = ''
-            for colindex, value in enumerate(rows):
-                if pd.isnull(value): # handles np.nan and None
-                    value_string += "NULL,"  # Handle missing values
-                elif isinstance(value, six.string_types):
-                    ## Handle apostrophe in values
-                    value = value.replace("\\", "'")
-                    value_string += '\'%s\',' % value.replace("'", "''")
-                # REMARK: it is the best way to handle booleans ?
-                elif isinstance(value, bool):
-                    if boolean_flaglist[colindex] == True:
-                        if value in [1, True]:
-                            value_string += '1,'
-                        elif value in [0, False]:
-                            value_string += '0,'
-                    else:
-                        value_string += '\'%s\',' % value
-                # TODO: Handle datetime better than strings
-                elif isinstance(value, datetime.datetime):
-                    value_string += '\'%s\',' % value
-                else:
-                    value_string += '%s,' % value
-            if value_string[-1] == ',':
-                value_string = value_string[:-1]
+            # Smart Associates: each value becomes a literal in one place,
+            # _sql_literal. Upstream replaced each backslash with an
+            # apostrophe (C:\temp was stored as C:'temp) and put every value
+            # that was not a str, bool or datetime into the SQL unquoted, so
+            # the str() of such a value ran as SQL.
+            value_string = ','.join(_sql_literal(value, boolean_flaglist[colindex])
+                                    for colindex, value in enumerate(rows))
             row_string += (row_separator + " %s ") % value_string
             row_separator = sepstr2
         row_string = row_string +  sepstr3
@@ -2466,3 +2432,83 @@ class IdaDataBase(object):
             return [x.upper() if self._upper_cased else x.lower() for x in text]
         else:
             return text
+
+
+# Smart Associates: the column type of a new table, from the pandas dtype.
+# Upstream compared dtypes by identity (`in [object, bool]`,
+# `== np.dtype('datetime64[ns]')`, a list of four integer types). pandas 3
+# gives text the dtype `str` and may give dates `datetime64[us]`, so both fell
+# through to DOUBLE and the upload failed ("Bad float8 input format"). The
+# pandas.api.types predicates hold for every pandas version and also cover
+# int16, unsigned, nullable and categorical columns. The mapping itself is
+# upstream's: 0/1 and True/False -> SMALLINT, dates and text -> VARCHAR(255),
+# integers -> INT or BIGINT, other numbers -> DOUBLE.
+def _column_datatype(series):
+    """
+    Return the Netezza column type for a pandas Series.
+    """
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        return "SMALLINT"
+    if pd.api.types.is_datetime64_any_dtype(dtype):
+        # TODO (upstream): dates as TIMESTAMP in the database
+        return "VARCHAR(255)"
+    if pd.api.types.is_integer_dtype(dtype):
+        if series.notna().any():
+            # Both ends: upstream checked only abs(max), so a large negative
+            # minimum chose INT and overflowed on insert. The margin of half
+            # the INT range is upstream's ("might get bigger" by append).
+            largest = max(abs(int(series.min())), abs(int(series.max())))
+        else:
+            largest = 0
+        return "INT" if largest < 2147483647/2 else "BIGINT"
+    if pd.api.types.is_numeric_dtype(dtype):
+        return "DOUBLE"
+    values = series.dropna().unique()
+    if len(values) and set(values).issubset([True, False, 0, 1]):
+        return "SMALLINT"
+    return "VARCHAR(255)"
+
+
+# Smart Associates: one SQL literal for one uploaded value.
+# Numbers are written from int() or repr(float()), which can only produce
+# digits, a sign, a point and an exponent. Every other value is quoted, with
+# each ' doubled: Netezza reads a backslash in a string literal as itself
+# (verified on NPS 7.2 and NPS 11.2), so a backslash is left as it is.
+def _sql_literal(value, smallint=False):
+    """
+    Return the SQL literal for one value of a DataFrame that is uploaded.
+
+    Parameters
+    ----------
+    value : object
+        The value. None, NaN, NaT and pd.NA give NULL. An infinite float
+        gives 'Infinity'::DOUBLE or '-Infinity'::DOUBLE.
+    smallint : bool, default: False
+        True if the column is SMALLINT (see _column_datatype): a boolean
+        then gives 1 or 0, as upstream did.
+
+    Raises
+    ------
+    ValueError
+        The value is a string that contains a NUL character, which a
+        Netezza string cannot hold.
+    """
+    if value is None or (pd.api.types.is_scalar(value) and pd.isnull(value)):
+        return "NULL"
+    if isinstance(value, (bool, np.bool_)):
+        if smallint:
+            return "1" if value else "0"
+        return "'True'" if value else "'False'"
+    if isinstance(value, (six.integer_types, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if math.isinf(value):
+            # Typed, so that it unions with the numbers of the other rows.
+            return "'%sInfinity'::DOUBLE" % ("-" if value < 0 else "")
+        return repr(float(value))
+    text = str(value)
+    if "\x00" in text:
+        raise ValueError("Cannot upload %r: a Netezza string cannot hold a "
+                         "NUL character" % (text,))
+    return "'%s'" % text.replace("'", "''")

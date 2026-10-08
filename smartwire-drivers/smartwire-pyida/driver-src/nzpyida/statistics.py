@@ -1,5 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the single-column results of
+# quantile, mad, count, count_distinct, std, var, mean, ida_sum and median are
+# read by position (.iloc[0]), which pandas 3 needs; mad measures the
+# deviation from the mean, not from its absolute value.
 # -----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -650,7 +654,8 @@ def quantile(idadf, q=0.5):
     result = result.astype('float')
 
     if len(result) == 1:
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -938,7 +943,9 @@ def mad(idadf):
         return
 
     mean_tuple = _numeric_stats(idadf, "mean", columns)
-    absmean_dict = dict((x, abs(y)) for x, y in zip(columns, mean_tuple))
+    # Smart Associates: the deviation is from the mean, not from abs(mean):
+    # upstream gave a wrong value for each column with a negative mean.
+    mean_dict = dict(zip(columns, mean_tuple))
     tuple_na = _get_number_of_nas(idadf, columns)
 
     agg_list = []
@@ -949,8 +956,8 @@ def mad(idadf):
             div_term = "* pow(" + str(idadf.shape[0] - tuple_na[index_col]) + ", -1)"
         else:
             div_term = "/" + str(idadf.shape[0] - tuple_na[index_col])
-        agg_list.append("SUM(ABS(\"" + column + "\" -" +
-                        str(absmean_dict[column]) + "))" +
+        agg_list.append("SUM(ABS(\"" + column + "\" - (" +
+                        repr(float(mean_dict[column])) + ")))" +
                         div_term)
 
     agg_string = ', '.join(agg_list)
@@ -963,7 +970,8 @@ def mad(idadf):
     result = result.astype('float')
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1016,7 +1024,8 @@ def count(idadf):
     result = result.astype(int)
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1030,7 +1039,8 @@ def count_distinct(idadf):
     result = result.astype(int)
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1050,7 +1060,8 @@ def std(idadf):
     result.index = columns
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1070,7 +1081,8 @@ def var(idadf):
     result.index = columns
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1090,7 +1102,8 @@ def mean(idadf):
     result.index = columns
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1111,7 +1124,8 @@ def ida_sum(idadf):
     result.index = columns
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result
 
@@ -1132,6 +1146,7 @@ def median(idadf):
     result.index = columns
 
     if isinstance(idadf, nzpyida.IdaSeries):
-        result = result[0]
+        # Smart Associates: by position; pandas 3 reads result[0] as a label.
+        result = result.iloc[0]
 
     return result

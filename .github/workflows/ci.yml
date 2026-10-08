@@ -57,6 +57,15 @@ jobs:
           python test/closed_connection_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
+      - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
+        # pandas 3 changed the dtypes of text and dates and the meaning of
+        # series[0]; both versions are in use, so the upload test runs on each.
+        working-directory: smartwire-drivers/smartwire-pyida
+        run: |
+          pip install "pandas>=3" numpy six lazy
+          python test/upload_test.py
+          pip install "pandas<3"
+          python test/upload_test.py
       - name: rebuild both wheels from driver-src
         run: |
           pip install setuptools wheel
