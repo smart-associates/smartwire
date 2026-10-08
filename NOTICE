@@ -144,6 +144,22 @@ Dynamically-linked system libraries (not bundled/redistributed)
   (-DSMARTWIRE_NO_TLS) and there is no OpenSSL linkage at all, so no
   OpenSSL redistribution or licence-notice question arises there either.
 
+4. smartwire-pyida (derived from IBM/nzpyida)
+---------------------------------------
+- Upstream: https://github.com/IBM/nzpyida
+- Upstream licence: BSD 3-Clause License (the text in
+  smartwire-drivers/smartwire-pyida/driver-src/LICENSE.txt)
+- Upstream copyright: Copyright (c) 2015-2023 IBM Corp. All rights reserved.
+- Fork point: IBM/nzpyida main commit 3d889d0 (2023-11-10, version 1.2).
+- Source maintained in this repository at
+  smartwire-drivers/smartwire-pyida/driver-src/
+- Not copied from upstream: nzpyida/ae/datasets/ (sample CSV data).
+- BSD clause 1: LICENSE.txt and each upstream file header are kept.
+- BSD clause 2: a distribution in another form must include LICENSE.txt.
+- BSD clause 3: the name of IBM and of the contributors is not used to
+  endorse or promote this fork.
+- Each file that Smart Associates changed has a header comment that says so.
+
 IBM, Netezza, and PureData are trademarks or registered trademarks of
 International Business Machines Corporation in the United States, other
 countries, or both. Smart Associates Limited is not affiliated with,
