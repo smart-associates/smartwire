@@ -73,6 +73,23 @@ call server functions in a database named `nzpyida`: `py_udtf_any`,
 `py_udtf_host` and `py_udtf_install`. Check that they exist before you use
 this part of the package. The INZA model wrappers do not need them.
 
+> **Warning: read this before you install those server functions.** Whether
+> this fork offers Analytic Executables at all is an open decision (#13).
+> Until it is made, `ae/` is unchanged from upstream and not supported.
+>
+> - **They cannot exist on NPS 7.2.** NPS 7.2.1.11 rejects a table function
+>   with a variable output shape, and all three functions have one. A
+>   variable input works. NPS 11.2 is not yet tested.
+> - **They give code execution as root.** An Analytic Executable runs as
+>   `nz` on the host and as `root` on each SPU. The Python source is an SQL
+>   argument (`CODE_TO_EXECUTE`, the last input column), so each user with
+>   EXECUTE on these functions can run any code as root on the SPUs. Grant
+>   EXECUTE as you would grant root.
+>
+> Source: the Analytic Executable test of 2026-10-08 on NPS 7.2.1.11
+> (FeatureFactory runbook `docs/runbooks/analytic-executables-python-setup.md`,
+> section 8.3).
+
 ## Licence
 
 BSD 3-clause, copyright IBM Corp. See `driver-src/LICENSE.txt` and the
