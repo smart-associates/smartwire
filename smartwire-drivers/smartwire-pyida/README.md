@@ -20,6 +20,17 @@ Executables (custom Python code that runs inside the database).
 | Sample data | `nzpyida/ae/datasets/` (15 MB of CSV files) is not in this fork |
 | Release | none yet: no wheel, no version of our own |
 
+## Changes from upstream
+
+| Change | Reason |
+|---|---|
+| `import smartwire as nzpy` in `base.py`, `geo_frame.py`, `geo_series.py` and 2 test files; `smartwire-python` in `install_requires` | Upstream requires IBM `nzpy` |
+| The database name comes from `select CURRENT_CATALOG` | Upstream reads the system table `_T_OBJECT`. A least-privilege account has no right on it, and the connection failed with `Permission denied on "_T_OBJECT"` |
+
+Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:
+connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
+7,043-row table. The Analytic Executable functions are not yet tested.
+
 ## Server requirements for Analytic Executables
 
 The functions `NZFunApply`, `NZFunTApply`, `NZFunGroupedApply` and `NZInstall`

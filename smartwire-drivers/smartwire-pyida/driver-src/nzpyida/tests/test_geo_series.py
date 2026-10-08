@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
+# (import smartwire as nzpy) in the place of IBM nzpy.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -15,7 +17,7 @@ Test module for IdaGeoSeries
 import pandas
 import pytest
 import six
-from nzpy.core import ProgrammingError
+from smartwire.core import ProgrammingError
 
 from nzpyida import IdaSeries
 from nzpyida import IdaGeoSeries

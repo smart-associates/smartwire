@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
+# (import smartwire as nzpy) in the place of IBM nzpy.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -256,7 +258,7 @@ class IdaDataBase(object):
                 if (key == 'password'):
                     password = value
 
-            import nzpy;
+            import smartwire as nzpy
             missingCredentialsMsg = ("Missing credentials to connect via NZPY.")
             ambiguousDefinitionMsg = ("Ambiguous definition of userID or password: " +
                                       "Cannot be defined in uid and pwd parameters " +
@@ -520,7 +522,9 @@ class IdaDataBase(object):
 
         # determine name of database
         if self._is_netezza_system():
-            self._database_name = self.ida_scalar_query('select OBJNAME from _T_OBJECT where OBJID = CURRENT_DB;')
+            # Smart Associates: CURRENT_CATALOG needs no right on the system table
+            # _T_OBJECT, which a least-privilege account cannot read.
+            self._database_name = self.ida_scalar_query('select CURRENT_CATALOG;')
             self._upper_cased = self.ida_scalar_query('select identifier_case;') == 'UPPERCASE'
         else:
             self._database_name = self.ida_scalar_query('select CURRENT_SERVER from SYSIBM.SYSDUMMY1')
@@ -1745,7 +1749,7 @@ class IdaDataBase(object):
                 else:
                     print("The connection was successfully restored")
             elif self._con_type == 'nzpy':
-                import nzpy
+                import smartwire as nzpy
                 try:
                     self._con = nzpy.connect(**(self._connection_string))
                 except:

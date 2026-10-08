@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
+# (import smartwire as nzpy) in the place of IBM nzpy.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -12,7 +14,7 @@
 from nzpyida import IdaDataBase, IdaDataFrame
 from nzpyida.analytics.auto_delete_context import AutoDeleteContext
 import pytest
-from nzpy.core import ProgrammingError
+from smartwire.core import ProgrammingError
 import importlib
 
 new_table_command = """
