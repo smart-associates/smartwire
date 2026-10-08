@@ -39,6 +39,7 @@ Executables (custom Python code that runs inside the database).
 | An ODBC error message is read from `e.args`, not `e.value` (`rename`, `_check_connection`) | A pyodbc error has no `.value` (the pypyodbc one had): the handler raised `AttributeError`, hid the real message, and so `reconnect()`, which catches `IdaDataBaseError`, never ran for ODBC |
 | A wrong type for `dsn`, `uid` or `pwd` raises the intended `TypeError` | The message had `%,` in it, so it raised `ValueError: unsupported format character` |
 | `pyodbc` is the extra `odbc` (`pip install 'nzpyida[odbc]'`); `pypyodbc` is no longer required | The smartwire path needs neither. `pyodbc` needs the unixODBC library at run time; `pypyodbc` was not imported anywhere. An ODBC connection without `pyodbc` says how to install it. Checked: a clean install has neither library and connects to NPS 7.2 and 11.2 |
+| The three notebooks in `nzpyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
 
 Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:
