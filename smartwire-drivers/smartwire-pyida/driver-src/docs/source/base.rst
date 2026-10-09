@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 IdaDataBase
@@ -6,7 +9,7 @@ IdaDataBase
 Connect to Netezza
 ==============
 
-.. currentmodule:: nzpyida.base
+.. currentmodule:: smartwire_pyida.base
 
 .. autoclass:: IdaDataBase
 

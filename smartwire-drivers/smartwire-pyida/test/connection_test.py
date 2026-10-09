@@ -1,7 +1,7 @@
 """Offline: argument errors, ODBC error messages and the ODBC reconnect.
 
 There is no ODBC driver in the test environment, so a fake pyodbc module
-records what nzpyida asks of it. The smartwire path of reconnect() has a
+records what smartwire_pyida asks of it. The smartwire path of reconnect() has a
 live test (step reconnect of test/live_e2e.py).
 
 No appliance is necessary. Run: python3 test/connection_test.py
@@ -12,8 +12,8 @@ import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "driver-src"))
-from nzpyida.base import IdaDataBase  # noqa: E402
-from nzpyida.exceptions import IdaDataBaseError  # noqa: E402
+from smartwire_pyida.base import IdaDataBase  # noqa: E402
+from smartwire_pyida.exceptions import IdaDataBaseError  # noqa: E402
 
 FAILURES = []
 

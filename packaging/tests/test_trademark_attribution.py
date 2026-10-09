@@ -154,26 +154,61 @@ def test_go_module_path_is_ours():
         "The shipped module path must be ours." % offenders)
 
 
-def test_apache_forks_ship_the_full_apache_licence_text():
-    """Apache-2.0 sec.4(a): a copy of the License must travel with the work.
+# Markers of the complete text of each licence a shipped fork declares. A
+# wheel whose METADATA declares a licence that is not here fails: add the
+# licence's markers rather than letting a fork ship unchecked.
+_LICENCE_MARKERS = {
+    # Apache-2.0 sec.4(a): a copy of the License must travel with the work.
+    "Apache-2.0": ("Apache License", "Version 2.0, January 2004",
+                   "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+                   "1. Definitions.", "9. Accepting Warranty",
+                   "APPENDIX: How to apply the Apache License"),
+    # BSD-3-Clause clause 2: a binary redistribution must reproduce the
+    # notice, the three conditions and the disclaimer.
+    "BSD-3-Clause": ("Redistribution and use in source and binary forms",
+                     "Redistributions of source code must retain",
+                     "Redistributions in binary form must reproduce",
+                     "Neither the name of the copyright holder",
+                     "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER"),
+}
 
-    The NOTICE file is not sufficient on its own -- the full licence text has
-    to be physically inside the distributed artifact. Checked here because
-    upstream nzalchemy's own wheels omitted it (its LICENSE sat one directory
-    above setup.py, where setuptools never found it).
+
+def _declared_licence(zf):
+    """The licence a wheel declares: License-Expression, else License."""
+    meta = [e for e in zf.namelist() if e.endswith(".dist-info/METADATA")]
+    fields = {}
+    for line in zf.read(meta[0]).decode("utf-8", "replace").splitlines():
+        if line.startswith(("License-Expression:", "License:")):
+            key, value = line.split(":", 1)
+            fields[key] = value.strip()
+    return fields.get("License-Expression") or fields.get("License")
+
+
+def test_forks_ship_the_full_text_of_their_licence():
+    """The complete licence text must be physically inside each wheel.
+
+    Apache-2.0 sec.4(a) and BSD-3-Clause clause 2 both require it; the
+    NOTICE file is not sufficient on its own. Checked because upstream
+    nzalchemy's own wheels omitted it (its LICENSE sat one directory above
+    setup.py, where setuptools never found it). Each wheel is checked
+    against the licence its own METADATA declares: the forks are not all
+    Apache-2.0 (smartwire-pyida is BSD-3-Clause).
     """
     import zipfile
 
-    required = ("Apache License", "Version 2.0, January 2004",
-                "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
-                "1. Definitions.", "9. Accepting Warranty",
-                "APPENDIX: How to apply the Apache License")
     wheels = subprocess.run(["git", "ls-files", "*.whl"], cwd=_REPO,
                             capture_output=True, text=True).stdout.split()
     assert wheels, "expected the derivative-work wheels to be tracked"
     problems = []
     for rel in wheels:
         with zipfile.ZipFile(os.path.join(_REPO, rel)) as zf:
+            declared = _declared_licence(zf)
+            required = _LICENCE_MARKERS.get(declared)
+            if required is None:
+                problems.append("%s: declares licence %r, which this gate "
+                                "does not know; add its markers to "
+                                "_LICENCE_MARKERS" % (rel, declared))
+                continue
             licences = [e for e in zf.namelist()
                         if e.rsplit("/", 1)[-1] in ("LICENSE", "LICENSE.txt")]
             if not licences:
@@ -183,8 +218,8 @@ def test_apache_forks_ship_the_full_apache_licence_text():
                              for e in licences)
             missing = [marker for marker in required if marker not in blob]
             if missing:
-                problems.append("%s: LICENSE is not the full Apache-2.0 text "
-                                "(missing %s)" % (rel, missing))
+                problems.append("%s: LICENSE is not the full %s text "
+                                "(missing %s)" % (rel, declared, missing))
     assert not problems, (
-        "Apache-2.0 §4(a) requires the complete licence text inside the "
-        "distributed artifact: %s" % problems)
+        "the complete licence text must be inside the distributed "
+        "artifact: %s" % problems)

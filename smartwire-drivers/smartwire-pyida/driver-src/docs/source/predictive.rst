@@ -1,10 +1,13 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 Predictive Modeling
 ====================================
 
 Decision Trees
 ---------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.decision_trees
+.. automodule:: smartwire_pyida.analytics.predictive.decision_trees
    :members:
    :undoc-members:
    :show-inheritance:
@@ -12,7 +15,7 @@ Decision Trees
 KMeans
 ------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.kmeans
+.. automodule:: smartwire_pyida.analytics.predictive.kmeans
    :members:
    :undoc-members:
    :show-inheritance:
@@ -20,7 +23,7 @@ KMeans
 KNN
 ---------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.knn
+.. automodule:: smartwire_pyida.analytics.predictive.knn
    :members:
    :undoc-members:
    :show-inheritance:
@@ -28,7 +31,7 @@ KNN
 Linear Regression
 ------------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.linear_regression
+.. automodule:: smartwire_pyida.analytics.predictive.linear_regression
    :members:
    :undoc-members:
    :show-inheritance:
@@ -36,7 +39,7 @@ Linear Regression
 Naive Bayes
 ------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.naive_bayes
+.. automodule:: smartwire_pyida.analytics.predictive.naive_bayes
    :members:
    :undoc-members:
    :show-inheritance:
@@ -44,7 +47,7 @@ Naive Bayes
 Regression Trees
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.regression_trees
+.. automodule:: smartwire_pyida.analytics.predictive.regression_trees
    :members:
    :undoc-members:
    :show-inheritance:
@@ -52,7 +55,7 @@ Regression Trees
 Association Rules
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.association_rules
+.. automodule:: smartwire_pyida.analytics.predictive.association_rules
    :members:
    :undoc-members:
    :show-inheritance:
@@ -60,7 +63,7 @@ Association Rules
 Bisecting KMeans
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.bisecting_kmeans
+.. automodule:: smartwire_pyida.analytics.predictive.bisecting_kmeans
    :members:
    :undoc-members:
    :show-inheritance:
@@ -68,7 +71,7 @@ Bisecting KMeans
 Two Step Clustering
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.two_step_clustering
+.. automodule:: smartwire_pyida.analytics.predictive.two_step_clustering
    :members:
    :undoc-members:
    :show-inheritance:
@@ -76,7 +79,7 @@ Two Step Clustering
 Time Series Forecasting
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.timeseries
+.. automodule:: smartwire_pyida.analytics.predictive.timeseries
    :members:
    :undoc-members:
    :show-inheritance:
@@ -84,7 +87,7 @@ Time Series Forecasting
 Tree Bayesian Networks
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.bayesian_networks
+.. automodule:: smartwire_pyida.analytics.predictive.bayesian_networks
    :members:
    :undoc-members:
    :show-inheritance:
@@ -92,7 +95,7 @@ Tree Bayesian Networks
 Generalized Linear Models
 -----------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.glm
+.. automodule:: smartwire_pyida.analytics.predictive.glm
    :members:
    :undoc-members:
    :show-inheritance:
@@ -100,7 +103,7 @@ Generalized Linear Models
 Classification base module
 --------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.classification
+.. automodule:: smartwire_pyida.analytics.predictive.classification
    :members:
    :undoc-members:
    :show-inheritance:
@@ -108,7 +111,7 @@ Classification base module
 Regression base module
 ----------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.regression
+.. automodule:: smartwire_pyida.analytics.predictive.regression
    :members:
    :undoc-members:
    :show-inheritance:
@@ -116,7 +119,7 @@ Regression base module
 Predictive Modeling base module
 --------------------------------------------------------
 
-.. automodule:: nzpyida.analytics.predictive.predictive_modeling
+.. automodule:: smartwire_pyida.analytics.predictive.predictive_modeling
    :members:
    :undoc-members:
    :show-inheritance:

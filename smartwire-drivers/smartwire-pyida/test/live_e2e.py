@@ -10,6 +10,7 @@ password is in the repository:
     SMARTWIRE_TEST_PORT          default 5480
     SMARTWIRE_TEST_SKIP          optional, comma-separated step names
     SMARTWIRE_TEST_ALLOW_PARTIAL 1 = do not require both generations
+    SMARTWIRE_TEST_INSTALLED     1 = import the installed wheel, not driver-src
 
 Run: python3 test/live_e2e.py
 
@@ -24,11 +25,15 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "..", "driver-src"))
+# SMARTWIRE_TEST_INSTALLED=1 tests the installed wheel, not driver-src.
+if os.environ.get("SMARTWIRE_TEST_INSTALLED") != "1":
+    sys.path.insert(0, os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "driver-src"))
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-import nzpyida  # noqa: E402
+import smartwire_pyida  # noqa: E402
+if os.environ.get("SMARTWIRE_TEST_INSTALLED") == "1":
+    assert "driver-src" not in smartwire_pyida.__file__, smartwire_pyida.__file__
 
 USER = os.environ.get("SMARTWIRE_TEST_USER", "")
 PASSWORD = os.environ.get("SMARTWIRE_TEST_PASSWORD", "")
@@ -40,7 +45,7 @@ ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
 
 
 def connect(host):
-    return nzpyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
+    return smartwire_pyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
                                 "user": USER, "password": PASSWORD},
                                autocommit=True)
 
@@ -200,7 +205,7 @@ def step_quoting(host, idadb, major):
     # A ' is legal in a Netezza column name (a " is not).
     frame = pd.DataFrame({"KEY": names, "it's": [1.0, 2.0, 3.0, 4.0, 5.0]})
     try:
-        idadf = nzpyida.IdaDataFrame(idadb, idadb.as_idadataframe(
+        idadf = smartwire_pyida.IdaDataFrame(idadb, idadb.as_idadataframe(
             frame, table).tablename, indexer="KEY")
         assert list(idadf.columns) == ["KEY", "it's"], list(idadf.columns)
         bad = []
@@ -245,7 +250,7 @@ def step_nza_canary(host, idadb, major):
     arrives at NZA as the value of a parameter. NPS 11.2 in the lab has no
     NZA, so there the step only shows that the call fails as one statement.
     """
-    from nzpyida.statistics import train_test_split
+    from smartwire_pyida.statistics import train_test_split
     canary, table = "SWPYIDA_E2E_CANARY", "SWPYIDA_E2E_SPLIT"
     for t in (canary, table, table + "_TRAIN", table + "_TEST"):
         _drop(idadb, t)
@@ -279,7 +284,7 @@ def step_reconnect(host, idadb, major):
     table = "SWPYIDA_E2E_RECONNECT"
     _drop(idadb, table)
     idadb.ida_query("CREATE TABLE %s (X INT)" % table)
-    tx = nzpyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
+    tx = smartwire_pyida.IdaDataBase({"host": host, "port": PORT, "database": DB,
                               "user": USER, "password": PASSWORD},
                              autocommit=False)
     try:
@@ -316,9 +321,9 @@ def run(host):
         "SELECT SYSTEM_SOFTWARE_VERSION FROM _V_SYSTEM_INFO"))
     digits = "".join(ch if ch.isdigit() else " " for ch in version).split()
     major = int(digits[0])
-    print("[%s] NPS %s (major %d), pandas %s, nzpyida from %s" % (
-        host, version, major, pd.__version__,
-        os.path.dirname(nzpyida.__file__)))
+    print("[%s] NPS %s (major %d), pandas %s, smartwire_pyida %s from %s" % (
+        host, version, major, pd.__version__, smartwire_pyida.__version__,
+        os.path.dirname(smartwire_pyida.__file__)))
     failed = skipped = 0
     for name, step in STEPS:
         if name in SKIP:

@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 IdaGeoDataFrame
@@ -14,7 +17,7 @@ of an IdaGeoDataFrame.
 
 Open an IdaGeoDataFrame
 =======================
-.. currentmodule:: nzpyida.geo_frame
+.. currentmodule:: smartwire_pyida.geo_frame
 
 .. autoclass:: IdaGeoDataFrame
 

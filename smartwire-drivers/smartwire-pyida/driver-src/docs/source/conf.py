@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the package directory is
+# smartwire_pyida (upstream: nzpyida).
 #
 # nzpyida documentation build configuration file, created by
 # sphinx-quickstart on Wed Jul 20 18:25:07 2016.
@@ -21,7 +23,7 @@ import shlex
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 sys.path.insert(0, os.pardir)
 basepath = os.path.dirname(__file__)
-filepath = os.path.abspath(os.path.join(basepath, "..", "..", "nzpyida"))
+filepath = os.path.abspath(os.path.join(basepath, "..", "..", "smartwire_pyida"))
 sys.path.append(filepath)
 
 with open(os.path.join(basepath, '..', '..', 'VERSION')) as f:

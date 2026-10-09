@@ -100,14 +100,16 @@ their upstream terms.
   every modification.
 - Provenance statement and full change log: driver-src/README-SMART.md.
 
-Naming (all three components)
-------------------------------
+Naming (all four components)
+-----------------------------
 Apache License 2.0 §6 and the MIT/BSD-style licence covering nzgo each license
 the CODE and expressly grant no right to the licensor's trade names, trademarks
 or product names, beyond the reasonable and customary use needed to describe
-the origin of the work and to reproduce this NOTICE.
+the origin of the work and to reproduce this NOTICE. BSD-3-Clause (nzpyida),
+clause 3, forbids using the names of the copyright holder and contributors to
+endorse or promote a derived product.
 
-All three components are therefore distributed under Smart Associates names.
+All four components are therefore distributed under Smart Associates names.
 No distributed artifact in this repository uses an upstream project name as its
 own identity — not as a package name, an import name, a Go module path, a
 SQLAlchemy dialect scheme, or a registered driver name:
@@ -118,12 +120,14 @@ SQLAlchemy dialect scheme, or a registered driver name:
   | SQLAlchemy dialect   | nzalchemy, netezza://      | smartwire-sqlalchemy, smartwire://  |
   | Go driver            | github.com/IBM/nzgo/v12    | biz.smartassociates/smartwire-go/v12|
   |                      | sql.Open("nzgo", …)        | sql.Open("smartwire", …)            |
+  | Python analytics     | nzpyida / import nzpyida   | smartwire-pyida /                   |
+  |                      |                            |   import smartwire_pyida            |
 
 Each wheel's metadata names Smart Associates Limited as the author of the
 modified distribution; IBM's authorship of the original work is recorded in
 this NOTICE, in each LICENSE, and in the per-file modification headers. The
-smartwire-sqlalchemy wheel depends on smartwire-python, never on upstream's
-package.
+smartwire-sqlalchemy and smartwire-pyida wheels depend on smartwire-python,
+never on upstream's package.
 
 Upstream names still appear in this repository, deliberately and only where
 they are required or permitted: in attribution and provenance ("derived from
@@ -158,7 +162,21 @@ Dynamically-linked system libraries (not bundled/redistributed)
 - BSD clause 2: a distribution in another form must include LICENSE.txt.
 - BSD clause 3: the name of IBM and of the contributors is not used to
   endorse or promote this fork.
-- Each file that Smart Associates changed has a header comment that says so.
+- Each file that Smart Associates changed has a header comment that says so
+  (in a notebook, a first markdown cell; in a .rst page, a comment).
+- Distributed as: wheel `smartwire_pyida-1.2+smart.1-py3-none-any.whl`
+  (smartwire-drivers/smartwire-pyida/wheels/, built from driver-src/ by its
+  pyproject.toml) — distribution name `smartwire-pyida`, import name
+  `smartwire_pyida`. Upstream's package and import name are NOT used (see
+  "Naming" above). BSD clause 2: LICENSE.txt is inside the wheel at
+  smartwire_pyida-1.2+smart.1.dist-info/licenses/LICENSE.txt.
+- One upstream name remains in code, as the name of an object on the
+  appliance, not as an identity of ours: the database `nzpyida`, where IBM's
+  Analytic Executable setup installs the functions py_udtf_any, py_udtf_host
+  and py_udtf_install that the ae/ module calls.
+- Not in the wheel: upstream's test suites and the example scripts and
+  notebooks under ae/client code examples/ (kept in the source tree).
+- Change log: smartwire-drivers/smartwire-pyida/README.md.
 
 IBM, Netezza, and PureData are trademarks or registered trademarks of
 International Business Machines Corporation in the United States, other

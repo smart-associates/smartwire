@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 License
@@ -6,7 +9,7 @@ License
 nzpyida is a community project that is distributed under the New BDS License (3-clauses). The BSD license grants you almost unlimited freedom of use as long as the following conditions are met:
 
 	* You include the BSD copyright notice (see below).
-	* The name of IBM or any nzpyida and/or ibmdbpy contributor is not used to endorse or promote software derived from nzpyida and/or ibmdbpy without explicit permission.
+	* The name of IBM or any nzpyida and/or ibmdbpy contributor is not used to endorse or promote software derived from smartwire_pyida and/or ibmdbpy without explicit permission.
 
 
 License::
