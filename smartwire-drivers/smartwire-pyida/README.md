@@ -32,7 +32,7 @@ Executables (custom Python code that runs inside the database).
 | The one-column results of `mean`, `std`, `var`, `median`, `sum`, `count`, `count_distinct`, `mad` and `quantile` are read with `.iloc[0]` | pandas 3 reads `series[0]` as a label, and these raised `KeyError` |
 | `mad` measures the deviation from the mean | Upstream measured it from `abs(mean)`: for a column with a negative mean the value was wrong (7.75 in the place of 2.125 in the live test) |
 | `tests/test_filtering.py` reads Series values with `.iloc[0]` | The same pandas 3 change, in IBM's own test |
-| Each text that goes between single quotes in SQL goes through `quote_string` in `utils.py`: filter values, `loc` index values, the parameter string of each NZA procedure call (21 calls in `analytics/`, `train_test_split`, `_call_stored_procedure`), catalog lookups, `concat` keys, `entropy` targets | A `'` is legal in a Netezza column, table, schema or model name. Upstream wrote such text between quotes as it was: a filter on `nobody') OR ('1'='1` returned every row of the table (live test, NPS 7.2), and a column name could end the parameter literal of an NZA call and append its own SQL |
+| Each text that goes between single quotes in SQL goes through `quote_string` in `utils.py`: filter values, `loc` index values, the parameter string of each NZA procedure call (21 calls in `analytics/`, `train_test_split`, `_call_stored_procedure`), catalog lookups, `concat` keys, `entropy` targets | A `'` is legal in a Netezza column, table, schema or model name. Upstream wrote such text between quotes as it was: a filter on `nobody') OR ('1'='1` returned every row of the table, and an `id` given to `train_test_split` ended the parameter literal of the NZA call and dropped a table (both live tests, NPS 7.2) |
 | A filter value and a `loc` index value have each `%` doubled | `get_state()` in `internals.py` uses the SQL of a view as a `%` format: a filter on `50%` raised an error, and one on `a%%b` silently became `a%b` |
 | `loc` writes a list of index values as SQL literals | Upstream wrote the Python repr of the list (`["O'Brien"]` became the identifier `"O'Brien"`), and its `replace("'", "\'")` changed nothing |
 | `reconnect()` keeps the `autocommit` setting of `__init__`; an ODBC reconnect also keeps the UTF-8 setup (`_connect_odbc`, one place for both) | Upstream reconnected at the driver's default. For smartwire that is autocommit on: after a reconnect of an `IdaDataBase(..., autocommit=False)`, an INSERT committed at once and `rollback()` undid nothing (live test, NPS 7.2 and 11.2) |
@@ -56,14 +56,16 @@ connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
 | `test/live_e2e.py` | A round trip of hostile values, a chunked append, the statistics of one column, text with `'` and `%` through filter and `loc`, a crafted NZA parameter (a canary table must survive), and a rollback after `reconnect()`, on one NPS 7.x and one NPS 11.x system | `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`, `SMARTWIRE_TEST_PASSWORD` (see the file) |
 | `driver-src/nzpyida/tests/` | IBM's own suite: `pytest nzpyida/tests --hostname <host> --dsn <db> --uid <user> --pwd <password> --esri false` | A lab system. The geo tests need the ESRI sample tables `SAMPLES.GEO_*` |
 
-IBM's suite has failures that are not caused by this fork. With pandas 2 on
-2026-10-08, the same tests failed before and after the corrections, all from
-the configuration of the lab systems:
+IBM's suite has failures that are not caused by this fork; the same tests
+failed before and after the corrections, all from the configuration of the
+lab systems. On NPS 7.2, NZA was initialised in the test database on
+2026-10-08 21:05; since then all 421 tests pass there, with this fork and with
+the code before it.
 
 | Tests | NPS 7.2 | NPS 11.2 |
 |---|---|---|
-| 8 model tests in `test_base.py` | NZA metadata is not initialised in the test database (`NZAUT-0190E`); `show_models` reads a schema `INZA` that does not exist | no database `NZA` |
-| `cov`, `corr` | the NZA procedure `CORRELATION` fails with `NZAUT-0199E` (object already exists) | no database `NZA` |
+| 8 model tests in `test_base.py` | pass since 2026-10-08 21:05 (before: NZA metadata not initialised, `NZAUT-0190E`) | no database `NZA` |
+| `cov`, `corr` | pass since 2026-10-08 21:05 (before: `NZAUT-0199E` in the NZA procedure `CORRELATION`) | no database `NZA` |
 | 2 `_check_procedure` tests in `test_base_private.py` | pass | no database `NZA` |
 
 ## Server requirements for Analytic Executables

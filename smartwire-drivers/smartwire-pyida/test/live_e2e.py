@@ -239,11 +239,11 @@ def step_quoting(host, idadb, major):
 def step_nza_canary(host, idadb, major):
     """A crafted id cannot end the parameter literal of an NZA call.
 
-    With upstream code the payload's parameters reach NZA and, when the CALL
-    succeeds, the DROP runs. On the NPS 7.2 lab NZA fails to create its
-    output table (NZAUT-0199E, as for corr), so the DROP is not reached there
-    either: the step proves the fixed code (the payload arrives as the value
-    of a parameter), the filter check of step quoting proves the old defect.
+    With upstream code the payload's parameters reach NZA, the CALL
+    succeeds and the DROP runs: this step FAILS on upstream code on NPS 7.2
+    ("the canary table was dropped", 2026-10-09). With the fix the payload
+    arrives at NZA as the value of a parameter. NPS 11.2 in the lab has no
+    NZA, so there the step only shows that the call fails as one statement.
     """
     from nzpyida.statistics import train_test_split
     canary, table = "SWPYIDA_E2E_CANARY", "SWPYIDA_E2E_SPLIT"
