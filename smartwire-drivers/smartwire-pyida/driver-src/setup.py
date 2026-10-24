@@ -71,7 +71,7 @@ setup(name='nzpyida',
       install_requires=['pandas','numpy','six','pypyodbc','pyodbc', 'lazy', 'smartwire-python'],
 
       extras_require={
-        'jdbc':['JayDeBeApi==1.*', 'Jpype1==0.6.3'],
+        'jdbc':['JayDeBeApi==1.*', 'Jpype1==1.7.1'],
         'test':['pytest', 'flaky==3.4.0'],
         'doc':['sphinx', 'ipython', 'numpydoc', 'sphinx_rtd_theme']
       },
