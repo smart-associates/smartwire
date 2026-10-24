@@ -1,0 +1,143 @@
+# Dependabot (smart-associates-infra #148, decided 2026-10-24).
+# Security updates: Dependabot opens a PR as soon as an advisory is published
+# (repo setting "Dependabot security updates", on since 2026-10-24).
+# Version updates below: weekly, Friday 22:00 UK time (the low-severity window),
+# minor + patch grouped into one PR per ecosystem; a major update gets one PR per dependency.
+# No custom labels: Dependabot adds its own (dependencies + the ecosystem).
+# Merge gate: .github/workflows/dependabot-auto-merge.yml (only where CI exists).
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directories:
+      - "/smartwire-drivers/smartwire-rust"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+      cargo-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "composer"
+    directories:
+      - "/smartwire-drivers/smartwire-php"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      composer-minor-patch:
+        update-types: ["minor", "patch"]
+      composer-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "docker"
+    directories:
+      - "/smartwire-drivers/smartwire-airbyte"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-patch:
+        update-types: ["minor", "patch"]
+      docker-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      github_actions-minor-patch:
+        update-types: ["minor", "patch"]
+      github_actions-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "gomod"
+    directories:
+      - "/smartwire-drivers/smartwire-go/driver-src"
+      - "/smartwire-drivers/smartwire-go/test"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      gomod-minor-patch:
+        update-types: ["minor", "patch"]
+      gomod-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "maven"
+    directories:
+      - "/smartwire-drivers/smartwire-jdbc"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      maven-minor-patch:
+        update-types: ["minor", "patch"]
+      maven-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "nuget"
+    directories:
+      - "/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire"
+      - "/smartwire-drivers/smartwire-dotnet/tests/ErrorFrameTest"
+      - "/smartwire-drivers/smartwire-dotnet/tests/ExtTabContainE2E"
+      - "/smartwire-drivers/smartwire-dotnet/tests/KrbE2E"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveE2E"
+      - "/smartwire-drivers/smartwire-dotnet/tests/TlsE2E"
+      - "/smartwire-drivers/smartwire-dotnet/tests/TlsPinTest"
+      - "/smartwire-drivers/smartwire-dotnet/tests/TlsVerifyE2E"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      nuget-minor-patch:
+        update-types: ["minor", "patch"]
+      nuget-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "pip"
+    directories:
+      - "/packaging"
+      - "/smartwire-drivers/smartwire-arrow"
+      - "/smartwire-drivers/smartwire-pyida/driver-src"
+      - "/smartwire-drivers/smartwire-python-async"
+      - "/smartwire-drivers/smartwire-python/driver-src"
+      - "/smartwire-drivers/smartwire-singer"
+      - "/smartwire-drivers/smartwire-sqlalchemy/driver-src"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      pip-minor-patch:
+        update-types: ["minor", "patch"]
+      pip-major:
+        update-types: ["major"]
+        group-by: dependency-name
