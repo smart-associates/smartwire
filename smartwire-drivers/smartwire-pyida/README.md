@@ -42,3 +42,9 @@ this part of the package. The INZA model wrappers do not need them.
 
 BSD 3-clause, copyright IBM Corp. See `driver-src/LICENSE.txt` and the
 repository `NOTICE` file.
+
+---
+Built by [Smart Associates](https://smart-associates.biz) - two decades of
+IBM Netezza engineering. Part of our native-drivers programme.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
