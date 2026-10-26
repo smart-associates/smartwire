@@ -1,0 +1,37 @@
+# The files a Dependabot PR may change and still merge without a human
+# (smart-associates-infra#148). A path is on this list only when the ci
+# workflow builds from it and runs the offline tests on the result.
+#
+# Format: one entry per line, "glob | CI commands", with the commands
+# separated by ';' (so a command must not contain ';'). Each command is text that must stay in
+# .github/workflows/ci.yml for the entry to be true;
+# scripts/ci/tests/test_dependabot_gate.py fails when one goes. '#' starts a
+# comment. Read by scripts/ci/dependabot_gate.py.
+#
+# Not on the list, so a person merges them:
+#   the Python driver manifests (setup.py, setup.cfg, pyproject.toml): CI
+#     installs no dependency from them, and the shipped wheels do not change;
+#   smartwire-php (composer), smartwire-airbyte (docker): CI does not use them;
+#   the .NET E2E test projects: they need lab hardware and do not run in CI;
+#   .github/workflows/*: GITHUB_TOKEN cannot merge a workflow change.
+#
+# Known gaps, accepted: the JDBC pom.xml holds build plugins only, and
+# surefire is skipped, so a surefire bump is not exercised. A Go bump that
+# raises the go line in go.mod passes on the CI Go and can break a user on
+# an older Go.
+
+packaging/requirements-dev.txt | pip install -r packaging/requirements-dev.txt; python -m pytest tests -q
+
+smartwire-drivers/smartwire-rust/Cargo.toml | cargo test
+smartwire-drivers/smartwire-rust/Cargo.lock | cargo test
+
+smartwire-drivers/smartwire-go/driver-src/go.mod | go build ./... && go vet ./... && go test ./...
+smartwire-drivers/smartwire-go/driver-src/go.sum | go build ./... && go vet ./... && go test ./...
+smartwire-drivers/smartwire-go/test/go.mod | go build -o /dev/null "$f"
+smartwire-drivers/smartwire-go/test/go.sum | go build -o /dev/null "$f"
+
+smartwire-drivers/smartwire-jdbc/pom.xml | mvn -B -q verify; ./run-tests.sh
+
+# ErrorFrameTest builds the driver project through its ProjectReference.
+smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj | dotnet run --project tests/ErrorFrameTest
+smartwire-drivers/smartwire-dotnet/tests/ErrorFrameTest/ErrorFrameTest.csproj | dotnet run --project tests/ErrorFrameTest

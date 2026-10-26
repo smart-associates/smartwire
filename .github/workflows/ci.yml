@@ -37,6 +37,8 @@ jobs:
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
+      # The Dependabot merge gate (smart-associates-infra#148): its own tests.
+      - run: python -m pytest scripts/ci/tests -q -p no:cacheprovider
 
   python:
     name: python drivers (async tests, wheels rebuild + match shipped)
