@@ -72,7 +72,7 @@ setup(name='nzpyida',
 
       extras_require={
         'jdbc':['JayDeBeApi==1.*', 'Jpype1==0.6.3'],
-        'test':['pytest', 'flaky==3.4.0'],
+        'test':['pytest', 'flaky==3.8.1'],
         'doc':['sphinx', 'ipython', 'numpydoc', 'sphinx_rtd_theme']
       },
       description='Supports Custom ML/Analytics Execution Inside Netezza',
