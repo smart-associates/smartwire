@@ -11,10 +11,13 @@ Usage (both print "merge" or "manual: <reason>" and exit 0; the workflow
 branches on the printed word):
 
     dependabot_gate.py decide BRANCH < commit-message
-    dependabot_gate.py scope POLICY FILES_JSON AUTHORS_JSON
+    dependabot_gate.py scope POLICY FILES_JSON AUTHORS_JSON [GATE_LOGIN]
 
 FILES_JSON is the list of changed paths. AUTHORS_JSON is the list of commit
 author logins on the PR (null for a commit with no GitHub account).
+GATE_LOGIN is the bot login of the gate's own GitHub App (#181). Its commits
+are the merges of main that the update-branch API makes; they are allowed
+next to Dependabot's commits, never instead of them.
 
 Dependabot's commit metadata no longer carries update-type, so the class of
 each bump is worked out from the "from X to Y" pairs in the message:
@@ -132,16 +135,19 @@ def load_patterns(text):
     return [glob for glob, _ in load_policy(text)]
 
 
-def scope(patterns, files, authors):
+def scope(patterns, files, authors, gate_login=None):
     if not patterns:
         return "manual: the policy file lists no path"
     if not files:
         return "manual: the PR changes no file"
     if not authors:
         return "manual: the PR has no commit"
+    allowed = DEPENDABOT_LOGINS + ((gate_login,) if gate_login else ())
     for login in authors:
-        if login not in DEPENDABOT_LOGINS:
+        if login not in allowed:
             return "manual: a commit on the PR is by %s, not Dependabot" % (login or "an unknown author")
+    if not any(login in DEPENDABOT_LOGINS for login in authors):
+        return "manual: no commit on the PR is by Dependabot"
     for path in files:
         if not any(fnmatch.fnmatchcase(path, p) for p in patterns):
             return "manual: CI does not test %s (see .github/dependabot-gate-paths.txt)" % path
@@ -151,15 +157,15 @@ def scope(patterns, files, authors):
 def main(argv):
     if len(argv) >= 2 and argv[1] == "decide":
         return decide(sys.stdin.read(), argv[2] if len(argv) > 2 else "")
-    if len(argv) == 5 and argv[1] == "scope":
+    if len(argv) in (5, 6) and argv[1] == "scope":
         with open(argv[2]) as f:
             patterns = load_patterns(f.read())
         with open(argv[3]) as f:
             files = json.load(f)
         with open(argv[4]) as f:
             authors = json.load(f)
-        return scope(patterns, files, authors)
-    return "manual: usage: dependabot_gate.py decide BRANCH | scope POLICY FILES_JSON AUTHORS_JSON"
+        return scope(patterns, files, authors, argv[5] if len(argv) == 6 else None)
+    return "manual: usage: dependabot_gate.py decide BRANCH | scope POLICY FILES_JSON AUTHORS_JSON [GATE_LOGIN]"
 
 
 if __name__ == "__main__":

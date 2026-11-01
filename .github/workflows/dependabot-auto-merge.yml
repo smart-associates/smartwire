@@ -18,6 +18,14 @@ name: Dependabot merge gate
 # and the merge names the head SHA CI tested (--match-head-commit), so a later
 # push to the PR cannot ride along. A merge made with GITHUB_TOKEN starts no
 # push workflow on main; the PR's own CI run on that same commit is the record.
+#
+# Behind main (#181): the gate brings the PR up to date with the update-branch
+# API, using a token from the gate's own GitHub App. A push made with
+# GITHUB_TOKEN starts no workflow, but an App push does, so PR Checks runs
+# again on the updated PR and this job runs again. Dependabot ignores
+# "@dependabot rebase" from github-actions[bot], so a comment cannot do this.
+# Set-up per repo (docs/dependabot-merge-gate.md): secrets GATE_APP_CLIENT_ID
+# and GATE_APP_PRIVATE_KEY, variable GATE_BOT_LOGIN (the App's "<slug>[bot]").
 on:
   workflow_run:
     workflows: ["ci"]
@@ -37,7 +45,8 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      (github.event.workflow_run.actor.login == 'dependabot[bot]' ||
+       (vars.GATE_BOT_LOGIN != '' && github.event.workflow_run.actor.login == vars.GATE_BOT_LOGIN)) &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
@@ -51,9 +60,21 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      - name: Token from the gate App (brings a PR up to date with main)
+        id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.GATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Decide and merge
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GATE_BOT_LOGIN: ${{ vars.GATE_BOT_LOGIN }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -77,17 +98,24 @@ jobs:
 
           # CI tested the PR merged with main as it was then. If main has moved
           # since (a push, or another merge by this gate), the squash would land
-          # on code CI never tested, so ask Dependabot to rebase. The rebase
-          # pushes a new commit, CI runs again, and this job runs again.
+          # on code CI never tested. The gate App merges main into the PR; that
+          # push runs PR Checks again, and this job runs again (#181).
           behind=$(gh api "repos/$REPO/compare/main...$SHA" --jq '.behind_by')
           if [ "$behind" != "0" ]; then
             main_sha=$(gh api "repos/$REPO/commits/main" --jq '.sha')
-            echo "PR #$pr is ${behind:-an unknown number of} commit(s) behind main ($main_sha) - asking for a rebase, not merging."
-            marker="Merge gate: main moved to $main_sha after CI ran, so CI must run again on the rebased PR."
-            if ! gh pr view "$pr" -R "$REPO" --json comments --jq '.comments[].body' | grep -qxF "$marker"; then
-              gh pr comment "$pr" -R "$REPO" --body "@dependabot rebase
-
-          $marker" || true
+            echo "PR #$pr is ${behind:-an unknown number of} commit(s) behind main ($main_sha) - not merging."
+            if [ -z "${APP_TOKEN:-}" ]; then
+              echo "::warning::No token from the gate App: the secrets GATE_APP_CLIENT_ID and GATE_APP_PRIVATE_KEY are missing, or the App lacks a permission or an installation (see the token step above). PR #$pr waits for a person."
+              body="Merge gate: left for a human (main moved after CI ran, and the gate App gave no token to update the PR; see the run log). Comment @dependabot rebase."
+            elif err=$(GH_TOKEN="$APP_TOKEN" gh api -X PUT "repos/$REPO/pulls/$pr/update-branch" -f expected_head_sha="$SHA" 2>&1); then
+              echo "Updated PR #$pr with main $main_sha; PR Checks runs again."
+              exit 0
+            else
+              echo "::warning::Could not update PR #$pr with main: $err"
+              body="Merge gate: left for a human (main moved after CI ran, and the PR could not be updated with main: a conflict, or a later push)."
+            fi
+            if ! gh pr view "$pr" -R "$REPO" --json comments --jq '.comments[].body' | grep -qxF "$body"; then
+              gh pr comment "$pr" -R "$REPO" --body "$body" || true
             fi
             exit 0
           fi
@@ -97,9 +125,12 @@ jobs:
           gh api "repos/$REPO/pulls/$pr/commits?per_page=100" --paginate --jq '.[] | (.author.login // "")' \
             | python3 -c 'import json,sys; print(json.dumps([l or None for l in sys.stdin.read().splitlines()]))' > "$RUNNER_TEMP/authors.json"
           verdict=$(python3 scripts/ci/dependabot_gate.py scope .github/dependabot-gate-paths.txt \
-                      "$RUNNER_TEMP/files.json" "$RUNNER_TEMP/authors.json")
+                      "$RUNNER_TEMP/files.json" "$RUNNER_TEMP/authors.json" "${GATE_BOT_LOGIN:-}")
           if [ "$verdict" = "merge" ]; then
-            msg=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.message')
+            # Classify Dependabot's own commit message: after an update the
+            # head commit is the gate App's "Merge branch 'main'" commit.
+            msg=$(gh api "repos/$REPO/pulls/$pr/commits?per_page=100" \
+                    --jq '[.[] | select(.author.login == "dependabot[bot]")] | last | .commit.message // ""')
             verdict=$(printf '%s' "$msg" | python3 scripts/ci/dependabot_gate.py decide "$BRANCH")
           fi
           echo "PR #$pr: $verdict"

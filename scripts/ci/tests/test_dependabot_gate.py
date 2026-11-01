@@ -155,7 +155,8 @@ def test_workflow_keeps_its_guards():
     assert on["workflow_run"]["workflows"] == [CI_NAME]
     cond = doc["jobs"]["gate"]["if"]
     for needle in ("workflow_run.event == 'pull_request'", "workflow_run.conclusion == 'success'",
-                   "actor.login == 'dependabot[bot]'", "head_repository.full_name == github.repository"):
+                   "actor.login == 'dependabot[bot]'", "head_repository.full_name == github.repository",
+                   "actor.login == vars.GATE_BOT_LOGIN"):
         assert needle in cond
     for step in doc["jobs"]["gate"]["steps"]:
         if "actions/checkout" in step.get("uses", ""):
@@ -192,6 +193,9 @@ if a[:2] == ["pr", "list"]:
     emit(state["prs"])
 elif a[:2] == ["pr", "view"]:
     emit({"comments": [{"body": b} for b in state["comments"]]})
+elif a[:3] == ["api", "-X", "PUT"] and "/update-branch" in a[3]:
+    if state.get("fail_update"):
+        sys.exit("fake gh: HTTP 422 Update branch failed")
 elif a[:2] in (["pr", "comment"], ["pr", "merge"], ["workflow", "run"], ["api", "-X"]):
     pass
 elif a[0] == "api":
@@ -208,7 +212,11 @@ elif a[0] == "api":
     elif url.endswith("/files?per_page=100"):
         emit(*[[{"filename": f} for f in page] for page in state["file_pages"]])
     elif url.endswith("/commits?per_page=100"):
-        emit(*[[{"author": ({"login": x} if x else None)} for x in page] for page in state["author_pages"]])
+        # Dependabot's commits carry the bump message; any other commit is the
+        # gate App's merge of main (#181).
+        emit(*[[{"author": ({"login": x} if x else None),
+                 "commit": {"message": state["message"] if x == "dependabot[bot]" else "Merge branch 'main'"}}
+                for x in page] for page in state["author_pages"]])
     elif url.endswith("/commits/main"):
         emit({"sha": "f00d"})
     elif "/commits/" in url:
@@ -224,7 +232,7 @@ def _ci_run(conclusion="success", name=CI_NAME, event="pull_request", status="co
     return {"name": name, "event": event, "status": status, "conclusion": conclusion}
 
 
-def _run_gate(tmp_path, expect_rc=0, **state):
+def _run_gate(tmp_path, expect_rc=0, app_token="", gate_login="", **state):
     base = {"prs": [{"number": 42, "author": {"login": "app/dependabot"}, "headRefOid": "abc123"}],
             "runs": [_ci_run()], "behind": 0, "file_pages": [[COVERED]],
             "author_pages": [["dependabot[bot]"]], "message": PATCH_MSG, "comments": []}
@@ -241,7 +249,7 @@ def _run_gate(tmp_path, expect_rc=0, **state):
     step = [s for s in _doc()["jobs"]["gate"]["steps"] if s.get("name") == "Decide and merge"][0]
     env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]), FAKE_GH_STATE=str(tmp_path / "state.json"),
                FAKE_GH_LOG=str(log), RUNNER_TEMP=str(tmp_path), GH_TOKEN="x", REPO="o/r",
-               SHA="abc123", BRANCH="dependabot/x")
+               SHA="abc123", BRANCH="dependabot/x", APP_TOKEN=app_token, GATE_BOT_LOGIN=gate_login)
     r = subprocess.run(["bash", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, text=True)
     assert (r.returncode == 0) == (expect_rc == 0), r.stdout + r.stderr
     assert "fake gh: unexpected" not in r.stderr and "jq failed" not in r.stderr, r.stderr
@@ -290,15 +298,57 @@ def test_gate_refuses_and_never_merges(tmp_path, state, reason):
     assert not [c for c in calls if c[:2] == ["workflow", "run"]]
 
 
-def test_gate_asks_for_a_rebase_once_per_main_commit(tmp_path):
+GATE_LOGIN = "sa-dependabot-gate[bot]"
+
+
+def _updates(calls):
+    return [c for c in calls if c[:3] == ["api", "-X", "PUT"] and "/update-branch" in c[3]]
+
+
+def test_behind_main_with_the_app_updates_the_pr_once_and_never_merges(tmp_path):
+    """#181: the App merges main into the PR; PR Checks then runs again."""
+    out, calls = _run_gate(tmp_path, behind=1, app_token="t")
+    u = _updates(calls)
+    assert len(u) == 1 and "repos/o/r/pulls/42/update-branch" in u[0] and "expected_head_sha=abc123" in u[0], calls
+    assert not _merged(calls) and not [c for c in calls if c[:2] == ["pr", "comment"]], out
+
+
+def test_behind_main_without_the_app_asks_a_person_once(tmp_path):
     out, calls = _run_gate(tmp_path, behind=1)
+    assert not _updates(calls) and not _merged(calls)
     comments = [c for c in calls if c[:2] == ["pr", "comment"]]
-    assert len(comments) == 1 and comments[0][-1].startswith("@dependabot rebase\n"), comments
-    marker = comments[0][-1].splitlines()[-1]
-    assert "f00d" in marker
+    assert len(comments) == 1 and "gave no token" in comments[0][-1], comments
+    assert "::warning::" in out
     again = tmp_path / "again"
     out, calls = _run_gate(again, behind=1, comments=[comments[0][-1]])
     assert not [c for c in calls if c[:2] == ["pr", "comment"]], out
+
+
+def test_a_failed_update_asks_a_person_once(tmp_path):
+    out, calls = _run_gate(tmp_path, behind=1, app_token="t", fail_update=True)
+    assert len(_updates(calls)) == 1 and not _merged(calls)
+    comments = [c for c in calls if c[:2] == ["pr", "comment"]]
+    assert len(comments) == 1 and "could not be updated" in comments[0][-1], comments
+    again = tmp_path / "again"
+    out, calls = _run_gate(again, behind=1, app_token="t", fail_update=True, comments=[comments[0][-1]])
+    assert not [c for c in calls if c[:2] == ["pr", "comment"]], out
+
+
+def test_after_an_update_the_gate_merges_and_classifies_dependabots_message(tmp_path):
+    """The head commit is the App's merge; the bump class comes from Dependabot's commit."""
+    out, calls = _run_gate(tmp_path, author_pages=[["dependabot[bot]", GATE_LOGIN]], gate_login=GATE_LOGIN)
+    assert len(_merged(calls)) == 1, out
+
+
+def test_an_app_commit_is_refused_when_the_repo_names_no_gate_app(tmp_path):
+    out, calls = _run_gate(tmp_path, author_pages=[["dependabot[bot]", GATE_LOGIN]])
+    assert not _merged(calls) and "not Dependabot" in out, out
+
+
+def test_a_major_bump_after_an_update_is_still_held(tmp_path):
+    out, calls = _run_gate(tmp_path, author_pages=[["dependabot[bot]", GATE_LOGIN]], gate_login=GATE_LOGIN,
+                           message=MAJOR_MSG)
+    assert not _merged(calls) and "major bump" in out, out
 
 
 def test_a_failed_api_call_fails_the_job_and_never_merges(tmp_path):
@@ -321,3 +371,38 @@ def test_gate_comments_once_per_reason(tmp_path):
     again = tmp_path / "again"
     out, calls = _run_gate(again, message=MAJOR_MSG)
     assert len([c for c in calls if c[:2] == ["pr", "comment"]]) == 1
+
+
+# -- scope: commits from the gate App (#181) -----------------------------------
+
+GATE = "sa-dependabot-gate[bot]"
+
+
+def test_scope_accepts_a_merge_commit_from_the_gate_app():
+    assert gate.scope(_patterns(), [COVERED], ["dependabot[bot]", GATE], GATE) == "merge"
+
+
+def test_scope_holds_a_pr_with_no_dependabot_commit():
+    v = gate.scope(_patterns(), [COVERED], [GATE], GATE)
+    assert v.startswith("manual: no commit on the PR is by Dependabot")
+
+
+def test_scope_still_holds_a_human_commit_when_the_gate_app_is_named():
+    v = gate.scope(_patterns(), [COVERED], ["dependabot[bot]", GATE, "someone"], GATE)
+    assert v.startswith("manual: a commit on the PR is by someone")
+
+
+def test_scope_without_a_gate_login_holds_the_gate_apps_commit():
+    v = gate.scope(_patterns(), [COVERED], ["dependabot[bot]", GATE])
+    assert v.startswith("manual: a commit on the PR is by %s" % GATE)
+
+
+def test_cli_scope_takes_the_gate_login_as_an_optional_argument(tmp_path):
+    import json
+    policy = tmp_path / "p.txt"; policy.write_text(COVERED + "\n")
+    files = tmp_path / "f.json"; files.write_text(json.dumps([COVERED]))
+    authors = tmp_path / "a.json"; authors.write_text(json.dumps(["dependabot[bot]", GATE]))
+    base = ["x", "scope", str(policy), str(files), str(authors)]
+    assert gate.main(base + [GATE]) == "merge"
+    assert gate.main(base).startswith("manual")
+    assert gate.main(base + [""]).startswith("manual")
