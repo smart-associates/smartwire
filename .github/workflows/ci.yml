@@ -31,8 +31,8 @@ jobs:
     name: packaging gates (licence, naming, manifests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.11"}
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
@@ -44,8 +44,8 @@ jobs:
     name: python drivers (async tests, wheels rebuild + match shipped)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.11"}
       - name: smartwire-python-async offline tests
         working-directory: smartwire-drivers/smartwire-python-async
@@ -128,8 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-go}}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: {go-version: "1.22", cache-dependency-path: smartwire-drivers/smartwire-go/driver-src/go.sum}
       - run: go build ./... && go vet ./... && go test ./...
         working-directory: smartwire-drivers/smartwire-go/driver-src
@@ -149,7 +149,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-c}}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
       - run: make all
       - run: make check
@@ -158,7 +158,7 @@ jobs:
     name: rust driver (cargo test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo test
         working-directory: smartwire-drivers/smartwire-rust
 
@@ -167,8 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with: {distribution: temurin, java-version: "17", cache: maven}
       - run: mvn -B -q verify
       - run: ./run-tests.sh
@@ -177,8 +177,8 @@ jobs:
     name: .NET driver (offline error-frame suite)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with: {dotnet-version: "8.0.x"}
       - run: dotnet run --project tests/ErrorFrameTest
         working-directory: smartwire-drivers/smartwire-dotnet
@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers}}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: ruby smartwire-ruby/test/error_frame_test.rb
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
@@ -198,12 +198,12 @@ jobs:
     name: julia / elixir / R offline suites
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2.7.0
         with: {version: "1"}
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
