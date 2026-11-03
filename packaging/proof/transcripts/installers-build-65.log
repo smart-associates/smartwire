@@ -1,0 +1,33 @@
+Installers, build 65 (SMARTWIRE_BUILD_NUMBER=65), 2026-11-03, from main 68c5fc3.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why: every .rpm/.deb embeds the repo LICENSE and NOTICE (packaging/build.py),
+and both changed since build 10. Before the rebuild, verify_artifact.py
+against today's payloads: windows-smartwire-rust-0.1.0.msi OK;
+windows-smartwire-jdbc-0.1.0.msi HASH MISMATCH (smartwire-sso-helper.exe);
+windows-smartwire-dotnet-0.1.0.msi HASH MISMATCH (SmartAssociates.SmartWire.dll).
+Both binaries are rebuilt from unchanged source and are not byte-reproducible.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet rust. rpm Release = 65.el9. The embedded NOTICE of the
+jdbc rpm is byte-identical to the repo NOTICE.
+  verify_artifact.py: 10 of 10 OK.
+
+Windows (msi): payloads and .wxs from build.py on Linux (jdbc: mvn + mingw
+sso-helper; dotnet: dotnet build; rust: x86_64-pc-windows-gnu). The .wxs and
+every referenced file were copied to the Windows host (zip SHA-256 checked on
+arrival), and compiled with WiX 5.0.2:
+  wix build -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
+ProductVersion 0.1.65. The downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1), rust OK (1).
+
+macOS (pkg): on the Mac, from a git archive of main plus the jdbc jar and the
+.NET assembly built on Linux (so all formats ship the same bytes):
+  libnz, php, rust: python3 build.py --driver <d> --format pkg (native make, cargo)
+  jdbc, dotnet:     python3 build.py --driver <d> --format pkg --skip-build
+  verify_artifact.py on the Mac: 5 of 5 OK.
+
+installers/SHA256SUMS regenerated; sha256sum -c: 18 of 18 OK.
+packaging tests: 143 passed, 0 skipped (the artifact tests ran against real builds).
+Not done for this build: install/uninstall on each platform (no installed
+behaviour changed).

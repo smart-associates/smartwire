@@ -12,16 +12,19 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-09-03): all 18 installers are current.** Every
-> `.rpm`, `.deb`, `.msi` and `.pkg` was rebuilt with the September
-> technical/security review fixes and payload-verified (`verify_artifact.py`,
-> which now covers `.pkg` too). The Windows MSIs were assembled with WiX 5 on
-> the Windows host from payloads cross-built on Linux (the Rust
-> `smartwire_rs.dll` via the windows-gnu target, the JDBC jar and SSO-helper
-> exe via mingw); the macOS `.pkg` on the Mac (user-local Temurin 17 + .NET 8
-> SDK + Maven). The certificate-pin fix rides in the .NET MSI and pkg, the
-> fail-closed TLS and containment fixes in the JDBC jar, the Rust TLS-legacy
-> fix in `smartwire_rs.dll`. Nothing is stale.
+> **Rebuild status (2026-11-03): all 18 installers are current, build 65.**
+> They were rebuilt because every `.rpm` and `.deb` embeds the repository
+> `LICENSE` and `NOTICE`, which changed with smartwire-python `smart.11` and
+> smartwire-go `smart.6`. The `.msi` and `.pkg` were rebuilt in the same pass,
+> so that each one passes `verify_artifact.py` against today's payloads (the
+> JDBC SSO helper and the .NET assembly are not byte-reproducible). Built
+> from `main`: `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2 on the Windows
+> host from payloads cross-built on Linux; `.pkg` on the Mac, with the C and
+> Rust libraries built natively and the same JDBC jar and .NET assembly as
+> the other formats. Every artifact passed `verify_artifact.py`
+> (`packaging/proof/transcripts/installers-build-65.log`). Not repeated for
+> this build: an install and uninstall test on each platform; no installed
+> behaviour changed.
 
 ## Which package do I want?
 
