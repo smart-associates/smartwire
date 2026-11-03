@@ -164,12 +164,12 @@ Dynamically-linked system libraries (not bundled/redistributed)
   endorse or promote this fork.
 - Each file that Smart Associates changed has a header comment that says so
   (in a notebook, a first markdown cell; in a .rst page, a comment).
-- Distributed as: wheel `smartwire_pyida-1.2+smart.1-py3-none-any.whl`
+- Distributed as: wheel `smartwire_pyida-1.2+smart.2-py3-none-any.whl`
   (smartwire-drivers/smartwire-pyida/wheels/, built from driver-src/ by its
   pyproject.toml) — distribution name `smartwire-pyida`, import name
   `smartwire_pyida`. Upstream's package and import name are NOT used (see
   "Naming" above). BSD clause 2: LICENSE.txt is inside the wheel at
-  smartwire_pyida-1.2+smart.1.dist-info/licenses/LICENSE.txt.
+  smartwire_pyida-1.2+smart.2.dist-info/licenses/LICENSE.txt.
 - One upstream name remains in code, as the name of an object on the
   appliance, not as an identity of ours: the database `nzpyida`, where IBM's
   Analytic Executable setup installs the functions py_udtf_any, py_udtf_host
