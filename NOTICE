@@ -20,7 +20,7 @@ their upstream terms.
   built from it)
 - Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
   distributed wheel at
-  smartwire_python-1.17.6+smart.11.dist-info/licenses/LICENSE (11,444 bytes,
+  smartwire_python-1.17.6+smart.12.dist-info/licenses/LICENSE (11,444 bytes,
   all nine sections plus the appendix), together with upstream's copyright
   line.
 - Apache-2.0 §4(b) modification notices: present as a header comment on
@@ -29,7 +29,7 @@ their upstream terms.
   kerberos.py is a wholly new file. (setup.py is not shipped in the wheel,
   so its header only ever affected the source tree.)
 - Provenance statement and full change log: driver-src/README-SMART.md.
-- Distributed as: wheel `smartwire_python-1.17.6+smart.11-py3-none-any.whl`
+- Distributed as: wheel `smartwire_python-1.17.6+smart.12-py3-none-any.whl`
   — distribution name `smartwire-python`, import name `smartwire`. Upstream's
   package and import name are NOT used (see "Naming" below).
 
@@ -79,7 +79,7 @@ their upstream terms.
 - Distributed here as smartwire-drivers/smartwire-go/driver-src/ — that
   directory IS the distributed source (modified, per the change log in
   README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
-  it. Version 12.0.12+smart.6.
+  it. Version 12.0.12+smart.7.
 - Distributed as: Go module `biz.smartassociates/smartwire-go/v12`, registering
   the database/sql driver name `smartwire`. Upstream's module path
   (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see

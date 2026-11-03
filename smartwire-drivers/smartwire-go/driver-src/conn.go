@@ -1249,6 +1249,20 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 	return nil
 }
 
+// sendExtabError answers the server's load request with ERROR + message +
+// object, each string with an int16 length (#29).
+func (cn *conn) sendExtabError(msg, obj string) {
+	frame := []byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_ERROR)}
+	for _, s := range []string{msg, obj} {
+		if len(s) > 32767 {
+			s = s[:32767]
+		}
+		frame = append(frame, byte(len(s)>>8), byte(len(s)))
+		frame = append(frame, s...)
+	}
+	_, _ = cn.c.Write(frame)
+}
+
 func (cn *conn) xferTable() error {
 
 	cn.recv_n_bytes(4)
@@ -1281,7 +1295,14 @@ func (cn *conn) xferTable() error {
 	}
 	filehandle, err := os.Open(loadFrom)
 	if err != nil { // file open failed
-		return elog.Fatalf(chopPath(funName()), "Error opening file: %q", err)
+		// The server waits for an answer: ERROR, then the message and the
+		// object, each with an int16 length, the same frame as the server's
+		// own ERROR. Without it the statement hung (#29). The server then
+		// ends the session (live, NPS 7.2 and 11.2), so the connection is
+		// marked bad and database/sql discards it.
+		cn.sendExtabError(err.Error(), loadFrom)
+		cn.bad = true
+		return elog.Fatalf(chopPath(funName()), "external table load failed: %v; the server ends the session", err)
 	} else {
 
 		elog.Debugln(chopPath(funName()), "Successfully opened External file to read: ", filehandle.Name())

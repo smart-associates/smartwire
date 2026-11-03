@@ -1318,6 +1318,9 @@ class Connection():
         self._kerberos = kerberos
         self._char_varchar_encoding = char_varchar_encoding
         self._client_encoding = "utf8"
+        # A load from a client file that failed to open (#29): set by
+        # xferTable, raised by execute once the server has answered.
+        self._extab_load_error = None
         self._commands_with_count = (
             b"INSERT", b"DELETE", b"UPDATE"
         )
@@ -2086,7 +2089,27 @@ class Connection():
 
         self.status = CONN_EXECUTING
 
-        response = self.connNextResultSet(cursor)
+        try:
+            response = self.connNextResultSet(cursor)
+        except Exception as exc:
+            if self._extab_load_error is None:
+                raise
+            server = exc
+        else:
+            server = self.error
+        if self._extab_load_error is not None:
+            # The server ends the session after a client-side load error
+            # (live, NPS 7.2 and 11.2): report the file error, and close the
+            # socket so that the next call raises ConnectionClosedError.
+            load_error, self._extab_load_error = self._extab_load_error, None
+            try:
+                self._usock.close()
+            except Exception:
+                pass
+            self._sock = None
+            raise ProgrammingError(
+                "external table load failed: %s; the server ended the "
+                "session (%s)" % (load_error, server)) from load_error
 
         if self.error is not None:
             raise ProgrammingError(self.error)
@@ -2681,13 +2704,18 @@ class Connection():
 
         except Exception as e:
             self.log.error("Error opening file '%s': %s", filename, str(e))
-            try:
-                val = bytearray(i_pack(EXTAB_SOCK_ERROR))
-                self._write(val)
-                self._flush()
-            except Exception:
-                pass
-            raise
+            # The server waits for an answer: ERROR, then the message and the
+            # object, each with an int16 length, the same frame as the
+            # server's own ERROR (#29). Without the two strings it waited for
+            # ever. Return, so that the caller reads the server's answer;
+            # execute raises the file error after it.
+            msg = str(e).encode("utf-8")[:32767]
+            obj = filename.encode("utf-8")[:32767]
+            self._extab_load_error = e
+            self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
+                                  h_pack(len(msg)) + msg +
+                                  h_pack(len(obj)) + obj))
+            self._flush()
 
     ##################################################################
     #  Function: getFileFromBE - This Routine opens a file in

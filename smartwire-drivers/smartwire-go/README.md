@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.6`)
+# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.7`)
 
 A maintained build of **[IBM/nzgo](https://github.com/IBM/nzgo)**, the
 open-source Go driver for IBM Netezza, carrying fixes for six defects.

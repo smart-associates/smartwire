@@ -121,7 +121,21 @@ func exttabRoundTrip(host string) error {
 	if n != 1 {
 		return fmt.Errorf("parameterised load: %d rows, want 1", n)
 	}
-	fmt.Printf("[%s] [OK] external table unload ('golang') + load (golang), 2 rows each way; parameterised load\n", host)
+	// #29: a load from a missing client file fails at once with the file
+	// error, and the pool replaces the session that the server ended.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	err = db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM EXTERNAL '%s' (i int) USING (REMOTESOURCE 'golang')`,
+		filepath.Join(dir, "missing.dat"))).Scan(&n)
+	if err == nil || !strings.Contains(err.Error(), "no such file") {
+		return fmt.Errorf("load from a missing file: want the file error, got %v", err)
+	}
+	took := time.Since(t0).Seconds()
+	if err := db.QueryRow(`SELECT 1`).Scan(new(int)); err != nil {
+		return fmt.Errorf("query after the failed load: %v", err)
+	}
+	fmt.Printf("[%s] [OK] external table unload ('golang') + load (golang), 2 rows each way; parameterised load; missing file fails in %.1fs\n", host, took)
 	return nil
 }
 
