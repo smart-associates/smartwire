@@ -3,19 +3,19 @@ Driver: the installed wheel smartwire_python-1.17.6+smart.12-py3-none-any.whl (n
 Command: SMARTWIRE_TEST_INSTALLED=1 SMARTWIRE_TEST_KRB_NAMES=<NPS7>=<krb-name>,<NPS11>=<krb-name> python3 test/live_e2e.py (Kerberos ticket from kinit)
 
 [<NPS7>] NPS Release 7.2.1.11-P2 [Build 7] (major 7), driver 1.17.6+smart.12 from <site-packages>/smartwire, announces type 2
-[<NPS7>] [OK]   session_type: session 30336 type=sql-odbc
+[<NPS7>] [OK]   session_type: session 30448 type=sql-odbc
 [<NPS7>] [OK]   parameters: parameterised SELECT round trip
-[<NPS7>] [OK]   abort: DROP SESSION 30337 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS7>] [OK]   abort: DROP SESSION 30449 ok; victim raised ConnectionClosedError in 0.00s
 [<NPS7>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
 [<NPS7>] [OK]   tls: securityLevel 3: TLSv1.2, session type=sql-odbc, closed
 [<NPS7>] [OK]   kerberos: user ADAM, session type=sql-odbc, level 0, level 3 TLS
 [<NPS7>] [OK]   load_missing_file: failed in 2.1s with the file error; next call ConnectionClosedError
 [<NPS11>] NPS Release 11.2.1.10 [Build 300] (major 11), driver 1.17.6+smart.12 from <site-packages>/smartwire, announces type 2
-[<NPS11>] [OK]   session_type: session 23782 type=sql-odbc
+[<NPS11>] [OK]   session_type: session 23855 type=sql-odbc
 [<NPS11>] [OK]   parameters: parameterised SELECT round trip
-[<NPS11>] [OK]   abort: DROP SESSION 23783 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS11>] [OK]   abort: DROP SESSION 23856 ok; victim raised ConnectionClosedError in 0.00s
 [<NPS11>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
 [<NPS11>] [OK]   tls: securityLevel 3: TLSv1.2, session type=sql-odbc, closed
 [<NPS11>] [OK]   kerberos: user ADAM, session type=sql-odbc, level 0, level 3 TLS
-[<NPS11>] [OK]   load_missing_file: failed in 2.8s with the file error; next call ConnectionClosedError
+[<NPS11>] [OK]   load_missing_file: failed in 3.1s with the file error; next call ConnectionClosedError
 live_e2e: PASS on both generations (the driver announced type 2)

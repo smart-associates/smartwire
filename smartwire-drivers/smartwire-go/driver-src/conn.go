@@ -1249,6 +1249,10 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 	return nil
 }
 
+// IsValid implements driver.Validator: database/sql discards a bad
+// connection when it returns to the pool, not only at its next use (#29).
+func (cn *conn) IsValid() bool { return !cn.bad }
+
 // sendExtabError answers the server's load request with ERROR + message +
 // object, each string with an int16 length (#29).
 func (cn *conn) sendExtabError(msg, obj string) {

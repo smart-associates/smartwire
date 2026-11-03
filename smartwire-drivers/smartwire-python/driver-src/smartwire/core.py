@@ -2102,11 +2102,16 @@ class Connection():
             # (live, NPS 7.2 and 11.2): report the file error, and close the
             # socket so that the next call raises ConnectionClosedError.
             load_error, self._extab_load_error = self._extab_load_error, None
-            try:
-                self._usock.close()
-            except Exception:
-                pass
+            for part in (self._sock, self._usock):
+                try:
+                    part.close()
+                except Exception:
+                    pass
             self._sock = None
+
+            def _closed(*args):
+                raise ConnectionClosedError()
+            self._read = self._write = self._flush = _closed
             raise ProgrammingError(
                 "external table load failed: %s; the server ended the "
                 "session (%s)" % (load_error, server)) from load_error
@@ -2668,6 +2673,7 @@ class Connection():
                       "Host version=%d ", format,
                       blockSize, hostversion)
 
+        filehandle = None
         try:
             filehandle = open(filename, 'rb')
             self.log.info("Successfully opened External"
@@ -2709,9 +2715,11 @@ class Connection():
             # server's own ERROR (#29). Without the two strings it waited for
             # ever. Return, so that the caller reads the server's answer;
             # execute raises the file error after it.
-            msg = str(e).encode("utf-8")[:32767]
-            obj = filename.encode("utf-8")[:32767]
+            msg = str(e).encode("utf-8", "replace")[:32767]
+            obj = filename.encode("utf-8", "replace")[:32767]
             self._extab_load_error = e
+            if filehandle is not None:
+                filehandle.close()
             self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
                                   h_pack(len(msg)) + msg +
                                   h_pack(len(obj)) + obj))
