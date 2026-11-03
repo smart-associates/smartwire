@@ -311,6 +311,124 @@ def test_bare_string_refusal_from_nps_11_2_is_read_as_text():
     print("ok   a bare-string refusal (NPS 11.2) is read as text")
 
 
+class _AnswerFile:
+    """A socket file that answers each read from a fixed byte string."""
+
+    def __init__(self, answers):
+        self.answers = bytearray(answers)
+
+    def write(self, data):
+        pass
+
+    def flush(self):
+        pass
+
+    def read(self, n):
+        out = bytes(self.answers[:n])
+        del self.answers[:n]
+        return out
+
+
+def _secure_handshake(answers):
+    hs = _bare_handshake()
+    hs.ssl_params = None
+    hs._usock = types.SimpleNamespace()
+    hs._sock = _AnswerFile(answers)
+    return hs
+
+
+def test_level_3_refuses_a_cleartext_answer():
+    # 'N' to the negotiation arrives before any TLS: under level 3 that is a
+    # downgrade, and the guard must refuse it.
+    hs = _secure_handshake(b"N")
+    try:
+        hs.conn_secure_session(3)
+    except core.InterfaceError as e:
+        assert "refusing to continue in cleartext" in str(e), e
+    else:
+        raise AssertionError("level 3 accepted 'N' before TLS")
+    assert isinstance(hs._usock, types.SimpleNamespace), "no TLS was made"
+    print("ok   level 3 refuses 'N' before TLS")
+
+
+def test_level_3_accepts_the_answer_after_tls():
+    # 'S', then the client upgrades, then 'N' arrives inside TLS (#12; NPS
+    # 7.2 and 11.2 answer this way). Before the fix this raised.
+    import ssl
+    tls_file = _AnswerFile(b"N")
+    tls_sock = types.SimpleNamespace(makefile=lambda mode: tls_file)
+    ctx = types.SimpleNamespace(check_hostname=True, verify_mode=None,
+                                wrap_socket=lambda sock: tls_sock)
+    hs = _secure_handshake(b"S")
+    real = ssl.create_default_context
+    ssl.create_default_context = lambda cafile=None: ctx
+    try:
+        assert hs.conn_secure_session(3) is True
+    finally:
+        ssl.create_default_context = real
+    assert hs._usock is tls_sock
+    assert hs._sock._raw is tls_file
+    print("ok   level 3 accepts 'N' after the TLS upgrade")
+
+
+class _Probe:
+    """A connection for Cursor._nps_major_version: each execute() raises
+    the next error in the list, or returns when the list is empty."""
+
+    def __init__(self, errors, version="Release 7.2.1.11-P2 [Build 7]"):
+        self.errors = list(errors)
+        self.version = version
+        self.calls = 0
+        self.log = logging.getLogger("client-type-test")
+
+    def cursor(self):
+        return types.SimpleNamespace(fetchone=lambda: (self.version,))
+
+    def execute(self, cursor, sql, args):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+
+
+def test_a_failed_version_probe_is_not_cached():
+    cur = core.Cursor.__new__(core.Cursor)
+    cur._c = _Probe([core.InterfaceError("connection lost")])
+    assert cur._nps_major_version() == 0
+    assert cur._nps_major_version() == 7, "the second call probes again"
+    assert cur._nps_major_version() == 7
+    assert cur._c.calls == 2, "a good answer is cached"
+    print("ok   a failed version probe is not cached; a good one is")
+
+
+def _prepare(announced, major):
+    conn = core.Connection.__new__(core.Connection)
+    conn._announced_client_type = announced
+    conn._usock = None
+    sent = []
+    conn.execute = lambda cursor, sql, args: sent.append(sql)
+    probes = {"n": 0}
+
+    def probe():
+        probes["n"] += 1
+        return major
+    cur = types.SimpleNamespace(_nps_major_version=probe)
+    conn.Prepare(cur, "select a from t where b = ?", (1,))
+    return any(s.endswith(" ANALYZE") for s in sent), probes["n"]
+
+
+def test_analyze_follows_the_announced_client_type():
+    # Live, 2026-11-03: NPS 7.2.1.11 and 11.2.1.10 accept "<select> ANALYZE"
+    # from an ODBC session; NPS 7.2 refuses it from a PYTHON session.
+    odbc = handshake.NPSCLIENT_TYPE_ODBC
+    python = handshake.NPSCLIENT_TYPE_PYTHON
+    for major in (7, 11, 0):
+        assert _prepare(odbc, major) == (True, 0), major
+    assert _prepare(python, 7) == (False, 1)
+    assert _prepare(python, 11) == (True, 1)
+    assert _prepare(python, 0) == (True, 1)
+    print("ok   ANALYZE: always for ODBC, by NPS version for PYTHON")
+
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

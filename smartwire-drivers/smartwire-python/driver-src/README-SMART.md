@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.9`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.11`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.9-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.11-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -246,3 +246,34 @@ and load. With
 
 Not verified in this release: Kerberos login and TLS with the new client
 type, and a socket timeout during a read.
+
+## smart.10 (October 2026) — NPS 11.2 login refusal
+
+- **A refused login on NPS 11.2.1.14 reports the server's reason.** That
+  release sends the refusal as `E` and a NUL-terminated text, with no length
+  word. `smart.9` read the text as a length and raised "server closed the
+  connection", so a wrong password looked like a dead server.
+
+## smart.11 (November 2026) — TLS, timeout, version probe, prepare (#12)
+
+- **`securityLevel=3` connects.** After the TLS upgrade the server sends its
+  last answer `N` inside TLS. The guard against a downgrade refused that `N`
+  too, so "only secured" could never connect to a server with TLS. The guard
+  now refuses `N` only before TLS exists.
+- **`close()` closes the TLS socket.** The connection kept the plain socket
+  and socket file after a TLS upgrade, so the TLS ones stayed open.
+- **`timeout=0` or less raises `ProgrammingError`.** A timeout of 0 makes the
+  socket non-blocking, and the buffered socket file cannot read from it.
+- **A failed NPS version probe is not cached.** It was cached as 0 for the
+  life of the connection. The next statement now probes again.
+- **The `<select> ANALYZE` describe runs on every NPS generation for an ODBC
+  session**, with no version probe. A PYTHON session still skips it on
+  NPS < 11, which refuses it.
+
+Verified live from the installed wheel on one NPS 7.2 appliance and one
+NPS 11.2 system (transcript: `packaging/proof/transcripts/python-smart11-live.log`):
+the `live_e2e.py` steps, and the new step `tls` (securityLevel 3, TLSv1.2, the
+socket closed after `close()`). `ANALYZE`: both generations accept it from
+an ODBC session; NPS 7.2 refuses it from a PYTHON session.
+
+Not verified in this release: Kerberos login.

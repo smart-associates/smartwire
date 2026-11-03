@@ -1,0 +1,17 @@
+smartwire-python 1.17.6+smart.11: live end-to-end proof, 2026-11-03
+Driver: the installed wheel smartwire_python-1.17.6+smart.11-py3-none-any.whl (not driver-src).
+Command: SMARTWIRE_TEST_INSTALLED=1 python3 test/live_e2e.py
+
+[<NPS7>] NPS Release 7.2.1.11-P2 [Build 7] (major 7), driver 1.17.6+smart.11 from <site-packages>/smartwire, announces type 2
+[<NPS7>] [OK]   session_type: session 28458 type=sql-odbc
+[<NPS7>] [OK]   parameters: parameterised SELECT round trip
+[<NPS7>] [OK]   abort: DROP SESSION 28460 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS7>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+[<NPS7>] [OK]   tls: securityLevel 3: TLSv1.2, session type=sql-odbc, closed
+[<NPS11>] NPS Release 11.2.1.10 [Build 300] (major 11), driver 1.17.6+smart.11 from <site-packages>/smartwire, announces type 2
+[<NPS11>] [OK]   session_type: session 22713 type=sql-odbc
+[<NPS11>] [OK]   parameters: parameterised SELECT round trip
+[<NPS11>] [OK]   abort: DROP SESSION 22714 ok; victim raised ConnectionClosedError in 0.00s
+[<NPS11>] [OK]   exttab: unload (quoted and unquoted option) + load, 2 rows each way
+[<NPS11>] [OK]   tls: securityLevel 3: TLSv1.2, session type=sql-odbc, closed
+live_e2e: PASS on both generations (the driver announced type 2)
