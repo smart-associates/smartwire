@@ -1,7 +1,7 @@
 """Offline: the upload path writes each value and column type correctly.
 
 Checks utils.sql_literal (one SQL literal per value) and _column_datatype
-(the column type of a new table) from nzpyida/base.py, under whichever pandas
+(the column type of a new table) from smartwire_pyida/base.py, under whichever pandas
 is installed. Run it once with pandas 2 and once with pandas 3: pandas 3
 changed the dtype of text and dates, which is what broke every upload.
 
@@ -16,8 +16,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "driver-src"))
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from nzpyida.base import _column_datatype  # noqa: E402
-from nzpyida.utils import sql_literal as _sql_literal  # noqa: E402
+from smartwire_pyida.base import _column_datatype  # noqa: E402
+from smartwire_pyida.utils import sql_literal as _sql_literal  # noqa: E402
 
 FAILURES = []
 

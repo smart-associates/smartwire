@@ -1,10 +1,13 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 Data Exploration
 ****************
 
 Data Distribution
 -------------------------------------------------
 
-.. automodule:: nzpyida.analytics.exploration.distribution
+.. automodule:: smartwire_pyida.analytics.exploration.distribution
    :members:
    :undoc-members:
    :show-inheritance:
@@ -12,7 +15,7 @@ Data Distribution
 Relations Identification
 -------------------------------------------------
 
-.. automodule:: nzpyida.analytics.exploration.relation_identification
+.. automodule:: smartwire_pyida.analytics.exploration.relation_identification
    :members:
    :undoc-members:
    :show-inheritance:

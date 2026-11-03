@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 IdaGeoSeries
@@ -17,7 +20,7 @@ Netezza has three basic classes of geometric objects, which are Netezza spatial 
 
 Open an IdaGeoSeries
 ====================
-.. currentmodule:: nzpyida.geo_series
+.. currentmodule:: smartwire_pyida.geo_series
 
 .. autoclass:: IdaGeoSeries
 

@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 Shared functions and methods
@@ -6,7 +9,7 @@ Shared functions and methods
 Custom Exceptions
 =================
 
-.. currentmodule:: nzpyida.exceptions
+.. currentmodule:: smartwire_pyida.exceptions
 
 Error
 -----
@@ -39,7 +42,7 @@ IdaNaiveBayesError
 User Interactions
 =================
 
-.. currentmodule:: nzpyida.utils
+.. currentmodule:: smartwire_pyida.utils
 
 Configuring the environment
 ---------------------------

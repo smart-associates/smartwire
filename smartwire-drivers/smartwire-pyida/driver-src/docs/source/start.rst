@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 Quickstart
@@ -26,7 +29,7 @@ You can declare connection credentials in the following format.
 
 To connect to a database, run:
 
->>> from nzpyida import IdaDataBase
+>>> from smartwire_pyida import IdaDataBase
 >>> idadb = IdaDataBase(nzpy_dsn, uid="USERNAME", pwd="PASSWORD")
 
 
@@ -37,7 +40,7 @@ The default connection type for nzpyida is ODBC, which is the default setting fo
 
 If your credentials are stored in the Windows ODBC windows connection settings, the database connection can be established very easily by creating an IdaDataBase:
 
->>> from nzpyida import IdaDataBase
+>>> from smartwire_pyida import IdaDataBase
 >>> idadb = IdaDataBase(DATASOURCE_NAME)
 
 Otherwise, it is possible to connect with your Netezza credentials:
@@ -59,7 +62,7 @@ After you download and install the nzjdbc3.jar file, you must include its locati
 
 The connection is done using the JDBC URL string.
 
->>> from nzpyida import IdaDataBase
+>>> from smartwire_pyida import IdaDataBase
 >>> jdbc_dsn = "jdbc:netezza://IP ADDRESS:PORT/DATABASE NAME"
 >>> idadb = IdaDataBase(jdbc_dsn, uid="USERNAME", pwd="PASSWORD")
 
@@ -93,7 +96,7 @@ Loading a sample table
 
 To load a sample table named IRIS that is used in examples in this guide, run the following code:
 
->>> from nzpyida.sampledata.iris import iris
+>>> from smartwire_pyida.sampledata.iris import iris
 >>> idadb.as_idadataframe(iris, 'IRIS')
 
 To learn more about data loading, read :ref:`Upload a DataFrame`.
@@ -106,7 +109,7 @@ Using our previously opened IdaDataBase instance named 'idadb', we can open one 
 
 Let us open the iris data set, assuming it is stored in the database under the name 'IRIS'
 
->>> from nzpyida import IdaDataFrame
+>>> from smartwire_pyida import IdaDataFrame
 >>> idadf = IdaDataFrame(idadb, 'IRIS')
 
 
@@ -173,7 +176,7 @@ For more information about methods that are supported by IdaDataFrame objects, s
 Selection
 ---------
 
-It is possible to subset the rows of an IdaDataFrame by accessing the IdaDataFrame with a slice object. You can also use the ``IdaDataFrame.loc`` attribute, which contains an ``nzpyida.Loc`` object. However, the row selection might be inaccurate if the current IdaDataFrame is not sorted or does not contain an indexer. This is due to the fact that Netezza stores the data across several nodes if available.
+It is possible to subset the rows of an IdaDataFrame by accessing the IdaDataFrame with a slice object. You can also use the ``IdaDataFrame.loc`` attribute, which contains an ``smartwire_pyida.Loc`` object. However, the row selection might be inaccurate if the current IdaDataFrame is not sorted or does not contain an indexer. This is due to the fact that Netezza stores the data across several nodes if available.
 
 >>> idadf_new = idadf[0:9] # Select the first 10 rows
 
@@ -451,10 +454,10 @@ The following example uses K-means:
 >>> idadb.add_column_id(idadf)
 # In-DataBase Kmeans needs an 'id' column identify each row
 
->>> from nzpyida.analytics import KMeans
+>>> from smartwire_pyida.analytics import KMeans
 >>> kmeans = KMeans(idadb, model_name='kmeans_model') 
 
->>> from nzpyida.analytics import AutoDeleteContext
+>>> from smartwire_pyida.analytics import AutoDeleteContext
 >>> with AutoDeleteContext(idadb):
 >>>   kmeans.fit(idadf, k=3) # configure clustering with 3 cluters
 >>>   outdf = kmeans.predict(idadf)
@@ -475,9 +478,9 @@ The algorithm is called K-Nearest Neighbors.
 >>> idadb.add_column_id(idadf)
 # In-DataBase Kmeans needs an 'id' column identify each row
 
->>> from nzpyida.analytics import random_sample
->>> from nzpyida.analytics import KNeighborsClassifier
->>> from nzpyida.analytics import AutoDeleteContext
+>>> from smartwire_pyida.analytics import random_sample
+>>> from smartwire_pyida.analytics import KNeighborsClassifier
+>>> from smartwire_pyida.analytics import AutoDeleteContext
 >>>
 >>> with AutoDeleteContext(idadb):
 >>>   # sample 50% of rows for training
@@ -503,7 +506,7 @@ Upload a DataFrame
 
 It is possible to upload a local Pandas DataFrame to a Netezza instance. A few data sets are also included in nzpyida. For example, to upload the data set iris, issue the following command:
 
->>> from nzpyida.sampledata.iris import iris
+>>> from smartwire_pyida.sampledata.iris import iris
 >>> idadb.as_idadataframe(iris, 'IRIS')
 
 The column data types of the Pandas DataFrame are detected and then mapped to database types, such as DOUBLE and VARCHAR. The mapping is quite basic, but it can handle most use cases. More work has to be done to improve storage and to include special data types, such as datetime and timestamp. Currently, the Boolean data type and all string and numeric data types are supported.

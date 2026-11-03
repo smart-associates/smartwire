@@ -73,13 +73,16 @@ jobs:
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
-      - name: rebuild both wheels from driver-src
+      - name: rebuild the three wheels from driver-src
         run: |
-          pip install setuptools wheel
+          pip install --upgrade setuptools wheel
           for d in smartwire-drivers/smartwire-python/driver-src \
                    smartwire-drivers/smartwire-sqlalchemy/driver-src; do
             (cd "$d" && rm -rf dist build ./*.egg-info && python setup.py -q bdist_wheel)
           done
+          # smartwire-pyida has a pyproject.toml and no setup.py.
+          (cd smartwire-drivers/smartwire-pyida/driver-src && rm -rf dist build ./*.egg-info \
+             && python -m pip wheel -q --no-deps -w dist .)
       - name: shipped wheels must match the driver-src rebuild
         # The wheel under wheels/ is the artifact customers install; this is
         # the gate against the stale-wheel failure mode (a fix present in the
@@ -95,6 +98,8 @@ jobs:
                "smartwire-drivers/smartwire-python/wheels"),
               ("smartwire-drivers/smartwire-sqlalchemy/driver-src/dist",
                "smartwire-drivers/smartwire-sqlalchemy/wheels"),
+              ("smartwire-drivers/smartwire-pyida/driver-src/dist",
+               "smartwire-drivers/smartwire-pyida/wheels"),
           ]:
               for built in glob.glob(src + "/*.whl"):
                   name = os.path.basename(built)
@@ -135,6 +140,16 @@ jobs:
           import smartwire
           assert "+smart" in smartwire.__version__
           print("dialect smartwire:// ->", d.__name__, "| driver", smartwire.__version__)
+          EOF
+      - name: smartwire-pyida wheel imports under its own name only
+        run: |
+          pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
+          python - <<'EOF'
+          import importlib.util
+          import smartwire_pyida
+          assert "+smart" in smartwire_pyida.__version__, smartwire_pyida.__version__
+          assert importlib.util.find_spec("nzpyida") is None, "an nzpyida module is installed"
+          print("smartwire_pyida", smartwire_pyida.__version__, "from", smartwire_pyida.__file__)
           EOF
 
   go:

@@ -17,8 +17,38 @@ Executables (custom Python code that runs inside the database).
 | Fork point | IBM/nzpyida commit `3d889d0` (2023-11-10, version 1.2) |
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
-| Sample data | `nzpyida/ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | none yet: no wheel, no version of our own |
+| Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
+| Release | `smartwire-pyida` 1.2+smart.1: `wheels/smartwire_pyida-1.2+smart.1-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Python | 3.9 or later |
+
+## Install
+
+Both wheels are in `wheels/`; neither is on PyPI, so install them from there
+(a package named `smartwire` on PyPI would be someone else's):
+
+```bash
+pip install wheels/smartwire_python-1.17.6+smart.9-py3-none-any.whl \
+            wheels/smartwire_pyida-1.2+smart.1-py3-none-any.whl
+```
+
+`pip install 'wheels/smartwire_pyida-1.2+smart.1-py3-none-any.whl[odbc]'` adds
+pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
+
+## Coming from IBM nzpyida
+
+The import name is `smartwire_pyida`. Code and samples written for upstream
+(`import nzpyida`, `from nzpyida import IdaDataBase`) work after one change:
+
+```python
+import smartwire_pyida as nzpyida              # was: import nzpyida
+from smartwire_pyida import IdaDataBase, IdaDataFrame
+```
+
+The class and function names (`IdaDataBase`, `IdaDataFrame`, `IdaSeries`, ...)
+and the connection dict are upstream's. Two names are not ours to change and
+still say `nzpyida`: the database on the appliance that holds the Analytic
+Executable functions (see below), and the upstream documentation prose in
+`driver-src/docs/` (its module paths and imports are updated).
 
 ## Changes from upstream
 
@@ -38,8 +68,9 @@ Executables (custom Python code that runs inside the database).
 | `reconnect()` keeps the `autocommit` setting of `__init__`; an ODBC reconnect also keeps the UTF-8 setup (`_connect_odbc`, one place for both) | Upstream reconnected at the driver's default. For smartwire that is autocommit on: after a reconnect of an `IdaDataBase(..., autocommit=False)`, an INSERT committed at once and `rollback()` undid nothing (live test, NPS 7.2 and 11.2) |
 | An ODBC error message is read from `e.args`, not `e.value` (`rename`, `_check_connection`) | A pyodbc error has no `.value` (the pypyodbc one had): the handler raised `AttributeError`, hid the real message, and so `reconnect()`, which catches `IdaDataBaseError`, never ran for ODBC |
 | A wrong type for `dsn`, `uid` or `pwd` raises the intended `TypeError` | The message had `%,` in it, so it raised `ValueError: unsupported format character` |
-| `pyodbc` is the extra `odbc` (`pip install 'nzpyida[odbc]'`); `pypyodbc` is no longer required | The smartwire path needs neither. `pyodbc` needs the unixODBC library at run time; `pypyodbc` was not imported anywhere. An ODBC connection without `pyodbc` says how to install it. Checked: a clean install has neither library and connects to NPS 7.2 and 11.2 |
-| The three notebooks in `nzpyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
+| `pyodbc` is the extra `odbc` (`pip install 'smartwire-pyida[odbc]'`); `pypyodbc` is no longer required | The smartwire path needs neither. `pyodbc` needs the unixODBC library at run time; `pypyodbc` was not imported anywhere. An ODBC connection without `pyodbc` says how to install it. Checked: a clean install has neither library and connects to NPS 7.2 and 11.2 |
+| The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
+| The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
 
 Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:
@@ -54,7 +85,7 @@ connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
 | `test/connection_test.py` | The `TypeError` for a wrong argument type, the message of a pyodbc error, and that an ODBC reconnect keeps autocommit and UTF-8 (with a fake `pyodbc`) | Nothing |
 | `test/quoting_test.py` | A name or a text with a `'` in it stays one literal in a filter, an NZA call and `train_test_split` | Nothing |
 | `test/live_e2e.py` | A round trip of hostile values, a chunked append, the statistics of one column, text with `'` and `%` through filter and `loc`, a crafted NZA parameter (a canary table must survive), and a rollback after `reconnect()`, on one NPS 7.x and one NPS 11.x system | `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`, `SMARTWIRE_TEST_PASSWORD` (see the file) |
-| `driver-src/nzpyida/tests/` | IBM's own suite: `pytest nzpyida/tests --hostname <host> --dsn <db> --uid <user> --pwd <password> --esri false` | A lab system. The geo tests need the ESRI sample tables `SAMPLES.GEO_*` |
+| `driver-src/smartwire_pyida/tests/` | IBM's own suite, from `driver-src/`: `pytest smartwire_pyida/tests --hostname <host> --dsn <db> --uid <user> --pwd <password> --esri false` | A lab system. The geo tests need the ESRI sample tables `SAMPLES.GEO_*` |
 
 IBM's suite has failures that are not caused by this fork; the same tests
 failed before and after the corrections, all from the configuration of the

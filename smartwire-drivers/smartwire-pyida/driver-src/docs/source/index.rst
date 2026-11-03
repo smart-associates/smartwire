@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. nzpyida documentation master file, created by
    sphinx-quickstart on Tue Jul 14 13:18:19 2015.
    You can adapt this file completely to your liking, but it should at least
@@ -40,7 +43,7 @@ The following scenario illustrates how nzpyida works.
 Issue the following statements to connect via nzpy to a Netezza database server NETEZZA_HOSTNAME on port 5480 logging in as DATABASE_USER with password PASSWORD.
 The database to use on that server is DATABASE.
 
->>> from nzpyida import IdaDataBase, IdaDataFrame
+>>> from smartwire_pyida import IdaDataBase, IdaDataFrame
 >>> nzpy_cfg = {
     'user': 'DATABASE_USER',
     'password': 'PASSWORD', 
@@ -53,7 +56,7 @@ The database to use on that server is DATABASE.
 
 A few sample data sets are included in nzpyida for you to experiment. First, we can load the IRIS table into this database instance.
 
->>> from nzpyida.sampledata import iris
+>>> from smartwire_pyida.sampledata import iris
 >>> idadb.as_idadataframe(iris, "IRIS")
 
 Next, we can create an IDA data frame that points to the table we just uploaded:

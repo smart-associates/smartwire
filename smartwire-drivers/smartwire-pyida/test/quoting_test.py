@@ -1,6 +1,6 @@
 """Offline: a name or a text with a quote in it cannot change the SQL.
 
-Captures the SQL that nzpyida builds, with a fake database object, and checks
+Captures the SQL that smartwire_pyida builds, with a fake database object, and checks
 that each name or value is one complete literal. A ' is legal in a Netezza
 column, table, schema or model name (a " is not: NPS refuses it), so the
 places that write a name or a value between single quotes are the ones that
@@ -13,11 +13,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "driver-src"))
-from nzpyida.utils import (quote_identifier, quote_names,  # noqa: E402
+from smartwire_pyida.utils import (quote_identifier, quote_names,  # noqa: E402
                            quote_string, sql_literal)
-from nzpyida.filtering import FilterQuery  # noqa: E402
-from nzpyida.analytics.model_manager import ModelManager  # noqa: E402
-import nzpyida.statistics  # noqa: E402
+from smartwire_pyida.filtering import FilterQuery  # noqa: E402
+from smartwire_pyida.analytics.model_manager import ModelManager  # noqa: E402
+import smartwire_pyida.statistics  # noqa: E402
 
 FAILURES = []
 HOSTILE = "x'); DROP TABLE T; --"
@@ -103,7 +103,7 @@ def test_split_data():
     frame = FakeFrame()
     db = FakeDb()
     frame.ida_query = db.ida_query
-    nzpyida.statistics.train_test_split(frame, "TR", "TE", HOSTILE, 0.5, 1)
+    smartwire_pyida.statistics.train_test_split(frame, "TR", "TE", HOSTILE, 0.5, 1)
     check("SPLIT_DATA", db.statements[0],
           "CALL nza..SPLIT_DATA('intable = ADMIN.T,id = x''); DROP TABLE T; "
           "--,traintable = TR,testtable= TE,fraction= 0.5,seed=1,"

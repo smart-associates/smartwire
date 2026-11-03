@@ -1,0 +1,77 @@
+# Smart Associates build of IBM/nzpyida 1.2 (BSD-3-Clause, see LICENSE.txt).
+# It replaces upstream's setup.py, setup.cfg, MANIFEST.in and VERSION, whose
+# metadata named the package nzpyida, IBM Corp. as its author with the email
+# addresses of two IBM engineers, and IBM's repository as its home. Those
+# describe IBM's original, not this modified build: the original authorship is
+# recorded in LICENSE.txt, in each file header and in the repository NOTICE.
+
+[build-system]
+# 77 or later: the SPDX licence expression and license-files below.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartwire-pyida"
+dynamic = ["version"]
+description = "Smart Associates Python interface to in-database analytics for IBM Netezza (NPS)."
+# Not upstream's README: it is written throughout as nzpyida, with IBM's
+# links. The fork README in the repository has the change log.
+readme = {content-type = "text/markdown", text = """\
+Smart Associates Python interface to in-database analytics for IBM Netezza
+(NPS): pandas-like data frames whose operations run as SQL inside the
+appliance, and wrappers for the INZA analytic procedures.
+
+Connects through `smartwire-python`, the Smart Associates driver -- no ODBC
+layer and no vendor client install. `pip install 'smartwire-pyida[odbc]'`
+adds an ODBC connection through pyodbc.
+
+Code written for upstream needs one changed line:
+`import smartwire_pyida as nzpyida`.
+
+Derived from IBM/nzpyida 1.2 (BSD-3-Clause). IBM and Netezza are trademarks
+or registered trademarks of International Business Machines Corporation.
+Smart Associates Limited is not affiliated with, endorsed by, or sponsored
+by IBM; these marks are used only to describe compatibility.
+"""}
+license = "BSD-3-Clause"
+license-files = ["LICENSE.txt"]
+authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+requires-python = ">=3.9"
+# smartwire-python, never upstream's driver: a name that resolved to IBM's
+# package would bypass the driver fixes. pyodbc is the extra 'odbc' (it needs
+# the unixODBC library); pypyodbc was never imported and is not listed.
+dependencies = ["pandas", "numpy", "six", "lazy", "smartwire-python>=1.17.6"]
+keywords = ["netezza", "nps", "in-database analytics", "pandas", "machine learning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.optional-dependencies]
+odbc = ["pyodbc"]
+jdbc = ["JayDeBeApi==1.*", "Jpype1==0.6.3"]
+test = ["pytest", "flaky==3.4.0"]
+doc = ["sphinx", "ipython", "numpydoc", "sphinx_rtd_theme"]
+
+[project.urls]
+Source = "https://smart-associates.biz"
+
+[tool.setuptools.dynamic]
+version = {attr = "smartwire_pyida.__version__"}
+
+[tool.setuptools.packages.find]
+# Only directories with an __init__.py: as namespace packages, the upstream
+# example scripts in ae/client code examples/ would ship in the wheel.
+namespaces = false
+include = ["smartwire_pyida*"]
+# IBM's test suites need a lab system; they stay in the source tree.
+exclude = ["smartwire_pyida.tests*", "smartwire_pyida.*.tests*"]
+
+[tool.setuptools.package-data]
+"smartwire_pyida.sampledata" = ["*.txt"]

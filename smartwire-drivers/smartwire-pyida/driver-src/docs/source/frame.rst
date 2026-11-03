@@ -1,3 +1,6 @@
+.. Modified by Smart Associates Limited, 2026: module paths and imports
+   are smartwire_pyida (upstream: nzpyida).
+
 .. highlight:: python
 
 IdaDataFrame
@@ -6,7 +9,7 @@ IdaDataFrame
 Open an IdaDataFrame Object.
 ============================
 
-.. currentmodule:: nzpyida.frame
+.. currentmodule:: smartwire_pyida.frame
 
 .. autoclass:: IdaDataFrame
 
@@ -69,9 +72,9 @@ Selection, Projection
 ---------------------
 .. automethod:: IdaDataFrame.__getitem__
 
-Selection and Projection are also possible using the ``nzpyida.Loc`` object stored in ``IdaDataFrame.loc``.
+Selection and Projection are also possible using the ``smartwire_pyida.Loc`` object stored in ``IdaDataFrame.loc``.
 
-.. autoclass:: nzpyida.indexing.Loc
+.. autoclass:: smartwire_pyida.indexing.Loc
 	:members:
 
 
@@ -80,7 +83,7 @@ Filtering
 
 .. automethod:: IdaDataFrame.delete_na 
 
-.. autoclass:: nzpyida.filtering.FilterQuery
+.. autoclass:: smartwire_pyida.filtering.FilterQuery
 	:members:
 
 .. automethod:: IdaDataFrame.__lt__
@@ -101,9 +104,9 @@ Feature Engineering
 
 .. automethod:: IdaDataFrame.__setitem__
 
-.. automethod:: nzpyida.aggregation.aggregate_idadf
+.. automethod:: smartwire_pyida.aggregation.aggregate_idadf
 
-.. currentmodule:: nzpyida.frame
+.. currentmodule:: smartwire_pyida.frame
 
 .. automethod:: IdaDataFrame.__add__
 
@@ -197,7 +200,7 @@ merge
 
 concat
 ------
-.. automethod:: nzpyida.join_tables.concat
+.. automethod:: smartwire_pyida.join_tables.concat
 
 sort
 ----
@@ -212,7 +215,7 @@ Obtaing IdaDataFrame with grouped data is possible with aggregate methods of Ida
  
 IdaDataFrameGroupBy
 -------------------
-.. autoclass:: nzpyida.groupby.IdaDataFrameGroupBy
+.. autoclass:: smartwire_pyida.groupby.IdaDataFrameGroupBy
 	:members:
 
 
