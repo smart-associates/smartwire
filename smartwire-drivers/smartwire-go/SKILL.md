@@ -10,7 +10,7 @@ driver. **Always use the internal build, never stock IBM
 nzgo** — stock has an injection-grade parameter bug and does not work with
 parameterised queries on NPS 7.x.
 
-## Canonical version: `12.0.12+smart.5`
+## Canonical version: `12.0.12+smart.6`
 (`nzgo.SmartVersion`; the wire-level `nzgo_client_version` stays "Release
 12.0.5.0" — the server parses it.) Verified live on NPS 7.2.1.11 and
 NPS 11.2.1.10.
@@ -49,6 +49,10 @@ NPS 11.2.1.10.
   scratch). Guarded with `userCurrent()` ($USER → "unknown" fallback).
 
 ## External tables (smart.2): work on BOTH generations
+> **Since `smart.6` the driver announces client type ODBC (2)** (#11), and
+> `REMOTESOURCE` becomes `odbc` on every generation, with no version probe.
+> The per-generation rule below applies only with `NZGO_CLIENT_TYPE=golang`.
+
 `adaptRemoteSource` rewrites the `REMOTESOURCE` literal per NPS generation
 ('odbc' on NPS < 11, 'golang' on 11+, gated on the version probed at
 connect). Write `REMOTESOURCE 'golang'` as the docs show and the driver

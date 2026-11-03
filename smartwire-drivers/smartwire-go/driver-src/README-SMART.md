@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.5`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.6`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -52,6 +52,10 @@ did `username, _ := user.Current()` then dereferenced `username.Username`
 use the guarded `userCurrent()` (`$USER` fallback, then `"unknown"`).
 
 ## External tables on NPS 7.x — now supported (smart.2)
+
+> **Since `smart.6` the driver announces client type ODBC (2)** (#11), and
+> `REMOTESOURCE` becomes `odbc` on every generation, with no version probe.
+> The per-generation rule below applies only with `NZGO_CLIENT_TYPE=golang`.
 
 `REMOTESOURCE 'golang'` is unknown to NPS 7's compiled option parser, but
 NPS 7 serves the standard external-table data channel — which this driver
@@ -211,3 +215,39 @@ the new offline suite (offline_regression_test.go) or verified by probe:
   closed, and the password is never logged at any level (DEBUG used to write
   it in cleartext).
 
+## smart.6 (November 2026) — the driver announces ODBC (#11)
+
+- **The driver announces client type ODBC (2), not GOLANG (12).** NPS 7.x
+  does not know type 12. It lists a Go session as `unknown`, and
+  `DROP SESSION` and `nzsession abort` refuse it with `invalid client type`,
+  so nobody can end a hung Go session. A session now shows as `sql-odbc`:
+  change any monitoring that filters sessions by the type `sql-golang` or
+  `unknown`. `NZGO_CLIENT_TYPE=golang` (or `12`) restores the old
+  announcement. The driver reads it once, at package load; an unknown value
+  prints a warning to stderr and the driver announces ODBC. The variable
+  `AnnouncedClientType` holds the value; an open connection keeps the type
+  that it announced.
+- **`REMOTESOURCE` becomes `odbc` on every generation** for an ODBC session,
+  with no version probe. Both generations refuse `golang` and `jdbc` from an
+  ODBC session. The rewrite now also covers a value with no quotes
+  (`REMOTESOURCE GOLANG`), and only a statement with the keyword `EXTERNAL`
+  is rewritten.
+- **The `<select> ANALYZE` describe runs on every generation** for an ODBC
+  session. A GOLANG session still skips it on NPS < 11.
+- **The describe drops a trailing `;`.** `SELECT ?;` failed with a syntax
+  error at `ANALYZE` (on NPS 11 already before this release).
+- **An external table statement with a parameter sends no describe.** The
+  describe got an unexpected `N` and broke the connection; on NPS 7 the
+  statement hung. Its rows come from execution, as for any statement.
+- Offline tests: `client_type_test.go`. The live test
+  `test/live_e2e_manual.go` now checks the session type, an abort from a
+  second session, a parameterised SELECT and an external table round trip,
+  and reads the login from `SMARTWIRE_TEST_USER` and
+  `SMARTWIRE_TEST_PASSWORD`.
+
+Verified live on one NPS 7.2 appliance and one NPS 11.2 system, in both
+modes. Default: session type `sql-odbc` on both; `DROP SESSION` ends the
+session and the victim fails at once; external table unload with
+`'golang'` and load with `golang`; parameterised SELECT.
+`NZGO_CLIENT_TYPE=golang`: NPS 7.2 lists the session as `unknown` and
+refuses `DROP SESSION` with `invalid client type`; NPS 11.2 aborts it.

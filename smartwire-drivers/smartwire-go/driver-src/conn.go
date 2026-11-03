@@ -30,35 +30,52 @@ import (
 	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
-// remoteSourceRe matches the quoted REMOTESOURCE literal in a CREATE
-// EXTERNAL TABLE / SELECT ... FROM EXTERNAL statement. Smart Associates
-// fork: used to adapt the literal per NPS generation (see adaptRemoteSource).
-var remoteSourceRe = regexp.MustCompile(`(?i)(remotesource\s+')(golang|odbc|jdbc)(')`)
+// remoteSourceRe matches the REMOTESOURCE option of an external table
+// statement, with or without quotes around the value. Smart Associates
+// fork: used to adapt the value (see adaptRemoteSource).
+var remoteSourceRe = regexp.MustCompile(`(?i)\b(remotesource\s+)('?)(golang|odbc|jdbc)\b('?)`)
+
+// externalRe matches the keyword of an external table statement. Only such a
+// statement is rewritten, so the same words in a string value stay as they are.
+var externalRe = regexp.MustCompile(`(?i)\bexternal\b`)
 
 // firstIntRe matches the first run of digits in a string.
 var firstIntRe = regexp.MustCompile(`[0-9]+`)
 
-// adaptRemoteSource rewrites the external-table REMOTESOURCE literal to the
-// value the connected appliance accepts from a golang client. NPS 7.x does
-// NOT know 'golang' (its option parser rejects it), but it serves the
-// standard external-table data channel — which this driver already speaks —
-// under the 'odbc' literal (verified live: full unload+reload round-trip on
+// adaptRemoteSource rewrites the external-table REMOTESOURCE value to the
+// value the connected appliance accepts from the client type of this
+// connection (#11).
+//
+// An ODBC session (the default) gets 'odbc' on every generation, with no
+// version probe: NPS 7 and NPS 11 refuse 'golang' and 'jdbc' from it.
+//
+// A GOLANG session (NZGO_CLIENT_TYPE=golang): NPS 7.x does NOT know 'golang'
+// (its option parser rejects it), but it serves the standard external-table
+// data channel under 'odbc' (verified live: full unload+reload round-trip on
 // NPS 7.2.1.11). NPS 11 knows 'golang' and enforces option==client-type, so
-// keep 'golang' there. Probe (cached) picks the target; unknown version
-// leaves the query untouched.
+// keep 'golang' there. The probe (cached) picks the target; an unknown
+// version leaves the query untouched.
 func (cn *conn) adaptRemoteSource(query string) string {
-	if !strings.Contains(strings.ToLower(query), "remotesource") {
+	if !strings.Contains(strings.ToLower(query), "remotesource") || !externalRe.MatchString(query) {
 		return query
 	}
-	maj := cn.npsMajorVersion()
-	if maj == 0 {
-		return query // unknown → don't touch
+	target := "odbc"
+	if cn.announcedClientType != NPSCLIENT_TYPE_ODBC {
+		maj := cn.npsMajorVersion()
+		if maj == 0 {
+			return query // unknown → don't touch
+		}
+		if maj >= 11 {
+			target = "golang"
+		}
 	}
-	target := "golang"
-	if maj < 11 {
-		target = "odbc"
-	}
-	return remoteSourceRe.ReplaceAllString(query, "${1}"+target+"${3}")
+	return remoteSourceRe.ReplaceAllStringFunc(query, func(m string) string {
+		sub := remoteSourceRe.FindStringSubmatch(m)
+		if sub[2] != sub[4] {
+			return m // one quote only: not the option value
+		}
+		return sub[1] + sub[2] + target + sub[4]
+	})
 }
 
 // Common error types
@@ -301,8 +318,31 @@ const (
 
 // Client Type
 const (
+	NPSCLIENT_TYPE_ODBC   = 2
 	NPSCLIENT_TYPE_GOLANG = 12
 )
+
+// AnnouncedClientType is the client type that a new connection announces.
+// Smart Associates fork (#11): the default is ODBC (2). NPS 7 does not know
+// type 12: it lists a Go session as "unknown", and DROP SESSION and
+// nzsession abort refuse it with "invalid client type" (live, NPS 7.2.1.11).
+// Both generations accept ODBC, REMOTESOURCE 'odbc' and the ANALYZE describe
+// from an ODBC session. NZGO_CLIENT_TYPE=golang (or 12) restores type 12.
+// The driver reads the variable once, at package load. An open connection
+// keeps the type that it announced.
+var AnnouncedClientType = clientTypeFromEnv(os.Getenv("NZGO_CLIENT_TYPE"))
+
+func clientTypeFromEnv(value string) int {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "odbc", "2":
+		return NPSCLIENT_TYPE_ODBC
+	case "golang", "go", "12":
+		return NPSCLIENT_TYPE_GOLANG
+	}
+	fmt.Fprintf(os.Stderr, "smartwire-go: NZGO_CLIENT_TYPE=%q is not odbc or golang; "+
+		"the driver announces ODBC (2)\n", value)
+	return NPSCLIENT_TYPE_ODBC
+}
 
 // Driver is the Postgres database driver.
 type Driver struct{}
@@ -493,7 +533,10 @@ type conn struct {
 	// server_version ParameterStatus does not parse on NPS (non X.Y.Z form),
 	// so parameterStatus.serverVersion stays 0 and can't gate the ANALYZE
 	// describe. We probe _v_system_info instead.
-	npsMajor                int
+	npsMajor int
+	// announcedClientType is the HSV2 client type that this connection
+	// sent: NPSCLIENT_TYPE_ODBC (the default) or NPSCLIENT_TYPE_GOLANG.
+	announcedClientType     int
 	protocol1               int
 	protocol2               int
 	commandNumber           int
@@ -636,6 +679,8 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	cn = &conn{
 		opts:   o,
 		dialer: c.dialer,
+		// The type is fixed for the life of the connection (#11).
+		announcedClientType: AnnouncedClientType,
 	}
 
 	err = cn.handleDriverSettings(o)
@@ -1610,16 +1655,26 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 		return st, nil
 	}
 
-	// NPS < 11 rejects the "<query> ANALYZE" describe below from a golang
-	// client; execQuery/exec supply the row description via simpleQuery
-	// anyway, so skip it. Probe the appliance version (cached).
-	if maj := cn.npsMajorVersion(); maj != 0 && maj < 11 {
+	// NPS < 11 rejects the "<query> ANALYZE" describe below from a GOLANG
+	// session; execQuery/exec supply the row description via simpleQuery
+	// anyway, so skip it. NPS 7.2 and 11.2 accept it from an ODBC session,
+	// the default (#11), so that session never skips it.
+	// An external table statement takes the data channel, not a row
+	// description: its describe got an unexpected 'N' and broke the
+	// connection (live, NPS 7.2 and 11.2, #11). execQuery supplies the rows.
+	if externalRe.MatchString(query) {
+		return st, nil
+	}
+	if maj := cn.npsMajorVersion(); cn.announcedClientType != NPSCLIENT_TYPE_ODBC && maj != 0 && maj < 11 {
 		elog.Infoln("NPS < 11: skipping ANALYZE describe (params interpolated client-side)")
 		return st, nil
 	}
 	// For the describe request we must send the query with placeholders
 	// neutralised (the row shape doesn't depend on bind values).
 	query = strings.ReplaceAll(query, placeholder, "NULL")
+	// " ANALYZE" after a ';' is a syntax error on both generations (live,
+	// #11), so a trailing ';' is dropped from the describe.
+	query = strings.TrimRight(query, "; \t\r\n")
 
 	cn.Sock_clear_socket()
 	elog.Infoln("Processing query:", query)
@@ -1756,7 +1811,7 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	}
 	// Smart Associates fork: use the rows execQuery actually produced (they
 	// carry the row description from execution) rather than re-wrapping with
-	// st.rowsHeader. On NPS < 11 the ANALYZE describe is skipped, so
+	// st.rowsHeader. A GOLANG session skips the ANALYZE describe on NPS < 11, so
 	// st.rowsHeader is empty and the old code returned 0 columns ("expected
 	// 0 destination arguments in Scan"). simpleQuery supplies the header on
 	// every generation.
@@ -3836,11 +3891,11 @@ func (cn *conn) Conn_send_handshake_version2(o values) (status bool, err error) 
 			information = HSV2_CLIENT_TYPE
 			break
 
-		case HSV2_CLIENT_TYPE: /* Golang client */
+		case HSV2_CLIENT_TYPE: /* ODBC (2) by default, see AnnouncedClientType */
 
 			message = HSV2Msg{
 				opcode:  information,
-				payload: strconv.Itoa(NPSCLIENT_TYPE_GOLANG), //No Use check below
+				payload: strconv.Itoa(cn.announcedClientType),
 			}
 
 			b.int16(message.opcode)
@@ -3992,11 +4047,11 @@ func (cn *conn) Conn_send_handshake_version4(o values) (status bool, err error) 
 			information = HSV2_CLIENT_TYPE
 			break
 
-		case HSV2_CLIENT_TYPE: /* Golang client */
+		case HSV2_CLIENT_TYPE: /* ODBC (2) by default, see AnnouncedClientType */
 
 			message = HSV2Msg{
 				opcode:  information,
-				payload: strconv.Itoa(NPSCLIENT_TYPE_GOLANG), //No Use check below
+				payload: strconv.Itoa(cn.announcedClientType),
 			}
 
 			b.int16(message.opcode)
