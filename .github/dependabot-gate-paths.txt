@@ -11,7 +11,8 @@
 # Not on the list, so a person merges them:
 #   the Python driver manifests (setup.py, setup.cfg, pyproject.toml): CI
 #     installs no dependency from them, and the shipped wheels do not change;
-#   smartwire-php (composer), smartwire-airbyte (docker): CI does not use them;
+#   smartwire-php (composer): CI does not use it; smartwire-airbyte (docker):
+#     the CVE sweep builds and tests it, but this gate reads the ci workflow only;
 #   the .NET E2E test projects: they need lab hardware and do not run in CI;
 #   .github/workflows/*: GITHUB_TOKEN cannot merge a workflow change.
 #

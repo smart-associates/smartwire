@@ -1,0 +1,7 @@
+# Build context is the repository root (see Dockerfile): admit only what the
+# image copies.
+*
+!smartwire-drivers/smartwire-airbyte/smartwire_airbyte/
+!smartwire-drivers/smartwire-python-async/smartwire_async/
+**/__pycache__
+**/*.pyc
