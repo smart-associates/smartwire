@@ -29,9 +29,20 @@ python -m smartwire_airbyte write    --config config.json --catalog catalog.json
 
 ## Deploy into Airbyte
 
-Build the image with the included `Dockerfile` and register it in Airbyte as
-a custom connector (source and destination share the image; Airbyte selects
-the command). Publication to Airbyte's connector registry is coming soon.
+Build the image with the included `Dockerfile` from the repository root,
+because the image also takes the `smartwire_async` transport:
+
+```bash
+docker build -f smartwire-drivers/smartwire-airbyte/Dockerfile -t smartwire-airbyte .
+```
+
+Then register it in Airbyte as a custom connector (source and destination
+share the image; Airbyte selects the command). Publication to Airbyte's
+connector registry is coming soon.
+
+The base image is pinned by digest, and the image has no `pip`, `setuptools`
+or `wheel`. The CVE sweep (`.github/workflows/cve-sweep.yml`, job `image`)
+builds it each week, scans it with Grype and runs a smoke test.
 
 ## Behaviour
 
