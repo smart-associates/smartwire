@@ -1,0 +1,5 @@
+# Grype settings for the CVE sweep (.github/workflows/cve-sweep.yml,
+# smart-associates-infra#149). The tree scan leaves out the self-test
+# fixture, which is vulnerable on purpose.
+exclude:
+  - './scripts/ci/tests/fixtures/**'

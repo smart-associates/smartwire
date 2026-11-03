@@ -695,10 +695,47 @@ class Handshake():
 
         return True
 
+    @staticmethod
+    def _read_handshake_error(_read):
+        """The text of a handshake ERROR_RESPONSE ('E').
+
+        NPS 11.2 (seen on 11.2.1.14) sends a rejected login as a BARE
+        NUL-terminated string after the 'E' -- no 4-byte pad, no length. The
+        old code always skipped 4 bytes and read the next 4 as a length, so
+        "Password authentication failed ..." became pad "Pass" + length "word"
+        (0x776F7264 = 2003792484) and the caller saw "server closed the
+        connection (wanted 2003792484 bytes, got 43)": a wrong password looked
+        like a dead server, and pools that tell the two apart switched
+        themselves off. The header form is still honoured when the byte after
+        'E' is not text. Decided on ONE byte and read byte-wise after that:
+        reading a fixed 8 would block on a live socket for a message shorter
+        than that, until the server hung up and the text was lost."""
+        first = _read(1)
+        if first and first != core.NULL_BYTE and (32 <= first[0] < 127):
+            buf = bytearray(first)
+            while len(buf) < 65536:
+                try:
+                    b = _read(1)
+                except Exception:
+                    break
+                if not b or b == core.NULL_BYTE:
+                    break
+                buf += b
+            return str(bytes(buf), 'utf8', 'replace')
+        _read(3)  # rest of the pad
+        length = core.i_unpack(_read(4))[0]
+        return str(_read(length), 'utf8', 'replace')
+
     def conn_connection_complete(self, _read):
         while (1):
             response = _read(1)
             self.log.info("backend response: %s", str(response, 'utf8'))
+
+            if response == core.ERROR_RESPONSE:
+                error = self._read_handshake_error(_read)
+                self.log.warning("Error occured, server response:%s", error)
+                self.server_error = error.strip().strip("\x00").strip()
+                return False
 
             if response != core.AUTHENTICATION_REQUEST:
                 _read(4)
@@ -724,9 +761,3 @@ class Handshake():
             if response == core.READY_FOR_QUERY:
                 self.log.info("Authentication Successful")
                 return True
-
-            if response == core.ERROR_RESPONSE:
-                error = str(_read(length), 'utf8', 'replace')
-                self.log.warning("Error occured, server response:%s", error)
-                self.server_error = error.strip().strip("\x00").strip()
-                return False
