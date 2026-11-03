@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.6`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.7`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -251,3 +251,15 @@ session and the victim fails at once; external table unload with
 `'golang'` and load with `golang`; parameterised SELECT.
 `NZGO_CLIENT_TYPE=golang`: NPS 7.2 lists the session as `unknown` and
 refuses `DROP SESSION` with `invalid client type`; NPS 11.2 aborts it.
+
+## smart.7 (November 2026) — a load from a missing client file (#29)
+
+- **A load from a client file that does not open fails at once.** The
+  driver returned without an answer, and the server waited for data: the
+  statement hung, and a context deadline did not end it. The driver now
+  sends `EXTAB_SOCK_ERROR` with the message and the object (int16 lengths),
+  returns the file error, and marks the connection bad, because the server
+  ends that session; `database/sql` then opens a new one.
+
+Verified live on NPS 7.2 and 11.2, both client types: the error in about
+0.1 s, and the next query on the same `*sql.DB` works.

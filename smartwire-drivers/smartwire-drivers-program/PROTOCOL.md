@@ -457,6 +457,14 @@ select identifier_case, current_catalog, current_user
 `CREATE EXTERNAL TABLE '<file>' USING (REMOTESOURCE '<lit>' ...) AS SELECT …`
 (unload) and `INSERT INTO t SELECT * FROM EXTERNAL '<file>' USING (…)`
 (load). The driver implements the client side of the data channel:
+- **A load that cannot read its file** (live, NPS 7.2 and 11.2, #29): after
+  the version exchange of `l`, the client must answer `EXTAB_SOCK_ERROR`
+  (int32 2), then the message and the object, each an int16 length and the
+  bytes: the same frame as the server's own ERROR in an unload. The code
+  alone, or no answer, makes the server wait for ever. The server then
+  sends `ERROR: Transaction rolled back by client` and ENDS THE SESSION, so
+  the driver must report the file error and treat the connection as
+  closed. `DONE` is not an answer: it reads as an empty file.
 - Backend control bytes: `u` = init unload (reads filename), `U` = unload
   data blocks (EXTAB_SOCK_DATA / DONE / ERROR), `l` = load (client reads
   the local file and streams it up), `x` = parser abort, `e` = fetch
@@ -501,7 +509,7 @@ nchar=2522  nvarchar=2530  abstime=702  bool=16  bytea=17
   opt-in and, if file-based, PID-suffixed (multi-process safety).
 
 ## Reference implementations (ours, for cross-checking)
-- Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.11)
+- Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.12)
 - Go: `../smartwire-go/driver-src/` (nzgo 12.0.12+smart.5)
 - SQLAlchemy dialect: `../smartwire-sqlalchemy/`
 Lab appliances: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>

@@ -259,6 +259,43 @@ def test_connection_keeps_the_socket_of_the_tls_upgrade():
     print("ok   the connection keeps and closes the TLS socket and file")
 
 
+
+def test_failed_load_sends_the_error_frame():
+    """#29: a load from a client file that does not open must answer the
+    server with ERROR + message + object (int16 lengths), and return, so
+    that the caller reads the server's answer. Before, the driver sent
+    ERROR alone and raised: the server waited for the message for ever."""
+    missing = "/nonexistent-sw29/x.dat"
+    stream = bytearray(b"\0\0\0\0" + missing.encode() + b"\0" +
+                       core.i_pack(1) + core.i_pack(1) + core.i_pack(65536))
+
+    def read(n):
+        out = bytes(stream[:n])
+        del stream[:n]
+        return out
+
+    written = bytearray()
+    conn = core.Connection.__new__(core.Connection)
+    conn._usock = None
+    conn._read, conn._write = read, written.extend
+    conn._flush = lambda: None
+    conn._client_encoding = "utf8"
+    conn._extab_load_error = None
+    conn.log = logging.getLogger("closed-connection-test")
+    conn.xferTable()                       # must not raise
+    assert isinstance(conn._extab_load_error, FileNotFoundError)
+    head = core.i_pack(1)                  # client version
+    assert written.startswith(head), written
+    frame = bytes(written[len(head):])
+    assert frame[:4] == core.i_pack(core.EXTAB_SOCK_ERROR), frame
+    mlen = core.h_unpack(frame[4:6])[0]
+    msg = frame[6:6 + mlen]
+    olen = core.h_unpack(frame[6 + mlen:8 + mlen])[0]
+    obj = frame[8 + mlen:8 + mlen + olen]
+    assert b"No such file" in msg and obj == missing.encode(), (msg, obj)
+    assert len(frame) == 8 + mlen + olen, "nothing after the frame"
+    print("ok   a failed load answers ERROR + message + object and returns")
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

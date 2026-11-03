@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.11`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.12`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.11-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.12-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -281,5 +281,20 @@ an ODBC session; NPS 7.2 refuses it from a PYTHON session.
 
 Kerberos login, verified live after the release (2026-11-03, NPS 7.2, the
 new step `kerberos` of `live_e2e.py`): ODBC and PYTHON client types, in
-cleartext and with TLS (securityLevel 3). Not yet on NPS 11.2: its
-Kerberos host name has no DNS entry in the lab.
+cleartext and with TLS (securityLevel 3), on NPS 7.2 and NPS 11.2.
+
+## smart.12 (November 2026) — a load from a missing client file (#29)
+
+- **A load from a client file that does not open fails at once.** The
+  server waits for an answer after `EXTAB_SOCK_ERROR`: the message and the
+  object, each with an int16 length, the same frame as the server's own
+  `ERROR`. The driver sent the code alone and raised, so the server waited:
+  the statement hung until the socket timeout, and the connection was then
+  dead. The driver now sends the full frame and reads the server's answer.
+  The server ends the session after a client-side load error, so the driver
+  raises `ProgrammingError("external table load failed: <file error>; the
+  server ended the session (...)")` and closes the socket; the next call
+  raises `ConnectionClosedError` at once.
+
+Verified live on NPS 7.2 and 11.2, both client types (new `live_e2e.py`
+step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).

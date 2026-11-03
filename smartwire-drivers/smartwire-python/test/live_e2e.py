@@ -229,9 +229,38 @@ def step_kerberos(host, conn, major):
                                               ", ".join(seen))
 
 
+def step_load_missing_file(host, conn, major):
+    """#29: a load from a client file that does not exist fails at once
+    with the file error; the server ends that session, and the next call
+    raises ConnectionClosedError at once. Before, the statement hung."""
+    victim = connect(host)
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(HANG_LIMIT)
+    try:
+        t0 = time.time()
+        try:
+            victim.cursor().execute(
+                "SELECT COUNT(*) FROM EXTERNAL '/nonexistent-sw29/x.dat' "
+                "(i INT) USING (REMOTESOURCE 'odbc')")
+        except core.ProgrammingError as exc:
+            assert "No such file" in str(exc), exc
+            took = time.time() - t0
+        else:
+            raise AssertionError("a load from a missing file succeeded")
+        try:
+            victim.cursor().execute("SELECT 1")
+        except core.ConnectionClosedError:
+            pass
+        else:
+            raise AssertionError("the session still answers after the error")
+    finally:
+        signal.alarm(0)
+    return "failed in %.1fs with the file error; next call ConnectionClosedError" % took
+
+
 STEPS = [("session_type", step_session_type), ("parameters", step_parameters),
          ("abort", step_abort), ("exttab", step_exttab), ("tls", step_tls),
-         ("kerberos", step_kerberos)]
+         ("kerberos", step_kerberos), ("load_missing_file", step_load_missing_file)]
 
 
 def run(host):
