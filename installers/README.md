@@ -12,19 +12,16 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-03): all 18 installers are current, build 65.**
-> They were rebuilt because every `.rpm` and `.deb` embeds the repository
-> `LICENSE` and `NOTICE`, which changed with smartwire-python `smart.11` and
-> smartwire-go `smart.6`. The `.msi` and `.pkg` were rebuilt in the same pass,
-> so that each one passes `verify_artifact.py` against today's payloads (the
-> JDBC SSO helper and the .NET assembly are not byte-reproducible). Built
-> from `main`: `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2 on the Windows
-> host from payloads cross-built on Linux; `.pkg` on the Mac, with the C and
-> Rust libraries built natively and the same JDBC jar and .NET assembly as
-> the other formats. Every artifact passed `verify_artifact.py`
-> (`packaging/proof/transcripts/installers-build-65.log`). Not repeated for
-> this build: an install and uninstall test on each platform; no installed
-> behaviour changed.
+> **Rebuild status (2026-11-03): all 18 installers are current, build 74.**
+> Rebuilt for #29: the C, Rust, JDBC and .NET drivers now answer a failed
+> external-table load with the error frame (the statement used to hang),
+> and `LICENSE`/`NOTICE` name smartwire-python `smart.12` and smartwire-go
+> `smart.7`. Built from `main`: `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2
+> on the Windows host from payloads cross-built on Linux; `.pkg` on the Mac,
+> with the C and Rust libraries built natively and the same JDBC jar and
+> .NET assembly as the other formats. Every artifact passed
+> `verify_artifact.py` (`packaging/proof/transcripts/installers-build-74.log`).
+> Not repeated for this build: an install and uninstall test on each platform.
 
 ## Which package do I want?
 
