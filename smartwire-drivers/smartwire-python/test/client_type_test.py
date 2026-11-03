@@ -260,26 +260,55 @@ def test_unknown_switch_value_is_an_error_when_warnings_are_errors():
     print("ok   with warnings as errors, a wrong switch value stops the import")
 
 
-def test_server_reason_that_is_not_utf8_is_still_reported():
-    msg = b"bad \xff byte\x00"
-    stream = [b"E", b"\x00" * 4, core.i_pack(len(msg)), msg]
+def _bare_handshake():
     hs = object.__new__(handshake.Handshake)
     hs.log = logging.getLogger("client-type-test")
     hs.server_error = ""
-    assert hs.conn_connection_complete(lambda n: stream.pop(0)) is False
+    return hs
+
+
+def _byte_reader(data):
+    """A reader with socket-file semantics: _read(n) returns the next n
+    bytes, and fewer only at end of stream. Reading past the end raises, so
+    a parser that reads more than the server sent fails the test."""
+    buf = bytearray(data)
+
+    def _read(n):
+        if not buf:
+            raise AssertionError("read %d bytes past the end of the stream" % n)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+    return _read
+
+
+def test_server_reason_that_is_not_utf8_is_still_reported():
+    msg = b"bad \xff byte\x00"
+    hs = _bare_handshake()
+    read = _byte_reader(b"E" + b"\x00" * 4 + core.i_pack(len(msg)) + msg)
+    assert hs.conn_connection_complete(read) is False
     assert hs.server_error.startswith("bad ") and "byte" in hs.server_error
     print("ok   a reason that is not UTF-8 is still reported")
 
 
 def test_refused_handshake_carries_the_server_reason():
     msg = b"authentication failed for user 'X'\x00"
-    stream = [b"E", b"\x00" * 4, core.i_pack(len(msg)), msg]
-    hs = object.__new__(handshake.Handshake)
-    hs.log = logging.getLogger("client-type-test")
-    hs.server_error = ""
-    assert hs.conn_connection_complete(lambda n: stream.pop(0)) is False
+    hs = _bare_handshake()
+    read = _byte_reader(b"E" + b"\x00" * 4 + core.i_pack(len(msg)) + msg)
+    assert hs.conn_connection_complete(read) is False
     assert hs.server_error == "authentication failed for user 'X'"
     print("ok   server_error holds the reason from the server")
+
+
+def test_bare_string_refusal_from_nps_11_2_is_read_as_text():
+    """NPS 11.2.1.14: 'E' + NUL-terminated text, no pad and no length."""
+    msg = b"Password authentication failed for user 'X'\x00"
+    hs = _bare_handshake()
+    read = _byte_reader(b"E" + msg)
+    assert hs.conn_connection_complete(read) is False
+    assert hs.server_error == "Password authentication failed for user 'X'", \
+        hs.server_error
+    print("ok   a bare-string refusal (NPS 11.2) is read as text")
 
 
 if __name__ == "__main__":
