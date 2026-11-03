@@ -546,6 +546,8 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     public NpsResult? Query(string sql)
     {
+        // (#29) a load error ends the session and closes the connection
+        if (_tcp is null) throw new SmartWireException("connection is closed");
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         var q = Encoding.UTF8.GetBytes(sql);
         var msg = new byte[q.Length + 6];
@@ -872,27 +874,88 @@ public sealed class WireProtocol : IDisposable
             _s.Flush();
             return;
         }
-        using var file = File.OpenRead(loadFrom);
-        var buf = new byte[blockSize];
-        while (true)
+        // A file that cannot be opened or read (#29) is answered with
+        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
+        // then ends the session, so ExtLoadFailed closes the connection.
+        FileStream file;
+        try { file = File.OpenRead(loadFrom); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            int off = 0;
-            while (off < blockSize)
+            ExtLoadFailed(path, e);
+            return;
+        }
+        using (file)
+        {
+            var buf = new byte[blockSize];
+            while (true)
             {
-                int n = file.Read(buf, off, blockSize - off);
-                if (n == 0) break;
-                off += n;
+                int off = 0;
+                try
+                {
+                    while (off < blockSize)
+                    {
+                        int n = file.Read(buf, off, blockSize - off);
+                        if (n == 0) break;
+                        off += n;
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    ExtLoadFailed(path, e);
+                    return;
+                }
+                if (off > 0)
+                {
+                    _s.Write(I32(EXTAB_SOCK_DATA));
+                    _s.Write(I32(off));
+                    _s.Write(buf, 0, off);
+                }
+                if (off < blockSize) break; // short block = EOF
             }
-            if (off > 0)
-            {
-                _s.Write(I32(EXTAB_SOCK_DATA));
-                _s.Write(I32(off));
-                _s.Write(buf, 0, off);
-            }
-            if (off < blockSize) break; // short block = EOF
         }
         _s.Write(I32(EXTAB_SOCK_DONE));
         _s.Flush();
+    }
+
+    /// <summary>(#29) The client file cannot be opened or read. Send
+    /// EXTAB_SOCK_ERROR: int32 status, then the message and the object (the file
+    /// name), each as int16 length + bytes (capped at 32767). The server answers
+    /// with an ERROR and ends the session, so read to the end of the stream,
+    /// close the connection (every later call fails at once with "connection is
+    /// closed") and throw the file error. Always throws.</summary>
+    private void ExtLoadFailed(string path, Exception cause)
+    {
+        // .NET's own text for a missing file ("Could not find file ...") has no
+        // OS error text, so lead with the POSIX wording the other drivers send.
+        string why = cause switch
+        {
+            FileNotFoundException or DirectoryNotFoundException => $"No such file or directory ({cause.Message})",
+            UnauthorizedAccessException => $"Permission denied ({cause.Message})",
+            _ => cause.Message,
+        };
+        byte[] msg = CapExtStr(why), obj = CapExtStr(path);
+        _s.Write(I32(EXTAB_SOCK_ERROR));
+        _s.Write(I16((ushort)msg.Length)); _s.Write(msg);
+        _s.Write(I16((ushort)obj.Length)); _s.Write(obj);
+        _s.Flush();
+        try
+        {
+            // Let the server read the frame and answer before the close, so a
+            // reset cannot drop it. It ends the session: EOF ends the loop.
+            if (_tcp is not null) _tcp.ReceiveTimeout = 5000;
+            var sink = new byte[512];
+            while (_s.Read(sink, 0, sink.Length) > 0) { }
+        }
+        catch (Exception) { /* reset or timeout: the connection is closed below either way */ }
+        Dispose();
+        throw new SmartWireException(
+            $"external table load failed: {why} (file '{path}'); the server ended the session, the connection is closed");
+    }
+
+    private static byte[] CapExtStr(string s)
+    {
+        var b = Encoding.UTF8.GetBytes(s);
+        return b.Length > 32767 ? b[..32767] : b;
     }
 
     /// <summary>'e' — receive a load log file (.nzlog/.nzbad/.nzstats) as

@@ -114,6 +114,85 @@ ensure
   server&.close
 end
 
+# ---- Test 3 (#29): a client-side load of a file that does not exist must
+#      answer the server with EXTAB_SOCK_ERROR (not DONE, not silence), report
+#      the file error, and leave the connection closed. The fake server sends
+#      the 'l' message, reads the frame the driver writes, then closes the
+#      socket as NPS does. -------------------------------------------------
+begin
+  missing = "/tmp/sw29_missing_#{Process.pid}.dat"
+  server = TCPServer.new('127.0.0.1', 0)
+  port = server.addr[1]
+  got = ''.b
+
+  server_thread = Thread.new do
+    conn = server.accept
+    conn.read(5)                       # 'P' + marker
+    nil while conn.read(1) != "\0"     # query text, NUL
+    conn.write("l\xFF\xFF\xFF\xFF".b + [0].pack('N') + missing.b + "\0" + [1].pack('N'))
+    conn.flush
+    conn.read(4)                       # client version
+    conn.write([1, 65_536].pack('N N')) # format, block size
+    conn.flush
+    got << conn.read(4)
+    ml = conn.read(2); got << ml; got << conn.read(ml.unpack1('n'))
+    ol = conn.read(2); got << ol; got << conn.read(ol.unpack1('n'))
+    conn.close # NPS ends the session after the ERROR
+  end
+
+  client = SmartWire::Client.send(:new)
+  client.instance_variable_set(:@s, TCPSocket.new('127.0.0.1', port))
+  begin
+    client.query("SELECT 1 FROM EXTERNAL '#{missing}'")
+    failures += 1
+    warn 'FAILED: test3: query must raise the file error'
+  rescue SmartWire::Error => e
+    msg = e.message
+    unless msg.include?('No such file or directory')
+      failures += 1
+      warn "FAILED: test3: error must carry the OS error text: #{msg}"
+    end
+    unless msg.include?(missing)
+      failures += 1
+      warn "FAILED: test3: error must name the file: #{msg}"
+    end
+    puts "ok test3_load_error: #{msg}"
+  end
+  server_thread.join
+
+  status, ml = got.unpack('N n')
+  fmsg = got[6, ml]
+  ol = got[6 + ml, 2].unpack1('n')
+  fobj = got[8 + ml, ol]
+  checks = {
+    'frame starts with EXTAB_SOCK_ERROR (2)' => status == 2,
+    'no bytes after the frame (no DONE)' => got.bytesize == 8 + ml + ol,
+    "frame message has the OS error text: #{fmsg}" => fmsg.include?('No such file or directory'),
+    "frame object is the file name: #{fobj}" => fobj == missing,
+    'connection is marked closed' => client.instance_variable_get(:@s).nil?
+  }
+  checks.each do |label, ok|
+    next if ok
+    failures += 1
+    warn "FAILED: test3: #{label}"
+  end
+
+  begin
+    client.query('SELECT 1')
+    failures += 1
+    warn 'FAILED: test3: the next query must fail at once'
+  rescue SmartWire::Error => e
+    unless e.message.include?('connection is closed')
+      failures += 1
+      warn "FAILED: test3: next query fails with the closed error: #{e.message}"
+    end
+    puts "ok test3_next_call: #{e.message}"
+  end
+ensure
+  server_thread&.join
+  server&.close
+end
+
 if failures > 0
   warn "#{failures} check(s) failed"
   exit 1

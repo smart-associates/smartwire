@@ -718,6 +718,7 @@ public final class WireConnection {
      * below, with wire behaviour verified against IBM's published nzgo driver.
      */
     public Result query(String sql) throws IOException {
+        if(!isOpen()) throw new IOException("connection is closed");   // (#29) a load error ends the session
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
         msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;
@@ -985,29 +986,76 @@ public final class WireConnection {
         out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
         readN(4);                        // format (unused)
         int blockSize=readI32();
-        // Refusal (GH #5) or an unopenable file must not throw here: the
-        // version exchange has happened and the server is waiting for data
-        // blocks, so an early exit desyncs the connection for every later
-        // statement. Record, send an immediate DONE, fail at 'Z'.
+        // A refusal (GH #5) must not throw here: the version exchange has
+        // happened and the server is waiting for data blocks, so an early
+        // exit desyncs the connection for every later statement. Record,
+        // send an immediate DONE, fail at 'Z'.
+        java.io.File file;
         try {
-            java.io.File file=checkedExtTabFile(new java.io.File(fn.toString()));
-            try(java.io.FileInputStream in2=new java.io.FileInputStream(file)){
-                byte[] buf=new byte[blockSize];
-                int read;
-                while((read=readFully(in2,buf))>0){
-                    // frame: int32 status DATA + int32 length + payload
-                    byte[] hdr=new byte[8];
-                    hdr[3]=EXTAB_SOCK_DATA;
-                    hdr[4]=(byte)(read>>>24); hdr[5]=(byte)(read>>>16); hdr[6]=(byte)(read>>>8); hdr[7]=(byte)read;
-                    out.write(hdr); out.write(buf,0,read);
-                    if(read<blockSize) break;   // short read = EOF
-                }
-            }
+            file=checkedExtTabFile(new java.io.File(fn.toString()));
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
+            out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
+            out.flush();
+            return;
+        }
+        // A file that cannot be opened or read (#29) is answered with
+        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The
+        // server then ends the session, so extLoadFailed closes the socket.
+        java.io.FileInputStream in2;
+        try { in2=new java.io.FileInputStream(file); }
+        catch (IOException e) { extLoadFailed(fn.toString(), e); return; }
+        try {
+            byte[] buf=new byte[blockSize];
+            int read;
+            while(true){
+                try { read=readFully(in2,buf); }
+                catch (IOException e) { extLoadFailed(fn.toString(), e); return; }
+                if(read<=0) break;
+                // frame: int32 status DATA + int32 length + payload
+                byte[] hdr=new byte[8];
+                hdr[3]=EXTAB_SOCK_DATA;
+                hdr[4]=(byte)(read>>>24); hdr[5]=(byte)(read>>>16); hdr[6]=(byte)(read>>>8); hdr[7]=(byte)read;
+                out.write(hdr); out.write(buf,0,read);
+                if(read<blockSize) break;   // short read = EOF
+            }
+        } finally {
+            try { in2.close(); } catch (IOException ignore) { }
         }
         out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
         out.flush();
+    }
+
+    /** (#29) The client file cannot be opened or read. Send EXTAB_SOCK_ERROR:
+     *  int32 status, then the message and the object (the file name), each
+     *  as int16 length + bytes (capped at 32767). The server answers with an
+     *  ERROR and ends the session, so read to the end of the stream, close
+     *  the socket (every later call fails at once with "connection is
+     *  closed") and throw the file error. Always throws. */
+    private void extLoadFailed(String file, IOException cause) throws IOException {
+        String why=cause.getMessage()!=null ? cause.getMessage() : cause.toString();
+        byte[] msg=capExtStr(why), obj=capExtStr(file);
+        out.write(new byte[]{0,0,0,EXTAB_SOCK_ERROR});
+        out.write(new byte[]{(byte)(msg.length>>>8),(byte)msg.length}); out.write(msg);
+        out.write(new byte[]{(byte)(obj.length>>>8),(byte)obj.length}); out.write(obj);
+        out.flush();
+        try {
+            // Let the server read the frame and answer before the close, so
+            // a reset cannot drop it. It ends the session: EOF ends the loop.
+            sock.setSoTimeout(5000);
+            while(in.read()>=0) { }
+        } catch (IOException ignore) {
+            // reset or timeout: the socket is closed below either way
+        } finally {
+            try { sock.close(); } catch (IOException ignore) { }
+        }
+        throw new IOException("external table load failed: "+why
+            +" (file '"+file+"'); the server ended the session, the connection is closed");
+    }
+
+    private static byte[] capExtStr(String s){
+        byte[] b=s.getBytes(StandardCharsets.UTF_8);
+        return b.length>32767 ? java.util.Arrays.copyOf(b,32767) : b;
     }
 
     /** Fill buf as far as possible from the stream; returns bytes read (0 at EOF). */

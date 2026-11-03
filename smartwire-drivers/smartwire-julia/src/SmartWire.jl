@@ -104,11 +104,15 @@ mutable struct Connection
     local_data_dir::Union{String,Nothing}
     # A refusal recorded mid-statement; surfaced at 'Z'. See ext_refuse!.
     ext_refused::Union{String,Nothing}
+    # (#29) Set when the server ended the session after a failed external-table
+    # load. Every later call then fails at once with a closed-connection error.
+    closed::Bool
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
 
 function raw_write(c::Connection, data::Vector{UInt8})
+    c.closed && throw(SmartWireError("connection is closed"))   # (#29)
     if c.tls == C_NULL
         write(c.sock, data); flush(c.sock)
     else
@@ -302,7 +306,7 @@ function connect(; host::String, database::String, user::String,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing)
     sock = Sockets.connect(host, port)
-    c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing)
+    c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
 
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     version = 6
@@ -844,16 +848,67 @@ function ext_load_file(c::Connection)
         raw_write(c, pack_i32(EXTAB_DONE))
         return
     end
-    open(load_from, "r") do io
+    # (#29) A file that cannot be opened or read must be answered with
+    # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
+    io = try
+        open(load_from, "r")
+    catch e
+        e isa Union{SystemError,Base.IOError} || rethrow()
+        ext_load_fail(c, e, load_from)
+    end
+    try
         while true
-            data = read(io, block)
+            data = try
+                read(io, block)
+            catch e
+                e isa Union{SystemError,Base.IOError} || rethrow()
+                ext_load_fail(c, e, load_from)
+            end
             if !isempty(data)
                 raw_write(c, vcat(pack_i32(EXTAB_DATA), pack_i32(length(data)), data))
             end
             length(data) < block && break   # short block = EOF
         end
+    finally
+        Base.close(io)
     end
     raw_write(c, pack_i32(EXTAB_DONE))
+end
+
+# (#29) Answer the server's load request with EXTAB_ERROR + message + object,
+# each string an int16 length and the bytes. The server then sends its own
+# error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
+# close the connection and mark it closed. Never sends DONE: that reads as an
+# empty file.
+function ext_load_fail(c::Connection, e, path::String)
+    msg = e isa SystemError ? "$(e.prefix): $(Libc.strerror(e.errnum))" : sprint(showerror, e)
+    frame = pack_i32(EXTAB_ERROR)
+    for s in (msg, path)
+        b = Vector{UInt8}(s)
+        length(b) > 32767 && (b = b[1:32767])
+        append!(frame, pack_i16(length(b)))
+        append!(frame, b)
+    end
+    raw_write(c, frame)
+    server = ""
+    t = @async try
+        for _ in 1:8                   # skip notices ahead of the error
+            r = read_byte(c)
+            read_n(c, 4)
+            r == UInt8('I') && continue    # 'I' has no length field
+            body = read_body(c)
+            if r == UInt8('E')
+                server = strip(split(String(body), '\0')[1])
+                break
+            end
+        end
+    catch
+    end
+    timedwait(() -> istaskdone(t), 10.0)
+    c.closed = true
+    try close(c) catch end
+    throw(SmartWireError("external table load failed: $msg; the server ended the session" *
+                         (isempty(server) ? "" : " ($server)")))
 end
 
 function ext_receive_log(c::Connection)

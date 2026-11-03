@@ -81,6 +81,7 @@ sw_connect <- function(host, database, user, password,
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
   con$ext_refused <- NULL
+  con$closed <- FALSE                      # (#29) set when the server ends the session
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -194,6 +195,7 @@ sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
 # character columns (NA = SQL NULL) with attr "oids"; DDL/DML give NULL —
 # check sw_update_count(con).
 sw_query <- function(con, sql) {
+  if (isTRUE(con$closed)) stop("connection is closed", call. = FALSE)  # (#29)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
              .sw_utf8_bytes(sql), as.raw(0)), con$s)
@@ -501,15 +503,62 @@ sw_query_params <- function(con, sql, params) {
     writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
     return(invisible(NULL))
   }
-  fh <- file(load_from, "rb")
-  repeat {
-    data <- readBin(fh, "raw", block)
-    if (length(data) > 0)
-      writeBin(c(.pack_i32(.SW$EXTAB_DATA), .pack_i32(length(data)), data), con$s)
-    if (length(data) < block) break        # short block = EOF
-  }
+  # (#29) A file that cannot be opened or read must be answered with
+  # EXTAB_ERROR, or the server waits for ever. See .ext_load_fail.
+  fh <- NULL
+  on.exit(if (!is.null(fh)) try(close(fh), silent = TRUE), add = TRUE)
+  err <- NULL
+  withCallingHandlers(
+    tryCatch({
+      fh <- file(load_from, "rb")
+      repeat {
+        data <- readBin(fh, "raw", block)
+        if (length(data) > 0)
+          writeBin(c(.pack_i32(.SW$EXTAB_DATA), .pack_i32(length(data)), data), con$s)
+        if (length(data) < block) break        # short block = EOF
+      }
+    }, error = function(e) if (is.null(err)) err <<- e),
+    warning = function(w) {                    # the OS error text is in the warning
+      if (is.null(err)) err <<- w
+      invokeRestart("muffleWarning")
+    })
+  if (!is.null(err)) .ext_load_fail(con, conditionMessage(err), load_from)
   close(fh)
   writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
+}
+
+# (#29) Answer the server's load request with EXTAB_ERROR + message + object,
+# each string an int16 length and the bytes. The server then sends its own
+# error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
+# close the socket and mark the connection closed. Never sends DONE: that
+# reads as an empty file.
+.ext_load_fail <- function(con, msg, path) {
+  frame <- .pack_i32(.SW$EXTAB_ERROR)
+  for (s in c(msg, path)) {
+    b <- charToRaw(enc2utf8(s))
+    if (length(b) > 32767L) b <- b[seq_len(32767L)]
+    frame <- c(frame, .pack_i16(length(b)), b)
+  }
+  server <- ""
+  try({
+    writeBin(frame, con$s); flush(con$s)
+    for (i in 1:8) {                           # skip notices ahead of the error
+      r <- .sw_byte(con)
+      .sw_read(con, 4)
+      if (r == 0x49) next                      # 'I' has no length field
+      body <- .sw_body(con)
+      if (r == 0x45) {                         # 'E': the server's own error
+        z <- which(body == 0)
+        if (length(z)) body <- body[seq_len(z[1] - 1L)]
+        server <- trimws(.r_utf8(body))
+        break
+      }
+    }
+  }, silent = TRUE)
+  try(close(con$s), silent = TRUE)
+  con$closed <- TRUE
+  stop("external table load failed: ", msg, "; the server ended the session",
+       if (nzchar(server)) paste0(" (", server, ")"), call. = FALSE)
 }
 
 .ext_receive_log <- function(con) {

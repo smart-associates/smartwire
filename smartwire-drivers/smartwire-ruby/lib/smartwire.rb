@@ -18,6 +18,7 @@
 #   n = c.do('UPDATE t SET active = false')     # affected-row count
 
 require 'socket'
+require 'timeout'
 require 'digest'
 require 'base64'
 require 'openssl'
@@ -148,6 +149,8 @@ module SmartWire
     # Run a SQL statement. Returns a Result for row-returning statements,
     # nil for DDL/DML (check #last_update_count).
     def query(sql)
+      raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
+
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
@@ -800,17 +803,56 @@ module SmartWire
         @s.flush
         return
       end
-      File.open(load_from, 'rb') do |f|
+      # A file that cannot be opened or read (#29) is answered with
+      # EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
+      # then ends the session, so ext_load_failed closes the connection.
+      # Socket errors are NOT file errors: only the file calls are rescued.
+      f = begin
+        File.open(load_from, 'rb')
+      rescue SystemCallError, IOError => e
+        ext_load_failed(name, e)
+      end
+      begin
         loop do
-          data = f.read(block_size) || ''
+          data = begin
+            f.read(block_size) || ''
+          rescue SystemCallError, IOError => e
+            ext_load_failed(name, e)
+          end
           unless data.empty?
             @s.write([EXTAB_SOCK_DATA, data.bytesize].pack('N N') + data)
           end
           break if data.bytesize < block_size # short block = EOF
         end
+      ensure
+        f.close
       end
       @s.write([EXTAB_SOCK_DONE].pack('N'))
       @s.flush
+    end
+
+    # (#29) The client file cannot be opened or read. Send EXTAB_SOCK_ERROR:
+    # int32 status, then the message and the object (the file name), each as
+    # int16 length + bytes (capped at 32767). The server answers with an ERROR
+    # and ends the session, so read to the end of the stream, close the
+    # connection (every later call fails at once with "connection is closed")
+    # and raise the file error. Always raises.
+    def ext_load_failed(name, cause)
+      msg = cause.message.b[0, 32_767]
+      obj = name.b[0, 32_767]
+      @s.write([EXTAB_SOCK_ERROR].pack('N') + [msg.bytesize].pack('n') + msg +
+               [obj.bytesize].pack('n') + obj)
+      @s.flush
+      begin
+        # Let the server read the frame and answer before the close, so a
+        # reset cannot drop it. It ends the session: EOF ends the loop.
+        Timeout.timeout(5) { nil while @s.read(512) }
+      rescue Timeout::Error, SystemCallError, IOError, OpenSSL::SSL::SSLError
+        nil # reset or timeout: the connection is closed below either way
+      end
+      close
+      raise Error, "external table load failed: #{cause.message} (file '#{name}'); " \
+                   'the server ended the session, the connection is closed'
     end
 
     def ext_receive_log_file

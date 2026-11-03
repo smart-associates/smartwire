@@ -97,12 +97,12 @@ final class SmartWireConnection implements Connection {
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
-    @Override public boolean isClosed() { return closed; }
+    @Override public boolean isClosed() { return closed || !wire.isOpen(); }  // (#29) the server can end the session
 
     @Override
     public boolean isValid(int timeout) {
         // Cheap liveness check: run SELECT 1 and confirm we get a row back.
-        if (closed) return false;
+        if (isClosed()) return false;
         try (Statement s = createStatement(); ResultSet rs = s.executeQuery("SELECT 1")) {
             return rs.next();
         } catch (SQLException e) {
@@ -153,7 +153,7 @@ final class SmartWireConnection implements Connection {
     @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
 
     private void checkOpen() throws SQLException {
-        if (closed) throw new SQLException("Connection is closed");
+        if (isClosed()) throw new SQLException("Connection is closed");
     }
     private static SQLFeatureNotSupportedException unsupported(String what) {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");

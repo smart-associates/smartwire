@@ -259,6 +259,26 @@ pub struct Connection {
     /// protocol carried to its normal end with the data discarded, and the
     /// statement failed once the server is ready again.
     ext_refused: Option<String>,
+    /// (#29) A load that could not read its client file. The ERROR frame is
+    /// sent, the statement reads the server's answer, and `query` then fails
+    /// with this message. The server ends the session after the frame, so
+    /// `closed` makes every later call fail at once.
+    ext_load_error: Option<String>,
+    closed: bool,
+}
+
+/// (#29) The stream of a connection the server ended: every call fails.
+struct ClosedStream;
+impl Read for ClosedStream {
+    fn read(&mut self, _b: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "connection closed"))
+    }
+}
+impl Write for ClosedStream {
+    fn write(&mut self, _b: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "connection closed"))
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 impl Connection {
@@ -539,6 +559,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
+            ext_load_error: None, closed: false,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -728,6 +749,21 @@ impl Connection {
     /// Run a SQL statement. Returns `Some(Rows)` for row-returning statements,
     /// `None` for DDL/DML (check [`Connection::last_update_count`]).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        if self.closed { return Err(Error("connection closed".into())); } // (#29)
+        let result = self.query_inner(sql);
+        // (#29) The load could not read its client file. The server ends the
+        // session after our ERROR frame, so the result of the statement is
+        // its "rolled back" error or the closed socket; the file error is the
+        // cause. Close the stream so the next call fails at once.
+        if let Some(why) = self.ext_load_error.take() {
+            self.closed = true;
+            self.s = Box::new(ClosedStream);
+            return Err(Error(why));
+        }
+        result
+    }
+
+    fn query_inner(&mut self, sql: &str) -> Result<Option<Rows>> {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -974,14 +1010,21 @@ impl Connection {
                 return Ok(());
             }
         };
-        let mut file = std::fs::File::open(&load_from)
-            .map_err(|e| Error(format!("load: cannot open {load_from}: {e}")))?;
+        let mut file = match std::fs::File::open(&load_from) {
+            Ok(f) => f,
+            Err(e) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}"),
+                                                  &e.to_string(), &load_from),
+        };
         let mut buf = vec![0u8; block_size];
         loop {
             // fill the block as far as the file allows
             let mut off = 0;
             while off < block_size {
-                let n = file.read(&mut buf[off..])?;
+                let n = match file.read(&mut buf[off..]) {
+                    Ok(n) => n,
+                    Err(e) => return self.ext_load_failed(
+                        format!("load: read error on {load_from}: {e}"), &e.to_string(), &load_from),
+                };
                 if n == 0 { break; }
                 off += n;
             }
@@ -993,6 +1036,24 @@ impl Connection {
             if off < block_size { break; } // short block = EOF
         }
         self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
+        self.s.flush()?;
+        Ok(())
+    }
+
+    /// (#29) Answer the server's load request with ERROR + message + object,
+    /// each string with an int16 length, the same frame as the server's own
+    /// ERROR. Without it the statement waited for ever. DONE would read as an
+    /// empty file. The statement's loop then reads the server's answer;
+    /// `query` raises `error` and closes the connection.
+    fn ext_load_failed(&mut self, error: String, msg: &str, obj: &str) -> Result<()> {
+        let mut frame = EXTAB_SOCK_ERROR.to_be_bytes().to_vec();
+        for s in [msg, obj] {
+            let b = &s.as_bytes()[..s.len().min(32767)];
+            frame.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            frame.extend_from_slice(b);
+        }
+        self.ext_load_error = Some(error);
+        self.s.write_all(&frame)?;
         self.s.flush()?;
         Ok(())
     }
@@ -1338,6 +1399,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, ext_refused: None,
+            ext_load_error: None, closed: false,
         }
     }
 
@@ -1373,6 +1435,47 @@ mod tests {
 
         let err = c.expect_n("USER").expect_err("expect_n should fail on 'Z'");
         assert!(err.0.contains("expected 'N'"), "non-error frame must keep the old report: {}", err.0);
+    }
+
+    /// (#29) A load from a missing client file must answer the server with
+    /// ERROR + int16-length message + int16-length object, report the file
+    /// error, and leave the connection closed.
+    #[test]
+    fn load_missing_file_sends_error_frame_and_closes() {
+        use std::io::Read;
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        let fname = "/tmp/sw29_no_such_dir/missing.dat";
+        let mut input = vec![b'l', 0xFF, 0xFF, 0xFF, 0xFF]; // 'l' + marker
+        input.extend_from_slice(&[0, 0, 0, 0]);             // pad
+        input.extend_from_slice(fname.as_bytes());
+        input.push(0);
+        input.extend_from_slice(&1i32.to_be_bytes());       // host version
+        input.extend_from_slice(&0i32.to_be_bytes());       // format
+        input.extend_from_slice(&16384i32.to_be_bytes());   // block size
+        server.write_all(&input).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap(); // the server ends the session
+
+        let err = c.query("SELECT 1").expect_err("the load must fail");
+        assert!(err.0.contains("No such file"), "file error expected: {}", err.0);
+        assert!(c.closed, "connection must be marked closed");
+        let again = c.query("SELECT 1").expect_err("a later call must fail at once");
+        assert_eq!(again.0, "connection closed");
+
+        drop(c); // closes the client end, so the server reads to EOF
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).unwrap();
+        let p_len = 5 + "SELECT 1".len() + 1;
+        assert_eq!(&got[0..1], b"P");
+        assert_eq!(&got[p_len..p_len + 4], &1i32.to_be_bytes()); // client version
+        let f = &got[p_len + 4..];
+        assert_eq!(&f[0..4], &2i32.to_be_bytes(), "EXTAB_SOCK_ERROR");
+        let ml = u16::from_be_bytes([f[4], f[5]]) as usize;
+        let msg = String::from_utf8_lossy(&f[6..6 + ml]).into_owned();
+        assert!(msg.contains("No such file"), "message: {msg}");
+        let ol = u16::from_be_bytes([f[6 + ml], f[7 + ml]]) as usize;
+        assert_eq!(&f[8 + ml..8 + ml + ol], fname.as_bytes());
+        assert_eq!(f.len(), 8 + ml + ol, "nothing else written");
     }
 }
 

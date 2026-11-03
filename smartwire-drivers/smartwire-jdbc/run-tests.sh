@@ -38,6 +38,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.DbeaverInstallerTest
   biz.smartassociates.smartwire.jdbc.SslVerifyParamTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
+  biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a

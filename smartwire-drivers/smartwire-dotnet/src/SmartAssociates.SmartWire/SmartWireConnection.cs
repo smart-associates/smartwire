@@ -75,11 +75,12 @@ public sealed class SmartWireConnection : DbConnection
             return r.Rows[0][0] ?? "";
         }
     }
-    public override ConnectionState State => _state;
+    // (#29) the server can end the session (a load error), so ask the wire too
+    public override ConnectionState State => _state == ConnectionState.Open && !Wire.IsOpen ? ConnectionState.Closed : _state;
 
     public override void Open()
     {
-        if (_state == ConnectionState.Open) return;
+        if (State == ConnectionState.Open) return;
         var p = Parse(_connectionString);
         try
         {

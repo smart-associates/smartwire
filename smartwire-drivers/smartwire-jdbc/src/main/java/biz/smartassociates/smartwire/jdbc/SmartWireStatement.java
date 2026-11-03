@@ -110,6 +110,7 @@ class SmartWireStatement implements Statement {
 
     void checkOpen() throws SQLException {
         if (closed) throw new SQLException("Statement is closed");
+        if (connection.isClosed()) throw new SQLException("Connection is closed");   // (#29)
     }
     static SQLFeatureNotSupportedException unsupported(String what) {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");

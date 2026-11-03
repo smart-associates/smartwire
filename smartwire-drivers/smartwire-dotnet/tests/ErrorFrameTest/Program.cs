@@ -120,6 +120,86 @@ void RunFakeServer(TcpListener listener, string serverMsg, System.Threading.Manu
     }
 }
 
+// ---- Test 3 (#29): a client-side load of a file that does not exist must
+//      answer the server with EXTAB_SOCK_ERROR (not DONE, not silence), report
+//      the file error, and leave the connection closed. The fake server sends
+//      the 'l' message, reads the frame the driver writes, then closes the
+//      socket as NPS does. Connect() is bypassed: _tcp and _s are set by
+//      reflection, so the real Query/ExtLoadFile code reads real socket bytes.
+{
+    string missing = $"/tmp/sw29_missing_{Environment.ProcessId}.dat";
+    var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var got = new List<byte>();
+    var serverTask = System.Threading.Tasks.Task.Run(() =>
+    {
+        using var client = listener.AcceptSocket();
+        using var ns = new NetworkStream(client);
+        byte[] ReadExact(int n)
+        {
+            var b = new byte[n];
+            for (int o = 0; o < n;) { int r = ns.Read(b, o, n - o); if (r <= 0) throw new IOException("eof"); o += r; }
+            return b;
+        }
+        ReadExact(5);                                  // 'P' + marker
+        while (ReadExact(1)[0] != 0) { }               // query text, NUL
+        ns.Write(new byte[] { (byte)'l', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 });
+        ns.Write(Encoding.UTF8.GetBytes(missing + "\0"));
+        ns.Write(new byte[] { 0, 0, 0, 1 });           // host version
+        ns.Flush();
+        ReadExact(4);                                  // client version
+        ns.Write(new byte[] { 0, 0, 0, 1, 0, 1, 0, 0 }); // format, block size 65536
+        ns.Flush();
+        got.AddRange(ReadExact(4));
+        var ml = ReadExact(2); got.AddRange(ml); got.AddRange(ReadExact((ml[0] << 8) | ml[1]));
+        var ol = ReadExact(2); got.AddRange(ol); got.AddRange(ReadExact((ol[0] << 8) | ol[1]));
+        // NPS ends the session after the ERROR: the socket closes here
+    });
+
+    var tcp = new TcpClient();
+    tcp.Connect("127.0.0.1", port);
+    var wp = new WireProtocol();
+    var t = typeof(WireProtocol);
+    var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+    t.GetField("_tcp", flags)!.SetValue(wp, tcp);
+    t.GetField("_s", flags)!.SetValue(wp, tcp.GetStream());
+    Check(wp.IsOpen, "test3: connection starts open");
+    try
+    {
+        wp.Query($"SELECT 1 FROM EXTERNAL '{missing}'");
+        Check(false, "test3: Query must throw the file error");
+    }
+    catch (SmartWireException e)
+    {
+        Check(e.Message.Contains("No such file or directory"), $"test3: error must carry the OS error text: {e.Message}");
+        Check(e.Message.Contains(missing), $"test3: error must name the file: {e.Message}");
+        Console.WriteLine($"ok test3_load_error: {e.Message}");
+    }
+    serverTask.Wait();
+    var f = got.ToArray();
+    Check(f.Length >= 8 && f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 2, "test3: frame starts with EXTAB_SOCK_ERROR (2)");
+    int mlen = (f[4] << 8) | f[5];
+    string fmsg = Encoding.UTF8.GetString(f, 6, mlen);
+    int olen = (f[6 + mlen] << 8) | f[7 + mlen];
+    string fobj = Encoding.UTF8.GetString(f, 8 + mlen, olen);
+    Check(f.Length == 8 + mlen + olen, "test3: no bytes after the frame (no DONE)");
+    Check(fmsg.Contains("No such file or directory"), $"test3: frame message has the OS error text: {fmsg}");
+    Check(fobj == missing, $"test3: frame object is the file name: {fobj}");
+    Check(!wp.IsOpen, "test3: connection is marked closed");
+    try
+    {
+        wp.Query("SELECT 1");
+        Check(false, "test3: the next query must fail at once");
+    }
+    catch (SmartWireException e)
+    {
+        Check(e.Message.Contains("connection is closed"), $"test3: next query fails with the closed error: {e.Message}");
+        Console.WriteLine($"ok test3_next_call: {e.Message}");
+    }
+    listener.Stop();
+}
+
 if (failures > 0)
 {
     Console.Error.WriteLine($"{failures} check(s) failed");
