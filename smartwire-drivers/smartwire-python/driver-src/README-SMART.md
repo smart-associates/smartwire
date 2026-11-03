@@ -259,7 +259,10 @@ type, and a socket timeout during a read.
 - **`securityLevel=3` connects.** After the TLS upgrade the server sends its
   last answer `N` inside TLS. The guard against a downgrade refused that `N`
   too, so "only secured" could never connect to a server with TLS. The guard
-  now refuses `N` only before TLS exists.
+  now refuses `N` only before TLS exists. Without `ssl={'ca_certs': ...}`
+  the driver does not verify the server certificate: level 3 then means
+  encrypted, not authenticated. Give `ca_certs` to stop an active man in
+  the middle.
 - **`close()` closes the TLS socket.** The connection kept the plain socket
   and socket file after a TLS upgrade, so the TLS ones stayed open.
 - **`timeout=0` or less raises `ProgrammingError`.** A timeout of 0 makes the

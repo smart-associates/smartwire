@@ -204,7 +204,7 @@ def test_timeout_zero_is_refused_before_any_socket():
     file cannot read from (#12). The driver refuses it at once."""
     import smartwire
 
-    for bad in (0, 0.0, -1):
+    for bad in (0, 0.0, -1, float("nan")):
         with mock.patch.object(core.socket, "socket",
                                side_effect=AssertionError("socket made")):
             try:

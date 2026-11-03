@@ -108,8 +108,9 @@ jobs:
               name = os.path.basename(built)
               dist = name.split("-")[0]
               copies = [w for w in shipped_all if os.path.basename(w).split("-")[0] == dist]
-              if not copies:
-                  bad.append("%s: no shipped copy under smartwire-drivers/*/wheels/" % name)
+              own = os.path.join(os.path.dirname(os.path.dirname(src)), "wheels", name)
+              if not os.path.exists(own):
+                  bad.append("%s: missing, the rebuild is %s" % (own, name))
               for shipped in copies:
                   if os.path.basename(shipped) != name:
                       bad.append("%s: stale copy, the rebuild is %s" % (shipped, name))

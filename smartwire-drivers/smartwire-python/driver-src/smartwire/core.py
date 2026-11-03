@@ -1379,7 +1379,7 @@ class Connection():
 
         # timeout=0 makes the socket non-blocking, and the buffered socket
         # file cannot read from a non-blocking socket (#12).
-        if timeout is not None and timeout <= 0:
+        if timeout is not None and not timeout > 0:  # also refuses NaN
             raise ProgrammingError(
                 "timeout must be None or a positive number of seconds, "
                 "not %r" % (timeout,))
