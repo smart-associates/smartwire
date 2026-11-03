@@ -279,4 +279,7 @@ the `live_e2e.py` steps, and the new step `tls` (securityLevel 3, TLSv1.2, the
 socket closed after `close()`). `ANALYZE`: both generations accept it from
 an ODBC session; NPS 7.2 refuses it from a PYTHON session.
 
-Not verified in this release: Kerberos login.
+Kerberos login, verified live after the release (2026-11-03, NPS 7.2, the
+new step `kerberos` of `live_e2e.py`): ODBC and PYTHON client types, in
+cleartext and with TLS (securityLevel 3). Not yet on NPS 11.2: its
+Kerberos host name has no DNS entry in the lab.

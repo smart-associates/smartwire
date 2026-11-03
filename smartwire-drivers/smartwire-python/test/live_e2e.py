@@ -12,6 +12,13 @@ password is in the repository:
     SMARTWIRE_TEST_SKIP          optional, comma-separated step names
     SMARTWIRE_TEST_ALLOW_PARTIAL 1 = do not require both generations
     SMARTWIRE_TEST_INSTALLED     1 = import the installed wheel, not driver-src
+    SMARTWIRE_TEST_KRB_NAMES     optional, "host=fqdn,...": the Kerberos name of
+                                 each host (Kerberos needs the name of the SPN,
+                                 never an address). A host with no name: the
+                                 step kerberos is skipped (exit 3)
+    SMARTWIRE_TEST_KRB_USER      the database user of the Kerberos principal
+    SMARTWIRE_TEST_KRB_DB        default SYSTEM
+    The step kerberos uses the ticket cache of the caller (kinit, KRB5CCNAME).
 
 Run: python3 test/live_e2e.py
 
@@ -44,6 +51,15 @@ SKIP = {s.strip() for s in os.environ.get("SMARTWIRE_TEST_SKIP", "").split(",")
 ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
 ODBC = handshake.ANNOUNCED_CLIENT_TYPE == handshake.NPSCLIENT_TYPE_ODBC
 HANG_LIMIT = 30
+KRB_NAMES = dict(p.split("=", 1) for p in
+                 os.environ.get("SMARTWIRE_TEST_KRB_NAMES", "").split(",")
+                 if "=" in p)
+KRB_USER = os.environ.get("SMARTWIRE_TEST_KRB_USER", "")
+KRB_DB = os.environ.get("SMARTWIRE_TEST_KRB_DB", "SYSTEM")
+
+
+class StepSkipped(Exception):
+    pass
 
 
 class Hang(BaseException):
@@ -186,8 +202,36 @@ def step_tls(host, conn, major):
         version, session_type)
 
 
+def step_kerberos(host, conn, major):
+    """Kerberos login from the ticket cache, in cleartext and with TLS
+    (securityLevel 3), with the client type that the driver announces (#12)."""
+    import ssl
+    name = KRB_NAMES.get(host)
+    if not name or not KRB_USER:
+        raise StepSkipped("no Kerberos name for this host "
+                          "(SMARTWIRE_TEST_KRB_NAMES, SMARTWIRE_TEST_KRB_USER)")
+    seen = []
+    for level in (0, 3):
+        krb = smartwire.connect(user=KRB_USER, host=name, port=PORT,
+                                database=KRB_DB, securityLevel=level,
+                                timeout=60, kerberos=True)
+        try:
+            user, session_type = one(krb, "SELECT CURRENT_USER, (SELECT TYPE "
+                                          "FROM _V_SESSION WHERE ID = "
+                                          "CURRENT_SID)")[0]
+            tls = isinstance(krb._usock, ssl.SSLSocket)
+        finally:
+            krb.close()
+        assert user.upper() == KRB_USER.upper(), (user, KRB_USER)
+        assert tls == (level == 3), (level, tls)
+        seen.append("level %d%s" % (level, " TLS" if tls else ""))
+    return "user %s, session type=%s, %s" % (user, session_type,
+                                              ", ".join(seen))
+
+
 STEPS = [("session_type", step_session_type), ("parameters", step_parameters),
-         ("abort", step_abort), ("exttab", step_exttab), ("tls", step_tls)]
+         ("abort", step_abort), ("exttab", step_exttab), ("tls", step_tls),
+         ("kerberos", step_kerberos)]
 
 
 def run(host):
@@ -212,6 +256,9 @@ def run(host):
             continue
         try:
             print("[%s] [OK]   %s: %s" % (host, name, step(host, conn, major)))
+        except StepSkipped as why:
+            skipped += 1
+            print("[%s] [SKIP] %s (%s)" % (host, name, why))
         except Exception as exc:
             failed += 1
             print("[%s] [FAIL] %s: %s: %s" % (host, name,
