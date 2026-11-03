@@ -18,4 +18,53 @@ stopifnot(.fmt_decimal("5", 3, FALSE) == "0.005")
 # int64 exact rendering: 9000000000 little-endian
 b <- as.raw(c(0x00, 0x1a, 0x71, 0x18, 0x02, 0, 0, 0))
 stopifnot(.le64_str(b, 0L) == "9000000000")
+# Regression test (#29): a load from a missing client file. The server sends
+# 'l'; the client answers the version exchange. A file that cannot be opened
+# must be answered with EXTAB_SOCK_ERROR (int32 2) + message + object (each an
+# int16 length and the bytes), never left unanswered (the server then waits for
+# ever) and never DONE (reads as an empty file). The server then ends the
+# session: the connection must be marked closed and the next call must fail at
+# once. Real loopback socket; the server side plays the bytes seen live.
+local({
+  missing <- sprintf("/tmp/sw29_missing_%d.dat", Sys.getpid())
+  srv <- NULL                # serverSocket() cannot pick a port: probe for a free one
+  for (port in sample(20000:60000, 50)) {
+    srv <- tryCatch(serverSocket(port), error = function(e) NULL)
+    if (!is.null(srv)) break
+  }
+  stopifnot(!is.null(srv))
+  cs <- socketConnection("127.0.0.1", port, open = "r+b", blocking = TRUE, timeout = 10)
+  ss <- socketAccept(srv, blocking = TRUE, open = "r+b", timeout = 10)
+  con <- new.env(parent = emptyenv())
+  con$s <- cs; con$closed <- FALSE; con$local_data_dir <- NULL; con$ext_refused <- NULL
+  # the server's side of the exchange, then its own reply and end of session
+  writeBin(c(raw(4), charToRaw(missing), as.raw(0), .pack_i32(1L), .pack_i32(0L),
+             .pack_i32(8192L)), ss); flush(ss)
+  rbody <- c(charToRaw("ERROR: Transaction rolled back by client"), as.raw(0))
+  reply <- c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody)
+  # the client must write: [int32 1], then int32 2 + two int16-length strings
+  # the reply is queued before the call; the client reads it after its frame
+  writeBin(reply, ss); flush(ss)
+  caught <- tryCatch(.ext_load_file(con), error = function(e) e)
+  got <- readBin(ss, "raw", 4 + 4 + 2 + 2 + 2 + 2 + 4096, size = 1L)
+  stopifnot(inherits(caught, "error"))
+  m <- conditionMessage(caught)
+  stopifnot(grepl("external table load failed", m, fixed = TRUE))
+  stopifnot(grepl("No such file or directory", m, fixed = TRUE))
+  stopifnot(grepl("Transaction rolled back by client", m, fixed = TRUE))
+  stopifnot(isTRUE(con$closed))
+  stopifnot(all(got[1:4] == .pack_i32(1L)))                 # client version
+  stopifnot(all(got[5:8] == .pack_i32(2L)))                 # EXTAB_SOCK_ERROR, not DONE (3)
+  mlen <- as.integer(got[9]) * 256L + as.integer(got[10])
+  emsg <- rawToChar(got[11:(10L + mlen)])
+  stopifnot(grepl("No such file or directory", emsg, fixed = TRUE))
+  p <- 11L + mlen
+  olen <- as.integer(got[p]) * 256L + as.integer(got[p + 1L])
+  stopifnot(rawToChar(got[(p + 2L):(p + 1L + olen)]) == missing)
+  stopifnot(length(got) == p + 1L + olen)                   # no stray bytes
+  nxt <- tryCatch(sw_query(con, "SELECT 1"), error = function(e) e)
+  stopifnot(inherits(nxt, "error"), grepl("connection is closed", conditionMessage(nxt), fixed = TRUE))
+  close(ss); close(srv)
+  cat("ok load_missing_file_sends_extab_error_and_closes:", m, "\n")
+})
 cat("[OK] unit tests\n")

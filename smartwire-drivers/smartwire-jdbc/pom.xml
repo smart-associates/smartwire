@@ -107,6 +107,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>

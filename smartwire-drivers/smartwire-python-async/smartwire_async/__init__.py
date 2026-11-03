@@ -291,6 +291,11 @@ class Connection:
         self.database = database
         self.user = user
         self._dbos: Optional[_Dbos] = None
+        # (#29) A load whose client file cannot be read: the ERROR frame is
+        # sent, then query() reads the server's answer and raises this. The
+        # server ends the session, so _closed fails every later call at once.
+        self._ext_load_error: Optional[str] = None
+        self._closed = False
 
     # ---- transport (message envelope is BIG-endian) ------------------------
 
@@ -451,6 +456,21 @@ class Connection:
         """Run a SQL statement. Row-returning statements fill columns/rows;
         DDL/DML set update_count. Raises SmartWireError on server error (the
         connection remains usable — the driver drains to ready)."""
+        if self._closed:                                   # (#29)
+            raise SmartWireError("connection closed")
+        try:
+            return await self._query_inner(sql)
+        except Exception:
+            if self._ext_load_error is None:
+                raise
+            # (#29) The server answers our load ERROR frame with "rolled back"
+            # and closes the socket; the file error is the cause.
+            why, self._ext_load_error = self._ext_load_error, None
+            self._closed = True
+            self._w.close()
+            raise SmartWireError(why) from None
+
+    async def _query_inner(self, sql: str) -> Result:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
@@ -702,15 +722,37 @@ class Connection:
             self._w.write(struct.pack(">i", _EXTAB_DONE))
             await self._w.drain()
             return
-        with open(load_from, "rb") as f:
+        try:
+            f = open(load_from, "rb")
+        except OSError as e:
+            await self._ext_load_failed(e, load_from)
+            return
+        with f:
             while True:
-                data = f.read(block)
+                try:
+                    data = f.read(block)
+                except OSError as e:              # a read failed mid-file
+                    await self._ext_load_failed(e, load_from)
+                    return
                 if data:
                     self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
                     await self._w.drain()
                 if len(data) < block:
                     break                         # short block = EOF
         self._w.write(struct.pack(">i", _EXTAB_DONE))
+        await self._w.drain()
+
+    async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
+        # (#29) The server waits for an answer: ERROR, then the message and the
+        # object (the file name), each with an int16 length. DONE would read as
+        # an empty file. query() then reads the server's answer and raises the
+        # file error; the server ends the session.
+        msg = str(e).encode("utf-8", "replace")[:32767]
+        obj = load_from.encode("utf-8", "replace")[:32767]
+        self._ext_load_error = f"load: cannot read {load_from}: {e}"
+        self._w.write(struct.pack(">i", _EXTAB_ERROR)
+                      + struct.pack(">H", len(msg)) + msg
+                      + struct.pack(">H", len(obj)) + obj)
         await self._w.drain()
 
     async def _ext_receive_log(self) -> None:

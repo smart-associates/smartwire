@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef SMARTWIRE_NO_TLS
@@ -114,6 +115,10 @@ struct smartwire_conn {
      * ready again. */
     int ext_refused;
     char ext_refused_err[512];
+    /* (#29) Set when the server ended the session after our load ERROR
+     * frame; every later call fails at once instead of hanging or reading
+     * a dead socket. */
+    int closed;
 };
 
 /* Record an external-table containment refusal without disturbing the wire. */
@@ -907,6 +912,40 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
     }
 }
 
+/* (#29) A load that cannot read its client file must answer the server, or
+ * the statement waits for ever. Frame: int32 ERROR, then the message and the
+ * object (the file name), each with an int16 length. The server answers
+ * "Transaction rolled back by client" and ENDS the session (NPS 7.2 and
+ * 11.2), so read to its close, so that no byte stays unread, then close the
+ * socket and mark the connection closed. DONE would read as an empty file. */
+static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
+{
+    size_t ml = strlen(what), ol = strlen(obj);
+    if (ml > 32767) ml = 32767;
+    if (ol > 32767) ol = 32767;
+    unsigned char *fr = malloc(4 + 2 + ml + 2 + ol);
+    if (fr) {
+        put_i32(fr, EXTAB_ERROR);
+        fr[4] = (unsigned char)(ml >> 8); fr[5] = (unsigned char)ml;
+        memcpy(fr + 6, what, ml);
+        fr[6 + ml] = (unsigned char)(ol >> 8); fr[7 + ml] = (unsigned char)ol;
+        memcpy(fr + 8 + ml, obj, ol);
+        char keep[512];
+        snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
+        if (raw_write(c, fr, 8 + ml + ol) == 0) {
+            struct timeval tv = {5, 0};              /* never wait for ever for the close */
+            setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            unsigned char sink[1];
+            while (read_n(c, sink, 1) == 0) {}       /* until the server closes */
+        }
+        snprintf(c->err, sizeof c->err, "%s", keep);
+        free(fr);
+    }
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    c->closed = 1;
+}
+
 static int ext_load_file(smartwire_conn *c)
 {
     unsigned char pad[4];
@@ -938,10 +977,14 @@ static int ext_load_file(smartwire_conn *c)
     }
     FILE *f = fopen(name.p ? name.p : "", "rb");
     if (!f) {
-        nz_set_err(c, "load: cannot open %s: %s", name.p, strerror(errno));
+        char why[256]; snprintf(why, sizeof why, "%s", strerror(errno));
+        nz_set_err(c, "load: cannot open %s: %s", name.p, why);
+        ext_load_error(c, why, name.p ? name.p : "");   /* (#29) */
         free(name.p);
         return -1;
     }
+    char fname[1024];
+    snprintf(fname, sizeof fname, "%s", name.p ? name.p : "");
     free(name.p);
     /* block size comes from the wire; a negative or absurd value would be
      * cast to size_t below (and the old code never checked the malloc). */
@@ -957,7 +1000,15 @@ static int ext_load_file(smartwire_conn *c)
                 free(buf); fclose(f); return -1;
             }
         }
-        if (got < (size_t)block) break;                 /* short block = EOF */
+        if (got < (size_t)block) {                      /* short block = EOF or error */
+            if (ferror(f)) {                            /* (#29) a read failed */
+                char why[256]; snprintf(why, sizeof why, "%s", strerror(errno));
+                nz_set_err(c, "load: read error on %s: %s", fname, why);
+                ext_load_error(c, why, fname);
+                free(buf); fclose(f); return -1;
+            }
+            break;
+        }
     }
     free(buf);
     fclose(f);
@@ -1033,6 +1084,7 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
 {
     c->err[0] = 0;
     c->update_count = -1;
+    if (c->closed) { nz_set_err(c, "connection closed"); return NULL; }   /* (#29) */
     dbos_free(&c->dbos);                                /* per-statement */
 
     /* ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message */

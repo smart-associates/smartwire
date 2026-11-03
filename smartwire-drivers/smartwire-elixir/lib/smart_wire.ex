@@ -721,18 +721,72 @@ defmodule SmartWire do
     transport_send(conn, <<1::signed-32>>) # client version = 1
     read_n(conn, 4) # format (unused)
     <<block_size::signed-32>> = read_n(conn, 4)
-    {:ok, f} = File.open(path, [:read, :binary])
-    stream_file(conn, f, block_size)
-    File.close(f)
-    transport_send(conn, <<@extab_done::signed-32>>)
+    # (#29) A file that cannot be opened or read must be answered with
+    # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
+    case File.open(path, [:read, :binary]) do
+      {:ok, f} ->
+        result = stream_file(conn, f, block_size)
+        File.close(f)
+        case result do
+          :ok -> transport_send(conn, <<@extab_done::signed-32>>)
+          {:error, reason} -> ext_load_fail(conn, reason, path)
+        end
+
+      {:error, reason} ->
+        ext_load_fail(conn, reason, path)
+    end
   end
 
   defp stream_file(conn, f, block_size) do
     case IO.binread(f, block_size) do
       :eof -> :ok
+      {:error, reason} -> {:error, reason}
       data ->
         transport_send(conn, <<@extab_data::signed-32, byte_size(data)::signed-32>> <> data)
         if byte_size(data) == block_size, do: stream_file(conn, f, block_size), else: :ok
+    end
+  end
+
+  # (#29) Answer the server's load request with EXTAB_ERROR + message + object,
+  # each string an int16 length and the bytes. The server then sends its own
+  # error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply and
+  # close the socket: the next call on this connection fails at once with
+  # "connection is closed". Never sends DONE: that reads as an empty file.
+  defp ext_load_fail(conn, reason, path) do
+    msg = reason |> :file.format_error() |> to_string()
+    frame =
+      for s <- [msg, path], into: <<@extab_error::signed-32>> do
+        s = binary_part(s, 0, min(byte_size(s), 32767))
+        <<byte_size(s)::16, s::binary>>
+      end
+    transport_send(conn, frame)
+
+    server =
+      try do
+        ext_load_server_error(conn, 8)
+      rescue
+        Error -> ""
+      end
+
+    close(conn)
+    raise Error,
+      message:
+        "external table load failed: #{msg} (#{path}); the server ended the session" <>
+          if(server == "", do: "", else: " (#{server})")
+  end
+
+  # (#29) Skip the notices ahead of the server's error; "" when none arrives.
+  defp ext_load_server_error(_conn, 0), do: ""
+  defp ext_load_server_error(conn, n) do
+    r = read_byte(conn)
+    read_n(conn, 4)
+    if r == ?I do
+      ext_load_server_error(conn, n - 1)
+    else
+      body = read_body(conn)
+      if r == ?E,
+        do: body |> :binary.split(<<0>>) |> hd() |> String.trim(),
+        else: ext_load_server_error(conn, n - 1)
     end
   end
 
@@ -769,8 +823,13 @@ defmodule SmartWire do
     transport_send(conn, <<byte_size(payload) + 4::32>> <> payload)
   end
 
-  defp transport_send(%{transport: :gen_tcp, sock: s}, data), do: :ok = :gen_tcp.send(s, data)
-  defp transport_send(%{transport: :ssl, sock: s}, data), do: :ok = :ssl.send(s, data)
+  defp transport_send(%{transport: :gen_tcp, sock: s}, data), do: check_send(:gen_tcp.send(s, data))
+  defp transport_send(%{transport: :ssl, sock: s}, data), do: check_send(:ssl.send(s, data))
+
+  # (#29) A closed socket is a clear error, not a MatchError.
+  defp check_send(:ok), do: :ok
+  defp check_send({:error, :closed}), do: raise(Error, message: "connection is closed")
+  defp check_send({:error, why}), do: raise(Error, message: "send: #{inspect(why)}")
 
   defp transport_recv(%{transport: :gen_tcp, sock: s}, n), do: :gen_tcp.recv(s, n, 30_000)
   defp transport_recv(%{transport: :ssl, sock: s}, n), do: :ssl.recv(s, n, 30_000)

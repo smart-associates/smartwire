@@ -25,14 +25,14 @@ function pack_i32_test(v::Integer)
 end
 
 # Connection has no short-form constructor, so every field must be passed:
-# the trailing two are the GH #5 external-table containment state
+# the trailing three are the GH #5 external-table containment state
 # (`local_data_dir = nothing` -- containment off, the default -- and
-# `ext_refused = nothing` -- no refusal recorded). Built through one helper so
+# `ext_refused = nothing` -- no refusal recorded) and the #29 `closed = false`. Built through one helper so
 # a future field lands here once instead of drifting per call site: omitting a
 # field is a MethodError that aborts this file before any check below runs.
 test_conn(sock::TCPSocket) =
     SmartWire.Connection(sock, C_NULL, C_NULL, "test-host", "SYSTEM", "test-user",
-                         nothing, nothing)
+                         nothing, nothing, false)
 
 function write_error_body(sock::TCPSocket, msg::String)
     body = Vector{UInt8}(msg)
@@ -114,6 +114,78 @@ let
     @assert SmartWire.literal("o'brien; DROP TABLE x--") == "'o''brien; DROP TABLE x--'"
     @assert SmartWire.literal(nothing) == "NULL"
     println("ok literal_rejects_embedded_nul")
+end
+
+# ---- Regression test: a load from a missing client file (issue #29) ------
+# The server sends 'l'; the client answers the version exchange. A file that
+# cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2) + message
+# + object (each an int16 length and the bytes), never left unanswered (the
+# server then waits for ever) and never DONE (reads as an empty file). The
+# server then ends the session: the connection must be marked closed and the
+# next call must fail at once. Real loopback socket; the server side plays the
+# bytes seen live.
+let
+    missing = "/tmp/sw29_missing_" * string(getpid()) * ".dat"
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    got = UInt8[]
+    server_task = @async begin
+        conn = accept(server)
+        write(conn, UInt8[0, 0, 0, 0])               # fixed pad
+        write(conn, Vector{UInt8}(missing), 0x00)    # file name, NUL ended
+        write(conn, pack_i32_test(1))                # host version
+        write(conn, pack_i32_test(0))                # format
+        write(conn, pack_i32_test(8192))             # block size
+        flush(conn)
+        append!(got, read(conn, 4))                  # client version
+        append!(got, read(conn, 4))                  # status
+        ml = read(conn, 2); append!(got, ml)
+        append!(got, read(conn, Int(ml[1]) << 8 | Int(ml[2])))   # message
+        ol = read(conn, 2); append!(got, ol)
+        append!(got, read(conn, Int(ol[1]) << 8 | Int(ol[2])))   # object
+        # the server's own reply, then the end of the session
+        write(conn, UInt8('E'), UInt8[0, 0, 0, 0])
+        msg = Vector{UInt8}("ERROR: Transaction rolled back by client\0")
+        write(conn, pack_i32_test(length(msg)), msg)
+        flush(conn)
+        close(conn)
+    end
+    c = test_conn(Sockets.connect(Sockets.localhost, port))
+    caught = nothing
+    try
+        SmartWire.ext_load_file(c)
+    catch e
+        caught = e
+    end
+    wait(server_task)
+    @assert caught isa SmartWire.SmartWireError "a missing file must raise: $caught"
+    @assert occursin("external table load failed", caught.msg) caught.msg
+    @assert occursin("No such file or directory", caught.msg) caught.msg
+    @assert occursin("Transaction rolled back by client", caught.msg) caught.msg
+    @assert c.closed "the connection must be marked closed"
+    # got = client version (int32 1), then the exact error frame
+    @assert got[1:4] == pack_i32_test(1) "client version"
+    frame = got[5:end]
+    @assert frame[1:4] == pack_i32_test(2) "status must be EXTAB_SOCK_ERROR (2), not DONE (3): $(frame[1:4])"
+    mlen = Int(frame[5]) << 8 | Int(frame[6])
+    emsg = String(frame[7:6+mlen])
+    @assert occursin("No such file or directory", emsg) emsg
+    p = 7 + mlen
+    olen = Int(frame[p]) << 8 | Int(frame[p+1])
+    @assert String(frame[p+2:p+1+olen]) == missing "object must be the file name"
+    @assert length(frame) == p + 1 + olen "no stray bytes after the frame"
+    # the next call fails at once, not by a hang
+    nxt = nothing
+    t0 = time()
+    try
+        SmartWire.query(c, "SELECT 1")
+    catch e
+        nxt = e
+    end
+    @assert nxt isa SmartWire.SmartWireError && occursin("connection is closed", nxt.msg) "next call: $nxt"
+    @assert time() - t0 < 2
+    println("ok load_missing_file_sends_extab_error_and_closes: $(caught.msg)")
+    close(server)
 end
 
 println("[OK] unit tests")
