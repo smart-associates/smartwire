@@ -112,7 +112,16 @@ func exttabRoundTrip(host string) error {
 	if n != 2 {
 		return fmt.Errorf("external table round trip: %d rows, want 2", n)
 	}
-	fmt.Printf("[%s] [OK] external table unload ('golang') + load (golang), 2 rows each way\n", host)
+	// With a parameter the statement takes the prepare path, which must not
+	// send a describe for an external table (#11).
+	if err := db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM EXTERNAL '%s' (i int, v varchar(10)) `+
+		`USING (REMOTESOURCE 'golang' DELIMITER '|') WHERE i > ?`, file), 1).Scan(&n); err != nil {
+		return fmt.Errorf("parameterised load: %v", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("parameterised load: %d rows, want 1", n)
+	}
+	fmt.Printf("[%s] [OK] external table unload ('golang') + load (golang), 2 rows each way; parameterised load\n", host)
 	return nil
 }
 
@@ -136,7 +145,12 @@ func run(host string) error {
 	if sum != 42 || name != "O'Brien ?" {
 		return fmt.Errorf("parameterised SELECT: got %d, %q", sum, name)
 	}
-	fmt.Printf("[%s] [OK] parameterised SELECT round trip\n", host)
+	// A trailing ';' must not reach the describe (" ANALYZE" after it is a
+	// syntax error on both generations).
+	if err := db.QueryRow(`SELECT ?::INTEGER;`, 7).Scan(&sum); err != nil || sum != 7 {
+		return fmt.Errorf("parameterised SELECT with ';': %d, %v", sum, err)
+	}
+	fmt.Printf("[%s] [OK] parameterised SELECT round trip (also with a trailing ';')\n", host)
 	if err := exttabRoundTrip(host); err != nil {
 		return err
 	}

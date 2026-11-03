@@ -4,9 +4,11 @@ package smartwire
 // necessary.
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -120,5 +122,66 @@ func TestAnalyzeFollowsTheAnnouncedClientType(t *testing.T) {
 	}
 	if !sendsAnalyze(t, NPSCLIENT_TYPE_GOLANG, 11) {
 		t.Error("GOLANG session on NPS 11: no ANALYZE describe")
+	}
+}
+
+func TestDescribeSkipsExternalTablesAndDropsASemicolon(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	rc := &recordConn{}
+	cn := &conn{announcedClientType: NPSCLIENT_TYPE_ODBC, npsMajor: 7, c: rc}
+	cn.prepareTo("SELECT * FROM EXTERNAL '/tmp/x' (i int) USING (REMOTESOURCE 'golang') WHERE i = ?", "")
+	if rc.written.Len() != 0 {
+		t.Fatalf("an external table statement sent a describe: %q", rc.written.String())
+	}
+	rc = &recordConn{}
+	cn = &conn{announcedClientType: NPSCLIENT_TYPE_ODBC, npsMajor: 7, c: rc}
+	cn.prepareTo("SELECT ?::INTEGER ; \n", "")
+	if sent := rc.written.String(); !strings.Contains(sent, "SELECT NULL::INTEGER ANALYZE ") {
+		t.Fatalf("describe sent %q, want the statement with no ';'", sent)
+	}
+}
+
+// ackConn answers 'N' to each read, so that a handshake runs to its end.
+type ackConn struct{ recordConn }
+
+func (a *ackConn) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'N'
+	}
+	return len(p), nil
+}
+
+// The client type frame is opcode 8 (HSV2_CLIENT_TYPE) and an int16 value.
+func handshakeClientType(t *testing.T, announced int, version4 bool) []byte {
+	t.Helper()
+	elog.Initialize("OFF", "", "")
+	ac := &ackConn{}
+	cn := &conn{announcedClientType: announced, c: ac}
+	cn.buf = bufio.NewReader(ac)
+	o := values{"user": "u", "dbname": "d"}
+	var err error
+	if version4 {
+		cn.hsVersion = CP_VERSION_4
+		_, err = cn.Conn_send_handshake_version4(o)
+	} else {
+		cn.hsVersion = CP_VERSION_3
+		_, err = cn.Conn_send_handshake_version2(o)
+	}
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	return ac.written.Bytes()
+}
+
+func TestHandshakeSendsTheAnnouncedClientType(t *testing.T) {
+	odbc := []byte{0, HSV2_CLIENT_TYPE, 0, NPSCLIENT_TYPE_ODBC}
+	golang := []byte{0, HSV2_CLIENT_TYPE, 0, NPSCLIENT_TYPE_GOLANG}
+	for _, v4 := range []bool{false, true} {
+		if w := handshakeClientType(t, NPSCLIENT_TYPE_ODBC, v4); !bytes.Contains(w, odbc) || bytes.Contains(w, golang) {
+			t.Errorf("version4=%v: the default handshake does not send client type 2", v4)
+		}
+		if w := handshakeClientType(t, NPSCLIENT_TYPE_GOLANG, v4); !bytes.Contains(w, golang) {
+			t.Errorf("version4=%v: NZGO_CLIENT_TYPE=golang does not send client type 12", v4)
+		}
 	}
 }

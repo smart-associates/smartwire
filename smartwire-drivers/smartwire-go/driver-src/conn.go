@@ -1659,6 +1659,12 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 	// session; execQuery/exec supply the row description via simpleQuery
 	// anyway, so skip it. NPS 7.2 and 11.2 accept it from an ODBC session,
 	// the default (#11), so that session never skips it.
+	// An external table statement takes the data channel, not a row
+	// description: its describe got an unexpected 'N' and broke the
+	// connection (live, NPS 7.2 and 11.2, #11). execQuery supplies the rows.
+	if externalRe.MatchString(query) {
+		return st, nil
+	}
 	if maj := cn.npsMajorVersion(); cn.announcedClientType != NPSCLIENT_TYPE_ODBC && maj != 0 && maj < 11 {
 		elog.Infoln("NPS < 11: skipping ANALYZE describe (params interpolated client-side)")
 		return st, nil
@@ -1666,6 +1672,9 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 	// For the describe request we must send the query with placeholders
 	// neutralised (the row shape doesn't depend on bind values).
 	query = strings.ReplaceAll(query, placeholder, "NULL")
+	// " ANALYZE" after a ';' is a syntax error on both generations (live,
+	// #11), so a trailing ';' is dropped from the describe.
+	query = strings.TrimRight(query, "; \t\r\n")
 
 	cn.Sock_clear_socket()
 	elog.Infoln("Processing query:", query)

@@ -234,6 +234,11 @@ the new offline suite (offline_regression_test.go) or verified by probe:
   is rewritten.
 - **The `<select> ANALYZE` describe runs on every generation** for an ODBC
   session. A GOLANG session still skips it on NPS < 11.
+- **The describe drops a trailing `;`.** `SELECT ?;` failed with a syntax
+  error at `ANALYZE` (on NPS 11 already before this release).
+- **An external table statement with a parameter sends no describe.** The
+  describe got an unexpected `N` and broke the connection; on NPS 7 the
+  statement hung. Its rows come from execution, as for any statement.
 - Offline tests: `client_type_test.go`. The live test
   `test/live_e2e_manual.go` now checks the session type, an abort from a
   second session, a parameterised SELECT and an external table round trip,
