@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 # -----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -13,6 +16,7 @@ This module contains function that can be used to prepare an input data
 frame for machine learning.
 """
 from typing import List, Tuple
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.analytics.utils import materialize_df, make_temp_table_name, \
     get_auto_delete_context, call_proc_df_in_out, map_to_props, q
@@ -266,7 +270,7 @@ def train_test_split(in_df: IdaDataFrame, out_table_train: str=None, out_table_t
     params_s = map_to_props(params)
 
     try:
-        in_df.ida_query(f'call NZA..SPLIT_DATA(\'{params_s}\')')
+        in_df.ida_query(f'call NZA..SPLIT_DATA({quote_string(params_s)})')
     finally:
         if need_delete:
             in_df._idadb.drop_view(temp_view_name)

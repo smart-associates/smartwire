@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -12,6 +15,7 @@
 This module contains a class that is the base for all classification algorithms.
 """
 from typing import Tuple
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.base import IdaDataBase
 from nzpyida.analytics.utils import map_to_props, materialize_df, make_temp_table_name, \
@@ -175,7 +179,7 @@ class Classification(PredictiveModeling):
                 'target': params['target'],
                 'matrixTable': out_matrix_table
             })
-            self.idadb.ida_query(f'call NZA..CONFUSION_MATRIX(\'{params_s}\')')
+            self.idadb.ida_query(f'call NZA..CONFUSION_MATRIX({quote_string(params_s)})')
 
             if auto_delete_context:
                 auto_delete_context.add_table_to_delete(out_matrix_table)
@@ -186,8 +190,8 @@ class Classification(PredictiveModeling):
                 'matrixTable': out_matrix_table
             })
 
-            res_acc = self.idadb.ida_query(f'call NZA..CMATRIX_ACC(\'{params}\')')
-            res_wacc = self.idadb.ida_query(f'call NZA..CMATRIX_WACC(\'{params}\')')
+            res_acc = self.idadb.ida_query(f'call NZA..CMATRIX_ACC({quote_string(params)})')
+            res_wacc = self.idadb.ida_query(f'call NZA..CMATRIX_WACC({quote_string(params)})')
 
             return out_df, res_acc[0], res_wacc[0]
 

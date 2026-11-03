@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -13,6 +16,7 @@ from time import time
 import pandas as pd
 import random
 import re
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.analytics.auto_delete_context import AutoDeleteContext
 
@@ -140,7 +144,7 @@ def call_proc_df_in_out(proc: str, in_df: IdaDataFrame, params: dict,
     params_s = map_to_props(params)
 
     try:
-        out_query = in_df.ida_query(f'call NZA..{proc}(\'{params_s}\')')
+        out_query = in_df.ida_query(f'call NZA..{proc}({quote_string(params_s)})')
     finally:
         if need_delete and in_df._idadb.exists_table_or_view(temp_view_name):
             in_df._idadb.drop_view(temp_view_name)

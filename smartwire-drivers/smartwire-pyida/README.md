@@ -26,10 +26,47 @@ Executables (custom Python code that runs inside the database).
 |---|---|
 | `import smartwire as nzpy` in `base.py`, `geo_frame.py`, `geo_series.py` and 2 test files; `smartwire-python` in `install_requires` | Upstream requires IBM `nzpy` |
 | The database name comes from `select CURRENT_CATALOG` | Upstream reads the system table `_T_OBJECT`. A least-privilege account has no right on it, and the connection failed with `Permission denied on "_T_OBJECT"` |
+| An uploaded value becomes SQL in one function, `_sql_literal` in `base.py` | Upstream stored each backslash as an apostrophe (`C:\temp` became `C:'temp`), wrote each value that was not a `str`, `bool` or `datetime` into the SQL unquoted (so its text ran as SQL), wrote `numpy.bool_` unquoted and `inf` as a column name |
+| The column type of a new table comes from `pandas.api.types`, in `_column_datatype` in `base.py` | Under pandas 3, text has the dtype `str` and dates can be `datetime64[us]`. Upstream compared dtypes by identity, made these columns `DOUBLE`, and every upload failed with `Bad float8 input format`. Also: `INT` is chosen only when the minimum fits too, and a primary key is kept on every column type |
+| `append()` splits a large DataFrame into row slices | Upstream used `np.array_split`, which under pandas 3 returns arrays, not DataFrames, so each upload of more than one chunk failed |
+| The one-column results of `mean`, `std`, `var`, `median`, `sum`, `count`, `count_distinct`, `mad` and `quantile` are read with `.iloc[0]` | pandas 3 reads `series[0]` as a label, and these raised `KeyError` |
+| `mad` measures the deviation from the mean | Upstream measured it from `abs(mean)`: for a column with a negative mean the value was wrong (7.75 in the place of 2.125 in the live test) |
+| `tests/test_filtering.py` reads Series values with `.iloc[0]` | The same pandas 3 change, in IBM's own test |
+| Each text that goes between single quotes in SQL goes through `quote_string` in `utils.py`: filter values, `loc` index values, the parameter string of each NZA procedure call (21 calls in `analytics/`, `train_test_split`, `_call_stored_procedure`), catalog lookups, `concat` keys, `entropy` targets | A `'` is legal in a Netezza column, table, schema or model name. Upstream wrote such text between quotes as it was: a filter on `nobody') OR ('1'='1` returned every row of the table, and an `id` given to `train_test_split` ended the parameter literal of the NZA call and dropped a table (both live tests, NPS 7.2) |
+| A filter value and a `loc` index value have each `%` doubled | `get_state()` in `internals.py` uses the SQL of a view as a `%` format: a filter on `50%` raised an error, and one on `a%%b` silently became `a%b` |
+| `loc` writes a list of index values as SQL literals | Upstream wrote the Python repr of the list (`["O'Brien"]` became the identifier `"O'Brien"`), and its `replace("'", "\'")` changed nothing |
+| `reconnect()` keeps the `autocommit` setting of `__init__`; an ODBC reconnect also keeps the UTF-8 setup (`_connect_odbc`, one place for both) | Upstream reconnected at the driver's default. For smartwire that is autocommit on: after a reconnect of an `IdaDataBase(..., autocommit=False)`, an INSERT committed at once and `rollback()` undid nothing (live test, NPS 7.2 and 11.2) |
+| An ODBC error message is read from `e.args`, not `e.value` (`rename`, `_check_connection`) | A pyodbc error has no `.value` (the pypyodbc one had): the handler raised `AttributeError`, hid the real message, and so `reconnect()`, which catches `IdaDataBaseError`, never ran for ODBC |
+| A wrong type for `dsn`, `uid` or `pwd` raises the intended `TypeError` | The message had `%,` in it, so it raised `ValueError: unsupported format character` |
+| `pyodbc` is the extra `odbc` (`pip install 'nzpyida[odbc]'`); `pypyodbc` is no longer required | The smartwire path needs neither. `pyodbc` needs the unixODBC library at run time; `pypyodbc` was not imported anywhere. An ODBC connection without `pyodbc` says how to install it. Checked: a clean install has neither library and connects to NPS 7.2 and 11.2 |
+| The three notebooks in `nzpyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
+| An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
 
 Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:
 connection through `smartwire.core`, `IdaDataFrame` shape and `head()` on a
 7,043-row table. The Analytic Executable functions are not yet tested.
+
+## Tests
+
+| Test | What it proves | Needs |
+|---|---|---|
+| `test/upload_test.py` | Each value type becomes the right SQL literal, and each pandas dtype the right column type | Nothing. Run it under pandas 2 and pandas 3 |
+| `test/connection_test.py` | The `TypeError` for a wrong argument type, the message of a pyodbc error, and that an ODBC reconnect keeps autocommit and UTF-8 (with a fake `pyodbc`) | Nothing |
+| `test/quoting_test.py` | A name or a text with a `'` in it stays one literal in a filter, an NZA call and `train_test_split` | Nothing |
+| `test/live_e2e.py` | A round trip of hostile values, a chunked append, the statistics of one column, text with `'` and `%` through filter and `loc`, a crafted NZA parameter (a canary table must survive), and a rollback after `reconnect()`, on one NPS 7.x and one NPS 11.x system | `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`, `SMARTWIRE_TEST_PASSWORD` (see the file) |
+| `driver-src/nzpyida/tests/` | IBM's own suite: `pytest nzpyida/tests --hostname <host> --dsn <db> --uid <user> --pwd <password> --esri false` | A lab system. The geo tests need the ESRI sample tables `SAMPLES.GEO_*` |
+
+IBM's suite has failures that are not caused by this fork; the same tests
+failed before and after the corrections, all from the configuration of the
+lab systems. On NPS 7.2, NZA was initialised in the test database on
+2026-10-08 21:05; since then all 421 tests pass there, with this fork and with
+the code before it.
+
+| Tests | NPS 7.2 | NPS 11.2 |
+|---|---|---|
+| 8 model tests in `test_base.py` | pass since 2026-10-08 21:05 (before: NZA metadata not initialised, `NZAUT-0190E`) | no database `NZA` |
+| `cov`, `corr` | pass since 2026-10-08 21:05 (before: `NZAUT-0199E` in the NZA procedure `CORRELATION`) | no database `NZA` |
+| 2 `_check_procedure` tests in `test_base_private.py` | pass | no database `NZA` |
 
 ## Server requirements for Analytic Executables
 
@@ -37,6 +74,23 @@ The functions `NZFunApply`, `NZFunTApply`, `NZFunGroupedApply` and `NZInstall`
 call server functions in a database named `nzpyida`: `py_udtf_any`,
 `py_udtf_host` and `py_udtf_install`. Check that they exist before you use
 this part of the package. The INZA model wrappers do not need them.
+
+> **Warning: read this before you install those server functions.** Whether
+> this fork offers Analytic Executables at all is an open decision (#13).
+> Until it is made, `ae/` is unchanged from upstream and not supported.
+>
+> - **They cannot exist on NPS 7.2.** NPS 7.2.1.11 rejects a table function
+>   with a variable output shape, and all three functions have one. A
+>   variable input works. NPS 11.2 is not yet tested.
+> - **They give code execution as root.** An Analytic Executable runs as
+>   `nz` on the host and as `root` on each SPU. The Python source is an SQL
+>   argument (`CODE_TO_EXECUTE`, the last input column), so each user with
+>   EXECUTE on these functions can run any code as root on the SPUs. Grant
+>   EXECUTE as you would grant root.
+>
+> Source: the Analytic Executable test of 2026-10-08 on NPS 7.2.1.11
+> (FeatureFactory runbook `docs/runbooks/analytic-executables-python-setup.md`,
+> section 8.3).
 
 ## Licence
 

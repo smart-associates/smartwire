@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -11,6 +14,7 @@
 """
 This module contains a class that is the base for all predictive algorithms.
 """
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.base import IdaDataBase
 from nzpyida.analytics.utils import map_to_props, materialize_df, make_temp_table_name
@@ -79,7 +83,7 @@ class PredictiveModeling:
         params_s = map_to_props(params)
 
         try:
-            self.idadb.ida_query(f'call NZA..{self.fit_proc}(\'{params_s}\')')
+            self.idadb.ida_query(f'call NZA..{self.fit_proc}({quote_string(params_s)})')
         finally:
             if need_delete:
                 self.idadb.drop_view(temp_view_name)
@@ -172,7 +176,7 @@ class PredictiveModeling:
                 'true_column': q(target_column)
             })
 
-            res = self.idadb.ida_query(f'call NZA..{self.score_proc}(\'{params}\')')
+            res = self.idadb.ida_query(f'call NZA..{self.score_proc}({quote_string(params)})')
             return 1-res[0] if self.score_inv else res[0]
         finally:
             if self.idadb.exists_table_or_view(out_table):
@@ -193,5 +197,5 @@ class PredictiveModeling:
         """
         if self.has_print_proc:
             params = map_to_props({'model': self.model_name})
-            return self.idadb.ida_query(f'call NZA..PRINT_MODEL(\'{params}\')')[0]
+            return self.idadb.ida_query(f'call NZA..PRINT_MODEL({quote_string(params)})')[0]
         return ''

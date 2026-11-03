@@ -1,7 +1,10 @@
+# Modified by Smart Associates Limited, 2026: each key of concat() is one SQL
+# literal (nzpyida.utils.quote_string).
 import nzpyida
 from nzpyida import IdaDataFrame
 from typing import List
 from nzpyida.analytics.utils import q
+from nzpyida.utils import quote_string
 import itertools
 
 def concat(objs: List[IdaDataFrame], axis: int=0, join: str='outer', keys: List[str]=None):
@@ -62,7 +65,9 @@ def concat(objs: List[IdaDataFrame], axis: int=0, join: str='outer', keys: List[
     idx = None
     if axis == 0:
         if keys:
-            case_statments = [f" '{q(keys[i])}' as keys, " if i < len(keys) else f" '{q(keys[-1])}' as keys, "
+            # Smart Associates: each key is one SQL literal; a quote in a key
+            # ended upstream's literal early.
+            case_statments = [f" {quote_string(q(keys[i]))} as keys, " if i < len(keys) else f" {quote_string(q(keys[-1]))} as keys, "
                                for i in range(len(objs))]
         else:
             case_statments = [""] * len(objs)

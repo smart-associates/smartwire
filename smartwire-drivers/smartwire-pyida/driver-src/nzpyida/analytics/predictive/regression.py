@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: the parameter string of each
+# NZA procedure call is one SQL literal (nzpyida.utils.quote_string), so a
+# quote in a column, table or model name cannot end it early.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2023, IBM Corp.
 # All rights reserved.
@@ -12,6 +15,7 @@
 This module contains a class that is the base for all regression algorithms.
 """
 from typing import Dict
+from nzpyida.utils import quote_string
 from nzpyida.frame import IdaDataFrame
 from nzpyida.base import IdaDataBase
 from nzpyida.analytics.utils import map_to_props, materialize_df, make_temp_table_name, q
@@ -152,10 +156,10 @@ class Regression(PredictiveModeling):
                 'true_column': q(target_column)
             })
 
-            res1 = pred_df.ida_query(f'call NZA..MSE(\'{params}\')')
-            res2 = pred_df.ida_query(f'call NZA..MAE(\'{params}\')')
-            res3 = pred_df.ida_query(f'call NZA..RSE(\'{params}\')')
-            res4 = pred_df.ida_query(f'call NZA..RAE(\'{params}\')')
+            res1 = pred_df.ida_query(f'call NZA..MSE({quote_string(params)})')
+            res2 = pred_df.ida_query(f'call NZA..MAE({quote_string(params)})')
+            res3 = pred_df.ida_query(f'call NZA..RSE({quote_string(params)})')
+            res4 = pred_df.ida_query(f'call NZA..RAE({quote_string(params)})')
             res_dict = {
                 "MSE": res1[0],
                 "MAE": res2[0],

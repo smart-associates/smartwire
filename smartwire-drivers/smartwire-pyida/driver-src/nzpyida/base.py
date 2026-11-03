@@ -1,7 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: uses the smartwire-python driver
-# (import smartwire as nzpy) in the place of IBM nzpy.
+# (import smartwire as nzpy) in the place of IBM nzpy; quotes each uploaded
+# value in one place (utils.sql_literal); chooses column types with
+# pandas.api.types (_column_datatype) and splits an append into row slices,
+# which pandas 3 needs; writes each text in a catalog query or a procedure
+# call through utils.quote_string, and each uploaded column name through
+# utils.quote_identifier; reconnect() keeps the autocommit setting; reads
+# the message of a pyodbc error from args; fixes a %-format in a TypeError;
+# says how to install pyodbc, which is now optional.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -24,7 +31,6 @@ import sys
 import math
 import random
 from time import time
-import datetime
 import warnings
 from copy import deepcopy
 
@@ -194,9 +200,15 @@ class IdaDataBase(object):
         if isinstance(dsn, dict)==False:
             for arg,name in zip([dsn, uid, pwd],['dsn','uid','pwd']):
               if not isinstance(arg, six.string_types):
-                raise TypeError("Argument '%s' of type %, expected : string type."%(name,type(arg)))
+                # Smart Associates: "%s," (upstream "%," raised ValueError:
+                # unsupported format character, in the place of this TypeError).
+                raise TypeError("Argument '%s' of type %s, expected : string type."%(name,type(arg)))
 
         self.data_source_name = dsn
+
+        # Smart Associates: kept for reconnect(), which upstream left at the
+        # driver's default (autocommit on for smartwire, off for pyodbc).
+        self._autocommit_setting = autocommit
 
 
         # default value for _database_system is db2
@@ -314,12 +326,8 @@ class IdaDataBase(object):
             SQL_DBCLOB to SQL_WLONGVARCHAR
             """
 
-            import pyodbc
             try:
-                self._con = pyodbc.connect(self._connection_string, autocommit=autocommit)
-                self._con.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8')
-                self._con.setdecoding(pyodbc.SQL_WCHAR, encoding='utf-8')
-                self._con.setencoding(encoding='utf-8')
+                self._con = self._connect_odbc()
             except Exception as e:
                 raise IdaDataBaseError(str(e))
             try:
@@ -613,7 +621,7 @@ class IdaDataBase(object):
 
         where_part = ""
         if not show_all:
-            where_part = ("AND TABSCHEMA = '%s' " % self.current_schema)
+            where_part = ("AND TABSCHEMA = %s " % nzpyida.utils.quote_string(self.current_schema))
 
         if self._is_netezza_system():
             query = ("SELECT SCHEMA as TABSCHEMA, OBJNAME as TABNAME, OWNER, " +
@@ -815,17 +823,18 @@ class IdaDataBase(object):
 
         if self._is_netezza_system():
             # on Netezza the model schema part of the model name is ignored
-            modelquery = "SELECT count(*) FROM INZA.V_NZA_MODELS WHERE MODELNAME ='%s'"%modelname
+            modelquery = "SELECT count(*) FROM INZA.V_NZA_MODELS WHERE MODELNAME = %s" % nzpyida.utils.quote_string(modelname)
             modelexists = self.ida_scalar_query(modelquery) >= 1
             if modelexists:
                 return True
         else:
             # check if schema exists to avoid exception thrown by idax.list_models
-            schemaquery = "SELECT count(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = '%s'"%modelschema
+            schemaquery = "SELECT count(*) FROM SYSCAT.SCHEMATA WHERE SCHEMANAME = %s" % nzpyida.utils.quote_string(modelschema)
             schemaexists = self.ida_scalar_query(schemaquery) >= 1
             if not schemaexists:
                 return False
-            data = self.ida_query("call idax.list_models('schema=%s, where=MODELNAME=''%s''')" % (modelschema, modelname))
+            data = self.ida_query("call idax.list_models(%s)" % nzpyida.utils.quote_string(
+                "schema=%s, where=MODELNAME=%s" % (modelschema, nzpyida.utils.quote_string(modelname))))
             if not data.empty:
                 return True
 
@@ -1323,7 +1332,9 @@ class IdaDataBase(object):
                 self._prepare_and_execute(query)
             except Exception as e:
                 if self._con_type == "odbc":
-                    raise NameError(e.value[-1])
+                    # Smart Associates: args, not value: a pyodbc error has no
+                    # .value (pypyodbc's had), so this raised AttributeError.
+                    raise NameError(e.args[-1] if e.args else str(e))
                 else:
                     if self._is_netezza_system():
                         if "ERROR:  relation does not exist" in str(e.args[0]):
@@ -1653,7 +1664,10 @@ class IdaDataBase(object):
 
         if df.shape[0] > 1.5 * maxnrow:
             split_into = math.ceil(df.shape[0] / maxnrow)
-            split = np.array_split(df, split_into)
+            # Smart Associates: row slices, not np.array_split, which relied
+            # on DataFrame.swapaxes and under pandas 3 returns plain arrays.
+            split = [df.iloc[start:start + maxnrow]
+                     for start in range(0, df.shape[0], maxnrow)]
             print("DataFrame will be splitted into " + str(split_into) +
                   " chunks. (" + str(maxnrow) + " rows per chunk)")
             for i, chunk in enumerate(split, 0):
@@ -1740,10 +1754,11 @@ class IdaDataBase(object):
         try:
             self._check_connection()
         except IdaDataBaseError:
+            # Smart Associates: a reconnected session keeps the autocommit
+            # setting (and, for ODBC, the UTF-8 setup) of the first one.
             if self._con_type == 'odbc':
-                import pyodbc
                 try:
-                    self._con = pyodbc.connect(self._connection_string)
+                    self._con = self._connect_odbc()
                 except:
                     raise
                 else:
@@ -1752,6 +1767,7 @@ class IdaDataBase(object):
                 import smartwire as nzpy
                 try:
                     self._con = nzpy.connect(**(self._connection_string))
+                    self._con.autocommit = self._autocommit_setting
                 except:
                     raise
                 else:
@@ -2053,36 +2069,19 @@ class IdaDataBase(object):
         # otherwise we have to create it
         if self._is_netezza_system() & ("." in tablename):
             schemaname, tabname = tablename.split(".")
-            if self.ida_scalar_query("SELECT COUNT(*) FROM _V_SCHEMA WHERE SCHEMA='%s'"%schemaname) == 0:
+            if self.ida_scalar_query("SELECT COUNT(*) FROM _V_SCHEMA WHERE SCHEMA=%s" % nzpyida.utils.quote_string(schemaname)) == 0:
                 self.ida_query("CREATE SCHEMA " + schemaname)
 
         column_string = ''
         for column in dataframe.columns:
-            if dataframe.dtypes[column] in [object,bool]:
-                # Handle boolean type
-                if set(dataframe[column].unique()).issubset([True, False, 0, 1, np.nan]):
-                    column_string += "\"%s\" SMALLINT," % str(column).strip()
-                else:
-                    if column == primary_key:
-                        column_string += "\"%s\" VARCHAR(255) NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), str(column).strip())
-                    else:
-                        column_string += "\"%s\" VARCHAR(255)," % str(column).strip()
-            elif dataframe.dtypes[column] == np.dtype('datetime64[ns]'):
-                # This is a first patch for handling dates
-                # TODO: Dates as timestamp in the database
-                column_string += "\"%s\" VARCHAR(255)," % str(column).strip()
+            # Smart Associates: a name from the DataFrame is quoted with
+            # utils.quote_identifier, so a " in it cannot change the DDL.
+            datatype = _column_datatype(dataframe[column])
+            name = nzpyida.utils.quote_identifier(str(column).strip())
+            if column == primary_key:
+                column_string += "%s %s NOT NULL, PRIMARY KEY (%s)," % (name, datatype, name)
             else:
-                if dataframe.dtypes[column] in [np.int64, int, np.int8, np.int32]:
-                    if abs(dataframe[column].max()) < 2147483647/2: # might get bigger 
-                        datatype = "INT"
-                    else:
-                        datatype = "BIGINT"
-                else:
-                    datatype = "DOUBLE"
-                if column == primary_key:
-                    column_string += "\"%s\" %s NOT NULL, PRIMARY KEY (\"%s\")," % (str(column).strip(), datatype, str(column).strip())
-                else:
-                    column_string += "\"%s\" %s," %(str(column.strip()), datatype)
+                column_string += "%s %s," % (name, datatype)
         if column_string[-1] == ',':
             column_string = column_string[:-1]
 
@@ -2209,16 +2208,15 @@ class IdaDataBase(object):
         if schema is None or schema.strip() == '':
             schema = self.current_schema
         tablename = nzpyida.utils.check_tablename(tablename, self._upper_cased)
-        column_string = '\"%s\"' % '\", \"'.join([str(x).strip() for x in dataframe.columns])
+        # Smart Associates: names from the DataFrame, quoted with
+        # utils.quote_names (see _create_table).
+        column_string = nzpyida.utils.quote_names([str(x).strip() for x in dataframe.columns])
         row_string = ''
 
         # Save in a list columns that are booleans
-        boolean_flaglist = []
-        for column in dataframe.columns:
-            if set(dataframe[column].unique()).issubset([True, False, 0, 1, np.nan]):
-                boolean_flaglist.append(1)
-            else:
-                boolean_flaglist.append(0)
+        # Smart Associates: the same rule that chose SMALLINT in _create_table.
+        boolean_flaglist = [_column_datatype(dataframe[column]) == "SMALLINT"
+                            for column in dataframe.columns]
 
         if self._is_netezza_system():
             sepstr1 = 'SELECT '
@@ -2231,30 +2229,13 @@ class IdaDataBase(object):
 
         row_separator = sepstr1
         for rows in dataframe.values:
-            value_string = ''
-            for colindex, value in enumerate(rows):
-                if pd.isnull(value): # handles np.nan and None
-                    value_string += "NULL,"  # Handle missing values
-                elif isinstance(value, six.string_types):
-                    ## Handle apostrophe in values
-                    value = value.replace("\\", "'")
-                    value_string += '\'%s\',' % value.replace("'", "''")
-                # REMARK: it is the best way to handle booleans ?
-                elif isinstance(value, bool):
-                    if boolean_flaglist[colindex] == True:
-                        if value in [1, True]:
-                            value_string += '1,'
-                        elif value in [0, False]:
-                            value_string += '0,'
-                    else:
-                        value_string += '\'%s\',' % value
-                # TODO: Handle datetime better than strings
-                elif isinstance(value, datetime.datetime):
-                    value_string += '\'%s\',' % value
-                else:
-                    value_string += '%s,' % value
-            if value_string[-1] == ',':
-                value_string = value_string[:-1]
+            # Smart Associates: each value becomes a literal in one place,
+            # nzpyida.utils.sql_literal. Upstream replaced each backslash with an
+            # apostrophe (C:\temp was stored as C:'temp) and put every value
+            # that was not a str, bool or datetime into the SQL unquoted, so
+            # the str() of such a value ran as SQL.
+            value_string = ','.join(nzpyida.utils.sql_literal(value, boolean_flaglist[colindex])
+                                    for colindex, value in enumerate(rows))
             row_string += (row_separator + " %s ") % value_string
             row_separator = sepstr2
         row_string = row_string +  sepstr3
@@ -2317,10 +2298,10 @@ class IdaDataBase(object):
         if alg_name is None:
             alg_name = proc_name
         if self._is_netezza_system():
-            query = ("SELECT COUNT(*) FROM NZA.._V_PROCEDURE WHERE UPPER(PROCEDURE)='%s'") % proc_name
+            query = ("SELECT COUNT(*) FROM NZA.._V_PROCEDURE WHERE UPPER(PROCEDURE)=%s") % nzpyida.utils.quote_string(proc_name)
         else:
-            query = ("SELECT COUNT(*) FROM SYSCAT.ROUTINES WHERE ROUTINENAME='%s" +
-                     "' AND ROUTINEMODULENAME = 'IDAX'") % proc_name
+            query = ("SELECT COUNT(*) FROM SYSCAT.ROUTINES WHERE ROUTINENAME=%s" +
+                     " AND ROUTINEMODULENAME = 'IDAX'") % nzpyida.utils.quote_string(proc_name)
         flag = self.ida_scalar_query(query)
 
         if int(flag) == False:
@@ -2363,7 +2344,10 @@ class IdaDataBase(object):
             else:
                 tmp.append("%s=%s" % (key, value))
         try:
-            call = "CALL %s.%s('%s')" % (sp_schema, sp_name, ",".join(tmp))
+            # Smart Associates: the parameter string is one SQL literal, so a
+            # quote in a name or a value (legal in a Netezza identifier)
+            # cannot end it early.
+            call = "CALL %s.%s(%s)" % (sp_schema, sp_name, nzpyida.utils.quote_string(",".join(tmp)))
             result = self._prepare_and_execute(call)
         except:
             if self._is_netezza_system():
@@ -2404,7 +2388,8 @@ class IdaDataBase(object):
             try:
                 self._con.cursor()
             except Exception as e:
-                raise IdaDataBaseError(e.value[-1])
+                # Smart Associates: args, not value (see rename).
+                raise IdaDataBaseError(e.args[-1] if e.args else str(e))
         elif self._con_type == "nzpy":
             try:
                 self._con.cursor().execute("select 1")
@@ -2425,6 +2410,27 @@ class IdaDataBase(object):
                     read_sql("SELECT TABLEID FROM SYSCAT.TABLES LIMIT 1", self._con)
             except Exception as e:
                 raise IdaDataBaseError("The connection is closed")
+
+    def _connect_odbc(self):
+        """
+        Open an ODBC connection with the autocommit setting given to
+        __init__ and UTF-8 text in both directions.
+        """
+        # Smart Associates: one place for __init__ and reconnect(). Upstream
+        # reconnected with neither the autocommit setting nor the UTF-8 setup.
+        try:
+            import pyodbc
+        except ImportError:
+            raise ImportError("An ODBC connection needs pyodbc, which is the "
+                              "'odbc' extra of this package: pip install "
+                              "'nzpyida[odbc]'. A connection with a dict uses "
+                              "smartwire-python and needs no ODBC driver.")
+        con = pyodbc.connect(self._connection_string,
+                             autocommit=self._autocommit_setting)
+        con.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8')
+        con.setdecoding(pyodbc.SQL_WCHAR, encoding='utf-8')
+        con.setencoding(encoding='utf-8')
+        return con
 
     def _retrieve_cache(self, cache):
         """
@@ -2466,3 +2472,40 @@ class IdaDataBase(object):
             return [x.upper() if self._upper_cased else x.lower() for x in text]
         else:
             return text
+
+
+# Smart Associates: the column type of a new table, from the pandas dtype.
+# Upstream compared dtypes by identity (`in [object, bool]`,
+# `== np.dtype('datetime64[ns]')`, a list of four integer types). pandas 3
+# gives text the dtype `str` and may give dates `datetime64[us]`, so both fell
+# through to DOUBLE and the upload failed ("Bad float8 input format"). The
+# pandas.api.types predicates hold for every pandas version and also cover
+# int16, unsigned, nullable and categorical columns. The mapping itself is
+# upstream's: 0/1 and True/False -> SMALLINT, dates and text -> VARCHAR(255),
+# integers -> INT or BIGINT, other numbers -> DOUBLE.
+def _column_datatype(series):
+    """
+    Return the Netezza column type for a pandas Series.
+    """
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        return "SMALLINT"
+    if pd.api.types.is_datetime64_any_dtype(dtype):
+        # TODO (upstream): dates as TIMESTAMP in the database
+        return "VARCHAR(255)"
+    if pd.api.types.is_integer_dtype(dtype):
+        if series.notna().any():
+            # Both ends: upstream checked only abs(max), so a large negative
+            # minimum chose INT and overflowed on insert. The margin of half
+            # the INT range is upstream's ("might get bigger" by append).
+            largest = max(abs(int(series.min())), abs(int(series.max())))
+        else:
+            largest = 0
+        return "INT" if largest < 2147483647/2 else "BIGINT"
+    if pd.api.types.is_numeric_dtype(dtype):
+        return "DOUBLE"
+    values = series.dropna().unique()
+    if len(values) and set(values).issubset([True, False, 0, 1]):
+        return "SMALLINT"
+    return "VARCHAR(255)"
+

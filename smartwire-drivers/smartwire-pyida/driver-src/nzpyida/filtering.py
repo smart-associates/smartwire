@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: a filter value becomes SQL
+# through nzpyida.utils.sql_literal, with each % doubled.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -13,6 +15,7 @@
 from copy import deepcopy
 from numbers import Number
 from nzpyida.exceptions import IdaDataBaseError
+import nzpyida.utils
 import six
 
 class FilterQuery(object):
@@ -109,10 +112,19 @@ class FilterQuery(object):
         # Sanity checks
         if isinstance(columns, six.string_types):
             columns = [columns]
-        if isinstance(value, six.string_types):
-            value = "'" + value + "'"
         if not ((isinstance(value,six.string_types)|isinstance(value,Number))):
             raise IdaDataBaseError("Value for Filterquery is expected to be a string or a number. Type %s"%str(type(value)))
+        # Smart Associates: the value becomes SQL in one place. Upstream wrote
+        # a string between quotes without doubling a quote inside it, so
+        # O'Brien broke the statement and a crafted value ran as SQL.
+        # A boolean stays the SQL keyword that upstream wrote (str(True)).
+        if isinstance(value, bool):
+            value = "TRUE" if value else "FALSE"
+        else:
+            value = nzpyida.utils.sql_literal(value)
+        # A % is doubled: get_state() in internals.py uses this text as a
+        # %-format, so '50%' raised an error and 'a%%b' became 'a%b'.
+        value = value.replace("%", "%%")
         dictmethod = {"lt": " < ", "le": " <= ",  "eq": " = ", "ne": " != ", "ge": " >= ", "gt": " > "}
         if method not in dictmethod.keys():
             raise IdaDataBaseError("The filtering method is not suppoted. Admissible values for method argument are %s"%list(dictmethod.keys()))

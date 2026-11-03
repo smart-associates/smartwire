@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: an index value of loc becomes
+# SQL through nzpyida.utils.sql_literal.
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -253,14 +255,17 @@ class InternalState(object):
                 query = ("SELECT " + self.get_columns() + " FROM %s")
                 self._cumulative = [query]
             else:
-                if isinstance(self.index, Number):
-                    indexstring = " = " + str(self.index)
-                elif isinstance(self.index, six.string_types):
-                    if "'" in self.index:
-                        self.index = self.index.replace("'", "\'")
-                    indexstring = " = '" + str(self.index) + "'"
+                # Smart Associates: each index value becomes SQL through
+                # nzpyida.utils.sql_literal. Upstream "escaped" a quote with
+                # replace("'", "\'"), which changes nothing ("\'" is "'"), and
+                # wrote a list as its Python repr, so ["O'Brien"] became the
+                # identifier "O'Brien" and any text in an index value ran as
+                # SQL. A % is doubled: get_state() uses this text as a %-format.
+                literal = nzpyida.utils.sql_literal
+                if isinstance(self.index, (Number, six.string_types)):
+                    indexstring = " = " + literal(self.index)
                 elif isinstance(self.index, list):
-                    indexstring = " in (" + str(self.index)[1:-1] + ")" #[1:-1] to strip the brackets
+                    indexstring = " in (" + ", ".join(literal(value) for value in self.index) + ")"
                 elif isinstance(self.index, slice):
                     start = self.index.start
                     if not start:
@@ -272,9 +277,10 @@ class InternalState(object):
                         # TODO: Improve this by using a modulo operation instead of listing
                         # This would prevent SQL overflow for big datasets
                         indexlist = list(range(start, stop)[start:stop:self.index.step])
-                        indexstring = " in (" + str(indexlist)[1:-1] + ")"
+                        indexstring = " in (" + ", ".join(literal(value) for value in indexlist) + ")"
                     else:
-                        indexstring = " BETWEEN " + str(start) + " AND " + str(stop)
+                        indexstring = " BETWEEN " + literal(start) + " AND " + literal(stop)
+                indexstring = indexstring.replace("%", "%%")
 
                 columns = self.get_columns()
                 #columns = self._idadf._get_columns()

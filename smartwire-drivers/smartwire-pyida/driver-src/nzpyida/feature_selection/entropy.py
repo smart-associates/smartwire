@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
+# Modified by Smart Associates Limited, 2026: target names and catalog names
+# are SQL literals (nzpyida.utils.quote_string).
 """
 Created on Mon Nov 23 09:05:39 2015
 
 @author: efouche
 """
 from nzpyida.internals import idadf_state
-from nzpyida.utils import timed
+from nzpyida.utils import timed, quote_string
 from collections import OrderedDict
 
 import pandas as pd
@@ -61,7 +63,8 @@ def entropy(idadf, target=None, mode="normal", execute=True, ignore_indexer=True
             query = "SELECT SUM(-a*LOG(a)) FROM(%s) AS T "%(subquery)
         
         if not execute:
-            query = query[:query.find("FROM")] + ",'%s'"%"\',\'".join(target) + query[query.find("FROM"):]
+            # Smart Associates: each target name is one SQL literal.
+            query = query[:query.find("FROM")] + "," + ", ".join(quote_string(t) for t in target) + query[query.find("FROM"):]
             return query
         return idadf.ida_scalar_query(query)
     else:
@@ -124,7 +127,8 @@ def entropy_stats(idadf, target=None, mode="normal", execute = True, ignore_inde
     >>> entropy_stats(idadf)
     """
     if target is not None:
-        subquery = "SELECT VALCOUNT as a FROM SYSCAT.COLDIST WHERE TABSCHEMA='%s' AND TABNAME = '%s' AND COLNAME='%s' AND TYPE='F' AND COLVALUE IS NOT NULL"%(idadf.schema, idadf.tablename, target)
+        subquery = "SELECT VALCOUNT as a FROM SYSCAT.COLDIST WHERE TABSCHEMA=%s AND TABNAME = %s AND COLNAME=%s AND TYPE='F' AND COLVALUE IS NOT NULL"%(
+            quote_string(idadf.schema), quote_string(idadf.tablename), quote_string(target))
         if mode == "normal":
             query = "SELECT(SUM(-a*LOG(a))/SUM(a)+LOG(SUM(a)))/LOG(2)FROM(%s)"%(subquery)
         elif mode == "raw":
