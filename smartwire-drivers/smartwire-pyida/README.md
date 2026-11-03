@@ -27,7 +27,7 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.9-py3-none-any.whl \
+pip install wheels/smartwire_python-1.17.6+smart.11-py3-none-any.whl \
             wheels/smartwire_pyida-1.2+smart.2-py3-none-any.whl
 ```
 

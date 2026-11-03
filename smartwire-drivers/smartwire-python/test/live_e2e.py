@@ -165,8 +165,29 @@ def step_exttab(host, conn, major):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def step_tls(host, conn, major):
+    """securityLevel 3 ("only secured") must connect over TLS, and close()
+    must close the TLS socket (#12: level 3 could never connect, and close()
+    left the TLS socket open)."""
+    import ssl
+    tls = smartwire.connect(user=USER, password=PASSWORD, host=host,
+                            port=PORT, database=DB, securityLevel=3,
+                            timeout=60)
+    sock = tls._usock
+    try:
+        assert isinstance(sock, ssl.SSLSocket), type(sock)
+        version = sock.version()
+        session_type = one(tls, "SELECT TYPE FROM _V_SESSION "
+                                "WHERE ID = CURRENT_SID")[0][0]
+    finally:
+        tls.close()
+    assert sock.fileno() == -1, "close() left the TLS socket open"
+    return "securityLevel 3: %s, session type=%s, closed" % (
+        version, session_type)
+
+
 STEPS = [("session_type", step_session_type), ("parameters", step_parameters),
-         ("abort", step_abort), ("exttab", step_exttab)]
+         ("abort", step_abort), ("exttab", step_exttab), ("tls", step_tls)]
 
 
 def run(host):

@@ -305,6 +305,7 @@ class Handshake():
         information = HSV2_SSL_NEGOTIATE
         currSecLevel = securityLevel
         ssl_context = None
+        secured = False
         while information != 0:
             if information == HSV2_SSL_NEGOTIATE:
                 # SecurityLevel meaning
@@ -330,6 +331,7 @@ class Handshake():
                     self._usock = ssl_context.wrap_socket(self._usock)
                     self._sock = core._ExactFile(
                         self._usock.makefile(mode="rwb"))
+                    secured = True
                     self.log.info("Secured Connect Success")
                 except ssl.SSLError:
                     self.log.warning("Problem establishing "
@@ -397,8 +399,11 @@ class Handshake():
                     # exists, so an on-path attacker can flip 'S' to 'N' and
                     # strip the encryption the caller demanded. Level 3 means
                     # "only secured session": accepting 'N' under it silently
-                    # voided that guarantee. Fail closed.
-                    if securityLevel >= 3:
+                    # voided that guarantee. Fail closed. After the TLS
+                    # upgrade, 'N' is the server's last answer and arrives
+                    # inside TLS: that is not a refusal (#12; before this,
+                    # level 3 could never connect, live test 2026-11-03).
+                    if securityLevel >= 3 and not secured:
                         raise core.InterfaceError(
                             "server (or an on-path attacker) refused TLS "
                             "('N') but securityLevel=3 requires a secured "

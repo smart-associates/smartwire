@@ -199,6 +199,66 @@ def test_every_socket_file_is_wrapped():
     print("ok   both makefile() sites are wrapped in _ExactFile")
 
 
+def test_timeout_zero_is_refused_before_any_socket():
+    """timeout=0 makes the socket non-blocking, which the buffered socket
+    file cannot read from (#12). The driver refuses it at once."""
+    import smartwire
+
+    for bad in (0, 0.0, -1, float("nan")):
+        with mock.patch.object(core.socket, "socket",
+                               side_effect=AssertionError("socket made")):
+            try:
+                smartwire.connect(user="u", host="127.0.0.1", port=1,
+                                  database="d", password="p", timeout=bad)
+            except core.ProgrammingError as exc:
+                assert "timeout" in str(exc), exc
+            else:
+                raise AssertionError("timeout=%r was accepted" % (bad,))
+    print("ok   timeout=0 or less is refused before a socket is made")
+
+
+class _AfterHandshake(Exception):
+    pass
+
+
+def test_connection_keeps_the_socket_of_the_tls_upgrade():
+    """After a TLS upgrade the handshake holds a new socket and socket file.
+    The connection must keep both, or close() leaves the TLS ones open (#12)."""
+    import smartwire
+
+    tls_sock = mock.MagicMock(name="tls socket")
+    tls_file = mock.MagicMock(name="tls file")
+
+    class Upgraded:
+        def __init__(self, _usock, _sock, *args, **kwargs):
+            self._usock = _usock
+
+        def startup(self, *args):
+            self._usock = tls_sock
+            return tls_file
+
+    def stop(conn):
+        raise _AfterHandshake(conn)
+
+    plain = mock.MagicMock(name="plain socket")
+    with mock.patch.object(core.socket, "socket", return_value=plain), \
+            mock.patch.object(core.handshake, "Handshake", Upgraded), \
+            mock.patch.object(core.Connection, "cursor", stop):
+        try:
+            smartwire.connect(user="u", host="127.0.0.1", port=5480,
+                              database="d", password="p", timeout=10)
+        except _AfterHandshake as stopped:
+            conn = stopped.args[0]
+        else:
+            raise AssertionError("the handshake did not run")
+    assert conn._usock is tls_sock, conn._usock
+    assert conn._sock is tls_file, conn._sock
+    conn.close()
+    tls_file.close.assert_called_once_with()
+    tls_sock.close.assert_called_once_with()
+    print("ok   the connection keeps and closes the TLS socket and file")
+
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

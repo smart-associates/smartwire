@@ -10,12 +10,12 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.9`
+## Canonical version: `1.17.6+smart.11`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.9-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.11-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -36,6 +36,8 @@ newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## The problem it fixes (verified live, July 2026)
 
+> **Default since `smart.9`: the driver announces client type ODBC (2).** It then sends `odbc` for the `REMOTESOURCE` values `python`, `odbc` and `jdbc` in an external table statement, with no version probe (unless `REMOTESOURCE_AUTOADAPT = False`: then write `odbc` yourself). NPS 7.2 and 11.2 both accept `odbc` from an ODBC session. The table and the rule in this section and in "What the patch does" apply only to a session that announces PYTHON (`NZPY_CLIENT_TYPE=python`). `REMOTESOURCE` with no quotes follows the same rule.
+
 The valid literals for the external-table `REMOTESOURCE` option are
 **compiled into the NPS backend** (`et::ETOptions::setRemoteSource` in
 `/nz/kit/sbin/postgres`) — NOT configurable via any system table or view
@@ -52,8 +54,6 @@ never the problem — the backend-driven unload/load protocol is identical.
 
 ## What the patch does
 
-> As of `smart.9` the driver announces client type ODBC (2) and sends `odbc` for the `REMOTESOURCE` values `python`, `odbc` and `jdbc` in an external table statement, with no version probe (unless `REMOTESOURCE_AUTOADAPT = False`: then write `odbc` yourself). The rule below applies only with `NZPY_CLIENT_TYPE=python`. `REMOTESOURCE` with no quotes follows the same rule.
-
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:
 - NPS major ≥ 11 → `'python'`
@@ -61,8 +61,9 @@ connected server accepts from a python client:
 
 Server major version is probed once per connection
 (`SELECT system_software_version FROM _v_system_info`), lazily — only when
-an external-table statement is seen — and cached. Probe failure leaves the
-SQL untouched (stock behaviour, real error surfaces).
+an external-table statement is seen — and a good answer is cached. Probe
+failure leaves the SQL untouched (stock behaviour, real error surfaces), and
+is not cached: the next statement probes again (`smart.11`).
 
 **Write `REMOTESOURCE 'python'` in application code and it works on every
 NPS generation.** Opt out: `smartwire.core.REMOTESOURCE_AUTOADAPT = False`.

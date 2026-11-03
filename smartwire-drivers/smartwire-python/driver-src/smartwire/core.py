@@ -750,10 +750,10 @@ def int_in(data, offset, length):
 #
 # No single literal works on both generations, so Cursor.execute rewrites
 # REMOTESOURCE 'python'/'odbc'/'jdbc' to whichever value the connected
-# server accepts from a python client. The data-channel wire protocol is
-# identical either way — the backend-driven 'u'/'U'/'l' message handlers
-# below don't depend on the literal. Set REMOTESOURCE_AUTOADAPT = False to
-# get stock smartwire behaviour.
+# server accepts from the client type of the session. The data-channel
+# wire protocol is identical either way — the backend-driven 'u'/'U'/'l'
+# message handlers below don't depend on the literal. Set
+# REMOTESOURCE_AUTOADAPT = False to get stock smartwire behaviour.
 #
 # The python/odbc split above applies only while the driver announces PYTHON
 # (NZPY_CLIENT_TYPE=python). By default it announces ODBC (issue #10,
@@ -890,8 +890,8 @@ class Cursor():
             self.clear()
 
             # External-table portability: adapt the REMOTESOURCE literal to
-            # what this server generation accepts from a python client (see
-            # REMOTESOURCE_AUTOADAPT comment above for the why).
+            # what this server generation accepts from the announced client
+            # type (see the REMOTESOURCE_AUTOADAPT comment above for the why).
             if (REMOTESOURCE_AUTOADAPT and isinstance(operation, str)
                     and _EXTERNAL_RE.search(operation)
                     and _REMOTESOURCE_RE.search(operation)):
@@ -914,7 +914,8 @@ class Cursor():
         """Probe the server's major NPS release once per connection and
         cache it there. Returns 0 when the probe fails, which callers treat
         as "unknown — leave the SQL untouched" so a broken probe degrades to
-        stock smartwire behaviour instead of masking the real error."""
+        stock smartwire behaviour instead of masking the real error.
+        A failed probe is not cached: the next call probes again (#12)."""
         cached = getattr(self._c, '_nps_major_version', None)
         if cached is not None:
             return cached
@@ -934,15 +935,16 @@ class Cursor():
             self._c.log.warning(
                 "REMOTESOURCE auto-adapt: NPS version probe failed (%s); "
                 "external-table SQL left untouched", exc)
+            return major
         self._c._nps_major_version = major
         return major
 
     def _adapt_remotesource(self, operation):
         """Rewrite REMOTESOURCE 'python'/'odbc'/'jdbc' to the literal the
-        connected server accepts from a python client: 'python' on NPS 11+
-        (which enforces option == session client type), 'odbc' on older
-        releases (which don't know 'python' but serve unknown client types
-        under the odbc literal).
+        connected server accepts from the announced client type: 'python'
+        on NPS 11+ (which enforces option == session client type), 'odbc'
+        on older releases (which don't know 'python' but serve unknown
+        client types under the odbc literal).
 
         The driver announces ODBC by default (issue #10). 'odbc' is then
         the only value that both generations accept: NPS 7 and NPS 11
@@ -1283,6 +1285,9 @@ class Connection():
             pass
 
     def __del__(self):
+        # __init__ can raise before the socket exists: nothing to close.
+        if getattr(self, "_usock", None) is None:
+            return
         try:
             self.close()
         except ConnectionClosedError:
@@ -1371,6 +1376,13 @@ class Connection():
         self._caches = {}
         self.commandNumber = -1
         self.status = None
+
+        # timeout=0 makes the socket non-blocking, and the buffered socket
+        # file cannot read from a non-blocking socket (#12).
+        if timeout is not None and not timeout > 0:  # also refuses NaN
+            raise ProgrammingError(
+                "timeout must be None or a positive number of seconds, "
+                "not %r" % (timeout,))
 
         try:
             if unix_sock is None and host is not None:
@@ -1700,6 +1712,11 @@ class Connection():
                               user, password, pgOptions)
 
         if response is not False:
+            # After a TLS upgrade the handshake holds a new socket and a new
+            # socket file. Keep both, so that close() closes the TLS ones
+            # (#12).
+            self._usock = hs._usock
+            self._sock = response
             self._flush = response.flush
             self._read = response.read
             self._write = response.write
@@ -2014,14 +2031,21 @@ class Connection():
 
         if statement.find('select') == 0 or statement.find('SELECT') == 0:
             # The "<query> ANALYZE" round-trip is a prepare/describe that
-            # NPS < 11 refuses from a python client ("ANALYZE is supported
-            # only with ODBC, JDBC, OLE-DB Prepared Statements") — the same
-            # compiled client-type gating as REMOTESOURCE. It is safe to
-            # skip there: the interpolated query above is what actually
+            # NPS < 11 refuses from a session that announces PYTHON
+            # ("ANALYZE is supported only with ODBC, JDBC, OLE-DB Prepared
+            # Statements"). NPS 7.2 and 11.2 accept it from a session that
+            # announces ODBC, the default (live test, 2026-11-03), so that
+            # session needs no version probe. A PYTHON session skips it on
+            # NPS < 11: the interpolated query above is what actually
             # executes and it returns its own row description. Unknown
             # version (probe failed → 0) keeps stock behaviour.
-            major = cursor._nps_major_version()
-            if major == 0 or major >= 11:
+            announced = getattr(self, "_announced_client_type",
+                                handshake.ANNOUNCED_CLIENT_TYPE)
+            if announced == handshake.NPSCLIENT_TYPE_ODBC:
+                major = 'any'
+            else:
+                major = cursor._nps_major_version()
+            if major == 'any' or major == 0 or major >= 11:
                 statement = statement + " ANALYZE"
                 self.execute(cursor, statement, None)
 

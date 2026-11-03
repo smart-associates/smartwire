@@ -37,7 +37,7 @@ which are NOT all the same licence:
   1. smartwire-drivers/smartwire-python/
      Derived from IBM/nzpy 1.17.6 (upstream commit 76434bb).
      Licence: Apache License 2.0.
-     Distributed as the wheel `smartwire_python-1.17.6+smart.9`.
+     Distributed as the wheel `smartwire_python-1.17.6+smart.11`.
 
   2. smartwire-drivers/smartwire-sqlalchemy/
      Derived from IBM/nzalchemy master commit a844fbe (sqlalchemy-netezza,
