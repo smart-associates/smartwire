@@ -9,6 +9,8 @@ import enum
 import getpass
 import logging
 import logging.handlers
+import math
+import numbers
 import platform
 import re
 import socket
@@ -2015,10 +2017,24 @@ class Connection():
             # member or a list that held end-user text became SQL syntax
             # with no quotes ("0 OR 1=1 --"). bool is tested first because
             # it is a subclass of int.
-            if isinstance(arg, bool):
+            if isinstance(arg, bool) or (type(arg).__module__ == 'numpy'
+                                          and type(arg).__name__ in ('bool', 'bool_', 'bool8')):
                 return 'true' if arg else 'false'
-            if isinstance(arg, (int, float, Decimal)):
-                return str(arg)
+            # numbers.Integral / numbers.Real also accept numpy and pandas
+            # scalars (np.int64, np.float32). A number renders with a
+            # leading space (#46): '100-?' with -1 gives '100- -1', never
+            # the '--' line comment. NaN and infinity have no SQL literal.
+            if isinstance(arg, Decimal):
+                if not arg.is_finite():
+                    raise InterfaceError("parameter %r is not a finite number" % arg)
+                return ' ' + str(arg)
+            if isinstance(arg, numbers.Integral):
+                return ' ' + str(int(arg))
+            if isinstance(arg, numbers.Real):
+                f = float(arg)
+                if not math.isfinite(f):
+                    raise InterfaceError("parameter %r is not a finite number" % arg)
+                return ' ' + repr(f)
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
                 "Decimal, bool, bytes, a date or time type, dict or None"
@@ -2800,9 +2816,14 @@ class Connection():
                 load_from = None
         if load_from is None:
             # Refused (#37). The version exchange is done and the server
-            # waits for data blocks: send DONE and send no file bytes.
-            # execute raises the refusal after ReadyForQuery.
-            self._write(bytearray(i_pack(EXTAB_SOCK_DONE)))
+            # waits for data blocks. Send ERROR, never DONE: DONE reads as
+            # an empty file, and in autocommit the server would commit a
+            # 0-row load. execute raises the refusal after ReadyForQuery.
+            msg = (self._extab_refused or "external-table path refused").encode("utf-8", "replace")[:32767]
+            obj = filename.encode("utf-8", "replace")[:32767]
+            self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
+                                  h_pack(len(msg)) + msg +
+                                  h_pack(len(obj)) + obj))
             self._flush()
             return
         filename = load_from

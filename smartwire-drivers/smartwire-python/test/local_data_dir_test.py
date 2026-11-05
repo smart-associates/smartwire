@@ -94,8 +94,11 @@ def test_load_outside_root_sends_no_bytes(tmp):
         exc = _run(conn)
         assert exc is not None and "outside" in str(exc), exc
         assert SECRET not in written, written
-        # Client version, then DONE: the protocol stays in sync.
-        assert written.endswith(i32(1) + i32(core.EXTAB_SOCK_DONE)), written
+        # Client version, then ERROR, never DONE: DONE reads as an empty
+        # file and would commit a 0-row load. The protocol stays in sync.
+        tail = written[written.rindex(i32(1)) + 4:]
+        assert tail.startswith(i32(core.EXTAB_SOCK_ERROR)), written
+        assert not tail.startswith(i32(core.EXTAB_SOCK_DONE)), written
         assert stream.read() == b"", "the driver did not read to 'Z'"
     print("ok   'l' outside root: refused, no file bytes, in sync")
 
