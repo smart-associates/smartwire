@@ -38,6 +38,11 @@ internal static class Contain51
 
     /// <summary>Client bytes after the 'P' query and the version int32.</summary>
     private static bool SentError(byte[] w) => Contains(w, BE(2)) && !Contains(w, Encoding.UTF8.GetBytes("SECRET"));
+    // The server gets the fixed refusal text only, never the reason or the root.
+    private static bool SentFixedRefusal(byte[] w) => SentError(w)
+        && Contains(w, Encoding.UTF8.GetBytes(SmartAssociates.SmartWire.Protocol.WireProtocol.RefusalText))
+        && !Contains(w, Encoding.UTF8.GetBytes("symbolic link")) && !Contains(w, Encoding.UTF8.GetBytes("hard links"))
+        && !Contains(w, Encoding.UTF8.GetBytes("LocalDataDir"));
     private static bool Contains(byte[] h, byte[] n)
     {
         for (int i = 0; i + n.Length <= h.Length; i++)
@@ -76,8 +81,15 @@ internal static class Contain51
             T.Check(m.Contains("#51") && m.Contains("symbolic link") && File.ReadAllText(secret) == "SECRET",
                 $"#51 unload through final-component symlink refused, outside file untouched, got: {m}");
             (m, w) = Q(Load(sym), dir);
-            T.Check(m.Contains("external table load failed") && m.Contains("#51") && SentError(w),
-                $"#51 load through final-component symlink: ERROR frame, no data, got: {m}");
+            T.Check(m.Contains("external table load refused") && m.Contains("#51") && SentFixedRefusal(w),
+                $"#51 load through final-component symlink: fixed ERROR frame, no data, got: {m}");
+
+            // 2b. a path outside the root (the older #5 refusal): ERROR, never
+            // DONE, with the fixed text only.
+            (m, w) = Q(Load(secret), dir);
+            T.Check(m.Contains("external table load refused") && SentFixedRefusal(w)
+                    && !Contains(w, Encoding.UTF8.GetBytes(dir)) || false,
+                $"outside-root load: fixed ERROR frame, not DONE, got: {m}");
 
             // 3. hard link inside to a file outside
             string hard = Path.Combine(dir, "hard.dat");
@@ -88,8 +100,8 @@ internal static class Contain51
                 T.Check(m.Contains("#51") && m.Contains("hard link") && File.ReadAllText(secret) == "SECRET",
                     $"#51 unload through hard link refused, outside file untouched, got: {m}");
                 (m, w) = Q(Load(hard), dir);
-                T.Check(m.Contains("external table load failed") && m.Contains("hard link") && SentError(w),
-                    $"#51 load through hard link: ERROR frame, no data, got: {m}");
+                T.Check(m.Contains("external table load refused") && m.Contains("hard link") && SentFixedRefusal(w),
+                    $"#51 load through hard link: fixed ERROR frame, no data, got: {m}");
             }
             else Console.WriteLine("Contain51: hard links not available here; skipped");
 

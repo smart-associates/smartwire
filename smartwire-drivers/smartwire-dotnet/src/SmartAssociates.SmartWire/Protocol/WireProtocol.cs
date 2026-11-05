@@ -930,9 +930,21 @@ public sealed class WireProtocol : IDisposable
     /// 0x8000 on the asm-generic ABI (arm64); the other flags are shared.</summary>
     private static int LinuxFlags(bool write)
     {
+        // O_NOFOLLOW differs per Linux architecture. Map the known ones and
+        // fail closed on any other: a wrong value would silently follow links.
         var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
-        int noFollow = arch is System.Runtime.InteropServices.Architecture.X64
-                           or System.Runtime.InteropServices.Architecture.X86 ? 0x20000 : 0x8000;
+        int noFollow = arch switch
+        {
+            System.Runtime.InteropServices.Architecture.X64
+                or System.Runtime.InteropServices.Architecture.X86
+                or System.Runtime.InteropServices.Architecture.S390x
+                or System.Runtime.InteropServices.Architecture.LoongArch64 => 0x20000,
+            System.Runtime.InteropServices.Architecture.Arm
+                or System.Runtime.InteropServices.Architecture.Arm64
+                or System.Runtime.InteropServices.Architecture.Ppc64le => 0x8000,
+            _ => throw new SmartWireException(
+                $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
+        };
         const int O_WRONLY = 0x1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000;
         return (write ? O_WRONLY | O_CREAT | O_APPEND : 0) | O_CLOEXEC | noFollow;
     }
@@ -963,6 +975,8 @@ public sealed class WireProtocol : IDisposable
             return fs;
         }
 
+        bool existedBefore = File.Exists(path) || IsLink(path);
+        string real = "";
         int fd = SysOpen(path, LinuxFlags(write), Convert.ToInt32("666", 8));
         if (fd < 0)
         {
@@ -987,13 +1001,24 @@ public sealed class WireProtocol : IDisposable
                 refused = "the opened file is neither a regular file nor a FIFO";
             else if (regular && nlink != 1)
                 refused = $"the opened file has {nlink} hard links (a hard link may point outside LocalDataDir)";
-            else if (!write)
+            else
             {
-                string real = new FileInfo($"/proc/self/fd/{fd}").LinkTarget ?? "";
+                // The real path of the OPENED descriptor, for loads and writes
+                // alike: a parent directory swapped after the name check shows up
+                // here (#51).
+                real = new FileInfo($"/proc/self/fd/{fd}").LinkTarget ?? "";
                 if (real != _extRoot && !real.StartsWith(_extRoot + "/", StringComparison.Ordinal))
                     refused = $"the opened file resolves to \"{real}\", outside LocalDataDir \"{_extRoot}\"";
             }
-            if (refused is not null) { handle.Dispose(); return null; }
+            if (refused is not null)
+            {
+                handle.Dispose();
+                // A write open may have just created the file outside the root:
+                // remove it only if this open created it (it is still empty).
+                if (write && regular && !existedBefore && real.Length > 0)
+                    try { if (new FileInfo(real).Length == 0) File.Delete(real); } catch (Exception) { }
+                return null;
+            }
             var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
             if (write && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
             return stream;
@@ -1116,11 +1141,9 @@ public sealed class WireProtocol : IDisposable
         string? loadFrom = CheckedExtTabPath(path);
         if (loadFrom is null)
         {
-            // The version exchange has happened and the server is waiting for data
-            // blocks, so send an immediate DONE instead of abandoning the
-            // conversation; an early return would desync the connection.
-            _s.Write(I32(EXTAB_SOCK_DONE));
-            _s.Flush();
+            // Refused by LocalDataDir. Send ERROR, never DONE: DONE reads as an
+            // empty file and an autocommit load would commit 0 rows (#51).
+            ExtLoadRefused(path, _extRefused ?? "external-table path refused by LocalDataDir");
             return;
         }
         // A file that cannot be opened or read (#29) is answered with
@@ -1134,8 +1157,13 @@ public sealed class WireProtocol : IDisposable
             {
                 // #51: a link or an escaping real path is answered with
                 // EXTAB_SOCK_ERROR, never DONE, like an unreadable file.
-                file = OpenContained(loadFrom, write: false, out var why)
-                    ?? throw new IOException($"refused by the LocalDataDir check (#51): {why}");
+                var opened = OpenContained(loadFrom, write: false, out var why);
+                if (opened is null)
+                {
+                    ExtLoadRefused(path, $"refused by the LocalDataDir check (#51): {why}");
+                    return;
+                }
+                file = opened;
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -1176,6 +1204,23 @@ public sealed class WireProtocol : IDisposable
         _s.Flush();
     }
 
+    /// <summary>(#51) A load refused by LocalDataDir. The server gets the
+    /// EXTAB_SOCK_ERROR frame with a fixed text and its own file name only: the
+    /// detailed reason (resolved path, the root) would let a hostile server probe
+    /// the client file system. The caller gets the detail. Always throws.</summary>
+    private void ExtLoadRefused(string path, string localReason)
+    {
+        _extRefused = null;
+        try { ExtLoadFailed(path, new IOException(RefusalText)); }
+        catch (SmartWireException)
+        {
+            throw new SmartWireException(
+                $"external table load refused: {localReason}; the server ended the session, the connection is closed");
+        }
+    }
+
+    internal const string RefusalText = "external table path refused by client policy";
+
     /// <summary>(#29) The client file cannot be opened or read. Send
     /// EXTAB_SOCK_ERROR: int32 status, then the message and the object (the file
     /// name), each as int16 length + bytes (capped at 32767). The server answers
@@ -1186,7 +1231,7 @@ public sealed class WireProtocol : IDisposable
     {
         // .NET's own text for a missing file ("Could not find file ...") has no
         // OS error text, so lead with the POSIX wording the other drivers send.
-        string why = cause switch
+        string why = cause.Message == RefusalText ? RefusalText : cause switch
         {
             FileNotFoundException or DirectoryNotFoundException => $"No such file or directory ({cause.Message})",
             UnauthorizedAccessException => $"Permission denied ({cause.Message})",
