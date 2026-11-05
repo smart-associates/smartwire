@@ -779,12 +779,33 @@ module SmartWire
     #      has count 2 or more), anything else (device, socket) is refused;
     #   3. for a load, realpath of the opened name must still be inside the
     #      root (a rename between the check and the open).
+    # The no-follow open flag, or 0 where the platform has none. Its own
+    # method so a test can force the fallback.
+    def ext_nofollow_flag
+      File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0
+    end
+
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
         return File.open(path, write ? 'ab' : 'rb')
       end
 
-      nofollow = File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0
+      nofollow = ext_nofollow_flag
+      # No no-follow open flag on this platform: never open blindly. lstat the
+      # final component and refuse a symlink; after the open, the opened handle
+      # must be the same file (dev + ino) as the name (checked below).
+      pre = nil
+      if nofollow.zero?
+        pre = begin
+          File.lstat(path)
+        rescue Errno::ENOENT
+          nil
+        end
+        if pre&.symlink?
+          raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
+                                'and local_data_dir forbids following links'
+        end
+      end
       flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
       f = begin
         File.open(path, flags | nofollow, 0o666)
@@ -794,6 +815,14 @@ module SmartWire
       end
       begin
         st = f.stat
+        if nofollow.zero?
+          post = File.lstat(path)
+          if post.symlink? || post.dev != st.dev || post.ino != st.ino ||
+             (pre && (pre.dev != st.dev || pre.ino != st.ino))
+            raise ExtPathRefused, "external-table path refused: #{path.inspect} changed " \
+                                  'between the check and the open (symbolic link or swapped file)'
+          end
+        end
         unless st.pipe? || (st.file? && st.nlink == 1)
           raise ExtPathRefused,
                 "external-table path refused: #{path.inspect} is not a FIFO or a regular " \

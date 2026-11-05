@@ -164,6 +164,33 @@ Dir.mktmpdir('sw51') do |base|
   puts 'ok #51 unset local_data_dir: unchanged'
 end
 
+# ---- no no-follow flag on the platform: the lstat/fstat fallback must refuse --
+SmartWire::Client.class_eval do
+  alias_method :orig_nofollow, :ext_nofollow_flag
+  define_method(:ext_nofollow_flag) { 0 }
+end
+Dir.mktmpdir('sw51fb') do |base|
+  root = File.join(base, 'root')
+  FileUtils.mkdir_p([root, File.join(base, 'outside')])
+  root = File.realpath(root)
+  secret = File.join(base, 'outside', 's.txt')
+  File.write(secret, 'SECRET')
+  link = File.join(root, 'l.dat')
+  File.symlink(secret, link)
+  err, seen = load(root, link)
+  check(err.is_a?(SmartWire::Error) && seen[:status] == 2 && seen[:data].empty?,
+        "fallback: load through a symlink must be refused, got #{err.inspect} #{seen.inspect}")
+  err, = unload(root, link)
+  check(err.is_a?(SmartWire::Error) && err.message.include?('symbolic link') && File.read(secret) == 'SECRET',
+        "fallback: unload through a symlink must be refused, got #{err.inspect}")
+  File.write(File.join(root, 'ok.dat'), 'HELLO')
+  err, seen = load(root, File.join(root, 'ok.dat'))
+  check(err.nil? && seen[:data] == 'HELLO', "fallback: a plain file must still load, got #{err.inspect}")
+  err, = unload(root, File.join(root, 'new.dat'))
+  check(err.nil? && File.read(File.join(root, 'new.dat')) == 'PAYLOAD', "fallback: a new file must still unload, got #{err.inspect}")
+  puts 'ok #51 fallback without O_NOFOLLOW refuses a symlink'
+end
+
 if $failures > 0
   warn "#{$failures} check(s) failed"
   exit 1
