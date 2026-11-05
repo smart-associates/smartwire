@@ -86,6 +86,8 @@ module SmartWire
     EXTAB_SOCK_DATA  = 1
     EXTAB_SOCK_ERROR = 2
     EXTAB_SOCK_DONE  = 3
+    # The only text a refused load puts on the wire (#51): no path, no root, no errno.
+    EXT_POLICY_MSG = 'external table path refused by client policy'
 
     # dbos field type codes (the DBOS engine enum, not PG OIDs)
     SW_DOUBLE = 2; SW_INT = 3; SW_FLOAT = 4; SW_DATE = 6; SW_NUMERIC = 7
@@ -912,12 +914,13 @@ module SmartWire
       end
       load_from = checked_ext_path(name)
       if load_from.nil?
-        # The version exchange has happened and the server is waiting for data
-        # blocks, so send an immediate DONE rather than abandoning the
-        # conversation; an early return would desync the connection.
-        @s.write([EXTAB_SOCK_DONE].pack('N'))
-        @s.flush
-        return
+        # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
+        # DONE (DONE reads as an empty file) and never the detail (the resolved
+        # path, the root or errno text would let a server probe the client's
+        # file system). The detail stays in the local error.
+        detail = @ext_refused
+        @ext_refused = nil
+        ext_load_failed(name, Error.new(detail), EXT_POLICY_MSG)
       end
       # A file that cannot be opened or read (#29) is answered with
       # EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
@@ -925,7 +928,9 @@ module SmartWire
       # Socket errors are NOT file errors: only the file calls are rescued.
       f = begin
         open_ext_file(load_from, false, true)
-      rescue SystemCallError, IOError, ExtPathRefused => e
+      rescue ExtPathRefused => e
+        ext_load_failed(name, e, EXT_POLICY_MSG)
+      rescue SystemCallError, IOError => e
         ext_load_failed(name, e)
       end
       begin
@@ -953,8 +958,8 @@ module SmartWire
     # and ends the session, so read to the end of the stream, close the
     # connection (every later call fails at once with "connection is closed")
     # and raise the file error. Always raises.
-    def ext_load_failed(name, cause)
-      msg = cause.message.b[0, 32_767]
+    def ext_load_failed(name, cause, wire_msg = nil)
+      msg = (wire_msg || cause.message).b[0, 32_767]
       obj = name.b[0, 32_767]
       @s.write([EXTAB_SOCK_ERROR].pack('N') + [msg.bytesize].pack('n') + msg +
                [obj.bytesize].pack('n') + obj)
