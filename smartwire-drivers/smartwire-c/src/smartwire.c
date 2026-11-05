@@ -547,24 +547,71 @@ static int dbos_parse(nz_dbos *d, const unsigned char *b, int32_t len)
     return 0;
 }
 
-static size_t dbos_field_pos(const nz_dbos *d, const unsigned char *rec, int i)
+/* (#36) True when [pos, pos+k) lies inside a record of rlen bytes. Written
+ * without pos + k so a wire-supplied offset near SIZE_MAX cannot wrap. */
+static int rec_has(size_t rlen, size_t pos, size_t k)
 {
-    if (d->ffixed[i]) return (size_t)d->foffset[i];
-    size_t p = (size_t)d->fixed_fields_size;
-    for (int32_t v = 0; v < d->foffset[i]; v++) {  /* offset = varying INDEX */
-        uint16_t len = le16(rec + p);
-        p += (len % 2 == 0) ? len : len + 1u;      /* records pad to even */
-    }
-    return p;
+    return pos <= rlen && k <= rlen - pos;
 }
 
-/* Decode one field into buf; returns 0, or -1 only on OOM. */
-static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
-                             int i, nz_buf *b)
+/* Byte offset of field i inside the record, or -1 when an offset or a
+ * varying length from the wire points outside the rlen bytes received. */
+static long dbos_field_pos(const nz_dbos *d, const unsigned char *rec,
+                           size_t rlen, int i)
 {
-    size_t pos = dbos_field_pos(d, rec, i);
+    if (d->ffixed[i]) {
+        if (d->foffset[i] < 0 || (size_t)d->foffset[i] > rlen) return -1;
+        return (long)d->foffset[i];
+    }
+    if (d->fixed_fields_size < 0 || d->foffset[i] < 0) return -1;
+    size_t p = (size_t)d->fixed_fields_size;
+    for (int32_t v = 0; v < d->foffset[i]; v++) {  /* offset = varying INDEX */
+        if (!rec_has(rlen, p, 2)) return -1;
+        uint16_t len = le16(rec + p);
+        /* The length counts its own two bytes, so a value below 2 is corrupt;
+         * accepting 0 would also let this loop spin without advancing. */
+        if (len < 2) return -1;
+        p += (len % 2 == 0) ? len : len + 1u;      /* records pad to even */
+    }
+    if (p > rlen) return -1;
+    return (long)p;
+}
+
+/* Decode one field into buf; returns 0, -1 on OOM, or DBOS_RANGE when the
+ * field does not fit inside the rlen bytes of the record (#36). */
+#define DBOS_RANGE (-2)
+static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
+                             size_t rlen, int i, nz_buf *b)
+{
+    long fpos = dbos_field_pos(d, rec, rlen, i);
+    if (fpos < 0) return DBOS_RANGE;
+    size_t pos = (size_t)fpos;
     int flen = d->fsize[i];
     char t[128];
+    /* Every type reads either a fixed width at pos or a u16-prefixed varying
+     * value at pos; check that width BEFORE the switch reads a single byte. */
+    size_t need;
+    switch (d->ftype[i]) {
+    case T_INT1: case T_BOOL: need = 1; break;
+    case T_INT2: need = 2; break;
+    case T_INT: case T_FLOAT: case T_DATE: need = 4; break;
+    case T_INT8: case T_DOUBLE: case T_TIME: case T_TIMESTAMP: need = 8; break;
+    case T_INTERVAL: case T_TIMETZ: need = 12; break;
+    case T_CHAR:
+        if (flen < 0) return DBOS_RANGE;
+        need = (size_t)flen; break;
+    case T_NUMERIC: {
+        int prec = (flen >> 8) & 0x7F;
+        need = (size_t)(prec <= 9 ? 1 : prec <= 18 ? 2 : 4) * 4; break;
+    }
+    default: {                                   /* every u16-prefixed type */
+        if (!rec_has(rlen, pos, 2)) return DBOS_RANGE;
+        uint16_t raw = le16(rec + pos);
+        need = 2 + (raw >= 2 ? (size_t)raw - 2 : 0);
+        break;
+    }
+    }
+    if (!rec_has(rlen, pos, need)) return DBOS_RANGE;
     switch (d->ftype[i]) {
     case T_INT1: snprintf(t, sizeof t, "%d", (int)(int8_t)rec[pos]); return buf_puts(b, t);
     case T_INT2: snprintf(t, sizeof t, "%d", (int)(int16_t)le16(rec + pos)); return buf_puts(b, t);
@@ -1128,18 +1175,50 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
-            const unsigned char *p = body;
-            int n = (p[0] << 8) | p[1];
-            p += 2;
-            res->ncols = n;
-            res->names = calloc((size_t)n, sizeof(char *));
-            res->oids = calloc((size_t)n, sizeof(int32_t));
+            /* (#36) Every count, name and fixed field comes from the wire and
+             * is checked against the body length before it is read. Rows that
+             * already exist were allocated for the current ncols, and
+             * smartwire_result_free walks ncols per row, so the column count
+             * must not change once a row exists. */
+            if (res->nrows) {
+                free(body);
+                nz_set_err(c, "protocol error: row descriptor 'T' after %d row(s)",
+                           res->nrows);
+                goto fail;
+            }
+            if (len < 2) {
+                free(body);
+                nz_set_err(c, "protocol error: row descriptor 'T' of %d bytes", len);
+                goto fail;
+            }
+            int n = (body[0] << 8) | body[1];
+            for (int k = 0; k < res->ncols; k++) free(res->names[k]);
+            free(res->names); free(res->oids);
+            res->names = NULL; res->oids = NULL; res->ncols = 0;
+            if (n) {
+                res->names = calloc((size_t)n, sizeof(char *));
+                res->oids = calloc((size_t)n, sizeof(int32_t));
+                if (!res->names || !res->oids) {
+                    free(body); nz_set_err(c, "out of memory"); goto fail;
+                }
+            }
+            res->ncols = n;                   /* names[] is NULL-filled: free-safe */
+            size_t off = 2, blen = (size_t)len;
             for (int i = 0; i < n; i++) {
-                size_t nl = strlen((const char *)p);
-                res->names[i] = strdup((const char *)p);
-                p += nl + 1;
-                res->oids[i] = be32(p);
-                p += 4 + 2 + 4 + 1;                     /* oid, typlen, atttypmod, fmt */
+                const unsigned char *nul = memchr(body + off, 0, blen - off);
+                /* oid, typlen, atttypmod, fmt = 4 + 2 + 4 + 1 bytes after the name */
+                if (!nul || blen - ((size_t)(nul - body) + 1) < 11) {
+                    free(body);
+                    nz_set_err(c, "protocol error: row descriptor 'T' declares %d "
+                                  "columns but its %d-byte body ends at column %d",
+                               n, len, i + 1);
+                    goto fail;
+                }
+                res->names[i] = strdup((const char *)body + off);
+                if (!res->names[i]) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+                off = (size_t)(nul - body) + 1;
+                res->oids[i] = be32(body + off);
+                off += 4 + 2 + 4 + 1;
             }
             free(body);
         } else if (r == 'D') {                          /* PG-style row */
@@ -1147,34 +1226,47 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             int n = res->ncols;
+            size_t blen = (size_t)len, bml = ((size_t)n + 7) / 8;
+            /* (#36) the null bitmap must fit before any bit of it is read */
+            if (blen < bml) {
+                free(body);
+                nz_set_err(c, "protocol error: data row 'D' of %d bytes cannot hold "
+                              "the null bitmap for %d columns", len, n);
+                goto fail;
+            }
             const unsigned char *bm = body;
-            const unsigned char *p = body + (n + 7) / 8;
-            char **row = calloc((size_t)n, sizeof(char *));
+            size_t off = bml;
+            char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
+            if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
             for (int i = 0; i < n; i++) {
                 int present = (bm[i / 8] >> (7 - i % 8)) & 1;
                 if (!present) continue;                 /* stays NULL = SQL NULL */
-                int32_t incl = be32(p);
-                p += 4;
                 /* Wire-supplied length: incl < 4 underflowed the size_t
                  * arithmetic below, and an oversized value read past the
-                 * message body -- hostile-server heap corruption. */
-                if (incl < 4 || p + (incl - 4) > body + len) {
+                 * message body -- hostile-server heap corruption. The 4 length
+                 * bytes themselves must also be inside the body (#36). */
+                int32_t incl = blen - off >= 4 ? be32(body + off) : -1;
+                if (incl < 4 || (size_t)(incl - 4) > blen - off - 4) {
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(body);
                     nz_set_err(c, "row value length %d out of range", incl);
                     goto fail;
                 }
+                off += 4;
                 /* on our UTF-8 session every 'D'-format value is UTF-8 */
                 row[i] = malloc((size_t)incl - 3);
                 if (!row[i]) {
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
                 }
-                memcpy(row[i], p, (size_t)incl - 4);
+                memcpy(row[i], body + off, (size_t)incl - 4);
                 row[i][incl - 4] = 0;
-                p += incl - 4;
+                off += (size_t)incl - 4;
             }
-            result_add_row(res, row);
+            if (result_add_row(res, row)) {
+                for (int k = 0; k < n; k++) free(row[k]);
+                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             free(body);
         } else if (r == 'X') {                          /* dbos descriptor */
             int32_t len;
@@ -1192,20 +1284,56 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
                 nz_set_err(c, "'Y' before 'X'");
                 goto fail;
             }
+            /* (#36) [int32 recLen][record]: the record is whatever the body
+             * holds after the length word, and every null bit, offset and
+             * varying length the descriptor or the record names is checked
+             * against it before the byte is read. */
+            if (len < 4) {
+                free(body);
+                nz_set_err(c, "protocol error: dbos tuple 'Y' of %d bytes", len);
+                goto fail;
+            }
             const unsigned char *rec = body + 4;        /* skip int32 recLen */
+            size_t rlen = (size_t)len - 4;
             int n = res->ncols;
-            char **row = calloc((size_t)n, sizeof(char *));
+            char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
+            if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
             int lim = n < c->dbos.num_fields ? n : c->dbos.num_fields;
             for (int i = 0; i < lim; i++) {
                 int ph = c->dbos.fphys[i];
-                int isnull = c->dbos.nulls_allowed &&
-                             ((rec[2 + ph / 8] >> (ph % 8)) & 1);
+                int isnull = 0;
+                if (c->dbos.nulls_allowed) {
+                    if (ph < 0 || !rec_has(rlen, 2 + (size_t)ph / 8, 1)) {
+                        for (int k = 0; k < i; k++) free(row[k]);
+                        free(row); free(body);
+                        nz_set_err(c, "protocol error: dbos tuple 'Y' null bit for "
+                                      "field %d (physical %d) is outside its "
+                                      "%zu-byte record", i + 1, ph, rlen);
+                        goto fail;
+                    }
+                    isnull = (rec[2 + ph / 8] >> (ph % 8)) & 1;
+                }
                 if (isnull) continue;
                 nz_buf vb = {0};
-                dbos_decode_field(&c->dbos, rec, i, &vb);
+                int derr = dbos_decode_field(&c->dbos, rec, rlen, i, &vb);
+                if (derr) {
+                    free(vb.p);
+                    for (int k = 0; k < i; k++) free(row[k]);
+                    free(row); free(body);
+                    if (derr == DBOS_RANGE)
+                        nz_set_err(c, "protocol error: dbos tuple 'Y' field %d "
+                                      "(type %d) runs past the end of its %zu-byte "
+                                      "record", i + 1, c->dbos.ftype[i], rlen);
+                    else
+                        nz_set_err(c, "out of memory");
+                    goto fail;
+                }
                 row[i] = vb.p ? vb.p : strdup("");
             }
-            result_add_row(res, row);
+            if (result_add_row(res, row)) {
+                for (int k = 0; k < n; k++) free(row[k]);
+                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             free(body);
         } else if (r == 'C') {                          /* CommandComplete tag */
             int32_t len;

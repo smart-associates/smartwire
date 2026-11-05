@@ -90,6 +90,12 @@ build/error_frame_test: test/error_frame_test.c src/smartwire.c include/smartwir
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/error_frame_test.c -ldl
 
+# (#36) Unity build, same socketpair pattern: hostile 'T', 'D' and 'Y' frames
+# must fail with a protocol error instead of reading outside the body.
+build/decoder_bounds_test: test/decoder_bounds_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/decoder_bounds_test.c -ldl
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -116,8 +122,8 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # (error_frame_test sat last in a && chain behind live_e2e), and version_test
 # had no build rule and was never compiled by anything. Same failure mode as
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
-check: build/error_frame_test build/version_test
-	./build/error_frame_test && ./build/version_test
+check: build/error_frame_test build/decoder_bounds_test build/version_test
+	./build/error_frame_test && ./build/decoder_bounds_test && ./build/version_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
