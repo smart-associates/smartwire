@@ -20,6 +20,7 @@ from collections import OrderedDict
 
 import smartwire_pyida
 from smartwire_pyida.exceptions import IdaDataBaseError
+from smartwire_pyida.utils import quote_identifier
 
 def aggregate_idadf(idadf, method, other, swap = False):
     """
@@ -134,11 +135,12 @@ def aggregate_idadf(idadf, method, other, swap = False):
     if isinstance(idadf, smartwire_pyida.IdaSeries):
         columnname = idadf.internal_state.columndict.keys()[0]
         if other is None: # this is for now just the neg case
-            left, right = swap_manager("\"%s\""%columnname, '')
+            left, right = swap_manager(quote_identifier(columnname), '')
         elif isinstance(other, Number):
-            left, right = swap_manager("\"%s\""%columnname, other, swap)
+            left, right = swap_manager(quote_identifier(columnname), other, swap)
         elif isinstance(other, smartwire_pyida.IdaSeries):
-            left, right = swap_manager("\"%s\""%columnname, "\"%s\""%other.columns[0], swap)
+            left, right = swap_manager(quote_identifier(columnname),
+                                       quote_identifier(other.columns[0]), swap)
         else:
             raise TypeError("Type not supported for aggregation: " + str(type(other)))
 

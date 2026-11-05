@@ -17,7 +17,7 @@ from time import time
 import pandas as pd
 import random
 import re
-from smartwire_pyida.utils import quote_string
+from smartwire_pyida.utils import quote_string, quote_identifier
 from smartwire_pyida.frame import IdaDataFrame
 from smartwire_pyida.analytics.auto_delete_context import AutoDeleteContext
 
@@ -194,8 +194,8 @@ def q(txt):
     if isinstance(txt, str) and (not txt.startswith('"') or not txt.endswith('"')):
         if ':' in txt:
             ix = txt.index(':')
-            return f'"{txt[:ix]}":{txt[ix+1:]}'
-        return f'"{txt}"'
+            return quote_identifier(txt[:ix]) + ':' + txt[ix+1:]
+        return quote_identifier(txt)
     elif isinstance(txt, list):
         return [q(x) for x in txt]
     else:

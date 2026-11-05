@@ -1340,7 +1340,7 @@ class IdaDataBase(object):
                     if self._is_netezza_system():
                         if "ERROR:  relation does not exist" in str(e.args[0]):
                             raise ValueError("Object does not exist.")
-                        elif 'ERROR:  ALTER TABLE: object "%s" already exists'%newname in str(e.args[0]):
+                        elif 'ERROR:  ALTER TABLE: object "%s" already exists'%newname in str(e.args[0]):  # lint: not-an-identifier (server message)
                             raise NameError("The new name is identical to the old one")
                         else:
                             raise e
@@ -1392,7 +1392,7 @@ class IdaDataBase(object):
                 raise ValueError("Column %s already exists"%colname)
         
         self.commit() 
-        query = "ALTER TABLE %s ADD \"%s\" %s"%(idadf._name, colname, dtype) 
+        query = "ALTER TABLE %s ADD %s %s"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), dtype) 
         print(query)         
         try:
             self._prepare_and_execute(query)
@@ -1410,9 +1410,10 @@ class IdaDataBase(object):
         
         if column is None:
             # Random column
-            query = "UPDATE %s SET \"%s\" = RAND()* %s + 1"%(idadf._name, colname, ncat)
+            query = "UPDATE %s SET %s = RAND()* %s + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), ncat)
         else:
-            query = "UPDATE %s SET \"%s\" = \"%s\""%(idadf._name, colname, column)
+            query = "UPDATE %s SET %s = %s"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname),
+                                              smartwire_pyida.utils.quote_identifier(column))
         
         print(query)
         
@@ -1481,9 +1482,9 @@ class IdaDataBase(object):
             else:
                 order_by = ""
             self._prepare_and_execute("CREATE VIEW " + viewname + " AS SELECT ((ROW_NUMBER() OVER("+ order_by +"))-1)" +
-                                      " AS \"" + column_id + "\", \""+
-                                      "\",\"".join(idadf._get_all_columns_in_table()) +
-                                      "\" FROM " + idadf._name)
+                                      " AS " + smartwire_pyida.utils.quote_identifier(column_id) + ", " +
+                                      smartwire_pyida.utils.quote_names(idadf._get_all_columns_in_table()) +
+                                      " FROM " + idadf._name)
 
             # Initiate the modified table under a random name
             tablename = self._get_valid_tablename(prefix="DATA_FRAME_")
@@ -1506,7 +1507,7 @@ class IdaDataBase(object):
             # prepend the columndict OrderedDict
             items = idadf.internal_state.columndict.items()
             idadf.internal_state.columndict = OrderedDict()
-            idadf.internal_state.columndict[column_id] = "\"" + column_id + "\""
+            idadf.internal_state.columndict[column_id] = smartwire_pyida.utils.quote_identifier(column_id)
             for item in items:
                 idadf.internal_state.columndict[item[0]] = item[1]
 
@@ -1568,9 +1569,9 @@ class IdaDataBase(object):
             columnlist = list(idadf._get_all_columns_in_table())
             columnlist.remove(column_name)
 
-            self._prepare_and_execute("CREATE VIEW " + viewname + " AS SELECT \""+
-                                      "\",\"".join(columnlist) +
-                                      "\" FROM " + idadf._name)
+            self._prepare_and_execute("CREATE VIEW " + viewname + " AS SELECT " +
+                                      smartwire_pyida.utils.quote_names(columnlist) +
+                                      " FROM " + idadf._name)
 
             tablename = self._get_valid_tablename(prefix="DATA_FRAME_")
 
@@ -1825,7 +1826,7 @@ class IdaDataBase(object):
                 if tabletype in typelist:
                     return True
                 else:
-                    raise TypeError("%s exists in schema %s but of type \"%s\""
+                    raise TypeError("%s exists in schema %s but of type \"%s\""  # lint: not-an-identifier (message)
                                     %(objectname,schema,tabletype))
             else:
                 return False
@@ -2092,7 +2093,8 @@ class IdaDataBase(object):
             schema = self.current_schema
             tablename2 = tablename
 
-        create_table = "CREATE TABLE \"%s\".\"%s\" (%s)" % (schema, tablename2, column_string)
+        create_table = "CREATE TABLE %s.%s (%s)" % (smartwire_pyida.utils.quote_identifier(schema),
+                                                  smartwire_pyida.utils.quote_identifier(tablename2), column_string)
 
         self._prepare_and_execute(create_table, autocommit=False)
 
@@ -2101,7 +2103,7 @@ class IdaDataBase(object):
             record = (schema, tablename2, self.current_schema, 'T')
             self.cache_show_tables.loc[len(self.cache_show_tables)] = np.array(record)
 
-        return "\"%s\".\"%s\"" % (schema, tablename2)
+        return "%s.%s" % (smartwire_pyida.utils.quote_identifier(schema), smartwire_pyida.utils.quote_identifier(tablename2))
 
     def _create_view(self, idadf, viewname = None):
         """
@@ -2137,7 +2139,7 @@ class IdaDataBase(object):
         else:
             viewname = self._get_valid_viewname()
 
-        self._prepare_and_execute("CREATE VIEW \"%s\" AS SELECT * FROM %s" % (viewname, idadf._name))
+        self._prepare_and_execute("CREATE VIEW %s AS SELECT * FROM %s" % (smartwire_pyida.utils.quote_identifier(viewname), idadf._name))
     
         # Save new view in cache
         if hasattr(self, "cache_show_tables"):
@@ -2178,7 +2180,7 @@ class IdaDataBase(object):
         else:
             viewname = self._get_valid_viewname()
 
-        self._prepare_and_execute("CREATE VIEW \"%s\" AS %s" % (viewname, expression))
+        self._prepare_and_execute("CREATE VIEW %s AS %s" % (smartwire_pyida.utils.quote_identifier(viewname), expression))
     
         # Save new view in cache
         if hasattr(self, "cache_show_tables"):
@@ -2244,7 +2246,8 @@ class IdaDataBase(object):
             row_string = row_string[:-2]
         if row_string[0] == '(':
             row_string = row_string[1:]
-        query = ("INSERT INTO \"%s\".\"%s\" (%s) (%s)" % (schema, tablename, column_string, row_string))
+        query = ("INSERT INTO %s.%s (%s) (%s)" % (smartwire_pyida.utils.quote_identifier(schema), smartwire_pyida.utils.quote_identifier(tablename),
+                                                 column_string, row_string))
 
         # print(query)
         # TODO: Good idea : create a savepoint before creating the table
@@ -2339,9 +2342,9 @@ class IdaDataBase(object):
                 if key in ("intable", 'model', 'outtable', 'incolumn', 'nametable', 'colPropertiesTable'):
                     tmp.append("%s=%s"% (key, value))  # no " in the case it is a table name
                 else:
-                    tmp.append("%s=\"%s\"" % (key, value))
+                    tmp.append("%s=\"%s\"" % (key, value))  # lint: not-an-identifier (INZA parameter, quoted by quote_string below)
             elif isinstance(value, list):
-                tmp.append("%s=\"%s\"" % (key, " ".join(str(value))))
+                tmp.append("%s=\"%s\"" % (key, " ".join(str(value))))  # lint: not-an-identifier
             else:
                 tmp.append("%s=%s" % (key, value))
         try:

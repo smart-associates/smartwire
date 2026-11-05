@@ -75,6 +75,7 @@ jobs:
           python test/upload_test.py
           python test/quoting_test.py
           python test/connection_test.py
+          python test/identifier_lint_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py

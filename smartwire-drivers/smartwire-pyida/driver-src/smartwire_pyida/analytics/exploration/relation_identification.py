@@ -18,6 +18,7 @@ from smartwire_pyida.analytics.utils import call_proc_df_in_out, make_temp_table
 from smartwire_pyida.frame import IdaDataFrame
 from typing import List
 from smartwire_pyida.analytics.utils import q
+from smartwire_pyida.utils import quote_identifier
 import pandas as pd
 
 
@@ -59,7 +60,7 @@ def corr(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_tab
     temp_table = make_temp_table_name()
     query = f"""create table {temp_table} as
             select case when CORRELATION is null then 0 else CORRELATION
-            end as correlation {', "' + by_column + '"' if by_column else ''}
+            end as correlation {', ' + quote_identifier(by_column) if by_column else ''}
             from {out_table};
             drop table {out_table};
             alter table {temp_table} rename to {out_table};
@@ -183,7 +184,7 @@ def spearman_corr(in_df: IdaDataFrame, in_column: List[str], by_column: str=None
     if by_column:
         out_df =  call_proc_df_in_out(proc="SPEARMAN_CORR", in_df=in_df, params=params, out_table=out_table)[0]
         query = f"""create table {temp_table} as
-            select {'"' + by_column + '", '} case when RHO is null then 0 else RHO
+            select {quote_identifier(by_column) + ', '} case when RHO is null then 0 else RHO
             end as RHO, N
             from {out_table};
             drop table {out_table};
@@ -597,7 +598,7 @@ def anova_crd_test(in_df: IdaDataFrame, in_column: List[str], treatment_column: 
                                       'DFBETWEEN', 'SSCWITHIN', 'DFWITHIN', 'F'])
     query = f"""create table {temp_table} as
             select {'INCOLUMN, ' if len(in_column)>1 else ''} 
-            {'"' + by_column + '", ' if by_column else ''} 
+            {quote_identifier(by_column) + ', ' if by_column else ''} 
             {usual_columns},
             case when p is null then 0 else p
             end as p 

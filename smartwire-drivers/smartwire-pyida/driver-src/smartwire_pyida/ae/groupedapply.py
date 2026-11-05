@@ -68,7 +68,7 @@ class NZFunGroupedApply(object):
 
         query = ""
         # send the code as dynamic variable to ae function
-        columns_string = compressions_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"
+        columns_string = compressions_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"  # lint: not-an-identifier (AE code string)
         if self.parallel is False:
             ae_name = "nzpyida..py_udtf_host"
             query = "select ae_output.* from " + \

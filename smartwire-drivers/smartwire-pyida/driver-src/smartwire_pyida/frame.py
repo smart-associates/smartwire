@@ -46,7 +46,7 @@ import smartwire_pyida.filtering
 import smartwire_pyida.utils
 from smartwire_pyida.groupby import IdaDataFrameGroupBy
 
-from smartwire_pyida.utils import timed, chunklist
+from smartwire_pyida.utils import timed, chunklist, quote_identifier, quote_names
 from smartwire_pyida.internals import InternalState
 from smartwire_pyida.exceptions import IdaDataFrameError
 from smartwire_pyida.internals import idadf_state
@@ -497,7 +497,7 @@ class IdaDataFrame(object):
                 # Erase attributes
                 newidaseries._reset_attributes(["get_columns", "shape", "dtypes"])
                 # Set columns and columndict attributes
-                newidaseries.internal_state.columns = ["\"%s\""%col for col in item]
+                newidaseries.internal_state.columns = [quote_identifier(col) for col in item]
                 newidaseries.internal_state.columndict = newColumndict
                 # Update, i.e. appends an entry to internal_state._cumulative
                 newidaseries.internal_state.update()
@@ -524,7 +524,7 @@ class IdaDataFrame(object):
             # Erase attributes
             newidadf._reset_attributes(["get_columns", "shape", "dtypes"])
             # Set columns and columndict attributes
-            newidadf.internal_state.columns = ["\"%s\""%col for col in item]
+            newidadf.internal_state.columns = [quote_identifier(col) for col in item]
             newidadf.internal_state.columndict = newColumndict
             # Update, i.e. appends an entry to internal_state._cumulative
             newidadf.internal_state.update()
@@ -564,7 +564,7 @@ class IdaDataFrame(object):
         #set columns and columndict attributes
         
         self.internal_state.columndict = newColumndict
-        self.internal_state.columns = ["\"%s\""%col for col in newColumndict.keys()]
+        self.internal_state.columns = [quote_identifier(col) for col in newColumndict.keys()]
         #update, i.e. appends an entry to internal_state._cumulative
         self.internal_state.update()
 
@@ -617,7 +617,7 @@ class IdaDataFrame(object):
                 view = self.internal_state.viewstack.pop()
                 # Just a last check to make sure not to drop user's db
                 if view != self.tablename:
-                    drop = "DROP VIEW \"%s\"" %view
+                    drop = "DROP VIEW %s" % quote_identifier(view)
                     self._prepare_and_execute(drop, autocommit = True)
             except: pass
 
@@ -1082,13 +1082,13 @@ class IdaDataFrame(object):
             order = self.internal_state.get_order()
             if not " ORDER BY " in self.internal_state.get_state():
                 if (self.indexer is not None)&(self.indexer in self.columns):
-                    order = " ORDER BY \"" + str(self.indexer) + "\" ASC"
+                    order = " ORDER BY " + quote_identifier(self.indexer) + " ASC"
                 elif self.indexer is None:
                     if sort:
                         column = self.columns[0]
                         if self._get_numerical_columns():
                             column = self._get_numerical_columns()[0]
-                        order = " ORDER BY \"" + column + "\" ASC"
+                        order = " ORDER BY " + quote_identifier(column) + " ASC"
                     else:
                         order = ''
             data = self.ida_query("SELECT * FROM %s %s LIMIT %s "%(name, order, nrow))
@@ -1142,7 +1142,7 @@ class IdaDataFrame(object):
         if (nrow < 1) | (not isinstance(nrow, int)):
             raise ValueError("Parameter nrow should be an int greater than 0.")
         else:
-            column_string = '\"' + '\", \"'.join(self.columns) + '\"'
+            column_string = quote_names(self.columns)
 
             name = self.internal_state.current_state
 
@@ -1158,13 +1158,13 @@ class IdaDataFrame(object):
                     order = ""
                 if self.indexer:
                     sortkey = str(self.indexer)
-                    order = "ORDER BY \"" + sortkey + "\""
+                    order = "ORDER BY " + quote_identifier(sortkey)
                 else:
                     if sort:
                         sortkey = self.columns[0]
                         if self._get_numerical_columns():
                             sortkey = self._get_numerical_columns()[0]
-                        order = "ORDER BY \"" + sortkey + "\""
+                        order = "ORDER BY " + quote_identifier(sortkey)
                 query = ("SELECT * FROM (SELECT * FROM (SELECT " + column_string +
                          ", ((ROW_NUMBER() OVER(" + order +
                          "))-1) AS ROWNUMBER FROM " + name +
@@ -1495,7 +1495,7 @@ class IdaDataFrame(object):
 
         agglist = []
         for column in columns:
-            agglist.append("COUNT(DISTINCT \"%s\")"%column)
+            agglist.append("COUNT(DISTINCT %s)" % quote_identifier(column))
 
         aggstr = ",".join(agglist)
 
@@ -1532,10 +1532,10 @@ class IdaDataFrame(object):
             if not isinstance(having, Number):
                 raise TypeError("having argument should be a number")
 
-        select_columnstr = "\"" + "\",\"".join(columns) + "\", COUNT(*)"
+        select_columnstr = quote_names(columns) + ", COUNT(*)"
         if count_only:
             select_columnstr = "COUNT(*)"
-        groupby_columnstr = "\"" + "\",\"".join(columns) + "\""
+        groupby_columnstr = quote_names(columns)
         if having:
             groupby_columnstr = groupby_columnstr + " HAVING count >= %s"%having
         data = self.ida_query("SELECT %s AS count FROM %s GROUP BY %s"%(select_columnstr,self.name,groupby_columnstr))
@@ -1561,7 +1561,7 @@ class IdaDataFrame(object):
             columns = list(self.columns)
 
         select_columnstr = "COUNT(*)"
-        groupby_columnstr = "\"" + "\",\"".join(columns) + "\""
+        groupby_columnstr = quote_names(columns)
 
         subquery = "SELECT %s AS count FROM %s GROUP BY %s"%(select_columnstr,self.name,groupby_columnstr)
         data = self.ida_scalar_query("SELECT AVG(DISTINCT count) FROM (%s)"%subquery)
@@ -1585,9 +1585,9 @@ class IdaDataFrame(object):
 
         if column not in self.columns:
             # idadf.name somewhat false in case of modification
-            raise ValueError("Undefined column \"%s\" in table %s"%(column, self._name))
+            raise ValueError("Undefined column \"%s\" in table %s"%(column, self._name))  # lint: not-an-identifier (message)
 
-        result = self.ida_query("SELECT DISTINCT \"%s\" FROM %s"%(column, self.name))
+        result = self.ida_query("SELECT DISTINCT %s FROM %s" % (quote_identifier(column), self.name))
 
         self._unique[column] = result
         return result
@@ -1924,15 +1924,15 @@ class IdaDataFrame(object):
 
         if len(features) < 5:
 
-            avglist = ["AVG(\"%s\") as \"average%s\""%(feature, index) for index, feature in enumerate(features)]
-            sumlist = ["SUM(CAST(%s(\"%s\" - \"average%s\", 2) as DOUBLE))"%(power_function, feature, index) for index, feature in enumerate(features)]
+            avglist = ["AVG(%s) as \"average%s\""%(quote_identifier(feature), index) for index, feature in enumerate(features)]
+            sumlist = ["SUM(CAST(%s(%s - \"average%s\", 2) as DOUBLE))"%(power_function, quote_identifier(feature), index) for index, feature in enumerate(features)]
 
             avgstr = ", ".join(avglist)
             sumstr = ", ".join(sumlist)
 
-            subquery = "(SELECT \"%s\", %s FROM %s GROUP BY \"%s\") AS B"%(target, avgstr, self.name, target)
-            condition = "ON A.\"%s\" = B.\"%s\""%(target, target)
-            groupby = "GROUP BY A.\"%s\""%target
+            subquery = "(SELECT %s, %s FROM %s GROUP BY %s) AS B"%(quote_identifier(target), avgstr, self.name, quote_identifier(target))
+            condition = "ON A.%s = B.%s"%(quote_identifier(target), quote_identifier(target))
+            groupby = "GROUP BY A.%s" % quote_identifier(target)
             query = "SELECT %s FROM %s AS A INNER JOIN %s %s %s"%(sumstr, self.name, subquery, condition, groupby)
 
             classvar = self.ida_query(query)
@@ -1953,15 +1953,15 @@ class IdaDataFrame(object):
             chunkgen = chunklist(features, 5)
             result = pd.Series()
             for chunk in chunkgen:
-                avglist = ["AVG(\"%s\") as \"average%s\""%(feature, index) for index, feature in enumerate(chunk)]
-                sumlist = ["SUM(CAST(%s(\"%s\" - \"average%s\", 2) as DOUBLE))"%(power_function, feature, index) for index, feature in enumerate(chunk)]
+                avglist = ["AVG(%s) as \"average%s\""%(quote_identifier(feature), index) for index, feature in enumerate(chunk)]
+                sumlist = ["SUM(CAST(%s(%s - \"average%s\", 2) as DOUBLE))"%(power_function, quote_identifier(feature), index) for index, feature in enumerate(chunk)]
 
                 avgstr = ", ".join(avglist)
                 sumstr = ", ".join(sumlist)
 
-                subquery = "(SELECT \"%s\", %s FROM %s GROUP BY \"%s\") AS B"%(target, avgstr, self.name, target)
-                condition = "ON A.\"%s\" = B.\"%s\""%(target, target)
-                groupby = "GROUP BY A.\"%s\""%target
+                subquery = "(SELECT %s, %s FROM %s GROUP BY %s) AS B"%(quote_identifier(target), avgstr, self.name, quote_identifier(target))
+                condition = "ON A.%s = B.%s"%(quote_identifier(target), quote_identifier(target))
+                groupby = "GROUP BY A.%s" % quote_identifier(target)
                 query = "SELECT %s FROM %s AS A INNER JOIN %s %s %s"%(sumstr, self.name, subquery, condition, groupby)
 
                 classvar = self.ida_query(query)
@@ -2022,10 +2022,10 @@ class IdaDataFrame(object):
             if isinstance(features, six.string_types):
                 features = [features]
 
-        avglist = ["CAST(AVG(\"%s\") as FLOAT) AS \"%s_AVG\""%(feature, feature) for feature in features]
+        avglist = ["CAST(AVG(%s) as FLOAT) AS %s"%(quote_identifier(feature), quote_identifier(feature + "_AVG")) for feature in features]
         avgstr = ", ".join(avglist)
 
-        query = "SELECT \"%s\", %s FROM %s GROUP BY \"%s\""%(groupby, avgstr, self.name, groupby)
+        query = "SELECT %s, %s FROM %s GROUP BY %s"%(quote_identifier(groupby), avgstr, self.name, quote_identifier(groupby))
         result = self.ida_query(query)
         result = result.pivot_table(index = result.columns[0])
         result.columns = pd.Index(features)
@@ -2632,29 +2632,29 @@ class IdaDataFrame(object):
             print("Any IdaDataFrame pointing this table might be modified accordingly.")
             # Write DELETE query on original table
             tablename = self.tablename
-            query = 'DELETE FROM %s WHERE "%s" IS NULL'%(tablename, columns[0])
+            query = 'DELETE FROM %s WHERE %s IS NULL'%(tablename, quote_identifier(columns[0]))
             
             if len(columns)>1:
                 if logic == "any":
                     for col in columns[1:]:
-                        query = query + ' OR "%s" IS NULL'%col
+                        query = query + ' OR %s IS NULL' % quote_identifier(col)
                 if logic == "all":
                     for col in columns[1:]:
-                        query = query + ' AND "%s" IS NULL'%col                        
+                        query = query + ' AND %s IS NULL' % quote_identifier(col)                        
             idadb.ida_query(query)
 
         else:            
             # SELECT statement on the original table to create a view
             tablename0 = self.tablename 
-            query = 'SELECT * FROM %s WHERE "%s" IS NOT NULL'%(tablename0, columns[0])
+            query = 'SELECT * FROM %s WHERE %s IS NOT NULL'%(tablename0, quote_identifier(columns[0]))
             
             if len(columns)>1:
                 if logic == "any":
                     for col in columns[1:]:
-                        query = query + ' AND "%s" IS NOT NULL'%col
+                        query = query + ' AND %s IS NOT NULL' % quote_identifier(col)
                 if logic == "all":
                     for col in columns[1:]:
-                        query = query + ' OR "%s" IS NOT NULL'%col                                               
+                        query = query + ' OR %s IS NOT NULL' % quote_identifier(col)                                               
             # Create view with this select statement
             viewname = idadb._get_valid_tablename(prefix="VIEW_")
             self._prepare_and_execute("CREATE VIEW " + viewname + " AS "+ query)

@@ -25,7 +25,7 @@ import numpy as np
 import six
 
 import smartwire_pyida
-from smartwire_pyida.utils import chunklist
+from smartwire_pyida.utils import chunklist, quote_identifier, quote_names
 
 """
 Statistics module for IdaDataFrames
@@ -62,11 +62,10 @@ def _numeric_stats(idadf, stat, columns):
 
     if isinstance(stat, six.string_types):
         if stat == "count":
-            select_string = 'COUNT(\"' + '\"), COUNT(\"'.join(columns) + '\")'
+            select_string = ', '.join('COUNT(%s)' % quote_identifier(c) for c in columns)
         elif stat == "mean":
-            select_string = ('AVG(CAST(\"' +
-                             '\" AS FLOAT)), AVG(CAST(\"'.join(columns) +
-                             '\" AS FLOAT))')
+            select_string = ', '.join('AVG(CAST(%s AS FLOAT))' % quote_identifier(c)
+                                      for c in columns)
         elif stat == "median":
             return _get_percentiles(idadf, 0.5, columns).values[0]
         elif stat == "std":
@@ -85,7 +84,7 @@ def _numeric_stats(idadf, stat, columns):
                 else:
                     sqrt_term = "SQRT(%s)/SQRT(%s)" % (count_dict[column], count_dict[column] - 1)
                 # agg_list.append("STDDEV(\"%s\")*(SQRT(%s)/SQRT(%s))"
-                agg_list.append("STDDEV(\"%s\")*( %s )" % (column, sqrt_term))
+                agg_list.append("STDDEV(%s)*( %s )" % (quote_identifier(column), sqrt_term))
             select_string = ', '.join(agg_list)
         elif stat == "var":
             tuple_count = _numeric_stats(idadf, 'count', columns)
@@ -101,14 +100,14 @@ def _numeric_stats(idadf, stat, columns):
                     div_term = 1
                 else:
                     div_term = "%s.0/%s.0" % (count_dict[column], count_dict[column] - 1)
-                agg_list.append("VARIANCE(\"%s\")*(%s)" % (column, div_term))
+                agg_list.append("VARIANCE(%s)*(%s)" % (quote_identifier(column), div_term))
             select_string = ', '.join(agg_list)
         elif stat == "min":
-            select_string = 'MIN(\"' + '\"), MIN(\"'.join(columns) + '\")'
+            select_string = ', '.join('MIN(%s)' % quote_identifier(c) for c in columns)
         elif stat == "max":
-            select_string = 'MAX(\"' + '\"), MAX(\"'.join(columns) + '\")'
+            select_string = ', '.join('MAX(%s)' % quote_identifier(c) for c in columns)
         elif stat == "sum":
-            select_string = 'SUM(\"' + '\"), SUM(\"'.join(columns) + '\")'
+            select_string = ', '.join('SUM(%s)' % quote_identifier(c) for c in columns)
 
         name = idadf.internal_state.current_state
 
@@ -163,10 +162,11 @@ def _get_percentiles(idadf, percentiles, columns):
         unique = sorted(unique)
         unique = [str(x) for x in unique]
         indexes_string = ",".join(unique)
-        df = idadf.ida_query("(SELECT \"" + column + "\" AS \"" + column + "\" FROM (SELECT " +
-                             "ROW_NUMBER() OVER(ORDER BY \"" + column + "\") as rn, \"" +
-                             column + "\" FROM (SELECT * FROM " + name +
-                             " WHERE \"" + column + "\" IS NOT NULL " +
+        qcol = quote_identifier(column)
+        df = idadf.ida_query("(SELECT " + qcol + " AS " + qcol + " FROM (SELECT " +
+                             "ROW_NUMBER() OVER(ORDER BY " + qcol + ") as rn, " +
+                             qcol + " FROM (SELECT * FROM " + name +
+                             " WHERE " + qcol + " IS NOT NULL " +
                              ") AS T1) AS T2 WHERE rn  in(" + indexes_string + "))")
 
         # indexvalues = list(df[df.columns[0]])
@@ -226,8 +226,9 @@ def _get_number_of_nas(idadf, columns):
 
     query_list = list()
     for column in columns:
-        string = ("(SELECT COUNT(*) AS \"" + column + "\" FROM " +
-                  name + " WHERE \"" + column + "\" IS NULL) AS T_" + column)
+        string = ("(SELECT COUNT(*) AS " + quote_identifier(column) + " FROM " +
+                  name + " WHERE " + quote_identifier(column) + " IS NULL) AS " +
+                  quote_identifier("T_" + column))
         query_list.append(string)
 
     query_string = ', '.join(query_list)
@@ -268,14 +269,16 @@ def _count_level(idadf, columnlist=None):
     query_list = []
     for column in columnlist:
         # Here cast ?
-        query_list.append("(SELECT COUNT(*) AS \"" + column + "\" FROM (" +
-                          "SELECT \"" + column + "\" FROM " + name +
-                          " GROUP BY \"" + column + "\" ) AS T1_" + column + ") AS T2_" + column)
+        qcol = quote_identifier(column)
+        query_list.append("(SELECT COUNT(*) AS " + qcol + " FROM (" +
+                          "SELECT " + qcol + " FROM " + name +
+                          " GROUP BY " + qcol + " ) AS " + quote_identifier("T1_" + column) +
+                          ") AS " + quote_identifier("T2_" + column))
         # query_list.append("(SELECT CAST(COUNT(*) AS BIGINT) AS \"" + column +"\" FROM (" +
         #                  "SELECT \"" + column + "\" FROM " + name + " ))")
 
     query_string = ', '.join(query_list)
-    column_string = '\"' + '\", \"'.join(columnlist) + '\"'
+    column_string = quote_names(columnlist)
     return idadf.ida_query("SELECT " + column_string + " FROM " + query_string, first_row_only=True)
 
 
@@ -307,7 +310,7 @@ def _count_level_groupby(idadf, columnlist=None):
 
     name = idadf.internal_state.current_state
 
-    column_string = '\"' + '\", \"'.join(columnlist) + '\"'
+    column_string = quote_names(columnlist)
     query = (("SELECT COUNT(*) FROM (SELECT %s, COUNT(*) as COUNT " +
               "FROM %s GROUP BY %s ORDER BY %s, COUNT ASC) AS T ")
              % (column_string, name, column_string, column_string))
@@ -339,7 +342,7 @@ def _factors_count(idadf, columnlist, valuelist=None):
     -------
         DataFrame
     """
-    column_string = '\"' + '\", \"'.join(columnlist) + '\"'
+    column_string = quote_names(columnlist)
 
     name = idadf.internal_state.current_state
 
@@ -349,11 +352,11 @@ def _factors_count(idadf, columnlist, valuelist=None):
     else:
         agg_list = []
         for value in valuelist:
-            query = "COUNT(\"%s\") as \"%s\"" % (value, value)
+            query = "COUNT(%s) as %s" % (quote_identifier(value), quote_identifier(value))
             agg_list.append(query)
 
         agg_string = ', '.join(agg_list)
-        value_string = '\"' + '", "'.join(valuelist) + '\"'
+        value_string = quote_names(valuelist)
 
         query = (("SELECT %s,%s FROM %s GROUP BY %s ORDER BY %s,%s ASC")
                  % (column_string, agg_string, name, column_string, column_string, value_string))
@@ -385,17 +388,17 @@ def _factors_sum(idadf, columnlist, valuelist):
     -------
         DataFrame
     """
-    column_string = '\"' + '\", \"'.join(columnlist) + '\"'
+    column_string = quote_names(columnlist)
 
     name = idadf.internal_state.current_state
 
     agg_list = []
     for value in valuelist:
-        query = "SUM(\"%s\") as \"%s\"" % (value, value)
+        query = "SUM(%s) as %s" % (quote_identifier(value), quote_identifier(value))
         agg_list.append(query)
 
     agg_string = ', '.join(agg_list)
-    value_string = '\"' + '", "'.join(valuelist) + '\"'
+    value_string = quote_names(valuelist)
 
     query = (("SELECT %s,%s FROM %s GROUP BY %s ORDER BY %s,%s ASC")
              % (column_string, agg_string, name, column_string, column_string, value_string))
@@ -427,18 +430,18 @@ def _factors_avg(idadf, columnlist, valuelist):
     -------
         DataFrame
     """
-    column_string = '\"' + '\", \"'.join(columnlist) + '\"'
+    column_string = quote_names(columnlist)
 
     name = idadf.internal_state.current_state
 
     agg_list = []
     for value in valuelist:
-        agg = (("CAST(AVG(CAST(\"%s\" AS DECIMAL(10,6))) AS DECIMAL(10,6)) \"%s\"")
-               % (value, value))
+        agg = (("CAST(AVG(CAST(%s AS DECIMAL(10,6))) AS DECIMAL(10,6)) %s")
+               % (quote_identifier(value), quote_identifier(value)))
         agg_list.append(agg)
 
     agg_string = ', '.join(agg_list)
-    value_string = '\"' + '", "'.join(valuelist) + '\"'
+    value_string = quote_names(valuelist)
 
     query = (("SELECT %s,%s FROM %s GROUP BY %s ORDER BY %s,%s ASC")
              % (column_string, agg_string, name, column_string, column_string, value_string))
@@ -676,7 +679,7 @@ def cov(idadf, other=None):
         return
     column_string = ""
     for column in numerical_columns:
-        column_string += "\"" + column + "\";"
+        column_string += quote_identifier(column) + ";"
 
     result_df = pd.DataFrame(columns=numerical_columns, index=numerical_columns)
 
@@ -739,11 +742,12 @@ def cov_old(idadf, other=None):
 
     if idadf._idadb._is_netezza_system():
         for column_pair in combinations:
-            agg_list.append("COVAR_SAMP(\"" + column_pair[0] + "\",\"" + column_pair[1] + "\")")
+            agg_list.append("COVAR_SAMP(" + quote_identifier(column_pair[0]) + "," +
+                            quote_identifier(column_pair[1]) + ")")
     else:
         for column_pair in combinations:
-            agg_list.append("COVARIANCE(\"" + column_pair[0] + "\",\"" +
-                            column_pair[1] + "\")*(" +
+            agg_list.append("COVARIANCE(" + quote_identifier(column_pair[0]) + "," +
+                            quote_identifier(column_pair[1]) + ")*(" +
                             str(min([count_dict[column_pair[0]],
                                      count_dict[column_pair[1]]])) + ".0/" +
                             str(min([count_dict[column_pair[0]],
@@ -786,7 +790,7 @@ def corr(idadf):
         return
     column_string = ""
     for column in numerical_columns:
-        column_string += "\"" + column + "\";"
+        column_string += quote_identifier(column) + ";"
 
     result_df = pd.DataFrame(columns=numerical_columns, index=numerical_columns)
 
@@ -886,7 +890,8 @@ def corr_old(idadf, features=None, ignore_indexer=True):
     if len(features) < 64:  # the limit of variables for an SQL statement is 4096, i.e 64^2
         agg_list = []
         for column_pair in combinations:
-            agg = corr_function + "(\"%s\",\"%s\")" % (column_pair[0], column_pair[1])
+            agg = corr_function + "(%s,%s)" % (quote_identifier(column_pair[0]),
+                                                 quote_identifier(column_pair[1]))
             agg_list.append(agg)
 
         agg_string = ', '.join(agg_list)
@@ -910,7 +915,8 @@ def corr_old(idadf, features=None, ignore_indexer=True):
         for chunk in chunkgen:
             agg_list = []
             for column_pair in chunk:
-                agg = corr_function + "(\"%s\",\"%s\")" % (column_pair[0], column_pair[1])
+                agg = corr_function + "(%s,%s)" % (quote_identifier(column_pair[0]),
+                                                 quote_identifier(column_pair[1]))
                 agg_list.append(agg)
 
             agg_string = ', '.join(agg_list)
@@ -962,7 +968,7 @@ def mad(idadf):
             div_term = "* pow(" + str(idadf.shape[0] - tuple_na[index_col]) + ", -1)"
         else:
             div_term = "/" + str(idadf.shape[0] - tuple_na[index_col])
-        agg_list.append("SUM(ABS(\"" + column + "\" - (" +
+        agg_list.append("SUM(ABS(" + quote_identifier(column) + " - (" +
                         repr(float(mean_dict[column])) + ")))" +
                         div_term)
 

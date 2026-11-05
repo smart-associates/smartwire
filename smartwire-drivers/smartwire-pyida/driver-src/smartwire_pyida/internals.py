@@ -23,6 +23,7 @@ from lazy import lazy
 import six
 
 import smartwire_pyida
+from smartwire_pyida.utils import quote_identifier
 
 from copy import deepcopy
 
@@ -133,7 +134,7 @@ class InternalState(object):
         appear in modified SQL queries for creating views.
         """
         #return OrderedDict((cols,"\""+cols+"\"") for cols in self._idadf.columns)
-        columns = deepcopy(OrderedDict((cols[0],"\""+cols[1]+"\"") for cols in zip(self._idadf.columns, self._idadf.org_columns_names)))
+        columns = deepcopy(OrderedDict((cols[0], quote_identifier(cols[1])) for cols in zip(self._idadf.columns, self._idadf.org_columns_names)))
         
         #Remove the quotation marks enclosing DB2GSE functions
         #ibmdbpy stores and keeps track of columns internally enclosing them
@@ -193,7 +194,7 @@ class InternalState(object):
             prefix = "TEMP_VIEW_%s_"%(self.tablename)
             view = self._idadf._idadb._get_valid_viewname(prefix)
 
-        query = "CREATE VIEW \"%s\" AS (%s)"%(view, self.get_state())
+        query = "CREATE VIEW %s AS (%s)" % (quote_identifier(view), self.get_state())
         self._idadf._prepare_and_execute(query, autocommit = True)
         self.viewstack.append(view)
         return view
@@ -215,7 +216,7 @@ class InternalState(object):
                 view = self.viewstack.pop()
             else:
                 return
-        query = "DROP VIEW \"" + view + "\""
+        query = "DROP VIEW " + quote_identifier(view)
         self._idadf._prepare_and_execute(query, autocommit = True)
         return
 
@@ -300,8 +301,8 @@ class InternalState(object):
                     temp1 = "TEMP1."
 
                 if self._idadf.indexer:
-                    query = ("SELECT " + columns + " FROM %s " + as_temp1 + " WHERE \"" +
-                             self._idadf.indexer + "\"" + indexstring)
+                    query = ("SELECT " + columns + " FROM %s " + as_temp1 + " WHERE " +
+                             quote_identifier(self._idadf.indexer) + indexstring)
                 else:
                     query = ("SELECT " + columns + " FROM (SELECT " + temp1 + "*, "+
                             "(ROW_NUMBER() OVER(" + order_by + ")-1) AS RN FROM %s " + as_temp1 + ") AS TEMP2 "+
@@ -343,10 +344,10 @@ class InternalState(object):
         """
         columns = []
         for key,value in self.columndict.items():
-            if value[1:-1] == key:
+            if value == quote_identifier(key):
                 columns.append(value)
             else:
-                columns.append("%s AS \"%s\""%(value, key))
+                columns.append("%s AS %s" % (value, quote_identifier(key)))
 
         return ",".join(columns)
 
@@ -366,9 +367,9 @@ class InternalState(object):
             return ''
         else:
             if self.ascending:
-                return (" ORDER BY \"" + "\" ASC, \"".join(self.order) + "\" ASC")
+                return (" ORDER BY " + ", ".join(quote_identifier(c) + " ASC" for c in self.order))
             else:
-                return (" ORDER BY \"" + "\" DESC, \"".join(self.order) + "\" DESC")
+                return (" ORDER BY " + ", ".join(quote_identifier(c) + " DESC" for c in self.order))
 
     def is_default(self):
         """
@@ -429,7 +430,7 @@ class InternalState(object):
 
             if deleted_columns:
                 for column in deleted_columns:
-                     self.columndict[column] = ("\""+column+"\"")
+                     self.columndict[column] = quote_identifier(column)
                 self._cumulative = ["SELECT " + self.get_columns() + " FROM %s"]
 
             self._views = self._views + self._cumulative
@@ -443,7 +444,7 @@ class InternalState(object):
             if deleted_columns:
                 for column in deleted_columns:
                     del self.columndict[column]
-                self.columndict = OrderedDict((cols,"\""+cols+"\"") for cols in self.columndict)
+                self.columndict = OrderedDict((cols, quote_identifier(cols)) for cols in self.columndict)
                 self._cumulative = ["SELECT " + self.get_columns() + " FROM %s"]
             else:
-                self.columndict = OrderedDict((cols,"\""+cols+"\"") for cols in self.columndict)
+                self.columndict = OrderedDict((cols, quote_identifier(cols)) for cols in self.columndict)
