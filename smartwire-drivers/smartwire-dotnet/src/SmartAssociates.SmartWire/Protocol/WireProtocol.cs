@@ -114,13 +114,26 @@ public sealed class WireProtocol : IDisposable
         if (b < 0) throw new SmartWireException("connection closed by server");
         return (byte)b;
     }
+    /// <summary>Upper bound for one server-supplied length (#52). A real
+    /// message body is far smaller; 1 GiB is the 64-bit varlena ceiling.</summary>
+    internal const int MaxMessageBytes = 1 << 30;
+    private const int ReadChunk = 1 << 20;
+
+    /// <summary>Read exactly n bytes. n comes from the server (#52): a
+    /// negative or absurd length is a protocol error, never an
+    /// OverflowException, and the buffer grows only as bytes arrive, so a
+    /// lying length followed by EOF cannot force a huge allocation.</summary>
     private byte[] ReadN(int n)
     {
-        var buf = new byte[n];
+        if (n < 0 || n > MaxMessageBytes)
+            throw new SmartWireException($"malformed server message: length {n} is out of range");
+        var buf = new byte[Math.Min(n, ReadChunk)];
         int off = 0;
         while (off < n)
         {
-            int r = _s.Read(buf, off, n - off);
+            if (off == buf.Length)
+                Array.Resize(ref buf, (int)Math.Min((long)n, (long)buf.Length * 2));
+            int r = _s.Read(buf, off, buf.Length - off);
             if (r <= 0) throw new SmartWireException("connection closed mid-message");
             off += r;
         }
@@ -375,7 +388,12 @@ public sealed class WireProtocol : IDisposable
             if (r == 'N') { hsVersion = version; break; }
             if (r == 'M')
             {
-                version = (ushort)(ReadByte() - '0');
+                int offered = ReadByte() - '0';
+                // #52: the server may only walk DOWN; anything else is
+                // malformed and would loop forever.
+                if (offered < 1 || offered >= version)
+                    throw new SmartWireException($"version negotiation: server offered invalid version {offered}");
+                version = (ushort)offered;
                 Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
             }
             else if (r == 'E') throw new SmartWireException($"version negotiation: authentication failed: {ReadErrorBody()} (frame 'E')");
@@ -518,8 +536,12 @@ public sealed class WireProtocol : IDisposable
         finally { neg.Dispose(); }
     }
 
-    /// <summary>Test seam: replace the transport stream.</summary>
-    internal void UseStream(Stream s) => _s = s;
+    private const int MaxGssRounds = 8;
+
+    /// <summary>Test seam: replace the transport stream. Query() then runs
+    /// against it without a TcpClient.</summary>
+    internal void UseStream(Stream s) { _s = s; _streamOnly = true; }
+    private bool _streamOnly;
 
     /// <summary>The GSS continuation loop, split from the context build so a
     /// test can drive it with a fake context. AUTH_OK is accepted only after
@@ -533,6 +555,7 @@ public sealed class WireProtocol : IDisposable
                 throw KerberosAuth.TranslateStatusFailure(status, Host);
             if (outgoing is { Length: > 0 }) Send(outgoing);
             bool serverSentToken = false;
+            int rounds = 0;
 
             // Loop through AUTH_REQ_GSS_CONTINUE rounds (normally exactly one,
             // carrying the server's AP-REP, per PROTOCOL.md's single-round-trip
@@ -578,13 +601,18 @@ public sealed class WireProtocol : IDisposable
                 }
                 if (c != AUTH_REQ_GSS_CONTINUE)
                     throw new SmartWireException($"GSS auth: unexpected code {c} (expected GSS_CONTINUE=8 or OK=0)");
+                // #52: a Kerberos exchange is one round; a server that
+                // never stops sending CONTINUE must not keep us here.
+                if (++rounds > MaxGssRounds)
+                    throw new SmartWireException($"GSS auth: more than {MaxGssRounds} continuation rounds; refusing");
                 serverSentToken = true;
                 byte[] serverToken = ReadN(ReadI32());
                 byte[]? next = neg.GetOutgoingBlob(serverToken, out status);
-                if (status == NegotiateAuthenticationStatusCode.GenericFailure
-                    || status == NegotiateAuthenticationStatusCode.InvalidToken
-                    || status == NegotiateAuthenticationStatusCode.CredentialsExpired
-                    || status == NegotiateAuthenticationStatusCode.InvalidCredentials)
+                // #52: every status other than Completed/ContinueNeeded is a
+                // failure (OutOfSequence, MessageAltered, ...), reported
+                // here rather than as a later "context not complete".
+                if (status != NegotiateAuthenticationStatusCode.Completed
+                    && status != NegotiateAuthenticationStatusCode.ContinueNeeded)
                     throw KerberosAuth.TranslateStatusFailure(status, Host);
                 if (next is { Length: > 0 }) Send(next);
                 // If next is empty/null and status is Completed, the context is
@@ -603,7 +631,7 @@ public sealed class WireProtocol : IDisposable
     public NpsResult? Query(string sql)
     {
         // (#29) a load error ends the session and closes the connection
-        if (_tcp is null) throw new SmartWireException("connection is closed");
+        if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         var q = Encoding.UTF8.GetBytes(sql);
         var msg = new byte[q.Length + 6];
@@ -642,16 +670,21 @@ public sealed class WireProtocol : IDisposable
                     case 'T': // row descriptor
                     {
                         var body = ReadN(ReadI32());
-                        var p = new Cursor(body);
-                        int n = p.I16();
-                        res = new NpsResult();
-                        for (int i = 0; i < n; i++)
+                        res = Malformed("'T' row descriptor", () =>
                         {
-                            string name = p.CStr();
-                            int oid = p.I32();
-                            p.I16(); p.I32(); p.U8(); // typlen, atttypmod, format
-                            res.Columns.Add(new NpsColumn(name, oid));
-                        }
+                            var p = new Cursor(body);
+                            int n = p.I16();
+                            if (n < 0) throw new ArgumentException($"{n} columns");
+                            var t = new NpsResult();
+                            for (int i = 0; i < n; i++)
+                            {
+                                string name = p.CStr();
+                                int oid = p.I32();
+                                p.I16(); p.I32(); p.U8(); // typlen, atttypmod, format
+                                t.Columns.Add(new NpsColumn(name, oid));
+                            }
+                            return t;
+                        });
                         break;
                     }
                     case 'D': // PG-style row: null bitmap (MSB first) + len-prefixed values
@@ -659,29 +692,37 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'D' before 'T'");
                         int n = res.Columns.Count;
-                        var p = new Cursor(body);
-                        var bm = p.Take((n + 7) / 8);
-                        var row = new string?[n];
-                        for (int i = 0; i < n; i++)
+                        res.Rows.Add(Malformed("'D' data row", () =>
                         {
-                            bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
-                            if (!present) { row[i] = null; continue; }
-                            int inclLen = p.I32(); // includes its own 4 bytes
-                            // on our UTF-8 session every 'D'-format value is UTF-8
-                            row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
-                        }
-                        res.Rows.Add(row);
+                            var p = new Cursor(body);
+                            var bm = p.Take((n + 7) / 8);
+                            var row = new string?[n];
+                            for (int i = 0; i < n; i++)
+                            {
+                                bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
+                                if (!present) { row[i] = null; continue; }
+                                int inclLen = p.I32(); // includes its own 4 bytes
+                                // on our UTF-8 session every 'D'-format value is UTF-8
+                                row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
+                            }
+                            return row;
+                        }));
                         break;
                     }
                     case 'X': // dbos tuple descriptor (real-table scans)
-                        _dbos = DbosDesc.Parse(ReadN(ReadI32()));
+                    {
+                        var body = ReadN(ReadI32());
+                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body));
                         break;
+                    }
                     case 'Y': // dbos data tuple
                     {
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'Y' before 'T'");
                         if (_dbos is null) throw new SmartWireException("'Y' before 'X'");
-                        res.Rows.Add(_dbos.DecodeTuple(body, res.Columns.Count));
+                        var desc = _dbos;
+                        int cols = res.Columns.Count;
+                        res.Rows.Add(Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols)));
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -725,6 +766,19 @@ public sealed class WireProtocol : IDisposable
         finally
         {
             unloadFile?.Dispose(); // never leak the handle on an error path
+        }
+    }
+
+    /// <summary>#52: run a decoder over a server-supplied body. An offset,
+    /// length or count that points outside the body is a malformed message,
+    /// reported as SmartWireException, never IndexOutOfRange/Overflow.</summary>
+    private static TR Malformed<TR>(string what, Func<TR> decode)
+    {
+        try { return decode(); }
+        catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException
+                                  or OverflowException or OutOfMemoryException)
+        {
+            throw new SmartWireException($"malformed server message: {what}: {e.Message}", e);
         }
     }
 
@@ -908,6 +962,22 @@ public sealed class WireProtocol : IDisposable
         finally { f.Dispose(); }
     }
 
+    private const int MaxBlockBytes = 64 << 20;
+    private const int MaxNameBytes = 64 << 10;
+
+    /// <summary>NUL-terminated name from the server, bounded (#52).</summary>
+    private List<byte> ReadCString(string what)
+    {
+        var name = new List<byte>();
+        for (byte b; (b = ReadByte()) != 0;)
+        {
+            if (name.Count >= MaxNameBytes)
+                throw new SmartWireException($"{what}: file name longer than {MaxNameBytes} bytes");
+            name.Add(b);
+        }
+        return name;
+    }
+
     private string ReadPrefixed16()
     {
         var b = ReadN(2);
@@ -920,13 +990,15 @@ public sealed class WireProtocol : IDisposable
     private void ExtLoadFile()
     {
         ReadN(4); // fixed pad
-        var name = new List<byte>();
-        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        var name = ReadCString("external table load");
         ReadN(4); // host version
         _s.Write(I32(1)); // client version = 1
         _s.Flush();
         ReadN(4); // format (unused)
         int blockSize = ReadI32();
+        // #52: the server picks the block size; bound it before new byte[].
+        if (blockSize <= 0 || blockSize > MaxBlockBytes)
+            throw new SmartWireException($"external table load: server block size {blockSize} is out of range");
         string path = Encoding.UTF8.GetString(name.ToArray());
         string? loadFrom = CheckedExtTabPath(path);
         if (loadFrom is null)
@@ -1028,8 +1100,7 @@ public sealed class WireProtocol : IDisposable
     {
         int dirLen = ReadI32();
         string dir = Encoding.UTF8.GetString(ReadN(dirLen)).TrimEnd('\0').Trim();
-        var name = new List<byte>();
-        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        var name = ReadCString("external table log");
         int logType = ReadI32();
         string suffix = logType switch { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
         string path = Path.Combine(dir, Encoding.UTF8.GetString(name.ToArray()) + suffix);
@@ -1080,6 +1151,8 @@ public sealed class WireProtocol : IDisposable
         }
         public byte[] Take(int n)
         {
+            if (n < 0 || n > _b.Length - _p)
+                throw new ArgumentOutOfRangeException(nameof(n), $"length {n} exceeds the message body");
             var s = new byte[n];
             Array.Copy(_b, _p, s, 0, n);
             _p += n;

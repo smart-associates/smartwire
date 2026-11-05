@@ -1,6 +1,7 @@
 Literal46.Run();
 Tls39.Run();
 Kerberos42.Run();
+Malformed52.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;
