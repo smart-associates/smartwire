@@ -804,6 +804,9 @@ function checked_ext_path(c::Connection, candidate::AbstractString)
     resolved
 end
 
+# The only text a refused load puts on the wire (#51): no path, no root, no errno.
+const EXT_POLICY_MSG = "external table path refused by client policy"
+
 # (#51) Raised by open_ext_file when the OPENED file breaks the local_data_dir
 # rules. Internal: callers turn it into the refusal path.
 struct ExtPathRefused <: Exception
@@ -959,20 +962,25 @@ function ext_load_file(c::Connection)
         ext_load_fail(c, SmartWireError("invalid block size $block from the server " *
                                         "(must be 1..$EXT_MAX_BLOCK_SIZE)"), String(name))
     end
-    load_from = checked_ext_path(c, String(name))
+    fname = String(copy(name))
+    load_from = checked_ext_path(c, fname)
     if load_from === nothing
-        # The version exchange has happened and the server is waiting for data
-        # blocks, so send an immediate DONE rather than abandoning the
-        # conversation; an early return would desync the connection.
-        raw_write(c, pack_i32(EXTAB_DONE))
-        return
+        # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+        # (DONE reads as an empty file) and never the detail (the resolved path,
+        # the root or errno text would let a server probe the client's file
+        # system). The detail stays in the local error.
+        detail = c.ext_refused === nothing ? "refused" : c.ext_refused
+        c.ext_refused = nothing
+        ext_load_fail(c, SmartWireError(detail), fname; wire_msg=EXT_POLICY_MSG)
     end
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     io = try
         open_ext_file(c, load_from, false, true)
     catch e
-        e isa Union{SystemError,Base.IOError,ExtPathRefused} || rethrow()
+        e isa ExtPathRefused && ext_load_fail(c, SmartWireError(e.msg), fname;
+                                              wire_msg=EXT_POLICY_MSG)
+        e isa Union{SystemError,Base.IOError} || rethrow()
         ext_load_fail(c, e, load_from)
     end
     try
@@ -999,11 +1007,11 @@ end
 # error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
 # close the connection and mark it closed. Never sends DONE: that reads as an
 # empty file.
-function ext_load_fail(c::Connection, e, path::String)
+function ext_load_fail(c::Connection, e, path::String; wire_msg::Union{String,Nothing}=nothing)
     msg = e isa SystemError ? "$(e.prefix): $(Libc.strerror(e.errnum))" :
-          e isa ExtPathRefused ? e.msg : sprint(showerror, e)
+          e isa SmartWireError ? e.msg : sprint(showerror, e)
     frame = pack_i32(EXTAB_ERROR)
-    for s in (msg, path)
+    for s in (wire_msg === nothing ? msg : wire_msg, path)
         b = Vector{UInt8}(s)
         length(b) > 32767 && (b = b[1:32767])
         append!(frame, pack_i16(length(b)))

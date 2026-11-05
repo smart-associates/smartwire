@@ -60,7 +60,10 @@ function load(dir, path)
     session(dir, conn -> begin
             write(conn, pk(0), Vector{UInt8}(path), 0x00, pk(1))
             read(conn, 4)
-            write(conn, pk(1), pk(4096))
+            # the block size, then the server's own error: the client reads it
+            # only after it sent an EXTAB_ERROR frame (and ends the session)
+            body = Vector{UInt8}("ERROR: rolled back\0")
+            write(conn, pk(1), pk(4096), UInt8('E'), zeros(UInt8, 4), pk(length(body)), body)
         end, c -> SmartWire.ext_load_file(c))
 end
 
@@ -140,6 +143,23 @@ if hard_ok
 else
     println(stderr, "SKIP hard link tests")
 end
+
+# ---- the wire frame of a refused load: fixed message, the server's file name ----
+policy = "external table path refused by client policy"
+refused = [("final symlink", link), ("outside the root", secret),
+           ("..-traversal", joinpath(root, "..", "outside", "secret.txt")),
+           ("missing parent", joinpath(root, "nodir", "x.dat"))]
+hard_ok && push!(refused, ("hard link", hard))
+for (label, path) in refused
+    local err, got
+    (err, got, _) = load(root, path)
+    want = vcat(pk(2), UInt8[length(policy) >> 8, length(policy) & 0xFF], Vector{UInt8}(policy),
+                UInt8[length(path) >> 8, length(path) & 0xFF], Vector{UInt8}(path))
+    check(got == want, "$label: the refused load must send exactly EXTAB_ERROR + policy message + the server's file name, got $(String(copy(got)))")
+    check(err isa SmartWire.SmartWireError && occursin("refused", err.msg) && !occursin("by client policy", err.msg),
+          "$label: the local error keeps the detail: $err")
+end
+println("ok #51 refused load sends the exact policy frame")
 
 # ---- unset local_data_dir: behaviour unchanged ---------------------------------
 (err, got, _) = load(nothing, link)
