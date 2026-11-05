@@ -148,8 +148,11 @@ impl Value {
         match self {
             Value::Null => Ok("NULL".into()),
             Value::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
-            Value::Int(i) => Ok(i.to_string()),
-            Value::Float(f) => Ok(f.to_string()),
+            // (#46) Numbers are wrapped in parentheses so that the leading '-'
+            // of a negative value cannot join a '-' in the template and form
+            // a '--' line comment (e.g. `100-?` with -1 gives `100-(-1)`).
+            Value::Int(i) => Ok(format!("({i})")),
+            Value::Float(f) => Ok(format!("({f})")),
             Value::Text(s) => {
                 if s.contains('\0') {
                     return Err(Error("parameter value contains a NUL byte, which would truncate the query on the wire".into()));
@@ -1436,6 +1439,19 @@ mod tests {
         let err = c.expect_n("USER").expect_err("expect_n should fail on 'Z'");
         assert!(err.0.contains("expected 'N'"), "non-error frame must keep the old report: {}", err.0);
     }
+
+    // ---- (#46) numeric literals ----------------------------------------
+
+    #[test]
+    fn numeric_literals_are_parenthesised() {
+        assert_eq!(Value::Int(-1).literal().unwrap(), "(-1)");
+        assert_eq!(Value::Int(7).literal().unwrap(), "(7)");
+        assert_eq!(Value::Float(-1.5).literal().unwrap(), "(-1.5)");
+        // template "100-?" with -1 must not form a '--' comment
+        let sql = format!("SELECT 100-{}", Value::Int(-1).literal().unwrap());
+        assert!(!sql.contains("--"), "{sql}");
+    }
+
 
     /// (#29) A load from a missing client file must answer the server with
     /// ERROR + int16-length message + int16-length object, report the file
