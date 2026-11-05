@@ -2208,6 +2208,19 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 }
 
 func (cn *conn) startup(o values) (err error) {
+	// (#52) A malformed handshake or authentication message must give an
+	// error, not a runtime panic that crashes the application.
+	defer cn.errRecover(&err)
+	// (#52) A step that fails must never report success: every failed step
+	// returns an error and marks the connection bad.
+	fail := func(step string, e error) error {
+		cn.bad = true
+		if e == nil {
+			e = fmt.Errorf("smartwire: connection setup failed at %s", step)
+		}
+		elog.Fatalf(chopPath(funName()), e.Error())
+		return e
+	}
 	// Send the backend the name of the database we want to connect to, and the
 	// user we want to connect as.  Additionally, we send over any run-time
 	// parameters potentially included in the connection string.  If the server
@@ -2223,12 +2236,17 @@ func (cn *conn) startup(o values) (err error) {
 	elog.Debugln(chopPath(funName()), "Sending version ", versionPacket.version)
 	err = cn.send(b)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return err
+		return fail("sending the protocol version", err)
 	}
 	//Handskhake negotiation with server
-	for {
-		beresp, _ := cn.recvSingleByte()
+	for rounds := 0; ; rounds++ {
+		if rounds >= 8 {
+			return fail("version negotiation", fmt.Errorf("smartwire: the server kept refusing every protocol version"))
+		}
+		beresp, rerr := cn.recvSingleByte()
+		if rerr != nil {
+			return fail("version negotiation", rerr)
+		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", beresp)
 		if beresp == 'N' {
 			cn.hsVersion = versionPacket.version
@@ -2237,7 +2255,10 @@ func (cn *conn) startup(o values) (err error) {
 			break
 		} else if beresp == 'M' {
 			/* Backend doesnt support this version */
-			version, _ := cn.recvSingleByte()
+			version, rerr := cn.recvSingleByte()
+			if rerr != nil {
+				return fail("version negotiation", rerr)
+			}
 			elog.Debugf(chopPath(funName()), "Version received from backend : %c \n", version)
 			if version == '2' {
 				/* Backend that support handshake version 2 return the version number
@@ -2264,17 +2285,16 @@ func (cn *conn) startup(o values) (err error) {
 			elog.Debugln(chopPath(funName()), "Sending version ", versionPacket.version)
 			err = cn.send(b)
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
+				return fail("sending the protocol version", err)
 			}
 
 		} else if beresp == 'E' {
 			/* We no longer support the old startup packet approach for
 			 * establishing connection
 			 */
-			return elog.Fatalf(chopPath(funName()), "Bad attribute value error")
+			return fail("version negotiation", fmt.Errorf("smartwire: Bad attribute value error"))
 		} else {
-			return elog.Fatalf(chopPath(funName()), "Bad protocol error")
+			return fail("version negotiation", fmt.Errorf("smartwire: Bad protocol error"))
 		}
 
 	}
@@ -2298,29 +2318,18 @@ func (cn *conn) startup(o values) (err error) {
 	elog.Infoln("Send handshake information to server")
 	success, err := cn.Conn_send_database(o)
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("sending the database", err)
 	}
 
 	success = cn.Conn_set_next_dataprotocol()
+	err = nil // the bool-only step must not inherit an earlier err
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the data protocol", err)
 	}
 
 	success, err = cn.Conn_secure_session()
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the TLS negotiation", err)
 	}
 
 	switch cn.hsVersion {
@@ -2339,32 +2348,22 @@ func (cn *conn) startup(o values) (err error) {
 		break
 	}
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the handshake", err)
 	}
 
 	//Authenticate the user
 	success, err = cn.Conn_authenticate(o)
 	if success != true {
-		if err != nil {
-			return err
-		}
-		return nil
+		return fail("authentication", err)
 	}
 
 	//Restricted session related code
 	cn.commandNumber = -1
 
-	err = cn.Conn_send_query()
-	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+	// The session setup query (nz_encoding and friends): its error was
+	// ignored because the code tested the stale success flag.
+	if err = cn.Conn_send_query(); err != nil {
+		return fail("the session setup query", err)
 	}
 
 	cn.commandNumber = 0
