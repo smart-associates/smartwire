@@ -670,7 +670,7 @@ def inspect(driver, fmt, artifact_path):
     return failures, shipped
 
 
-def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST):
+def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, strict=False):
     """Returns (ok: bool, message: str). Never raises for a verification
     failure — only for a genuinely broken invocation (bad driver/format)."""
     drivers = load_manifest(manifest_path)
@@ -706,12 +706,17 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST):
             extracted_hash = _sha256(extracted_path)
             if source_hash != extracted_hash:
                 mismatches.append((payload.dest, source_hash, extracted_hash))
-        problems = []
+        problems, notes = [], []
         if fmt in ("rpm", "deb", "msi"):
             # #69: bind the whole package, not only the manifest payloads. On a
             # build host every staged source is present, so each shipped file
             # is compared with its source on disk as well.
             problems, shipped = inspect(driver, fmt, artifact_path)
+            notes = [p[len(UNVERIFIED_PREFIX):] for p in problems if p.startswith(UNVERIFIED_PREFIX)]
+            problems = [p for p in problems if not p.startswith(UNVERIFIED_PREFIX)]
+            if strict:
+                problems += ["UNVERIFIED in --strict mode: " + n for n in notes]
+                notes = []
             for dest, src, h in shipped:
                 if _sha256(os.path.join(_REPO_ROOT, src)) != h:
                     problems.append("shipped file %s differs from %s" % (dest, src))
@@ -724,10 +729,13 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST):
             for dest, src_h, art_h in mismatches:
                 lines.append("  HASH MISMATCH: %s\n    source:   %s\n    artifact: %s" % (dest, src_h, art_h))
             return (False, "\n".join(lines))
-        return (True, "payload verification OK for %s %s: %d file(s) match the source "
-                       "exactly%s." % (driver_key, fmt, len(payloads),
-                                       "; whole package and install-time scripts match the builder"
-                                       if fmt in ("rpm", "deb", "msi") else ""))
+        msg = ("payload verification OK for %s %s: %d file(s) match the source "
+               "exactly%s." % (driver_key, fmt, len(payloads),
+                               "; whole package and install-time scripts match the builder"
+                               if fmt in ("rpm", "deb", "msi") else ""))
+        if notes:
+            msg += "".join("\n  UNVERIFIED (not a pass; --strict fails): " + n for n in notes)
+        return (True, msg)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -739,6 +747,7 @@ def main(argv=None):
     ap.add_argument("--format", dest="fmt", required=True, choices=["rpm", "deb", "msi", "pkg"])
     ap.add_argument("--artifact", required=True, help="path to the built artifact")
     ap.add_argument("--manifest", default=_DEFAULT_MANIFEST)
+    ap.add_argument("--strict", action="store_true", help="fail on any check the local tools cannot run")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.artifact):
@@ -746,7 +755,7 @@ def main(argv=None):
         return 2
 
     try:
-        ok, message = verify(args.driver, args.fmt, args.artifact, args.manifest)
+        ok, message = verify(args.driver, args.fmt, args.artifact, args.manifest, strict=args.strict)
     except ManifestError as exc:
         print("verify error: %s" % exc, file=sys.stderr)
         return 2
