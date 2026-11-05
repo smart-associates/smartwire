@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -219,5 +220,69 @@ func TestCopyInResploopSurvivesMalformedError(t *testing.T) {
 	}
 	if ci.err == nil || !cn.bad {
 		t.Fatalf("err=%v bad=%v", ci.err, cn.bad)
+	}
+}
+
+// #56: a field size above the 64 KiB row limit is refused in the descriptor,
+// so no tuple can drive the CHAR/NCHAR pad loop with it. The test also guards
+// the boundary: the largest legal size is accepted.
+func TestDbosDescriptorHugeFieldSize(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	desc := func(size uint32) readBuf {
+		m := make(readBuf, 9*4+36+16)
+		binary.BigEndian.PutUint32(m[8*4:], 1)     // numFields
+		binary.BigEndian.PutUint32(m[9*4:], 2)     // field_type
+		binary.BigEndian.PutUint32(m[10*4:], size) // field_size
+		return m
+	}
+	for _, size := range []uint32{maxDbosFieldSize + 1, 1 << 30, 0x7fffffff, 0xffffffff} {
+		cn := &conn{}
+		res := &rows{cn: cn}
+		start := time.Now()
+		err := guarded(t, "fieldSize", cn, func() error { m := desc(size); res.Res_get_dbos_column_descriptions(&m); return nil })
+		wantProtocolError(t, "fieldSize", cn, err)
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("size %d: refusal took %v", size, d)
+		}
+	}
+	cn := &conn{}
+	res := &rows{cn: cn}
+	m := desc(maxDbosFieldSize)
+	if err := guarded(t, "max", cn, func() error { res.Res_get_dbos_column_descriptions(&m); return nil }); err != nil || cn.bad {
+		t.Fatalf("legal max size refused: err=%v bad=%v", err, cn.bad)
+	}
+	if got := res.dbosTupleDescriptor.field_size[0]; got != maxDbosFieldSize {
+		t.Fatalf("field_size %d", got)
+	}
+}
+
+// #56: CHAR stored varying and NCHAR pad to the declared width with one
+// allocation. The largest legal width pads in well under a second.
+func TestDbosCharPadding(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	rec := []byte{0, 0, 0, 4, 0, 'a', 'b'}
+	for _, tc := range []struct {
+		name      string
+		typ, size int
+		want      string
+	}{
+		{"varfixedchar", NzTypeVarFixedChar, 5, "ab   "},
+		{"nchar", NzTypeNChar, 20, "ab   "},
+		{"varfixedchar max", NzTypeVarFixedChar, maxDbosFieldSize, "ab" + strings.Repeat(" ", maxDbosFieldSize-2)},
+	} {
+		dest := make([]driver.Value, 1)
+		start := time.Now()
+		d := oneField(tc.typ, tc.size, 0, 0, 0)
+		d.fixedFieldsSize = 3 // the varying area starts after the 3-byte header
+		cn, err := readRow(t, tc.name, d, rec, dest)
+		if err != nil || cn.bad {
+			t.Fatalf("%s: err=%v bad=%v", tc.name, err, cn.bad)
+		}
+		if dest[0] != tc.want {
+			t.Fatalf("%s: got %d bytes %.20q", tc.name, len(dest[0].(string)), dest[0])
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("%s: took %v", tc.name, d)
+		}
 	}
 }

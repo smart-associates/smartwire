@@ -90,6 +90,23 @@ internal static class Kerberos42
             m = Connect(f, null, requireKrb: true);
             T.Check(m.Contains("without a Kerberos exchange"), $"bare AUTH_OK refused with RequireKerberos and no username, got: {m}");
         }
+        // #54: with Kerberos requested, a password auth code is refused and
+        // neither the password nor its salted hash is sent.
+        foreach (int code in new[] { 3, 5, 6 })
+            foreach (var (user, req) in new (string?, bool)[] { ("user@REALM", false), (null, true) })
+            {
+                using var f = new FakeNps(code, capture: true);
+                m = Connect(f, user, requireKrb: req);
+                var sent = f.Captured();
+                T.Check(m.Contains("refusing to send the password"), $"#54 code {code} user={user} req={req}: refused, got: {m}");
+                T.Check(sent.Length == 0, $"#54 code {code} user={user} req={req}: client sent {sent.Length} bytes after the auth code");
+            }
+        using (var f = new FakeNps(3, capture: true))   // control: no Kerberos, password is sent
+        {
+            m = Connect(f, null);
+            var sent = System.Text.Encoding.ASCII.GetString(f.Captured());
+            T.Check(sent.Contains("pw"), $"#54 control: password sent without Kerberos, got {sent.Length} bytes, msg: {m}");
+        }
         using (var f = new FakeNps(0))   // control: Kerberos not requested
         {
             m = Connect(f, null);

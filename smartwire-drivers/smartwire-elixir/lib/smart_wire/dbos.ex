@@ -56,6 +56,9 @@ defmodule SmartWire.Dbos do
         <<type::signed-32, size::signed-32, _true_size::32, offset::signed-32,
           phys::signed-32, _log::32, _null_ok::32, fixed::signed-32, _spring::32,
           bin::binary>> = bin
+        # A Netezza row holds at most 64 KiB; the size drives CHAR padding (#56).
+        if size < 0 or size > 65536,
+          do: raise(ArgumentError, "malformed row descriptor: field size #{size} out of range")
         {[%{type: type, size: size, offset: offset, phys: phys, fixed: fixed != 0} | acc], bin}
       end)
 

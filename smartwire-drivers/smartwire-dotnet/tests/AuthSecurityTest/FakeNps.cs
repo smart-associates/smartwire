@@ -11,8 +11,11 @@ internal sealed class FakeNps : IDisposable
     private readonly Task _task;
     public readonly List<int> Opcodes = new();
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    // capture: after the auth code (plus a 2-byte salt for codes 5/6), read
+    // what the client sends for up to 1 s into AfterAuth, then close (#54).
+    public readonly MemoryStream AfterAuth = new();
 
-    public FakeNps(int authCode)
+    public FakeNps(int authCode, bool capture = false)
     {
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
@@ -33,7 +36,15 @@ internal sealed class FakeNps : IDisposable
                     {
                         ns.Write(new byte[] { (byte)'R', (byte)(authCode >> 24), (byte)(authCode >> 16),
                                               (byte)(authCode >> 8), (byte)authCode });
+                        if (capture && (authCode == 5 || authCode == 6)) ns.Write(new byte[] { 7, 7 });
                         ns.Flush();
+                        if (capture)
+                        {
+                            client.ReceiveTimeout = 1000;
+                            var buf = new byte[4096];
+                            try { int r; while ((r = ns.Read(buf, 0, buf.Length)) > 0) lock (AfterAuth) AfterAuth.Write(buf, 0, r); }
+                            catch (Exception) { /* timeout or close */ }
+                        }
                         return;
                     }
                     ns.WriteByte((byte)'N');
@@ -61,6 +72,12 @@ internal sealed class FakeNps : IDisposable
     {
         Thread.Sleep(200);
         lock (Opcodes) return new List<int>(Opcodes);
+    }
+
+    public byte[] Captured()
+    {
+        _task.Wait(3000);
+        lock (AfterAuth) return AfterAuth.ToArray();
     }
 
     public void Dispose() => _listener.Stop();

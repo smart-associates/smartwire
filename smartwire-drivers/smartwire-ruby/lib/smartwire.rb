@@ -288,6 +288,12 @@ module SmartWire
 
     # ---- connect ------------------------------------------------------------
 
+    # True when the caller asked for certificate verification (#63).
+    def tls_verification_requested?
+      mode = (@ssl_verify || 'none').to_s.strip.downcase
+      mode != 'none' || !@ssl_root_cert.nil?
+    end
+
     def do_connect(host, port, database, user, password, security_level, kerberos,
                    ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil)
       @ssl_verify = ssl_verify
@@ -326,9 +332,17 @@ module SmartWire
       when 'N' # unsecured session -- unless the caller demanded TLS: the
         # answer byte is CLEARTEXT, so an on-path attacker can flip 'S' to
         # 'N' and strip the encryption. Level 3 = "only secured session".
+        # Certificate verification requested (ssl_verify ca/full or
+        # ssl_root_cert) is also a TLS requirement (#63), as in C/Rust/Go.
         if security_level >= 3
           raise Error, "server (or an on-path attacker) refused TLS ('N') " \
                        'but security_level 3 requires a secured session; ' \
+                       'refusing to continue in cleartext'
+        end
+        if tls_verification_requested?
+          raise Error, "server (or an on-path attacker) refused TLS ('N') " \
+                       'but certificate verification was requested (ssl_verify ' \
+                       "#{@ssl_verify.inspect}, ssl_root_cert #{@ssl_root_cert.inspect}); " \
                        'refusing to continue in cleartext'
         end
       when 'S'
@@ -1026,6 +1040,8 @@ module SmartWire
       num.times do
         f = body[pos, 36].unpack('l>9')
         pos += 36
+        # A Netezza row holds at most 64 KiB; the size drives CHAR padding (#56).
+        raise Error, "malformed row descriptor: field size #{f[1]} out of range" unless (0..65536).cover?(f[1])
         type << f[0]; size << f[1]; offset << f[3]; phys << f[4]; fixed << (f[7] != 0)
       end
       # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped

@@ -2334,6 +2334,25 @@ class IdaDataBase(object):
                                  "%r, a comma or a double quote" % (key, item, separator))
         return separator.join(items)
 
+    def _scalar_parameter(self, key, value):
+        """
+        GH #60: check a scalar string parameter of a stored procedure. INZA
+        splits the parameter string at each comma, also inside double quotes,
+        so a comma in a table name, a model name or a column name in
+        incolumn would add or override a parameter (for example outtable).
+        A value written as key="value" also must not hold a double quote.
+        Table names and incolumn keep their identifier double quotes.
+        Raises ValueError; nothing is sent.
+        """
+        if "," in value:
+            raise ValueError("Parameter %s: the value %r holds a comma, which "
+                             "INZA reads as the end of the parameter" % (key, value))
+        raw = key in ("intable", 'model', 'outtable', 'incolumn', 'nametable',
+                      'colPropertiesTable') or " " in value
+        if not raw and '"' in value:
+            raise ValueError("Parameter %s: the value %r holds a double quote"
+                             % (key, value))
+
     def _call_stored_procedure(self, sp_name, **kwargs):
         """
         Call a specific IDAX/INZA stored procedure and return its result.
@@ -2355,6 +2374,8 @@ class IdaDataBase(object):
         for key, value in six.iteritems(kwargs):
             if value is None:
                 continue  # Go to next iteration
+            if isinstance(value, six.string_types):
+                self._scalar_parameter(key, value)
             if isinstance(value, smartwire_pyida.frame.IdaDataFrame):
                 tmp_view_name = self._create_view(value)
                 tmp.append("%s=%s" % (key, tmp_view_name))

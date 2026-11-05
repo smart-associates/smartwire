@@ -219,6 +219,18 @@ defmodule SmartWire do
 
   # ---- connect internals -------------------------------------------------------
 
+  @doc false
+  def tls_verification_requested?(opts) do
+    mode =
+      opts
+      |> Keyword.get(:ssl_verify, "none")
+      |> to_string()
+      |> String.trim()
+      |> String.downcase()
+
+    mode != "none" or Keyword.get(opts, :ssl_root_cert) != nil
+  end
+
   defp do_connect(conn, user, password, level, tls_opts) do
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     send_msg(conn, <<@hsv2_client_begin::16, 6::16>>)
@@ -243,6 +255,15 @@ defmodule SmartWire do
                 "server (or an on-path attacker) refused TLS ('N') but " <>
                   "security_level 3 requires a secured session; refusing " <>
                   "to continue in cleartext"
+          end
+
+          # Certificate verification requested is also a TLS requirement (#63).
+          if tls_verification_requested?(tls_opts) do
+            raise Error,
+              message:
+                "server (or an on-path attacker) refused TLS ('N') but " <>
+                  "certificate verification was requested (ssl_verify/ssl_root_cert); " <>
+                  "refusing to continue in cleartext"
           end
 
           conn

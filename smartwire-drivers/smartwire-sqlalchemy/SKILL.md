@@ -19,7 +19,7 @@ that carries the charset + external-table + parameter fixes. See
 
 ## Where to get it
 - **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.4-py3-none-any.whl`
-  and `wheels/smartwire_python-1.17.6+smart.14-py3-none-any.whl`.
+  and `wheels/smartwire_python-1.17.6+smart.15-py3-none-any.whl`.
 - Fork source: the out-of-tree fork repo `smartwire-sqlalchemy-smart`, branch
   `smart/sqlalchemy2-compat`; its `README-SMART.md` has the full detail.
 - NOT vendored into SMF — SMF uses smartwire-python directly, not SQLAlchemy. This is
@@ -27,7 +27,7 @@ that carries the charset + external-table + parameter fixes. See
 
 ## Install
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.14-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.15-py3-none-any.whl
 pip install wheels/smartwire_sqlalchemy-11.1.1+smart.4-py3-none-any.whl
 ```
 ```python

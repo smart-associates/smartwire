@@ -97,6 +97,10 @@ internal static class Malformed52
         Expect("'X' truncated header", Cat(T1, Frame('X', BE(1)), Z));
         Expect("'X' huge field count", Cat(T1, X(int.MaxValue), Z));
         Expect("'X' negative field count", Cat(T1, X(-1), Z));
+        // #56: a field size above 64 KiB (it drives the CHAR padding) is refused
+        Expect("'X' field size 65537", Cat(T1, X(1, Fld(21, 65537, 4, 0, true)), Z));
+        Expect("'X' field size int.MaxValue", Cat(T1, X(1, Fld(25, int.MaxValue, 4, 0, true)), Z));
+        Expect("'X' field size negative", Cat(T1, X(1, Fld(21, -1, 4, 0, true)), Z));
 
         // 'Y'
         var x1 = X(1, Fld(3, 4, 4, 0, true));
