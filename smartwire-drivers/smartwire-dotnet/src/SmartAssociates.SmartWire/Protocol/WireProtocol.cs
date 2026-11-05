@@ -975,7 +975,6 @@ public sealed class WireProtocol : IDisposable
             return fs;
         }
 
-        bool existedBefore = File.Exists(path) || IsLink(path);
         string real = "";
         int fd = SysOpen(path, LinuxFlags(write), Convert.ToInt32("666", 8));
         if (fd < 0)
@@ -1013,10 +1012,9 @@ public sealed class WireProtocol : IDisposable
             if (refused is not null)
             {
                 handle.Dispose();
-                // A write open may have just created the file outside the root:
-                // remove it only if this open created it (it is still empty).
-                if (write && regular && !existedBefore && real.Length > 0)
-                    try { if (new FileInfo(real).Length == 0) File.Delete(real); } catch (Exception) { }
+                // No cleanup by path: a delete by name after the check could
+                // remove a file swapped in by someone else. A refused write open
+                // can leave an empty file; nothing is written to it.
                 return null;
             }
             var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
