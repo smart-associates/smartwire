@@ -240,6 +240,13 @@ impl ConnectOpts {
     }
 }
 
+/// (#39) True when the caller asked for certificate verification, which
+/// only means something over TLS.
+fn tls_verification_requested(opts: &ConnectOpts) -> bool {
+    let v = opts.ssl_verify.trim().to_ascii_lowercase();
+    v == "ca" || v == "full" || opts.ssl_root_cert.is_some()
+}
+
 /// A live connection to an NPS appliance.
 pub struct Connection {
     s: Box<dyn Stream>,
@@ -597,11 +604,14 @@ impl Connection {
                 // encryption the caller demanded. Level 3 means "only secured
                 // session" -- accepting 'N' under it silently voided that
                 // guarantee (and any ssl_verify with it). Fail closed.
-                if opts.security_level >= 3 {
+                // (#39) A requested certificate verification needs TLS too:
+                // ssl_verify ca/full or a root certificate make 'N' fatal.
+                if opts.security_level >= 3 || tls_verification_requested(opts) {
                     return Err(Error(
                         "server (or an on-path attacker) refused TLS ('N') but \
-                         security_level 3 requires a secured session; refusing to \
-                         continue in cleartext".into()));
+                         security_level 3 or a certificate verification setting \
+                         (ssl_verify ca/full, ssl_root_cert) requires a secured \
+                         session; refusing to continue in cleartext".into()));
                 }
             }
             b'S' => {
@@ -1450,6 +1460,71 @@ mod tests {
         // template "100-?" with -1 must not form a '--' comment
         let sql = format!("SELECT 100-{}", Value::Int(-1).literal().unwrap());
         assert!(!sql.contains("--"), "{sql}");
+    }
+
+
+    // ---- fake servers for the handshake tests (#39, #42) -----------------
+
+    fn read_frame(s: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut l = [0u8; 4];
+        s.read_exact(&mut l).ok()?;
+        let n = u32::from_be_bytes(l) as usize - 4;
+        let mut b = vec![0u8; n];
+        s.read_exact(&mut b).ok()?;
+        Some(b)
+    }
+
+    /// Serve the handshake up to an 'N' answer to SSL_NEGOTIATE. Returns what the
+    /// client sent after that answer (empty when it hung up at once).
+    fn serve_ssl_answer() -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            for _ in 0..3 {               // CLIENT_BEGIN, DB, SSL_NEGOTIATE
+                read_frame(&mut s).unwrap();
+                s.write_all(b"N").unwrap();
+            }
+            // the third 'N' above is the SSL answer; collect any later bytes
+            s.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            rest
+        });
+        (port, h)
+    }
+
+    fn opts_for(port: u16) -> ConnectOpts {
+        let mut o = ConnectOpts::new("127.0.0.1", "db", "u", "S3cretDummy");
+        o.port = port;
+        o
+    }
+
+    /// (#39) A pre-TLS 'N' must be fatal under every verification setting,
+    /// and the client must send nothing after it (no password frame).
+    #[test]
+    fn n_reply_is_fatal_when_verification_requested() {
+        for (verify, root) in [("ca", None), ("full", None), ("none", Some("/nonexistent.pem"))] {
+            let (port, h) = serve_ssl_answer();
+            let mut o = opts_for(port);
+            o.ssl_verify = verify.into();
+            o.ssl_root_cert = root.map(String::from);
+            let err = match Connection::connect(&o) { Err(e) => e, Ok(_) => panic!("connected") };
+            assert!(err.0.contains("refused TLS"), "{verify}/{root:?}: {}", err.0);
+            let rest = h.join().unwrap();
+            assert!(rest.is_empty(), "client sent bytes after 'N': {rest:?}");
+        }
+    }
+
+    /// (#39) Control: with no verification setting and level below 3, 'N'
+    /// still means "continue in the clear" (the client sends the USER frame).
+    #[test]
+    fn n_reply_is_accepted_without_verification() {
+        let (port, h) = serve_ssl_answer();
+        let o = opts_for(port);
+        let _ = Connection::connect(&o); // fails later (server hangs up); not the 'N' check
+        let rest = h.join().unwrap();
+        assert!(!rest.is_empty(), "client must carry on after 'N' by default");
     }
 
 
