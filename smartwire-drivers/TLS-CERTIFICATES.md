@@ -233,6 +233,17 @@ Host=nzhost.example.com;Database=DEVELOPMENT;Username=admin;Password=...;
 SecurityLevel=3;SslVerify=full;SslRootCert=/etc/smartwire/appliance-cert.pem
 ```
 
+Python (sync `smartwire`, #74):
+
+```python
+smartwire.connect(host="nzhost.example.com", port=5480, database="DEVELOPMENT",
+                  user="admin", password="...", securityLevel=3,
+                  ssl={"ssl_verify": "full",
+                       "ca_certs": "/etc/smartwire/appliance-cert.pem"})
+```
+
+A `ca_certs` without `ssl_verify` means `ca` (chain only), as before.
+
 `sslRootCert` on its own implies `ca`. Modes: `none` (encrypt only, the default),
 `ca` (validate the chain), `full` (chain **and** hostname).
 

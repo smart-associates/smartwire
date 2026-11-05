@@ -171,6 +171,32 @@ def _build_rpm(driver, fmt, control, out_dir):
     return final
 
 
+def deb_extra_files(name):
+    """Files every .deb stages beyond the manifest payloads, as (dest, src, mode).
+
+    One list, used by _build_deb and by verify_artifact.py (#69), so the
+    installer gate checks exactly what the builder ships. The setup scripts are
+    the same shared scripts as rpm/pkg/MSI -- see _postinstall_script's
+    docstring for why DBeaver is print-only here. merge-krb5.py MUST travel
+    alongside setup-kerberos.sh (see _MERGE_SCRIPT_SRC). Debian policy 12.5:
+    every package ships its copyright/licence text at
+    /usr/share/doc/<pkg>/copyright; NOTICE carries the third-party
+    attributions.
+    """
+    files = [(_KERBEROS_INSTALLED_PATH, _KERBEROS_SCRIPT_SRC, 0o755),
+             (_MERGE_INSTALLED_PATH, _MERGE_SCRIPT_SRC, 0o644)]
+    if name == "smartwire-jdbc":
+        files.append((_DBEAVER_INSTALLED_PATH, _DBEAVER_SCRIPT_SRC, 0o755))
+    files += [("/usr/share/doc/%s/copyright" % name, "LICENSE", 0o644),
+              ("/usr/share/doc/%s/NOTICE" % name, "NOTICE", 0o644)]
+    return files
+
+
+def deb_control_scripts(name):
+    """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69)."""
+    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc")}
+
+
 def _build_deb(driver, fmt, control, out_dir):
     """Build a .deb by staging a DEBIAN/ tree and calling dpkg-deb.
 
@@ -203,38 +229,16 @@ def _build_deb(driver, fmt, control, out_dir):
     # root, and there is no reliable way to identify the logged-in DBeaver
     # user from that context (SUDO_USER is only set for an interactive
     # sudo-invoked apt, never for a GUI package manager or scripted install).
-    kerberos_target = os.path.join(stage, _KERBEROS_INSTALLED_PATH.lstrip("/"))
-    os.makedirs(os.path.dirname(kerberos_target), exist_ok=True)
-    shutil.copy2(os.path.join(_REPO_ROOT, _KERBEROS_SCRIPT_SRC), kerberos_target)
-    os.chmod(kerberos_target, 0o755)
-    # merge-krb5.py MUST travel alongside setup-kerberos.sh -- see the
-    # _MERGE_SCRIPT_SRC comment above for the failure this fixes.
-    merge_target = os.path.join(stage, _MERGE_INSTALLED_PATH.lstrip("/"))
-    shutil.copy2(os.path.join(_REPO_ROOT, _MERGE_SCRIPT_SRC), merge_target)
-    os.chmod(merge_target, 0o644)
-    ship_dbeaver_registration = (name == "smartwire-jdbc")
-    if ship_dbeaver_registration:
-        dbeaver_target = os.path.join(stage, _DBEAVER_INSTALLED_PATH.lstrip("/"))
-        shutil.copy2(os.path.join(_REPO_ROOT, _DBEAVER_SCRIPT_SRC), dbeaver_target)
-        os.chmod(dbeaver_target, 0o755)
-
-    # Debian policy §12.5: every package must ship its copyright/licence text at
-    # /usr/share/doc/<pkg>/copyright. The metadata "License:" tag is not enough
-    # on its own -- the actual terms have to travel with the package. LICENSE is
-    # the MIT text for these (all packaged drivers are our clean-room code);
-    # NOTICE carries the third-party attributions (the dynamically linked system
-    # OpenSSL on the TLS-enabled deb, and fork provenance) so the redistribution
-    # obligations are shipped, not just recorded in the repo.
-    doc_dir = os.path.join(stage, "usr", "share", "doc", name)
-    os.makedirs(doc_dir, exist_ok=True)
-    shutil.copy2(os.path.join(_REPO_ROOT, "LICENSE"), os.path.join(doc_dir, "copyright"))
-    os.chmod(os.path.join(doc_dir, "copyright"), 0o644)
-    shutil.copy2(os.path.join(_REPO_ROOT, "NOTICE"), os.path.join(doc_dir, "NOTICE"))
-    os.chmod(os.path.join(doc_dir, "NOTICE"), 0o644)
-    postinst_path = os.path.join(stage, "DEBIAN", "postinst")
-    with open(postinst_path, "w", encoding="utf-8") as fh:
-        fh.write(_deb_postinst_script(ship_dbeaver_registration))
-    os.chmod(postinst_path, 0o755)
+    for dest, src, mode in deb_extra_files(name):
+        target = os.path.join(stage, dest.lstrip("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy2(os.path.join(_REPO_ROOT, src), target)
+        os.chmod(target, mode)
+    for script, text in deb_control_scripts(name).items():
+        script_path = os.path.join(stage, "DEBIAN", script)
+        with open(script_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(script_path, 0o755)
 
     final = os.path.join(out_dir, "%s-%s.deb" % (name, driver.version))
     # --root-owner-group avoids dpkg-deb defaulting ownership to the invoking

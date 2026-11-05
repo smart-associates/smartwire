@@ -39,11 +39,11 @@ def test_every_driver_covers_every_format():
             assert fmt in drv.build, "%s missing build command for %s" % (key, fmt)
 
 
-def test_all_versions_are_0_2_2():
-    # Package version == driver version; all five drivers declare 0.2.2
+def test_all_versions_are_0_2_3():
+    # Package version == driver version; all five drivers declare 0.2.3
     # (bumped from 0.1.0 for the security fixes, #36-#48).
     drivers = load_manifest(REPO_MANIFEST)
-    assert {d.version for d in drivers.values()} == {"0.2.2"}
+    assert {d.version for d in drivers.values()} == {"0.2.3"}
 
 
 def test_php_depends_on_libnz():

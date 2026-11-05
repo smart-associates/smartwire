@@ -139,6 +139,23 @@ class Handshake():
         self.guardium_clientHostName = gethostname()
         self.guardium_applName = path.basename(argv[0])
 
+    def _ssl_verify_mode(self):
+        """#74: the requested TLS verification mode: none, ca or full.
+
+        ``ssl={'ssl_verify': 'full', 'ca_certs': ...}`` checks the chain and
+        the dialled host name; ``'ca'`` checks the chain only; ``ca_certs``
+        alone means ``'ca'`` (as before); nothing means ``'none'``. This
+        mirrors smartwire_async._build_ssl_context."""
+        params = self.ssl_params if isinstance(self.ssl_params, dict) else {}
+        mode = str(params.get('ssl_verify') or 'none').strip().lower()
+        if mode == 'none' and params.get('ca_certs'):
+            mode = 'ca'
+        if mode not in ('none', 'ca', 'full'):
+            raise core.InterfaceError(
+                "ssl_verify must be none, ca or full (got %r)"
+                % params.get('ssl_verify'))
+        return mode
+
     def startup(self, database, securityLevel, user, password, pgOptions):
         #  Negotiate the handshake version (connection protocol)
         if not self.conn_handshake_negotiate(self._sock.write, self._sock.read,
@@ -328,7 +345,13 @@ class Handshake():
 
             if information == HSV2_SSL_CONNECT:
                 try:
-                    self._usock = ssl_context.wrap_socket(self._usock)
+                    # #74: in full mode bind the verified chain to the host
+                    # the caller dialled; before, no name was ever checked.
+                    if verify_mode == 'full':
+                        self._usock = ssl_context.wrap_socket(
+                            self._usock, server_hostname=self._krb_host)
+                    else:
+                        self._usock = ssl_context.wrap_socket(self._usock)
                     self._sock = core._ExactFile(
                         self._usock.makefile(mode="rwb"))
                     secured = True
@@ -355,10 +378,12 @@ class Handshake():
                         import ssl
 
                         ca_certs = self.ssl_params.get('ca_certs')
+                        verify_mode = self._ssl_verify_mode()
                         ssl_context = ssl.create_default_context(
                             cafile=ca_certs)
-                        ssl_context.check_hostname = False
-                        if ca_certs is None:
+                        # check_hostname must be set before verify_mode.
+                        ssl_context.check_hostname = (verify_mode == 'full')
+                        if verify_mode == 'none':
                             ssl_context.verify_mode = ssl.CERT_NONE
                         else:
                             ssl_context.verify_mode = ssl.CERT_REQUIRED
@@ -378,7 +403,7 @@ class Handshake():
                         # that converted a typo in a filename into an
                         # unencrypted connection. Only the
                         # prefer-secured-no-verification case may fall back.
-                        if ca_certs is not None or currSecLevel >= 3:
+                        if verify_mode != 'none' or currSecLevel >= 3:
                             raise core.InterfaceError(
                                 "TLS setup failed (%s) and the connection is "
                                 "configured for verification/securityLevel 3; "
@@ -414,11 +439,12 @@ class Handshake():
                     # AUTH_REQ_PASSWORD got the password in cleartext.
                     ssl_params = self.ssl_params if isinstance(
                         self.ssl_params, dict) else {}
-                    if ssl_params.get('ca_certs') and not secured:
+                    if self._ssl_verify_mode() != 'none' and not secured:
                         raise core.InterfaceError(
                             "server (or an on-path attacker) refused TLS "
-                            "('N') but ca_certs requests a verified TLS "
-                            "session; refusing to continue in cleartext")
+                            "('N') but ca_certs/ssl_verify requests a "
+                            "verified TLS session; refusing to continue in "
+                            "cleartext")
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")
                     information = 0

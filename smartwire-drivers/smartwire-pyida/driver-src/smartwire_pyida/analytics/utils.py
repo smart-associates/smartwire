@@ -17,7 +17,7 @@ from time import time
 import pandas as pd
 import random
 import re
-from smartwire_pyida.utils import quote_string, quote_identifier
+from smartwire_pyida.utils import quote_string, quote_identifier, inza_value, inza_list_item
 from smartwire_pyida.frame import IdaDataFrame
 from smartwire_pyida.analytics.auto_delete_context import AutoDeleteContext
 
@@ -38,13 +38,15 @@ def map_to_props(data: Dict[str, Any]) -> str:
         the output string
     """
 
+    # GH #70: every value passes the shared INZA check, so a comma in a model,
+    # user, owner or privilege value cannot add a parameter. Raises ValueError.
     ret = []
     for k, v in data.items():
         if isinstance(v, list):
             if len(v):
-                ret.append(f"{k}={';'.join(map(str, v))}")
+                ret.append(f"{k}={';'.join(inza_list_item(k, x) for x in v)}")
         elif v is not None:
-            ret.append(f"{k}={v}")
+            ret.append(f"{k}={inza_value(k, v)}")
     return ",".join(ret)
 
 def materialize_df(df: IdaDataFrame) -> Tuple[str, bool]:

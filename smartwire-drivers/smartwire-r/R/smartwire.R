@@ -769,8 +769,13 @@ sw_query_params <- function(con, sql, params) {
   if (d$fixed[i]) return(d$offset[i])
   p <- d$fixed_fields_size
   k <- d$offset[i]                        # offset holds the varying INDEX here
+  # #72: bound the server-chosen index and make each step move forward
+  # inside the record, as Perl .dbos_field_pos does (#59).
+  if (k < 0 || k > d$num_fields) stop(sprintf("malformed row: varying index %d out of range", k))
   while (k > 0) {
+    if (p < 0 || p + 2 > length(rec)) stop(sprintf("malformed row: varying field at %d past record end %d", p, length(rec)))
     len <- .le16(rec, p)
+    if (len < 2) stop(sprintf("malformed row: varying field length %d at %d", len, p))
     p <- p + if (len %% 2 == 0) len else len + 1L   # records pad to even
     k <- k - 1L
   }

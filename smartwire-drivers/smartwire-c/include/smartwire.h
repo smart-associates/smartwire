@@ -42,7 +42,7 @@ extern "C" {
 
 #include <stddef.h>
 
-#define SMARTWIRE_VERSION "0.2.2"
+#define SMARTWIRE_VERSION "0.2.3"
 
 /*
  * The version compiled INTO the shared library. Package verification needs a

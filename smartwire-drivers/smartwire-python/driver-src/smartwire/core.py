@@ -263,12 +263,41 @@ class _ExactFile(object):
     ConnectionClosedError in that case, in the handshake and after it.
     """
 
+    #: #73: the largest message body the client accepts (as the .NET driver).
+    MAX_READ = 1 << 30
+    #: Bodies above this size are read in pieces, so memory grows only with
+    #: the bytes that arrive (BufferedReader.read(n) allocates n bytes first).
+    CHUNK = 1 << 20
+
     def __init__(self, raw):
         self._raw = raw
 
+    def _malformed(self, msg):
+        #  A length the server chose is out of range: the stream is out of
+        #  sync, so close it; every later read then fails.
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+        raise ConnectionClosedError("malformed server message: " + msg)
+
     def read(self, n=-1):
-        data = self._raw.read(n)
-        if n is not None and n > 0 and len(data) < n:
+        if n is None or n < 0:
+            self._malformed("negative length %r" % (n,))
+        if n > self.MAX_READ:
+            self._malformed("length %d exceeds %d" % (n, self.MAX_READ))
+        if n <= self.CHUNK:
+            data = self._raw.read(n)
+        else:
+            parts, left = [], n
+            while left:
+                part = self._raw.read(min(left, self.CHUNK))
+                if not part:
+                    break
+                parts.append(part)
+                left -= len(part)
+            data = b"".join(parts)
+        if n > 0 and len(data) < n:
             raise ConnectionClosedError(
                 "server closed the connection (wanted %d bytes, got %d)"
                 % (n, len(data)))
@@ -2318,9 +2347,18 @@ class Connection():
         tupdesc.numFields = i_unpack(data, data_idx + 32)[0]
 
         data_idx += 36
+        # #72/#56: every count and size below comes from the server. A field
+        # count the body cannot hold, or a field size outside 0..65536, is a
+        # malformed descriptor (as in the other drivers).
+        if tupdesc.numFields < 0 or len(data) < 36 + 36 * tupdesc.numFields:
+            self._malformed_dbos("row descriptor declares %d fields in %d bytes"
+                                 % (tupdesc.numFields, len(data)))
         for ix in range(tupdesc.numFields):
             tupdesc.field_type.append(i_unpack(data, data_idx)[0])
-            tupdesc.field_size.append(i_unpack(data, data_idx + 4)[0])
+            fsize = i_unpack(data, data_idx + 4)[0]
+            if fsize < 0 or fsize > 65536:
+                self._malformed_dbos("field size %d out of range" % fsize)
+            tupdesc.field_size.append(fsize)
             tupdesc.field_trueSize.append(i_unpack(data, data_idx + 8)[0])
             tupdesc.field_offset.append(i_unpack(data, data_idx + 12)[0])
             tupdesc.field_physField.append(i_unpack(data, data_idx + 16)[0])
@@ -2332,6 +2370,15 @@ class Connection():
 
         tupdesc.DateStyle = i_unpack(data, data_idx)[0]
         tupdesc.EuroDates = i_unpack(data, data_idx + 4)[0]
+
+    def _malformed_dbos(self, msg):
+        """#72: a malformed DBOS descriptor or row leaves the stream in an
+        unknown state; close the connection and raise."""
+        try:
+            self.close()
+        except Exception:
+            pass
+        raise InterfaceError("malformed server message: " + msg)
 
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
@@ -2605,23 +2652,30 @@ class Connection():
                                                tupdesc.field_offset[cur_field])
 
         return self.CTable_i_varFieldPtr(data, tupdesc.fixedFieldsSize,
-                                         tupdesc.field_offset[cur_field])
+                                         tupdesc.field_offset[cur_field],
+                                         tupdesc.numFields)
 
     def CTable_i_fixedFieldPtr(self, data, offset):
         data = data[offset:]
         return data
 
-    def CTable_i_varFieldPtr(self, data, fixedOffset, varDex):
-
-        lenP = data[fixedOffset:]
+    def CTable_i_varFieldPtr(self, data, fixedOffset, varDex, numFields=None):
+        # #72: the varying index and every length word come from the server.
+        # Bound the index, keep each step inside the record and require each
+        # length word to be >= 2 so the walk always moves forward (as Perl
+        # _dbos_field_pos does, #59). Before, a zero length word with a
+        # server-chosen index of 2^31 spun the client for minutes per field.
+        if varDex < 0 or (numFields is not None and varDex > numFields):
+            self._malformed_dbos("varying index %d out of range" % varDex)
+        p = fixedOffset
         for ctr in range(varDex):
-            length = int.from_bytes(lenP[0:2], 'little')
-            if length % 2 == 0:
-                lenP = lenP[length:]
-            else:
-                lenP = lenP[length + 1:]
-
-        return lenP
+            if p < 0 or p + 2 > len(data):
+                self._malformed_dbos("varying field past the record end")
+            length = int.from_bytes(data[p:p + 2], 'little')
+            if length < 2:
+                self._malformed_dbos("varying field length %d" % length)
+            p += length if length % 2 == 0 else length + 1
+        return data[p:]
 
     def CTable_i_fieldType(self, tupdesc, coldex):
         return (tupdesc.field_type[coldex])

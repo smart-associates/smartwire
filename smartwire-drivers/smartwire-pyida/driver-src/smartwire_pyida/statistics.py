@@ -833,11 +833,11 @@ def train_test_split(idadf, train_table, test_table, id, fraction, seed):
     # wrote id, train_table and test_table into it unquoted.
     # GH #60: INZA splits the parameter string at each comma, so a comma in
     # a name would add or override a parameter.
+    # GH #70: fraction and seed pass the same check.
     for _key, _val in (("intable", table_name), ("id", id),
-                       ("traintable", train_table), ("testtable", test_table)):
-        if "," in str(_val):
-            raise ValueError("Parameter %s: the value %r holds a comma, which "
-                             "INZA reads as the end of the parameter" % (_key, _val))
+                       ("traintable", train_table), ("testtable", test_table),
+                       ("fraction", fraction), ("seed", seed)):
+        smartwire_pyida.utils.inza_value(_key, _val)
     params = ("intable = " + table_name + ",id = " + id + ",traintable = " + train_table +
               ",testtable= " + test_table + ",fraction= " + str(fraction) + ",seed=" + str(seed) +
               ",outtabletype=table")

@@ -94,4 +94,15 @@ for (fs in c(65537, 2147483647, -1)) {
 check(.dbos_parse(desc56(65536))$num_fields == 1L, "control: 65536 parses")
 cat("ok #56 R field size bounded\n")
 
+# #72: the varying index is bounded and every step must move forward
+vdesc <- function(idx) c(be(c(0,0,0,0,0,0,2,0,1)), be(c(16, 10, 0, idx, 0,0,0,0,0)))
+for (case in list(list(2147483647, "varying index"), list(-1, "varying index"), list(1, "varying field length 0"))) {
+  setTimeLimit(elapsed = 5, transient = TRUE)
+  e <- tryCatch(.dbos_field_pos(.dbos_parse(vdesc(case[[1]])), as.raw(c(0,0,0,0)), 1L), error = function(e) e)
+  setTimeLimit(elapsed = Inf)
+  check(inherits(e, "error") && grepl(case[[2]], conditionMessage(e)), sprintf("#72 idx %.0f: want '%s', got %s", case[[1]], case[[2]], if (inherits(e, "error")) conditionMessage(e) else format(e)))
+}
+check(.dbos_field_pos(.dbos_parse(vdesc(1)), as.raw(c(0,0,4,0,0x61,0x62)), 1L) == 6, "#72 control: one 4-byte field walks to 6")
+cat("ok #72 R varying walk bounded\n")
+
 if (failures > 0L) quit(status = 1L)
