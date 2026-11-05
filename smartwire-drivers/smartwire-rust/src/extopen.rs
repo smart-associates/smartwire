@@ -44,16 +44,28 @@ mod flags {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
               target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
     pub const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-    pub const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64",
+    // Linux: asm-generic/fcntl.h has O_NOFOLLOW = 0o400000 (x86, x86_64,
+    // riscv, s390x, loongarch64; mips and sparc use the same value, 0x20000).
+    // arm, aarch64 and powerpc override it to 0o100000. Any other Linux
+    // architecture gets 0: the open then follows links, so the lstat and
+    // dev/inode checks below are the only guard (fail closed on a link).
+    #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64",
+                                       target_arch = "riscv64", target_arch = "s390x",
+                                       target_arch = "loongarch64",
+                                       target_arch = "mips", target_arch = "mips64",
                                        target_arch = "sparc", target_arch = "sparc64")))]
-    pub const O_NOFOLLOW: i32 = 0x20000;
+    pub const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64",
+                                       target_arch = "powerpc", target_arch = "powerpc64")))]
+    pub const O_NOFOLLOW: i32 = 0o100000;
     #[cfg(all(target_os = "linux", not(any(target_arch = "x86", target_arch = "x86_64",
+                                           target_arch = "riscv64", target_arch = "s390x",
+                                           target_arch = "loongarch64",
                                            target_arch = "mips", target_arch = "mips64",
-                                           target_arch = "sparc", target_arch = "sparc64"))))]
-    pub const O_NOFOLLOW: i32 = 0o100000;   // asm-generic: aarch64, arm, riscv, powerpc, s390x
-    // Any other unix: no known value. Steps 1, 3, 4 and 5 still apply.
+                                           target_arch = "sparc", target_arch = "sparc64",
+                                           target_arch = "arm", target_arch = "aarch64",
+                                           target_arch = "powerpc", target_arch = "powerpc64"))))]
+    pub const O_NOFOLLOW: i32 = 0;
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
                   target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly",
                   target_os = "linux")))]
