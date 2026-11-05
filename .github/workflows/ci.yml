@@ -240,6 +240,7 @@ jobs:
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
       - run: ruby smartwire-ruby/test/security_44_42_test.rb
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
+      - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
