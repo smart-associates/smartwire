@@ -120,7 +120,7 @@ build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.
 # local_data_dir is set. Always built without TLS; needs no network.
 build/ext_links_test: test/ext_links_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ test/ext_links_test.c -ldl
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -o $@ test/ext_links_test.c -ldl
 
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an

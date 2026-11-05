@@ -22,7 +22,7 @@
 
 static smartwire_conn C;
 static int g_fd;                   /* server end of the socketpair */
-static char T[256], ROOT[256], OUT[300];
+static char T[256], ROOT[PATH_MAX], OUT[300]; /* realpath() needs PATH_MAX */
 
 static void begin(int with_root)
 {
@@ -130,14 +130,14 @@ int main(void)
 {
     snprintf(T, sizeof T, "/tmp/ext_links_test.XXXXXX");
     assert(mkdtemp(T));
-    char root_raw[512];
+    char root_raw[PATH_MAX + 64];
     snprintf(root_raw, sizeof root_raw, "%s/root", T);
     assert(mkdir(root_raw, 0700) == 0);
     assert(realpath(root_raw, ROOT));
     snprintf(OUT, sizeof OUT, "%s/outside_secret", T);
     put_file(OUT, "secret");
 
-    char p[512];
+    char p[PATH_MAX + 64];
 
     /* symlink at the final component pointing outside: unload and load */
     snprintf(p, sizeof p, "%s/link", ROOT);
