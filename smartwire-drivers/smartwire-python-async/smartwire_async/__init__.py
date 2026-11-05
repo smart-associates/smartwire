@@ -41,7 +41,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -73,6 +73,7 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 # _kerberos.py and Connection._kerberos_sendauth/_kerberos_gss.
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
+_MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 _T_DOUBLE, _T_INT, _T_FLOAT, _T_DATE, _T_NUMERIC = 2, 3, 4, 6, 7
@@ -146,9 +147,20 @@ class _Dbos:
     def _pos(self, rec: bytes, i: int) -> int:
         if self.ffixed[i]:
             return self.foffset[i]
+        idx = self.foffset[i]                # offset holds the varying INDEX
+        # #72: bound the server-chosen index, keep each step inside the record
+        # and require each length word to be >= 2, so the walk always moves
+        # forward. Before, a zero length word with an index of 2^31 blocked
+        # the event loop for minutes per field (Perl #59 is the reference).
+        if not 0 <= idx <= self.num_fields:
+            raise SmartWireError(f"malformed row descriptor: varying index {idx}")
         p = self.fixed_fields_size
-        for _ in range(self.foffset[i]):     # offset holds the varying INDEX
+        for _ in range(idx):
+            if p < 0 or p + 2 > len(rec):
+                raise SmartWireError("malformed dbos tuple: varying field past record end")
             ln = rec[p] | (rec[p + 1] << 8)
+            if ln < 2:
+                raise SmartWireError(f"malformed dbos tuple: varying length {ln}")
             p += ln if ln % 2 == 0 else ln + 1   # records pad to even
         return p
 
@@ -788,6 +800,13 @@ class Connection:
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
+        if load_from is not None and not 1 <= block <= _MAX_EXT_BLOCK:
+            # #71: a block size of 0 or less never gives a short read, so the
+            # loop below never ended and never awaited: it froze the event
+            # loop. Refuse it like a path refusal (ERROR frame, fixed text).
+            self._ext_refuse(f"external-table load refused: server block size "
+                             f"{block} is outside 1..{_MAX_EXT_BLOCK}")
+            load_from = None
         if load_from is not None and getattr(self, "_local_data_dir", None):
             # The parent check does not follow a symlink at the final
             # component. A load reads an existing file, so resolve the full
@@ -833,9 +852,10 @@ class Connection:
                 except OSError as e:              # a read failed mid-file
                     await self._ext_load_failed(e, load_from)
                     return
-                if data:
-                    self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
-                    await self._w.drain()
+                if not data:
+                    break                         # EOF (#71: never spin on b"")
+                self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
+                await self._w.drain()
                 if len(data) < block:
                     break                         # short block = EOF
         self._w.write(struct.pack(">i", _EXTAB_DONE))

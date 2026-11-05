@@ -74,4 +74,31 @@ end
 check(SmartWire.dbos_parse(Vector{UInt8}(desc56(65536))).num_fields == 1, "control: 65536 parses")
 println("ok #56 Julia field size bounded")
 
+# #72: the varying index is bounded and every step must move forward
+vdesc(idx) = Vector{UInt8}(vcat(reinterpret(UInt8, hton.(Int32[0,0,0,0,0,0,2,0,1])), reinterpret(UInt8, hton.(Int32[16,10,0,idx,0,0,0,0,0]))))
+for (idx, want) in ((2147483647, "varying index"), (-1, "varying index"), (1, "varying field length 0"))
+    t = @elapsed e = try SmartWire.field_pos(SmartWire.dbos_parse(vdesc(idx)), zeros(UInt8, 4), 1); nothing catch ex; ex end
+    check(e !== nothing && occursin(want, sprint(showerror, e)) && t < 2, "#72 idx $idx: want '$want' fast, got $e after $(round(t; digits=2)) s")
+end
+check(SmartWire.field_pos(SmartWire.dbos_parse(vdesc(1)), UInt8[0,0,4,0,UInt8('a'),UInt8('b')], 1) == 6, "#72 control: one 4-byte field walks to 6")
+println("ok #72 Julia varying walk bounded")
+
+# #68: a server length outside 0..1 GiB is refused before any allocation
+using Sockets
+let srv = listen(Sockets.localhost, 0)
+    port = Int(getsockname(srv)[2])
+    peer = @async accept(srv)
+    sock = connect(Sockets.localhost, port)
+    srvside = fetch(peer)
+    c = SmartWire.Connection(sock, C_NULL, C_NULL, "h", "d", "u", nothing, nothing, false)
+    for (hdr, label) in ((Int32(0x7FFFFFF0), "2 GiB"), (Int32(-1), "negative"))
+        write(srvside, hton(hdr)); write(srvside, UInt8[1, 2, 3]); flush(srvside)
+        t = @elapsed e = try SmartWire.read_body(c); nothing catch ex; ex end
+        check(e !== nothing && occursin("out of range", sprint(showerror, e)) && t < 2, "#68 $label length: must be refused at once, got $e after $(round(t; digits=2)) s")
+        readavailable(sock)
+    end
+    close(sock); close(srvside); close(srv)
+end
+println("ok #68 Julia read length bounded")
+
 exit(failures == 0 ? 0 : 1)

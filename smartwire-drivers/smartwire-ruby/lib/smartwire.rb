@@ -1056,8 +1056,14 @@ module SmartWire
     def field_pos(rec, i)
       return @offset[i] if @fixed[i]
       p = @fixed_fields_size
-      @offset[i].times do # offset holds the varying INDEX here
+      idx = @offset[i] # offset holds the varying INDEX here
+      # #72: bound the server-chosen index and make each step move forward
+      # inside the record, as Perl _dbos_field_pos does (#59).
+      raise Error, "malformed row: varying index #{idx} out of range" if idx < 0 || idx > @num_fields
+      idx.times do
+        raise Error, "malformed row: varying field at #{p} past record end #{rec.bytesize}" if p < 0 || p + 2 > rec.bytesize
         len = rec[p, 2].unpack1('v')
+        raise Error, "malformed row: varying field length #{len} at #{p}" if len < 2
         p += len.even? ? len : len + 1 # records pad to even
       end
       p

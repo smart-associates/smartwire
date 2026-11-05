@@ -3,7 +3,12 @@
 
 1. installers/SHA256SUMS must list exactly the installer files, and each hash
    must be correct.
-2. For each rpm, deb and msi, every payload file whose manifest source is
+2. For each rpm, deb and msi, verify_artifact.inspect() extracts the package
+   (listing it first and refusing absolute paths, ".." and symlinks), and
+   fails on any file the builder does not ship, on any missing file, and on
+   any install-time script (rpm scriptlets, deb maintainer scripts, MSI
+   custom actions) that differs from what build.py and the templates
+   generate (#69). Every shipped file whose source is
    tracked in git (the JDBC jar, the C header, the PHP binding) must equal the
    committed file byte for byte. check_jdbc_jar.py binds the jar to src/, so
    this gives source -> committed file -> shipped installer.
@@ -33,7 +38,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from manifest_loader import load_manifest  # noqa: E402
-from verify_artifact import _DEFAULT_MANIFEST, _EXTRACTORS  # noqa: E402
+from manifest_loader import ManifestError  # noqa: E402
+from verify_artifact import _DEFAULT_MANIFEST, UNVERIFIED_PREFIX, inspect  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLERS = os.path.join(REPO, "installers")
@@ -110,41 +116,37 @@ def main(argv=None):
         if not payloads:
             failures.append("%s: manifest has no payloads for %s %s" % (name, driver, fmt))
             continue
-        work = tempfile.mkdtemp(prefix="smartwire-installers-")
         try:
-            try:
-                resolve = _EXTRACTORS[fmt](os.path.join(installers_dir, name), work)
-            except (subprocess.CalledProcessError, OSError) as e:
-                failures.append("%s: cannot extract (%s)" % (name, e))
-                continue
-            n_git = n_build = 0
-            for p in payloads:
-                got = resolve(p.dest)
-                if not os.path.isfile(got):
-                    failures.append("%s: MISSING payload %s" % (name, p.dest))
-                    continue
-                h = sha256(got)
-                if p.src in tracked:
-                    n_git += 1
-                    if h != sha256(os.path.join(REPO, p.src)):
-                        failures.append("%s: %s differs from the committed %s" % (name, p.dest, p.src))
+            problems, shipped = inspect(drivers[driver], fmt, os.path.join(installers_dir, name))
+        except (subprocess.CalledProcessError, OSError, ManifestError) as e:
+            failures.append("%s: cannot extract (%s)" % (name, e))
+            continue
+        for pr in problems:
+            if pr.startswith(UNVERIFIED_PREFIX):
+                unverified.append("%s: %s" % (name, pr[len(UNVERIFIED_PREFIX):]))
+            else:
+                failures.append("%s: %s" % (name, pr))
+        n_git = n_build = 0
+        for dest, src, h in shipped:
+            if src in tracked:
+                n_git += 1
+                if h != sha256(os.path.join(REPO, src)):
+                    failures.append("%s: %s differs from the committed %s" % (name, dest, src))
+            else:
+                n_build += 1
+                untracked_seen.setdefault(src, {}).setdefault(h, []).append(name)
+                local = os.path.join(REPO, src)
+                if os.path.isfile(local):
+                    if h != sha256(local):
+                        failures.append("%s: %s differs from the local build output %s"
+                                        % (name, dest, src))
                 else:
-                    n_build += 1
-                    untracked_seen.setdefault(p.src, {}).setdefault(h, []).append(name)
-                    local = os.path.join(REPO, p.src)
-                    if os.path.isfile(local):
-                        if h != sha256(local):
-                            failures.append("%s: %s differs from the local build output %s"
-                                            % (name, p.dest, p.src))
-                    else:
-                        unverified.append("%s: %s (build output %s not on this machine)"
-                                          % (name, p.dest, p.src))
-            if n_git + n_build == 0:
-                failures.append("%s: no payload checked" % name)
-            print("%s: %d payload(s) equal to git, %d build output(s) not in git"
-                  % (name, n_git, n_build))
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+                    unverified.append("%s: %s (build output %s not on this machine)"
+                                      % (name, dest, src))
+        if n_git + n_build == 0:
+            failures.append("%s: no payload checked" % name)
+        print("%s: %d file(s) equal to git, %d build output(s) not in git, scripts %s"
+              % (name, n_git, n_build, "checked" if not problems else "FAILED"))
 
     failures += build_output_mismatches(untracked_seen)
 
@@ -154,7 +156,7 @@ def main(argv=None):
         failures += ["UNVERIFIED in --strict mode: " + u for u in unverified]
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
-    print("installers checked: %d, failures: %d, unverified build outputs: %d"
+    print("installers checked: %d, failures: %d, unverified (build outputs or unreadable rpm tags): %d"
           % (len(files), len(failures), len(unverified)))
     return 1 if failures else 0
 

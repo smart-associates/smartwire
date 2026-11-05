@@ -57,7 +57,30 @@ public final class WireConnection {
     static byte[] str(String s){ byte[] b=s.getBytes(StandardCharsets.UTF_8); byte[] r=new byte[b.length+1]; System.arraycopy(b,0,r,0,b.length); return r; }
     static byte[] cat(byte[]... parts){ int n=0; for(byte[] p:parts)n+=p.length; byte[] r=new byte[n]; int i=0; for(byte[] p:parts){System.arraycopy(p,0,r,i,p.length); i+=p.length;} return r; }
     int readByte() throws IOException { int b=in.read(); if(b<0) throw new EOFException("closed"); return b; }
-    byte[] readN(int n) throws IOException { if(n<0) throw new IOException("negative wire length "+n); byte[] b=new byte[n]; int off=0; while(off<n){int r=in.read(b,off,n-off); if(r<0) throw new EOFException(); off+=r;} return b; }
+    /** #67: upper bounds on server-chosen lengths (the .NET driver uses the
+     *  same 1 GiB message cap; external-table blocks and names are smaller). */
+    static final int MAX_MESSAGE_BYTES=1<<30, MAX_EXT_BLOCK=64<<20, MAX_LOAD_BLOCK=16<<20, MAX_EXT_NAME=65536;
+    /** A malformed server length: close the socket (every later call fails
+     *  at once) and throw. Always throws. */
+    IOException malformed(String what) {
+        try { if(sock!=null) sock.close(); } catch (IOException ignore) { }
+        return new IOException("malformed server message: "+what+"; the connection is closed");
+    }
+    /** Read n bytes. The buffer grows only as bytes arrive (at most 1 MiB
+     *  ahead), so a lying length cannot force a large allocation (#67). */
+    byte[] readN(int n) throws IOException {
+        if(n<0 || n>MAX_MESSAGE_BYTES) throw malformed("wire length "+n+" out of range 0.."+MAX_MESSAGE_BYTES);
+        byte[] b=new byte[Math.min(n, 1<<20)]; int off=0;
+        while(off<n){
+            if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
+            int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
+        }
+        return b;
+    }
+    /** Read an int32 length and require lo <= n <= hi. */
+    int readLen(int lo, int hi, String what) throws IOException {
+        int n=readI32(); if(n<lo || n>hi) throw malformed(what+" "+n+" out of range "+lo+".."+hi); return n;
+    }
     /** Auth tokens are small; a hostile server must not drive a 2 GB
      *  allocation from a length word (the C/Rust/Python ports cap at 1 MB). */
     byte[] readAuthToken() throws IOException { int n=readI32(); if(n<0||n>(1<<20)) throw new IOException("auth token length "+n+" out of range"); return readN(n); }
@@ -594,7 +617,7 @@ public final class WireConnection {
         NZ_JSON=30, NZ_JSONB=31, NZ_JSONPATH=32;
 
     /** Per-statement dbos tuple descriptor from the 'X' message. */
-    private static final class DbosDesc {
+    static final class DbosDesc {
         int nullsAllowed, fixedFieldsSize, numFields;
         int[] type, size, trueSize, offset, physField, fixedSize;
     }
@@ -641,11 +664,19 @@ public final class WireConnection {
 
     /** Byte offset of field i inside the record: fixed fields by offset,
      *  varying fields by walking the length-prefixed chain (offset = index). */
-    private static int fieldPos(DbosDesc d, byte[] rec, int i){
+    static int fieldPos(DbosDesc d, byte[] rec, int i) throws IOException {
         if(d.fixedSize[i]!=0) return d.offset[i];
+        // #72: the varying index comes from the server. Bound it by the field
+        // count and require each length word (it includes itself) to be >= 2
+        // inside the record, so the walk always moves forward and stops at
+        // the record end (as Perl Client.pm and Go/.NET do).
+        if(d.offset[i]<0 || d.offset[i]>d.numFields)
+            throw new IOException("malformed dbos tuple: varying index "+d.offset[i]+" out of range 0.."+d.numFields);
         int p=d.fixedFieldsSize;
         for(int v=0; v<d.offset[i]; v++){
+            if(p<0 || p+2>rec.length) throw new IOException("malformed dbos tuple: varying field past record end");
             int len=leU16(rec,p);
+            if(len<2) throw new IOException("malformed dbos tuple: varying field length "+len);
             p += (len%2==0) ? len : len+1;   // records pad varying fields to even length
         }
         return p;
@@ -953,7 +984,7 @@ public final class WireConnection {
     private java.io.OutputStream extUnloadInit() throws IOException {
         readN(10);                       // client version / format / buf size — not needed
         readN(16);                       // reserved
-        int fnLen=readI32();
+        int fnLen=readLen(0, MAX_EXT_NAME, "unload file name length");
         String fname=new String(readN(fnLen),StandardCharsets.UTF_8).trim();
         int nul=fname.indexOf('\0'); if(nul>=0) fname=fname.substring(0,nul); // strip NUL terminator if counted
         // GH #5: the unload path WRITES the server-named file — the most
@@ -986,7 +1017,7 @@ public final class WireConnection {
             while(true){
                 int status=readI32();
                 if(status==EXTAB_SOCK_DATA){
-                    byte[] block=readN(readI32());
+                    byte[] block=readN(readLen(0, MAX_EXT_BLOCK, "unload block length"));
                     if(f!=null) f.write(block);   // refused: drain to nowhere, fail at 'Z' 
                 } else if(status==EXTAB_SOCK_DONE){
                     return;
@@ -1176,6 +1207,11 @@ public final class WireConnection {
         out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
         readN(4);                        // format (unused)
         int blockSize=readI32();
+        // #67: a block size outside 1..16 MiB (as the C and Rust drivers) is
+        // refused with the ERROR frame before any allocation; a negative value
+        // used to raise NegativeArraySizeException, 0 an empty DONE load.
+        if(blockSize<1 || blockSize>MAX_LOAD_BLOCK)
+            { extLoadSend(fn.toString(), "load: bad block size "+blockSize, "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
         // A refusal (GH #5, #51) answers with EXTAB_SOCK_ERROR and the fixed
         // text, never DONE: DONE reads as an empty file and an autocommit load
         // would commit 0 rows. The server then ends the session, so
@@ -1272,7 +1308,7 @@ public final class WireConnection {
      * drivers.
      */
     private void extReceiveLogFile() throws IOException {
-        int dirLen=readI32();
+        int dirLen=readLen(0, MAX_EXT_NAME, "log directory length");
         // The directory string arrives NUL-terminated and the terminator is
         // counted in the length — strip it, or java.io rejects the path
         // ("Invalid file path" = embedded NUL).
@@ -1293,7 +1329,7 @@ public final class WireConnection {
         }
         try(java.io.OutputStream fo=sink){
             while(true){
-                int n=readI32();
+                int n=readLen(0, MAX_EXT_BLOCK, "log block length");
                 if(n==0) break;          // zero length = end of file stream
                 byte[] blk=readN(n);
                 if(fo!=null) fo.write(blk);

@@ -55,6 +55,7 @@ jobs:
           python test/kerberos_mutual_test.py
           python test/exttab_symlink_test.py
           python test/ssl_strip_verify_test.py
+          python test/security_71_72_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -66,6 +67,7 @@ jobs:
           python test/prepare_render_test.py
           python test/handshake_security_test.py
           python test/auth_digest_log_test.py
+          python test/security_72_74_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -82,6 +84,7 @@ jobs:
           python test/procedure_list_test.py
           python test/ae_test.py
           python test/parameter_injection_60_test.py
+          python test/parameter_injection_70_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -241,7 +244,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm2cpio cpio msitools python3-yaml
+      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml python3-rpm
       - run: python3 packaging/verify_installers.py
 
   dotnet:

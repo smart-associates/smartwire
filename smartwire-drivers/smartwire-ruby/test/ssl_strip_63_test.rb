@@ -71,4 +71,17 @@ d = SmartWire::DbosDesc.parse(desc(65_536))
 check(d.instance_variable_get(:@num_fields) == 1, 'control: 65536 parses')
 puts 'ok #56 Ruby field size bounded'
 
+# #72: the varying index is bounded and every step must move forward
+require 'timeout'
+def vdesc(idx) = [0, 0, 0, 0, 0, 0, 2, 0, 1].pack('l>9') + [16, 10, 0, idx, 0, 0, 0, 0, 0].pack('l>9')
+rec0 = "\0\0\0\0"
+{ 2_147_483_647 => 'varying index', -1 => 'varying index', 1 => 'varying field length 0' }.each do |idx, want|
+  err = begin
+    Timeout.timeout(5) { SmartWire::DbosDesc.parse(vdesc(idx)).field_pos(rec0, 0) }; nil
+  rescue SmartWire::Error, Timeout::Error => e; e; end
+  check(err.is_a?(SmartWire::Error) && err.message.include?(want), "#72 idx #{idx}: want '#{want}', got #{err.inspect}")
+end
+check(SmartWire::DbosDesc.parse(vdesc(1)).field_pos("\0\0\x04\0ab", 0) == 6, '#72 control: one 4-byte field walks to 6')
+puts 'ok #72 Ruby varying walk bounded'
+
 exit($failures.zero? ? 0 : 1)

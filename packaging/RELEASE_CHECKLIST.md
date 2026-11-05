@@ -38,6 +38,13 @@ ownership boundary as `build.py`/`publish.py`.
 
 ## 3. Payload hash verification (MANDATORY — this is the GH #11 gate)
 
+- [ ] `verify_artifact.py` is strict by default (#69): a check that the local
+      tools cannot run fails. Do not pass `--allow-unverified` for a release.
+      On the repository, run `python3 packaging/verify_installers.py --strict`
+      on a build host that holds every build output: it must report
+      0 failures and 0 unverified. The gate needs `rpm`, `python3-rpm`,
+      `rpm2cpio`, `cpio`, `dpkg-deb` and `msitools`.
+
 - [ ] `python3 verify_artifact.py --driver <d> --format <f> --artifact
       <path>` for every artifact from step 2. Every payload's SHA-256 inside
       the artifact MUST match the source file it was built from.

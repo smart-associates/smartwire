@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.15`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.16`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.15-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.16-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,22 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.16 (November 2026) — security audit run 3 (#72, #73, #74)
+
+- **#74: `ssl={'ssl_verify': 'full', 'ca_certs': ...}` checks the host name.**
+  Before, the driver set `check_hostname=False` on every path, so a
+  certificate for any other name from a trusted CA was accepted. The modes
+  are `none`, `ca` (chain only; `ca_certs` alone still means this) and
+  `full` (chain and the dialled host name or IP), as in the other drivers.
+  `ssl_verify` `ca`/`full` also makes a cleartext `N` reply fatal.
+- **#73: server lengths are capped.** A message body below 0 or above
+  1 GiB closes the connection with `ConnectionClosedError`; bodies above
+  1 MiB are read in pieces, so memory grows only with the bytes that arrive.
+- **#72: the DBOS varying-field walk is bounded.** A varying index outside
+  `0..numFields`, a length word below 2 or a step past the record end, a
+  field size outside 0..65536 or a field count the body cannot hold raise
+  `InterfaceError` and close the connection.
 
 ## smart.15 (November 2026) — #64
 

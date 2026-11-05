@@ -2327,11 +2327,7 @@ class IdaDataBase(object):
         if not values:
             raise ValueError("Parameter %s: an empty list has no value" % key)
         separator = ";"
-        items = [str(value) for value in values]
-        for item in items:
-            if separator in item or "," in item or '"' in item or not item:
-                raise ValueError("Parameter %s: the value %r is empty or holds "
-                                 "%r, a comma or a double quote" % (key, item, separator))
+        items = [smartwire_pyida.utils.inza_list_item(key, value, separator) for value in values]
         return separator.join(items)
 
     def _scalar_parameter(self, key, value):
@@ -2344,14 +2340,9 @@ class IdaDataBase(object):
         Table names and incolumn keep their identifier double quotes.
         Raises ValueError; nothing is sent.
         """
-        if "," in value:
-            raise ValueError("Parameter %s: the value %r holds a comma, which "
-                             "INZA reads as the end of the parameter" % (key, value))
         raw = key in ("intable", 'model', 'outtable', 'incolumn', 'nametable',
                       'colPropertiesTable') or " " in value
-        if not raw and '"' in value:
-            raise ValueError("Parameter %s: the value %r holds a double quote"
-                             % (key, value))
+        smartwire_pyida.utils.inza_value(key, value, quoted=not raw)
 
     def _call_stored_procedure(self, sp_name, **kwargs):
         """
@@ -2388,7 +2379,8 @@ class IdaDataBase(object):
             elif isinstance(value, list):
                 tmp.append("%s=\"%s\"" % (key, self._list_parameter(key, value)))  # lint: not-an-identifier
             else:
-                tmp.append("%s=%s" % (key, value))
+                # GH #70: a non-string scalar is written with str(); check it too.
+                tmp.append("%s=%s" % (key, smartwire_pyida.utils.inza_value(key, value)))
         try:
             # Smart Associates: the parameter string is one SQL literal, so a
             # quote in a name or a value (legal in a Netezza identifier)

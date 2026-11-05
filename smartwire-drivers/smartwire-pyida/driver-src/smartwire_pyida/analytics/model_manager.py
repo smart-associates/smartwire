@@ -62,7 +62,7 @@ class ModelManager:
             True if the model with the given name exists, otherwise False
         """
 
-        ret = self.idadb.ida_query(f'call NZA..MODEL_EXISTS({quote_string("model=" + str(name))})')
+        ret = self.idadb.ida_query(f'call NZA..MODEL_EXISTS({quote_string(map_to_props({"model": name}))})')
         return not ret.empty and ret[0]
 
     def drop_model(self, name: str):
@@ -76,7 +76,7 @@ class ModelManager:
         """
 
         if self.model_exists(name):
-            self.idadb.ida_query(f'call NZA..DROP_MODEL({quote_string("model=" + str(name))})')
+            self.idadb.ida_query(f'call NZA..DROP_MODEL({quote_string(map_to_props({"model": name}))})')
     
     def copy_model(self, name: str, copy_name: str):
         """
@@ -93,7 +93,7 @@ class ModelManager:
             The name of the copy of the model to be created in the current database
         """
         
-        self.idadb.ida_query(f'call NZA..COPY_MODEL({quote_string("model=" + str(name) + ",copy=" + str(copy_name))})')
+        self.idadb.ida_query(f'call NZA..COPY_MODEL({quote_string(map_to_props({"model": name, "copy": copy_name}))})')
     
 
     def alter_model(self, model: str, name: str=None, owner: str=None, description: str=None, 

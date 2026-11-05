@@ -12,17 +12,16 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-05): all 18 installers are current, build 77, version 0.2.2.**
-> Rebuilt for security audit run 2 (#54 to #65): with Kerberos requested,
-> the .NET and JDBC drivers refuse a password request; every driver refuses
-> a DBOS field size above 64 KiB; the Rust driver returns errors instead of
-> panics on malformed server messages. Built from branch
-> `security-run2-54-64`: `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2 on
-> the Windows host from payloads cross-built on Linux; `.pkg` on the Mac,
-> with the C and Rust libraries built natively and the same JDBC jar and
-> .NET assembly as the other formats. Every artifact passed
-> `verify_artifact.py`, and CI runs `packaging/verify_installers.py` on
-> this folder (`packaging/proof/transcripts/installers-build-77.log`).
+> **Rebuild status (2026-11-05): all 18 installers are current, build 78, version 0.2.3.**
+> Rebuilt for security audit run 3 (#67 to #74): server-chosen lengths are
+> capped in JDBC, sync Python and Julia; the DBOS varying-field walk is
+> bounded in every driver; sync Python offers `ssl_verify=full` with a
+> hostname check. Built from branch `security-run3-67-74`: `.rpm`/`.deb` on
+> Linux; `.msi` with WiX 5.0.2 on the Windows host from payloads cross-built
+> on Linux; `.pkg` on the Mac. Every rpm, deb and msi passed the
+> whole-package gate (`verify_installers.py --strict`: 18 checked,
+> 0 failures, 0 unverified), and every pkg passed `verify_artifact.py` on the
+> Mac (`packaging/proof/transcripts/installers-build-78.log`).
 > Not repeated for this build: an install and uninstall test on each platform.
 
 ## Which package do I want?

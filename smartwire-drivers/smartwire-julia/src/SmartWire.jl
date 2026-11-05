@@ -124,18 +124,27 @@ function raw_write(c::Connection, data::Vector{UInt8})
     end
 end
 
+# #68: a server length is bounded (as .NET MaxMessageBytes), and the TLS path
+# grows its buffer in chunks as bytes arrive, so a 4-byte header cannot make
+# the client reserve 2 GiB before any data.
+const MAX_MESSAGE_BYTES = 1 << 30
+const READ_CHUNK = 1 << 20
+const MAX_EXT_NAME = 65536
+
 function read_n(c::Connection, n::Integer)::Vector{UInt8}
+    (n < 0 || n > MAX_MESSAGE_BYTES) && throw(SmartWireError("malformed server message: length $n out of range"))
     n == 0 && return UInt8[]
     if c.tls == C_NULL
         buf = read(c.sock, n)
         length(buf) == n || throw(SmartWireError("connection closed mid-message"))
         return buf
     end
-    buf = Vector{UInt8}(undef, n); got = 0
+    buf = Vector{UInt8}(undef, min(n, READ_CHUNK)); got = 0
     while got < n
+        got == length(buf) && resize!(buf, min(n, 2 * length(buf)))
         r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid},
                                      (pointer(buf) + got)::Ptr{UInt8},
-                                     (n - got)::Cint)::Cint
+                                     (length(buf) - got)::Cint)::Cint
         r > 0 || throw(SmartWireError("SSL_read failed"))
         got += r
     end
@@ -145,6 +154,11 @@ end
 read_byte(c::Connection) = read_n(c, 1)[1]
 read_i32(c::Connection) = ntoh(reinterpret(Int32, read_n(c, 4))[1])
 read_body(c::Connection) = read_n(c, read_i32(c))
+function read_ext_name(c::Connection)
+    n = read_i32(c)
+    (n < 0 || n > MAX_EXT_NAME) && throw(SmartWireError("malformed server message: file name length $n out of range"))
+    read_n(c, n)
+end
 
 pack_i16(v) = UInt8[(v >> 8) & 0xFF, v & 0xFF]
 pack_i32(v) = UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
@@ -913,7 +927,7 @@ end
 function ext_unload_init(c::Connection)
     read_n(c, 10); read_n(c, 16)
     # path may arrive NUL-terminated with the NUL counted — strip it
-    path = strip(split(String(read_n(c, read_i32(c))), '\0')[1])
+    path = strip(split(String(read_ext_name(c)), '\0')[1])
     # Refused: keep speaking the protocol -- ack and stream as usual -- but send
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
@@ -1047,7 +1061,7 @@ function ext_load_fail(c::Connection, e, path::String; wire_msg::Union{String,No
 end
 
 function ext_receive_log(c::Connection)
-    dir = strip(split(String(read_n(c, read_i32(c))), '\0')[1])  # NUL counted
+    dir = strip(split(String(read_ext_name(c)), '\0')[1])  # NUL counted
     name = UInt8[]
     while (b = read_byte(c)) != 0x00
         push!(name, b)
@@ -1121,8 +1135,14 @@ end
 function field_pos(d::DbosDesc, rec::Vector{UInt8}, i::Int)
     d.ffixed[i] && return Int(d.foffset[i])
     p = d.fixed_fields_size
-    for _ in 1:d.foffset[i]            # offset holds the varying INDEX here
+    idx = Int(d.foffset[i])            # offset holds the varying INDEX here
+    # #72: bound the server-chosen index and make each step move forward
+    # inside the record, as Perl _dbos_field_pos does (#59).
+    (idx < 0 || idx > d.num_fields) && error("malformed row: varying index $idx out of range")
+    for _ in 1:idx
+        (p < 0 || p + 2 > length(rec)) && error("malformed row: varying field at $p past record end $(length(rec))")
         len = le16(rec, p)
+        len < 2 && error("malformed row: varying field length $len at $p")
         p += iseven(len) ? len : len + 1   # records pad to even
     end
     p

@@ -56,6 +56,38 @@ def quote_names(names):
     """
     return ", ".join(quote_identifier(name) for name in names)
 
+def inza_value(key, value, quoted=False):
+    """
+    GH #60, #70: the one check for a value that goes into an INZA parameter
+    string ("key=value,key=value"). INZA splits that string at each comma,
+    also inside double quotes, so a comma in a value would add or override a
+    parameter (for example a second model= or privilege=). A value that is
+    written as key="value" (quoted=True) also must not hold a double quote.
+    Returns str(value); raises ValueError, so nothing is sent.
+    """
+    text = str(value)
+    if "," in text:
+        raise ValueError("Parameter %s: the value %r holds a comma, which "
+                         "INZA reads as the end of the parameter" % (key, text))
+    if quoted and '"' in text:
+        raise ValueError("Parameter %s: the value %r holds a double quote"
+                         % (key, text))
+    return text
+
+
+def inza_list_item(key, value, separator=";"):
+    """
+    GH #60, #70: check one entry of an INZA list parameter (A;B). The entry
+    must not be empty and must not hold the separator, a comma or a double
+    quote. Returns str(value); raises ValueError.
+    """
+    text = str(value)
+    if not text or separator in text or "," in text or '"' in text:
+        raise ValueError("Parameter %s: the value %r is empty or holds "
+                         "%r, a comma or a double quote" % (key, text, separator))
+    return text
+
+
 def quote_string(text):
     """
     Return text as an SQL string literal: in single quotes, with each single

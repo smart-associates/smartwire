@@ -85,11 +85,23 @@ defmodule SmartWire.Dbos do
   # Byte offset of a field: fixed fields directly by offset; varying fields
   # by walking the even-padded length-prefixed chain (offset = varying INDEX).
   defp field_pos(_d, _rec, %{fixed: true, offset: o}), do: o
-  defp field_pos(d, rec, %{offset: idx}), do: walk_varying(rec, d.fixed_fields_size, idx)
+  defp field_pos(d, rec, %{offset: idx}) do
+    # #72: the varying index comes from the server. Bound it by the field
+    # count, and make every step stay inside the record and move forward,
+    # as Perl _dbos_field_pos does (#59).
+    if idx < 0 or idx > d.num_fields,
+      do: raise(ArgumentError, "malformed row: varying index #{idx} out of range")
+
+    walk_varying(rec, d.fixed_fields_size, idx)
+  end
 
   defp walk_varying(_rec, p, 0), do: p
-  defp walk_varying(rec, p, n) do
+  defp walk_varying(rec, p, n) when n > 0 do
+    if p < 0 or p + 2 > byte_size(rec),
+      do: raise(ArgumentError, "malformed row: varying field at #{p} past record end #{byte_size(rec)}")
+
     <<_::binary-size(p), len::little-16, _::binary>> = rec
+    if len < 2, do: raise(ArgumentError, "malformed row: varying field length #{len} at #{p}")
     len = if rem(len, 2) == 0, do: len, else: len + 1 # records pad to even
     walk_varying(rec, p + len, n - 1)
   end

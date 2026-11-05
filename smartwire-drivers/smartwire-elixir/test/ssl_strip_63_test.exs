@@ -69,3 +69,22 @@ for fs <- [65537, 2147483647, -1] do
 end
 check.(SmartWire.Dbos.parse(desc.(65536)).num_fields == 1, "control: 65536 parses")
 IO.puts("ok #56 Elixir field size bounded")
+
+# #72: the varying index is bounded and every step must move forward
+vdesc = fn idx -> <<0::32, 0::32, 0::32, 0::32, 0::32, 0::32, 2::32, 0::32, 1::signed-32,
+                    16::signed-32, 10::signed-32, 0::32, idx::signed-32, 0::32, 0::32, 0::32, 0::32, 0::32>> end
+for {idx, want} <- [{2147483647, "varying index"}, {-1, "varying index"}, {1, "varying field length 0"}] do
+  task = Task.async(fn ->
+    try do
+      SmartWire.Dbos.decode_tuple(SmartWire.Dbos.parse(vdesc.(idx)), <<4::32, 0, 0, 0, 0>>, 1); :decoded
+    rescue
+      e in ArgumentError -> e.message
+    end
+  end)
+  r = case Task.yield(task, 5000) || Task.shutdown(task, :brutal_kill) do
+        {:ok, v} -> v
+        nil -> :spinning
+      end
+  check.(is_binary(r) and String.contains?(r, want), "#72 idx #{idx}: want #{inspect(want)}, got #{inspect(r)}")
+end
+IO.puts("ok #72 Elixir varying walk bounded")
