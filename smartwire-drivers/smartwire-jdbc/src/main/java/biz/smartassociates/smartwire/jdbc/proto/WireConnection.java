@@ -351,6 +351,15 @@ public final class WireConnection {
         out.write(payload);
     }
 
+    /** True when the caller asked for TLS in any way that a cleartext 'N'
+     *  reply would void: securityLevel 3, a certificate check, or a pinned
+     *  root certificate (#39). */
+    boolean requiresTls(int securityLevel){
+        return securityLevel>=3
+            || "ca".equals(sslVerify) || "full".equals(sslVerify)
+            || (sslRootCert!=null && !sslRootCert.isEmpty());
+    }
+
     void expectN(String step) throws IOException {
         int r=readByte();
         if(r=='N') return;
@@ -397,12 +406,14 @@ public final class WireConnection {
         if(s=='N'){
             // The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
             // to 'N' and strip the TLS the caller demanded. Level 3 means
-            // "only secured session" -- accepting 'N' under it silently
-            // voided that guarantee (and any sslVerify with it). Fail closed.
-            if(securityLevel>=3) throw new IOException(
+            // "only secured session". A certificate check (sslVerify=ca/full
+            // or sslRootCert) is a demand for TLS too: it runs only after
+            // an 'S', so accepting 'N' would void it silently (#39). Fail
+            // closed.
+            if(requiresTls(securityLevel)) throw new IOException(
                 "server (or an on-path attacker) refused TLS ('N') but "
-                +"securityLevel=3 requires a secured session; refusing to "
-                +"continue in cleartext");
+                +"TLS is required (securityLevel=3, sslVerify=ca/full or "
+                +"sslRootCert is set); refusing to continue in cleartext");
             /* unsecured session */
         }
         else if(s=='S'){
