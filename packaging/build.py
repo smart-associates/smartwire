@@ -192,6 +192,10 @@ def deb_extra_files(name):
     return files
 
 
+# Mode of every DEBIAN/ maintainer script; verify_artifact.py checks it (#69).
+DEB_SCRIPT_MODE = 0o755
+
+
 def deb_control_scripts(name):
     """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69)."""
     return {"postinst": _deb_postinst_script(name == "smartwire-jdbc")}
@@ -238,7 +242,7 @@ def _build_deb(driver, fmt, control, out_dir):
         script_path = os.path.join(stage, "DEBIAN", script)
         with open(script_path, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(script_path, 0o755)
+        os.chmod(script_path, DEB_SCRIPT_MODE)
 
     final = os.path.join(out_dir, "%s-%s.deb" % (name, driver.version))
     # --root-owner-group avoids dpkg-deb defaulting ownership to the invoking

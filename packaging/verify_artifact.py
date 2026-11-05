@@ -160,10 +160,6 @@ _EXTRACTORS = {"rpm": _extract_rpm, "deb": _extract_deb, "msi": _extract_msi,
 _RPM_SCRIPT_TAGS = {"%pre": "PREIN", "%post": "POSTIN", "%preun": "PREUN",
                     "%postun": "POSTUN", "%pretrans": "PRETRANS",
                     "%posttrans": "POSTTRANS", "%verifyscript": "VERIFYSCRIPT"}
-# MSI rows that WiX extensions add on their own (util:CloseApplication, the
-# UI extension). They run code from the extensions' Binary rows, which are
-# WiX toolset output and not repository source.
-_WIX_EXTENSION_CA_SOURCES = {"Wix4UtilCA_X64", "WixUiCa_X64"}
 
 
 def _rendered(driver, fmt):
@@ -247,21 +243,334 @@ def _msi_expected(driver):
     return files, actions
 
 
-def _msi_actual_actions(artifact):
-    if shutil.which("msiinfo") is None:
-        raise ManifestError("msiinfo not found (part of msitools) -- needed to read the MSI CustomAction table")
-    rows = subprocess.check_output(["msiinfo", "export", artifact, "CustomAction"]).decode("utf-8", "replace").splitlines()[3:]
-    out, extension = {}, []
-    for row in rows:
-        if not row.strip():
+# ---- #69 review follow-up: interpreters, triggers, modes, MSI tables ---------
+
+# Interpreter tag of each rpm script tag. The builder writes plain `%post`
+# sections (no -p), which rpmbuild records as /bin/sh.
+_RPM_PROG_TAGS = {t: t + "PROG" for t in _RPM_SCRIPT_TAGS.values()}
+_RPM_DEFAULT_PROG = "/bin/sh"
+# Script and trigger tags the builder never generates. Any value fails. The
+# *UNTRANS tags exist only in rpm >= 4.20; a local rpm that does not know a
+# tag cannot read it, and the gate reports that as a limit, not a pass.
+_RPM_FORBIDDEN_TAGS = ("PREUNTRANS", "POSTUNTRANS", "PREUNTRANSPROG", "POSTUNTRANSPROG",
+                       "FILETRIGGERSCRIPTS", "FILETRIGGERSCRIPTPROG",
+                       "TRANSFILETRIGGERSCRIPTS", "TRANSFILETRIGGERSCRIPTPROG")
+
+
+def _rpm_known_tags():
+    out = subprocess.check_output(["rpm", "--querytags"], stderr=subprocess.DEVNULL)
+    return set(out.decode("utf-8", "replace").split())
+
+
+def _rpm_expected_meta(driver):
+    """Interpreters and file modes that the rendered spec produces."""
+    from renderers import package_name
+    spec = _rendered(driver, "rpm").replace("%{name}", package_name(driver))
+    modes = {}
+    for m in re.finditer(r"^install\s+-D\s+-m\s+(\d+)\s+%\{_sourcedir\}/\S+\s+%\{buildroot\}(\S+)\s*$", spec, re.M):
+        modes[m.group(2)] = int(m.group(1), 8)
+    progs = {}
+    for line in spec.splitlines():
+        words = line.split()
+        if words and words[0] in _RPM_SCRIPT_TAGS:
+            prog = words[words.index("-p") + 1] if "-p" in words else _RPM_DEFAULT_PROG
+            progs[_RPM_PROG_TAGS[_RPM_SCRIPT_TAGS[words[0]]]] = prog
+    filetriggers = bool(re.search(r"^%(trans)?filetrigger", spec, re.M))
+    return {"modes": modes, "progs": progs, "filetriggers": filetriggers}
+
+
+def _rpm_query(artifact, fmt):
+    return subprocess.check_output(["rpm", "-qp", "--nosignature", "--qf", fmt, artifact],
+                                   stderr=subprocess.DEVNULL).decode("utf-8", "replace")
+
+
+def _rpm_actual_meta(artifact):
+    known = _rpm_known_tags()
+    progs = {}
+    for tag in _RPM_PROG_TAGS.values():
+        v = _rpm_query(artifact, "%%{%s}" % tag).strip()
+        if v != "(none)":
+            progs[tag] = v
+    forbidden, unknown = {}, []
+    for tag in _RPM_FORBIDDEN_TAGS:
+        if tag not in known:
+            unknown.append(tag)
             continue
-        cols = row.split("\t")
-        action, source, target = cols[0], cols[2] if len(cols) > 2 else "", cols[3] if len(cols) > 3 else ""
-        if action.startswith("Wix") and source in _WIX_EXTENSION_CA_SOURCES:
-            extension.append(action)
+        v = _rpm_query(artifact, "[%%{%s}\n]" % tag).strip()
+        if v and v != "(none)":
+            forbidden[tag] = v
+    ft = subprocess.check_output(["rpm", "-qp", "--nosignature", "--filetriggers", artifact],
+                                 stderr=subprocess.DEVNULL).decode("utf-8", "replace").strip()
+    files = {}
+    for line in _rpm_query(artifact, "[%{FILEMODES:octal}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILENAMES}\n]").splitlines():
+        if line.strip():
+            mode, user, group, path = line.split("\t", 3)
+            files[path] = (int(mode, 8), user, group)
+    return {"progs": progs, "forbidden": forbidden, "unknown_tags": unknown,
+            "filetriggers": ft, "files": files}
+
+
+def _owner_mode_problems(path, mode, user, group, want_mode=None):
+    """Fail on a wrong owner, setuid/setgid/sticky or world-write bits, or a
+    mode other than the builder's (when the builder sets one)."""
+    out = []
+    perm = mode & 0o7777
+    if (user, group) != ("root", "root"):
+        out.append("%s is owned by %s:%s, not root:root" % (path, user, group))
+    if perm & 0o7000:
+        out.append("%s has setuid/setgid/sticky bits (mode %04o)" % (path, perm))
+    if perm & 0o002:
+        out.append("%s is world-writable (mode %04o)" % (path, perm))
+    if want_mode is not None and perm != want_mode:
+        out.append("%s has mode %04o, the builder sets %04o" % (path, perm, want_mode))
+    return out
+
+
+def check_rpm_meta(expected, actual):
+    failures = []
+    for tag in sorted(set(expected["progs"]) | set(actual["progs"])):
+        want, got = expected["progs"].get(tag), actual["progs"].get(tag)
+        if want != got:
+            failures.append("rpm interpreter %s is %r, the builder produces %r" % (tag, got, want))
+    for tag, v in sorted(actual["forbidden"].items()):
+        failures.append("rpm %s present but not generated by the builder: %s" % (tag, v[:80]))
+    if actual["filetriggers"] and not expected["filetriggers"]:
+        failures.append("rpm file triggers present but not generated by the builder")
+    for path, (mode, user, group) in sorted(actual["files"].items()):
+        if not stat.S_ISREG(mode):
+            failures.append("rpm member %s is not a regular file" % path)
+            continue
+        if path not in expected["modes"]:
+            continue   # reported as "file not produced by the builder" elsewhere
+        failures += _owner_mode_problems(path, mode, user, group, expected["modes"][path])
+    return failures
+
+
+_PERM_BITS = (("r", 0o400), ("w", 0o200), ("x", 0o100), ("r", 0o040), ("w", 0o020), ("x", 0o010),
+              ("r", 0o004), ("w", 0o002), ("x", 0o001))
+
+
+def _perm_to_mode(perm):
+    """'-rwsr-xr-x' -> st_mode bits (type plus permission and special bits)."""
+    mode = {"-": stat.S_IFREG, "d": stat.S_IFDIR}.get(perm[0], 0)
+    for i, (ch, bit) in enumerate(_PERM_BITS):
+        c = perm[1 + i]
+        if c in (ch, "s", "t"):
+            mode |= bit
+    if perm[3] in "sS":
+        mode |= 0o4000
+    if perm[6] in "sS":
+        mode |= 0o2000
+    if perm[9] in "tT":
+        mode |= 0o1000
+    return mode
+
+
+def _tar_listing(text):
+    """Parse `tar tv` style lines (dpkg-deb -c) into {path: (mode, user, group)}."""
+    out = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        perm, owner, rest = line.split(None, 2)
+        path = rest.split(None, 3)[-1]
+        user, _, group = owner.partition("/")
+        out["/" + path[2:] if path.startswith("./") else path] = (_perm_to_mode(perm), user, group)
+    return out
+
+
+def _deb_expected_meta(driver, fmt):
+    import build
+    from renderers import package_name
+    modes = {p.dest: int(p.mode, 8) for p in driver.payloads[fmt]}
+    for dest, _src, mode in build.deb_extra_files(package_name(driver)):
+        modes[dest] = mode
+    scripts = {"/" + n: build.DEB_SCRIPT_MODE for n in build.deb_control_scripts(package_name(driver))}
+    return {"modes": modes, "control_modes": scripts}
+
+
+def _deb_actual_meta(artifact):
+    data = subprocess.check_output(["dpkg-deb", "-c", artifact]).decode("utf-8", "replace")
+    p1 =subprocess.Popen(["dpkg-deb", "--ctrl-tarfile", artifact], stdout=subprocess.PIPE)
+    ctrl = subprocess.check_output(["tar", "tvf", "-"], stdin=p1.stdout)
+    p1.stdout.close()
+    if p1.wait() != 0:
+        raise ManifestError("dpkg-deb --ctrl-tarfile failed for %s" % artifact)
+    return {"data": _tar_listing(data), "control": _tar_listing(ctrl.decode("utf-8", "replace"))}
+
+
+def check_deb_meta(expected, actual):
+    failures = []
+    for path, (mode, user, group) in sorted(actual["data"].items()):
+        if stat.S_ISDIR(mode):
+            failures += _owner_mode_problems(path + "/" if not path.endswith("/") else path, mode, user, group)
+        elif path in expected["modes"]:
+            failures += _owner_mode_problems(path, mode, user, group, expected["modes"][path])
         else:
-            out[action] = target
-    return out, extension
+            failures += _owner_mode_problems(path, mode, user, group)
+    for path, (mode, user, group) in sorted(actual["control"].items()):
+        if path in ("/", ""):
+            continue
+        failures += ["control member " + f for f in
+                     _owner_mode_problems(path, mode, user, group, expected["control_modes"].get(path))]
+    return failures
+
+
+# MSI CustomAction Type bits (Windows Installer SDK, "Custom Action Types").
+_MSI_TYPE_EXE_IN_DIRECTORY = 34          # msidbCustomActionTypeExe | TypeDirectory
+_MSI_EXECUTE = {"immediate": 0, "deferred": 1024, "rollback": 1280, "commit": 1536}
+_MSI_RETURN = {"check": 0, "ignore": 64, "asyncWait": 128, "asyncNoWait": 192}
+_MSI_NO_IMPERSONATE = 2048
+_MSI_SEQUENCE_TABLES = ("InstallExecuteSequence", "InstallUISequence", "AdminExecuteSequence",
+                        "AdminUISequence", "AdvtExecuteSequence")
+# Rows that the WiX 5.0.2 extensions add when the wxs uses them. They are
+# WiX toolset output, pinned here by the toolset version the build uses
+# (packaging/proof/transcripts/installers-build-*.log); the CA code itself
+# lives in the extension Binary streams, which no repository source can bind:
+# that is the one documented limit of this gate.
+_WIX5_EXTENSIONS = {
+    "<util:CloseApplication": {
+        "actions": {"Wix4CloseApplications_X64": (1, "Wix4UtilCA_X64", "WixCloseApplications"),
+                    "Wix4CloseApplicationsDeferred_X64": (3073, "Wix4UtilCA_X64", "WixCloseApplicationsDeferred"),
+                    "Wix4CheckRebootRequired_X64": (65, "Wix4UtilCA_X64", "WixCheckRebootRequired")},
+        "sequence": {("InstallExecuteSequence", "Wix4CloseApplications_X64"): "VersionNT > 400",
+                     ("InstallExecuteSequence", "Wix4CheckRebootRequired_X64"): 'NOT REMOVE~="ALL" AND VersionNT > 400'},
+        "binaries": {"Wix4UtilCA_X64"},
+        "tables": {"Wix4CloseApplication"},
+        "doaction": set(),
+    },
+    "<ui:WixUI": {
+        "actions": {"WixUIPrintEula_X64": (65, "WixUiCa_X64", "PrintEula")},
+        "sequence": {},
+        "binaries": {"WixUiCa_X64", "WixUI_Bmp_Banner", "WixUI_Bmp_Dialog", "WixUI_Ico_Exclam",
+                     "WixUI_Ico_Info", "WixUI_Bmp_New", "WixUI_Bmp_Up"},
+        "tables": {"ControlEvent", "Control", "CheckBox", "ListBox", "ControlCondition", "Dialog",
+                   "TextStyle", "RadioButton", "EventMapping", "UIText", "InstallUISequence",
+                   "AdminUISequence"},
+        "doaction": {"WixUIPrintEula_X64"},
+    },
+}
+# Tables every WiX package of this shape has. Any other table must be
+# declared by an element in the rendered wxs (see _MSI_ELEMENT_TABLES), so a
+# Registry, ServiceInstall, SelfReg, Shortcut or similar table that the
+# builder did not ask for fails the gate.
+_MSI_BASE_TABLES = {"_SummaryInformation", "_ForceCodepage", "_Validation", "Property", "Upgrade",
+                    "LaunchCondition", "Directory", "File", "Component", "CreateFolder", "CustomAction",
+                    "Feature", "FeatureComponents", "Binary", "AdminExecuteSequence",
+                    "AdvtExecuteSequence", "InstallExecuteSequence", "Media", "MsiFileHash"}
+_MSI_ELEMENT_TABLES = {"<Environment": "Environment", "<RegistryValue": "Registry",
+                       "<RegistryKey": "Registry", "<ServiceInstall": "ServiceInstall",
+                       "<ServiceControl": "ServiceControl", "<Shortcut": "Shortcut",
+                       "<IniFile": "IniFile", "<RemoveFile": "RemoveFile"}
+
+
+def _xml_attrs(text):
+    return {k: html.unescape(a or b) for k, a, b in re.findall(r"(\w+)=(?:\"([^\"]*)\"|'([^']*)')", text)}
+
+
+def _msi_expected_tables(driver):
+    """Every CustomAction row (Type, Source, Target), every sequence row that
+    runs a custom action, the Environment rows, and the allowed table set."""
+    wxs = _rendered(driver, "msi")
+    actions, sequence, doaction, binaries = {}, {}, set(), set()
+    tables = set(_MSI_BASE_TABLES)
+    for m in re.finditer(r"<CustomAction\b(.*?)/>", wxs, re.S):
+        a = _xml_attrs(m.group(1))
+        if set(a) - {"Id", "Directory", "ExeCommand", "Execute", "Impersonate", "Return"} or \
+                "Directory" not in a or "ExeCommand" not in a:
+            raise ManifestError("custom action %s uses a form the gate cannot compute" % a.get("Id"))
+        t = _MSI_TYPE_EXE_IN_DIRECTORY + _MSI_EXECUTE[a.get("Execute", "immediate")] + _MSI_RETURN[a.get("Return", "check")]
+        if a.get("Impersonate", "yes") == "no":
+            t += _MSI_NO_IMPERSONATE
+        actions[a["Id"]] = (t, a["Directory"], a["ExeCommand"])
+    for block in re.finditer(r"<(%s)>(.*?)</\1>" % "|".join(_MSI_SEQUENCE_TABLES), wxs, re.S):
+        for m in re.finditer(r"<Custom\b(.*?)/>", block.group(2), re.S):
+            a = _xml_attrs(m.group(1))
+            sequence[(block.group(1), a["Action"])] = a.get("Condition", "")
+    for marker, ext in _WIX5_EXTENSIONS.items():
+        if marker in wxs:
+            actions.update(ext["actions"])
+            sequence.update(ext["sequence"])
+            doaction |= ext["doaction"]
+            binaries |= ext["binaries"]
+            tables |= ext["tables"]
+    for marker, table in _MSI_ELEMENT_TABLES.items():
+        if marker in wxs:
+            tables.add(table)
+    env = {}
+    for m in re.finditer(r"<Component\b[^>]*\bId=\"([^\"]+)\"(.*?)</Component>", wxs, re.S):
+        for e in re.finditer(r"<Environment\b(.*?)/>", m.group(2), re.S):
+            a = _xml_attrs(e.group(1))
+            prefix = {"set": "=", "create": "+", "remove": "!"}[a.get("Action", "set")]
+            if a.get("Permanent", "no") == "no":
+                prefix += "-"
+            if a.get("System", "no") == "yes":
+                prefix += "*"
+            value = {"all": "%s", "last": "[~];%s", "first": "%s;[~]"}[a.get("Part", "all")] % a["Value"]
+            env[a["Id"]] = (prefix + a["Name"], value, m.group(1))
+    return {"actions": actions, "sequence": sequence, "doaction": doaction, "binaries": binaries,
+            "tables": tables, "environment": env}
+
+
+def _msi_rows(artifact, table):
+    rows = subprocess.check_output(["msiinfo", "export", artifact, table]).decode("utf-8", "replace").splitlines()[3:]
+    return [r.split("\t") for r in rows if r.strip()]
+
+
+def _msi_actual_tables(artifact):
+    if shutil.which("msiinfo") is None:
+        raise ManifestError("msiinfo not found (part of msitools) -- needed to read the MSI tables")
+    tables = set(subprocess.check_output(["msiinfo", "tables", artifact]).decode("utf-8", "replace").split())
+    actions = {r[0]: (int(r[1]), r[2] if len(r) > 2 else "", r[3] if len(r) > 3 else "")
+               for r in _msi_rows(artifact, "CustomAction")}
+    sequence = {}
+    for t in _MSI_SEQUENCE_TABLES:
+        if t in tables:
+            for r in _msi_rows(artifact, t):
+                if r[0] in actions:
+                    sequence[(t, r[0])] = r[1] if len(r) > 1 else ""
+    doaction = set()
+    if "ControlEvent" in tables:
+        doaction = {r[3] for r in _msi_rows(artifact, "ControlEvent") if len(r) > 3 and r[2] == "DoAction"}
+    binaries = {r[0] for r in _msi_rows(artifact, "Binary")} if "Binary" in tables else set()
+    env = {}
+    if "Environment" in tables:
+        env = {r[0]: (r[1], r[2], r[3]) for r in _msi_rows(artifact, "Environment")}
+    return {"actions": actions, "sequence": sequence, "doaction": doaction, "binaries": binaries,
+            "tables": tables, "environment": env}
+
+
+def check_msi_tables(expected, actual):
+    failures = []
+    for k in sorted(set(actual["actions"]) | set(expected["actions"])):
+        want, got = expected["actions"].get(k), actual["actions"].get(k)
+        if want is None:
+            failures.append("custom action %s not generated by the builder" % k)
+        elif got is None:
+            failures.append("custom action %s missing" % k)
+        else:
+            for i, field in enumerate(("Type", "Source", "Target")):
+                if want[i] != got[i]:
+                    failures.append("custom action %s %s is %r, the builder produces %r" % (k, field, got[i], want[i]))
+    for k in sorted(set(actual["sequence"]) | set(expected["sequence"])):
+        want, got = expected["sequence"].get(k), actual["sequence"].get(k)
+        if want is None:
+            failures.append("%s schedules custom action %s, the builder does not" % k)
+        elif got is None:
+            failures.append("%s does not schedule custom action %s" % k)
+        elif want != got:
+            failures.append("%s condition of %s is %r, the builder produces %r" % (k[0], k[1], got, want))
+    for a in sorted(actual["doaction"] - expected["doaction"]):
+        failures.append("ControlEvent DoAction %s not generated by the builder" % a)
+    for b in sorted(actual["binaries"] - expected["binaries"]):
+        failures.append("Binary stream %s not generated by the builder" % b)
+    for t in sorted(actual["tables"] - expected["tables"]):
+        failures.append("MSI table %s not declared by the builder's wxs" % t)
+    for k in sorted(set(actual["environment"]) | set(expected["environment"])):
+        want, got = expected["environment"].get(k), actual["environment"].get(k)
+        if want != got:
+            failures.append("Environment row %s is %r, the builder produces %r" % (k, got, want))
+    return failures
 
 
 def _walk_files(workdir):
@@ -316,6 +625,13 @@ def inspect(driver, fmt, artifact_path):
                     failures.append("install-time script %s missing" % k)
                 elif (is_.strip() if fmt == "rpm" else is_) != (want.strip() if fmt == "rpm" else want):
                     failures.append("install-time script %s differs from the builder output" % k)
+            if fmt == "rpm":
+                # Limit: tags in meta["unknown_tags"] (rpm >= 4.20 *UNTRANS)
+                # cannot be read by an older local rpm, which also cannot
+                # run them; see _RPM_FORBIDDEN_TAGS.
+                failures += check_rpm_meta(_rpm_expected_meta(driver), _rpm_actual_meta(artifact_path))
+            else:
+                failures += check_deb_meta(_deb_expected_meta(driver, fmt), _deb_actual_meta(artifact_path))
         elif fmt == "msi":
             files, actions = _msi_expected(driver)
             names = {}
@@ -330,14 +646,7 @@ def inspect(driver, fmt, artifact_path):
                     failures.append("file name shipped more than once: %s" % n)
                 else:
                     shipped.append((names[n][0], files[n], _sha256(os.path.join(workdir, names[n][0]))))
-            have, _ext = _msi_actual_actions(artifact_path)
-            for k in sorted(set(have) | set(actions)):
-                if k not in actions:
-                    failures.append("custom action %s not generated by the builder" % k)
-                elif k not in have:
-                    failures.append("custom action %s missing" % k)
-                elif have[k] != actions[k]:
-                    failures.append("custom action %s command differs from the builder output" % k)
+            failures += check_msi_tables(_msi_expected_tables(driver), _msi_actual_tables(artifact_path))
         else:
             raise ManifestError("inspect() does not support format %r" % fmt)
     finally:
