@@ -10,6 +10,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use crate::extopen::{self, OpenFail};
 use crate::hash;
 use crate::kerberos;
 use crate::latin9;
@@ -306,6 +307,9 @@ impl Write for ClosedStream {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+/// Fixed text of the EXTAB error frame for a refused load (never a reason).
+const EXT_REFUSED_MSG: &str = "external table path refused by client policy";
+
 impl Connection {
     // ---- external-table path containment (GH #5) --------------------------
 
@@ -374,6 +378,24 @@ impl Connection {
             return None;
         }
         Some(resolved.to_string_lossy().into_owned())
+    }
+
+    /// (#51) Open a path that `checked_ext_path` allowed. With
+    /// `local_data_dir` unset this is the plain open, unchanged. With it set,
+    /// the final component is opened without following a link and the opened
+    /// file is validated (see `extopen`).
+    fn open_ext_file(&self, path: &str, load: bool) -> std::result::Result<std::fs::File, OpenFail> {
+        match &self.local_data_dir {
+            None => {
+                let r = if load {
+                    std::fs::File::open(path)
+                } else {
+                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                };
+                r.map_err(OpenFail::Io)
+            }
+            Some(root) => extopen::open_checked(path, load, root),
+        }
     }
 
     // ---- low-level reads/writes (message envelope is BIG-endian) ----------
@@ -998,13 +1020,26 @@ impl Connection {
         // Refused: keep speaking the protocol — ack and stream as usual — but send
         // the bytes to the null device so nothing lands outside the allowlist and
         // no temp litter is left. The statement fails at 'Z'.
-        let target = self.checked_ext_path(path)
-            .unwrap_or_else(|| "/dev/null".to_string());
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(&target)
-            .map_err(|e| Error(format!("unload: cannot open {target}: {e}")))?;
+        let f = match self.checked_ext_path(path) {
+            Some(target) => match self.open_ext_file(&target, false) {
+                Ok(f) => f,
+                Err(OpenFail::Violation(why)) => {       // GH #51: same path as a containment refusal
+                    self.ext_refuse(why);
+                    Self::open_null_device("unload")?
+                }
+                Err(OpenFail::Io(e)) => return Err(Error(format!("unload: cannot open {target}: {e}"))),
+            },
+            None => Self::open_null_device("unload")?,
+        };
         self.s.write_all(&[0, 0, 0, 0])?;
         self.s.flush()?;
         Ok(f)
+    }
+
+    /// The null device, where refused output goes so the protocol continues.
+    fn open_null_device(what: &str) -> Result<std::fs::File> {
+        std::fs::OpenOptions::new().create(true).append(true).open("/dev/null")
+            .map_err(|e| Error(format!("{what}: cannot open /dev/null: {e}")))
     }
 
     /// 'U' — unload data blocks: int32 status; DATA carries int32 len + bytes,
@@ -1055,17 +1090,21 @@ impl Connection {
         let load_from = match self.checked_ext_path(&path) {
             Some(p) => p,
             None => {
-                // The version exchange has happened and the server is waiting for
-                // data blocks, so send an immediate DONE rather than abandoning
-                // the conversation; an early return would desync the connection.
-                self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
-                self.s.flush()?;
-                return Ok(());
+                // Refused. Answer with the EXTAB error frame, never DONE: DONE
+                // reads as an empty file and an autocommit load would commit 0
+                // rows. The frame carries a fixed message and the name the server
+                // sent, never the resolved path or the root (a probing oracle).
+                // The detailed reason stays in the local error.
+                let why = self.ext_refused.take()
+                    .unwrap_or_else(|| "external-table path refused".to_string());
+                return self.ext_load_failed(why, EXT_REFUSED_MSG, &path);
             }
         };
-        let mut file = match std::fs::File::open(&load_from) {
+        let mut file = match self.open_ext_file(&load_from, true) {
             Ok(f) => f,
-            Err(e) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}"),
+            // GH #51: a policy refusal answers with the EXTAB error frame, never DONE.
+            Err(OpenFail::Violation(why)) => return self.ext_load_failed(why, EXT_REFUSED_MSG, &path),
+            Err(OpenFail::Io(e)) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}"),
                                                   &e.to_string(), &load_from),
         };
         let mut buf = vec![0u8; block_size];
@@ -1131,10 +1170,17 @@ impl Connection {
         // A refusal must NOT return early: the log stream is already in flight and
         // abandoning it mid-message desyncs the connection. Drain to the
         // terminator either way and write nothing.
-        let log_to = self.checked_ext_path(&path)
-            .unwrap_or_else(|| "/dev/null".to_string());
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log_to)
-            .map_err(|e| Error(format!("log file {log_to}: {e}")))?;
+        let mut f = match self.checked_ext_path(&path) {
+            Some(log_to) => match self.open_ext_file(&log_to, false) {
+                Ok(f) => f,
+                Err(OpenFail::Violation(why)) => {       // GH #51: drain, write nothing
+                    self.ext_refuse(why);
+                    Self::open_null_device("log file")?
+                }
+                Err(OpenFail::Io(e)) => return Err(Error(format!("log file {log_to}: {e}"))),
+            },
+            None => Self::open_null_device("log file")?,
+        };
         loop {
             let n = self.read_i32()?;
             if n == 0 { break; }
@@ -1454,6 +1500,181 @@ mod tests {
             local_data_dir: None, ext_refused: None,
             ext_load_error: None, closed: false,
         }
+    }
+
+    // ---- (#51) final-component links under local_data_dir -----------------
+
+    struct Tree { root: std::path::PathBuf, outside: std::path::PathBuf }
+    impl Tree {
+        fn new(tag: &str) -> Tree {
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap()
+                .join(format!("sw51_{}_{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("root")).unwrap();
+            std::fs::write(base.join("outside_secret"), b"secret").unwrap();
+            Tree { root: base.join("root"), outside: base.join("outside_secret") }
+        }
+        fn conn(&self, sock: std::os::unix::net::UnixStream) -> Connection {
+            let mut c = fake_conn(sock);
+            c.local_data_dir = Some(self.root.to_string_lossy().into_owned());
+            c
+        }
+        fn outside_text(&self) -> String { std::fs::read_to_string(&self.outside).unwrap() }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.root.parent().unwrap()); }
+    }
+
+    fn unload_input(server: &mut std::os::unix::net::UnixStream, path: &str) {
+        server.write_all(&[0u8; 26]).unwrap();
+        server.write_all(&(path.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(path.as_bytes()).unwrap();
+    }
+
+    /// Unload `path` through the real handler; returns the connection after the write.
+    fn unload_to(t: &Tree, path: &std::path::Path, data: &[u8]) -> Connection {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        unload_input(&mut server, &path.to_string_lossy());
+        let mut f = c.ext_unload_init().expect("unload must keep the protocol going");
+        f.write_all(data).unwrap();
+        c
+    }
+
+    /// Load `path`; returns (result, bytes the client wrote back, connection).
+    fn load_from(t: &Tree, path: &std::path::Path) -> (Result<()>, Vec<u8>, Connection) {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        server.write_all(&[0u8; 4]).unwrap();                       // pad
+        server.write_all(path.to_string_lossy().as_bytes()).unwrap();
+        server.write_all(&[0u8]).unwrap();                          // NUL
+        server.write_all(&[0u8; 4]).unwrap();                       // host version
+        server.write_all(&[0u8; 4]).unwrap();                       // format
+        server.write_all(&4096i32.to_be_bytes()).unwrap();         // block size
+        let r = c.ext_load_file();
+        server.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let _ = server.read_to_end(&mut got);
+        (r, got, c)
+    }
+
+    fn first_frame(got: &[u8]) -> i32 {   // after the 4-byte client version
+        i32::from_be_bytes(got[4..8].try_into().unwrap())
+    }
+
+    #[test]
+    fn unload_refuses_final_component_symlink() {
+        let t = Tree::new("us");
+        let link = t.root.join("link");
+        std::os::unix::fs::symlink(&t.outside, &link).unwrap();
+        let c = unload_to(&t, &link, b"INJECTED");
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("symbolic link"),
+                "refusal not recorded: {:?}", c.ext_refused);
+        assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
+    }
+
+    #[test]
+    fn unload_refuses_hard_link_to_outside_file() {
+        let t = Tree::new("uh");
+        let hard = t.root.join("hard");
+        if std::fs::hard_link(&t.outside, &hard).is_err() { return; }   // OS forbids hard links here
+        let c = unload_to(&t, &hard, b"INJECTED");
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("hard links"),
+                "refusal not recorded: {:?}", c.ext_refused);
+        assert_eq!(t.outside_text(), "secret");
+    }
+
+    #[test]
+    fn load_refuses_final_component_symlink_with_error_frame() {
+        let t = Tree::new("ls");
+        let link = t.root.join("link");
+        std::os::unix::fs::symlink(&t.outside, &link).unwrap();
+        let (r, got, c) = load_from(&t, &link);
+        r.unwrap();
+        assert_eq!(first_frame(&got), EXTAB_SOCK_ERROR, "must send the EXTAB error frame, not DONE");
+        assert!(!got.windows(6).any(|w| w == b"secret"), "outside file content leaked");
+        assert!(c.ext_load_error.as_deref().unwrap_or("").contains("symbolic link"));
+    }
+
+    #[test]
+    fn load_refusal_frame_is_fixed_text_never_done() {
+        // Covers the older containment refusal too: the path is outside the root.
+        let t = Tree::new("lf");
+        let outside = t.outside.clone();
+        let (r, got, c) = load_from(&t, &outside);
+        r.unwrap();
+        let name = outside.to_string_lossy().into_owned();
+        let msg = "external table path refused by client policy";
+        let mut want = 2i32.to_be_bytes().to_vec();                 // EXTAB_ERROR
+        want.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        want.extend_from_slice(msg.as_bytes());
+        want.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        want.extend_from_slice(name.as_bytes());
+        let mut expect = 1i32.to_be_bytes().to_vec();               // client version
+        expect.extend_from_slice(&want);
+        assert_eq!(got, expect, "exact frame bytes");
+        assert!(c.ext_load_error.as_deref().unwrap_or("").contains("outside the configured"),
+                "the detailed reason stays local: {:?}", c.ext_load_error);
+    }
+
+    #[test]
+    fn load_refuses_hard_link_to_outside_file() {
+        let t = Tree::new("lh");
+        let hard = t.root.join("hard");
+        if std::fs::hard_link(&t.outside, &hard).is_err() { return; }
+        let (r, got, c) = load_from(&t, &hard);
+        r.unwrap();
+        assert_eq!(first_frame(&got), EXTAB_SOCK_ERROR);
+        assert!(!got.windows(6).any(|w| w == b"secret"), "outside file content leaked");
+        assert!(c.ext_load_error.as_deref().unwrap_or("").contains("hard links"));
+    }
+
+    #[test]
+    fn plain_file_inside_root_still_works() {
+        let t = Tree::new("ok");
+        let f = t.root.join("plain.out");
+        let c = unload_to(&t, &f, b"hello");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello");
+        let (r, got, c) = load_from(&t, &f);
+        r.unwrap();
+        assert!(c.ext_load_error.is_none(), "{:?}", c.ext_load_error);
+        assert_eq!(first_frame(&got), EXTAB_SOCK_DATA);
+        assert!(got.windows(5).any(|w| w == b"hello"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fifo_inside_root_still_works_for_unload() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = Tree::new("ff");
+        let fifo = t.root.join("pipe");
+        extern "C" { fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32; }
+        let mut cpath = fifo.as_os_str().as_bytes().to_vec();
+        cpath.push(0);
+        assert_eq!(unsafe { mkfifo(cpath.as_ptr() as *const _, 0o600) }, 0);
+        // a reader first, so the writer open does not block
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut reader = std::fs::OpenOptions::new().read(true)
+            .custom_flags(0o4000 /* O_NONBLOCK, Linux */).open(&fifo).unwrap();
+        let c = unload_to(&t, &fifo, b"via-fifo");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        let mut buf = [0u8; 8];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"via-fifo");
+    }
+
+    #[test]
+    fn unset_local_data_dir_keeps_old_behaviour() {
+        let t = Tree::new("un");
+        let link = t.root.join("link");
+        std::os::unix::fs::symlink(&t.outside, &link).unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);              // local_data_dir None
+        unload_input(&mut server, &link.to_string_lossy());
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(b"X").unwrap();
+        assert!(c.ext_refused.is_none());
     }
 
     fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
