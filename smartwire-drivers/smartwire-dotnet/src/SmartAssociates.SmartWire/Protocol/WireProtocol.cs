@@ -557,12 +557,12 @@ public sealed class WireProtocol : IDisposable
                             throw new SmartWireException(
                                 "GSS auth: the context is not mutually authenticated; the server did not prove its identity");
                     }
-                    else if (RequireKerberos || _krb5Opts.HasExplicitCredential)
+                    else if (RequireKerberos)
                     {
                         // Measured live: NPS 7.2 and 11.2 end the .NET GSS
                         // exchange with AUTH_OK and no AP-REP, so the server
-                        // never proves its identity. Kerberos=true (or an
-                        // explicit KerberosUsername) asks for that proof.
+                        // never proves its identity. Kerberos=true asks for
+                        // that proof (same rule as JDBC kerberos=true).
                         throw new SmartWireException(
                             "GSS auth: the server sent AUTH_OK without an AP-REP, so it did not prove its identity; "
                           + "Kerberos=true requires mutual authentication, refusing the connection");
