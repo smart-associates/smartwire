@@ -5,6 +5,9 @@
    enters server-side Python; no SQL is sent for a refused name.
 3. An output table name becomes SQL through quote_identifier, after the same
    check IdaDataFrame applies; a hostile name is refused and sends no SQL.
+4. The grouping column of NZFunGroupedApply must be a column of the frame
+   and enters SQL quoted; the AE column list is quoted and split into
+   correct blocks of 64.
 
 A stub database records each statement. No appliance is necessary.
 Run: python3 test/ae_test.py
@@ -105,9 +108,60 @@ def test_hostile_output_table_is_refused():
             FAILURES.append("output table %r was accepted" % bad)
 
 
+def _grouped_query(index):
+    from smartwire_pyida.ae import groupedapply
+
+    class Cols(list):
+        def tolist(self):
+            return list(self)
+
+    class State(object):
+        current_state = "SCH.T"
+
+    class Frame(object):
+        columns = Cols(["GRP", "Mixed Case", "V"])
+        internal_state = State()
+        _idadb = StubDb()
+
+    captured = []
+    real_build = groupedapply.result_builder.build_result
+    groupedapply.result_builder.build_result = lambda *a: captured.append(a[6])
+    try:
+        g = groupedapply.NZFunGroupedApply(Frame(), index, {"R": "int"},
+                                           code_str="def f(x):\n  pass", fun_name="f")
+        g.build_udtf_shaper_ae_code_fun_as_str = lambda *a: "code"
+        g.get_result()
+    finally:
+        groupedapply.result_builder.build_result = real_build
+    return captured[0]
+
+
+def test_columns_string_blocks_and_quoting():
+    cols = ["C%d" % i for i in range(130)]
+    got = result_builder.compress_columns_string(cols)
+    want = ("NZAEMULTIARG(" + ",".join('"C%d"' % i for i in range(0, 64)) + "),  "
+            "NZAEMULTIARG(" + ",".join('"C%d"' % i for i in range(64, 128)) + "),  "
+            + '"C128","C129"')
+    check("130 columns in two blocks of 64 plus 2, each once", got, want)
+    check("odd name quoted", result_builder.compress_columns_string(['a b', 'x"y']), '"a b","x""y"')
+
+
+def test_grouped_apply_index_is_quoted():
+    q = _grouped_query("Mixed Case")
+    if 'partition by "Mixed Case" order by "Mixed Case"' not in q:
+        FAILURES.append("grouping column not quoted: %s" % q)
+    for bad in ('GRP) as rn, 1 as x from t; drop table t; --', "NOT_A_COLUMN"):
+        try:
+            _grouped_query(bad)
+        except ValueError:
+            continue
+        FAILURES.append("grouping column %r was accepted" % bad)
+
+
 if __name__ == "__main__":
     for test in (test_server_code_imports_os, test_package_name,
-                 test_output_table_is_quoted, test_hostile_output_table_is_refused):
+                 test_output_table_is_quoted, test_hostile_output_table_is_refused,
+                 test_grouped_apply_index_is_quoted, test_columns_string_blocks_and_quoting):
         try:
             test()
         except Exception as exc:

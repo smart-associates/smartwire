@@ -1,6 +1,8 @@
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
 # (upstream: nzpyida). Also: each output table name becomes SQL through
-# table_sql(), which checks the name and quotes each part of it.
+# table_sql(), which checks the name and quotes each part of it. The column
+# list of compress_columns_string() is quoted and its 64-column blocks are
+# sliced correctly (#13).
 from smartwire_pyida import IdaDataFrame
 from smartwire_pyida.utils import check_tablename, quote_identifier
 
@@ -119,24 +121,14 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
 
 
 def compress_columns_string(columns):
-
-
-    columns_count = len(columns)
-
-    compressions_count = columns_count // 64
-
-    residual_columns_count = columns_count % 64
-
-
-    compressions_string = ''
-    for i in range(0, compressions_count):
-        columns_string = ",".join(columns[(i * 64):(i + 64)])
-
-        compressions_string = compressions_string + "NZAEMULTIARG(" + columns_string + "),  "
-
-    columns_string = ",".join(
-        columns[(compressions_count * 64):((compressions_count * 64) + residual_columns_count)])
-    compressions_string = compressions_string +columns_string
-
-
-    return compressions_string
+    """
+    Return the column list for an AE call: each name quoted, in blocks of 64
+    inside NZAEMULTIARG(...), then the rest. (#13) Upstream sliced block i as
+    columns[i*64 : i+64], which repeats or drops columns from the second block
+    on, and put the names into SQL unquoted.
+    """
+    quoted = [quote_identifier(c) for c in columns]
+    full_blocks = len(quoted) // 64
+    parts = ["NZAEMULTIARG(" + ",".join(quoted[i * 64:(i + 1) * 64]) + "),  "
+             for i in range(full_blocks)]
+    return "".join(parts) + ",".join(quoted[full_blocks * 64:])
