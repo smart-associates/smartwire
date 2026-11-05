@@ -283,7 +283,9 @@ def test_file_capabilities_are_reported():
 def test_unknown_rpm_header_tag_fails(monkeypatch):
     # A main-header tag the rpm library cannot name (for example a newer rpm's
     # PREUNTRANS) must fail, never pass or stay UNVERIFIED.
-    import rpm as _rpm
+    # The packaging job runs under setup-python, which has no rpm module; the
+    # installers job (system python3 + python3-rpm) runs the real check.
+    _rpm = pytest.importorskip("rpm")
     rpm_file = _committed("redhat_fedora-smartwire-jdbc-*.rpm")
     assert va.unknown_rpm_header_tags(rpm_file) == []
     present = {t for h, t in va.rpm_header_tags(rpm_file) if h == 1 and t >= 1000}
