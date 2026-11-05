@@ -113,7 +113,19 @@ async def test_gss_auth_ok_needs_mutual() -> None:
     print("ok   GSS: AUTH_OK refused until the context is mutual and complete")
 
 
+def test_real_context_class_has_its_methods() -> None:
+    # The fakes above replace Context completely, so they cannot see a
+    # broken class body. The driver calls step() and, in every finally
+    # block, close() on the real class: both must be Context methods.
+    for name in ("__init__", "step", "close"):
+        assert callable(getattr(_kerberos.Context, name, None)), \
+            f"_kerberos.Context.{name} is missing"
+    assert callable(_kerberos.require_mutual)
+    print("ok   real Context class has __init__, step and close")
+
+
 async def main() -> None:
+    test_real_context_class_has_its_methods()
     await test_bare_auth_ok_with_kerberos()
     await test_sendauth_needs_verified_ap_rep()
     await test_gss_auth_ok_needs_mutual()

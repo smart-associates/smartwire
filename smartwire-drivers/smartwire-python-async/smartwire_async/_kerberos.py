@@ -196,6 +196,13 @@ class Context:
         self.ret_flags = flags.value
         return out, not (major & GSS_S_CONTINUE_NEEDED)
 
+    def close(self):
+        ig = OM_uint32(0)
+        if self.ctx:
+            self.lib.gss_delete_sec_context(ctypes.byref(ig), ctypes.byref(self.ctx), None)
+        if self.target:
+            self.lib.gss_release_name(ctypes.byref(ig), ctypes.byref(self.target))
+
 
 def require_mutual(complete, ret_flags, what: str) -> None:
     """The server is authenticated only when the context is complete and
@@ -205,13 +212,6 @@ def require_mutual(complete, ret_flags, what: str) -> None:
             f"Kerberos: {what} did not complete mutual authentication "
             f"(context complete={bool(complete)}, flags=0x{ret_flags:x}); "
             "the server is not authenticated")
-
-    def close(self):
-        ig = OM_uint32(0)
-        if self.ctx:
-            self.lib.gss_delete_sec_context(ctypes.byref(ig), ctypes.byref(self.ctx), None)
-        if self.target:
-            self.lib.gss_release_name(ctypes.byref(ig), ctypes.byref(self.target))
 
 
 # ---- ASN.1 / GSS-token surgery for the legacy sendauth path ----------------
