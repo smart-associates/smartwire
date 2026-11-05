@@ -38,6 +38,10 @@ internal sealed class DbosDesc
         d._fixedFieldsSize = I32();
         I32();                        // maxRecordSize
         d._numFields = I32();
+        // #52: each field descriptor is 9 int32s; a count the body cannot
+        // hold is malformed (and would otherwise allocate 5 huge arrays).
+        if (d._numFields < 0 || d._numFields > (body.Length - p) / 36)
+            throw new SmartWireException($"malformed 'X' dbos descriptor: {d._numFields} fields in {body.Length} bytes");
         d._type = new int[d._numFields]; d._size = new int[d._numFields];
         d._offset = new int[d._numFields]; d._phys = new int[d._numFields];
         d._fixed = new bool[d._numFields];
@@ -48,6 +52,8 @@ internal sealed class DbosDesc
             I32();                    // trueSize
             d._offset[i] = I32();
             d._phys[i] = I32();
+            if (d._phys[i] < 0)        // #52: would read the wrong null-bitmap bit
+                throw new SmartWireException($"malformed 'X' dbos descriptor: physical index {d._phys[i]}");
             I32();                    // logField
             I32();                    // per-field nullAllowed (record flag governs)
             d._fixed[i] = I32() != 0;
@@ -77,6 +83,9 @@ internal sealed class DbosDesc
         for (int v = 0; v < _offset[i]; v++)
         {
             int len = LeU16(rec, p);
+            // #52: a varying field is at least its 2-byte length; 0 or 1
+            // would not advance, and a server-sized index would spin.
+            if (len < 2) throw new SmartWireException($"malformed 'Y' dbos tuple: varying length {len} at {p}");
             p += len % 2 == 0 ? len : len + 1;
         }
         return p;
@@ -86,6 +95,8 @@ internal sealed class DbosDesc
     public string?[] DecodeTuple(byte[] body, int cols)
     {
         int recLen = (body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3];
+        if (recLen < 0 || recLen > body.Length - 4)
+            throw new SmartWireException($"malformed 'Y' dbos tuple: record length {recLen} in {body.Length} bytes");
         var rec = new byte[recLen];
         Array.Copy(body, 4, rec, 0, recLen);
         var row = new string?[cols];
