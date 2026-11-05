@@ -1040,6 +1040,8 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
  * "Transaction rolled back by client" and ENDS the session (NPS 7.2 and
  * 11.2), so read to its close, so that no byte stays unread, then close the
  * socket and mark the connection closed. DONE would read as an empty file. */
+#define EXT_REFUSED_MSG "external table path refused by client policy"
+
 static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
 {
     size_t ml = strlen(what), ol = strlen(obj);
@@ -1086,25 +1088,21 @@ static int ext_load_file(smartwire_conn *c)
     int32_t block;
     if (read_i32(c, &block)) { free(name.p); return -1; }
     if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
-        /* Refused. The version exchange has already happened and the server is
-         * waiting for data blocks, so send an immediate DONE rather than
-         * abandoning the conversation: an early return would desync the
-         * connection. Nothing is read from the refused path and the statement
-         * fails at 'Z'. */
-        ext_refuse(c);
+        /* Refused. Answer with the EXTAB error frame, never DONE: DONE reads as
+         * an empty file and an autocommit load would commit 0 rows. The frame
+         * carries a fixed message and the name the server sent, never the
+         * resolved path or the root (a probing oracle for a hostile server).
+         * The detailed reason stays in c->err for the caller. */
+        ext_load_error(c, EXT_REFUSED_MSG, name.p ? name.p : "");
         free(name.p);
-        unsigned char done[4];
-        put_i32(done, EXTAB_DONE);
-        return raw_write(c, done, 4) ? -1 : 0;
+        return -1;
     }
     int violation;
     FILE *f = ext_open_checked(c, name.p ? name.p : "", 1, &violation);   /* GH #51 */
     if (!f && violation) {
         /* Policy refusal: answer with the EXTAB error frame (never DONE, which
          * the server reads as an empty file), as for an unreadable file. */
-        char why[512]; snprintf(why, sizeof why, "%s", c->err);
-        ext_refuse(c);
-        ext_load_error(c, why, name.p ? name.p : "");
+        ext_load_error(c, EXT_REFUSED_MSG, name.p ? name.p : "");
         free(name.p);
         return -1;
     }

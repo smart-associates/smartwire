@@ -101,18 +101,28 @@ static void expect_unload_refused(const char *name, const char *path)
     close(g_fd); close(C.fd);
 }
 
+/* The exact bytes a refused load puts on the wire after the client version:
+ * int32 2, int16 len + fixed message, int16 len + the name the server sent.
+ * Never DONE (3), never the resolved path, the root or errno text. */
 static void expect_load_refused(const char *name, const char *path)
 {
     begin(1);
     int r = do_load(path);
-    unsigned char b[256]; size_t n = client_bytes(b, sizeof b);
-    int32_t frame = n >= 8 ? (int32_t)((b[4] << 24) | (b[5] << 16) | (b[6] << 8) | b[7]) : -1;
-    if (r == 0 || frame != EXTAB_ERROR || memmem(b, n, "secret", 6) || !C.ext_refused) {
-        fprintf(stderr, "FAIL %s: rc=%d first-frame=%d leaked=%d refused=%d\n", name, r,
-                frame, memmem(b, n, "secret", 6) != NULL, C.ext_refused);
+    unsigned char b[1024]; size_t n = client_bytes(b, sizeof b);
+    const char *msg = "external table path refused by client policy";
+    unsigned char want[1024]; size_t w = 0;
+    put_i32(want + w, 1); w += 4;                              /* client version */
+    put_i32(want + w, EXTAB_ERROR); w += 4;
+    want[w++] = 0; want[w++] = (unsigned char)strlen(msg);
+    memcpy(want + w, msg, strlen(msg)); w += strlen(msg);
+    want[w++] = (unsigned char)(strlen(path) >> 8); want[w++] = (unsigned char)strlen(path);
+    memcpy(want + w, path, strlen(path)); w += strlen(path);
+    if (r == 0 || n != w || memcmp(b, want, w) != 0 || !strstr(C.err, "refused")) {
+        fprintf(stderr, "FAIL %s: rc=%d wire bytes differ (got %zu, want %zu) err=[%s]\n",
+                name, r, n, w, C.err);
         exit(1);
     }
-    printf("ok %s: %s\n", name, C.ext_refused_err);
+    printf("ok %s: %s\n", name, C.err);
     close(g_fd);
 }
 
@@ -143,6 +153,9 @@ int main(void)
     } else {
         printf("SKIP hard link cases: link() not allowed here: %s\n", strerror(errno));
     }
+
+    /* the older containment refusal: a path outside the root */
+    expect_load_refused("load_outside_root", OUT);
 
     /* control: plain file inside root, unload then load */
     snprintf(p, sizeof p, "%s/plain.out", ROOT);
