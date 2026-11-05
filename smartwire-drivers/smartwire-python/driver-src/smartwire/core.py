@@ -2010,7 +2010,19 @@ class Connection():
                 # and a 0x00 byte truncated the statement on the wire,
                 # bypassing the NUL guard above.
                 return "x'" + arg.hex() + "'"
-            return str(arg)
+            # Only numbers and booleans appear bare (#38). The old fallback
+            # was str(arg) for EVERY other type: a pathlib path, an enum
+            # member or a list that held end-user text became SQL syntax
+            # with no quotes ("0 OR 1=1 --"). bool is tested first because
+            # it is a subclass of int.
+            if isinstance(arg, bool):
+                return 'true' if arg else 'false'
+            if isinstance(arg, (int, float, Decimal)):
+                return str(arg)
+            raise InterfaceError(
+                "unsupported parameter type %s: pass str, int, float, "
+                "Decimal, bool, bytes, a date or time type, dict or None"
+                % type(arg).__name__)
 
         # ONE left-to-right pass with quote tracking, the same semantics as
         # the C reference (smartwire_query_params) and every clean-room port.
