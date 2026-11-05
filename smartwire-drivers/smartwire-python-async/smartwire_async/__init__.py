@@ -677,6 +677,36 @@ class Connection:
             return None
         return resolved
 
+    def _inside_root(self, resolved: str) -> bool:
+        root = _os.path.realpath(self._local_data_dir)
+        return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
+
+    def _open_ext_append(self, target):
+        """Open an unload or log target for append; None means refused.
+
+        With local_data_dir set, a symlink at the final component is refused
+        with O_NOFOLLOW, so a link inside the root cannot redirect the write
+        out of it. The data then goes to os.devnull and the statement fails at
+        'Z'. A FIFO is not a link and still opens."""
+        if target is None:
+            return open(_os.devnull, "ab")
+        if not getattr(self, "_local_data_dir", None):
+            return open(target, "ab")
+        flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
+                 | getattr(_os, "O_NOFOLLOW", 0))
+        try:
+            if not hasattr(_os, "O_NOFOLLOW") and _os.path.islink(target):
+                raise OSError("symlink at the final component")
+            fd = _os.open(target, flags, 0o666)
+        except OSError:
+            if not _os.path.islink(target):
+                raise
+            self._ext_refuse(f"external-table path refused: the server asked for "
+                             f"{target!r}, which is a symlink; local_data_dir "
+                             f"refuses a symlink at the final component")
+            return open(_os.devnull, "ab")
+        return _os.fdopen(fd, "ab")
+
     async def _ext_unload_init(self):
         await self._read_n(26)                    # 10 preamble + 16 reserved
         raw = await self._read_n(await self._read_i32())
@@ -686,7 +716,7 @@ class Connection:
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
-        f = open(target if target is not None else _os.devnull, "ab")
+        f = self._open_ext_append(target)
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._w.drain()
         return f
@@ -722,6 +752,16 @@ class Connection:
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
+        if load_from is not None and getattr(self, "_local_data_dir", None):
+            # The parent check does not follow a symlink at the final
+            # component. A load reads an existing file, so resolve the full
+            # path too: a link inside the root that points out is refused.
+            real = _os.path.realpath(load_from)
+            if not self._inside_root(real):
+                self._ext_refuse(f"external-table path refused: the server asked "
+                                 f"for {load_from!r}, a symlink that resolves to "
+                                 f"{real!r}, outside the configured local_data_dir")
+                load_from = None
         if load_from is None:
             # The version exchange has happened and the server is waiting for
             # data blocks, so send an immediate DONE rather than abandoning the
@@ -775,7 +815,7 @@ class Connection:
         # terminator either way and write nothing.
         log_to = self._checked_ext_path(
             _os.path.join(directory, bytes(name).decode() + suffix))
-        with open(log_to if log_to is not None else _os.devnull, "ab") as f:
+        with self._open_ext_append(log_to) as f:
             while True:
                 n = await self._read_i32()
                 if n == 0:

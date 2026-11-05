@@ -167,6 +167,59 @@ def test_log_outside_root_writes_nothing(tmp):
     print("ok   'e' outside root: refused; inside root: written")
 
 
+def test_final_symlink_load_refused(tmp):
+    root = os.path.join(tmp, "root")
+    outside = os.path.join(tmp, "dummy_secret.txt")
+    with open(outside, "wb") as f:
+        f.write(SECRET)
+    link = os.path.join(root, "innocent.txt")
+    os.symlink(outside, link)
+    conn, written, stream = _conn(_l_frame(link) + READY, root)
+    exc = _run(conn)
+    assert exc is not None and "symlink" in str(exc), exc
+    assert SECRET not in written
+    assert stream.read() == b""
+    print("ok   'l' final-component symlink out of root: refused")
+
+
+def test_final_symlink_unload_refused(tmp):
+    root = os.path.join(tmp, "root")
+    outside = os.path.join(tmp, "victim.dat")
+    with open(outside, "wb") as f:
+        f.write(b"ORIGINAL")
+    link = os.path.join(root, "out.dat")
+    os.symlink(outside, link)
+    conn, _, stream = _conn(_u_frame(link, b"PAYLOAD") + READY, root)
+    exc = _run(conn)
+    assert exc is not None and "symlink" in str(exc), exc
+    with open(outside, "rb") as f:
+        assert f.read() == b"ORIGINAL"
+    assert stream.read() == b""
+    # 'e' through a final-component symlink.
+    os.symlink(outside, os.path.join(root, "srvlog.nzlog"))
+    conn, _, _ = _conn(_e_frame(root, "srvlog", b"LOGDATA") + READY, root)
+    exc = _run(conn)
+    assert exc is not None and "symlink" in str(exc), exc
+    with open(outside, "rb") as f:
+        assert f.read() == b"ORIGINAL"
+    print("ok   'u' and 'e' final-component symlink out of root: refused")
+
+
+def test_fifo_unload_inside_root(tmp):
+    import threading
+    root = os.path.join(tmp, "root")
+    fifo = os.path.join(root, "pipe")
+    os.mkfifo(fifo)
+    got = []
+    t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
+    t.start()
+    conn, _, _ = _conn(_u_frame(fifo, b"PAYLOAD") + READY, root)
+    assert _run(conn) is None
+    t.join(10)
+    assert got == [b"PAYLOAD"], got
+    print("ok   'u' to a FIFO inside root: still works")
+
+
 def test_unset_root_unchanged(tmp):
     target = os.path.join(tmp, "free.dat")
     conn, _, _ = _conn(_u_frame(target, b"X") + READY, None)
@@ -183,6 +236,9 @@ if __name__ == "__main__":
                test_unload_outside_root_writes_nothing,
                test_unload_inside_root_writes,
                test_log_outside_root_writes_nothing,
+               test_final_symlink_load_refused,
+               test_final_symlink_unload_refused,
+               test_fifo_unload_inside_root,
                test_unset_root_unchanged):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = os.path.realpath(tmp)

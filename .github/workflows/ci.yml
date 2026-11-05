@@ -53,6 +53,7 @@ jobs:
           python test/error_frame_test.py
           python test/literal_nul_test.py
           python test/kerberos_mutual_test.py
+          python test/exttab_symlink_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |

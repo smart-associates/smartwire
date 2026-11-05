@@ -2226,9 +2226,9 @@ class Connection():
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
-                        fh = open(fname, "wb")
+                        fh = self._open_ext_write(fname, "wb")
                     else:
-                        fh = open(fname, "wb+")
+                        fh = self._open_ext_write(fname, "wb+")
                     self.log.debug("Successfully opened file: %s", fname)
                     # file open successfully, send status back to datawriter
                     buf = bytearray(i_pack(0))
@@ -2688,6 +2688,36 @@ class Connection():
         if self._extab_refused is None:
             self._extab_refused = message
 
+    def _inside_root(self, resolved):
+        root = os.path.realpath(self._local_data_dir)
+        return resolved == root or resolved.startswith(
+            root.rstrip(os.sep) + os.sep)
+
+    def _open_ext_write(self, target, mode):
+        # Open an unload or log file (#37). With local_data_dir set, a
+        # symlink at the final component is refused with O_NOFOLLOW, so a
+        # link inside the root cannot redirect the write out of it. The
+        # data then goes to os.devnull and execute raises the refusal
+        # after 'Z'. A FIFO is not a link and still opens.
+        if not self._local_data_dir or target == os.devnull:
+            return open(target, mode)
+        flags = os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        flags |= os.O_RDWR if "+" in mode else os.O_WRONLY
+        try:
+            if not hasattr(os, "O_NOFOLLOW") and os.path.islink(target):
+                # No O_NOFOLLOW (Windows): check the link before the open.
+                raise OSError("symlink at the final component")
+            fd = os.open(target, flags, 0o666)
+        except OSError:
+            if not os.path.islink(target):
+                raise
+            self._ext_refuse(
+                "external-table path refused: the server asked for %r, "
+                "which is a symlink; local_data_dir refuses a symlink at the "
+                "final component (#37 containment check)" % (target,))
+            return open(os.devnull, mode)
+        return os.fdopen(fd, mode)
+
     def _checked_ext_path(self, candidate):
         # Resolve a server-supplied external-table path; None when refused.
         # The check compares CANONICAL paths: a string-prefix test passes
@@ -2755,6 +2785,19 @@ class Connection():
                       blockSize, hostversion)
 
         load_from = self._checked_ext_path(filename)
+        if load_from is not None and self._local_data_dir:
+            # The parent check above does not follow a symlink at the final
+            # component. A load only reads an existing file, so resolve the
+            # full path too: a link inside the root that points out of it is
+            # refused (#37).
+            real = os.path.realpath(load_from)
+            if not self._inside_root(real):
+                self._ext_refuse(
+                    "external-table path refused: the server asked for %r, "
+                    "a symlink that resolves to %r, outside the configured "
+                    "local_data_dir (#37 containment check)"
+                    % (filename, real))
+                load_from = None
         if load_from is None:
             # Refused (#37). The version exchange is done and the server
             # waits for data blocks: send DONE and send no file bytes.
@@ -2850,7 +2893,7 @@ class Connection():
         # os.devnull. execute raises the refusal after 'Z'.
         checked = self._checked_ext_path(fullpath)
         fullpath = checked if checked is not None else os.devnull
-        fh = open(fullpath, "wb+")
+        fh = self._open_ext_write(fullpath, "wb+")
 
         try:
             while (1):
