@@ -1987,13 +1987,23 @@ func (cn *conn) recvMessage(r *readBuf) (byte, error) {
 	// read the type and length of the message that follows
 	t := x[0]
 	n := int(binary.BigEndian.Uint32(x[1:])) - 4
+	// The length comes from the server. A value below 4 would make the slice
+	// below panic. A huge value would allocate before any body byte arrives.
+	if n < 0 || n > maxMessageBody {
+		cn.bad = true
+		return 0, elog.Fatalf(chopPath(funName()), "smartwire: invalid message length %d", n+4)
+	}
 	var y []byte
 	if n <= len(cn.scratch) {
 		y = cn.scratch[:n]
+		_, err = io.ReadFull(cn.buf, y)
 	} else {
-		y = make([]byte, n)
+		// Read in a bounded way: memory grows with the bytes that arrive.
+		y, err = io.ReadAll(io.LimitReader(cn.buf, int64(n)))
+		if err == nil && len(y) != n {
+			err = io.ErrUnexpectedEOF
+		}
 	}
-	_, err = io.ReadFull(cn.buf, y)
 	if err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return 0, err
@@ -2133,7 +2143,15 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 	}
 }
 
+// maxMessageBody is the largest message body, in bytes, that the driver
+// accepts from the server.
+const maxMessageBody = 256 << 20
+
 func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
+	if n < 0 || n > maxMessageBody {
+		cn.bad = true
+		return nil, elog.Fatalln(chopPath(funName()), "Invalid read size : ", n)
+	}
 	for {
 		var totalRead int = 0
 		data := make([]byte, n)
