@@ -90,6 +90,31 @@ build/error_frame_test: test/error_frame_test.c src/smartwire.c include/smartwir
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/error_frame_test.c -ldl
 
+# (#36) Unity build, same socketpair pattern: hostile 'T', 'D' and 'Y' frames
+# must fail with a protocol error instead of reading outside the body.
+build/decoder_bounds_test: test/decoder_bounds_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/decoder_bounds_test.c -ldl
+
+# (#39) Links the real TLS library: a forked loopback fake server answers 'N'
+# to SSL_NEGOTIATE, and a caller that asked for ssl_verify must be refused.
+build/ssl_negotiate_test: test/ssl_negotiate_test.c build/libsmartwire.a include/smartwire.h
+	$(CC) $(CFLAGS) -o $@ test/ssl_negotiate_test.c build/libsmartwire.a $(LDLIBS)
+
+# (#40) Unity build WITH TLS: a loopback `openssl s_server -nocert` that offers
+# only anonymous suites must be refused under ssl_verify, and the post-handshake
+# peer-certificate guard is driven directly on an anonymous session. Needs the
+# openssl CLI on PATH.
+build/anon_tls_test: test/anon_tls_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/anon_tls_test.c $(LDLIBS)
+
+# (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
+# AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
+build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/krb_mutual_test.c -ldl
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -116,8 +141,11 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # (error_frame_test sat last in a && chain behind live_e2e), and version_test
 # had no build rule and was never compiled by anything. Same failure mode as
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
-check: build/error_frame_test build/version_test
-	./build/error_frame_test && ./build/version_test
+check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
+       build/anon_tls_test build/krb_mutual_test build/version_test
+	./build/error_frame_test && ./build/decoder_bounds_test && \
+	./build/ssl_negotiate_test && ./build/anon_tls_test && \
+	./build/krb_mutual_test && ./build/version_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

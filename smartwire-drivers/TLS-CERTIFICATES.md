@@ -214,7 +214,7 @@ smartwire_opts o; memset(&o, 0, sizeof o);
 o.host = "nzhost.example.com";      /* a NAME, not an IP, unless the cert has an IP SAN */
 o.port = 5480; o.database = "DEVELOPMENT";
 o.user = "admin"; o.password = "...";
-o.security_level = 2;               /* prefer TLS */
+o.security_level = 3;               /* only TLS: never fall back to cleartext */
 o.ssl_verify     = "full";          /* chain + hostname; "ca" = chain only */
 o.ssl_root_cert  = "/etc/smartwire/appliance-cert.pem";
 ```
@@ -223,18 +223,26 @@ JDBC:
 
 ```
 jdbc:smartwire://nzhost.example.com:5480/DEVELOPMENT?user=admin&password=...\
-&securityLevel=2&sslVerify=full&sslRootCert=/etc/smartwire/appliance-cert.pem
+&securityLevel=3&sslVerify=full&sslRootCert=/etc/smartwire/appliance-cert.pem
 ```
 
 .NET:
 
 ```
 Host=nzhost.example.com;Database=DEVELOPMENT;Username=admin;Password=...;
-SecurityLevel=2;SslVerify=full;SslRootCert=/etc/smartwire/appliance-cert.pem
+SecurityLevel=3;SslVerify=full;SslRootCert=/etc/smartwire/appliance-cert.pem
 ```
 
 `sslRootCert` on its own implies `ca`. Modes: `none` (encrypt only, the default),
 `ca` (validate the chain), `full` (chain **and** hostname).
+
+**Use security level 3 with verification.** The server sends its answer to the
+TLS request in cleartext, before any TLS exists. An on-path attacker can answer
+"no TLS" and so remove the encryption and the certificate check together. The
+drivers therefore refuse a cleartext answer when `ssl_verify` is `ca` or `full`,
+or when a root certificate is set, at every security level. Level 3 states the
+same requirement explicitly, and it also protects a connection that sets no
+verification option.
 
 **Getting the certificate without appliance shell access:** the C driver exposes
 `smartwire_tls_peer_cert_pem()`, which returns the certificate the appliance
@@ -273,8 +281,10 @@ of TLS 1.2; only one was configured for it.
 
 So if TLS fails against a 7.x appliance with a protocol error, add those lines
 (back the file up first) and restart. It needs the same restart as a certificate
-change, so do both at once. Until then the driver still connects unencrypted, and
-tells you the real OpenSSL reason rather than a bare "handshake failed".
+change, so do both at once. Until then, a connection can use cleartext only when
+the appliance declines TLS, the security level is below 3 and no verification is
+requested. A failed handshake gives the real OpenSSL reason rather than a bare
+"handshake failed".
 
 **Verification stays opt-in in the drivers, permanently.** Appliances in the
 field have the broken default. Turning verification on by default would break
