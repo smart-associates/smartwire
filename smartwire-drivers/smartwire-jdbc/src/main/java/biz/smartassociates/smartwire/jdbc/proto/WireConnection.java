@@ -799,7 +799,7 @@ public final class WireConnection {
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
         // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
-        java.io.RandomAccessFile unloadFile=null;
+        java.io.OutputStream unloadFile=null;
         try {
         while(true){
             int r=readByte();
@@ -941,7 +941,7 @@ public final class WireConnection {
      * the client-side file path from the SQL. We create/append that file and
      * ack with 4 zero bytes so the data writer starts streaming.
      */
-    private java.io.RandomAccessFile extUnloadInit() throws IOException {
+    private java.io.OutputStream extUnloadInit() throws IOException {
         readN(10);                       // client version / format / buf size — not needed
         readN(16);                       // reserved
         int fnLen=readI32();
@@ -953,11 +953,10 @@ public final class WireConnection {
         // thrown: the server is already mid-conversation, so we ack, drain
         // the data blocks to nowhere, and fail the statement at 'Z' — the
         // same record-and-continue discipline as the C/Go/Rust/.NET ports.
-        java.io.RandomAccessFile f=null;
+        java.io.OutputStream f=null;
         try {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
-            f=new java.io.RandomAccessFile(checked,"rw");
-            f.seek(f.length());          // append semantics, matching the reference drivers
+            f=openExtOut(checked);       // append semantics, matching the reference drivers (GH #51)
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -971,7 +970,7 @@ public final class WireConnection {
      * file until EXTAB_SOCK_DONE; EXTAB_SOCK_ERROR carries two length-prefixed
      * strings (message + object) which we surface verbatim to the operator.
      */
-    private void extUnloadData(java.io.RandomAccessFile f) throws IOException {
+    private void extUnloadData(java.io.OutputStream f) throws IOException {
         if(f==null && extRefused==null) throw new IOException("external table: data before unload init ('U' before 'u')");
         readN(4);                        // leading pad, per reference implementation
         try {
@@ -991,7 +990,7 @@ public final class WireConnection {
                 }
             }
         } finally {
-            try{ f.close(); }catch(IOException ignore){}
+            if(f!=null){ try{ f.close(); }catch(IOException ignore){} }
         }
     }
 
@@ -1025,7 +1024,16 @@ public final class WireConnection {
             return candidate;
         }
         java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
-        java.io.File resolved = candidate.getCanonicalFile();
+        // GH #51: canonicalise the PARENT and re-attach the final component, so
+        // that a symlink AT the final component survives to the no-follow open
+        // (getCanonicalFile() on the whole path would silently follow it).
+        java.io.File abs = candidate.getAbsoluteFile();
+        String base = abs.getName();
+        if (base.isEmpty() || base.equals(".") || base.equals("..") || abs.getParentFile() == null) {
+            throw new IOException("external-table path refused: the server asked for '"
+                + candidate.getPath() + "', whose final component is not a file name");
+        }
+        java.io.File resolved = new java.io.File(abs.getParentFile().getCanonicalFile(), base);
         // Compare against root + separator so /data-evil does not pass as a
         // child of /data.
         String rootPath = root.getPath();
@@ -1043,6 +1051,109 @@ public final class WireConnection {
         return resolved;
     }
 
+    /** (#51) A policy refusal at open time, as against an ordinary I/O error. */
+    private static final class ExtRefusedException extends IOException {
+        ExtRefusedException(String m) { super(m); }
+    }
+
+    /** Fixed text of the EXTAB error frame for a refused load. The detailed
+     *  reason stays in the local exception: a hostile server must not learn the
+     *  resolved path, the root or the OS error from the frame. */
+    static final String EXT_REFUSED_MSG="external table path refused by client policy";
+
+    /**
+     * (#51) With localDataDir set, validate the file that was just opened by
+     * NOFOLLOW_LINKS: not a symlink, a FIFO or a regular file with link count 1
+     * (the "unix" attribute view; where it is absent, as on Windows, the link
+     * count cannot be read and a hard link is NOT detected), still the same
+     * file (fileKey) as before the open, and for a load inside the root.
+     * Java has no fstat on a stream, so the checks run on the path right after
+     * the no-follow open; the fileKey comparison closes most of the race.
+     */
+    private void extCheckOpened(java.nio.file.Path p, Object keyBefore, boolean load) throws IOException {
+        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
+        java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
+            p, java.nio.file.attribute.BasicFileAttributes.class, nf);
+        if(a.isSymbolicLink())
+            throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
+        if(keyBefore!=null && a.fileKey()!=null && !keyBefore.equals(a.fileKey()))
+            throw new ExtRefusedException("external-table path refused: '"+p+"' changed between the check and the open (GH #51)");
+        if(a.isRegularFile()){
+            Object n=null;
+            try { n=java.nio.file.Files.getAttribute(p,"unix:nlink",nf); }
+            catch(UnsupportedOperationException|IllegalArgumentException noUnixView){ /* link count unavailable */ }
+            if(n instanceof Integer && ((Integer)n).intValue()!=1)
+                throw new ExtRefusedException("external-table path refused: the opened file '"+p
+                    +"' is a regular file with "+n+" hard links (GH #51)");
+        } else if(a.isOther()){
+            boolean fifo=false;
+            try {
+                Object mode=java.nio.file.Files.getAttribute(p,"unix:mode",nf);
+                fifo=mode instanceof Integer && (((Integer)mode).intValue() & 0170000)==0010000;
+            } catch(UnsupportedOperationException|IllegalArgumentException noUnixView){ }
+            if(!fifo) throw new ExtRefusedException("external-table path refused: the opened file '"+p
+                +"' is not a regular file or a FIFO (GH #51)");
+        } else {
+            throw new ExtRefusedException("external-table path refused: '"+p+"' is not a regular file or a FIFO (GH #51)");
+        }
+        if(load){
+            java.nio.file.Path root=new java.io.File(localDataDir).toPath().toRealPath();
+            java.nio.file.Path real=p.toRealPath();
+            if(!real.startsWith(root))
+                throw new ExtRefusedException("external-table path refused: '"+p+"' resolves to '"+real
+                    +"', outside the configured localDataDir '"+root+"' (GH #51)");
+        }
+    }
+
+    private static Object extFileKey(java.nio.file.Path p) {
+        try {
+            return java.nio.file.Files.readAttributes(p,java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS).fileKey();
+        } catch(IOException absent){ return null; }
+    }
+
+    /** (#51) Open for append/create; unset localDataDir keeps the old open. */
+    private java.io.OutputStream openExtOut(java.io.File f) throws IOException {
+        if(localDataDir==null) return new FileOutputStream(f,true);
+        java.nio.file.Path p=f.toPath();
+        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
+        if(java.nio.file.Files.isSymbolicLink(p))
+            throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
+        Object key=extFileKey(p);
+        java.io.OutputStream o;
+        try {
+            o=java.nio.file.Files.newOutputStream(p,java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
+        } catch(IOException e){
+            if(java.nio.file.Files.isSymbolicLink(p))
+                throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
+            throw e;
+        }
+        try { extCheckOpened(p,key,false); }
+        catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
+        return o;
+    }
+
+    /** (#51) Open for reading; unset localDataDir keeps the old open. */
+    private java.io.InputStream openExtIn(java.io.File f) throws IOException {
+        if(localDataDir==null) return new FileInputStream(f);
+        java.nio.file.Path p=f.toPath();
+        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
+        if(java.nio.file.Files.isSymbolicLink(p))
+            throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
+        Object key=extFileKey(p);
+        java.io.InputStream in2;
+        try { in2=java.nio.file.Files.newInputStream(p,nf); }
+        catch(IOException e){
+            if(java.nio.file.Files.isSymbolicLink(p))
+                throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
+            throw e;
+        }
+        try { extCheckOpened(p,key,true); }
+        catch(IOException e){ try{ in2.close(); }catch(IOException ignore){} throw e; }
+        return in2;
+    }
+
     /**
      * 'l' — load. The server names the client-side file to stream up, then
      * tells us its block size; we send the file in DATA-framed blocks and
@@ -1056,24 +1167,22 @@ public final class WireConnection {
         out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
         readN(4);                        // format (unused)
         int blockSize=readI32();
-        // A refusal (GH #5) must not throw here: the version exchange has
-        // happened and the server is waiting for data blocks, so an early
-        // exit desyncs the connection for every later statement. Record,
-        // send an immediate DONE, fail at 'Z'.
+        // A refusal (GH #5, #51) answers with EXTAB_SOCK_ERROR and the fixed
+        // text, never DONE: DONE reads as an empty file and an autocommit load
+        // would commit 0 rows. The server then ends the session, so
+        // extLoadSend closes the socket and throws the detailed reason.
         java.io.File file;
         try {
             file=checkedExtTabFile(new java.io.File(fn.toString()));
         } catch (IOException refuse) {
-            if(extRefused==null) extRefused=refuse.getMessage();
-            out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
-            out.flush();
-            return;
+            extLoadSend(fn.toString(), EXT_REFUSED_MSG, refuse.getMessage()); return;
         }
         // A file that cannot be opened or read (#29) is answered with
         // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The
         // server then ends the session, so extLoadFailed closes the socket.
-        java.io.FileInputStream in2;
-        try { in2=new java.io.FileInputStream(file); }
+        java.io.InputStream in2;
+        try { in2=openExtIn(file); }
+        catch (ExtRefusedException e) { extLoadSend(fn.toString(), EXT_REFUSED_MSG, e.getMessage()); return; }
         catch (IOException e) { extLoadFailed(fn.toString(), e); return; }
         try {
             byte[] buf=new byte[blockSize];
@@ -1104,7 +1213,13 @@ public final class WireConnection {
      *  closed") and throw the file error. Always throws. */
     private void extLoadFailed(String file, IOException cause) throws IOException {
         String why=cause.getMessage()!=null ? cause.getMessage() : cause.toString();
-        byte[] msg=capExtStr(why), obj=capExtStr(file);
+        extLoadSend(file, why, why);
+    }
+
+    /** Send the ERROR frame with `frameMsg` (what the server sees) and throw
+     *  `why` (what the caller sees). Always throws. */
+    private void extLoadSend(String file, String frameMsg, String why) throws IOException {
+        byte[] msg=capExtStr(frameMsg), obj=capExtStr(file);
         out.write(new byte[]{0,0,0,EXTAB_SOCK_ERROR});
         out.write(new byte[]{(byte)(msg.length>>>8),(byte)msg.length}); out.write(msg);
         out.write(new byte[]{(byte)(obj.length>>>8),(byte)obj.length}); out.write(obj);
@@ -1160,14 +1275,14 @@ public final class WireConnection {
         String suffix = logType==1 ? ".nzlog" : logType==2 ? ".nzbad" : logType==3 ? ".nzstats" : ".log";
         // Refusal must not throw mid-stream (see extLoadFile): record it,
         // drain the blocks to nowhere, fail at 'Z'.
-        java.io.FileOutputStream sink=null;
+        java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=new java.io.FileOutputStream(f,true);
+            sink=openExtOut(f);                  // GH #51
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
-        try(java.io.FileOutputStream fo=sink){
+        try(java.io.OutputStream fo=sink){
             while(true){
                 int n=readI32();
                 if(n==0) break;          // zero length = end of file stream

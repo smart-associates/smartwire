@@ -55,6 +55,7 @@
 //! honestly instead of silently downgrading.
 
 mod conn;
+mod extopen;
 mod hash;
 mod kerberos;
 mod latin9;
