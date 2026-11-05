@@ -55,7 +55,11 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
             application_name=None, max_prepared_statements=1000,
             datestyle='ISO', logLevel=0, tcp_keepalive=True,
             char_varchar_encoding='latin9', logOptions=LogOptions.Inherit,
-            pgOptions=None, kerberos=False):
+            pgOptions=None, kerberos=False, local_data_dir=None):
+    # local_data_dir (#37): confine the client files that the server names in
+    # external-table frames ('l' load, 'u' unload, 'e' log) to this
+    # directory, by canonical path. None (the default) keeps the old
+    # behaviour: every server-named path is accepted.
     # kerberos=True: authenticate from the caller's Kerberos ticket cache
     # (kinit) instead of a password — see smartwire/kerberos.py. password is
     # not required in this mode and is ignored if supplied. Kerberos
@@ -77,7 +81,7 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       securityLevel, timeout, application_name,
                       max_prepared_statements, datestyle, logLevel,
                       tcp_keepalive, char_varchar_encoding,
-                      logOptions, pgOptions, kerberos)
+                      logOptions, pgOptions, kerberos, local_data_dir)
 
 
 apilevel = "2.0"

@@ -1261,6 +1261,11 @@ arr_trans = dict(zip(map(ord, "[] 'u"), list('{}') + [None] * 3))
 
 
 class Connection():
+    # Class defaults for the #37 containment state, so that a Connection
+    # built without __init__ (offline tests) has the unrestricted behaviour.
+    _local_data_dir = None
+    _extab_refused = None
+
     # DBAPI Extension: supply exceptions as attributes on the connection
     Warning = property(lambda self: self._getError(Warning))
     Error = property(lambda self: self._getError(Error))
@@ -1304,7 +1309,7 @@ class Connection():
             securityLevel, timeout, application_name,
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
-            pgOptions=None, kerberos=False):
+            pgOptions=None, kerberos=False, local_data_dir=None):
         # host doubles as the SPN's host component (netezza/<host>@<REALM>)
         # for a Kerberos connection, so it must survive past socket connect
         # for the handshake to use — plain password auth never needed it
@@ -1321,6 +1326,12 @@ class Connection():
         # A load from a client file that failed to open (#29): set by
         # xferTable, raised by execute once the server has answered.
         self._extab_load_error = None
+        # External-table path containment (#37), the same check as
+        # smartwire_async (GH #5). None = unrestricted. A refusal is kept in
+        # _extab_refused and raised by execute after 'Z', so that the
+        # connection stays in sync.
+        self._local_data_dir = local_data_dir
+        self._extab_refused = None
         self._commands_with_count = (
             b"INSERT", b"DELETE", b"UPDATE"
         )
@@ -2057,6 +2068,7 @@ class Connection():
     def execute(self, cursor, query, vals):
 
         self.error = None
+        self._extab_refused = None
         cursor.notices = []
         cursor._row_count = -1
         cursor.ps = {'row_desc': []}
@@ -2117,7 +2129,12 @@ class Connection():
                 "session (%s)" % (load_error, server)) from load_error
 
         if self.error is not None:
+            self._extab_refused = None
             raise ProgrammingError(self.error)
+
+        if self._extab_refused is not None:
+            refused, self._extab_refused = self._extab_refused, None
+            raise ProgrammingError(refused)
 
         return response
 
@@ -2190,6 +2207,10 @@ class Connection():
                 length = i_unpack(self._read(4))[0]
                 fnameBuf = self._read(length)
                 fname = str(fnameBuf, self._client_encoding)
+                # Refused (#37): keep the protocol, but write the data to
+                # os.devnull. execute raises the refusal after 'Z'.
+                checked = self._checked_ext_path(fname)
+                fname = checked if checked is not None else os.devnull
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
@@ -2646,6 +2667,54 @@ class Connection():
 
         return
 
+    def _ext_refuse(self, message):
+        # Record a containment refusal (#37). It cannot be raised where it
+        # happens: the external-table exchange is mid-conversation, and an
+        # early raise leaves the connection out of phase. execute raises it
+        # after the server sends ReadyForQuery. The first reason is kept.
+        self.log.warning("%s", message)
+        if self._extab_refused is None:
+            self._extab_refused = message
+
+    def _checked_ext_path(self, candidate):
+        # Resolve a server-supplied external-table path; None when refused.
+        # The check compares CANONICAL paths: a string-prefix test passes
+        # "..", an absolute path, a symlink that points out, and a sibling
+        # directory with the same prefix ("/allowedevil" vs "/allowed"). An
+        # unload creates a new file, so the PARENT is resolved and the file
+        # name is joined again. Ported from smartwire_async (GH #5).
+        root_cfg = getattr(self, "_local_data_dir", None)
+        if not root_cfg:
+            return candidate
+        try:
+            root = os.path.realpath(root_cfg)
+        except OSError as e:
+            self._ext_refuse("external-table containment: local_data_dir "
+                             "%r cannot be resolved: %s" % (root_cfg, e))
+            return None
+        base = os.path.basename(candidate)
+        if not base or base in (".", ".."):
+            self._ext_refuse("external-table path refused: the server asked "
+                             "for %r, whose final component is not a file "
+                             "name" % (candidate,))
+            return None
+        parent = os.path.dirname(candidate) or "."
+        try:
+            resolved = os.path.join(os.path.realpath(parent), base)
+        except OSError as e:
+            self._ext_refuse("external-table path refused: the server asked "
+                             "for %r, whose directory cannot be resolved: %s"
+                             % (candidate, e))
+            return None
+        if resolved != root and not resolved.startswith(
+                root.rstrip(os.sep) + os.sep):
+            self._ext_refuse(
+                "external-table path refused: the server asked for %r, which "
+                "resolves to %r, outside the configured local_data_dir %r "
+                "(#37 containment check)" % (candidate, resolved, root))
+            return None
+        return resolved
+
     def xferTable(self):
 
         self._read(4)
@@ -2672,6 +2741,16 @@ class Connection():
         self.log.info("Format=%d Block size=%d "
                       "Host version=%d ", format,
                       blockSize, hostversion)
+
+        load_from = self._checked_ext_path(filename)
+        if load_from is None:
+            # Refused (#37). The version exchange is done and the server
+            # waits for data blocks: send DONE and send no file bytes.
+            # execute raises the refusal after ReadyForQuery.
+            self._write(bytearray(i_pack(EXTAB_SOCK_DONE)))
+            self._flush()
+            return
+        filename = load_from
 
         filehandle = None
         try:
@@ -2751,15 +2830,15 @@ class Connection():
 
         if logType == 1:
             fullpath = fullpath + ".nzlog"
-            fh = open(fullpath, "wb+")
         elif logType == 2:
             fullpath = fullpath + ".nzbad"
-            fh = open(fullpath, "wb+")
         elif logType == 3:
             fullpath = fullpath + ".nzstats"
-            fh = open(fullpath, "wb+")
-        else:
-            fh = open(fullpath, "wb+")
+        # Refused (#37): read the log stream to its end, but write it to
+        # os.devnull. execute raises the refusal after 'Z'.
+        checked = self._checked_ext_path(fullpath)
+        fullpath = checked if checked is not None else os.devnull
+        fh = open(fullpath, "wb+")
 
         try:
             while (1):
