@@ -716,7 +716,7 @@ end
 literal(::Missing) = "NULL"
 literal(::Nothing) = "NULL"
 literal(v::Bool) = v ? "true" : "false"
-literal(v::Real) = string(v)
+literal(v::Real) = " " * string(v)
 # The simple-query wire message is the SQL text followed by a single
 # trailing NUL, so the appliance reads the query as a NUL-terminated
 # string. A parameter value containing '\0' would truncate the rendered

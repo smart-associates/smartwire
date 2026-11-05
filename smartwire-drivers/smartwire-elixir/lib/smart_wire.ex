@@ -672,10 +672,11 @@ defmodule SmartWire do
     out |> Enum.reverse() |> IO.iodata_to_binary()
   end
 
-  defp literal(nil), do: "NULL"
-  defp literal(true), do: "true"
-  defp literal(false), do: "false"
-  defp literal(v) when is_integer(v) or is_float(v), do: to_string(v)
+  @doc false
+  def literal(nil), do: "NULL"
+  def literal(true), do: "true"
+  def literal(false), do: "false"
+  def literal(v) when is_integer(v) or is_float(v), do: " " <> to_string(v)
 
   # The simple-query wire message is the SQL text followed by a single
   # trailing NUL, so the appliance reads the query as a NUL-terminated
@@ -684,7 +685,7 @@ defmodule SmartWire do
   # the closing quote and any trailing predicate an application relies on
   # for authorization. That's a NUL-truncation injection vector, so it is
   # refused rather than passed through.
-  defp literal(v) do
+  def literal(v) do
     s = to_string(v)
 
     if String.contains?(s, "\0") do

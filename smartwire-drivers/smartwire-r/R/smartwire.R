@@ -344,9 +344,9 @@ sw_query_params <- function(con, sql, params) {
 .sw_literal <- function(v) {
   if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
   if (is.logical(v)) return(if (v) "true" else "false")
-  # (#46) Wrap numbers in parentheses so a leading '-' can never join a '-' in
+  # (#46) Give numbers a leading space so a leading '-' can never join a '-' in
   # the caller's template and form a '--' comment ("100-?" with -1).
-  if (is.numeric(v)) return(paste0("(", format(v, scientific = FALSE), ")"))
+  if (is.numeric(v)) return(paste0(" ", format(v, scientific = FALSE)))
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 

@@ -51,12 +51,12 @@ public class SmartWirePreparedStatementLiteralTest {
         ps.setString(2, "alice");
         String sql = ps.render();
         check(!sql.contains("--"), "rendered SQL must not contain '--': " + sql);
-        check(sql.equals("SELECT * FROM accounts WHERE balance > 100-(-1) AND owner_id = 'alice'"),
-                "numbers render in parentheses: " + sql);
-        check(SmartWirePreparedStatement.literal(5L).equals("(5)"), "long in parentheses");
-        check(SmartWirePreparedStatement.literal(new java.math.BigDecimal("-1.50")).equals("(-1.50)"),
-                "decimal in parentheses");
-        check(SmartWirePreparedStatement.literal(-2.5d).equals("(-2.5)"), "double in parentheses");
+        check(sql.equals("SELECT * FROM accounts WHERE balance > 100- -1 AND owner_id = 'alice'"),
+                "numbers render with a leading space: " + sql);
+        check(SmartWirePreparedStatement.literal(5L).equals(" 5"), "long with a leading space");
+        check(SmartWirePreparedStatement.literal(new java.math.BigDecimal("-1.50")).equals(" -1.50"),
+                "decimal with a leading space");
+        check(SmartWirePreparedStatement.literal(-2.5d).equals(" -2.5"), "double with a leading space");
         check(SmartWirePreparedStatement.literal(true).equals("true"), "boolean stays bare");
     }
 

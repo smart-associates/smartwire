@@ -72,8 +72,8 @@ local({
 # formed a '--' comment and dropped the rest of the statement. The test stubs
 # sw_query to capture the rendered SQL, so no connection is needed.
 local({
-  stopifnot(.sw_literal(-1) == "(-1)", .sw_literal(5L) == "(5)",
-            .sw_literal(1.5) == "(1.5)", .sw_literal(1e10) == "(10000000000)")
+  stopifnot(.sw_literal(-1) == " -1", .sw_literal(5L) == " 5",
+            .sw_literal(1.5) == " 1.5", .sw_literal(1e10) == " 10000000000")
   stopifnot(.sw_literal(NA) == "NULL", .sw_literal(TRUE) == "true",
             .sw_literal("o'brien") == "'o''brien'")
   rendered <- NULL
@@ -81,9 +81,9 @@ local({
   sw_query <<- function(con, sql) rendered <<- sql
   on.exit(sw_query <<- real)
   sw_query_params(NULL, "SELECT * FROM a WHERE b > 100-? AND owner_id = ?", list(-1, "alice"))
-  stopifnot(identical(rendered, "SELECT * FROM a WHERE b > 100-(-1) AND owner_id = 'alice'"))
+  stopifnot(identical(rendered, "SELECT * FROM a WHERE b > 100- -1 AND owner_id = 'alice'"))
   stopifnot(!grepl("--", rendered, fixed = TRUE))
-  cat("ok numeric_literals_are_parenthesised:", rendered, "\n")
+  cat("ok numeric_literals_have_a_leading_space:", rendered, "\n")
 })
 # Regression test (#44): the server picks the external-table block size. 0 or a
 # negative value never reaches EOF (a zero-length read is never "short"), so

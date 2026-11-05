@@ -116,6 +116,14 @@ let
     println("ok literal_rejects_embedded_nul")
 end
 
+# ---- Regression test (#46): numbers render with a leading space -----------
+let
+    @assert SmartWire.literal(-1) == " -1"
+    @assert SmartWire.literal(2.5) == " 2.5"
+    @assert !occursin("--", "100-" * SmartWire.literal(-1))
+    println("ok numeric_literals_have_a_leading_space")
+end
+
 # ---- Regression test: a load from a missing client file (issue #29) ------
 # The server sends 'l'; the client answers the version exchange. A file that
 # cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2) + message

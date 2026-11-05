@@ -464,7 +464,7 @@ sub _literal {
     my $v = shift;
     return 'NULL' unless defined $v;
     # numbers pass bare; everything else is quoted text
-    return $v if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?$/;
+    return " $v" if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered

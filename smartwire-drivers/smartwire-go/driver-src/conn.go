@@ -4319,14 +4319,14 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			}
 			return "false", nil
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-			return fmt.Sprintf("%d", v), nil
+			return fmt.Sprintf(" %d", v), nil
 		case []byte:
 			// Hex-encode. The old %s printed the RAW bytes inside X'...':
 			// any non-hex-text payload was invalid SQL, and a 0x27 byte
 			// closed the literal early -- injection-shaped.
 			return fmt.Sprintf("X'%x'", v), nil
 		case float32, float64:
-			return fmt.Sprintf("%v", v), nil
+			return fmt.Sprintf(" %v", v), nil
 		case time.Time:
 			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil
 		case string:

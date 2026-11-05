@@ -828,8 +828,13 @@ def _literal(v) -> str:
         return "NULL"
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float)):
-        return repr(v)
+    if isinstance(v, int):
+        # Leading space (#46): '100-?' with -1 gives '100- -1', not '--'.
+        return " " + repr(v)
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise SmartWireError(f"parameter {v!r} is not a finite number")
+        return " " + repr(v)
     s = str(v)
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated

@@ -239,8 +239,10 @@ jobs:
       - run: ruby smartwire-ruby/test/error_frame_test.rb
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
       - run: ruby smartwire-ruby/test/security_44_42_test.rb
+      - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
+      - run: perl smartwire-perl/test/numeric_literal_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
@@ -263,6 +265,8 @@ jobs:
       - run: elixir test/extab_load_error_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_44_48_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/numeric_literal_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R

@@ -83,10 +83,10 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     /** Turn one bound value into a SQL literal. */
     static String literal(Object v) throws SQLException {
         if (v == null) return "NULL";
-        // A number is wrapped in parentheses so its sign cannot join the
+        // A number gets a leading space so its sign cannot join the
         // template text: "100-?" with -1 must not render "100--1", where "--"
         // starts a line comment and drops the rest of the statement (#46).
-        if (v instanceof Number) return "(" + v + ")";
+        if (v instanceof Number) return " " + v;
         if (v instanceof Boolean) return v.toString();
         if (v instanceof Date) return "DATE '" + v + "'";
         if (v instanceof Time) return "TIME '" + v + "'";

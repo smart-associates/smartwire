@@ -700,7 +700,7 @@ module SmartWire
       when nil then 'NULL'
       when true then 'true'
       when false then 'false'
-      when Numeric then v.to_s
+      when Numeric then ' ' + v.to_s
       else
         s = v.to_s
         raise Error, "parameter value contains a NUL byte, which would truncate the query on the wire" if s.include?("\0")
