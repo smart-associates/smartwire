@@ -461,6 +461,9 @@ sw_query_params <- function(con, sql, params) {
   resolved
 }
 
+# The only text a refused load puts on the wire (#51): no path, no root, no errno.
+.SW_EXT_POLICY_MSG <- "external table path refused by client policy"
+
 # (#51) Open a path that .checked_ext_path approved.
 #
 # With local_data_dir unset this is the plain file() the driver always did.
@@ -566,13 +569,16 @@ sw_query_params <- function(con, sql, params) {
     .ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
                                 format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE),
                    rawToChar(name))
-  load_from <- .checked_ext_path(con, rawToChar(name))
+  fname <- rawToChar(name)
+  load_from <- .checked_ext_path(con, fname)
   if (is.null(load_from)) {
-    # The version exchange has happened and the server is waiting for data
-    # blocks, so send an immediate DONE rather than abandoning the conversation;
-    # an early return would desync the connection.
-    writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
-    return(invisible(NULL))
+    # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+    # (DONE reads as an empty file) and never the detail (the resolved path, the
+    # root or errno text would let a server probe the client's file system). The
+    # detail stays in the local error.
+    detail <- con$ext_refused
+    con$ext_refused <- NULL
+    .ext_load_fail(con, detail, fname, wire_msg = .SW_EXT_POLICY_MSG)
   }
   # (#29) A file that cannot be opened or read must be answered with
   # EXTAB_ERROR, or the server waits for ever. See .ext_load_fail.
@@ -593,7 +599,12 @@ sw_query_params <- function(con, sql, params) {
       if (is.null(err)) err <<- w
       invokeRestart("muffleWarning")
     })
-  if (!is.null(err)) .ext_load_fail(con, conditionMessage(err), load_from)
+  if (!is.null(err)) {
+    m <- conditionMessage(err)
+    if (grepl("^external-table path refused", m))
+      .ext_load_fail(con, m, fname, wire_msg = .SW_EXT_POLICY_MSG)
+    .ext_load_fail(con, m, load_from)
+  }
   close(fh)
   writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
 }
@@ -603,9 +614,9 @@ sw_query_params <- function(con, sql, params) {
 # error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
 # close the socket and mark the connection closed. Never sends DONE: that
 # reads as an empty file.
-.ext_load_fail <- function(con, msg, path) {
+.ext_load_fail <- function(con, msg, path, wire_msg = NULL) {
   frame <- .pack_i32(.SW$EXTAB_ERROR)
-  for (s in c(msg, path)) {
+  for (s in c(if (is.null(wire_msg)) msg else wire_msg, path)) {
     b <- charToRaw(enc2utf8(s))
     if (length(b) > 32767L) b <- b[seq_len(32767L)]
     frame <- c(frame, .pack_i16(length(b)), b)

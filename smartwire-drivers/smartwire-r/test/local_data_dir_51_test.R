@@ -108,6 +108,24 @@ check(!is.null(r$con$ext_refused) && !file.exists(victim),
       "unload through a dangling symlink must not create the target")
 cat("ok #51 unload: dangling symlink refused\n")
 
+# ---- the wire frame of a refused load: fixed message, the server's file name ----
+policy <- "external table path refused by client policy"
+refused <- list(c("final symlink", link), c("outside the root", secret),
+                c("..-traversal", file.path(root, "..", "outside", "secret.txt")))
+for (rf in refused) {
+  path <- rf[2]
+  r <- load(root, path)
+  want <- c(.pack_i32(2L), .pack_i16(nchar(policy)), charToRaw(policy),
+            .pack_i16(nchar(path)), charToRaw(path))
+  # the first 4 bytes the server reads are the client version (1)
+  check(identical(r$got[5:(4 + length(want))], want),
+        paste0(rf[1], ": the refused load must send exactly EXTAB_ERROR + policy message + the server's file name"))
+  check(inherits(r$caught, "error") && grepl("refused", conditionMessage(r$caught), fixed = TRUE) &&
+          !grepl("by client policy", conditionMessage(r$caught), fixed = TRUE),
+        paste0(rf[1], ": the local error keeps the detail"))
+}
+cat("ok #51 refused load sends the exact policy frame\n")
+
 # ---- unset local_data_dir: behaviour unchanged ----------------------------------
 r <- load(NULL, link)
 check(is.null(r$caught) && grepl("SECRET", rawToChar(r$got[r$got != 0]), fixed = TRUE),
