@@ -59,7 +59,7 @@ func TestInterpolateQuestionMarkInsideLiteralIsText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "UPDATE t SET note = 'why?' WHERE id = 7"
+	want := "UPDATE t SET note = 'why?' WHERE id =  7"
 	if q != want {
 		t.Fatalf("got  %q\nwant %q", q, want)
 	}
@@ -92,5 +92,20 @@ func TestInterpolateBytesHexEncoded(t *testing.T) {
 func TestInterpolateRejectsNulInString(t *testing.T) {
 	if _, err := nzInterpolate("SELECT ?", []driver.Value{"a\x00b"}); err == nil {
 		t.Fatal("NUL byte in a string parameter must be rejected")
+	}
+}
+
+// (#46) A number renders with a leading space, so "100-?" with -1 cannot
+// form the "--" line comment that drops the rest of the statement.
+func TestInterpolateNegativeNumberCannotFormComment(t *testing.T) {
+	q, err := nzInterpolate("SELECT * FROM a WHERE b > 100-? AND owner_id = ?", []driver.Value{int64(-1), "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(q, "--") {
+		t.Fatalf("rendered SQL contains --: %s", q)
+	}
+	if want := "SELECT * FROM a WHERE b > 100- -1 AND owner_id = 'alice'"; q != want {
+		t.Fatalf("got %q, want %q", q, want)
 	}
 }

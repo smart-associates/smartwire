@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.7`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.8`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -263,3 +263,10 @@ refuses `DROP SESSION` with `invalid client type`; NPS 11.2 aborts it.
 
 Verified live on NPS 7.2 and 11.2, both client types: the error in about
 0.1 s, and the next query on the same `*sql.DB` works.
+
+## smart.8 (November 2026) — security fixes from audit run 1 (#39, #41, #45)
+
+- #39: with `sslmode=verify-ca`, `sslmode=verify-full` or `sslrootcert` set, a cleartext 'N' reply to the TLS request is fatal.
+- #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
+- #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
+

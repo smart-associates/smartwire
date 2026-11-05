@@ -47,7 +47,7 @@ def test_package_name_is_prefixed(drivers):
 def test_spec_carries_name_version_and_summary(drivers):
     spec = render(drivers["libnz"], "rpm")
     assert "Name:           smartwire" in spec
-    assert "Version:        0.1.0" in spec
+    assert f"Version:        {drivers['libnz'].version}" in spec
     assert drivers["libnz"].summary in spec
 
 
@@ -65,7 +65,7 @@ def test_tls_off_does_not_declare_openssl(drivers):
 
 def test_php_requires_the_libnz_package(drivers):
     spec = render(drivers["php"], "rpm")
-    assert "Requires:       smartwire >= 0.1.0" in spec
+    assert f"Requires:       smartwire >= {drivers['libnz'].version}" in spec
 
 
 def test_every_payload_is_installed_and_listed(drivers):

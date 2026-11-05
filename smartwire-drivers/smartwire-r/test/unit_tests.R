@@ -67,4 +67,70 @@ local({
   close(ss); close(srv)
   cat("ok load_missing_file_sends_extab_error_and_closes:", m, "\n")
 })
+# Regression test (#46): a numeric parameter must render as one isolated
+# token. A bare negative number after a '-' in the template ("100-?" with -1)
+# formed a '--' comment and dropped the rest of the statement. The test stubs
+# sw_query to capture the rendered SQL, so no connection is needed.
+local({
+  stopifnot(.sw_literal(-1) == " -1", .sw_literal(5L) == " 5",
+            .sw_literal(1.5) == " 1.5", .sw_literal(1e10) == " 10000000000")
+  stopifnot(.sw_literal(NA) == "NULL", .sw_literal(TRUE) == "true",
+            .sw_literal("o'brien") == "'o''brien'")
+  rendered <- NULL
+  real <- sw_query
+  sw_query <<- function(con, sql) rendered <<- sql
+  on.exit(sw_query <<- real)
+  sw_query_params(NULL, "SELECT * FROM a WHERE b > 100-? AND owner_id = ?", list(-1, "alice"))
+  stopifnot(identical(rendered, "SELECT * FROM a WHERE b > 100- -1 AND owner_id = 'alice'"))
+  stopifnot(!grepl("--", rendered, fixed = TRUE))
+  cat("ok numeric_literals_have_a_leading_space:", rendered, "\n")
+})
+# Regression test (#44): the server picks the external-table block size. 0 or a
+# negative value never reaches EOF (a zero-length read is never "short"), so
+# the load loop spun for ever. 0, negative and over-16-MiB values must be
+# answered with EXTAB_SOCK_ERROR (int32 2) and no file data; a control run with
+# 4096 must still send DATA then DONE. A 15 s alarm-style guard: the call runs
+# under setTimeLimit, so a spin fails the test instead of hanging it.
+local({
+  file <- sprintf("/tmp/sw44_%d.dat", Sys.getpid())
+  writeBin(charToRaw("dummy-data"), file)
+  on.exit(unlink(file))
+  run_load <- function(bs) {
+    srv <- NULL
+    for (port in sample(20000:60000, 50)) {
+      srv <- tryCatch(serverSocket(port), error = function(e) NULL)
+      if (!is.null(srv)) break
+    }
+    stopifnot(!is.null(srv))
+    cs <- socketConnection("127.0.0.1", port, open = "r+b", blocking = TRUE, timeout = 10)
+    ss <- socketAccept(srv, blocking = TRUE, open = "r+b", timeout = 10)
+    con <- new.env(parent = emptyenv())
+    con$s <- cs; con$closed <- FALSE; con$local_data_dir <- NULL; con$ext_refused <- NULL
+    writeBin(c(raw(4), charToRaw(file), as.raw(0), .pack_i32(1L), .pack_i32(0L),
+               .pack_i32(bs)), ss); flush(ss)
+    rbody <- c(charToRaw("ERROR: rolled back"), as.raw(0))
+    writeBin(c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody), ss); flush(ss)
+    setTimeLimit(elapsed = 15, transient = TRUE)
+    caught <- tryCatch(.ext_load_file(con), error = function(e) e)
+    setTimeLimit(elapsed = Inf)
+    got <- readBin(ss, "raw", 4 + 4 + 2 + 2 + 2 + 2 + 4096, size = 1L)
+    close(ss); close(srv)
+    list(caught = caught, got = got, con = con)
+  }
+  # R's .pack_i32 takes an unsigned view, so -1 is sent as 0xFFFFFFFF
+  for (bs in c(0, -1, 16 * 1024 * 1024 + 1)) {
+    r <- run_load(bs)
+    stopifnot(inherits(r$caught, "error"),
+              grepl("invalid block size", conditionMessage(r$caught), fixed = TRUE))
+    stopifnot(all(r$got[1:4] == .pack_i32(1L)), all(r$got[5:8] == .pack_i32(2L)))
+    stopifnot(!grepl("dummy-data", rawToChar(r$got[r$got != 0]), fixed = TRUE))
+    stopifnot(isTRUE(r$con$closed))
+    cat("ok block_size", bs, "refused\n")
+  }
+  r <- run_load(4096L)
+  stopifnot(!inherits(r$caught, "error"))
+  stopifnot(all(r$got[5:8] == .pack_i32(1L)), all(r$got[9:12] == .pack_i32(10L)),
+            rawToChar(r$got[13:22]) == "dummy-data", all(r$got[23:26] == .pack_i32(3L)))
+  cat("ok control block_size 4096 sends data\n")
+})
 cat("[OK] unit tests\n")

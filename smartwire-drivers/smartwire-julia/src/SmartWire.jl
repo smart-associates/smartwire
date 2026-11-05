@@ -63,6 +63,7 @@ const AUTH_KRB5 = 2; const AUTH_GSS = 7; const AUTH_GSS_CONTINUE = 8
 
 # external-table block protocol statuses
 const EXTAB_DATA = 1; const EXTAB_ERROR = 2; const EXTAB_DONE = 3
+const EXT_MAX_BLOCK_SIZE = 16 * 1024 * 1024   # largest accepted load block (#44)
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 const T_DOUBLE=2;  const T_INT=3;    const T_FLOAT=4;  const T_DATE=6
@@ -189,6 +190,11 @@ function read_lp(c::Connection)::Vector{UInt8}
     n == 0 ? UInt8[] : read_n(c, n)
 end
 
+# (#42) True only when the GSS context is complete and GSS_C_MUTUAL_FLAG is
+# set in the returned flags: the peer proved its identity.
+mutual_ok(complete::Bool, flags::Integer) =
+    complete && (UInt32(flags) & UInt32(Kerberos.GSS_C_MUTUAL_FLAG)) != 0
+
 """
 AUTH_KRB5 (code 2) — the legacy krb5_sendauth exchange this driver
 actually takes. Idiomatic port of smartwire.c's krb_auth_sendauth,
@@ -197,8 +203,7 @@ full narrative. Everything Kerberos-side that can fail happens before the
 first byte goes out, so a failure here never leaves a half-written token
 on the wire.
 """
-function kerberos_sendauth!(c::Connection)
-    ctx = Kerberos.Context(c.host)
+function kerberos_sendauth!(c::Connection, ctx=Kerberos.Context(c.host))
     try
         token, _complete = Kerberos.step(ctx, UInt8[])
         ap_req = Kerberos.strip_gss(token)
@@ -234,16 +239,21 @@ function kerberos_sendauth!(c::Connection)
             throw(SmartWireError("Kerberos: expected a bare AP-REP (tag 0x6f), got $got"))
         end
 
-        # Complete mutual auth. The server already accepted our AP-REQ by
-        # this point (it could not have produced an AP-REP otherwise), so
-        # a hiccup here does not make the connection unusable — but it
-        # must never be silently swallowed.
-        try
-            Kerberos.step(ctx, Kerberos.wrap_gss(ap_rep))
+        # Complete mutual auth (#42). The AP-REP is the proof that the server
+        # holds the service key. A rogue acceptor can send any blob tagged
+        # 0x6f, so a failed verification is FATAL, never a warning, and the
+        # context must report complete AND mutual.
+        complete, flags = try
+            _tok, complete, flags = Kerberos.step(ctx, Kerberos.wrap_gss(ap_rep))
+            complete, flags
         catch e
             e isa KerberosError || rethrow()
-            @warn "SmartWire: Kerberos AP-REP mutual-auth verification failed" exception=e
+            throw(SmartWireError("Kerberos: AP-REP mutual-auth verification failed, " *
+                "the server is not authenticated: $(e.msg)"))
         end
+        mutual_ok(complete, flags) || throw(SmartWireError(
+            "Kerberos: the server did not complete mutual authentication, " *
+            "refusing to continue"))
     finally
         Kerberos.close(ctx)
     end
@@ -257,10 +267,9 @@ authenticates. Tokens travel in NORMAL message framing (length includes
 itself); server reply tokens come back [int32 len][token] with the length
 EXCLUDING itself, after an 'R' + AUTH_GSS_CONTINUE header.
 """
-function kerberos_gss!(c::Connection)
-    ctx = Kerberos.Context(c.host)
+function kerberos_gss!(c::Connection, ctx=Kerberos.Context(c.host))
     try
-        token, _complete = Kerberos.step(ctx, UInt8[])
+        token, complete, flags = Kerberos.step(ctx, UInt8[])
         send_msg(c, token)
         while true
             tag = read_byte(c)
@@ -270,11 +279,18 @@ function kerberos_gss!(c::Connection)
             tag == UInt8('R') || throw(SmartWireError(
                 "GSS auth: expected 'R' continuation, got 0x$(string(tag, base=16))"))
             code = read_i32(c)
-            code == AUTH_OK && return
+            if code == AUTH_OK
+                # (#42) AUTH_OK is accepted only after the GSS context is
+                # complete with the mutual flag; a bare AUTH_OK proves nothing.
+                mutual_ok(complete, flags) || throw(SmartWireError(
+                    "GSS auth: the server sent AUTH_OK but the Kerberos context " *
+                    "is not complete with mutual authentication, refusing to continue"))
+                return
+            end
             code == AUTH_GSS_CONTINUE || throw(SmartWireError(
                 "GSS auth: unexpected auth code $code (expected 8 or 0)"))
             token_in = read_lp(c)
-            token_out, _complete = Kerberos.step(ctx, token_in)
+            token_out, complete, flags = Kerberos.step(ctx, token_in)
             token_out === nothing || send_msg(c, token_out)
         end
     finally
@@ -700,7 +716,7 @@ end
 literal(::Missing) = "NULL"
 literal(::Nothing) = "NULL"
 literal(v::Bool) = v ? "true" : "false"
-literal(v::Real) = string(v)
+literal(v::Real) = " " * string(v)
 # The simple-query wire message is the SQL text followed by a single
 # trailing NUL, so the appliance reads the query as a NUL-terminated
 # string. A parameter value containing '\0' would truncate the rendered
@@ -840,6 +856,13 @@ function ext_load_file(c::Connection)
     raw_write(c, pack_i32(1))          # client version = 1
     read_n(c, 4)                       # format (unused)
     block = read_i32(c)
+    # (#44) The server picks the block size. 0 or a negative value never
+    # reaches EOF, and a huge one drives a huge read. Same range as the C
+    # driver: 1..16 MiB. The version exchange is done, so answer EXTAB_ERROR.
+    if !(1 <= block <= EXT_MAX_BLOCK_SIZE)
+        ext_load_fail(c, SmartWireError("invalid block size $block from the server " *
+                                        "(must be 1..$EXT_MAX_BLOCK_SIZE)"), String(name))
+    end
     load_from = checked_ext_path(c, String(name))
     if load_from === nothing
         # The version exchange has happened and the server is waiting for data

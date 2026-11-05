@@ -77,6 +77,8 @@ module SmartWire
     # in case a differently configured appliance offers it instead. See
     # netezza/kerberos.rb and #kerberos_sendauth/#kerberos_gss below.
     AUTH_REQ_KRB5 = 2
+    # Largest external-table block size the client accepts (#44); matches C.
+    EXT_MAX_BLOCK_SIZE = 16 * 1024 * 1024
     AUTH_REQ_GSS = 7
     AUTH_REQ_GSS_CONTINUE = 8
 
@@ -586,14 +588,19 @@ module SmartWire
           raise Error, "Kerberos: expected a bare AP-REP (tag 0x6f), got #{got}"
         end
 
-        # Complete mutual auth. The server already accepted our AP-REQ by
-        # this point (it could not have produced an AP-REP otherwise), so
-        # a hiccup here does not make the connection unusable — but it
-        # must never be silently swallowed.
+        # Complete mutual auth (#42). The AP-REP is the proof that the
+        # server holds the service key. A rogue acceptor can send any blob
+        # tagged 0x6f, so a failed verification is FATAL: it never becomes
+        # a warning, and the context must report complete AND mutual.
         begin
-          ctx.step(SmartWire::Kerberos.wrap_gss(ap_rep))
+          _, complete, flags = ctx.step(SmartWire::Kerberos.wrap_gss(ap_rep))
         rescue SmartWire::Kerberos::Error => e
-          warn "netezza.rb: warning: Kerberos AP-REP mutual-auth verification failed: #{e.message}"
+          raise Error, "Kerberos: AP-REP mutual-auth verification failed, the server is not " \
+                       "authenticated: #{e.message}"
+        end
+        unless complete && (flags.to_i & SmartWire::Kerberos::GSS_C_MUTUAL_FLAG) != 0
+          raise Error, 'Kerberos: the server did not complete mutual authentication, ' \
+                       'refusing to continue'
         end
       ensure
         ctx.close
@@ -610,7 +617,7 @@ module SmartWire
     def kerberos_gss
       ctx = SmartWire::Kerberos::Context.new(@host)
       begin
-        token, = ctx.step(''.b)
+        token, complete, flags = ctx.step(''.b)
         send_msg(token)
         loop do
           tag = read_byte
@@ -618,11 +625,19 @@ module SmartWire
           raise Error, format("GSS auth: expected 'R' continuation, got 0x%02x", tag.ord) unless tag == 'R'
 
           code = read_i32
-          return if code == AUTH_REQ_OK
+          if code == AUTH_REQ_OK
+            # (#42) AUTH_OK is accepted only after the GSS context is
+            # complete with the mutual flag; a bare AUTH_OK proves nothing.
+            unless complete && (flags.to_i & SmartWire::Kerberos::GSS_C_MUTUAL_FLAG) != 0
+              raise Error, 'GSS auth: the server sent AUTH_OK but the Kerberos context is not ' \
+                           'complete with mutual authentication, refusing to continue'
+            end
+            return
+          end
           raise Error, "GSS auth: unexpected auth code #{code} (expected 8 or 0)" unless code == AUTH_REQ_GSS_CONTINUE
 
           token_in = read_lp
-          token_out, = ctx.step(token_in)
+          token_out, complete, flags = ctx.step(token_in)
           send_msg(token_out) if token_out
         end
       ensure
@@ -685,7 +700,7 @@ module SmartWire
       when nil then 'NULL'
       when true then 'true'
       when false then 'false'
-      when Numeric then v.to_s
+      when Numeric then ' ' + v.to_s
       else
         s = v.to_s
         raise Error, "parameter value contains a NUL byte, which would truncate the query on the wire" if s.include?("\0")
@@ -794,6 +809,14 @@ module SmartWire
       @s.flush
       read_n(4) # format (unused)
       block_size = read_i32
+      # (#44) The server picks the block size. 0 or a negative value never
+      # reaches EOF (a zero-length read looks like "short block" never), and a
+      # huge one drives a huge read. Same range as the C driver: 1..16 MiB.
+      # The version exchange is done, so answer with EXTAB_SOCK_ERROR.
+      unless block_size.between?(1, EXT_MAX_BLOCK_SIZE)
+        ext_load_failed(name, Error.new("invalid block size #{block_size} from the server " \
+                                        "(must be 1..#{EXT_MAX_BLOCK_SIZE})"))
+      end
       load_from = checked_ext_path(name)
       if load_from.nil?
         # The version exchange has happened and the server is waiting for data

@@ -40,6 +40,7 @@ final class SmartWireConnection implements Connection {
         this.wire.sslRootCert = p.sslRootCert;
         this.wire.localDataDir = p.localDataDir;
         this.wire.krb5Principal = p.krb5Principal;
+        this.wire.kerberos = p.kerberos;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
         try {

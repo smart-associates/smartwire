@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.12`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.13`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.12-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.13-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -298,3 +298,11 @@ cleartext and with TLS (securityLevel 3), on NPS 7.2 and NPS 11.2.
 
 Verified live on NPS 7.2 and 11.2, both client types (new `live_e2e.py`
 step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
+
+## smart.13 (November 2026) — security fixes from audit run 1 (#37, #38, #39, #42)
+
+- #37: `connect(local_data_dir=...)` confines the files a server can name in external-table load, unload and log frames. A path outside the directory is refused, and a symlink at the final component is refused. Unset keeps the old behaviour.
+- #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
+- #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
+- #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+

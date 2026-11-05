@@ -193,7 +193,7 @@ function Context(host::String)
     Context(lib, C_NULL, target[])
 end
 
-"One init_sec_context leg. Returns (token_out_or_nothing, complete::Bool)."
+"One init_sec_context leg. Returns (token_out_or_nothing, complete::Bool, ret_flags::UInt32). ret_flags carries GSS_C_MUTUAL_FLAG once the peer proved its identity (#42)."
 function step(c::Context, token_in::Vector{UInt8})
     lib = c.lib
     oidbuf = OID_KRB5
@@ -229,7 +229,7 @@ function step(c::Context, token_in::Vector{UInt8})
         ig = Ref{OM_uint32}(0)
         ccall(lib.release_buffer, OM_uint32, (Ref{OM_uint32}, Ref{GssBuffer}), ig, outbuf)
     end
-    (out, (major & GSS_S_CONTINUE_NEEDED) == 0)
+    (out, (major & GSS_S_CONTINUE_NEEDED) == 0, UInt32(flags[]))
 end
 
 function close(c::Context)

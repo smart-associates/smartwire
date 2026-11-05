@@ -48,7 +48,7 @@ def quote_identifier(name):
     name = str(name)
     if "\x00" in name:
         raise ValueError("Identifier %r contains a NUL character" % name)
-    return '"%s"' % name.replace('"', '""')
+    return '"%s"' % name.replace('"', '""')  # lint: not-an-identifier (the quoting itself)
 
 def quote_names(names):
     """

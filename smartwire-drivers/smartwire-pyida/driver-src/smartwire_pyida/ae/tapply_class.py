@@ -53,7 +53,7 @@ class NZClassTApply(object):
         # code_string = "print(4+9)"
 
         # send the code as dynamic variable to ae function
-        columns_string = columns_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"
+        columns_string = columns_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"  # lint: not-an-identifier (AE code string)
 
         print("db name is " + self.db_name)
         # print(columns_string)

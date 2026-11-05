@@ -116,6 +116,14 @@ let
     println("ok literal_rejects_embedded_nul")
 end
 
+# ---- Regression test (#46): numbers render with a leading space -----------
+let
+    @assert SmartWire.literal(-1) == " -1"
+    @assert SmartWire.literal(2.5) == " 2.5"
+    @assert !occursin("--", "100-" * SmartWire.literal(-1))
+    println("ok numeric_literals_have_a_leading_space")
+end
+
 # ---- Regression test: a load from a missing client file (issue #29) ------
 # The server sends 'l'; the client answers the version exchange. A file that
 # cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2) + message
@@ -186,6 +194,152 @@ let
     @assert time() - t0 < 2
     println("ok load_missing_file_sends_extab_error_and_closes: $(caught.msg)")
     close(server)
+end
+
+# ---- Regression test: server-chosen block size 1..16 MiB (issue #44) -----
+# Block size 0 never reaches EOF (a zero-length read looks like "not short"),
+# so the load loop spun for ever. 0, negative and over-16-MiB values must be
+# answered with EXTAB_SOCK_ERROR (int32 2), no file data, closed connection.
+# A control run with 4096 must still send DATA then DONE.
+let
+    file = "/tmp/sw44_" * string(getpid()) * ".dat"
+    write(file, "dummy-data")
+    function run_load(bs)
+        server = listen(Sockets.localhost, 0)
+        port = getsockname(server)[2]
+        got = UInt8[]
+        server_task = @async begin
+            conn = accept(server)
+            write(conn, UInt8[0, 0, 0, 0], Vector{UInt8}(file), 0x00)
+            write(conn, pack_i32_test(1), pack_i32_test(0), pack_i32_test(bs))
+            flush(conn)
+            append!(got, read(conn, 4))              # client version
+            first = read(conn, 4)
+            append!(got, first)
+            if first == pack_i32_test(2)
+                ml = read(conn, 2); append!(got, ml)
+                append!(got, read(conn, Int(ml[1]) << 8 | Int(ml[2])))
+                ol = read(conn, 2); append!(got, ol)
+                append!(got, read(conn, Int(ol[1]) << 8 | Int(ol[2])))
+                write(conn, UInt8('E'), UInt8[0, 0, 0, 0])
+                msg = Vector{UInt8}("ERROR: rolled back\0")
+                write(conn, pack_i32_test(length(msg)), msg)
+                flush(conn)
+            elseif first == pack_i32_test(1)
+                append!(got, read(conn, 4 + 10 + 4))  # length, data, DONE
+            end
+            close(conn)
+        end
+        c = test_conn(Sockets.connect(Sockets.localhost, port))
+        caught = nothing
+        task = @async try
+            SmartWire.ext_load_file(c)
+        catch e
+            caught = e
+        end
+        finished = timedwait(() -> istaskdone(task), 10.0) == :ok
+        finished || (try Base.close(c.sock) catch end)
+        timedwait(() -> istaskdone(server_task), 5.0)
+        close(server)
+        (finished, caught, got, c)
+    end
+    for bs in (0, -1, 16 * 1024 * 1024 + 1)
+        finished, caught, got, c = run_load(bs)
+        @assert finished "block size $bs: the driver must not loop"
+        @assert caught isa SmartWire.SmartWireError && occursin("invalid block size", caught.msg) "block size $bs: $caught"
+        @assert got[5:8] == pack_i32_test(2) "block size $bs: must answer EXTAB_SOCK_ERROR"
+        @assert !occursin("dummy-data", String(copy(got))) "block size $bs: no file data sent"
+        @assert c.closed "block size $bs: connection must be closed"
+        println("ok block_size_$(bs)_refused")
+    end
+    finished, caught, got, c = run_load(4096)
+    @assert finished && caught === nothing "control block size 4096 must succeed: $caught"
+    @assert got[5:end] == vcat(pack_i32_test(1), pack_i32_test(10), Vector{UInt8}("dummy-data"), pack_i32_test(3))
+    println("ok control_block_size_4096_sends_data")
+    rm(file; force=true)
+end
+
+# ---- Regression test: Kerberos strict mutual authentication (issue #42) ----
+# A fake GSS context stands in for libgssapi (no KDC or ticket offline).
+# AUTH_OK is accepted only after the context is complete with the mutual
+# flag; a failed or non-mutual AP-REP in the sendauth path is fatal.
+struct FakeCtx
+    script::Vector{Any}      # step results, or exceptions to throw
+end
+function SmartWire.Kerberos.step(c::FakeCtx, ::Vector{UInt8})
+    r = popfirst!(c.script)
+    r isa Exception && throw(r)
+    r
+end
+SmartWire.Kerberos.close(::FakeCtx) = nothing
+const MUTUAL = SmartWire.Kerberos.GSS_C_MUTUAL_FLAG
+
+function krb_run(f, script, server_fn)
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    server_task = @async begin
+        conn = accept(server)
+        server_fn(conn)
+        flush(conn)
+        sleep(0.2)
+        close(conn)
+    end
+    c = test_conn(Sockets.connect(Sockets.localhost, port))
+    caught = nothing
+    task = @async try
+        f(c, FakeCtx(script))
+    catch e
+        caught = e
+    end
+    timedwait(() -> istaskdone(task), 10.0) == :ok || (try Base.close(c.sock) catch end;
+                                                     caught = ErrorException("TIMEOUT"))
+    timedwait(() -> istaskdone(server_task), 5.0)
+    close(server)
+    caught
+end
+
+let
+    read_msg(conn) = (n = reinterpret(UInt32, reverse(read(conn, 4)))[1]; read(conn, Int(n) - 4))
+    auth_ok(conn) = (read_msg(conn); write(conn, UInt8('R'), pack_i32_test(0)))
+    cont(conn) = (read_msg(conn);
+                  write(conn, UInt8('R'), pack_i32_test(8), pack_i32_test(3), Vector{UInt8}("rep"));
+                  read_msg(conn);
+                  write(conn, UInt8('R'), pack_i32_test(0)))
+    tok = Vector{UInt8}("tok")
+    e = krb_run(SmartWire.kerberos_gss!, Any[(tok, false, UInt32(0))], auth_ok)
+    @assert e isa SmartWire.SmartWireError && occursin("mutual", e.msg) "incomplete context + AUTH_OK must fail: $e"
+    e = krb_run(SmartWire.kerberos_gss!, Any[(tok, true, UInt32(0))], auth_ok)
+    @assert e isa SmartWire.SmartWireError && occursin("mutual", e.msg) "no mutual flag + AUTH_OK must fail: $e"
+    e = krb_run(SmartWire.kerberos_gss!, Any[(tok, true, MUTUAL)], auth_ok)
+    @assert e === nothing "complete mutual context + AUTH_OK must pass: $e"
+    e = krb_run(SmartWire.kerberos_gss!, Any[(tok, false, UInt32(0)), (Vector{UInt8}("fin"), true, MUTUAL)], cont)
+    @assert e === nothing "continue leg completing mutual then AUTH_OK must pass: $e"
+    e = krb_run(SmartWire.kerberos_gss!, Any[(tok, false, UInt32(0)), (Vector{UInt8}("fin"), true, UInt32(0))], cont)
+    @assert e isa SmartWire.SmartWireError "final leg without mutual flag must fail: $e"
+    println("ok gss_strict_mutual_auth")
+
+    # sendauth (code 2): the server sends a forged AP-REP (tag 0x6f)
+    function sendauth_server(conn)
+        for _ in 1:2
+            n = reinterpret(UInt32, reverse(read(conn, 4)))[1]; read(conn, Int(n))
+        end
+        write(conn, 0x00)
+        n = reinterpret(UInt32, reverse(read(conn, 4)))[1]; read(conn, Int(n))
+        write(conn, pack_i32_test(0))
+        rep = UInt8[0x6f, 0x01, 0x02]
+        write(conn, pack_i32_test(length(rep)), rep)
+    end
+    ap_req_tok = SmartWire.Kerberos.wrap_gss(UInt8[0x6e, 0x01])
+    e = krb_run(SmartWire.kerberos_sendauth!,
+                Any[(ap_req_tok, false, UInt32(0)), SmartWire.Kerberos.KerberosError("bad AP-REP")], sendauth_server)
+    @assert e isa SmartWire.SmartWireError && occursin("not authenticated", e.msg) "failed AP-REP must be fatal: $e"
+    e = krb_run(SmartWire.kerberos_sendauth!,
+                Any[(ap_req_tok, false, UInt32(0)), (nothing, true, UInt32(0))], sendauth_server)
+    @assert e isa SmartWire.SmartWireError && occursin("mutual", e.msg) "non-mutual AP-REP must be fatal: $e"
+    e = krb_run(SmartWire.kerberos_sendauth!,
+                Any[(ap_req_tok, false, UInt32(0)), (nothing, true, MUTUAL)], sendauth_server)
+    @assert e === nothing "verified mutual AP-REP must pass: $e"
+    println("ok sendauth_strict_mutual_auth")
 end
 
 println("[OK] unit tests")

@@ -228,7 +228,9 @@ module SmartWire
         [name_buf, name_val, oid_buf, oid_val, minor].each { |s| Kerberos.free(s) }
       end
 
-      # One init_sec_context leg. Returns [token_out_or_nil, complete_bool].
+      # One init_sec_context leg. Returns [token_out_or_nil, complete_bool,
+      # ret_flags]. ret_flags carries GSS_C_MUTUAL_FLAG once the peer proved
+      # its identity (#42).
       def step(token_in)
         oid_buf, oid_val = Kerberos.make_oid(Kerberos::OID_KRB5)
         in_buf, in_val = Kerberos.make_buffer(token_in)
@@ -250,12 +252,13 @@ module SmartWire
           Kerberos.fail!('context initialisation', major, Kerberos.read_u32(minor))
         end
         out = Kerberos.read_buffer_bytes(out_buf)
+        ret_flags = Kerberos.read_u32(flags)
         ig = Kerberos.malloc(4)
         @f[:release_buffer].call(ig.to_i, out_buf.to_i)
         Kerberos.free(ig)
 
         [oid_buf, oid_val, in_buf, in_val, out_buf, minor, flags].each { |s| Kerberos.free(s) }
-        [(out.empty? ? nil : out), (major & Kerberos::GSS_S_CONTINUE_NEEDED).zero?]
+        [(out.empty? ? nil : out), (major & Kerberos::GSS_S_CONTINUE_NEEDED).zero?, ret_flags]
       end
 
       def close

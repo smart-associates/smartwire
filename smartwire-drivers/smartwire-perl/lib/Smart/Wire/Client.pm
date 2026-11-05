@@ -23,7 +23,7 @@ use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.0';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -55,6 +55,7 @@ use constant {
     EXTAB_SOCK_DATA    => 1,
     EXTAB_SOCK_ERROR   => 2,
     EXTAB_SOCK_DONE    => 3,
+    EXT_MAX_BLOCK_SIZE => 16 * 1024 * 1024,   # largest accepted load block (#44)
 };
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
@@ -463,7 +464,7 @@ sub _literal {
     my $v = shift;
     return 'NULL' unless defined $v;
     # numbers pass bare; everything else is quoted text
-    return $v if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?$/;
+    return " $v" if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered
@@ -592,6 +593,14 @@ sub _ext_load_file {
     $s->flush;
     $self->_read(4);        # format (unused)
     my $block_size = $self->_i32;
+    # (#44) The server picks the block size. 0 or a negative value never
+    # reaches EOF, and a huge one drives a huge read. Same range as the C
+    # driver: 1..16 MiB. The version exchange is done, so answer with
+    # EXTAB_SOCK_ERROR and close.
+    if ($block_size < 1 || $block_size > EXT_MAX_BLOCK_SIZE) {
+        $self->_ext_load_fail($name,
+            "invalid block size $block_size from the server (must be 1.." . EXT_MAX_BLOCK_SIZE . ")");
+    }
     my $load_from = $self->_checked_ext_path($name);
     unless (defined $load_from) {
         # The version exchange has happened and the server is waiting for data
@@ -614,6 +623,23 @@ sub _ext_load_file {
     close $fh;
     print {$s} pack('N', EXTAB_SOCK_DONE);
     $s->flush;
+}
+
+# (#44) Answer a load request with EXTAB_SOCK_ERROR: int32 status, then the
+# message and the object (the file name), each as int16 length + bytes
+# (capped at 32767). The server ends the session, so close the connection
+# and croak. Never sends DONE: that reads as an empty file. Always croaks.
+sub _ext_load_fail {
+    my ($self, $name, $msg) = @_;
+    my $s = $self->{s};
+    my $m = substr($msg,  0, 32767);
+    my $o = substr($name, 0, 32767);
+    print {$s} pack('N', EXTAB_SOCK_ERROR) . pack('n', length $m) . $m
+             . pack('n', length $o) . $o;
+    $s->flush;
+    $self->disconnect;
+    Carp::croak("external table load failed: $msg (file '$name'); "
+              . 'the connection is closed');
 }
 
 sub _ext_receive_log_file {

@@ -55,6 +55,20 @@ final class SmartWire
                             int security_level, char *errbuf, size_t errlen);
         smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
                             const char *user, int security_level, char *errbuf, size_t errlen);
+        typedef struct {
+            const char *host;
+            int         port;
+            const char *database;
+            const char *user;
+            const char *password;
+            int         security_level;
+            int         kerberos;
+            const char *ssl_verify;
+            const char *ssl_root_cert;
+            const char *local_data_dir;
+        } smartwire_opts;
+        smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
+                            char *errbuf, size_t errlen);
         void smartwire_close(smartwire_conn *c);
         smartwire_result *smartwire_query(smartwire_conn *c, const char *sql);
         smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
@@ -78,25 +92,79 @@ final class SmartWire
      * @param string|null $libPath explicit path to libsmartwire.so/.dylib/smartwire.dll
      *        (else libraryPath() resolves it from the libnz package's
      *        install location, or SMARTWIRE_LIB).
+     * @param string|null $localDataDir external-table containment (#48): when
+     *        set, smartwire refuses any external-table file path from the
+     *        server ('u' unload, 'l' load, 'e' log) that resolves outside
+     *        this directory. null (default) = unrestricted, as before. This
+     *        is defence in depth against a compromised or spoofed appliance,
+     *        which TLS without verification cannot exclude.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
                                    int $securityLevel = 0,
-                                   ?string $libPath = null): self
+                                   ?string $libPath = null,
+                                   ?string $localDataDir = null): self
+    {
+        return self::connectOpts([
+            'host' => $host, 'port' => $port, 'database' => $database,
+            'user' => $user, 'password' => $password,
+            'security_level' => $securityLevel, 'kerberos' => 0,
+            'local_data_dir' => $localDataDir,
+        ], $libPath, 'connect failed');
+    }
+
+    /**
+     * One path for both connect methods: fill a smartwire_opts struct and
+     * call smartwire_connect_opts, the only C entry point that takes
+     * local_data_dir. FFI does not copy strings into a struct, so every
+     * field string is an owned C buffer that lives until the call returns.
+     */
+    private static function connectOpts(array $o, ?string $libPath, string $fallback): self
     {
         if (self::$ffi === null) {
             self::$ffi = \FFI::cdef(self::CDEF, $libPath ?? self::libraryPath());
         }
         $ffi = self::$ffi;
-        // errbuf is written by smartwire on failure — 512 bytes matches its cap.
-        $errbuf = $ffi->new('char[512]');
-        $conn = $ffi->smartwire_connect($host, $port, $database, $user, $password,
-                                 $securityLevel, $errbuf, 512);
-        if ($conn === null || \FFI::isNull($conn)) {
-            throw new SmartWireException(\FFI::string($errbuf) ?: 'connect failed');
+        $opts = $ffi->new('smartwire_opts');     // zeroed: every unset field = old behaviour
+        $owned = [];
+        try {
+            foreach (['host', 'database', 'user', 'password', 'local_data_dir'] as $f) {
+                $v = $o[$f] ?? null;
+                if ($v === null) {
+                    continue;
+                }
+                // A NUL would cut the C string short, so for local_data_dir
+                // the containment root would silently become a different
+                // directory. Refused, as in queryParams.
+                if (strpos($v, "\0") !== false) {
+                    throw new SmartWireException("$f contains a NUL byte");
+                }
+                $n = strlen($v);
+                $buf = $ffi->new('char[' . ($n + 1) . ']', false);
+                if ($n > 0) {
+                    \FFI::memcpy($buf, $v, $n);
+                }
+                $buf[$n] = "\0";
+                $owned[] = $buf;
+                $opts->$f = \FFI::cast('char*', $buf);
+            }
+            $opts->port = $o['port'];
+            $opts->security_level = $o['security_level'];
+            $opts->kerberos = $o['kerberos'];
+            // errbuf is written by smartwire on failure — 512 bytes matches its cap.
+            $errbuf = $ffi->new('char[512]');
+            $conn = $ffi->smartwire_connect_opts(\FFI::addr($opts), $errbuf, 512);
+            if ($conn === null || \FFI::isNull($conn)) {
+                // Surface smartwire's own message verbatim — never swallow it or
+                // substitute a generic message, since the specific reason
+                // (missing libgssapi vs no ticket vs KDC unreachable) is
+                // exactly what an operator needs to act on.
+                throw new SmartWireException(\FFI::string($errbuf) ?: $fallback);
+            }
+            return new self($conn);
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
         }
-        // errbuf is a fixed char[512] CData — FFI::string reads it directly.
-        return new self($conn);
     }
 
     /**
@@ -126,29 +194,23 @@ final class SmartWire
      * @param string|null $libPath explicit path to libsmartwire.so/.dylib/smartwire.dll
      *        (else libraryPath() resolves it from the libnz package's
      *        install location, or SMARTWIRE_LIB).
+     * @param string|null $localDataDir external-table containment; see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
                                    int $securityLevel = 0,
-                                   ?string $libPath = null): self
+                                   ?string $libPath = null,
+                                   ?string $localDataDir = null): self
     {
-        if (self::$ffi === null) {
-            self::$ffi = \FFI::cdef(self::CDEF, $libPath ?? self::libraryPath());
-        }
-        $ffi = self::$ffi;
-        // errbuf is written by smartwire on failure — 512 bytes matches its cap
-        // (includes the explicit "run kinit" text when no ticket is present).
-        $errbuf = $ffi->new('char[512]');
-        $conn = $ffi->smartwire_connect_kerberos($host, $port, $database, $user,
-                                 $securityLevel, $errbuf, 512);
-        if ($conn === null || \FFI::isNull($conn)) {
-            // Surface smartwire's own message verbatim — never swallow it or
-            // substitute a generic "connect failed", since the specific
-            // reason (missing libgssapi vs no ticket vs KDC unreachable) is
-            // exactly what an operator needs to act on.
-            throw new SmartWireException(\FFI::string($errbuf) ?: 'kerberos connect failed');
-        }
-        return new self($conn);
+        // kerberos = 1: smartwire ignores password by contract, so none is set.
+        // errbuf (in connectOpts) includes the explicit "run kinit" text when
+        // no ticket is present.
+        return self::connectOpts([
+            'host' => $host, 'port' => $port, 'database' => $database,
+            'user' => $user, 'password' => null,
+            'security_level' => $securityLevel, 'kerberos' => 1,
+            'local_data_dir' => $localDataDir,
+        ], $libPath, 'kerberos connect failed');
     }
 
     /* Resolve smartwire from where the libnz PACKAGE installs it, per platform.

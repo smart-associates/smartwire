@@ -25,6 +25,7 @@ public class SmartWirePreparedStatementLiteralTest {
     public static void main(String[] args) throws Exception {
         testRejectsEmbeddedNul();
         testOrdinaryEscapingUnaffected();
+        testNegativeNumberCannotFormComment();
         System.out.println("[OK] SmartWirePreparedStatementLiteralTest: " + checks + " checks passed");
     }
 
@@ -40,6 +41,23 @@ public class SmartWirePreparedStatementLiteralTest {
         } catch (SQLException e) {
             check(e.getMessage().contains("NUL"), "error message should mention NUL, got: " + e.getMessage());
         }
+    }
+
+    /** (#46) A bare "-1" after a template '-' would form "--", a line comment. */
+    private static void testNegativeNumberCannotFormComment() throws SQLException {
+        SmartWirePreparedStatement ps = new SmartWirePreparedStatement(null, null,
+                "SELECT * FROM accounts WHERE balance > 100-? AND owner_id = ?");
+        ps.setInt(1, -1);
+        ps.setString(2, "alice");
+        String sql = ps.render();
+        check(!sql.contains("--"), "rendered SQL must not contain '--': " + sql);
+        check(sql.equals("SELECT * FROM accounts WHERE balance > 100- -1 AND owner_id = 'alice'"),
+                "numbers render with a leading space: " + sql);
+        check(SmartWirePreparedStatement.literal(5L).equals(" 5"), "long with a leading space");
+        check(SmartWirePreparedStatement.literal(new java.math.BigDecimal("-1.50")).equals(" -1.50"),
+                "decimal with a leading space");
+        check(SmartWirePreparedStatement.literal(-2.5d).equals(" -2.5"), "double with a leading space");
+        check(SmartWirePreparedStatement.literal(true).equals("true"), "boolean stays bare");
     }
 
     private static void testOrdinaryEscapingUnaffected() throws SQLException {

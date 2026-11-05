@@ -408,6 +408,17 @@ class Handshake():
                             "server (or an on-path attacker) refused TLS "
                             "('N') but securityLevel=3 requires a secured "
                             "session; refusing to continue in cleartext")
+                    # A ca_certs pin is a request for a verified TLS
+                    # session (#39). Before this check, an on-path 'N'
+                    # at securityLevel 0-2 voided the pin, and a later
+                    # AUTH_REQ_PASSWORD got the password in cleartext.
+                    ssl_params = self.ssl_params if isinstance(
+                        self.ssl_params, dict) else {}
+                    if ssl_params.get('ca_certs') and not secured:
+                        raise core.InterfaceError(
+                            "server (or an on-path attacker) refused TLS "
+                            "('N') but ca_certs requests a verified TLS "
+                            "session; refusing to continue in cleartext")
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")
                     information = 0
@@ -610,6 +621,14 @@ class Handshake():
         self.log.debug("areq =%s", areq)
 
         if areq == AUTH_REQ_OK:
+            if self._krb_requested:
+                # (#42) kerberos=True asks the server to prove its identity.
+                # A bare AUTH_OK with no Kerberos exchange proves nothing:
+                # any rogue server or on-path peer can send it.
+                raise core.InterfaceError(
+                    "kerberos=True was requested but the server sent "
+                    "AUTH_OK with no Kerberos exchange; the server is not "
+                    "authenticated, refusing to continue")
             self.log.info("success")
             return True
 
@@ -644,7 +663,7 @@ class Handshake():
             # from here exactly as it does for password auth.
             return True
 
-        if self._krb_requested and areq != AUTH_REQ_OK:
+        if self._krb_requested:
             # Asked for Kerberos, offered a password code: there is no
             # ticket-based path here at all, so say so plainly instead of
             # silently falling back to a password that may not even have

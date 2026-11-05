@@ -44,7 +44,7 @@ class NZInstall(object):
 
         final_code = base_code + "\n" + run_string
 
-        columns_string = "'CODE_TO_EXECUTE=" + "\"" + final_code + "\"" + "'"
+        columns_string = "'CODE_TO_EXECUTE=" + "\"" + final_code + "\"" + "'"  # lint: not-an-identifier (AE code string)
         query = "select * from table with final (" + ae_name + "(" + columns_string + ")) "
 
 

@@ -19,6 +19,7 @@ import smartwire_pyida
 from smartwire_pyida.frame import IdaDataFrame
 from smartwire_pyida.geo_series import IdaGeoSeries
 from smartwire_pyida.exceptions import IdaGeoDataFrameError
+from smartwire_pyida.utils import quote_identifier
 from smartwire.core import ProgrammingError
 
 from copy import deepcopy
@@ -988,8 +989,8 @@ class IdaGeoDataFrame(IdaDataFrame):
 
         # Get the definitions of the columns, which will be the arguments for
         # the function
-        column1 = 'IDA1.\"%s\"' %(ida1.geometry.column)
-        column2 = 'IDA2.\"%s\"' %(ida2.geometry.column)
+        column1 = 'IDA1.%s' % quote_identifier(ida1.geometry.column)
+        column2 = 'IDA2.%s' % quote_identifier(ida2.geometry.column)
         arguments_for_function = [column1, column2]
         if additional_args is not None:
             for arg in additional_args:
@@ -998,12 +999,12 @@ class IdaGeoDataFrame(IdaDataFrame):
         # SELECT statement
         select_columns=[]
         if hasattr(ida1, '_indexer') and ida1._indexer is not None:
-            select_columns.append('IDA1.\"%s\" AS \"INDEXERIDA1\"' %(ida1.indexer))
+            select_columns.append('IDA1.%s AS "INDEXERIDA1"' % quote_identifier(ida1.indexer))
         else:
             message = (ida1.tablename + "has no indexer defined. Please assign index column with set_indexer and retry.")
             raise IdaGeoDataFrameError(message)
         if hasattr(ida2, '_indexer') and ida2._indexer is not None:
-            select_columns.append('IDA2.\"%s\" AS \"INDEXERIDA2\"' %(ida2.indexer))
+            select_columns.append('IDA2.%s AS "INDEXERIDA2"' % quote_identifier(ida2.indexer))
         else:
             message = (ida2.tablename + "has no indexer defined. Please assign index column with set_indexer and retry.")
             raise IdaGeoDataFrameError(message)

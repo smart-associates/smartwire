@@ -1920,6 +1920,17 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 
 func (cn *conn) send(m *writeBuf) error {
 	elog.Debugln(chopPath(funName()), "Sock write buffer  ", m.wrap())
+	return cn.write(m)
+}
+
+// sendSecret sends a message that carries the password, or a salted digest of
+// it. It logs no byte of the payload at any level.
+func (cn *conn) sendSecret(m *writeBuf) error {
+	elog.Debugln(chopPath(funName()), "Sock write buffer  (password message, redacted)")
+	return cn.write(m)
+}
+
+func (cn *conn) write(m *writeBuf) error {
 	//wrap function appends length of the data in int32 format
 	_, err := cn.c.Write(m.wrap())
 	if err != nil {
@@ -1987,13 +1998,23 @@ func (cn *conn) recvMessage(r *readBuf) (byte, error) {
 	// read the type and length of the message that follows
 	t := x[0]
 	n := int(binary.BigEndian.Uint32(x[1:])) - 4
+	// The length comes from the server. A value below 4 would make the slice
+	// below panic. A huge value would allocate before any body byte arrives.
+	if n < 0 || n > maxMessageBody {
+		cn.bad = true
+		return 0, elog.Fatalf(chopPath(funName()), "smartwire: invalid message length %d", n+4)
+	}
 	var y []byte
 	if n <= len(cn.scratch) {
 		y = cn.scratch[:n]
+		_, err = io.ReadFull(cn.buf, y)
 	} else {
-		y = make([]byte, n)
+		// Read in a bounded way: memory grows with the bytes that arrive.
+		y, err = io.ReadAll(io.LimitReader(cn.buf, int64(n)))
+		if err == nil && len(y) != n {
+			err = io.ErrUnexpectedEOF
+		}
 	}
-	_, err = io.ReadFull(cn.buf, y)
 	if err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return 0, err
@@ -2133,7 +2154,15 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 	}
 }
 
+// maxMessageBody is the largest message body, in bytes, that the driver
+// accepts from the server.
+const maxMessageBody = 256 << 20
+
 func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
+	if n < 0 || n > maxMessageBody {
+		cn.bad = true
+		return nil, elog.Fatalln(chopPath(funName()), "Invalid read size : ", n)
+	}
 	for {
 		var totalRead int = 0
 		data := make([]byte, n)
@@ -3614,7 +3643,7 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		// Never log the password, at any level: DEBUG previously wrote the
 		// cleartext credential into a world-readable log file in the CWD.
 		elog.Debugf(chopPath(funName()), "Password  (redacted)\n")
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -3627,21 +3656,18 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugln(chopPath(funName()), "Password type MD5")
 		salt, _ := cn.recv_n_bytes(2) //salt value
 		saltStr := string(salt)
-		elog.Debugf(chopPath(funName()), "Salt value  %s\n", saltStr)
 		w := cn.writeBuf('p')
 
 		digest := md5.New()
 		digest.Write([]byte(saltStr))
 		digest.Write([]byte(o["password"]))
 		md5Sum := digest.Sum(nil) //md5 sum in byte form (16)
-		elog.Debugln(chopPath(funName()), "MD5 sum ", md5Sum)
 
 		sEnc := b64.StdEncoding.EncodeToString(md5Sum) //Base 64 bit encoding (24 bytes)
 		sFinal := strings.TrimRight(sEnc, "=")         //remove trailing '=' characters
-		elog.Debugln(chopPath(funName()), "Encoded(Base 64bit) ", sFinal)
 
 		w.string(sFinal)
-		err = cn.send(w) //send md5 encoded hash
+		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -3653,7 +3679,6 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugln(chopPath(funName()), "Password type SHA256")
 		salt, _ := cn.recv_n_bytes(2) //salt value
 		saltStr := string(salt)
-		elog.Debugf(chopPath(funName()), "Salt value  %s\n", saltStr)
 		w := cn.writeBuf('p')
 		sFinal := ""
 		const MinJWTTokenLen = 128 //Minimum length of the JWT token
@@ -3666,15 +3691,13 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 			digest.Write([]byte(saltStr))
 			digest.Write([]byte(o["password"]))
 			sha256Sum := digest.Sum(nil)
-			elog.Debugln(chopPath(funName()), "sha256 sum ", sha256Sum)
 
 			sEnc := b64.StdEncoding.EncodeToString(sha256Sum) //Base 64 bit encoding (24 bytes)
 			sFinal = strings.TrimRight(sEnc, "=")             //remove trailing '=' characters
-			elog.Debugln(chopPath(funName()), "Encoded(Base 64bit) ", sFinal)
 		}
 
 		w.string(sFinal)
-		err = cn.send(w) //send md5 encoded hash
+		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -3720,6 +3743,16 @@ func (cn *conn) Conn_send_database(o values) (bool, error) {
 		return false, elog.Fatalf(chopPath(funName()), "Unknown response: %d", beresp)
 
 	}
+}
+
+// tlsVerificationRequested reports whether the caller asked for certificate
+// verification. A pre-TLS 'N' reply must then be fatal.
+func tlsVerificationRequested(o values) bool {
+	switch o["sslmode"] {
+	case "verify-ca", "verify-full":
+		return true
+	}
+	return o["sslrootcert"] != ""
 }
 
 /*
@@ -3830,6 +3863,15 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"securityLevel=3 requires a secured session; refusing to " +
+							"continue in cleartext")
+				}
+				// The same holds when the caller asked for verification:
+				// sslmode=verify-ca or verify-full, or a root certificate.
+				if tlsVerificationRequested(cn.opts) {
+					return false, fmterrorf(
+						"server (or an on-path attacker) refused TLS ('N') but " +
+							"certificate verification was requested (sslmode " +
+							"verify-ca or verify-full, or sslrootcert); refusing to " +
 							"continue in cleartext")
 				}
 				if information == HSV2_SSL_NEGOTIATE {
@@ -4144,7 +4186,7 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 	case 3:
 		w := cn.writeBuf('p')
 		w.string(o["password"])
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
@@ -4167,7 +4209,7 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 		s := string(r.next(4))
 		w := cn.writeBuf('p')
 		w.string("md5" + md5s(md5s(o["password"]+o["user"])+s))
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
@@ -4277,14 +4319,14 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			}
 			return "false", nil
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-			return fmt.Sprintf("%d", v), nil
+			return fmt.Sprintf(" %d", v), nil
 		case []byte:
 			// Hex-encode. The old %s printed the RAW bytes inside X'...':
 			// any non-hex-text payload was invalid SQL, and a 0x27 byte
 			// closed the literal early -- injection-shaped.
 			return fmt.Sprintf("X'%x'", v), nil
 		case float32, float64:
-			return fmt.Sprintf("%v", v), nil
+			return fmt.Sprintf(" %v", v), nil
 		case time.Time:
 			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil
 		case string:

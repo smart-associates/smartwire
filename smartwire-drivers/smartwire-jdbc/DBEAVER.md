@@ -110,6 +110,16 @@ machines, because .NET's `NegotiateAuthentication` calls into SSPI and the
 LSA does the crypto itself, returning only opaque tokens that never need to
 leave the enclave.
 
+### Requiring Kerberos: the `kerberos` property
+
+Set `kerberos=true` (URL or connection property) to require Kerberos. The
+driver then fails the connection unless the appliance completes a mutually
+authenticated Kerberos exchange. A bare "authentication OK" from the server
+with no exchange is refused. `krb5Keytab`, `krb5Principal` and
+`winSsoHelper=true` imply the same requirement. Without any of these, a
+ticket-cache-only user is not protected from a rogue server that skips
+Kerberos, so set `kerberos=true` for Kerberos logins.
+
 ### The installer configures Kerberos and DBeaver automatically
 
 The MSI (Windows), the `.pkg` (macOS) and the rpm/deb packages (Linux) each

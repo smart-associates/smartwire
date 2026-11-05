@@ -11,7 +11,7 @@
        Maven Central under the biz.smartassociates group. -->
   <groupId>biz.smartassociates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>jar</packaging>
 
   <name>SmartWire JDBC Driver (Smart Associates)</name>
@@ -108,6 +108,12 @@
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.SspiHelperPathTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.TlsStripTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>

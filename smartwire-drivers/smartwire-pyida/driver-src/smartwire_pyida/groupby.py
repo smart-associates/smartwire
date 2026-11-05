@@ -15,6 +15,7 @@ IdaDataFrameGroupBy
 """
 import pandas as pd
 import smartwire_pyida
+from smartwire_pyida.utils import quote_identifier
 
 class IdaDataFrameGroupBy(object):
     """
@@ -133,16 +134,14 @@ class IdaDataFrameGroupBy(object):
         return self._execute_query()
     
     def _execute_query(self):
-        select_string = f'{self.aggregation_method}(' + \
-            f'), {self.aggregation_method}('.join(self.columns_to_aggregate) + \
-                ')'
-        for col in self.columns_to_aggregate:
-            select_string = select_string.replace(
-                f'{self.aggregation_method}({col})', 
-                f'{self.aggregation_method}(\"{col}\") AS \"{self.aggregation_method}_{col}\"')
-            
-        groupby_string = f'GROUP BY \"{self.by_column}\"'
-        query = 'SELECT ' + select_string + f', \"{self.by_column}\"' + \
+        method = self.aggregation_method
+        select_string = ', '.join(
+            '%s(%s) AS %s' % (method, quote_identifier(col),
+                              quote_identifier('%s_%s' % (method, col)))
+            for col in self.columns_to_aggregate)
+        by = quote_identifier(self.by_column)
+        groupby_string = 'GROUP BY ' + by
+        query = 'SELECT ' + select_string + ', ' + by + \
             f' FROM ({self.name}) AS TEMP_GB ' + groupby_string
 
         idadf=smartwire_pyida.IdaGeoDataFrame(self.in_df._idadb, self.in_df.tablename)

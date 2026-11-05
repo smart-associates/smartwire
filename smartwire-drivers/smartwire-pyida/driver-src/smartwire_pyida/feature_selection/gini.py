@@ -13,7 +13,7 @@ import numpy as np
 import six
 
 from smartwire_pyida.internals import idadf_state
-from smartwire_pyida.utils import timed
+from smartwire_pyida.utils import timed, quote_identifier
 from smartwire_pyida.feature_selection.private import _check_input
 
 @idadf_state
@@ -75,9 +75,10 @@ def gini_pairwise(idadf, target=None, features=None, ignore_indexer=True):
             
             query = ("SELECT SUM((%s(c,2) - gini)%s FROM "+
             "(SELECT SUM(%s(count,2)) as gini, SUM(count) as c FROM "+
-            "(SELECT CAST(COUNT(*) AS FLOAT) AS count, \"%s\" FROM %s GROUP BY \"%s\",\"%s\") AS T1 "+
-            "GROUP BY \"%s\") AS T2 ")
-            query0 = query%(power_function, div_term, power_function, feature, idadf.name, t, feature, feature)
+            "(SELECT CAST(COUNT(*) AS FLOAT) AS count, %s FROM %s GROUP BY %s,%s) AS T1 "+
+            "GROUP BY %s) AS T2 ")
+            qf, qt = quote_identifier(feature), quote_identifier(t)
+            query0 = query%(power_function, div_term, power_function, qf, idadf.name, qt, qf, qf)
             gini_dict[t][feature] = idadf.ida_scalar_query(query0)
             
     result = pd.DataFrame(gini_dict).fillna(np.nan)
@@ -160,7 +161,7 @@ def gini(idadf, features=None, ignore_indexer=True):
 
     for feature in features:
         
-        subquery = "SELECT COUNT(*) AS count FROM %s GROUP BY \"%s\""%(idadf.name, feature)
+        subquery = "SELECT COUNT(*) AS count FROM %s GROUP BY %s"%(idadf.name, quote_identifier(feature))
         query = "SELECT (%s - SUM(%s(count,2)))%s FROM (%s) AS T "%(length, power_function, div_term, subquery)
         value_dict[feature] = idadf.ida_scalar_query(query)
             

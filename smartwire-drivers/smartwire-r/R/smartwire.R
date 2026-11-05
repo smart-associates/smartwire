@@ -46,6 +46,7 @@
 
 .SW$AUTH_OK <- 0L; .SW$AUTH_PASSWORD <- 3L; .SW$AUTH_MD5 <- 5L; .SW$AUTH_SHA256 <- 6L
 .SW$EXTAB_DATA <- 1L; .SW$EXTAB_ERROR <- 2L; .SW$EXTAB_DONE <- 3L
+.SW$EXT_MAX_BLOCK_SIZE <- 16L * 1024L * 1024L   # largest accepted load block (#44)
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 .SW$T_DOUBLE <- 2L; .SW$T_INT <- 3L; .SW$T_FLOAT <- 4L; .SW$T_DATE <- 6L
@@ -343,7 +344,9 @@ sw_query_params <- function(con, sql, params) {
 .sw_literal <- function(v) {
   if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
   if (is.logical(v)) return(if (v) "true" else "false")
-  if (is.numeric(v)) return(format(v, scientific = FALSE))
+  # (#46) Give numbers a leading space so a leading '-' can never join a '-' in
+  # the caller's template and form a '--' comment ("100-?" with -1).
+  if (is.numeric(v)) return(paste0(" ", format(v, scientific = FALSE)))
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 
@@ -495,6 +498,13 @@ sw_query_params <- function(con, sql, params) {
   writeBin(.pack_i32(1L), con$s); flush(con$s)   # client version = 1
   .sw_read(con, 4)                         # format (unused)
   block <- .unpack_i32(.sw_read(con, 4))
+  # (#44) The server picks the block size. 0 or a negative value never reaches
+  # EOF, and a huge one drives a huge read. Same range as the C driver: 1..16
+  # MiB. The version exchange is done, so answer with EXTAB_ERROR.
+  if (is.na(block) || block < 1 || block > .SW$EXT_MAX_BLOCK_SIZE)
+    .ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
+                                format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE),
+                   rawToChar(name))
   load_from <- .checked_ext_path(con, rawToChar(name))
   if (is.null(load_from)) {
     # The version exchange has happened and the server is waiting for data

@@ -110,6 +110,42 @@ def test_split_data():
           "outtabletype=table');")
 
 
+HOSTILE_COLUMN = 'a") , (SELECT CURRENT_USER) --'
+QUOTED_COLUMN = '"a"") , (SELECT CURRENT_USER) --"'
+
+
+def test_catalog_column_name_stays_one_identifier():
+    # (#43) A catalog column name with a " in it: each one must stay inside
+    # one delimited identifier, with the " doubled.
+    class FakeFrame(object):
+        class internal_state(object):
+            current_state = "ADMIN.T"
+
+        class _idadb(object):
+            @staticmethod
+            def _is_netezza_system():
+                return True
+
+    frame = FakeFrame()
+    statements = []
+
+    def record(q, *a, **k):
+        statements.append(q)
+        return type("R", (), {"values": [[1]]})()
+
+    frame.ida_query = record
+    for stat, fn in (("count", "COUNT"), ("max", "MAX"), ("min", "MIN"),
+                     ("sum", "SUM")):
+        smartwire_pyida.statistics._numeric_stats(frame, stat, [HOSTILE_COLUMN])
+        check("stats " + stat, statements[-1],
+              "SELECT %s(%s) FROM ADMIN.T" % (fn, QUOTED_COLUMN))
+    smartwire_pyida.statistics._numeric_stats(frame, "mean", [HOSTILE_COLUMN])
+    check("stats mean", statements[-1],
+          "SELECT AVG(CAST(%s AS FLOAT)) FROM ADMIN.T" % QUOTED_COLUMN)
+    check("filter column", FilterQuery([HOSTILE_COLUMN], "T", "eq", 1).wherestr,
+          "(%s = 1)" % QUOTED_COLUMN)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:

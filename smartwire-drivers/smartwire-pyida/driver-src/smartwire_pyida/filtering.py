@@ -134,8 +134,11 @@ class FilterQuery(object):
         self.tablename = tablename
         self.method = method       # TO DEPRECATE
         self.value = value         # TO DEPRECATE
-        self.wherestr = ("(\"" + ("\"" + str(dictmethod[method]) + str(value) + " AND \"").join(columns) +
-                        "\"" +  str(dictmethod[method]) + str(value) + ")")
+        # (#43) Each name through quote_identifier; a % is doubled for the
+        # same reason as in the value above.
+        self.wherestr = ("(" + " AND ".join(
+            smartwire_pyida.utils.quote_identifier(c).replace("%", "%%") +
+            str(dictmethod[method]) + str(value) for c in columns) + ")")
 
     # TO DEPRECATE
     @property

@@ -7,7 +7,7 @@
 #
 # The base is pinned by digest, so that a scan sees the real versions.
 # Dependabot (docker ecosystem) proposes each new digest.
-FROM python:3.11-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893
+FROM python:3.11-slim@sha256:064f01707f2fc8b06bae86bb43875266c6e41bac7994e77ec5dc623c4a4d0545
 # The connector needs only the standard library at run time. pip, setuptools
 # and wheel are attack surface with no use here: the base image of 2026-11
 # had two fixable High CVEs inside setuptools/_vendor (jaraco.context, wheel).
