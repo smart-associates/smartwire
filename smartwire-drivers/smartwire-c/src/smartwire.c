@@ -1642,7 +1642,8 @@ static int krb_begin(smartwire_conn *c, const char *host, krb_state *k)
  */
 static int krb_step(smartwire_conn *c, krb_state *k,
                     const unsigned char *in, size_t inlen,
-                    unsigned char **out, size_t *outlen, int *complete)
+                    unsigned char **out, size_t *outlen, int *complete,
+                    sw_om32 *ret_flags)
 {
     sw_gbuf inbuf = { inlen, (void *)in }, outbuf = {0, NULL};
     sw_om32 maj, min, flags = 0;
@@ -1665,6 +1666,7 @@ static int krb_step(smartwire_conn *c, krb_state *k,
     if (outbuf.value) GSSAPI.release_buffer(&ignore, &outbuf);
     if (outbuf.length && !*out) { nz_set_err(c, "out of memory"); return -1; }
     *complete = (maj & SW_GSS_CONTINUE_NEEDED) ? 0 : 1;
+    if (ret_flags) *ret_flags = flags;     /* SW_GSS_MUTUAL_FLAG = server proved itself */
     return 0;
 }
 
@@ -1794,7 +1796,7 @@ static int krb_auth_sendauth(smartwire_conn *c, const char *host)
     unsigned char *tok = NULL;
     size_t toklen = 0;
     int complete = 0;
-    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete)) { krb_end(&k); return -1; }
+    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete, NULL)) { krb_end(&k); return -1; }
     const unsigned char *ap;
     size_t aplen;
     if (krb_strip_gss(c, tok, toklen, &ap, &aplen)) { free(tok); krb_end(&k); return -1; }
@@ -1856,27 +1858,38 @@ static int krb_auth_sendauth(smartwire_conn *c, const char *host)
         return -1;
     }
 
-    /* Complete mutual auth against the AP-REP. By this point the server has
-     * already accepted our AP-REQ (it could not have produced an AP-REP
-     * otherwise), so a hiccup here does not make the connection unusable —
-     * warn and let the following 'R' + AUTH_REQ_OK be the verdict. Silence
-     * would be worse: a failure here can indicate a spoofed acceptor. */
+    /* (#42) Complete mutual auth against the AP-REP, and make it a hard
+     * requirement. The AP-REP is the ONLY proof that the peer holds the
+     * service key: a rogue acceptor never validates our AP-REQ and can send
+     * any blob tagged 0x6f, so "the server accepted the AP-REQ" proves
+     * nothing about who the server is. A verification failure, an incomplete
+     * context or a missing mutual flag therefore fails the connection. */
     size_t wraplen = 0;
     unsigned char *wrapped = krb_wrap_gss(aprep, (size_t)replen, &wraplen);
-    if (wrapped) {
-        unsigned char *more = NULL;
-        size_t morelen = 0;
-        char saved[512];
-        snprintf(saved, sizeof saved, "%s", c->err);
-        if (krb_step(c, &k, wrapped, wraplen, &more, &morelen, &complete))
-            fprintf(stderr, "smartwire: warning: Kerberos AP-REP mutual-auth "
-                            "verification failed: %s\n", c->err);
-        snprintf(c->err, sizeof c->err, "%s", saved);   /* not a connection error */
-        free(more);
-        free(wrapped);
-    }
     free(aprep);
+    if (!wrapped) { nz_set_err(c, "out of memory"); krb_end(&k); return -1; }
+    unsigned char *more = NULL;
+    size_t morelen = 0;
+    sw_om32 flags = 0;
+    int serr = krb_step(c, &k, wrapped, wraplen, &more, &morelen, &complete, &flags);
+    free(more);
+    free(wrapped);
     krb_end(&k);
+    if (serr) {
+        char why[sizeof c->err];
+        memcpy(why, c->err, sizeof why);   /* c->err is always NUL-terminated */
+        nz_set_err(c, "Kerberos: the server's AP-REP failed mutual-authentication "
+                      "verification, so the server did not prove its identity; "
+                      "refusing the connection (%s)", why);
+        return -1;
+    }
+    if (!complete || !(flags & SW_GSS_MUTUAL_FLAG)) {
+        nz_set_err(c, "Kerberos: mutual authentication did not complete after the "
+                      "server's AP-REP (complete=%d, mutual=%d), so the server did "
+                      "not prove its identity; refusing the connection",
+                   complete, (flags & SW_GSS_MUTUAL_FLAG) ? 1 : 0);
+        return -1;
+    }
     return 0;   /* caller reads the standard 'R' + AUTH_REQ_OK next */
 }
 
@@ -1896,9 +1909,10 @@ static int krb_auth_gss(smartwire_conn *c, const char *host)
     unsigned char *tok = NULL;
     size_t toklen = 0;
     int complete = 0;
-    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete)) { krb_end(&k); return -1; }
+    if (krb_step(c, &k, NULL, 0, &tok, &toklen, &complete, NULL)) { krb_end(&k); return -1; }
     if (send_msg(c, tok, toklen)) { free(tok); krb_end(&k); return -1; }
     free(tok);
+    sw_om32 flags = 0;
 
     for (;;) {
         int t = read_byte(c);
@@ -1909,10 +1923,23 @@ static int krb_auth_gss(smartwire_conn *c, const char *host)
         }
         int32_t code;
         if (read_i32(c, &code)) { krb_end(&k); return -1; }
-        /* Context established. The caller's post-auth loop copes with the
-         * stream resuming at 'K' rather than 'R' because this branch has
-         * already consumed the AUTH_REQ_OK header. */
-        if (code == AUTH_OK) { krb_end(&k); return 0; }
+        /* The caller's post-auth loop copes with the stream resuming at 'K'
+         * rather than 'R' because this branch has already consumed the
+         * AUTH_REQ_OK header. (#42) AUTH_OK is only the server's claim: it is
+         * accepted only once OUR context is complete with the mutual flag,
+         * which proves the server holds the service key. */
+        if (code == AUTH_OK) {
+            krb_end(&k);
+            if (!complete || !(flags & SW_GSS_MUTUAL_FLAG)) {
+                nz_set_err(c, "GSS auth: server sent AUTH_OK before mutual "
+                              "authentication completed (complete=%d, mutual=%d), "
+                              "so the server did not prove its identity; refusing "
+                              "the connection",
+                           complete, (flags & SW_GSS_MUTUAL_FLAG) ? 1 : 0);
+                return -1;
+            }
+            return 0;
+        }
         if (code != AUTH_GSS_CONTINUE) {
             nz_set_err(c, "GSS auth: unexpected auth code %d (expected 8 or 0)", code);
             krb_end(&k);
@@ -1923,7 +1950,7 @@ static int krb_auth_gss(smartwire_conn *c, const char *host)
         if (!in) { krb_end(&k); return -1; }
         unsigned char *out = NULL;
         size_t outlen = 0;
-        int serr = krb_step(c, &k, in, (size_t)inlen, &out, &outlen, &complete);
+        int serr = krb_step(c, &k, in, (size_t)inlen, &out, &outlen, &complete, &flags);
         free(in);
         if (serr) { krb_end(&k); return -1; }
         if (outlen && send_msg(c, out, outlen)) { free(out); krb_end(&k); return -1; }
@@ -2292,7 +2319,13 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         int kerr = code == AUTH_KRB5 ? krb_auth_sendauth(c, host)
                                      : krb_auth_gss(c, host);
         if (kerr) FAIL("%s", c->err);
-    } else if (use_krb5 && code != AUTH_OK) {
+    } else if (use_krb5 && code == AUTH_OK) {
+        /* (#42) AUTH_OK with no Kerberos exchange at all: the "server" has
+         * proved nothing, and a rogue endpoint needs no keytab to send it. */
+        FAIL("Kerberos requested but the server sent AUTH_OK without any "
+             "Kerberos exchange, so it did not prove its identity; refusing "
+             "the connection");
+    } else if (use_krb5) {
         /* Asked for Kerberos, offered a password code: there is no ticket-based
          * path here at all, so say so instead of prompting for a password we
          * were never given. */

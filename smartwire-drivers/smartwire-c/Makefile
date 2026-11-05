@@ -109,6 +109,12 @@ build/anon_tls_test: test/anon_tls_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/anon_tls_test.c $(LDLIBS)
 
+# (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
+# AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
+build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/krb_mutual_test.c -ldl
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -136,9 +142,10 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # had no build rule and was never compiled by anything. Same failure mode as
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
-       build/anon_tls_test build/version_test
+       build/anon_tls_test build/krb_mutual_test build/version_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
-	./build/ssl_negotiate_test && ./build/anon_tls_test && ./build/version_test
+	./build/ssl_negotiate_test && ./build/anon_tls_test && \
+	./build/krb_mutual_test && ./build/version_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
