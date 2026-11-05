@@ -16,6 +16,7 @@ package Smart::Wire::Client;
 use strict;
 use warnings;
 use File::Spec;          # devnull, for discarding a refused exttab stream
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_APPEND);
 use IO::Socket::INET;
 use Digest::MD5  ();
 use Digest::SHA  ();
@@ -26,6 +27,9 @@ use Carp         ();
 our $VERSION = '0.2.0';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
+
+# The only text a refused load puts on the wire (#51): no path, no root, no errno.
+use constant EXT_POLICY_MSG => 'external table path refused by client policy';
 
 use constant {
     HSV2_CLIENT_BEGIN  => 1,
@@ -543,6 +547,105 @@ sub _checked_ext_path {
     return $resolved;
 }
 
+# (#51) Open a path that _checked_ext_path approved.
+# Returns ($fh, undef) or (undef, $reason). With local_data_dir unset this is the
+# plain open the driver always did. With it set:
+#   1. sysopen with O_NOFOLLOW, so a symlink at the final component fails
+#      (ELOOP) instead of being followed;
+#   2. check the OPENED handle, not the name: a FIFO is allowed, a regular file
+#      must have link count 1 (a hard link to an outside file has 2 or more),
+#      anything else is refused;
+#   3. for a load ($check_root), realpath of the opened name must still be inside
+#      the root (a rename between the check and the open).
+# A plain open failure returns ($fh undef, "cannot open ...: $!") with $! kept
+# in the reason, so the callers keep their existing error text.
+# The no-follow open flag, or 0 where the platform has none. Its own sub so a
+# test can force the fallback.
+sub _ext_nofollow_flag {
+    return do { local $@; eval { Fcntl::O_NOFOLLOW() } } // 0;
+}
+
+sub _open_ext_file {
+    my ($self, $path, $write, $check_root) = @_;
+    my $cfg = $self->{local_data_dir};
+    my $fh;
+    unless (defined $cfg && length $cfg) {
+        open($fh, $write ? '>>' : '<', $path)
+            or return (undef, "cannot open $path: $!");
+        binmode $fh;
+        return ($fh, undef);
+    }
+    my $nofollow = $self->_ext_nofollow_flag;
+    # No no-follow open flag here: never open blindly. lstat the final component
+    # and refuse a symlink; after the open, the handle must be the same file
+    # (dev + ino) as the name (checked below).
+    my @pre;
+    if (!$nofollow) {
+        @pre = lstat($path);
+        return (undef, "external-table path refused: '$path' is a symbolic link "
+                     . "and local_data_dir forbids following links")
+            if @pre && -l _;
+    }
+    my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
+    unless (sysopen($fh, $path, $flags, 0666)) {
+        return (undef, "external-table path refused: '$path' is a symbolic link "
+                     . "and local_data_dir forbids following links")
+            if $!{ELOOP};
+        return (undef, "cannot open $path: $!");
+    }
+    my @st = stat($fh);
+    if (!$nofollow) {
+        my @post = lstat($path);
+        if (!@st || !@post || -l _ || $post[0] != $st[0] || $post[1] != $st[1]
+            || (@pre && ($pre[0] != $st[0] || $pre[1] != $st[1]))) {
+            close $fh;
+            return (undef, "external-table path refused: '$path' changed between the "
+                         . "check and the open (symbolic link or swapped file)");
+        }
+    }
+    unless (@st && (-p $fh || (-f $fh && $st[3] == 1))) {
+        my $n = @st ? $st[3] : '?';
+        close $fh;
+        return (undef, "external-table path refused: '$path' is not a FIFO or a "
+                     . "regular file with link count 1 (link count $n); "
+                     . "local_data_dir forbids it");
+    }
+    if ($check_root) {
+        require Cwd;
+        my $root = Cwd::realpath($cfg);
+        my $real = Cwd::realpath($path);
+        (my $rtrim = defined $root ? $root : '') =~ s{/+$}{};
+        unless (defined $real && length $rtrim && index($real, "$rtrim/") == 0) {
+            close $fh;
+            return (undef, "external-table path refused: '$path' resolves to '"
+                         . ($real // '?') . "', outside the configured "
+                         . "local_data_dir '$rtrim'");
+        }
+    }
+    binmode $fh;
+    return ($fh, undef);
+}
+
+# Unload and log open. A violation goes to the null device, as a containment
+# refusal does; the statement fails at ReadyForQuery.
+sub _open_ext_write {
+    my ($self, $target, $what) = @_;
+    if (defined $target) {
+        my ($fh, $why) = $self->_open_ext_file($target, 1, 0);
+        return $fh if $fh;
+        if ($why =~ /^external-table path refused/) {
+            $self->_ext_refuse($why);
+        }
+        else {
+            Carp::croak("$what: $why");
+        }
+    }
+    open my $nfh, '>>', File::Spec->devnull
+        or Carp::croak("$what: cannot open null device: $!");
+    binmode $nfh;
+    return $nfh;
+}
+
 sub _ext_unload_init {
     my $self = shift;
     $self->_read(10);
@@ -554,9 +657,7 @@ sub _ext_unload_init {
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
     my $target = $self->_checked_ext_path($path);
-    open my $fh, '>>', (defined $target ? $target : File::Spec->devnull)
-        or Carp::croak("unload: cannot open " . (defined $target ? $target : 'null device') . ": $!");
-    binmode $fh;
+    my $fh = $self->_open_ext_write($target, 'unload');
     my $s = $self->{s};
     print {$s} "\0\0\0\0";  # ack: file open, start sending
     $s->flush;
@@ -603,15 +704,22 @@ sub _ext_load_file {
     }
     my $load_from = $self->_checked_ext_path($name);
     unless (defined $load_from) {
-        # The version exchange has happened and the server is waiting for data
-        # blocks, so send an immediate DONE rather than abandoning the
-        # conversation; an early return would desync the connection.
-        print {$s} pack('N', EXTAB_SOCK_DONE);
-        $s->flush;
-        return;
+        # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
+        # DONE (DONE reads as an empty file) and never the detail (the resolved
+        # path, the root or errno text would let a server probe the client's
+        # file system). The detail stays in the local error.
+        my $detail = delete $self->{ext_refused};
+        $self->_ext_load_fail($name, $detail, EXT_POLICY_MSG);
     }
-    open my $fh, '<', $load_from or Carp::croak("load: cannot open $load_from: $!");
-    binmode $fh;
+    my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
+    # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
+    # is answered with EXTAB_SOCK_ERROR, never DONE.
+    unless ($fh) {
+        my $cfg = $self->{local_data_dir};
+        Carp::croak("load: $why") unless defined $cfg && length $cfg;   # unchanged
+        $self->_ext_load_fail($name, $why,
+            $why =~ /^external-table path refused/ ? EXT_POLICY_MSG : undef);
+    }
     while (1) {
         my $data = '';
         my $got  = read($fh, $data, $block_size) // 0;
@@ -630,9 +738,9 @@ sub _ext_load_file {
 # (capped at 32767). The server ends the session, so close the connection
 # and croak. Never sends DONE: that reads as an empty file. Always croaks.
 sub _ext_load_fail {
-    my ($self, $name, $msg) = @_;
+    my ($self, $name, $msg, $wire_msg) = @_;
     my $s = $self->{s};
-    my $m = substr($msg,  0, 32767);
+    my $m = substr($wire_msg // $msg,  0, 32767);
     my $o = substr($name, 0, 32767);
     print {$s} pack('N', EXTAB_SOCK_ERROR) . pack('n', length $m) . $m
              . pack('n', length $o) . $o;
@@ -656,9 +764,7 @@ sub _ext_receive_log_file {
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
     my $log_to = $self->_checked_ext_path("$dir/$name$suffix");
-    open my $fh, '>>', (defined $log_to ? $log_to : File::Spec->devnull)
-        or Carp::croak("log file: $!");
-    binmode $fh;
+    my $fh = $self->_open_ext_write($log_to, 'log file');
     while (1) {
         my $n = $self->_i32;
         last if $n == 0;    # zero length = end of file stream
