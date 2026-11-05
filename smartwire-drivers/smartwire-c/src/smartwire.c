@@ -1986,6 +1986,30 @@ static void warn_unverified_tls_once(void)
             "certificate from <data-dir>/security/server-cert.pem.\n");
 }
 
+/* (#40) After a successful handshake in "ca" or "full" mode: the peer must
+ * have presented a certificate, and OpenSSL must report it verified. An
+ * anonymous suite completes with neither, and SSL_VERIFY_PEER alone does not
+ * refuse it. Returns 0 when both hold, else -1 with c->err set. */
+static int tls_require_peer_cert(smartwire_conn *c)
+{
+    X509 *pc = SSL_get1_peer_certificate(c->ssl);
+    long vr = SSL_get_verify_result(c->ssl);
+    X509_free(pc);
+    if (!pc) {
+        nz_set_err(c, "TLS peer presented no certificate (cipher %s), but "
+                      "ssl_verify requires a verified server certificate; "
+                      "refusing the connection",
+                   SSL_get_cipher_name(c->ssl));
+        return -1;
+    }
+    if (vr != X509_V_OK) {
+        nz_set_err(c, "TLS peer certificate did not verify: %s",
+                   X509_verify_cert_error_string(vr));
+        return -1;
+    }
+    return 0;
+}
+
 #endif /* !SMARTWIRE_NO_TLS */
 
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
@@ -2102,7 +2126,11 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         /* @SECLEVEL=0 in the cipher string is also required: on distributions
          * whose default cipher list has the level baked in, set_security_level()
          * alone leaves no acceptable ciphersuite for these servers. */
-        SSL_CTX_set_cipher_list(c->ssl_ctx, "ALL:@SECLEVEL=0");
+        /* (#40) "ALL" alone includes the anonymous (aNULL) suites. An
+         * anonymous suite sends no Certificate message, so SSL_VERIFY_PEER has
+         * nothing to reject and ssl_verify was silently bypassed. SECLEVEL=0
+         * relaxes key, hash and protocol strength only, never authentication. */
+        SSL_CTX_set_cipher_list(c->ssl_ctx, "ALL:!aNULL:!eNULL:@SECLEVEL=0");
         if (verify_mode == TLS_VERIFY_NONE) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
             warn_unverified_tls_once();
@@ -2159,8 +2187,12 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         }
         SSL_set_fd(c->ssl, fd);
         if (SSL_connect(c->ssl) != 1) {
-            if (verify_mode != TLS_VERIFY_NONE) {
-                long vr = SSL_get_verify_result(c->ssl);
+            long vr = SSL_get_verify_result(c->ssl);
+            /* Only a REAL verify error is a certificate problem. A handshake
+             * that failed for another reason (no shared cipher, protocol
+             * version, an alert) leaves vr at X509_V_OK, and reporting that as
+             * "certificate verification failed: ok" hid the real cause. */
+            if (verify_mode != TLS_VERIFY_NONE && vr != X509_V_OK) {
                 /* The bare OpenSSL reason ("self signed certificate") sends
                  * people hunting the wrong thing on an appliance. */
                 FAIL("TLS certificate verification failed for %s "
@@ -2192,6 +2224,11 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                      host, ec ? ": " : "", ebuf);
             }
         }
+        /* (#40) Defence in depth behind the cipher list: with verification
+         * requested, a handshake that succeeded must also have produced a
+         * peer certificate that verified. */
+        if (verify_mode != TLS_VERIFY_NONE && tls_require_peer_cert(c))
+            FAIL("%s", c->err);
 #endif
     } else if (sec == 'N') {
         /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
