@@ -166,14 +166,14 @@ impl SslStream {
             // alone is not enough because the DEFAULT cipher list has the
             // security level baked into it.
             SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_VERSION, std::ptr::null_mut());
-            let ciphers = std::ffi::CString::new(CIPHER_LIST).unwrap();
-            SSL_CTX_set_cipher_list(ctx, ciphers.as_ptr());
             // Naming a certificate to trust and then not verifying against it is
             // never intended, so a root cert on its own implies Ca.
             let effective = match (verify, root_cert) {
                 (SslVerify::None, Some(_)) => SslVerify::Ca,
                 (v, _) => v.clone(),
             };
+            let ciphers = std::ffi::CString::new(cipher_list(&effective)).unwrap();
+            SSL_CTX_set_cipher_list(ctx, ciphers.as_ptr());
             if effective == SslVerify::None {
                 SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, std::ptr::null());
                 warn_unverified_tls_once();
@@ -284,10 +284,20 @@ unsafe fn peer_verified(ssl: *mut SSL) -> bool {
     SSL_get_verify_result(ssl) == 0
 }
 
-/// The cipher list the client installs. SECLEVEL=0 relaxes key, hash and
+/// The cipher list for ca and full modes. SECLEVEL=0 relaxes key, hash and
 /// protocol strength only; `!aNULL:!eNULL` keep authentication and
 /// encryption mandatory.
 pub(crate) const CIPHER_LIST: &str = "ALL:!aNULL:!eNULL:@SECLEVEL=0";
+/// ssl_verify=none asks for encryption without authentication, so it keeps
+/// the anonymous suites an old appliance may need; `!eNULL` still applies.
+pub(crate) const CIPHER_LIST_NO_VERIFY: &str = "ALL:!eNULL:@SECLEVEL=0";
+
+pub(crate) fn cipher_list(effective: &SslVerify) -> &'static str {
+    match effective {
+        SslVerify::None => CIPHER_LIST_NO_VERIFY,
+        _ => CIPHER_LIST,
+    }
+}
 
 impl Read for SslStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -329,6 +339,11 @@ mod tests {
         assert!(CIPHER_LIST.contains("!aNULL"));
         assert!(CIPHER_LIST.contains("!eNULL"));
         assert!(CIPHER_LIST.contains("@SECLEVEL=0"));
+        // ssl_verify=none keeps anonymous suites but never null encryption.
+        assert!(!cipher_list(&SslVerify::None).contains("!aNULL"));
+        assert!(cipher_list(&SslVerify::None).contains("!eNULL"));
+        assert_eq!(cipher_list(&SslVerify::Ca), CIPHER_LIST);
+        assert_eq!(cipher_list(&SslVerify::Full), CIPHER_LIST);
     }
 
     /// (#40) A server that offers only anonymous suites must be refused in

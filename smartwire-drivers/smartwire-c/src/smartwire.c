@@ -2156,8 +2156,13 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         /* (#40) "ALL" alone includes the anonymous (aNULL) suites. An
          * anonymous suite sends no Certificate message, so SSL_VERIFY_PEER has
          * nothing to reject and ssl_verify was silently bypassed. SECLEVEL=0
-         * relaxes key, hash and protocol strength only, never authentication. */
-        SSL_CTX_set_cipher_list(c->ssl_ctx, "ALL:!aNULL:!eNULL:@SECLEVEL=0");
+         * relaxes key, hash and protocol strength only, never authentication.
+         * ssl_verify=none asks for encryption without authentication, so it
+         * keeps the anonymous suites an old appliance may need; !eNULL keeps
+         * encryption mandatory in every mode. */
+        SSL_CTX_set_cipher_list(c->ssl_ctx, verify_mode == TLS_VERIFY_NONE
+                                ? "ALL:!eNULL:@SECLEVEL=0"
+                                : "ALL:!aNULL:!eNULL:@SECLEVEL=0");
         if (verify_mode == TLS_VERIFY_NONE) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
             warn_unverified_tls_once();
