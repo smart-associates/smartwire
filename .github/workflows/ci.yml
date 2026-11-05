@@ -244,6 +244,7 @@ jobs:
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
+      - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev

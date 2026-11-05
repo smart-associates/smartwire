@@ -16,6 +16,7 @@ package Smart::Wire::Client;
 use strict;
 use warnings;
 use File::Spec;          # devnull, for discarding a refused exttab stream
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_APPEND);
 use IO::Socket::INET;
 use Digest::MD5  ();
 use Digest::SHA  ();
@@ -543,6 +544,80 @@ sub _checked_ext_path {
     return $resolved;
 }
 
+# (#51) Open a path that _checked_ext_path approved.
+# Returns ($fh, undef) or (undef, $reason). With local_data_dir unset this is the
+# plain open the driver always did. With it set:
+#   1. sysopen with O_NOFOLLOW, so a symlink at the final component fails
+#      (ELOOP) instead of being followed;
+#   2. check the OPENED handle, not the name: a FIFO is allowed, a regular file
+#      must have link count 1 (a hard link to an outside file has 2 or more),
+#      anything else is refused;
+#   3. for a load ($check_root), realpath of the opened name must still be inside
+#      the root (a rename between the check and the open).
+# A plain open failure returns ($fh undef, "cannot open ...: $!") with $! kept
+# in the reason, so the callers keep their existing error text.
+sub _open_ext_file {
+    my ($self, $path, $write, $check_root) = @_;
+    my $cfg = $self->{local_data_dir};
+    my $fh;
+    unless (defined $cfg && length $cfg) {
+        open($fh, $write ? '>>' : '<', $path)
+            or return (undef, "cannot open $path: $!");
+        binmode $fh;
+        return ($fh, undef);
+    }
+    my $nofollow = do { local $@; eval { Fcntl::O_NOFOLLOW() } } // 0;
+    my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
+    unless (sysopen($fh, $path, $flags, 0666)) {
+        return (undef, "external-table path refused: '$path' is a symbolic link "
+                     . "and local_data_dir forbids following links")
+            if $!{ELOOP};
+        return (undef, "cannot open $path: $!");
+    }
+    my @st = stat($fh);
+    unless (@st && (-p $fh || (-f $fh && $st[3] == 1))) {
+        my $n = @st ? $st[3] : '?';
+        close $fh;
+        return (undef, "external-table path refused: '$path' is not a FIFO or a "
+                     . "regular file with link count 1 (link count $n); "
+                     . "local_data_dir forbids it");
+    }
+    if ($check_root) {
+        require Cwd;
+        my $root = Cwd::realpath($cfg);
+        my $real = Cwd::realpath($path);
+        (my $rtrim = defined $root ? $root : '') =~ s{/+$}{};
+        unless (defined $real && length $rtrim && index($real, "$rtrim/") == 0) {
+            close $fh;
+            return (undef, "external-table path refused: '$path' resolves to '"
+                         . ($real // '?') . "', outside the configured "
+                         . "local_data_dir '$rtrim'");
+        }
+    }
+    binmode $fh;
+    return ($fh, undef);
+}
+
+# Unload and log open. A violation goes to the null device, as a containment
+# refusal does; the statement fails at ReadyForQuery.
+sub _open_ext_write {
+    my ($self, $target, $what) = @_;
+    if (defined $target) {
+        my ($fh, $why) = $self->_open_ext_file($target, 1, 0);
+        return $fh if $fh;
+        if ($why =~ /^external-table path refused/) {
+            $self->_ext_refuse($why);
+        }
+        else {
+            Carp::croak("$what: $why");
+        }
+    }
+    open my $nfh, '>>', File::Spec->devnull
+        or Carp::croak("$what: cannot open null device: $!");
+    binmode $nfh;
+    return $nfh;
+}
+
 sub _ext_unload_init {
     my $self = shift;
     $self->_read(10);
@@ -554,9 +629,7 @@ sub _ext_unload_init {
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
     my $target = $self->_checked_ext_path($path);
-    open my $fh, '>>', (defined $target ? $target : File::Spec->devnull)
-        or Carp::croak("unload: cannot open " . (defined $target ? $target : 'null device') . ": $!");
-    binmode $fh;
+    my $fh = $self->_open_ext_write($target, 'unload');
     my $s = $self->{s};
     print {$s} "\0\0\0\0";  # ack: file open, start sending
     $s->flush;
@@ -610,8 +683,14 @@ sub _ext_load_file {
         $s->flush;
         return;
     }
-    open my $fh, '<', $load_from or Carp::croak("load: cannot open $load_from: $!");
-    binmode $fh;
+    my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
+    # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
+    # is answered with EXTAB_SOCK_ERROR, never DONE.
+    unless ($fh) {
+        my $cfg = $self->{local_data_dir};
+        Carp::croak("load: $why") unless defined $cfg && length $cfg;   # unchanged
+        $self->_ext_load_fail($name, $why);
+    }
     while (1) {
         my $data = '';
         my $got  = read($fh, $data, $block_size) // 0;
@@ -656,9 +735,7 @@ sub _ext_receive_log_file {
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
     my $log_to = $self->_checked_ext_path("$dir/$name$suffix");
-    open my $fh, '>>', (defined $log_to ? $log_to : File::Spec->devnull)
-        or Carp::croak("log file: $!");
-    binmode $fh;
+    my $fh = $self->_open_ext_write($log_to, 'log file');
     while (1) {
         my $n = $self->_i32;
         last if $n == 0;    # zero length = end of file stream
