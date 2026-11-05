@@ -461,6 +461,67 @@ sw_query_params <- function(con, sql, params) {
   resolved
 }
 
+# (#51) Open a path that .checked_ext_path approved.
+#
+# With local_data_dir unset this is the plain file() the driver always did.
+# With it set, base R has no O_NOFOLLOW, no way to fstat an open connection and
+# no inode or link count, so the check is best effort and NOT race free:
+#   1. Sys.readlink() of the final component before the open: a symlink
+#      (even a dangling one) is refused;
+#   2. file.info() before the open; file() opens the name;
+#   3. Sys.readlink() and file.info() after the open: a symlink that appeared,
+#      or a change of size, mtime or mode, means the name was swapped between
+#      the check and the open, and the open is refused;
+#   4. for a load, the real path of the name must still be inside the root.
+# A swap that keeps size, mtime and mode, and a hard link to an outside file
+# (no link count is visible from base R), are NOT detected. Use a driver with
+# O_NOFOLLOW and fstat (C, Python, Ruby, Perl, Julia, Go) where that matters.
+# Refusal is an R error whose message starts "external-table path refused".
+.ext_info <- function(path) {
+  i <- suppressWarnings(file.info(path, extra_cols = FALSE))
+  if (is.na(i$size)) NULL else i[, c("size", "mtime", "mode")]
+}
+
+.open_ext_file <- function(con, path, mode, check_root = FALSE) {
+  if (is.null(con$local_data_dir)) return(file(path, mode))
+  refuse <- function(why) stop("external-table path refused: '", path, "' ", why,
+                               "; local_data_dir forbids it", call. = FALSE)
+  is_link <- function() {
+    l <- suppressWarnings(Sys.readlink(path))
+    !is.na(l) && nzchar(l)
+  }
+  if (is_link()) refuse("is a symbolic link")
+  pre <- .ext_info(path)
+  fh <- file(path, mode)
+  ok <- FALSE
+  on.exit(if (!ok) try(close(fh), silent = TRUE), add = TRUE)
+  if (is_link()) refuse("became a symbolic link during the open")
+  post <- .ext_info(path)
+  if (is.null(post)) refuse("vanished during the open")
+  if (!is.null(pre) && !isTRUE(all.equal(pre, post, check.attributes = FALSE)))
+    refuse("changed between the check and the open")
+  if (isTRUE(file.info(path)$isdir)) refuse("is a directory")
+  if (check_root) {
+    root <- sub("/+$", "", suppressWarnings(normalizePath(con$local_data_dir, mustWork = FALSE)))
+    real <- suppressWarnings(normalizePath(path, mustWork = FALSE))
+    if (substr(real, 1, nchar(root) + 1) != paste0(root, "/"))
+      refuse(sprintf("resolves to '%s', outside the configured local_data_dir '%s'", real, root))
+  }
+  ok <- TRUE
+  fh
+}
+
+# Unload and log open: a refusal goes to the null device, as a containment
+# refusal does; the statement fails at ReadyForQuery.
+.open_ext_write <- function(con, target) {
+  if (is.null(target)) return(file(nullfile(), "ab"))
+  tryCatch(.open_ext_file(con, target, "ab"), error = function(e) {
+    if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+    .ext_refuse(con, conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+}
+
 .ext_unload_init <- function(con) {
   .sw_read(con, 10); .sw_read(con, 16)
   path <- trimws(.raw_str(.sw_read(con, .unpack_i32(.sw_read(con, 4)))))
@@ -469,7 +530,7 @@ sw_query_params <- function(con, sql, params) {
   # bytes to the null device so nothing lands outside the allowlist and no temp
   # litter is left. The statement fails at 'Z'.
   target <- .checked_ext_path(con, path)
-  fh <- file(if (is.null(target)) nullfile() else target, "ab")
+  fh <- .open_ext_write(con, target)
   writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
   fh
 }
@@ -520,7 +581,7 @@ sw_query_params <- function(con, sql, params) {
   err <- NULL
   withCallingHandlers(
     tryCatch({
-      fh <- file(load_from, "rb")
+      fh <- .open_ext_file(con, load_from, "rb", check_root = TRUE)
       repeat {
         data <- readBin(fh, "raw", block)
         if (length(data) > 0)
@@ -583,7 +644,7 @@ sw_query_params <- function(con, sql, params) {
   # abandoning it mid-message desyncs the connection. Drain to the terminator
   # either way and write nothing.
   log_to <- .checked_ext_path(con, file.path(dir, paste0(rawToChar(name), suffix)))
-  fh <- file(if (is.null(log_to)) nullfile() else log_to, "ab")
+  fh <- .open_ext_write(con, log_to)
   repeat {
     n <- .unpack_i32(.sw_read(con, 4))
     if (n == 0) break                      # zero length = end of file stream
