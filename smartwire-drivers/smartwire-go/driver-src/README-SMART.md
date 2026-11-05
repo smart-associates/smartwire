@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.8`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.9`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -270,3 +270,8 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
 
+## smart.9 (November 2026) — #49, #51, #52
+
+- #49: the authentication loop ends on EOF and on every read error; before, a server that closed the connection during authentication made `Open` loop forever.
+- #51: with `localdatadir`, external-table files are opened without following a link; a regular file must have one link; a refused load sends the EXTAB error frame with a fixed text.
+- #52: malformed server messages give errors, not runtime panics, large allocations or hangs (readBuf bounds, DBOS descriptor and tuple checks, fixed-size field widths, load block size 1..256 MB, CopyIn goroutine recovery). On darwin and the BSDs a server-requested log file now goes to the requested directory.

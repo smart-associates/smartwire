@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SmartAssociates.SmartWire</AssemblyName>
     <RootNamespace>SmartAssociates.SmartWire</RootNamespace>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Authors>Smart Associates Limited</Authors>
     <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
