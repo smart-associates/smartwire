@@ -43,7 +43,7 @@ defmodule SmartWire do
     defstruct columns: [], rows: [], update_count: -1
   end
 
-  defstruct [:transport, :sock, :host, :database, :user]
+  defstruct [:transport, :sock, :host, :database, :user, :local_data_dir]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -75,13 +75,24 @@ defmodule SmartWire do
   @extab_error 2
   @extab_done 3
 
+  # (#44) Largest external-table block size the client accepts; matches C.
+  @ext_max_block_size 16 * 1024 * 1024
+
   # ---- public API ------------------------------------------------------------
 
   @doc """
   Open a connection. Options: `:host` (required), `:database` (required),
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
-  2 prefer TLS, 3 only TLS).
+  2 prefer TLS, 3 only TLS), `:local_data_dir` (default none).
+
+  `:local_data_dir` confines the client files an external-table statement may
+  read, write or log to: the server names each file, so with no directory set a
+  spoofed appliance can name any file this process can reach. When set, every
+  path the server names must resolve (parent directory by realpath, then the
+  file name) to a location inside that directory; anything else is refused,
+  nothing is read or written, and the statement fails with `{:error, message}`
+  once the server is ready again. The directory must exist.
   """
   def connect(opts) do
     host = Keyword.fetch!(opts, :host)
@@ -95,7 +106,8 @@ defmodule SmartWire do
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true], 10_000) do
       conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host,
-                         database: database, user: user}
+                         database: database, user: user,
+                         local_data_dir: Keyword.get(opts, :local_data_dir)}
       try do
         {:ok, do_connect(conn, user, password, level, opts)}
       rescue
@@ -500,6 +512,7 @@ defmodule SmartWire do
   defp run_query(conn, sql) do
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
+    Process.delete({__MODULE__, :ext_refused})
     recv_loop(conn, nil, nil, -1, nil)
   end
 
@@ -513,6 +526,14 @@ defmodule SmartWire do
       ?Z ->
         # ReadyForQuery: length (always 0) + empty body — statement done
         read_body(conn)
+
+        # A containment refusal is raised only now: raising where it happened
+        # would leave the connection out of phase for the next statement.
+        case Process.delete({__MODULE__, :ext_refused}) do
+          nil -> :ok
+          msg -> raise Error, message: msg
+        end
+
         %Result{columns: (res && res.columns) || [], rows: (res && Enum.reverse(res.rows)) || [],
                 update_count: count}
         |> then(fn result -> if res == nil, do: %{result | columns: [], rows: []}, else: result end)
@@ -683,7 +704,11 @@ defmodule SmartWire do
     <<fn_len::signed-32>> = read_n(conn, 4)
     # path may arrive NUL-terminated with the NUL counted — strip it
     path = read_n(conn, fn_len) |> :binary.split(<<0>>) |> hd() |> String.trim()
-    {:ok, f} = File.open(path, [:append, :binary])
+    # Refused: keep speaking the protocol (ack and stream as usual) but send the
+    # bytes to the null device, so nothing lands outside local_data_dir. The
+    # statement fails at 'Z'.
+    target = checked_ext_path(conn, path) || null_device()
+    {:ok, f} = File.open(target, [:append, :binary])
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
@@ -721,6 +746,31 @@ defmodule SmartWire do
     transport_send(conn, <<1::signed-32>>) # client version = 1
     read_n(conn, 4) # format (unused)
     <<block_size::signed-32>> = read_n(conn, 4)
+
+    # (#44) The server picks the block size. 0 or a negative value never
+    # reaches EOF (stream_file never sees a short block), and a huge one drives
+    # a huge read. Same range as the C driver: 1..16 MiB. The version exchange
+    # is done, so answer with EXTAB_ERROR.
+    if block_size < 1 or block_size > @ext_max_block_size do
+      ext_load_fail(
+        conn,
+        {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
+        path
+      )
+    end
+
+    case checked_ext_path(conn, path) do
+      nil ->
+        # The server waits for data blocks: answer DONE (an early return would
+        # desync the connection). The statement fails at 'Z'.
+        transport_send(conn, <<@extab_done::signed-32>>)
+
+      load_from ->
+        ext_load_open(conn, load_from, block_size)
+    end
+  end
+
+  defp ext_load_open(conn, path, block_size) do
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     case File.open(path, [:read, :binary]) do
@@ -753,7 +803,12 @@ defmodule SmartWire do
   # close the socket: the next call on this connection fails at once with
   # "connection is closed". Never sends DONE: that reads as an empty file.
   defp ext_load_fail(conn, reason, path) do
-    msg = reason |> :file.format_error() |> to_string()
+    msg =
+      case reason do
+        {:message, m} -> m
+        _ -> reason |> :file.format_error() |> to_string()
+      end
+
     frame =
       for s <- [msg, path], into: <<@extab_error::signed-32>> do
         s = binary_part(s, 0, min(byte_size(s), 32767))
@@ -796,7 +851,10 @@ defmodule SmartWire do
     name = read_cstr(conn)
     <<log_type::signed-32>> = read_n(conn, 4)
     suffix = %{1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats"} |> Map.get(log_type, ".log")
-    {:ok, f} = File.open(Path.join(dir, name <> suffix), [:append, :binary])
+    # A refusal must NOT return early: the log stream is already in flight.
+    # Drain to the terminator and write nothing.
+    target = checked_ext_path(conn, Path.join(dir, name <> suffix)) || null_device()
+    {:ok, f} = File.open(target, [:append, :binary])
     receive_log_blocks(conn, f)
     File.close(f)
   end
@@ -806,6 +864,107 @@ defmodule SmartWire do
     if n > 0 do
       IO.binwrite(f, read_n(conn, n))
       receive_log_blocks(conn, f)
+    end
+  end
+
+  defp null_device do
+    if match?({:win32, _}, :os.type()), do: "NUL", else: "/dev/null"
+  end
+
+  # ---- external-table path containment (#48) -----------------------------------
+  #
+  # Compares CANONICAL paths. A string-prefix test is worthless: it passes "..",
+  # an absolute path, a symlink pointing out, and a sibling directory that merely
+  # shares the prefix ("/allowedevil" vs "/allowed"). The path often does not
+  # exist yet (an unload creates it), so the PARENT is resolved and the file name
+  # re-attached. Returns the resolved path, or nil when refused (the first reason
+  # is recorded and raised at ReadyForQuery). With no local_data_dir: unchanged.
+  defp checked_ext_path(%{local_data_dir: dir}, candidate) when dir in [nil, ""], do: candidate
+
+  defp checked_ext_path(%{local_data_dir: dir}, candidate) do
+    base = Path.basename(candidate)
+
+    with {:root, {:ok, root}} <- {:root, realpath(dir)},
+         {:base, false} <- {:base, base in ["", ".", ".."]},
+         {:parent, {:ok, parent}} <- {:parent, realpath(Path.dirname(candidate))} do
+      resolved = Path.join(parent, base)
+      prefix = String.trim_trailing(root, "/") <> "/"
+
+      if resolved == root or String.starts_with?(resolved, prefix) do
+        resolved
+      else
+        ext_refuse(
+          "external-table path refused: the server asked for #{inspect(candidate)}, which " <>
+            "resolves to #{inspect(resolved)}, outside the configured local_data_dir " <>
+            "#{inspect(root)}. This is the #48 containment check; it fires when an appliance " <>
+            "(or something impersonating one) names a path outside the allowlist."
+        )
+      end
+    else
+      {:root, {:error, why}} ->
+        ext_refuse(
+          "external-table containment: local_data_dir #{inspect(dir)} cannot be resolved: " <>
+            "#{:file.format_error(why)}"
+        )
+
+      {:base, true} ->
+        ext_refuse(
+          "external-table path refused: the server asked for #{inspect(candidate)}, " <>
+            "whose final component is not a file name"
+        )
+
+      {:parent, {:error, why}} ->
+        ext_refuse(
+          "external-table path refused: the server asked for #{inspect(candidate)}, " <>
+            "whose directory cannot be resolved: #{:file.format_error(why)}"
+        )
+    end
+  end
+
+  # Keep the FIRST reason; the caller treats nil as "refused".
+  defp ext_refuse(message) do
+    if Process.get({__MODULE__, :ext_refused}) == nil,
+      do: Process.put({__MODULE__, :ext_refused}, message)
+
+    nil
+  end
+
+  # realpath(3) for a path that must exist: every symlink on the way is
+  # resolved (at most 40 hops), ".." is applied to the already-real prefix.
+  defp realpath(path) do
+    [root | rest] = Path.split(Path.absname(path))
+    realpath_walk(root, rest, 0)
+  end
+
+  defp realpath_walk(cur, [], _hops), do: {:ok, cur}
+  defp realpath_walk(cur, ["." | rest], hops), do: realpath_walk(cur, rest, hops)
+  defp realpath_walk(cur, [".." | rest], hops), do: realpath_walk(Path.dirname(cur), rest, hops)
+
+  defp realpath_walk(cur, [comp | rest], hops) do
+    next = Path.join(cur, comp)
+
+    case :file.read_link_all(String.to_charlist(next)) do
+      {:ok, target} ->
+        if hops >= 40 do
+          {:error, :eloop}
+        else
+          target = to_string(target)
+
+          case Path.split(target) do
+            ["/" | parts] -> realpath_walk("/", parts ++ rest, hops + 1)
+            parts -> realpath_walk(cur, parts ++ rest, hops + 1)
+          end
+        end
+
+      {:error, :einval} ->
+        # not a symlink: it must exist
+        case :file.read_file_info(String.to_charlist(next)) do
+          {:ok, _} -> realpath_walk(next, rest, hops)
+          {:error, why} -> {:error, why}
+        end
+
+      {:error, why} ->
+        {:error, why}
     end
   end
 
