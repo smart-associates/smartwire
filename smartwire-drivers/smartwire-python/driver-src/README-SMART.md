@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.12-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.13-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
