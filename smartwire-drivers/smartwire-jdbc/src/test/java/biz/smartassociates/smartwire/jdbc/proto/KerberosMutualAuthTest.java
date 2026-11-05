@@ -34,6 +34,8 @@ public class KerberosMutualAuthTest {
         testBareAuthOkIsFatalWhenKerberosRequested();
         testGssLoop();
         testSendauthApRep();
+        testSspiMutual();
+        testKerberosProperty();
         System.out.println("[OK] KerberosMutualAuthTest: " + checks + " checks passed");
     }
 
@@ -52,12 +54,13 @@ public class KerberosMutualAuthTest {
     // ---- #42 ---------------------------------------------------------------
 
     private static void testBareAuthOkIsFatalWhenKerberosRequested() throws Exception {
-        for (String how : new String[]{"principal", "keytab", "helper"}) {
+        for (String how : new String[]{"principal", "keytab", "helper", "kerberos"}) {
             try (FakeNps f = new FakeNps(0)) {
                 WireConnection wc = new WireConnection();
                 if (how.equals("principal")) wc.krb5Principal = "user@REALM";
                 else if (how.equals("keytab")) wc.krb5Keytab = "/tmp/none.keytab";
-                else wc.winSsoHelper = "true";
+                else if (how.equals("helper")) wc.winSsoHelper = "true";
+                else wc.kerberos = true;
                 String msg = connectMessage(wc, f);
                 check(msg.contains("without a Kerberos exchange"), how + ": bare AUTH_OK must be fatal, got: " + msg);
             }
@@ -143,5 +146,66 @@ public class KerberosMutualAuthTest {
             check(false, "complete mutual context must pass: " + e);
         }
         check(wc.krbCompleted, "good AP-REP completes Kerberos");
+    }
+
+    // ---- SSPI helper: DONE MUTUAL / DONE NOMUTUAL ----------------------------
+
+    /** A fake helper: a shell script that prints one line and exits. */
+    private static SspiHelperClient fakeHelper(String line) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("sw42");
+        java.nio.file.Path sh = dir.resolve("helper.sh");
+        java.nio.file.Files.writeString(sh, "#!/bin/sh\necho '" + line + "'\n");
+        sh.toFile().setExecutable(true);
+        try {
+            return SspiHelperClient.start(sh, "netezza/host");
+        } finally {
+            sh.toFile().delete();
+            dir.toFile().delete();
+        }
+    }
+
+    private static String sspiVerdict(String line) throws Exception {
+        SspiHelperClient h = fakeHelper(line);
+        try {
+            KerberosAuth.requireMutual(new KerberosAuth.GssApiResult(new byte[]{1}, h));
+            KerberosAuth.requireMutual(new KerberosAuth.ApReqResult(new byte[]{1}, h));
+            return "OK";
+        } catch (IOException e) {
+            return e.getMessage();
+        } finally {
+            h.close();
+        }
+    }
+
+    private static void testSspiMutual() throws Exception {
+        if (System.getProperty("os.name", "").toLowerCase().contains("windows")) return; // sh scripts
+        check(sspiVerdict("DONE MUTUAL dG9r").equals("OK"), "DONE MUTUAL <tok> accepted");
+        check(sspiVerdict("DONE MUTUAL").equals("OK"), "DONE MUTUAL (no token) accepted");
+        String m = sspiVerdict("DONE NOMUTUAL dG9r");
+        check(m.contains("did not report mutual"), "DONE NOMUTUAL refused, got: " + m);
+        m = sspiVerdict("DONE NOMUTUAL");
+        check(m.contains("did not report mutual"), "DONE NOMUTUAL (no token) refused, got: " + m);
+        m = sspiVerdict("DONE dG9r");
+        check(m.contains("did not report mutual"), "legacy DONE without marker is not trusted, got: " + m);
+        m = sspiVerdict("TOKEN dG9r");
+        check(m.contains("not complete"), "TOKEN (not complete) refused, got: " + m);
+        // the token is still decoded after the marker
+        SspiHelperClient h = fakeHelper("DONE MUTUAL dG9r");
+        check(new String(h.currentToken()).equals("tok"), "token after the MUTUAL marker decodes");
+        h.close();
+    }
+
+    private static void testKerberosProperty() throws Exception {
+        java.util.Properties none = new java.util.Properties();
+        check(!biz.smartassociates.smartwire.jdbc.SmartWireDriver
+            .parse("jdbc:smartwire://h:5480/DB", none).kerberos, "kerberos defaults to false");
+        check(biz.smartassociates.smartwire.jdbc.SmartWireDriver
+            .parse("jdbc:smartwire://h:5480/DB?kerberos=true", none).kerberos, "kerberos=true parsed");
+        check(!biz.smartassociates.smartwire.jdbc.SmartWireDriver
+            .parse("jdbc:smartwire://h:5480/DB?kerberos=false", none).kerberos, "kerberos=false parsed");
+        boolean threw = false;
+        try { biz.smartassociates.smartwire.jdbc.SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=maybe", none); }
+        catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "kerberos=maybe is refused");
     }
 }

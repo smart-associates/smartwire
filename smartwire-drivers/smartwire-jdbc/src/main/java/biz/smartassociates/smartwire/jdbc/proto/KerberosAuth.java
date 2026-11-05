@@ -199,13 +199,14 @@ final class KerberosAuth {
     }
 
     /** Fail unless the sendauth context is complete and mutually
-     *  authenticated (#42). The SSPI helper asks for ISC_REQ_MUTUAL_AUTH and
-     *  prints DONE only on SEC_E_OK, so "established" is the strongest
-     *  signal that path gives. */
+     *  authenticated (#42). The SSPI helper reports ISC_RET_MUTUAL_AUTH in
+     *  its DONE line; both "established" and "mutual" are required. */
     static void requireMutual(ApReqResult r) throws java.io.IOException {
         if (r.sspi != null) {
             if (!r.sspi.isEstablished()) throw new java.io.IOException(
                 "Kerberos: SSPI context is not complete after the AP-REP; server not authenticated");
+            if (!r.sspi.isMutual()) throw new java.io.IOException(
+                "Kerberos: SSPI did not report mutual authentication; the server did not prove its identity");
             return;
         }
         requireMutual(r.context);
@@ -216,6 +217,8 @@ final class KerberosAuth {
         if (r.sspi != null) {
             if (!r.sspi.isEstablished()) throw new java.io.IOException(
                 "GSS auth: SSPI context is not complete; refusing AUTH_OK from an unauthenticated server");
+            if (!r.sspi.isMutual()) throw new java.io.IOException(
+                "GSS auth: SSPI did not report mutual authentication; the server did not prove its identity");
             return;
         }
         requireMutual(r.context);

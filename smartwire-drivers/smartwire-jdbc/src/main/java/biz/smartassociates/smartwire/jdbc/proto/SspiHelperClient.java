@@ -35,6 +35,7 @@ final class SspiHelperClient implements Closeable {
     private final BufferedReader stdout;
     private final OutputStream stdin;
     private boolean complete;
+    private boolean mutual; // set with 'complete' from the DONE line's MUTUAL/NOMUTUAL marker
     private byte[] pendingToken; // token to send next (may be empty/zero-length), or null
 
     private SspiHelperClient(Process proc) throws IOException {
@@ -185,6 +186,12 @@ final class SspiHelperClient implements Closeable {
         return complete;
     }
 
+    /** True when the helper reported ISC_RET_MUTUAL_AUTH on completion: the
+     *  server proved its identity. Mirrors GSSContext.getMutualAuthState(). */
+    boolean isMutual() {
+        return complete && mutual;
+    }
+
     /**
      * Feeds the server's next token (e.g. the AP-REP, base64'd by us here)
      * into the SAME SSPI security context and returns the helper's next
@@ -217,7 +224,17 @@ final class SspiHelperClient implements Closeable {
             pendingToken = Base64.getDecoder().decode(line.substring(6).trim());
             complete = false;
         } else if (line.equals("DONE") || line.startsWith("DONE ")) {
-            pendingToken = line.length() > 4 ? Base64.getDecoder().decode(line.substring(5).trim()) : new byte[0];
+            // "DONE MUTUAL [<b64>]" / "DONE NOMUTUAL [<b64>]". A legacy line
+            // with no marker leaves mutual=false: unknown is never trusted.
+            String rest = line.length() > 4 ? line.substring(5).trim() : "";
+            mutual = false;
+            if (rest.equals("MUTUAL") || rest.startsWith("MUTUAL ")) {
+                mutual = true;
+                rest = rest.substring("MUTUAL".length()).trim();
+            } else if (rest.equals("NOMUTUAL") || rest.startsWith("NOMUTUAL ")) {
+                rest = rest.substring("NOMUTUAL".length()).trim();
+            }
+            pendingToken = rest.isEmpty() ? new byte[0] : Base64.getDecoder().decode(rest);
             complete = true;
         } else {
             throw new IOException("smartwire-sso-helper: unrecognised protocol line: " + line);

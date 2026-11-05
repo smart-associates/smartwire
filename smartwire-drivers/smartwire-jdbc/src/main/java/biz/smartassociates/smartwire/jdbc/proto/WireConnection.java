@@ -40,6 +40,9 @@ public final class WireConnection {
     // this is the fallback that still works on a Credential Guard machine,
     // where pure-Java Kerberos cannot authenticate at all).
     public String winSsoHelper, winSsoHelperPath;
+    /** The caller set kerberos=true: Kerberos is required, so a bare AUTH_OK
+     *  with no completed mutual exchange is fatal (#42). */
+    public boolean kerberos;
 
     void send(byte[] payload) throws IOException {
         // wire = [int32 totalLen][payload]; totalLen counts the 4 len bytes
@@ -380,11 +383,13 @@ public final class WireConnection {
             || (sslRootCert!=null && !sslRootCert.isEmpty());
     }
 
-    /** True when the caller asked for Kerberos: a keytab, an explicit
-     *  principal, or winSsoHelper=true. The JDBC driver has no separate
-     *  kerberos flag; these properties are the request (#42). */
+    /** True when the caller asked for Kerberos: kerberos=true, a keytab, an
+     *  explicit principal, or winSsoHelper=true (#42). Once a code 2 or code 7
+     *  exchange has started, AUTH_OK is accepted only inside that exchange,
+     *  after the mutual check, whatever this method returns. */
     boolean kerberosRequested(){
-        return (krb5Keytab!=null && !krb5Keytab.isEmpty())
+        return kerberos
+            || (krb5Keytab!=null && !krb5Keytab.isEmpty())
             || (krb5Principal!=null && !krb5Principal.isEmpty())
             || "true".equalsIgnoreCase(winSsoHelper);
     }
