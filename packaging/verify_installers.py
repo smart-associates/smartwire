@@ -39,7 +39,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from manifest_loader import load_manifest  # noqa: E402
 from manifest_loader import ManifestError  # noqa: E402
-from verify_artifact import _DEFAULT_MANIFEST, inspect  # noqa: E402
+from verify_artifact import _DEFAULT_MANIFEST, UNVERIFIED_PREFIX, inspect  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLERS = os.path.join(REPO, "installers")
@@ -121,7 +121,11 @@ def main(argv=None):
         except (subprocess.CalledProcessError, OSError, ManifestError) as e:
             failures.append("%s: cannot extract (%s)" % (name, e))
             continue
-        failures += ["%s: %s" % (name, pr) for pr in problems]
+        for pr in problems:
+            if pr.startswith(UNVERIFIED_PREFIX):
+                unverified.append("%s: %s" % (name, pr[len(UNVERIFIED_PREFIX):]))
+            else:
+                failures.append("%s: %s" % (name, pr))
         n_git = n_build = 0
         for dest, src, h in shipped:
             if src in tracked:
@@ -152,7 +156,7 @@ def main(argv=None):
         failures += ["UNVERIFIED in --strict mode: " + u for u in unverified]
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
-    print("installers checked: %d, failures: %d, unverified build outputs: %d"
+    print("installers checked: %d, failures: %d, unverified (build outputs or unreadable rpm tags): %d"
           % (len(files), len(failures), len(unverified)))
     return 1 if failures else 0
 

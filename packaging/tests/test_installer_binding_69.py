@@ -264,3 +264,26 @@ def test_msi_type_is_computed_from_the_wxs():
     exp = va._msi_expected_tables(DRIVERS["jdbc"])
     assert exp["actions"]["RunKerberosSetup"][0] == 34 + 1024 + 2048 + 64   # deferred, SYSTEM, ignore
     assert exp["actions"]["RunDbeaverSetup"][0] == 34 + 1024 + 64            # deferred, as the user
+
+
+@needs_rpm
+def test_file_capabilities_are_reported():
+    # Pure check: the builder sets no capabilities, so any capability fails.
+    rpm = _committed("redhat_fedora-smartwire-jdbc-*.rpm")
+    exp = va._rpm_expected_meta(DRIVERS["jdbc"])
+    act = va._rpm_actual_meta(rpm)
+    assert act.get("caps") == {}
+    path = sorted(act["files"])[0]
+    act["caps"] = {path: "cap_net_raw=ep"}
+    f = va.check_rpm_meta(exp, act)
+    assert any("file capabilities" in x for x in f), f
+
+
+@needs_rpm
+def test_unreadable_rpm_tag_is_unverified_not_pass(monkeypatch):
+    # A forbidden tag that the local rpm cannot read must not pass silently.
+    rpm = _committed("redhat_fedora-smartwire-jdbc-*.rpm")
+    real = va._rpm_known_tags
+    monkeypatch.setattr(va, "_rpm_known_tags", lambda: set(real()) - {va._RPM_FORBIDDEN_TAGS[0]})
+    failures, _ = va.inspect(DRIVERS["jdbc"], "rpm", rpm)
+    assert any(x.startswith(va.UNVERIFIED_PREFIX) and va._RPM_FORBIDDEN_TAGS[0] in x for x in failures), failures
