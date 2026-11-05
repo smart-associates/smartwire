@@ -41,7 +41,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------

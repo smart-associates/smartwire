@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.2: `wheels/smartwire_pyida-1.2+smart.2-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 1.2+smart.3: `wheels/smartwire_pyida-1.2+smart.3-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
 | Python | 3.9 or later |
 
 ## Install
@@ -27,11 +27,11 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.12-py3-none-any.whl \
-            wheels/smartwire_pyida-1.2+smart.2-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.13-py3-none-any.whl \
+            wheels/smartwire_pyida-1.2+smart.3-py3-none-any.whl
 ```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.2-py3-none-any.whl[odbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.3-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
 
 ## Coming from IBM nzpyida
@@ -72,6 +72,7 @@ Executable functions (see below), and the upstream documentation prose in
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 1.2+smart.3: every table and column name passes through `quote_identifier` (#43) | A column name with a double quote, read from the catalog, could leave its identifier and run as SQL with the analyst's rights. `test/identifier_lint_test.py` fails the build on a raw quote concatenation |
 | 1.2+smart.2: the extra `jdbc` pins `Jpype1==1.7.1` and the extra `test` pins `flaky==3.8.1` (Dependabot #25, #24) | Upstream pinned `Jpype1==0.6.3` (2017) and `flaky==3.4.0`. Checked: pip resolves both extras with `JayDeBeApi` 1.2.3, and `import jaydebeapi` works. The JDBC connection path has no live test |
 
 Checked on 2026-10-08 against NPS 7.2.1.11 with a least-privilege account:

@@ -9,4 +9,4 @@ const smartwire_client_version = "Release 12.0.5.0"
 // 12.0.5.0 at tag v12.0.12). The base segment tracks the true fork point:
 // IBM/nzgo master 8c25d58 = tag v12.0.12. Keep it reconciled with
 // `git merge-base HEAD ibm/master` on every rebase. See README-SMART.md.
-const SmartVersion = "12.0.12+smart.7"
+const SmartVersion = "12.0.12+smart.8"
