@@ -112,8 +112,8 @@ IO.puts("ok control block_size 4096 sends data")
 # ---- #48: local_data_dir containment ---------------------------------------
 opts = [local_data_dir: allowed]
 
-# 'l': a file inside is uploaded; every escape gets DONE with NO data and the
-# statement fails once the server is ready again.
+# 'l': a file inside is uploaded; every escape gets an EXTAB_ERROR frame (#51)
+# with NO data.
 {res, reply} = run.(opts, load_script.(allowed <> "/ok.dat", 4096, true))
 check.(match?({:ok, _}, res), "load inside local_data_dir must work, got #{inspect(res)}")
 check.(reply == {:data, "inside-data", 3}, "load inside: DATA then DONE, got #{inspect(reply)}")
@@ -129,9 +129,11 @@ escapes = [
 
 for {label, path} <- escapes do
   {res, reply} = run.(opts, load_script.(path, 4096, true))
-  check.(reply == :done, "'l' #{label}: the client must send DONE and no data, got #{inspect(reply)}")
-  check.(match?({:error, "external-table path refused" <> _}, res),
-         "'l' #{label}: statement must fail with a refusal, got #{inspect(res)}")
+  # (#51) a refused load is an EXTAB_ERROR with a fixed message, never DONE
+  check.(reply == {:error_frame, "external table path refused by client policy", path},
+         "'l' #{label}: the client must send the exact policy frame and no data, got #{inspect(reply)}")
+  check.(match?({:error, "external table load failed: external-table path refused" <> _}, res),
+         "'l' #{label}: statement must fail with the local detail, got #{inspect(res)}")
   IO.puts("ok 'l' #{label} refused, no data sent")
 end
 
@@ -197,7 +199,8 @@ IO.puts("ok no local_data_dir leaves behaviour unchanged")
 
 # An unresolvable local_data_dir refuses everything (fail closed).
 {res, reply} = run.([local_data_dir: base <> "/nonexistent"], load_script.(file, 4096, true))
-check.(reply == :done and match?({:error, "external-table containment" <> _}, res),
+check.(reply == {:error_frame, "external table path refused by client policy", file} and
+         match?({:error, "external table load failed: external-table containment" <> _}, res),
        "unresolvable local_data_dir must fail closed, got #{inspect({res, reply})}")
 IO.puts("ok unresolvable local_data_dir fails closed")
 

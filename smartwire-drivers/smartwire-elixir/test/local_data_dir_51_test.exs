@@ -117,7 +117,7 @@ IO.puts("ok #51 control: unload to a FIFO")
 # ---- symlink at the final component, pointing outside ------------------------
 File.ln_s!(secret, root <> "/link.dat")
 {res, reply} = run.(opts, load_script.(root <> "/link.dat"))
-check.(match?({:error, "external table load failed" <> _}, res) and match?({:error_frame, _, _}, reply),
+check.(match?({:error, "external table load failed" <> _}, res) and reply == {:error_frame, "external table path refused by client policy", root <> "/link.dat"},
        "load through a final symlink must send EXTAB_ERROR and no data: #{inspect({res, reply})}")
 IO.puts("ok #51 load: final symlink refused")
 
@@ -136,7 +136,7 @@ IO.puts("ok #51 unload: dangling symlink refused")
 case File.ln(secret, root <> "/hard.dat") do
   :ok ->
     {res, reply} = run.(opts, load_script.(root <> "/hard.dat"))
-    check.(match?({:error, "external table load failed" <> _}, res) and match?({:error_frame, _, _}, reply),
+    check.(match?({:error, "external table load failed" <> _}, res) and reply == {:error_frame, "external table path refused by client policy", root <> "/hard.dat"},
            "load of a hard link must send EXTAB_ERROR and no data: #{inspect({res, reply})}")
     IO.puts("ok #51 load: hard link refused")
     {res, _} = run.(opts, unload_script.(root <> "/hard.dat"))

@@ -77,6 +77,8 @@ defmodule SmartWire do
 
   # (#44) Largest external-table block size the client accepts; matches C.
   @ext_max_block_size 16 * 1024 * 1024
+  # The only text a refused load puts on the wire (#51): no path, no root, no errno.
+  @ext_policy_msg "external table path refused by client policy"
 
   # ---- public API ------------------------------------------------------------
 
@@ -761,16 +763,19 @@ defmodule SmartWire do
 
     case checked_ext_path(conn, path) do
       nil ->
-        # The server waits for data blocks: answer DONE (an early return would
-        # desync the connection). The statement fails at 'Z'.
-        transport_send(conn, <<@extab_done::signed-32>>)
+        # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+        # (DONE reads as an empty file) and never the detail (the resolved path,
+        # the root or errno text would let a server probe the client's file
+        # system). The detail stays in the local error.
+        detail = Process.delete({__MODULE__, :ext_refused}) || "refused"
+        ext_load_fail(conn, {:policy, detail}, path)
 
       load_from ->
-        ext_load_open(conn, load_from, block_size)
+        ext_load_open(conn, load_from, block_size, path)
     end
   end
 
-  defp ext_load_open(conn, path, block_size) do
+  defp ext_load_open(conn, path, block_size, sent_name) do
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     case open_ext_file(conn, path, [:read, :binary], true) do
@@ -783,7 +788,7 @@ defmodule SmartWire do
         end
 
       {:refused, reason} ->
-        ext_load_fail(conn, {:message, reason}, path)
+        ext_load_fail(conn, {:policy, reason}, sent_name)
 
       {:error, reason} ->
         ext_load_fail(conn, reason, path)
@@ -806,14 +811,15 @@ defmodule SmartWire do
   # close the socket: the next call on this connection fails at once with
   # "connection is closed". Never sends DONE: that reads as an empty file.
   defp ext_load_fail(conn, reason, path) do
-    msg =
+    {msg, wire_msg} =
       case reason do
-        {:message, m} -> m
-        _ -> reason |> :file.format_error() |> to_string()
+        {:policy, m} -> {m, @ext_policy_msg}
+        {:message, m} -> {m, m}
+        _ -> m = reason |> :file.format_error() |> to_string(); {m, m}
       end
 
     frame =
-      for s <- [msg, path], into: <<@extab_error::signed-32>> do
+      for s <- [wire_msg, path], into: <<@extab_error::signed-32>> do
         s = binary_part(s, 0, min(byte_size(s), 32767))
         <<byte_size(s)::16, s::binary>>
       end
