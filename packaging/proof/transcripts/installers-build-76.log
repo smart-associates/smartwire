@@ -1,5 +1,5 @@
 Installers, build 76 (SMARTWIRE_BUILD_NUMBER=76), 2026-11-05, version 0.2.1,
-from branch security-fixes-36-48. Hosts are not named here (see
+from branch security-hardening-49-52. Hosts are not named here (see
 test_no_internal_identifiers_in_repo.py).
 
 Why: #49, #51, #52 and #13 change the payloads of the C, Rust, JDBC and
