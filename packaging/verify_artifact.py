@@ -562,6 +562,156 @@ def _msi_expected_tables(driver):
             "tables": tables, "environment": env}
 
 
+# ---- #75: Directory, Component, File, FeatureComponents, Property, Upgrade --
+
+_WXS_NS = "{http://wixtoolset.org/schemas/v4/wxs}"
+# Rows WiX 5.0.2 always adds for this package shape (perMachine Package,
+# MajorUpgrade, WixUI_FeatureTree with util:CloseApplication), pinned by the
+# toolset version the build uses. Everything else must come from the wxs.
+_WIX5_FIXED_DIRECTORIES = {"TARGETDIR": ("", "SourceDir")}
+_WIX5_STANDARD_DIRECTORIES = {"ProgramFiles64Folder": "PFiles64"}
+_WIX5_WIXUI_PROPERTIES = {"DefaultUIFont": "WixUI_Font_Normal", "ErrorDialog": "ErrorDlg",
+                          "WixUIRMOption": "UseRM"}
+_WIX5_SECURE_CUSTOM_PROPERTIES = ("BURNMSIMODIFY;BURNMSIREPAIR;BURNMSIUNINSTALL;"
+                                  "WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED")
+_MSI_LANGUAGE_DEFAULT = "1033"
+_GUID = r"\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}"
+
+
+def _long_name(default_dir):
+    """MSI short|long name pair -> the long name (target part before ':')."""
+    target = default_dir.split(":", 1)[0]
+    return target.split("|", 1)[-1]
+
+
+def msi_expected_layout(driver):
+    """Directory, Component, File, FeatureComponents, Property and Upgrade rows
+    the rendered wxs declares, plus the install path of every file. A form the
+    gate cannot compute raises, so the check fails closed."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(_rendered(driver, "msi"))
+    pkg = root.find(_WXS_NS + "Package")
+    if pkg is None:
+        raise ManifestError("rendered wxs has no <Package>")
+    local = lambda e: e.tag.split("}", 1)[-1]
+    dirs = dict(_WIX5_FIXED_DIRECTORIES)
+
+    def walk_dir(elem, parent):
+        for child in elem:
+            if local(child) == "Directory":
+                dirs[child.get("Id")] = (parent, child.get("Name"))
+                walk_dir(child, child.get("Id"))
+            elif local(child) == "StandardDirectory":
+                raise ManifestError("nested StandardDirectory is not supported by the gate")
+    for sd in pkg.iter(_WXS_NS + "StandardDirectory"):
+        sid = sd.get("Id")
+        if sid not in _WIX5_STANDARD_DIRECTORIES:
+            raise ManifestError("StandardDirectory %s is not pinned in the gate" % sid)
+        dirs[sid] = ("TARGETDIR", _WIX5_STANDARD_DIRECTORIES[sid])
+        walk_dir(sd, sid)
+
+    def path_of(did):
+        parts = []
+        while did and did != "TARGETDIR":
+            parent, name = dirs[did]
+            parts.append(name)
+            did = parent
+        return "/".join(reversed(parts))
+
+    components, files, paths = {}, {}, {}
+    for c in pkg.iter(_WXS_NS + "Component"):
+        cid, did = c.get("Id"), c.get("Directory")
+        if did not in dirs:
+            raise ManifestError("component %s uses undeclared directory %s" % (cid, did))
+        key = ""
+        for f in c.findall(_WXS_NS + "File"):
+            files[f.get("Id")] = (cid, f.get("Name"))
+            paths[path_of(did) + "/" + f.get("Name")] = html.unescape(f.get("Source"))
+            if f.get("KeyPath") == "yes":
+                key = f.get("Id")
+        components[cid] = (did, key, "{%s}" % c.get("Guid").upper())
+    feature_components = set()
+    for feat in pkg.iter(_WXS_NS + "Feature"):
+        for ref in feat.findall(_WXS_NS + "ComponentRef"):
+            feature_components.add((feat.get("Id"), ref.get("Id")))
+    props = {p.get("Id"): p.get("Value") for p in pkg.iter(_WXS_NS + "Property")}
+    if pkg.get("Scope") != "perMachine":
+        raise ManifestError("Package Scope %r is not supported by the gate" % pkg.get("Scope"))
+    upgrade_code = "{%s}" % pkg.get("UpgradeCode").upper()
+    props.update({"ALLUSERS": "1", "Manufacturer": pkg.get("Manufacturer"),
+                  "ProductName": pkg.get("Name"), "UpgradeCode": upgrade_code,
+                  "ProductLanguage": pkg.get("Language", _MSI_LANGUAGE_DEFAULT)})
+    if "<ui:WixUI" in _rendered(driver, "msi"):
+        props.update(_WIX5_WIXUI_PROPERTIES)
+    major = pkg.find(_WXS_NS + "MajorUpgrade")
+    if major is None or set(major.attrib) - {"DowngradeErrorMessage", "AllowSameVersionUpgrades"}:
+        raise ManifestError("MajorUpgrade form not supported by the gate")
+    props["SecureCustomProperties"] = _WIX5_SECURE_CUSTOM_PROPERTIES
+    # ProductVersion: the package version with the build number as its third
+    # field (SMARTWIRE_BUILD_NUMBER), so only major.minor come from the wxs.
+    major_minor = re.escape(".".join(pkg.get("Version").split(".")[:2]))
+    launch = {("NOT WIX_DOWNGRADE_DETECTED", major.get("DowngradeErrorMessage"))}
+    return {"directories": dirs, "components": components, "files": files,
+            "feature_components": feature_components, "properties": props,
+            "product_version": r"%s\.\d{1,5}" % major_minor, "upgrade_code": upgrade_code,
+            "allow_same_version": major.get("AllowSameVersionUpgrades") == "yes",
+            "launch": launch, "paths": paths}
+
+
+def _msi_actual_layout(artifact):
+    rows = lambda t: _msi_rows(artifact, t)
+    return {
+        "directories": {r[0]: (r[1] if len(r) > 1 else "", _long_name(r[2] if len(r) > 2 else ""))
+                        for r in rows("Directory")},
+        "components": {r[0]: (r[2], r[5] if len(r) > 5 else "", r[1]) for r in rows("Component")},
+        "files": {r[0]: (r[1], _long_name(r[2])) for r in rows("File")},
+        "feature_components": {(r[0], r[1]) for r in rows("FeatureComponents")},
+        "properties": {r[0]: r[1] if len(r) > 1 else "" for r in rows("Property")},
+        "upgrade": [tuple(r + [""] * (7 - len(r)))[:7] for r in rows("Upgrade")],
+        "launch": {(r[0], r[1] if len(r) > 1 else "") for r in rows("LaunchCondition")},
+    }
+
+
+def check_msi_layout(expected, actual):
+    failures = []
+    for name in ("directories", "components", "files"):
+        want, got = expected[name], actual[name]
+        for k in sorted(set(want) | set(got)):
+            if k not in want:
+                failures.append("MSI %s row %s not declared by the builder's wxs" % (name, k))
+            elif k not in got:
+                failures.append("MSI %s row %s missing" % (name, k))
+            elif want[k] != got[k]:
+                failures.append("MSI %s row %s is %r, the builder produces %r" % (name, k, got[k], want[k]))
+    for fc in sorted(actual["feature_components"] ^ expected["feature_components"]):
+        side = "not declared by the builder's wxs" if fc in actual["feature_components"] else "missing"
+        failures.append("MSI FeatureComponents row %s %s" % (fc, side))
+    want, got = expected["properties"], actual["properties"]
+    pv = got.get("ProductVersion", "")
+    if not re.fullmatch(expected["product_version"], pv):
+        failures.append("MSI ProductVersion %r does not match the builder (%s)" % (pv, expected["product_version"]))
+    if not re.fullmatch(_GUID, got.get("ProductCode", "")):
+        failures.append("MSI ProductCode %r is not a GUID" % got.get("ProductCode"))
+    for k in sorted(set(want) | set(got) - {"ProductVersion", "ProductCode"}):
+        if k not in want:
+            failures.append("MSI Property %s not declared by the builder's wxs" % k)
+        elif got.get(k) != want[k]:
+            failures.append("MSI Property %s is %r, the builder produces %r" % (k, got.get(k), want[k]))
+    code = expected["upgrade_code"]
+    # MajorUpgrade as WiX 5.0.2 writes it: an upgrade row for every version
+    # up to ProductVersion (attributes 513 = MigrateFeatures 1 +
+    # VersionMaxInclusive 512 with AllowSameVersionUpgrades, else 1) and a
+    # detect-only downgrade row (attributes 2 = OnlyDetect).
+    want_upgrade = sorted([(code, "", pv, "", "513" if expected["allow_same_version"] else "1", "", "WIX_UPGRADE_DETECTED"),
+                           (code, pv, "", "", "2", "", "WIX_DOWNGRADE_DETECTED")])
+    if sorted(actual["upgrade"]) != want_upgrade:
+        failures.append("MSI Upgrade rows %r, the builder produces %r" % (sorted(actual["upgrade"]), want_upgrade))
+    for lc in sorted(actual["launch"] ^ expected["launch"]):
+        side = "not declared by the builder's wxs" if lc in actual["launch"] else "missing"
+        failures.append("MSI LaunchCondition %r %s" % (lc[0], side))
+    return failures
+
+
 def _msi_rows(artifact, table):
     # msiinfo writes the streams of some tables (Binary, Icon) into its
     # working directory: run it in a throwaway directory, never the caller's.
@@ -696,20 +846,20 @@ def inspect(driver, fmt, artifact_path):
             else:
                 failures += check_deb_meta(_deb_expected_meta(driver, fmt), _deb_actual_meta(artifact_path))
         elif fmt == "msi":
-            files, actions = _msi_expected(driver)
-            names = {}
-            for a in actual:
-                names.setdefault(os.path.basename(a), []).append(a)
-            for n in sorted(set(names) - set(files)):
-                failures.append("file not produced by the builder: %s" % names[n][0])
-            for n in sorted(files):
-                if n not in names:
-                    failures.append("MISSING in artifact: %s" % n)
-                elif len(names[n]) > 1:
-                    failures.append("file name shipped more than once: %s" % n)
+            # #75: match every file by its full install path (Directory chain
+            # of its Component), not by basename.
+            layout = msi_expected_layout(driver)
+            want = layout["paths"]
+            got = set(actual)
+            for extra in sorted(got - set(want)):
+                failures.append("file not produced by the builder: %s" % extra)
+            for rel in sorted(want):
+                if rel not in got:
+                    failures.append("MISSING in artifact: %s" % rel)
                 else:
-                    shipped.append((names[n][0], files[n], _sha256(os.path.join(workdir, names[n][0]))))
+                    shipped.append((rel, want[rel], _sha256(os.path.join(workdir, rel))))
             failures += check_msi_tables(_msi_expected_tables(driver), _msi_actual_tables(artifact_path))
+            failures += check_msi_layout(layout, _msi_actual_layout(artifact_path))
         else:
             raise ManifestError("inspect() does not support format %r" % fmt)
     finally:
