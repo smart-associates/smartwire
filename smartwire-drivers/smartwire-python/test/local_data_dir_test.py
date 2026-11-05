@@ -237,9 +237,30 @@ def test_unset_root_unchanged(tmp):
     print("ok   local_data_dir unset: behaviour unchanged")
 
 
+def test_hard_link_load_and_unload_refused(tmp):
+    # (#51) A hard link inside the root to a file outside it: the load must
+    # not upload it, and the unload must neither write to nor TRUNCATE it.
+    root = os.path.join(tmp, "root")
+    outside = os.path.join(tmp, "victim.txt")
+    with open(outside, "wb") as f:
+        f.write(SECRET)
+    hard = os.path.join(root, "hard.dat")
+    os.link(outside, hard)
+    conn, written, stream = _conn(_l_frame(hard) + READY, root)
+    exc = _run(conn)
+    assert exc is not None and "hard links" in str(exc), exc
+    assert SECRET not in written, written
+    conn, written, stream = _conn(_u_frame(hard, b"EVIL") + READY, root)
+    exc = _run(conn)
+    assert exc is not None and "hard links" in str(exc), exc
+    with open(outside, "rb") as f:
+        assert f.read() == SECRET, "outside file was changed or truncated"
+    print("ok   hard link to an outside file: load and unload refused, file untouched")
+
+
 if __name__ == "__main__":
     test_connect_has_parameter()
-    for fn in (test_load_outside_root_sends_no_bytes,
+    for fn in (test_hard_link_load_and_unload_refused, test_load_outside_root_sends_no_bytes,
                test_load_inside_root_sends_bytes,
                test_load_symlink_out_refused,
                test_sibling_prefix_refused,

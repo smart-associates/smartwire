@@ -97,6 +97,19 @@ async def main() -> None:
             assert f.read() == SECRET
         print("ok   'u' final-component symlink out of root: refused")
 
+        # (#51) A hard link inside the root to the outside file: no upload,
+        # no write.
+        hard = os.path.join(root, "hard.dat")
+        os.link(outside, hard)
+        err, seen = await _query(_l_frame(hard) + READY, root)
+        assert err is not None and "hard links" in err, err
+        assert SECRET not in seen, seen
+        err, _ = await _query(_u_frame(hard, b"EVIL") + READY, root)
+        assert err is not None and "hard links" in err, err
+        with open(outside, "rb") as f:
+            assert f.read() == SECRET
+        print("ok   hard link to an outside file: load and unload refused")
+
         inside = os.path.join(root, "real.dat")
         err, _ = await _query(_u_frame(inside, b"PAYLOAD") + READY, root)
         assert err is None, err

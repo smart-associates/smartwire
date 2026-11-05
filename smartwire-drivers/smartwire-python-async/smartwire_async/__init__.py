@@ -681,31 +681,63 @@ class Connection:
         root = _os.path.realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
 
-    def _open_ext_append(self, target):
-        """Open an unload or log target for append; None means refused.
+    def _open_contained(self, target, write):
+        """Open an external-table file with local_data_dir set (#37, #51).
 
-        With local_data_dir set, a symlink at the final component is refused
-        with O_NOFOLLOW, so a link inside the root cannot redirect the write
-        out of it. The data then goes to os.devnull and the statement fails at
-        'Z'. A FIFO is not a link and still opens."""
+        The final component is opened with O_NOFOLLOW, then the OPENED
+        descriptor is checked: a FIFO passes; a regular file must have one
+        link, so a hard link inside the root to a file outside it is refused.
+        Without O_NOFOLLOW (Windows) the name is lstat'ed first and the opened
+        descriptor must match it by device and inode. Returns a file object,
+        or None after recording the refusal."""
+        import stat as _stat
+        nofollow = getattr(_os, "O_NOFOLLOW", 0)
+        flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND) if write else _os.O_RDONLY
+        flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
+        before = None
+        try:
+            if not nofollow:
+                try:
+                    before = _os.lstat(target)
+                except FileNotFoundError:
+                    before = None
+                if before is not None and _stat.S_ISLNK(before.st_mode):
+                    raise IsADirectoryError("link")
+            fd = _os.open(target, flags, 0o666)
+        except OSError:
+            if _os.path.islink(target):
+                self._ext_refuse(f"external-table path refused: the server asked for "
+                                 f"{target!r}, which is a symlink; local_data_dir "
+                                 f"refuses a symlink at the final component (#51)")
+                return None
+            raise
+        st = _os.fstat(fd)
+        why = None
+        if before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            why = "the file changed between the check and the open"
+        elif _stat.S_ISFIFO(st.st_mode):
+            pass
+        elif not _stat.S_ISREG(st.st_mode):
+            why = "it is neither a regular file nor a FIFO"
+        elif st.st_nlink != 1:
+            why = (f"it has {st.st_nlink} hard links (a hard link may point "
+                   f"outside local_data_dir)")
+        if why is not None:
+            _os.close(fd)
+            self._ext_refuse(f"external-table path refused: the server asked for "
+                             f"{target!r}: {why} (#51)")
+            return None
+        return _os.fdopen(fd, "ab" if write else "rb")
+
+    def _open_ext_append(self, target):
+        """Open an unload or log target for append. A refused target sends the
+        data to os.devnull and the statement fails at 'Z'."""
         if target is None:
             return open(_os.devnull, "ab")
         if not getattr(self, "_local_data_dir", None):
             return open(target, "ab")
-        flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
-                 | getattr(_os, "O_NOFOLLOW", 0))
-        try:
-            if not hasattr(_os, "O_NOFOLLOW") and _os.path.islink(target):
-                raise OSError("symlink at the final component")
-            fd = _os.open(target, flags, 0o666)
-        except OSError:
-            if not _os.path.islink(target):
-                raise
-            self._ext_refuse(f"external-table path refused: the server asked for "
-                             f"{target!r}, which is a symlink; local_data_dir "
-                             f"refuses a symlink at the final component")
-            return open(_os.devnull, "ab")
-        return _os.fdopen(fd, "ab")
+        f = self._open_contained(target, True)
+        return f if f is not None else open(_os.devnull, "ab")
 
     async def _ext_unload_init(self):
         await self._read_n(26)                    # 10 preamble + 16 reserved
@@ -762,6 +794,16 @@ class Connection:
                                  f"for {load_from!r}, a symlink that resolves to "
                                  f"{real!r}, outside the configured local_data_dir")
                 load_from = None
+        preopened = None
+        if load_from is not None and getattr(self, "_local_data_dir", None):
+            # (#51) Open without following a link and check the descriptor.
+            try:
+                preopened = self._open_contained(load_from, False)
+            except OSError:
+                preopened = None      # an ordinary open error: the #29 path
+            else:
+                if preopened is None:
+                    load_from = None
         if load_from is None:
             # The version exchange has happened and the server is waiting for
             # data blocks. Send ERROR, never DONE: DONE reads as an empty file
@@ -776,7 +818,7 @@ class Connection:
             await self._w.drain()
             return
         try:
-            f = open(load_from, "rb")
+            f = preopened if preopened is not None else open(load_from, "rb")
         except OSError as e:
             await self._ext_load_failed(e, load_from)
             return
