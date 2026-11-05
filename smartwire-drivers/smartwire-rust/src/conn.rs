@@ -163,6 +163,21 @@ impl Value {
     }
 }
 
+/// (#42) The GSS steps the Kerberos exchanges need. `GssContext` implements
+/// it; the offline tests use a fake, because no KDC exists there.
+trait KrbCtx {
+    fn step(&mut self, input: &[u8]) -> Result<(Vec<u8>, bool)>;
+    fn mutual_authenticated(&self, complete: bool) -> bool;
+}
+impl KrbCtx for kerberos::GssContext {
+    fn step(&mut self, input: &[u8]) -> Result<(Vec<u8>, bool)> {
+        kerberos::GssContext::step(self, input)
+    }
+    fn mutual_authenticated(&self, complete: bool) -> bool {
+        kerberos::GssContext::mutual_authenticated(self, complete)
+    }
+}
+
 /// The stream the protocol runs over: plain TCP, or TLS when upgraded.
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
@@ -453,6 +468,10 @@ impl Connection {
     /// and make the server's error unreadable.
     fn krb_auth_sendauth(&mut self, host: &str) -> Result<()> {
         let mut ctx = kerberos::GssContext::begin(host)?;
+        self.krb_auth_sendauth_with(&mut ctx)
+    }
+
+    fn krb_auth_sendauth_with(&mut self, ctx: &mut dyn KrbCtx) -> Result<()> {
         let (tok, _complete) = ctx.step(&[])?;
         let ap = kerberos::strip_gss_wrapper(&tok)?.to_vec();
 
@@ -500,15 +519,17 @@ impl Connection {
                 aprep.len(), aprep.first().copied().unwrap_or(0))));
         }
 
-        // Complete mutual auth against the AP-REP. By this point the server
-        // has already accepted our AP-REQ (it could not have produced an
-        // AP-REP otherwise), so a hiccup here does not make the connection
-        // unusable — warn and let the following 'R' + AUTH_REQ_OK be the
-        // verdict. Silence would be worse: a failure here can indicate a
-        // spoofed acceptor.
+        // (#42) Complete mutual auth against the AP-REP. A failure here is
+        // FATAL: a rogue acceptor never validates the AP-REQ and can send any
+        // blob tagged 0x6f, so "the server accepted our AP-REQ" proves
+        // nothing. Only a verified AP-REP shows the server holds the keytab.
         let wrapped = kerberos::wrap_gss_aprep(&aprep);
-        if let Err(e) = ctx.step(&wrapped) {
-            eprintln!("smartwire: warning: Kerberos AP-REP mutual-auth verification failed: {e}");
+        let (_out, complete) = ctx.step(&wrapped).map_err(|e| Error(format!(
+            "Kerberos: AP-REP mutual-auth verification failed: {e}")))?;
+        if !ctx.mutual_authenticated(complete) {
+            return Err(Error(
+                "Kerberos: AP-REP verified but the context is not complete with mutual \
+                 authentication; the server is not proven to be the appliance".into()));
         }
         Ok(()) // caller reads the standard 'R' + AUTH_REQ_OK next
     }
@@ -523,7 +544,11 @@ impl Connection {
     /// header.
     fn krb_auth_gss(&mut self, host: &str) -> Result<()> {
         let mut ctx = kerberos::GssContext::begin(host)?;
-        let (tok, _complete) = ctx.step(&[])?;
+        self.krb_auth_gss_with(&mut ctx)
+    }
+
+    fn krb_auth_gss_with(&mut self, ctx: &mut dyn KrbCtx) -> Result<()> {
+        let (tok, mut complete) = ctx.step(&[])?;
         self.send(&tok)?;
 
         loop {
@@ -540,13 +565,21 @@ impl Connection {
             // the stream resuming at 'K' rather than 'R' because this
             // branch has already consumed the AUTH_REQ_OK header.
             if code == AUTH_REQ_OK {
+                // (#42) Accept only a completed, mutually authenticated
+                // context: otherwise a rogue server passes as the appliance.
+                if !ctx.mutual_authenticated(complete) {
+                    return Err(Error(
+                        "GSS auth: the server sent AUTH_OK but the GSS context is not \
+                         complete with mutual authentication; refusing the session".into()));
+                }
                 return Ok(());
             }
             if code != AUTH_REQ_GSS_CONTINUE {
                 return Err(Error(format!("GSS auth: unexpected auth code {code} (expected 8 or 0)")));
             }
             let input = self.krb_read_lp()?;
-            let (out, _complete) = ctx.step(&input)?;
+            let (out, done) = ctx.step(&input)?;
+            complete = done;
             if !out.is_empty() {
                 self.send(&out)?;
             }
@@ -671,10 +704,17 @@ impl Connection {
             } else {
                 c.krb_auth_gss(&opts.host)?;
             }
-        } else if opts.kerberos && code != AUTH_REQ_OK {
+        } else if opts.kerberos {
             // Asked for Kerberos, offered a password code: there is no
             // ticket-based path here at all, so say so instead of silently
             // trying (and failing) to use a password we were never given.
+            // (#42) AUTH_REQ_OK is refused too: code 0 with no Kerberos
+            // exchange means the server never proved its identity.
+            if code == AUTH_REQ_OK {
+                return Err(Error(format!(
+                    "Kerberos requested but the server sent AUTH_OK for user '{}' without \
+                     any Kerberos exchange; refusing an unauthenticated server", opts.user)));
+            }
             return Err(Error(format!(
                 "Kerberos requested but the server offered password auth code {code} for user \
                  '{}' — this user is not Kerberos-mapped on this appliance", opts.user)));
@@ -1462,7 +1502,6 @@ mod tests {
         assert!(!sql.contains("--"), "{sql}");
     }
 
-
     // ---- fake servers for the handshake tests (#39, #42) -----------------
 
     fn read_frame(s: &mut std::net::TcpStream) -> Option<Vec<u8>> {
@@ -1527,6 +1566,141 @@ mod tests {
         assert!(!rest.is_empty(), "client must carry on after 'N' by default");
     }
 
+    /// Serve the whole handshake and then answer the auth step with `tail`.
+    fn serve_auth(tail: Vec<u8>) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // BEGIN, DB, SSL_NEGOTIATE, USER, PROTOCOL, PID, CLIENT_TYPE: 'N' each
+            for _ in 0..7 {
+                read_frame(&mut s).unwrap();
+                s.write_all(b"N").unwrap();
+            }
+            read_frame(&mut s).unwrap(); // CLIENT_DONE: no ack
+            s.write_all(&tail).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink);
+        });
+        port
+    }
+
+    /// (#42) Kerberos requested, server answers 'R'+AUTH_OK with no exchange.
+    #[test]
+    fn kerberos_refuses_bare_auth_ok() {
+        let mut tail = vec![b'R'];
+        tail.extend_from_slice(&0i32.to_be_bytes());
+        let port = serve_auth(tail);
+        let mut o = ConnectOpts::new_kerberos("127.0.0.1", "db", "u");
+        o.port = port;
+        let err = match Connection::connect(&o) { Err(e) => e, Ok(_) => panic!("connected") };
+        assert!(err.0.contains("without any Kerberos exchange"), "{}", err.0);
+    }
+
+    /// A GSS context whose answers the test controls.
+    struct FakeCtx { steps: Vec<(Vec<u8>, bool)>, mutual: bool, fail_step: Option<usize>, n: usize }
+    impl KrbCtx for FakeCtx {
+        fn step(&mut self, _i: &[u8]) -> Result<(Vec<u8>, bool)> {
+            let i = self.n; self.n += 1;
+            if self.fail_step == Some(i) { return Err(Error("bad AP-REP".into())); }
+            Ok(self.steps[i.min(self.steps.len() - 1)].clone())
+        }
+        fn mutual_authenticated(&self, complete: bool) -> bool { complete && self.mutual }
+    }
+
+    /// A minimal GSS InitialContextToken wrapping a 3-byte AP-REQ.
+    fn fake_initial_token() -> Vec<u8> {
+        let oid = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+        let mut inner = vec![0x06, oid.len() as u8];
+        inner.extend_from_slice(&oid);
+        inner.extend_from_slice(&[0x01, 0x00, 0x6e, 0x01, 0x02]);
+        let mut t = vec![0x60, inner.len() as u8];
+        t.extend_from_slice(&inner);
+        t
+    }
+
+    fn lp(b: &[u8]) -> Vec<u8> {
+        let mut v = (b.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(b);
+        v
+    }
+
+    /// Feed the sendauth server side: ack 0, status 0, AP-REP blob.
+    fn sendauth_server(sock: &mut std::os::unix::net::UnixStream) {
+        sock.write_all(&[0]).unwrap();
+        sock.write_all(&0i32.to_be_bytes()).unwrap();
+        sock.write_all(&lp(&[0x6f, 0x01, 0x02])).unwrap();
+    }
+
+    /// (#42) A bad AP-REP is fatal, not a warning.
+    #[test]
+    fn sendauth_bad_aprep_is_fatal() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        sendauth_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(fake_initial_token(), false)], mutual: true,
+                                fail_step: Some(1), n: 0 };
+        let err = c.krb_auth_sendauth_with(&mut ctx).expect_err("must fail");
+        assert!(err.0.contains("mutual-auth verification failed"), "{}", err.0);
+    }
+
+    /// (#42) A verified AP-REP without the mutual flag is fatal too.
+    #[test]
+    fn sendauth_without_mutual_is_fatal() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        sendauth_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(fake_initial_token(), false), (vec![], true)],
+                                mutual: false, fail_step: None, n: 0 };
+        assert!(c.krb_auth_sendauth_with(&mut ctx).is_err());
+    }
+
+    /// Control: a complete, mutual context passes.
+    #[test]
+    fn sendauth_mutual_ok() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        sendauth_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(fake_initial_token(), false), (vec![], true)],
+                                mutual: true, fail_step: None, n: 0 };
+        c.krb_auth_sendauth_with(&mut ctx).expect("mutual auth must pass");
+    }
+
+    fn gss_ok_server(sock: &mut std::os::unix::net::UnixStream) {
+        sock.write_all(b"R").unwrap();
+        sock.write_all(&0i32.to_be_bytes()).unwrap();
+    }
+
+    /// (#42) GSS path: AUTH_OK before the context is complete is fatal.
+    #[test]
+    fn gss_auth_ok_with_incomplete_context_is_fatal() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        gss_ok_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(vec![1, 2], false)], mutual: true,
+                                fail_step: None, n: 0 };
+        let err = c.krb_auth_gss_with(&mut ctx).expect_err("must fail");
+        assert!(err.0.contains("mutual authentication"), "{}", err.0);
+    }
+
+    /// (#42) GSS path: complete but not mutual is fatal; complete+mutual passes.
+    #[test]
+    fn gss_auth_ok_requires_mutual() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        gss_ok_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(vec![1], true)], mutual: false,
+                                fail_step: None, n: 0 };
+        assert!(c.krb_auth_gss_with(&mut ctx).is_err());
+
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        gss_ok_server(&mut server);
+        let mut ctx = FakeCtx { steps: vec![(vec![1], true)], mutual: true,
+                                fail_step: None, n: 0 };
+        c.krb_auth_gss_with(&mut ctx).expect("complete+mutual passes");
+    }
 
     /// (#29) A load from a missing client file must answer the server with
     /// ERROR + int16-length message + int16-length object, report the file

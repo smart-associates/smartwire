@@ -291,6 +291,8 @@ pub struct GssContext {
     gssapi: &'static GssApi,
     ctx: GssCtx,
     target: GssName,
+    /// (#42) The ret_flags of the last step held GSS_C_MUTUAL_FLAG.
+    mutual: bool,
 }
 
 impl GssContext {
@@ -316,7 +318,7 @@ impl GssContext {
         if major & GSS_ERROR_MASK != 0 {
             return Err(gss_fail(gssapi, "SPN import", major, minor));
         }
-        Ok(GssContext { gssapi, ctx: std::ptr::null_mut(), target })
+        Ok(GssContext { gssapi, ctx: std::ptr::null_mut(), target, mutual: false })
     }
 
     /// One `gss_init_sec_context` leg. Returns the output token (empty if
@@ -368,7 +370,14 @@ impl GssContext {
             bytes
         };
         let complete = major & GSS_S_CONTINUE_NEEDED == 0;
+        self.mutual = flags & GSS_MUTUAL_FLAG != 0;
         Ok((out, complete))
+    }
+
+    /// (#42) True when the last step finished the context and the returned
+    /// flags show mutual authentication: the acceptor proved its identity.
+    pub fn mutual_authenticated(&self, complete: bool) -> bool {
+        complete && self.mutual
     }
 }
 
@@ -419,6 +428,8 @@ impl GssContext {
     pub fn step(&mut self, _input: &[u8]) -> Result<(Vec<u8>, bool)> {
         Err(Error(WINDOWS_UNSUPPORTED.to_string()))
     }
+
+    pub fn mutual_authenticated(&self, _complete: bool) -> bool { false }
 }
 
 // ---- ASN.1 / GSS-token surgery for the legacy sendauth path ----------------
