@@ -139,6 +139,10 @@ typedef struct {
      *             This is why the option is a three-way and not a boolean: a
      *             boolean "verify" would offer a secure mode that is
      *             impossible to use, pushing people back to no verification.
+     *
+     * "ca", "full" or an ssl_root_cert also REQUIRE TLS (#39): a cleartext 'N'
+     * answer to the TLS request fails the connect at every security_level,
+     * because that answer is unauthenticated and an on-path attacker can send it.
      */
     const char *ssl_verify;
     /* PEM file holding the appliance certificate or its issuing CA. Setting it

@@ -2196,13 +2196,19 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     } else if (sec == 'N') {
         /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
          * on-path attacker can flip 'S' to 'N' and strip the encryption the
-         * caller demanded. security_level 3 means "only secured session":
-         * accepting 'N' under it silently voided the one guarantee the
-         * option makes (and any ssl_verify with it). Fail closed. */
-        if (security_level >= 3)
-            FAIL("server (or an on-path attacker) refused TLS ('N') but "
-                 "security_level 3 requires a secured session; refusing to "
-                 "continue in cleartext");
+         * caller demanded. security_level 3 means "only secured session",
+         * and a certificate check (ssl_verify other than "none", or an
+         * ssl_root_cert) is equally a demand for TLS: accepting 'N' under
+         * either silently voided the guarantee the option makes (#39).
+         * Fail closed. */
+        int verify_set = ssl_verify && *ssl_verify && strcmp(ssl_verify, "none") != 0;
+        const char *why = security_level >= 3 ? "security_level 3"
+                        : verify_set ? "ssl_verify"
+                        : ssl_root_cert ? "ssl_root_cert" : NULL;
+        if (why)
+            FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
+                 "requires a secured session; refusing to continue in "
+                 "cleartext", why);
     } else {
         FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
     }

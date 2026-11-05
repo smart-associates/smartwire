@@ -96,6 +96,11 @@ build/decoder_bounds_test: test/decoder_bounds_test.c src/smartwire.c include/sm
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/decoder_bounds_test.c -ldl
 
+# (#39) Links the real TLS library: a forked loopback fake server answers 'N'
+# to SSL_NEGOTIATE, and a caller that asked for ssl_verify must be refused.
+build/ssl_negotiate_test: test/ssl_negotiate_test.c build/libsmartwire.a include/smartwire.h
+	$(CC) $(CFLAGS) -o $@ test/ssl_negotiate_test.c build/libsmartwire.a $(LDLIBS)
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -122,8 +127,9 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # (error_frame_test sat last in a && chain behind live_e2e), and version_test
 # had no build rule and was never compiled by anything. Same failure mode as
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
-check: build/error_frame_test build/decoder_bounds_test build/version_test
-	./build/error_frame_test && ./build/decoder_bounds_test && ./build/version_test
+check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test build/version_test
+	./build/error_frame_test && ./build/decoder_bounds_test && \
+	./build/ssl_negotiate_test && ./build/version_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
