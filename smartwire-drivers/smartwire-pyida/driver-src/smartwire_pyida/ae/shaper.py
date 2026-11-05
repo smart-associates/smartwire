@@ -1,5 +1,26 @@
+# Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
+# (upstream: nzpyida). Also: the server code of the install function imports
+# os, and the package name must pass check_package_name() before it enters
+# that code.
 import inspect
+import re
 import textwrap
+
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
+
+
+def check_package_name(package_name):
+    """
+    Return package_name when it is a plain package name. Raise ValueError
+    otherwise: the name is written into Python code that runs on the server,
+    so a quote or any other character outside the pattern must not pass.
+    """
+    # "$" alone accepts a trailing newline, so use fullmatch.
+    if not isinstance(package_name, str) or not PACKAGE_NAME_RE.fullmatch(package_name):
+        raise ValueError("Package name %r is not valid: use letters, digits, "
+                         "'.', '_' and '-', start with a letter or digit, "
+                         "at most 101 characters" % (package_name,))
+    return package_name
 
 
 def get_base_shaper_tapply(columns, fun_name, output_signature):
@@ -145,6 +166,7 @@ def get_base_shaper_apply(columns, fun_name, output_signature):
 
 
 def get_base_shaper_install(output_signature, package_name):
+    package_name = check_package_name(package_name)
     output_signature_str = get_base_shaper(output_signature)
     # output_signature_final = inspect.cleandoc(output_signature_str)
     code_string = """import nzae
@@ -152,6 +174,7 @@ def get_base_shaper_install(output_signature, package_name):
                             class BaseShaperUdtf(nzae.Ae):
                                  def _runUdtf(self):
 
+                                    import os
                                     import subprocess
                                     cwd = os.getcwd()
                                     

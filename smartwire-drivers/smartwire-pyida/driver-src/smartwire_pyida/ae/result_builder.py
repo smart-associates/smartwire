@@ -1,6 +1,19 @@
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
-# (upstream: nzpyida).
+# (upstream: nzpyida). Also: each output table name becomes SQL through
+# table_sql(), which checks the name and quotes each part of it.
 from smartwire_pyida import IdaDataFrame
+from smartwire_pyida.utils import check_tablename, quote_identifier
+
+
+def table_sql(db, name):
+    """
+    Return the table name as SQL: the name is checked as IdaDataFrame checks it
+    (upper or lower case as the database folds it; only letters, digits, "_"
+    and one "."), then each part is a delimited identifier. A name that
+    check_tablename refuses raises ValueError and no SQL is built.
+    """
+    checked = check_tablename(name, db._upper_cased)
+    return ".".join(quote_identifier(part) for part in checked.split("."))
 
 
 def build_result(output_table, merge_output, db, df, output_signature, table_name, query, id):
@@ -9,7 +22,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
         if db.exists_table(output_table):
             raise NameError("table name already exists..choose a different name")
 
-        create_string = "create table " + output_table + " as "
+        create_string = "create table " + table_sql(db, output_table) + " as "
         query = create_string + query
         result = df.ida_query(query, autocommit=True)
         idadf = IdaDataFrame(db, output_table)
@@ -33,7 +46,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
 
         # create a random table for merging the two tables
         output_table_tmp = db._get_valid_tablename(prefix="pyida_")
-        create_string = "create table " + output_table_tmp + " as "
+        create_string = "create table " + table_sql(db, output_table_tmp) + " as "
         query = create_string + query
         result = df.ida_query(query, autocommit=True)
 
@@ -47,7 +60,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
         #if len(columns_str) > 0:
             #columns_str = columns_str[:-1]
 
-        query = "create table " + output_table + " as  select  " + columns_str + " base.*  from  " + output_table_tmp + " as link INNER JOIN " \
+        query = "create table " + table_sql(db, output_table) + " as  select  " + columns_str + " base.*  from  " + table_sql(db, output_table_tmp) + " as link INNER JOIN " \
                                                                                                                              " " + table_name + "  as base on link." + id + " = base." + id + ";"
 
 
@@ -59,7 +72,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
 
         # create a random table and store query results
         output_table_tmp = db._get_valid_tablename(prefix="pyida_")
-        create_string = "create table " + output_table_tmp + " as "
+        create_string = "create table " + table_sql(db, output_table_tmp) + " as "
         query = create_string + query
         result = df.ida_query(query, autocommit=True)
 
@@ -84,7 +97,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
             columns_str = columns_str[:-1]
         df_output_table = db._get_valid_tablename(prefix="df_")
 
-        query = "create table "+df_output_table+" as  select  " + columns_str + " , base.*  from  " + output_table_tmp + " as link INNER JOIN " \
+        query = "create table "+table_sql(db, df_output_table)+" as  select  " + columns_str + " , base.*  from  " + table_sql(db, output_table_tmp) + " as link INNER JOIN " \
                                                                                                                         " " + table_name+"  as base on link." + id + " = base." +id + ";"
 
 
@@ -98,7 +111,7 @@ def build_result(output_table, merge_output, db, df, output_signature, table_nam
         return idadf
 
     df_output_table = db._get_valid_tablename(prefix="df_")
-    query = "create table " + df_output_table + " as " + query
+    query = "create table " + table_sql(db, df_output_table) + " as " + query
     result = df.ida_query(query)
 
     idadf = IdaDataFrame(db, df_output_table)

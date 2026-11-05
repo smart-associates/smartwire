@@ -2,7 +2,10 @@
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
 # (upstream: nzpyida). Also: an index value of loc becomes
-# SQL through smartwire_pyida.utils.sql_literal.
+# SQL through smartwire_pyida.utils.sql_literal. Also: get_state() fills the
+# placeholder of each view with a tokenizer, not with the % operator, and each
+# column name or order name that enters a view has its % doubled; a % in a
+# column name no longer breaks get_state().
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -15,6 +18,7 @@
 """
 Definition of internal tools for non-destructive modification of IdaDataFrames.
 """
+import re
 from functools import wraps, partial
 from numbers import Number
 from collections import OrderedDict
@@ -26,6 +30,31 @@ import smartwire_pyida
 from smartwire_pyida.utils import quote_identifier
 
 from copy import deepcopy
+
+def _template_text(text):
+    """
+    Return text for use inside a view template: each % is doubled, so that a
+    % in a column name is a literal % and never a placeholder.
+    """
+    return text.replace("%", "%%")
+
+
+_PLACEHOLDER = re.compile(r"%(%|s)")
+
+
+def _has_placeholder(template):
+    """True when template has a real "%s" (not the "s" after a "%%")."""
+    return any(m.group(1) == "s" for m in _PLACEHOLDER.finditer(template))
+
+
+def _fill_template(template, value):
+    """
+    Return template with each "%s" replaced by value and each "%%" replaced
+    by "%". The text of value is inserted as it is and is never read again.
+    A % followed by any other character stays as it is.
+    """
+    return _PLACEHOLDER.sub(lambda m: value if m.group(1) == "s" else "%", template)
+
 
 def idadf_state(function=None, force=False):
     """
@@ -246,7 +275,7 @@ class InternalState(object):
             self._views.append(query)
         elif self.order is not None:
             # Assumption : order is the only modification
-            query = "SELECT * FROM (SELECT * FROM %s"+self.get_order()+") AS TEMP"
+            query = "SELECT * FROM (SELECT * FROM %s"+_template_text(self.get_order())+") AS TEMP"
             # self.order = None
             #self.stop_cumulating_columns()
             self._views = self._views + self._cumulative
@@ -254,7 +283,7 @@ class InternalState(object):
             self._views.append(query)
         else:
             if self.index is None:
-                query = ("SELECT " + self.get_columns() + " FROM %s")
+                query = ("SELECT " + _template_text(self.get_columns()) + " FROM %s")
                 self._cumulative = [query]
             else:
                 # Smart Associates: each index value becomes SQL through
@@ -284,7 +313,7 @@ class InternalState(object):
                         indexstring = " BETWEEN " + literal(start) + " AND " + literal(stop)
                 indexstring = indexstring.replace("%", "%%")
 
-                columns = self.get_columns()
+                columns = _template_text(self.get_columns())
                 #columns = self._idadf._get_columns()
                 
                 #columns = "\"" + "\",\"".join(set(self._idadf._get_columns())|set(self._idadf.columns)) + "\"" # TODO: Check if it is good
@@ -302,7 +331,7 @@ class InternalState(object):
 
                 if self._idadf.indexer:
                     query = ("SELECT " + columns + " FROM %s " + as_temp1 + " WHERE " +
-                             quote_identifier(self._idadf.indexer) + indexstring)
+                             _template_text(quote_identifier(self._idadf.indexer)) + indexstring)
                 else:
                     query = ("SELECT " + columns + " FROM (SELECT " + temp1 + "*, "+
                             "(ROW_NUMBER() OVER(" + order_by + ")-1) AS RN FROM %s " + as_temp1 + ") AS TEMP2 "+
@@ -325,15 +354,26 @@ class InternalState(object):
         if not self.views:
             return ("SELECT " + self.get_columns() + " FROM " + self.name)
 
-        query = "%s"
-        for index, view in enumerate(self.views[::-1]):
-            alias = " as t{} ".format(index) if self._idadf._idadb._is_netezza_system() else ""
-            if index == (len(self.views)-1) and "%s" in view:
-                view = view % self.name
-            if index != 0:
-                view = "(" + view + ")%s" %(alias)
-            query = query %(view)
-        return query
+        # views[0] is the innermost view and views[-1] the outermost. Fill the
+        # placeholder of each view with the text of the view inside it. The
+        # inserted text is never read again, so a % in it cannot be taken for
+        # a placeholder or an escape.
+        views = self.views
+        last = len(views) - 1
+        is_netezza = self._idadf._idadb._is_netezza_system()
+        inner = None
+        for index, view in enumerate(views):
+            if index == 0:
+                if _has_placeholder(view):
+                    inner = _fill_template(view, self.name)
+                else:
+                    inner = view  # raw SQL (for example from groupby)
+            else:
+                if not _has_placeholder(view):
+                    raise ValueError("A view has no place for the view inside it: %r" % view)
+                alias = " as t{} ".format(last - index + 1) if is_netezza else ""
+                inner = _fill_template(view, "(" + inner + ")" + alias)
+        return inner
 
     def get_columns(self):
         """
@@ -431,7 +471,7 @@ class InternalState(object):
             if deleted_columns:
                 for column in deleted_columns:
                      self.columndict[column] = quote_identifier(column)
-                self._cumulative = ["SELECT " + self.get_columns() + " FROM %s"]
+                self._cumulative = ["SELECT " + _template_text(self.get_columns()) + " FROM %s"]
 
             self._views = self._views + self._cumulative
             self._cumulative = []
@@ -445,6 +485,6 @@ class InternalState(object):
                 for column in deleted_columns:
                     del self.columndict[column]
                 self.columndict = OrderedDict((cols, quote_identifier(cols)) for cols in self.columndict)
-                self._cumulative = ["SELECT " + self.get_columns() + " FROM %s"]
+                self._cumulative = ["SELECT " + _template_text(self.get_columns()) + " FROM %s"]
             else:
                 self.columndict = OrderedDict((cols, quote_identifier(cols)) for cols in self.columndict)

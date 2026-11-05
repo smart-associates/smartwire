@@ -76,9 +76,15 @@ jobs:
           python test/quoting_test.py
           python test/connection_test.py
           python test/identifier_lint_test.py
+          python test/percent_state_test.py
+          python test/procedure_list_test.py
+          python test/ae_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
+          python test/percent_state_test.py
+          python test/procedure_list_test.py
+          python test/ae_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
