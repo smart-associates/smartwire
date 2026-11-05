@@ -17,7 +17,9 @@ The committed jar is read from git (`git show HEAD:<path>`) by default, because
 `mvn verify` in the same checkout overwrites dist/. Use --jar to check a file.
 
 Normalisation: entry order and zip timestamps are ignored. In
-META-INF/MANIFEST.MF the lines Built-By, Build-Jdk and Created-By are ignored.
+META-INF/MANIFEST.MF the build-environment lines Archiver-Version, Built-By,
+Build-Jdk, Build-Jdk-Spec and Created-By are ignored (they differ between
+Maven and jar-plugin versions; CI runs a newer Maven than the build host).
 In META-INF/maven/**/pom.properties comment lines (the build date) are ignored.
 Every other byte must be equal, so the build JDK major version must match the
 one that built the committed jar (the script prints both). The committed jar
@@ -39,7 +41,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.abspath(os.path.join(_HERE, ".."))
 _JDBC = os.path.join(_REPO, "smartwire-drivers", "smartwire-jdbc")
 _JAR_REL = "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar"
-_MANIFEST_IGNORED = ("Built-By:", "Build-Jdk:", "Created-By:")
+_MANIFEST_IGNORED = ("Archiver-Version:", "Built-By:", "Build-Jdk:", "Build-Jdk-Spec:",
+                     "Created-By:")
 
 
 def _normalise(name, data):
@@ -110,6 +113,10 @@ def compare(committed, rebuilt):
             diffs.append("only in rebuilt jar:   " + name)
         elif a[name] != b[name]:
             diffs.append("content differs:       " + name)
+            if name == "META-INF/MANIFEST.MF":   # small text: show the lines
+                ca = set(a[name].decode().split("\n")); cb = set(b[name].decode().split("\n"))
+                diffs += ["    committed only: " + l for l in sorted(ca - cb)]
+                diffs += ["    rebuilt only:   " + l for l in sorted(cb - ca)]
     return diffs
 
 

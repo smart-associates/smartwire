@@ -51,4 +51,19 @@ def test_added_and_removed_entries_are_reported():
 def test_changed_main_class_is_reported():
     other = _base()
     other["META-INF/MANIFEST.MF"] = other["META-INF/MANIFEST.MF"].replace("jdbc.Cli", "jdbc.Evil")
-    assert cj.compare(_jar(_base()), _jar(other)) == ["content differs:       META-INF/MANIFEST.MF"]
+    d = cj.compare(_jar(_base()), _jar(other))
+    assert d[0] == "content differs:       META-INF/MANIFEST.MF"
+    assert "    rebuilt only:   Main-Class: biz.smartassociates.smartwire.jdbc.Evil" in d
+
+
+def test_newer_maven_manifest_shape_is_ignored():
+    # CI (newer Maven and jar plugin) writes Build-Jdk-Spec and no
+    # Archiver-Version; only build-environment lines differ.
+    old = _base()
+    old["META-INF/MANIFEST.MF"] = ("Manifest-Version: 1.0\nArchiver-Version: Plexus Archiver\n"
+                                   "Created-By: Apache Maven 3.6.3\nBuilt-By: root\nBuild-Jdk: 17.0.20\n"
+                                   "Main-Class: biz.smartassociates.smartwire.jdbc.Cli\n")
+    new = _base()
+    new["META-INF/MANIFEST.MF"] = ("Manifest-Version: 1.0\nCreated-By: Maven JAR Plugin 3.4.1\n"
+                                   "Build-Jdk-Spec: 17\nMain-Class: biz.smartassociates.smartwire.jdbc.Cli\n")
+    assert cj.compare(_jar(old), _jar(new)) == []

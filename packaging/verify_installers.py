@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
 """Check every committed installer in installers/ against the repository (#58).
 
-For each rpm, deb and msi, the payload files must equal the committed driver
-outputs that packaging/manifest.yaml names (verify_artifact.verify). The jar
-gate (check_jdbc_jar.py) binds the committed jar to src/, so this closes the
-chain: source -> committed driver output -> shipped installer.
+1. installers/SHA256SUMS must list exactly the installer files, and each hash
+   must be correct.
+2. For each rpm, deb and msi, every payload file whose manifest source is
+   tracked in git (the JDBC jar, the C header, the PHP binding) must equal the
+   committed file byte for byte. check_jdbc_jar.py binds the jar to src/, so
+   this gives source -> committed file -> shipped installer.
+3. A payload whose source is a build output that is not in git (the C and
+   Rust libraries, the .NET assembly) cannot be compared with source here.
+   Every installer that ships the same source file must ship the same bytes,
+   so one substituted copy is a failure. These payloads are reported as
+   "build output, not in git"; verify_artifact.py checks them on the build
+   hosts against the fresh build.
 
-Also checks that installers/SHA256SUMS lists exactly the installer files and
-that each hash is correct. A .pkg payload check needs macOS pkgutil; on other
-hosts a .pkg is reported SKIPPED, never OK.
+A .pkg payload check needs macOS pkgutil; on other hosts a .pkg is reported
+SKIPPED, never OK.
 
-Exit status: 0 all checked files pass, 1 any failure, 2 bad invocation.
+Exit status: 0 all checks pass, 1 any failure, 2 bad invocation.
 """
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verify_artifact import verify  # noqa: E402
+from manifest_loader import load_manifest  # noqa: E402
+from verify_artifact import _DEFAULT_MANIFEST, _EXTRACTORS  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLERS = os.path.join(REPO, "installers")
@@ -35,14 +46,12 @@ def sha256(path):
     return h.hexdigest()
 
 
-def main(installers_dir=INSTALLERS):
-    failures = []
-    files = sorted(f for f in os.listdir(installers_dir)
-                   if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
-    if not files:
-        print("no installers found in %s" % installers_dir, file=sys.stderr)
-        return 2
+def tracked_files():
+    out = subprocess.check_output(["git", "-C", REPO, "ls-files", "-z"])
+    return set(p for p in out.decode("utf-8").split("\0") if p)
 
+
+def check_sums(installers_dir, files, failures):
     sums = {}
     with open(os.path.join(installers_dir, "SHA256SUMS")) as f:
         for line in f:
@@ -55,16 +64,64 @@ def main(installers_dir=INSTALLERS):
         if name in sums and sha256(os.path.join(installers_dir, name)) != sums[name]:
             failures.append("SHA256SUMS mismatch: %s" % name)
 
+
+def build_output_mismatches(untracked_seen):
+    """untracked_seen: {manifest src: {sha256: [installer names]}}. A build
+    output shipped with two different hashes is a failure."""
+    return ["build output %s differs between installers: %s"
+            % (src, "; ".join("%s: %s" % (h[:12], ", ".join(n)) for h, n in sorted(by_hash.items())))
+            for src, by_hash in sorted(untracked_seen.items()) if len(by_hash) > 1]
+
+
+def main(installers_dir=INSTALLERS):
+    failures = []
+    files = sorted(f for f in os.listdir(installers_dir)
+                   if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
+    if not files:
+        print("no installers found in %s" % installers_dir, file=sys.stderr)
+        return 2
+    check_sums(installers_dir, files, failures)
+
+    drivers = load_manifest(_DEFAULT_MANIFEST)
+    tracked = tracked_files()
+    untracked_seen = {}     # manifest src -> {sha256: [installer names]}
     for name in files:
         m = NAME.match(name)
         if not m:
             failures.append("unrecognised installer name: %s" % name)
             continue
         driver, fmt = m.group(1) or "libnz", m.group(2)
-        ok, msg = verify(driver, fmt, os.path.join(installers_dir, name))
-        print("%s: %s" % (name, msg.splitlines()[0]))
-        if ok is False:
-            failures.append(msg)
+        if fmt == "pkg" and shutil.which("pkgutil") is None:
+            print("%s: SKIPPED (not FAILED), .pkg needs macOS pkgutil" % name)
+            continue
+        payloads = drivers[driver].payloads.get(fmt) or []
+        work = tempfile.mkdtemp(prefix="smartwire-installers-")
+        try:
+            try:
+                resolve = _EXTRACTORS[fmt](os.path.join(installers_dir, name), work)
+            except (subprocess.CalledProcessError, OSError) as e:
+                failures.append("%s: cannot extract (%s)" % (name, e))
+                continue
+            n_git = n_build = 0
+            for p in payloads:
+                got = resolve(p.dest)
+                if not os.path.isfile(got):
+                    failures.append("%s: MISSING payload %s" % (name, p.dest))
+                    continue
+                h = sha256(got)
+                if p.src in tracked:
+                    n_git += 1
+                    if h != sha256(os.path.join(REPO, p.src)):
+                        failures.append("%s: %s differs from the committed %s" % (name, p.dest, p.src))
+                else:
+                    n_build += 1
+                    untracked_seen.setdefault(p.src, {}).setdefault(h, []).append(name)
+            print("%s: %d payload(s) equal to git, %d build output(s) not in git"
+                  % (name, n_git, n_build))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    failures += build_output_mismatches(untracked_seen)
 
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
