@@ -387,13 +387,15 @@ public sealed class WireProtocol : IDisposable
         byte sec = ReadByte();
         // The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
         // 'N' and strip the TLS the caller demanded. Level 3 means "only
-        // secured session" — accepting 'N' under it silently voided that
-        // guarantee (and any SslVerify with it). Fail closed.
-        if (sec == 'N' && securityLevel >= 3)
+        // secured session". A certificate check (SslVerify ca/full or
+        // SslRootCert) is a demand for TLS too: it runs only after an 'S',
+        // so accepting 'N' would void it silently (#39). Fail closed.
+        if (sec == 'N' && (securityLevel >= 3 || SslVerify != "none"
+                           || !string.IsNullOrEmpty(SslRootCert)))
             throw new SmartWireException(
                 "server (or an on-path attacker) refused TLS ('N') but "
-              + "securityLevel=3 requires a secured session; refusing to "
-              + "continue in cleartext");
+              + "TLS is required (securityLevel=3, SslVerify=ca/full or "
+              + "SslRootCert is set); refusing to continue in cleartext");
         if (sec == 'S')
         {
             Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));
