@@ -35,10 +35,18 @@ public class SspiHelperPathTest {
         check(m != null && m.contains("UNC"), "UNC backslash path refused, got: " + m);
         m = refusal("//evil-host/share/helper.exe");
         check(m != null && m.contains("UNC"), "UNC slash path refused, got: " + m);
+        // mixed separators and device forms (a raw startsWith check missed these)
+        for (String bad : new String[]{"\\/srv\\s\\x.exe", "/\\srv\\s\\x.exe",
+                "\\\\?\\UNC\\srv\\s\\x.exe", "\\\\.\\C:\\x.exe"}) {
+            m = refusal(bad);
+            check(m != null && m.contains("UNC"), "network/device form refused: " + bad + ", got: " + m);
+        }
+        m = refusal("C:x.exe");
+        check(m != null && m.contains("not an absolute"), "drive-relative path refused, got: " + m);
         m = refusal("helper.exe");
-        check(m != null && m.contains("not an absolute path"), "relative path refused, got: " + m);
+        check(m != null && m.contains("not an absolute"), "relative path refused, got: " + m);
         m = refusal("../helper.exe");
-        check(m != null && m.contains("not an absolute path"), "relative ../ path refused, got: " + m);
+        check(m != null && m.contains("not an absolute"), "relative ../ path refused, got: " + m);
 
         Path missing = Path.of(System.getProperty("java.io.tmpdir"), "sw47_missing_" + System.nanoTime());
         m = refusal(missing.toString());
@@ -49,7 +57,7 @@ public class SspiHelperPathTest {
             m = refusal(dir.toString());
             check(m != null && m.contains("no file exists"), "a directory is not a regular file, got: " + m);
             Path f = Files.createFile(dir.resolve("helper.exe"));
-            check(SspiHelperClient.tryLocate(f.toString()).equals(f), "absolute existing regular file accepted");
+            check(SspiHelperClient.tryLocate(f.toString()).equals(f.toRealPath()), "absolute existing regular file accepted");
         } finally {
             Files.walk(dir).sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
         }

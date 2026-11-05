@@ -69,26 +69,58 @@ final class SspiHelperClient implements Closeable {
      * Package-private for the unit test.
      */
     static Path validateExplicitPath(String explicitPath) throws IOException {
-        if (explicitPath.startsWith("\\\\") || explicitPath.startsWith("//")) {
-            throw new IOException("winSsoHelperPath '" + explicitPath
-                + "' is a UNC/network path; only an absolute local path is accepted.");
-        }
+        // (1) Before any filesystem access: after mapping '/' to '\\', two
+        // leading separators mean a UNC path or a device form. Mixed
+        // separators are covered by the mapping.
+        rejectNetworkOrDevice(explicitPath, explicitPath);
         Path p;
         try {
             p = Paths.get(explicitPath);
         } catch (java.nio.file.InvalidPathException e) {
             throw new IOException("winSsoHelperPath '" + explicitPath + "' is not a valid path: " + e.getMessage(), e);
         }
-        if (!p.isAbsolute()) {
-            throw new IOException("winSsoHelperPath '" + explicitPath
-                + "' is not an absolute path; only an absolute local path is accepted.");
+        // (2) Absolute local path. On Windows the root must be exactly a
+        // drive letter, a colon and one backslash (a drive-relative path
+        // such as "C:x.exe" has root "C:").
+        requireLocalAbsolute(p, explicitPath);
+        // (3) Resolve symlinks and junctions, then apply (1) and (2) again.
+        Path real;
+        try {
+            real = p.toRealPath();
+        } catch (java.nio.file.NoSuchFileException e) {
+            throw new IOException("winSsoHelperPath is set to '" + explicitPath
+                + "' but no file exists there — refusing to silently ignore a misconfigured path.", e);
         }
-        return p;
+        rejectNetworkOrDevice(real.toString(), explicitPath);
+        requireLocalAbsolute(real, explicitPath);
+        return real;
+    }
+
+    private static void rejectNetworkOrDevice(String s, String shown) throws IOException {
+        if (s.replace('/', '\\').startsWith("\\\\")) {
+            throw new IOException("winSsoHelperPath '" + shown
+                + "' is a UNC/network or device path; only an absolute local path is accepted.");
+        }
+    }
+
+    private static void requireLocalAbsolute(Path p, String shown) throws IOException {
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows");
+        boolean ok;
+        if (windows) {
+            Path root = p.getRoot();
+            ok = root != null && root.toString().matches("^[A-Za-z]:\\\\$");
+        } else {
+            ok = p.isAbsolute();
+        }
+        if (!ok) {
+            throw new IOException("winSsoHelperPath '" + shown
+                + "' is not an absolute local path; only an absolute local path is accepted.");
+        }
     }
 
     static Path tryLocate(String explicitPath) throws IOException {
         if (explicitPath != null && !explicitPath.isEmpty()) {
-            Path p = validateExplicitPath(explicitPath);
+            Path p = validateExplicitPath(explicitPath);   // (4) then require a regular file
             if (!Files.isRegularFile(p)) {
                 throw new IOException("winSsoHelperPath is set to '" + explicitPath
                     + "' but no file exists there — refusing to silently ignore a misconfigured path.");
