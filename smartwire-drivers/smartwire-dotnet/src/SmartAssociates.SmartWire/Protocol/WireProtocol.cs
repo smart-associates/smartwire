@@ -908,7 +908,120 @@ public sealed class WireProtocol : IDisposable
                     + "appliance (or something impersonating one) names a path outside the allowlist.");
             return null;
         }
+        _extRoot = Path.TrimEndingDirectorySeparator(root);
         return resolved;
+    }
+
+    // ---- #51: open the final component without following a link -----------
+
+    /// <summary>The canonical LocalDataDir of the last containment check.</summary>
+    private string _extRoot = "";
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int SysOpen(string path, int flags, int mode);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int SysStatx(int dirfd, string path, int flags, uint mask, byte[] buf);
+
+    private const int ELOOP = 40;
+    private const ushort S_IFMT = 0xF000, S_IFREG = 0x8000, S_IFIFO = 0x1000;
+
+    /// <summary>Linux open(2) flags. O_NOFOLLOW is 0x20000 on x86/x64 and
+    /// 0x8000 on the asm-generic ABI (arm64); the other flags are shared.</summary>
+    private static int LinuxFlags(bool write)
+    {
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+        int noFollow = arch is System.Runtime.InteropServices.Architecture.X64
+                           or System.Runtime.InteropServices.Architecture.X86 ? 0x20000 : 0x8000;
+        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000;
+        return (write ? O_WRONLY | O_CREAT | O_APPEND : 0) | O_CLOEXEC | noFollow;
+    }
+
+    /// <summary>
+    /// #51: open a contained path (LocalDataDir is set) so that a link at the
+    /// final component is refused, and check the OPENED file: a FIFO passes; a
+    /// regular file must have link count 1, so a hard link to a file outside
+    /// the root is refused. For a load (read) the opened file's real path must
+    /// also stay inside the root. Returns the stream, or the refusal reason.
+    /// </summary>
+    /// <remarks>
+    /// Linux: open(O_NOFOLLOW) closes the check/open race for the final
+    /// component; statx(AT_EMPTY_PATH) on the descriptor gives the type and the
+    /// link count; /proc/self/fd gives the real path. Other platforms: .NET
+    /// has no public no-follow open or link count, so the final component is
+    /// checked for a link (ReparsePoint/LinkTarget) before and after the open.
+    /// That leaves a short race window and no hard-link check there.
+    /// </remarks>
+    private FileStream? OpenContained(string path, bool write, out string? refused)
+    {
+        refused = null;
+        if (!OperatingSystem.IsLinux())
+        {
+            if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
+            var fs = write ? new FileStream(path, FileMode.Append, FileAccess.Write) : File.OpenRead(path);
+            if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            return fs;
+        }
+
+        int fd = SysOpen(path, LinuxFlags(write), Convert.ToInt32("666", 8));
+        if (fd < 0)
+        {
+            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
+            if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
+            if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': errno {errno}");
+        }
+        var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, ownsHandle: true);
+        try
+        {
+            var st = new byte[256];
+            const int AT_EMPTY_PATH = 0x1000;
+            const uint STATX_TYPE = 0x1, STATX_NLINK = 0x4;
+            if (SysStatx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_NLINK, st) != 0)
+                throw new IOException($"cannot stat '{path}': errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+            uint nlink = BitConverter.ToUInt32(st, 16);
+            ushort mode = BitConverter.ToUInt16(st, 28);
+            bool fifo = (mode & S_IFMT) == S_IFIFO, regular = (mode & S_IFMT) == S_IFREG;
+            if (!fifo && !regular)
+                refused = "the opened file is neither a regular file nor a FIFO";
+            else if (regular && nlink != 1)
+                refused = $"the opened file has {nlink} hard links (a hard link may point outside LocalDataDir)";
+            else if (!write)
+            {
+                string real = new FileInfo($"/proc/self/fd/{fd}").LinkTarget ?? "";
+                if (real != _extRoot && !real.StartsWith(_extRoot + "/", StringComparison.Ordinal))
+                    refused = $"the opened file resolves to \"{real}\", outside LocalDataDir \"{_extRoot}\"";
+            }
+            if (refused is not null) { handle.Dispose(); return null; }
+            var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
+            if (write && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
+            return stream;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsLink(string path)
+    {
+        var fi = new FileInfo(path);
+        if (fi.LinkTarget is not null) return true;   // also a dangling link
+        return fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0;
+    }
+
+    /// <summary>Open an unload/log target. Unset LocalDataDir: unchanged. A
+    /// #51 refusal records the reason and returns Stream.Null, so the bytes go
+    /// nowhere and the statement fails at ReadyForQuery.</summary>
+    private Stream OpenExtWrite(string target)
+    {
+        if (LocalDataDir is null) return new FileStream(target, FileMode.Append, FileAccess.Write);
+        var fs = OpenContained(target, write: true, out var why);
+        if (fs is not null) return fs;
+        ExtRefuse($"external-table path refused: \"{target}\": {why} (#51 LocalDataDir check)");
+        return Stream.Null;
     }
 
     /// <summary>'u' — unload init: preamble (ignored), reserved, path. Open
@@ -928,7 +1041,7 @@ public sealed class WireProtocol : IDisposable
         string? target = CheckedExtTabPath(path);
         Stream f = target is null
             ? Stream.Null
-            : new FileStream(target, FileMode.Append, FileAccess.Write);
+            : OpenExtWrite(target);
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
@@ -1014,7 +1127,17 @@ public sealed class WireProtocol : IDisposable
         // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
         // then ends the session, so ExtLoadFailed closes the connection.
         FileStream file;
-        try { file = File.OpenRead(loadFrom); }
+        try
+        {
+            if (LocalDataDir is null) file = File.OpenRead(loadFrom);
+            else
+            {
+                // #51: a link or an escaping real path is answered with
+                // EXTAB_SOCK_ERROR, never DONE, like an unreadable file.
+                file = OpenContained(loadFrom, write: false, out var why)
+                    ?? throw new IOException($"refused by the LocalDataDir check (#51): {why}");
+            }
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             ExtLoadFailed(path, e);
@@ -1110,7 +1233,7 @@ public sealed class WireProtocol : IDisposable
         string? logTo = CheckedExtTabPath(path);
         using Stream f = logTo is null
             ? Stream.Null
-            : new FileStream(logTo, FileMode.Append, FileAccess.Write);
+            : OpenExtWrite(logTo);
         while (true)
         {
             int n = ReadI32();
