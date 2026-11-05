@@ -1,0 +1,108 @@
+package smartwire
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// errExtTabRefused marks a local_data_dir refusal that the open helpers found
+// on the opened file (#51). The callers send it through the existing refusal
+// path, not the open-error path.
+var errExtTabRefused = errors.New("external-table path refused")
+
+// extTabRoot returns the canonical localdatadir, or "" when it is unset or
+// cannot be resolved.
+func (cn *conn) extTabRoot() string {
+	cfg := cn.opts["localdatadir"]
+	if cfg == "" {
+		return ""
+	}
+	root, err := filepath.EvalSymlinks(cfg)
+	if err != nil {
+		return ""
+	}
+	root, _ = filepath.Abs(root)
+	return root
+}
+
+// openExtTab opens a path that checkedExtTabPath accepted (#51).
+//
+// With localdatadir unset, it is a plain open, as before. With localdatadir
+// set, it opens the final component without following a symlink, then checks
+// the OPENED file: a FIFO is allowed, a regular file must have one link, and
+// any other type is refused. For a load (forWrite false) it also checks that
+// the resolved path stays inside the root. A refusal returns an error that
+// wraps errExtTabRefused; other open errors are returned as they are.
+func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
+	flag := os.O_RDONLY
+	if forWrite {
+		flag = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	}
+	if cn.opts["localdatadir"] == "" || path == os.DevNull {
+		return os.OpenFile(path, flag, 0644)
+	}
+	refuse := func(why string) error {
+		return fmt.Errorf("%w: the server asked for %q, %s (local_data_dir, #51)", errExtTabRefused, path, why)
+	}
+	f, err := openNoFollow(path, flag, 0644)
+	if err != nil {
+		if isSymlinkOpenError(err) {
+			return nil, refuse("whose final component is a symbolic link")
+		}
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, refuse(fmt.Sprintf("which cannot be checked after the open: %v", err))
+	}
+	switch mode := info.Mode(); {
+	case mode&os.ModeNamedPipe != 0:
+		// A FIFO is allowed: a reader or a writer process on the other end.
+	case mode.IsRegular():
+		n, ok := linkCount(f, info)
+		if !ok {
+			f.Close()
+			return nil, refuse("whose link count cannot be read")
+		}
+		if n != 1 {
+			f.Close()
+			return nil, refuse(fmt.Sprintf("which is a regular file with %d links", n))
+		}
+	default:
+		f.Close()
+		return nil, refuse(fmt.Sprintf("which is not a regular file or a FIFO (mode %v)", mode))
+	}
+	if !forWrite {
+		root := cn.extTabRoot()
+		real, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			real, err = filepath.Abs(real)
+		}
+		if root == "" || err != nil || (real != root && !strings.HasPrefix(real, root+string(filepath.Separator))) {
+			f.Close()
+			return nil, refuse(fmt.Sprintf("which resolves to %q, outside the configured localdatadir", real))
+		}
+		// The name must still point to the file that was opened.
+		if li, err := os.Lstat(path); err != nil || !os.SameFile(li, info) {
+			f.Close()
+			return nil, refuse("which changed during the open")
+		}
+	}
+	return f, nil
+}
+
+// openExtTabSink opens an unload or log target. A #51 refusal is recorded with
+// extRefuse and the null device is opened instead, so the protocol continues
+// and the statement fails at ReadyForQuery, as the containment refusal does.
+func (cn *conn) openExtTabSink(path string) (*os.File, error) {
+	f, err := cn.openExtTab(path, true)
+	if errors.Is(err, errExtTabRefused) {
+		cn.extRefuse(err.Error())
+		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
+	}
+	return f, err
+}

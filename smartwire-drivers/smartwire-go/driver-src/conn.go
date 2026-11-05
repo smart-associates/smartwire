@@ -1155,7 +1155,8 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if unloadTarget == "" {
 				unloadTarget = os.DevNull
 			}
-			fh, err = os.OpenFile(unloadTarget, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+			// #51: no-follow, link count 1.
+			fh, err = cn.openExtTabSink(unloadTarget)
 			if err != nil { // file open failed
 				// Report error to the client
 				elog.Fatalf(chopPath(funName()), err.Error())
@@ -1292,12 +1293,17 @@ func (cn *conn) xferTable() error {
 	loadFrom := cn.checkedExtTabPath(filename.string())
 	if loadFrom == "" {
 		// The version exchange has happened and the server is waiting for data
-		// blocks, so send an immediate DONE rather than abandoning the
-		// conversation; an early return would desync the connection.
-		_, err := cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
-		return err
+		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
+		// reports an empty, successful load (#51). The server then ends the
+		// session, as for an open failure.
+		cn.sendExtabError(cn.extRefused, filename.string())
+		cn.bad = true
+		return elog.Fatalf(chopPath(funName()), "external table load refused: %s", cn.extRefused)
 	}
-	filehandle, err := os.Open(loadFrom)
+	filehandle, err := cn.openExtTab(loadFrom, false) // #51: no-follow, link count 1, inside root
+	if errors.Is(err, errExtTabRefused) {
+		cn.extRefuse(err.Error())
+	}
 	if err != nil { // file open failed
 		// The server waits for an answer: ERROR, then the message and the
 		// object, each with an int16 length, the same frame as the server's
@@ -1371,7 +1377,7 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		if logTarget == "" {
 			logTarget = os.DevNull
 		}
-		fh, err = os.OpenFile(logTarget, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
 	}
 
 	if err != nil { // file open failed
