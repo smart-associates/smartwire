@@ -682,7 +682,6 @@ class Handshake():
         if areq == AUTH_REQ_MD5:
             self.log.info("Password type is MD5")
             salt = _read(2)
-            self.log.debug("Salt =%s", salt)
             if password is None:
                 raise core.InterfaceError(
                     "server requesting MD5 password authentication, "
@@ -690,7 +689,6 @@ class Handshake():
             md5encoded = md5(salt+password)
             md5pwd = base64.standard_b64encode(md5encoded.digest())
             pwd = md5pwd.rstrip(b"=")
-            self.log.debug("md5 encrypted password is =%s", pwd)
 
             # Int32 - Message length including self.
             # String - The password.  Password may be encrypted.
@@ -701,7 +699,6 @@ class Handshake():
         if areq == AUTH_REQ_SHA256:
             self.log.info("Password type is SSH")
             salt = _read(2)
-            self.log.debug("Salt =%s", salt)
             if password is None:
                 raise core.InterfaceError("server requesting MD5 password "
                                      "authentication, but no password "
@@ -709,7 +706,6 @@ class Handshake():
             sha256encoded = sha256(salt+password)
             sha256pwd = base64.standard_b64encode(sha256encoded.digest())
             pwd = sha256pwd.rstrip(b"=")
-            self.log.debug("sha256 encrypted password is =%s", pwd)
 
             # Int32 - Message length including
             # String - The password.  Password may be encrypted.

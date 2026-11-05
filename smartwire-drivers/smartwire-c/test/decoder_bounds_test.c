@@ -150,6 +150,17 @@ int main(void)
     { unsigned char d[] = {0x80, 0, 0, 0, 50, 'x'}; frame('D', d, sizeof d); }
     expect_fail("D_value_past_body", "row value length 50 out of range");
 
+    /* #56: a field size above 64 KiB (it drives the CHAR padding) is refused */
+    begin();
+    frame_X1(0, 4, T_VARFIXEDCHAR, 65537, 4, 0, 1);
+    expect_fail("X_field_size_65537", "malformed dbos descriptor");
+    begin();
+    frame_X1(0, 4, T_VARFIXEDCHAR, 0x7fffffff, 4, 0, 1);
+    expect_fail("X_field_size_int_max", "malformed dbos descriptor");
+    begin();
+    frame_X1(0, 4, T_NCHAR, -1, 4, 0, 1);
+    expect_fail("X_field_size_negative", "malformed dbos descriptor");
+
     /* control: X(VARCHAR fixed at 4) + T(1) + Y("hi") + Z */
     begin();
     frame_X1(0, 4, T_VARCHAR, 10, 4, 0, 1);

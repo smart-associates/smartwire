@@ -438,7 +438,24 @@ sw_query_params <- function(con, sql, params) {
 # shares the prefix ("/allowedevil" vs "/allowed"). The path often does not exist
 # yet (an unload creates it), so the PARENT is resolved and the file name
 # re-attached.
+# (#62) base R file() treats a URL ("http://", "ftp://", "file://"), "stdin",
+# "clipboard" and "" as special descriptions, not as file names. A server-named
+# path must only ever be a local file, so these names are refused before any
+# open, also when local_data_dir is unset.
+.ext_special_name <- function(candidate) {
+  !is.character(candidate) || length(candidate) != 1L || is.na(candidate) ||
+    !nzchar(candidate) ||
+    grepl("^[A-Za-z][A-Za-z0-9+.-]*://", candidate) ||
+    tolower(candidate) %in% c("stdin", "clipboard") ||
+    grepl("^clipboard-", tolower(candidate))
+}
+
 .checked_ext_path <- function(con, candidate) {
+  if (.ext_special_name(candidate))
+    return(.ext_refuse(con, sprintf(paste0(
+      "external-table path refused: the server asked for '%s', which R file() ",
+      "would open as a URL or a special connection, not as a local file"),
+      if (is.character(candidate)) candidate[1] else "")))
   if (is.null(con$local_data_dir)) return(candidate)
   root <- suppressWarnings(normalizePath(con$local_data_dir, mustWork = FALSE))
   if (!dir.exists(root))
@@ -486,6 +503,10 @@ sw_query_params <- function(con, sql, params) {
 }
 
 .open_ext_file <- function(con, path, mode, check_root = FALSE) {
+  # (#62) Second line of defence: never hand file() a URL or special name.
+  if (.ext_special_name(path))
+    stop("external-table path refused: '", path,
+         "' is a URL or a special connection name, not a local file", call. = FALSE)
   if (is.null(con$local_data_dir)) return(file(path, mode))
   refuse <- function(why) stop("external-table path refused: '", path, "' ", why,
                                "; local_data_dir forbids it", call. = FALSE)
@@ -729,6 +750,9 @@ sw_query_params <- function(con, sql, params) {
   for (i in seq_len(num)) {
     f <- vapply(0:8, function(k) .le32be(body, pos + k * 4L), numeric(1))
     pos <- pos + 36L
+    # A Netezza row holds at most 64 KiB; the size drives CHAR padding (#56).
+    if (f[2] < 0 || f[2] > 65536)
+      stop(sprintf("malformed row descriptor: field size %.0f out of range", f[2]))
     d$type[i] <- f[1]; d$size[i] <- f[2]; d$offset[i] <- f[4]
     d$phys[i] <- f[5]; d$fixed[i] <- f[8] != 0
   }
@@ -796,7 +820,7 @@ sw_query_params <- function(con, sql, params) {
         s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
         if (t == .SW$T_NCHAR) {                      # pad in CHARS (size=bytes, 4/char)
           want <- flen %/% 4L
-          while (nchar(s) < want) s <- paste0(s, " ")
+          if (nchar(s) < want) s <- paste0(s, strrep(" ", want - nchar(s)))
         }
         s
       } else if (t %in% c(.SW$T_BINARY, .SW$T_VARBINARY, .SW$T_GEOMETRY)) {

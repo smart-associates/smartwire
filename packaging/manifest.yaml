@@ -9,7 +9,7 @@
 drivers:
 
   libnz:
-    version: "0.2.1"
+    version: "0.2.2"
     package: "smartwire"
     display_name: "SmartWire C Library"
     summary: "Smart Associates C client library for IBM® Netezza® (NPS)"
@@ -52,7 +52,7 @@ drivers:
       # produce .dylib), not on this Linux build host — not a defect.
 
   php:
-    version: "0.2.1"
+    version: "0.2.2"
     package: "smartwire-php"
     display_name: "SmartWire for PHP"
     summary: "Smart Associates PHP FFI driver for IBM® Netezza® (requires libnz)"
@@ -84,7 +84,7 @@ drivers:
         - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
 
   jdbc:
-    version: "0.2.1"
+    version: "0.2.2"
     package: "smartwire-jdbc"
     display_name: "SmartWire JDBC Driver"
     summary: "Smart Associates pure-Java Type-4 JDBC driver for IBM® Netezza®"
@@ -120,7 +120,7 @@ drivers:
       - {name: "CLASSPATH", value: "$INSTALLDIR\\java\\smartwirejdbc.jar", action: "set", part: "last"}
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
   dotnet:
-    version: "0.2.1"
+    version: "0.2.2"
     package: "smartwire-dotnet"
     display_name: "SmartWire for .NET"
     summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
@@ -144,7 +144,7 @@ drivers:
     windows_env:
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
   rust:
-    version: "0.2.1"
+    version: "0.2.2"
     package: "smartwire-rust"
     display_name: "SmartWire Rust Library"
     summary: "Smart Associates Rust driver for IBM® Netezza® (FFI shared library)"

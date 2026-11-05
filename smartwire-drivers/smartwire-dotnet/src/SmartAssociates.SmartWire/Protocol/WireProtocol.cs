@@ -452,6 +452,13 @@ public sealed class WireProtocol : IDisposable
         if (t == 'E') throw new SmartWireException($"auth: authentication failed: {ReadErrorBody()} (frame 'E')");
         if (t != 'R') throw new SmartWireException($"auth: expected 'R' got 0x{t:x2}");
         int code = ReadI32();
+        // With Kerberos requested, a password code is a downgrade: refuse it
+        // before the password or its salted hash is written (#54).
+        if ((code == AUTH_REQ_PASSWORD || code == AUTH_REQ_MD5 || code == AUTH_REQ_SHA256)
+            && (_krb5Opts.HasExplicitCredential || RequireKerberos))
+            throw new SmartWireException(
+                $"server requested password authentication (code {code}) although Kerberos was "
+              + "requested; refusing to send the password");
         switch (code)
         {
             case AUTH_REQ_OK:

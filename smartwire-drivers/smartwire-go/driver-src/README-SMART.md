@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.9`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.10`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -269,6 +269,10 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #39: with `sslmode=verify-ca`, `sslmode=verify-full` or `sslrootcert` set, a cleartext 'N' reply to the TLS request is fatal.
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
+
+## smart.10 (November 2026) — #56
+
+- A DBOS field size outside 0..65536 is a protocol error, and the CHAR/NCHAR padding is one `strings.Repeat` call (it was a quadratic loop).
 
 ## smart.9 (November 2026) — #49, #51, #52
 

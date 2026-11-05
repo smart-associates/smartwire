@@ -358,6 +358,13 @@ function connect(; host::String, database::String, user::String,
             "('N') but security_level 3 requires a secured session; " *
             "refusing to continue in cleartext"))
     end
+    # Certificate verification requested is also a TLS requirement (#63).
+    if sec == UInt8('N') && (lowercase(strip(ssl_verify)) != "none" || ssl_root_cert !== nothing)
+        throw(SmartWireError("server (or an on-path attacker) refused TLS " *
+            "('N') but certificate verification was requested (ssl_verify=" *
+            "\"$ssl_verify\"" * (ssl_root_cert === nothing ? "" : ", ssl_root_cert set") *
+            "); refusing to continue in cleartext"))
+    end
     if sec == UInt8('S')
         send_msg(c, vcat(pack_i16(HSV2_SSL_CONNECT), pack_i32(0)))
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
@@ -1098,7 +1105,10 @@ function dbos_parse(body::Vector{UInt8})
     pos = 36
     for _ in 1:num
         push!(ftype, be32(body, pos))
-        push!(fsize, be32(body, pos + 4))
+        fs = be32(body, pos + 4)
+        # A Netezza row holds at most 64 KiB; the size drives CHAR padding (#56).
+        0 <= fs <= 65536 || error("malformed row descriptor: field size $fs out of range")
+        push!(fsize, fs)
         push!(foffset, be32(body, pos + 12))
         push!(fphys, be32(body, pos + 16))
         push!(ffixed, be32(body, pos + 28) != 0)

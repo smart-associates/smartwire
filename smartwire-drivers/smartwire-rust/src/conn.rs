@@ -310,6 +310,19 @@ impl Write for ClosedStream {
 /// Fixed text of the EXTAB error frame for a refused load (never a reason).
 const EXT_REFUSED_MSG: &str = "external table path refused by client policy";
 
+// (#65) Bounds on server-supplied sizes. A violation is a protocol error: the
+// call returns Err and the connection is closed, never a panic.
+const MAX_MSG_LEN: usize = 64 << 20;          // one message body or block
+const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
+const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
+const MALFORMED: &str = "malformed server message: ";
+fn malformed(what: impl std::fmt::Display) -> Error { Error(format!("{MALFORMED}{what}")) }
+/// Bounds-checked sub-slice b[o..o+n].
+fn sl(b: &[u8], o: usize, n: usize) -> Result<&[u8]> {
+    o.checked_add(n).and_then(|e| b.get(o..e))
+        .ok_or_else(|| malformed(format!("{n} bytes at offset {o} exceed a {}-byte record", b.len())))
+}
+
 impl Connection {
     // ---- external-table path containment (GH #5) --------------------------
 
@@ -414,6 +427,7 @@ impl Connection {
         Ok(b[0])
     }
     fn read_n(&mut self, n: usize) -> Result<Vec<u8>> {
+        if n > MAX_MSG_LEN { return Err(malformed(format!("length {n} exceeds {MAX_MSG_LEN}"))); }
         let mut buf = vec![0u8; n];
         self.s.read_exact(&mut buf)?;
         Ok(buf)
@@ -826,6 +840,13 @@ impl Connection {
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
         let result = self.query_inner(sql);
+        // (#65) After a malformed message the stream position is unknown.
+        if matches!(&result, Err(e) if e.0.starts_with(MALFORMED)) {
+            self.closed = true;
+            self.s = Box::new(ClosedStream);
+            self.ext_load_error = None;
+            return result;
+        }
         // (#29) The load could not read its client file. The server ends the
         // session after our ERROR frame, so the result of the statement is
         // its "rolled back" error or the closed socket; the file error is the
@@ -872,12 +893,14 @@ impl Connection {
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
                     let mut p = Cursor::new(&body);
-                    let n = p.i16() as usize;
-                    let mut cols = Vec::with_capacity(n);
+                    let n = p.i16()?;
+                    if n < 0 { return Err(malformed(format!("negative column count {n}"))); }
+                    let n = n as usize;
+                    let mut cols = Vec::with_capacity(n.min(body.len()));
                     for _ in 0..n {
-                        let name = p.cstr();
-                        let oid = p.i32();
-                        p.i16(); p.i32(); p.u8(); // typlen, atttypmod, format
+                        let name = p.cstr()?;
+                        let oid = p.i32()?;
+                        p.i16()?; p.i32()?; p.u8()?; // typlen, atttypmod, format
                         cols.push(Column { name, oid });
                     }
                     rows = Some(Rows { columns: cols, rows: Vec::new() });
@@ -888,13 +911,15 @@ impl Connection {
                     let n = rs.columns.len();
                     let bm_bytes = (n + 7) / 8;
                     let mut p = Cursor::new(&body);
-                    let bm = p.take(bm_bytes);
+                    let bm = p.take(bm_bytes)?;
                     let mut row = Vec::with_capacity(n);
                     for i in 0..n {
                         let present = (bm[i / 8] >> (7 - (i % 8))) & 1 != 0;
                         if !present { row.push(None); continue; }
-                        let incl_len = p.i32() as usize; // includes its own 4 bytes
-                        let v = p.take(incl_len - 4);
+                        let incl_len = p.i32()?; // includes its own 4 bytes
+                        let vlen = (incl_len as i64).checked_sub(4).filter(|v| *v >= 0)
+                            .ok_or_else(|| malformed(format!("'D' value length {incl_len} below 4")))?;
+                        let v = p.take(vlen as usize)?;
                         // On our UTF-8 session every 'D'-format text value is UTF-8.
                         row.push(Some(latin9::utf8(v)));
                     }
@@ -902,7 +927,7 @@ impl Connection {
                 }
                 b'X' => { // dbos tuple descriptor (real-table scans)
                     let body = self.read_body()?;
-                    self.dbos = Some(DbosDesc::parse(&body));
+                    self.dbos = Some(DbosDesc::parse(&body)?);
                 }
                 b'Y' => { // dbos data tuple
                     let body = self.read_body()?;
@@ -946,7 +971,7 @@ impl Connection {
     /// Read a length-framed message body ([int32 len][body]).
     fn read_body(&mut self) -> Result<Vec<u8>> {
         let len = self.read_i32()?;
-        if len < 0 { return Err(Error(format!("negative message length {len}"))); }
+        if len < 0 { return Err(malformed(format!("negative message length {len}"))); }
         self.read_n(len as usize)
     }
 
@@ -1085,8 +1110,14 @@ impl Connection {
         self.s.write_all(&1i32.to_be_bytes())?; // client version = 1
         self.s.flush()?;
         self.read_n(4)?; // format (unused)
-        let block_size = self.read_i32()? as usize;
+        let block_size = self.read_i32()?;
         let path = String::from_utf8_lossy(&name).into_owned();
+        // (#65) The block size comes from the wire: bound it before the allocation.
+        if block_size < 1 || block_size > MAX_EXT_BLOCK {
+            let why = format!("load: bad block size {block_size}");
+            return self.ext_load_failed(why.clone(), &why, &path);
+        }
+        let block_size = block_size as usize;
         let load_from = match self.checked_ext_path(&path) {
             Some(p) => p,
             None => {
@@ -1196,26 +1227,21 @@ impl Connection {
 struct Cursor<'a> { b: &'a [u8], p: usize }
 impl<'a> Cursor<'a> {
     fn new(b: &'a [u8]) -> Self { Cursor { b, p: 0 } }
-    fn u8(&mut self) -> u8 { let v = self.b[self.p]; self.p += 1; v }
-    fn i16(&mut self) -> i16 {
-        let v = i16::from_be_bytes(self.b[self.p..self.p + 2].try_into().unwrap());
-        self.p += 2; v
-    }
-    fn i32(&mut self) -> i32 {
-        let v = i32::from_be_bytes(self.b[self.p..self.p + 4].try_into().unwrap());
-        self.p += 4; v
-    }
-    fn cstr(&mut self) -> String {
-        let start = self.p;
-        while self.b[self.p] != 0 { self.p += 1; }
-        let s = String::from_utf8_lossy(&self.b[start..self.p]).into_owned();
-        self.p += 1;
-        s
-    }
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        let s = &self.b[self.p..self.p + n];
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let s = sl(self.b, self.p, n)?;
         self.p += n;
-        s
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8> { Ok(self.take(1)?[0]) }
+    fn i16(&mut self) -> Result<i16> { Ok(i16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
+    fn i32(&mut self) -> Result<i32> { Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    fn cstr(&mut self) -> Result<String> {
+        let rest = self.b.get(self.p..).unwrap_or(&[]);
+        let n = rest.iter().position(|&c| c == 0)
+            .ok_or_else(|| malformed("string without a NUL terminator"))?;
+        let s = String::from_utf8_lossy(&rest[..n]).into_owned();
+        self.p += n + 1;
+        Ok(s)
     }
 }
 
@@ -1241,15 +1267,22 @@ struct DbosDesc {
 }
 
 impl DbosDesc {
-    fn parse(body: &[u8]) -> DbosDesc {
+    fn parse(body: &[u8]) -> Result<DbosDesc> {
         let mut p = Cursor::new(body);
-        p.i32(); // version
-        let nulls_allowed = p.i32();
-        p.i32(); p.i32(); // sizeWord, sizeWordSize
-        p.i32(); p.i32(); // numFixedFields, numVaryingFields
-        let fixed_fields_size = p.i32() as usize;
-        p.i32(); // maxRecordSize
-        let num_fields = p.i32() as usize;
+        p.i32()?; // version
+        let nulls_allowed = p.i32()?;
+        p.i32()?; p.i32()?; // sizeWord, sizeWordSize
+        p.i32()?; p.i32()?; // numFixedFields, numVaryingFields
+        let fixed_fields_size = p.i32()?;
+        p.i32()?; // maxRecordSize
+        let num_fields = p.i32()?;
+        // (#65) Each field takes 36 bytes after the 36-byte header.
+        if fixed_fields_size < 0 || num_fields < 0
+            || (num_fields as usize).saturating_mul(36) > body.len().saturating_sub(36) {
+            return Err(malformed(format!(
+                "dbos descriptor: {num_fields} fields, fixed size {fixed_fields_size}, in {} bytes", body.len())));
+        }
+        let (fixed_fields_size, num_fields) = (fixed_fields_size as usize, num_fields as usize);
         let mut d = DbosDesc {
             nulls_allowed, fixed_fields_size, num_fields,
             ftype: Vec::with_capacity(num_fields),
@@ -1259,92 +1292,102 @@ impl DbosDesc {
             fixed: Vec::with_capacity(num_fields),
         };
         for _ in 0..num_fields {
-            d.ftype.push(p.i32());
-            d.size.push(p.i32());
-            p.i32(); // trueSize
-            d.offset.push(p.i32() as usize);
-            d.phys.push(p.i32() as usize);
-            p.i32(); // logField
-            p.i32(); // nullAllowed (record-level flag governs)
-            d.fixed.push(p.i32() != 0);
-            p.i32(); // springField
+            d.ftype.push(p.i32()?);
+            let size = p.i32()?;
+            p.i32()?; // trueSize
+            let offset = p.i32()?;
+            let phys = p.i32()?;
+            if !(0..=MAX_DBOS_FIELD_SIZE).contains(&size) || offset < 0 || phys < 0 {
+                return Err(malformed(format!(
+                    "dbos field: size {size}, offset {offset}, physical index {phys}")));
+            }
+            d.size.push(size);
+            d.offset.push(offset as usize);
+            d.phys.push(phys as usize);
+            p.i32()?; // logField
+            p.i32()?; // nullAllowed (record-level flag governs)
+            d.fixed.push(p.i32()? != 0);
+            p.i32()?; // springField
         }
         // trailing DateStyle/EuroDates/DBcharset/EnableTime24 — we render
         // dates ourselves, skip whatever remains.
-        d
+        Ok(d)
     }
 
     /// Byte offset of field i inside the record: fixed fields directly by
     /// offset; varying fields by walking the length-prefixed chain (for them
     /// `offset` holds the varying INDEX, not bytes).
-    fn field_pos(&self, rec: &[u8], i: usize) -> usize {
-        if self.fixed[i] { return self.offset[i]; }
+    fn field_pos(&self, rec: &[u8], i: usize) -> Result<usize> {
+        if self.fixed[i] { return Ok(self.offset[i]); }
         let mut p = self.fixed_fields_size;
         for _ in 0..self.offset[i] {
-            let len = le_u16(rec, p) as usize;
+            // (#65) A length below 2 never advances; le_u16 refuses a read past the record.
+            let len = le_u16(rec, p)? as usize;
+            if len < 2 { return Err(malformed(format!("dbos varying length {len} below 2"))); }
             p += if len % 2 == 0 { len } else { len + 1 }; // records pad to even
         }
-        p
+        Ok(p)
     }
 
     fn decode_tuple(&self, body: &[u8], cols: usize) -> Result<Vec<Option<String>>> {
         let mut p = Cursor::new(body);
-        let rec_len = p.i32() as usize;
-        let rec = p.take(rec_len);
+        let rec_len = p.i32()?;
+        if rec_len < 0 { return Err(malformed(format!("negative dbos record length {rec_len}"))); }
+        let rec = p.take(rec_len as usize)?;
         let mut row = Vec::with_capacity(cols);
         for i in 0..cols.min(self.num_fields) {
             let ph = self.phys[i];
-            let is_null = self.nulls_allowed != 0 && (rec[2 + ph / 8] >> (ph % 8)) & 1 != 0;
+            let is_null = self.nulls_allowed != 0 && (sl(rec, 2 + ph / 8, 1)?[0] >> (ph % 8)) & 1 != 0;
             if is_null { row.push(None); continue; }
-            let pos = self.field_pos(rec, i);
+            let pos = self.field_pos(rec, i)?;
             let flen = self.size[i] as usize;
             let v = match self.ftype[i] {
-                NZ_INT1 => (rec[pos] as i8).to_string(),
-                NZ_INT2 => (le_u16(rec, pos) as i16).to_string(),
-                NZ_INT => le_i32(rec, pos).to_string(),
-                NZ_INT8 => le_i64(rec, pos).to_string(),
-                NZ_DOUBLE => trim_float(&f64::from_bits(le_i64(rec, pos) as u64).to_string()),
-                NZ_FLOAT => trim_float(&f32::from_bits(le_i32(rec, pos) as u32).to_string()),
-                NZ_BOOL => (if rec[pos] != 0 { "true" } else { "false" }).to_string(),
-                NZ_CHAR => latin9::decode(&rec[pos..pos + flen]), // fixed-width, LATIN9
+                NZ_INT1 => (sl(rec, pos, 1)?[0] as i8).to_string(),
+                NZ_INT2 => (le_u16(rec, pos)? as i16).to_string(),
+                NZ_INT => le_i32(rec, pos)?.to_string(),
+                NZ_INT8 => le_i64(rec, pos)?.to_string(),
+                NZ_DOUBLE => trim_float(&f64::from_bits(le_i64(rec, pos)? as u64).to_string()),
+                NZ_FLOAT => trim_float(&f32::from_bits(le_i32(rec, pos)? as u32).to_string()),
+                NZ_BOOL => (if sl(rec, pos, 1)?[0] != 0 { "true" } else { "false" }).to_string(),
+                NZ_CHAR => latin9::decode(sl(rec, pos, flen)?), // fixed-width, LATIN9
                 NZ_VARCHAR | NZ_VARFIXEDCHAR => {
-                    let n = le_u16(rec, pos) as usize - 2; // length includes itself
-                    let mut s = latin9::decode(&rec[pos + 2..pos + 2 + n]);
+                    let n = vlen(le_u16(rec, pos)?)?; // length includes itself
+                    let mut s = latin9::decode(sl(rec, pos + 2, n)?);
                     if self.ftype[i] == NZ_VARFIXEDCHAR {
-                        while s.chars().count() < flen { s.push(' '); } // CHAR stored varying: pad
+                        let c = s.chars().count(); if c < flen { s.push_str(&" ".repeat(flen - c)); } // CHAR stored varying: pad
                     }
                     s
                 }
                 NZ_NCHAR | NZ_NVARCHAR | NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
-                    let n = le_u16(rec, pos) as usize - 2;
-                    let mut s = latin9::utf8(&rec[pos + 2..pos + 2 + n]);
+                    let n = vlen(le_u16(rec, pos)?)?;
+                    let mut s = latin9::utf8(sl(rec, pos + 2, n)?);
                     if self.ftype[i] == NZ_NCHAR {
                         // NCHAR pads to declared width in CHARS (size is bytes, 4/char max)
-                        while s.chars().count() < flen / 4 { s.push(' '); }
+                        let c = s.chars().count(); if c < flen / 4 { s.push_str(&" ".repeat(flen / 4 - c)); }
                     }
                     s
                 }
                 NZ_BINARY | NZ_VARBINARY | NZ_GEOMETRY => {
                     // raw bytes, preserved 1:1 via the LATIN1 identity mapping
-                    let n = le_u16(rec, pos) as usize - 2;
-                    rec[pos + 2..pos + 2 + n].iter().map(|&b| b as char).collect()
+                    let n = vlen(le_u16(rec, pos)?)?;
+                    sl(rec, pos + 2, n)?.iter().map(|&b| b as char).collect()
                 }
                 NZ_DATE => { // int32 days since 2000-01-01 → civil date
-                    let jd = le_i32(rec, pos) as i64 + date2j(2000, 1, 1);
+                    let jd = le_i32(rec, pos)? as i64 + date2j(2000, 1, 1);
                     let (y, m, d) = j2date(jd);
                     format!("{y:04}-{m:02}-{d:02}")
                 }
-                NZ_TIME => fmt_time(le_i64(rec, pos)), // µs since midnight
+                NZ_TIME => fmt_time(le_i64(rec, pos)?), // µs since midnight
                 NZ_TIMESTAMP => { // int64 µs since 2000-01-01 00:00
-                    let us = le_i64(rec, pos);
+                    let us = le_i64(rec, pos)?;
                     let (mut days, mut rem) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
                     if rem < 0 { rem += 86_400_000_000; days -= 1; }
                     let (y, m, d) = j2date(days + date2j(2000, 1, 1));
                     format!("{y:04}-{m:02}-{d:02} {}", fmt_time(rem))
                 }
                 NZ_INTERVAL => { // int64 µs + int32 months
-                    let us = le_i64(rec, pos);
-                    let months = le_i32(rec, pos + 8);
+                    let us = le_i64(rec, pos)?;
+                    let months = le_i32(rec, pos + 8)?;
                     let mut s = String::new();
                     if months != 0 {
                         s.push_str(&format!("{} years {} mons ", months / 12, months % 12));
@@ -1356,8 +1399,8 @@ impl DbosDesc {
                     s
                 }
                 NZ_TIMETZ => { // int64 µs + int32 zone seconds (west positive)
-                    let us = le_i64(rec, pos);
-                    let zone = le_i32(rec, pos + 8);
+                    let us = le_i64(rec, pos)?;
+                    let zone = le_i32(rec, pos + 8)?;
                     let (zh, zm) = (zone.abs() / 3600, (zone.abs() % 3600) / 60);
                     let sign = if zone <= 0 { '+' } else { '-' };
                     if zm != 0 { format!("{}{sign}{zh:02}:{zm:02}", fmt_time(us)) }
@@ -1372,7 +1415,7 @@ impl DbosDesc {
                     // assemble into i128 (max 4 words = 128 bits exactly)
                     let mut acc: i128 = 0;
                     for w in 0..words {
-                        let word = le_i32(rec, pos + w * 4) as u32;
+                        let word = le_i32(rec, pos + w * 4)? as u32;
                         if w == 0 {
                             acc = (word as i32) as i128; // sign-extend the MSW
                         } else {
@@ -1382,8 +1425,8 @@ impl DbosDesc {
                     format_decimal(acc, scale)
                 }
                 NZ_UNKNOWN | _ => { // untyped literal / unhandled: varying-text decode
-                    let n = (le_u16(rec, pos) as usize).saturating_sub(2);
-                    latin9::utf8(&rec[pos + 2..pos + 2 + n])
+                    let n = (le_u16(rec, pos)? as usize).saturating_sub(2);
+                    latin9::utf8(sl(rec, pos + 2, n)?)
                 }
             };
             row.push(Some(v));
@@ -1393,9 +1436,13 @@ impl DbosDesc {
 }
 
 // little-endian primitive reads from a tuple record
-fn le_u16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) }
-fn le_i32(b: &[u8], o: usize) -> i32 { i32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
-fn le_i64(b: &[u8], o: usize) -> i64 { i64::from_le_bytes(b[o..o + 8].try_into().unwrap()) }
+fn le_u16(b: &[u8], o: usize) -> Result<u16> { Ok(u16::from_le_bytes(sl(b, o, 2)?.try_into().unwrap())) }
+fn le_i32(b: &[u8], o: usize) -> Result<i32> { Ok(i32::from_le_bytes(sl(b, o, 4)?.try_into().unwrap())) }
+fn le_i64(b: &[u8], o: usize) -> Result<i64> { Ok(i64::from_le_bytes(sl(b, o, 8)?.try_into().unwrap())) }
+/// Payload length of a varying field whose u16 length includes its own 2 bytes.
+fn vlen(len: u16) -> Result<usize> {
+    (len as usize).checked_sub(2).ok_or_else(|| malformed(format!("dbos varying length {len} below 2")))
+}
 
 /// Drop a trailing ".0" so whole floats render like the PG text format.
 fn trim_float(s: &str) -> String {
@@ -1963,6 +2010,128 @@ mod tests {
         assert_eq!(&f[8 + ml..8 + ml + ol], fname.as_bytes());
         assert_eq!(f.len(), 8 + ml + ol, "nothing else written");
     }
+
+    // ---- (#65) malformed server frames return Err, never panic --------------
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = vec![tag, 0, 0, 0, 0];
+        f.extend_from_slice(&(body.len() as i32).to_be_bytes());
+        f.extend_from_slice(body);
+        f
+    }
+    fn one_int_column() -> Vec<u8> {
+        let mut b = 1i16.to_be_bytes().to_vec();
+        b.extend_from_slice(b"a\0");
+        b.extend_from_slice(&23i32.to_be_bytes());
+        b.extend_from_slice(&4i16.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.push(0);
+        frame(b'T', &b)
+    }
+    fn dbos_desc(num_fields: i32, fields: &[[i32; 9]]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [0, 0, 0, 0, 0, 0, 0, 0, num_fields] { b.extend_from_slice(&v.to_be_bytes()); }
+        for f in fields { for v in f { b.extend_from_slice(&v.to_be_bytes()); } }
+        frame(b'X', &b)
+    }
+    /// Feed `input`, close the server side, run a query. The call must
+    /// return a malformed-message Err (a panic fails the test) and close
+    /// the connection.
+    fn assert_malformed(input: &[u8], want: &str) -> std::os::unix::net::UnixStream {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        server.write_all(input).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query("SELECT 1")));
+        let err = r.expect("query must not panic").expect_err("query must fail");
+        assert!(err.0.contains(want), "want {want:?} in: {}", err.0);
+        assert!(c.closed, "connection must be closed after: {}", err.0);
+        assert_eq!(c.query("SELECT 1").expect_err("closed").0, "connection closed");
+        server
+    }
+
+    #[test]
+    fn d_value_length_below_4_is_refused() {
+        for incl in [0i32, 3, -1] {
+            let mut body = vec![0x80];
+            body.extend_from_slice(&incl.to_be_bytes());
+            let mut input = one_int_column();
+            input.extend(frame(b'D', &body));
+            assert_malformed(&input, "'D' value length");
+        }
+        // a length past the end of the body
+        let mut body = vec![0x80];
+        body.extend_from_slice(&1000i32.to_be_bytes());
+        let mut input = one_int_column();
+        input.extend(frame(b'D', &body));
+        assert_malformed(&input, "exceed");
+    }
+
+    #[test]
+    fn dbos_offset_past_record_is_refused() {
+        let mut input = one_int_column();
+        input.extend(dbos_desc(1, &[[NZ_INT, 4, 4, 1000, 0, 0, 0, 1, 0]]));
+        input.extend(frame(b'Y', &[0, 0, 0, 4, 0, 0, 0, 0]));
+        assert_malformed(&input, "offset 1000");
+    }
+
+    #[test]
+    fn dbos_descriptor_counts_and_sizes_are_bounded() {
+        let mut input = one_int_column();
+        input.extend(dbos_desc(i32::MAX, &[]));
+        assert_malformed(&input, "dbos descriptor");
+        let mut input = one_int_column();
+        input.extend(dbos_desc(-1, &[]));
+        assert_malformed(&input, "dbos descriptor");
+        let mut input = one_int_column();
+        input.extend(dbos_desc(1, &[[NZ_VARFIXEDCHAR, i32::MAX, 0, 0, 0, 0, 0, 0, 0]]));
+        assert_malformed(&input, "dbos field");
+    }
+
+    #[test]
+    fn dbos_varying_zero_length_chain_is_refused() {
+        // varying field index i32::MAX over zero-length prefixes: the walk
+        // must stop at the first prefix, not loop 2^31 times.
+        let mut input = one_int_column();
+        input.extend(dbos_desc(1, &[[NZ_VARCHAR, 10, 0, i32::MAX, 0, 0, 0, 0, 0]]));
+        input.extend(frame(b'Y', &[0, 0, 0, 4, 0, 0, 0, 0]));
+        let t = std::time::Instant::now();
+        assert_malformed(&input, "below 2");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "walk took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn huge_message_length_is_refused_before_allocation() {
+        let mut input = vec![b'N', 0, 0, 0, 0];
+        input.extend_from_slice(&i32::MAX.to_be_bytes());
+        assert_malformed(&input, "exceeds");
+    }
+
+    #[test]
+    fn load_bad_block_size_sends_error_frame() {
+        use std::io::Read;
+        for bs in [-1i32, 0, (1 << 24) + 1] {
+            let mut input = vec![b'l', 0xFF, 0xFF, 0xFF, 0xFF];
+            input.extend_from_slice(&[0, 0, 0, 0]);
+            input.extend_from_slice(b"/dev/null\0");
+            input.extend_from_slice(&1i32.to_be_bytes());
+            input.extend_from_slice(&0i32.to_be_bytes());
+            input.extend_from_slice(&bs.to_be_bytes());
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = fake_conn(client);
+            server.write_all(&input).unwrap();
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query("SELECT 1")));
+            let err = r.expect("must not panic").expect_err("the load must fail");
+            assert!(err.0.contains("bad block size"), "{bs}: {}", err.0);
+            assert!(c.closed);
+            drop(c);
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).unwrap();
+            let p_len = 5 + "SELECT 1".len() + 1;
+            assert_eq!(&got[p_len + 4..p_len + 8], &2i32.to_be_bytes(), "{bs}: EXTAB_SOCK_ERROR");
+        }
+    }
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
@@ -1977,4 +2146,5 @@ impl std::io::Read for BoxKeeper {
 impl std::io::Write for BoxKeeper {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.write(b) }
     fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+
 }

@@ -115,6 +115,13 @@ _SPEC = {
             # SOURCE-only: streams to extract. Each {name, sql|table}.
             "streams": {"type": "array", "title": "Streams (source)",
                         "items": {"type": "object"}, "order": 7},
+            # GH #55: certificate verification and file containment.
+            "ssl_verify": {"type": "string", "title": "TLS certificate verification",
+                           "enum": ["none", "ca", "full"], "default": "none", "order": 8},
+            "ssl_root_cert": {"type": "string", "title": "TLS root certificate (PEM path)",
+                              "order": 9},
+            "local_data_dir": {"type": "string", "title": "Confine external-table files "
+                               "to this directory", "order": 10},
         },
         # draft-07 conditional: password is required UNLESS kerberos=true.
         # "required": ["kerberos"] in the if-schema is load-bearing --
@@ -144,7 +151,12 @@ async def _connect(cfg: Dict[str, Any]):
         # set), so this matches what the UI will actually accept.
         password=cfg.get("password"), port=cfg.get("port", 5480),
         security_level=cfg.get("security_level", 0),
-        kerberos=cfg.get("kerberos", False))
+        kerberos=cfg.get("kerberos", False),
+        # GH #55: pass the TLS verification and external-table containment
+        # options through; omitting them silently meant "no verification".
+        ssl_verify=cfg.get("ssl_verify", "none"),
+        ssl_root_cert=cfg.get("ssl_root_cert"),
+        local_data_dir=cfg.get("local_data_dir"))
 
 
 def _streams(cfg: Dict[str, Any]) -> List[Dict[str, str]]:

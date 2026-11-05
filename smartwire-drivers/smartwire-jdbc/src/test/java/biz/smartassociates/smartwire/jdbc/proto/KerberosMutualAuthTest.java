@@ -32,6 +32,7 @@ public class KerberosMutualAuthTest {
 
     public static void main(String[] args) throws Exception {
         testBareAuthOkIsFatalWhenKerberosRequested();
+        testPasswordCodeRefusedWhenKerberosRequested();
         testGssLoop();
         testSendauthApRep();
         testSspiMutual();
@@ -69,6 +70,34 @@ public class KerberosMutualAuthTest {
             WireConnection wc = new WireConnection();
             String msg = connectMessage(wc, f);
             check(!msg.contains("without a Kerberos exchange"), "control: plain AUTH_OK is not refused: " + msg);
+        }
+    }
+
+    // ---- #57 ---------------------------------------------------------------
+
+    /** With Kerberos requested, codes 3, 5 and 6 are refused and nothing
+     *  (no password, no salted hash) is written after the auth code. */
+    private static void testPasswordCodeRefusedWhenKerberosRequested() throws Exception {
+        for (int code : new int[]{3, 5, 6}) {
+            for (String how : new String[]{"principal", "keytab", "helper", "kerberos"}) {
+                try (FakeNps f = new FakeNps(code, true)) {
+                    WireConnection wc = new WireConnection();
+                    if (how.equals("principal")) wc.krb5Principal = "user@REALM";
+                    else if (how.equals("keytab")) wc.krb5Keytab = "/tmp/none.keytab";
+                    else if (how.equals("helper")) wc.winSsoHelper = "true";
+                    else wc.kerberos = true;
+                    String msg = connectMessage(wc, f);
+                    byte[] sent = f.captured();
+                    check(msg.contains("refusing to send the password"), "#57 code " + code + " " + how + ": refused, got: " + msg);
+                    check(sent.length == 0, "#57 code " + code + " " + how + ": client sent " + sent.length + " bytes after the auth code");
+                }
+            }
+        }
+        try (FakeNps f = new FakeNps(3, true)) {   // control: no Kerberos, the password is sent
+            WireConnection wc = new WireConnection();
+            String msg = connectMessage(wc, f);
+            String sent = new String(f.captured(), java.nio.charset.StandardCharsets.US_ASCII);
+            check(sent.contains("pw"), "#57 control: password sent without Kerberos, got " + sent.length() + " bytes, msg: " + msg);
         }
     }
 

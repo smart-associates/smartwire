@@ -3134,6 +3134,10 @@ func timestamp2struct(dt int64, ts *TIMESTAMP_STRUCT) {
 	ts.second = int(time) - (ts.minute * 60)
 }
 
+// maxDbosFieldSize is the largest field size a DBOS descriptor may declare
+// (#56). A Netezza row is at most 64 KiB.
+const maxDbosFieldSize = 65536
+
 func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 
 	var ix int
@@ -3173,6 +3177,11 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 	for ix = 0; ix < tupdesc.numFields; ix++ {
 		tupdesc.field_type[ix] = r.int32()
 		tupdesc.field_size[ix] = r.int32()
+		// #56: a Netezza row holds at most 64 KiB, so no field is larger.
+		// A server size above that drove an unbounded pad loop per tuple.
+		if tupdesc.field_size[ix] < 0 || tupdesc.field_size[ix] > maxDbosFieldSize {
+			malformed("DBOS descriptor field %d size %d", ix, tupdesc.field_size[ix])
+		}
 		tupdesc.field_trueSize[ix] = r.int32()
 		tupdesc.field_offset[ix] = r.int32()
 		tupdesc.field_physField[ix] = r.int32()
@@ -3376,8 +3385,8 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			fieldDataP.next(2)
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			decoded := decodeLatin9(byteBuf)
-			for pad := cursize; pad < fldlen; pad++ {
-				decoded += " "
+			if fldlen > cursize {
+				decoded += strings.Repeat(" ", fldlen-cursize)
 			}
 			dest[field_lf] = decoded
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
@@ -3397,8 +3406,8 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 				}
 			}
 			decoded := string(byteBuf)
-			for pad := cps; pad < fldlen/4; pad++ {
-				decoded += " "
+			if fldlen/4 > cps {
+				decoded += strings.Repeat(" ", fldlen/4-cps)
 			}
 			dest[field_lf] = decoded
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)

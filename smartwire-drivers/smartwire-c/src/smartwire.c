@@ -542,6 +542,9 @@ static int dbos_parse(nz_dbos *d, const unsigned char *b, int32_t len)
     const unsigned char *p = b + 36;
     for (int i = 0; i < n; i++, p += 36) {
         d->ftype[i] = be32(p); d->fsize[i] = be32(p + 4);
+        /* #56: a Netezza row holds at most 64 KiB; the size drives the
+         * CHAR padding loops in the decoder. */
+        if (d->fsize[i] < 0 || d->fsize[i] > 65536) return -1;
         d->foffset[i] = be32(p + 12); d->fphys[i] = be32(p + 16);
         d->ffixed[i] = be32(p + 28) != 0;
     }
@@ -1362,7 +1365,7 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             if (!body) goto fail;
             int perr = dbos_parse(&c->dbos, body, len);
             free(body);
-            if (perr) { nz_set_err(c, "out of memory"); goto fail; }
+            if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
         } else if (r == 'Y') {                          /* dbos data tuple */
             int32_t len;
             unsigned char *body = read_body(c, &len);

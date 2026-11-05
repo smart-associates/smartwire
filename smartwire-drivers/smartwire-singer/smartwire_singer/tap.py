@@ -113,7 +113,12 @@ async def _run(cfg: Dict[str, Any], discover: bool) -> None:
         # kerberos=True docs.
         password=cfg.get("password"), port=cfg.get("port", 5480),
         security_level=cfg.get("security_level", 0),
-        kerberos=cfg.get("kerberos", False))
+        kerberos=cfg.get("kerberos", False),
+        # GH #55: pass the TLS verification and external-table containment
+        # options through; omitting them silently meant "no verification".
+        ssl_verify=cfg.get("ssl_verify", "none"),
+        ssl_root_cert=cfg.get("ssl_root_cert"),
+        local_data_dir=cfg.get("local_data_dir"))
     try:
         catalog = {"streams": []}
         for s in _streams_from_config(cfg):

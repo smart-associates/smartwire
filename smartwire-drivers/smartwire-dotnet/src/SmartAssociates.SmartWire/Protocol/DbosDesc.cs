@@ -49,6 +49,9 @@ internal sealed class DbosDesc
         {
             d._type[i] = I32();
             d._size[i] = I32();
+            // #56: a Netezza row holds at most 64 KiB; the size drives the CHAR padding.
+            if (d._size[i] < 0 || d._size[i] > 65536)
+                throw new SmartWireException($"malformed 'X' dbos descriptor: field size {d._size[i]} out of range");
             I32();                    // trueSize
             d._offset[i] = I32();
             d._phys[i] = I32();

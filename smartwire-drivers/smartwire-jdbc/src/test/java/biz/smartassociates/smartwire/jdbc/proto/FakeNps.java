@@ -17,7 +17,13 @@ final class FakeNps implements AutoCloseable {
     final List<Integer> opcodes = Collections.synchronizedList(new ArrayList<>());
     final Thread thread;
 
-    FakeNps(int authCode) throws IOException {
+    /** capture: after the auth code (plus a 2-byte salt for codes 5/6), read
+     *  what the client sends for up to 1 s into afterAuth, then close (#57). */
+    final java.io.ByteArrayOutputStream afterAuth = new java.io.ByteArrayOutputStream();
+
+    FakeNps(int authCode) throws IOException { this(authCode, false); }
+
+    FakeNps(int authCode, boolean capture) throws IOException {
         srv = new ServerSocket(0);
         thread = new Thread(() -> {
             try (Socket s = srv.accept()) {
@@ -32,7 +38,14 @@ final class FakeNps implements AutoCloseable {
                         out.write('R');
                         out.write(new byte[]{(byte) (authCode >>> 24), (byte) (authCode >>> 16),
                             (byte) (authCode >>> 8), (byte) authCode});
+                        if (capture && (authCode == 5 || authCode == 6)) out.write(new byte[]{7, 7});
                         out.flush();
+                        if (capture) {
+                            s.setSoTimeout(1000);
+                            byte[] buf = new byte[4096];
+                            try { int r; while ((r = in.read(buf)) > 0) synchronized (afterAuth) { afterAuth.write(buf, 0, r); } }
+                            catch (IOException timeoutOrClose) { /* done */ }
+                        }
                         return;   // close: a client that goes on fails with EOF, never hangs
                     } else {
                         out.write('N');
@@ -52,6 +65,11 @@ final class FakeNps implements AutoCloseable {
     List<Integer> seen() throws InterruptedException {
         Thread.sleep(200);
         synchronized (opcodes) { return new ArrayList<>(opcodes); }
+    }
+
+    byte[] captured() throws InterruptedException {
+        thread.join(3000);
+        synchronized (afterAuth) { return afterAuth.toByteArray(); }
     }
 
     @Override public void close() throws IOException { srv.close(); }

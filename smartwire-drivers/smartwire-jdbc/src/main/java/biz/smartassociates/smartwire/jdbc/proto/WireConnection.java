@@ -488,6 +488,11 @@ public final class WireConnection {
         int t=readByte(); if(t=='N') t=readByte();
         if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
         int code=readI32();
+        // With Kerberos requested, a password code is a downgrade: refuse it
+        // before the password or its salted hash is written (#57).
+        if((code==AUTH_REQ_PASSWORD || code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256) && kerberosRequested())
+            throw new IOException("server requested password authentication (code "+code
+                +") although Kerberos was requested; refusing to send the password");
         if(code==AUTH_REQ_OK){
             // AUTH_OK is a cleartext server claim. With Kerberos requested,
             // it counts only after a completed mutual exchange (#42).
@@ -594,8 +599,9 @@ public final class WireConnection {
         int[] type, size, trueSize, offset, physField, fixedSize;
     }
     private DbosDesc dbos;
+    static final int MAX_DBOS_FIELD_SIZE=65536;
 
-    private DbosDesc parseDbosDescriptor(){
+    private DbosDesc parseDbosDescriptor() throws IOException {
         DbosDesc d=new DbosDesc();
         gI32();                       // version
         d.nullsAllowed=(int)gI32();
@@ -604,11 +610,18 @@ public final class WireConnection {
         d.fixedFieldsSize=(int)gI32();
         gI32();                       // maxRecordSize
         d.numFields=(int)gI32();
+        // #56/#59: the count and the sizes come from the server. A count the
+        // body cannot hold is malformed (it would size the arrays below).
+        if(d.numFields<0 || d.numFields>(rbuf.length-rpos)/36)
+            throw new IOException("malformed 'X' dbos descriptor: "+d.numFields+" fields in "+rbuf.length+" bytes");
         d.type=new int[d.numFields]; d.size=new int[d.numFields];
         d.trueSize=new int[d.numFields]; d.offset=new int[d.numFields];
         d.physField=new int[d.numFields]; d.fixedSize=new int[d.numFields];
         for(int i=0;i<d.numFields;i++){
             d.type[i]=(int)gI32(); d.size[i]=(int)gI32(); d.trueSize[i]=(int)gI32();
+            // A Netezza row holds at most 64 KiB; the size drives the CHAR padding.
+            if(d.size[i]<0 || d.size[i]>MAX_DBOS_FIELD_SIZE)
+                throw new IOException("malformed row descriptor: field size "+d.size[i]+" out of range");
             d.offset[i]=(int)gI32(); d.physField[i]=(int)gI32();
             gI32();                   // logField (unused)
             gI32();                   // nullAllowed (per-field; record-level flag governs)
@@ -671,9 +684,7 @@ public final class WireConnection {
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.decode(v);
                 if(d.type[i]==NZ_VARFIXEDCHAR){       // CHAR stored varying: pad to declared width
-                    StringBuilder sb=new StringBuilder(s);
-                    while(sb.length()<flen) sb.append(' ');
-                    s=sb.toString();
+                    if(s.length()<flen) s=s+" ".repeat(flen-s.length());
                 }
                 row[i]=s;
                 break;
@@ -683,9 +694,7 @@ public final class WireConnection {
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.utf8(v);
                 if(d.type[i]==NZ_NCHAR){              // NCHAR pads to declared width in CHARS
-                    StringBuilder sb=new StringBuilder(s);
-                    while(sb.length()<flen/4) sb.append(' ');   // size is bytes (4/char max)
-                    s=sb.toString();
+                    if(s.length()<flen/4) s=s+" ".repeat(flen/4-s.length());   // size is bytes (4/char max)
                 }
                 row[i]=s;
                 break;

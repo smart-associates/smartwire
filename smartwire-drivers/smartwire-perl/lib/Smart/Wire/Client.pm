@@ -24,7 +24,7 @@ use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
 
-our $VERSION = '0.2.1';
+our $VERSION = '0.2.2';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -214,6 +214,14 @@ sub connect {
         Carp::croak("server (or an on-path attacker) refused TLS ('N') but "
               . "security_level 3 requires a secured session; refusing to "
               . "continue in cleartext") if $lvl >= 3;
+        # Certificate verification requested is also a TLS requirement (#63).
+        my $vmode = lc($o{ssl_verify} // 'none');
+        $vmode =~ s/^\s+|\s+$//g;
+        Carp::croak("server (or an on-path attacker) refused TLS ('N') but "
+              . "certificate verification was requested (ssl_verify=$vmode"
+              . (defined $o{ssl_root_cert} ? ", ssl_root_cert set" : "")
+              . "); refusing to continue in cleartext")
+            if $vmode ne 'none' || defined $o{ssl_root_cert};
     }
     else {
         Carp::croak("secure_session: byte " . sprintf('0x%02x', ord $sec) . " (security_level $lvl)");
@@ -786,16 +794,28 @@ sub _ext_receive_log_file {
 
 sub _dbos_parse {
     my $body = shift;
+    # #59: every size below comes from the server. Check the header and the
+    # declared field count against the body before the loop, because substr
+    # past the end gives undef, not an error.
+    Carp::croak("malformed row descriptor: " . length($body) . " bytes, need 36")
+        if length($body) < 36;
     my @w    = unpack('l>*', substr($body, 0, 36));
     my %d    = (
         nulls_allowed     => $w[1],
         fixed_fields_size => $w[6],
         num_fields        => $w[8],
     );
+    Carp::croak("malformed row descriptor: num_fields $d{num_fields} does not fit "
+          . length($body) . " bytes")
+        if $d{num_fields} < 0 || length($body) < 36 + 36 * $d{num_fields};
     my $pos = 36;
     for my $i (0 .. $d{num_fields} - 1) {
         my @f = unpack('l>9', substr($body, $pos, 36));
         $pos += 36;
+        # A Netezza row holds at most 64 KiB, so a larger field size is a
+        # protocol error (the size drives the CHAR padding below; #56).
+        Carp::croak("malformed row descriptor: field size $f[1] out of range")
+            if $f[1] < 0 || $f[1] > 65536;
         push @{ $d{type} },   $f[0];
         push @{ $d{size} },   $f[1];
         push @{ $d{offset} }, $f[3];
@@ -810,8 +830,16 @@ sub _dbos_field_pos {
     my ($d, $rec, $i) = @_;
     return $d->{offset}[$i] if $d->{fixed}[$i];
     my $p = $d->{fixed_fields_size};
-    for (1 .. $d->{offset}[$i]) {    # offset holds the varying INDEX here
+    my $idx = $d->{offset}[$i];      # offset holds the varying INDEX here
+    # #59: each step must stay inside the record and move forward, so the
+    # walk is bounded by the record length, not by a server-chosen index.
+    Carp::croak("malformed row: varying index $idx out of range")
+        if $idx < 0 || $idx > $d->{num_fields};
+    for (1 .. $idx) {
+        Carp::croak("malformed row: varying field at $p past record end " . length($$rec))
+            if $p < 0 || $p + 2 > length($$rec);
         my $len = unpack('v', substr($$rec, $p, 2));
+        Carp::croak("malformed row: varying field length $len at $p") if $len < 2;
         $p += $len % 2 == 0 ? $len : $len + 1;    # records pad to even
     }
     return $p;
@@ -845,14 +873,14 @@ sub _dbos_decode {
         elsif ($t == SW_VARCHAR || $t == SW_VARFIXEDCHAR) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;    # includes itself
             $v = _latin9(substr($rec, $pos + 2, $len));
-            $v .= ' ' while $t == SW_VARFIXEDCHAR && length($v) < $flen;
+            $v .= ' ' x ($flen - length($v)) if $t == SW_VARFIXEDCHAR && length($v) < $flen;
         }
         elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
             || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             $v = substr($rec, $pos + 2, $len);
             utf8::decode($v);
-            $v .= ' ' while $t == SW_NCHAR && length($v) < $flen / 4;
+            $v .= ' ' x (int($flen / 4) - length($v)) if $t == SW_NCHAR && length($v) < $flen / 4;
         }
         elsif ($t == SW_BINARY || $t == SW_VARBINARY || $t == SW_GEOMETRY) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;

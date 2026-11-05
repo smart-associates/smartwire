@@ -41,7 +41,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -132,6 +132,10 @@ class _Dbos:
         for _ in range(self.num_fields):
             f = struct.unpack(">9i", body[pos:pos + 36])
             pos += 36
+            # A Netezza row holds at most 64 KiB; the size drives CHAR padding (#56).
+            if not 0 <= f[1] <= 65536:
+                raise SmartWireError(
+                    f"malformed row descriptor: field size {f[1]} out of range")
             self.ftype.append(f[0])
             self.fsize.append(f[1])
             self.foffset.append(f[3])
@@ -1057,6 +1061,14 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
             "server (or an on-path attacker) refused TLS ('N') but "
             "security_level=3 requires a secured session; refusing to "
             "continue in cleartext")
+    # GH #61: a caller who asked for certificate verification asked for TLS;
+    # 'N' would skip the check entirely. Same rule as the C/Rust/Go drivers.
+    if sec == ord("N") and ((ssl_verify or "none").strip().lower() != "none"
+                            or ssl_root_cert):
+        raise SmartWireError(
+            "server (or an on-path attacker) refused TLS ('N') but "
+            "ssl_verify/ssl_root_cert requires a verified TLS session; "
+            "refusing to continue in cleartext")
     if sec == ord("S"):
         await c._send(struct.pack(">hi", _HSV2_SSL_CONNECT, 0))
         ctx = _build_ssl_context(ssl_verify, ssl_root_cert)
