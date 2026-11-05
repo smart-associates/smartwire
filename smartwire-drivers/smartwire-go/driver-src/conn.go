@@ -1290,19 +1290,26 @@ func (cn *conn) xferTable() error {
 	byteread = blockSize
 	elog.Debugf(chopPath(funName()), "Format=%d Block size=%d Host version=%d ", format.int32(), blockSize, hostversion)
 
-	loadFrom := cn.checkedExtTabPath(filename.string())
+	serverName := filename.string() // string() consumes the buffer: read it once
+	loadFrom := cn.checkedExtTabPath(serverName)
 	if loadFrom == "" {
 		// The version exchange has happened and the server is waiting for data
 		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
 		// reports an empty, successful load (#51). The server then ends the
 		// session, as for an open failure.
-		cn.sendExtabError(cn.extRefused, filename.string())
+		// The frame holds a fixed text and the name the server sent: the
+		// detailed reason stays local, so a hostile server cannot use the
+		// refusal to probe the client file system (#51).
+		cn.sendExtabError(extTabRefusedFrameText, serverName)
 		cn.bad = true
 		return elog.Fatalf(chopPath(funName()), "external table load refused: %s", cn.extRefused)
 	}
 	filehandle, err := cn.openExtTab(loadFrom, false) // #51: no-follow, link count 1, inside root
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
+		cn.sendExtabError(extTabRefusedFrameText, serverName)
+		cn.bad = true
+		return elog.Fatalf(chopPath(funName()), "external table load refused: %v", err)
 	}
 	if err != nil { // file open failed
 		// The server waits for an answer: ERROR, then the message and the

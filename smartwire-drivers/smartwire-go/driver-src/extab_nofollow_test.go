@@ -66,7 +66,7 @@ func runLoad(t *testing.T, root, name string) (*conn, []byte, error) {
 	return cn, rc.written.Bytes(), err
 }
 
-func assertLoadRefused(t *testing.T, label string, cn *conn, w []byte, err error) {
+func assertLoadRefused(t *testing.T, label, name string, cn *conn, w []byte, err error) {
 	t.Helper()
 	if err == nil || !cn.bad {
 		t.Fatalf("%s: load not refused (err=%v bad=%v)", label, err, cn.bad)
@@ -77,6 +77,18 @@ func assertLoadRefused(t *testing.T, label string, cn *conn, w []byte, err error
 	f := w[4:]
 	if !bytes.HasPrefix(f, []byte{0, 0, 0, EXTAB_SOCK_ERROR}) {
 		t.Fatalf("%s: no ERROR frame (DONE reports a successful empty load): % x", label, f)
+	}
+	// The frame must hold only the fixed text and the name the server sent:
+	// no reason, no resolved path (a file-system probing oracle).
+	mlen := int(binary.BigEndian.Uint16(f[4:6]))
+	msg := string(f[6 : 6+mlen])
+	olen := int(binary.BigEndian.Uint16(f[6+mlen : 8+mlen]))
+	obj := string(f[8+mlen : 8+mlen+olen])
+	if msg != extTabRefusedFrameText {
+		t.Fatalf("%s: frame text %q, want only %q", label, msg, extTabRefusedFrameText)
+	}
+	if obj != name || len(f) != 8+mlen+olen {
+		t.Fatalf("%s: frame object %q (want %q), %d bytes total", label, obj, name, len(f))
 	}
 }
 
@@ -169,7 +181,7 @@ func TestLoadRefusesFinalSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	cn, w, err := runLoad(t, root, link)
-	assertLoadRefused(t, "symlink", cn, w, err)
+	assertLoadRefused(t, "symlink", link, cn, w, err)
 }
 
 func TestLoadRefusesHardLink(t *testing.T) {
@@ -180,7 +192,7 @@ func TestLoadRefusesHardLink(t *testing.T) {
 		t.Skipf("hard link across temp dirs not possible here: %v", err)
 	}
 	cn, w, err := runLoad(t, root, link)
-	assertLoadRefused(t, "hard link", cn, w, err)
+	assertLoadRefused(t, "hard link", link, cn, w, err)
 }
 
 // The containment refusal (a path outside the root) also answers ERROR, not DONE.
@@ -188,7 +200,7 @@ func TestLoadOutsideRootSendsErrorNotDone(t *testing.T) {
 	elog.Initialize("OFF", "", "")
 	root, outside := setup(t)
 	cn, w, err := runLoad(t, root, outside)
-	assertLoadRefused(t, "outside", cn, w, err)
+	assertLoadRefused(t, "outside", outside, cn, w, err)
 }
 
 func TestLoadPlainFileStillWorks(t *testing.T) {
