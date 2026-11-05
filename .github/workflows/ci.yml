@@ -230,6 +230,10 @@ jobs:
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
+      # (#48) the PHP FFI binding against a locally built libsmartwire
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+      - run: make -C smartwire-c all
+      - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites

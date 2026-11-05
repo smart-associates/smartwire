@@ -39,8 +39,19 @@ $n = $nz->execute('UPDATE customers SET active = false');  // affected rows
 $nz->close();
 ```
 
-`connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS)
-and `libPath`.
+`connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS),
+`libPath` and `localDataDir`. `connectKerberos()` takes the same last two.
+
+`localDataDir` turns on external-table file containment. The appliance names
+the client file for each external-table load, unload and log transfer. With
+`localDataDir` set, the driver refuses any such path that resolves outside
+that directory. Set it when the network path to the appliance is not
+trusted:
+
+```php
+$nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
+                         localDataDir: '/srv/nz-exchange');
+```
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
