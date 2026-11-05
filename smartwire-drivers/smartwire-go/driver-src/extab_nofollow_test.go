@@ -90,6 +90,15 @@ func assertLoadRefused(t *testing.T, label, name string, cn *conn, w []byte, err
 	if obj != name || len(f) != 8+mlen+olen {
 		t.Fatalf("%s: frame object %q (want %q), %d bytes total", label, obj, name, len(f))
 	}
+	// Exact bytes: client version, ERROR, fixed text, server name. No DONE.
+	want := []byte{0, 0, 0, 1, 0, 0, 0, EXTAB_SOCK_ERROR}
+	for _, s := range []string{extTabRefusedFrameText, name} {
+		want = append(want, byte(len(s)>>8), byte(len(s)))
+		want = append(want, s...)
+	}
+	if !bytes.Equal(w, want) {
+		t.Fatalf("%s: frame\n% x\nwant\n% x", label, w, want)
+	}
 }
 
 func setup(t *testing.T) (root, outside string) {
