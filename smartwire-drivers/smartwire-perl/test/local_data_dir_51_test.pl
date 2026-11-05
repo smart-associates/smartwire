@@ -157,5 +157,24 @@ else {
     print "ok #51 unset local_data_dir: unchanged\n";
 }
 
+# ---- no no-follow flag on the platform: the lstat/fstat fallback must refuse --
+{
+    no warnings 'redefine';
+    local *Smart::Wire::Client::_ext_nofollow_flag = sub { 0 };
+    symlink($secret, "$root/fb.dat") or die;
+    my ($err, $got) = load($root, "$root/fb.dat");
+    check(defined $err && length($got) >= 4 && unpack('N', $got) == 2 && index($got, 'SECRET') < 0,
+          'fallback: load through a symlink must be refused: ' . ($err // 'no error'));
+    my (undef, $self) = unload($root, "$root/fb.dat");
+    check(scalar(($self->{ext_refused} // '') =~ /symbolic link/) && slurp($secret) eq 'SECRET',
+          'fallback: unload through a symlink must be refused');
+    spew("$root/fbok.dat", 'HELLO');
+    ($err, $got) = load($root, "$root/fbok.dat");
+    check(!defined $err && index($got, 'HELLO') >= 0, 'fallback: a plain file must still load: ' . ($err // ''));
+    (undef, $self) = unload($root, "$root/fbnew.dat");
+    check(!$self->{ext_refused} && slurp("$root/fbnew.dat") eq 'PAYLOAD', 'fallback: a new file must still unload');
+    print "ok #51 fallback without O_NOFOLLOW refuses a symlink\n";
+}
+
 if ($failures) { warn "$failures failure(s)\n"; exit 1 }
 print "[OK] local_data_dir_51_test\n";

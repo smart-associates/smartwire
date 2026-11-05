@@ -556,6 +556,12 @@ sub _checked_ext_path {
 #      the root (a rename between the check and the open).
 # A plain open failure returns ($fh undef, "cannot open ...: $!") with $! kept
 # in the reason, so the callers keep their existing error text.
+# The no-follow open flag, or 0 where the platform has none. Its own sub so a
+# test can force the fallback.
+sub _ext_nofollow_flag {
+    return do { local $@; eval { Fcntl::O_NOFOLLOW() } } // 0;
+}
+
 sub _open_ext_file {
     my ($self, $path, $write, $check_root) = @_;
     my $cfg = $self->{local_data_dir};
@@ -566,7 +572,17 @@ sub _open_ext_file {
         binmode $fh;
         return ($fh, undef);
     }
-    my $nofollow = do { local $@; eval { Fcntl::O_NOFOLLOW() } } // 0;
+    my $nofollow = $self->_ext_nofollow_flag;
+    # No no-follow open flag here: never open blindly. lstat the final component
+    # and refuse a symlink; after the open, the handle must be the same file
+    # (dev + ino) as the name (checked below).
+    my @pre;
+    if (!$nofollow) {
+        @pre = lstat($path);
+        return (undef, "external-table path refused: '$path' is a symbolic link "
+                     . "and local_data_dir forbids following links")
+            if @pre && -l _;
+    }
     my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
     unless (sysopen($fh, $path, $flags, 0666)) {
         return (undef, "external-table path refused: '$path' is a symbolic link "
@@ -575,6 +591,15 @@ sub _open_ext_file {
         return (undef, "cannot open $path: $!");
     }
     my @st = stat($fh);
+    if (!$nofollow) {
+        my @post = lstat($path);
+        if (!@st || !@post || -l _ || $post[0] != $st[0] || $post[1] != $st[1]
+            || (@pre && ($pre[0] != $st[0] || $pre[1] != $st[1]))) {
+            close $fh;
+            return (undef, "external-table path refused: '$path' changed between the "
+                         . "check and the open (symbolic link or swapped file)");
+        }
+    }
     unless (@st && (-p $fh || (-f $fh && $st[3] == 1))) {
         my $n = @st ? $st[3] : '?';
         close $fh;
