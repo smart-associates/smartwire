@@ -1366,10 +1366,12 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	var fh *os.File
 	var err error
 
-	// If no explicit -logDir mentioned (defaulted by backend to /tmp)
+	// If no explicit -logDir mentioned (defaulted by backend to /tmp).
+	// Upstream built the path for windows and linux only, so on darwin and the
+	// BSDs the log went to a relative ".nzlog" in the working directory.
 	if runtime.GOOS == "windows" {
 		fullpath = fmt.Sprintf("%s\\%s", logDir, filename)
-	} else if runtime.GOOS == "linux" {
+	} else {
 		fullpath = fmt.Sprintf("%s/%s", logDir, filename)
 	}
 
@@ -1392,12 +1394,24 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 			logTarget = os.DevNull
 		}
 		fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
+	} else {
+		// An unknown log type: drain the stream and write nothing (fh stays nil).
+		status = false
 	}
 
 	if err != nil { // file open failed
 		elog.Infof(chopPath(funName()), "Error opening file: %q", err)
 		status = false
 	}
+	// Close the file however the function ends: a malformed message makes
+	// recvN raise, which used to leak the open handle.
+	defer func() {
+		if fh != nil {
+			if err := fh.Close(); err != nil {
+				elog.Infof(chopPath(funName()), "Unable to close the file: %q", err)
+			}
+		}
+	}()
 
 	for {
 
@@ -1418,10 +1432,6 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 				elog.Debugln(chopPath(funName()), "Successfully written data into file", fh.Name())
 			}
 		}
-	}
-
-	if err := fh.Close(); err != nil {
-		elog.Infof(chopPath(funName()), "Unable to close the file: %q", err)
 	}
 
 	return status

@@ -246,3 +246,42 @@ func TestLogFileRefusesFinalSymlink(t *testing.T) {
 		t.Fatalf("outside file changed: %q", b)
 	}
 }
+
+// getFileFromBE: an unknown log type drains the stream and writes nothing,
+// and a log directory that cannot be opened returns false. Behaviour guard
+// (a nil *os.File returns ErrInvalid in Go, so the old code did not panic
+// here either); it keeps the explicit unknown-type branch and the deferred
+// close honest.
+func TestLogFileUnknownTypeAndFailedOpenDoNotPanic(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	frames := func() []byte {
+		var s bytes.Buffer
+		s.Write(be32(4))
+		s.WriteString("LOG!")
+		s.Write(be32(0))
+		return s.Bytes()
+	}
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, logDir string
+		logType      int
+	}{
+		{"unknown log type", dir, 9},
+		{"log directory missing", filepath.Join(dir, "does-not-exist"), 1},
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("%s: panic %v", tc.name, r)
+				}
+			}()
+			cn := &conn{c: newFeedConn(frames()), opts: values{}}
+			if ok := cn.getFileFromBE(tc.logDir, "job", tc.logType); ok {
+				t.Fatalf("%s: returned true, want false", tc.name)
+			}
+		}()
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("unknown log type wrote a file: %v", entries)
+	}
+}
