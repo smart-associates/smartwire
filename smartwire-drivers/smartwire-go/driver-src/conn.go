@@ -1920,6 +1920,17 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 
 func (cn *conn) send(m *writeBuf) error {
 	elog.Debugln(chopPath(funName()), "Sock write buffer  ", m.wrap())
+	return cn.write(m)
+}
+
+// sendSecret sends a message that carries the password, or a salted digest of
+// it. It logs no byte of the payload at any level.
+func (cn *conn) sendSecret(m *writeBuf) error {
+	elog.Debugln(chopPath(funName()), "Sock write buffer  (password message, redacted)")
+	return cn.write(m)
+}
+
+func (cn *conn) write(m *writeBuf) error {
 	//wrap function appends length of the data in int32 format
 	_, err := cn.c.Write(m.wrap())
 	if err != nil {
@@ -3632,7 +3643,7 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		// Never log the password, at any level: DEBUG previously wrote the
 		// cleartext credential into a world-readable log file in the CWD.
 		elog.Debugf(chopPath(funName()), "Password  (redacted)\n")
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -3645,21 +3656,18 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugln(chopPath(funName()), "Password type MD5")
 		salt, _ := cn.recv_n_bytes(2) //salt value
 		saltStr := string(salt)
-		elog.Debugf(chopPath(funName()), "Salt value  %s\n", saltStr)
 		w := cn.writeBuf('p')
 
 		digest := md5.New()
 		digest.Write([]byte(saltStr))
 		digest.Write([]byte(o["password"]))
 		md5Sum := digest.Sum(nil) //md5 sum in byte form (16)
-		elog.Debugln(chopPath(funName()), "MD5 sum ", md5Sum)
 
 		sEnc := b64.StdEncoding.EncodeToString(md5Sum) //Base 64 bit encoding (24 bytes)
 		sFinal := strings.TrimRight(sEnc, "=")         //remove trailing '=' characters
-		elog.Debugln(chopPath(funName()), "Encoded(Base 64bit) ", sFinal)
 
 		w.string(sFinal)
-		err = cn.send(w) //send md5 encoded hash
+		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -3671,7 +3679,6 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugln(chopPath(funName()), "Password type SHA256")
 		salt, _ := cn.recv_n_bytes(2) //salt value
 		saltStr := string(salt)
-		elog.Debugf(chopPath(funName()), "Salt value  %s\n", saltStr)
 		w := cn.writeBuf('p')
 		sFinal := ""
 		const MinJWTTokenLen = 128 //Minimum length of the JWT token
@@ -3684,15 +3691,13 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 			digest.Write([]byte(saltStr))
 			digest.Write([]byte(o["password"]))
 			sha256Sum := digest.Sum(nil)
-			elog.Debugln(chopPath(funName()), "sha256 sum ", sha256Sum)
 
 			sEnc := b64.StdEncoding.EncodeToString(sha256Sum) //Base 64 bit encoding (24 bytes)
 			sFinal = strings.TrimRight(sEnc, "=")             //remove trailing '=' characters
-			elog.Debugln(chopPath(funName()), "Encoded(Base 64bit) ", sFinal)
 		}
 
 		w.string(sFinal)
-		err = cn.send(w) //send md5 encoded hash
+		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return false, err
@@ -4181,7 +4186,7 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 	case 3:
 		w := cn.writeBuf('p')
 		w.string(o["password"])
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
@@ -4204,7 +4209,7 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 		s := string(r.next(4))
 		w := cn.writeBuf('p')
 		w.string("md5" + md5s(md5s(o["password"]+o["user"])+s))
-		err = cn.send(w)
+		err = cn.sendSecret(w)
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
