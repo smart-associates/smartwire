@@ -804,6 +804,102 @@ function checked_ext_path(c::Connection, candidate::AbstractString)
     resolved
 end
 
+# (#51) Raised by open_ext_file when the OPENED file breaks the local_data_dir
+# rules. Internal: callers turn it into the refusal path.
+struct ExtPathRefused <: Exception
+    msg::String
+end
+
+# The no-follow open flag, or 0 where Julia/the platform has none. A test can
+# set EXT_NOFOLLOW_OVERRIDE to force the lstat/fstat fallback.
+const EXT_NOFOLLOW_OVERRIDE = Ref{Union{Nothing,Int}}(nothing)
+ext_nofollow_flag() =
+    EXT_NOFOLLOW_OVERRIDE[] !== nothing ? EXT_NOFOLLOW_OVERRIDE[] :
+    isdefined(Base.Filesystem, :JL_O_NOFOLLOW) ? Int(Base.Filesystem.JL_O_NOFOLLOW) : 0
+
+"""
+Open a path that checked_ext_path approved. With local_data_dir unset this is
+the plain `open` the driver always did. With it set:
+  1. open the final component with O_NOFOLLOW (ccall open), so a symlink there
+     fails (ELOOP) instead of being followed;
+  2. check the OPENED descriptor, not the name: a FIFO is allowed, a regular file
+     must have link count 1 (a hard link to an outside file has 2 or more),
+     anything else is refused;
+  3. for a load, realpath of the name must still be inside the root.
+Where there is no O_NOFOLLOW (or on Windows) it does not open blindly: it lstats
+the final component and refuses a symlink, opens, and requires the opened handle
+to match the name by device and inode.
+"""
+function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool)
+    if c.local_data_dir === nothing
+        return open(path, write ? "a" : "r")
+    end
+    nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
+    link_msg = "external-table path refused: \"$path\" is a symbolic link and " *
+               "local_data_dir forbids following links"
+    pre = nothing
+    if nofollow == 0
+        pre = try (s = lstat(path); ispath(s) ? s : nothing) catch; nothing end
+        pre !== nothing && islink(pre) && throw(ExtPathRefused(link_msg))
+    end
+    io = if nofollow != 0
+        flags = (write ? (Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT |
+                          Base.Filesystem.JL_O_APPEND) : Base.Filesystem.JL_O_RDONLY) | nofollow
+        fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
+        if fd < 0
+            errno = Libc.errno()
+            errno == Libc.ELOOP && throw(ExtPathRefused(link_msg))
+            throw(SystemError("opening file \"$path\"", errno))
+        end
+        Base.fdio(fd, true)
+    else
+        open(path, write ? "a" : "r")
+    end
+    try
+        st = stat(io)
+        if nofollow == 0
+            post = try (s = lstat(path); ispath(s) ? s : nothing) catch; nothing end
+            if post === nothing || islink(post) || post.device != st.device ||
+               post.inode != st.inode ||
+               (pre !== nothing && (pre.device != st.device || pre.inode != st.inode))
+                throw(ExtPathRefused("external-table path refused: \"$path\" changed " *
+                    "between the check and the open (symbolic link or swapped file)"))
+            end
+        end
+        if !(ispath_fifo(st) || (isfile(st) && st.nlink == 1))
+            throw(ExtPathRefused("external-table path refused: \"$path\" is not a FIFO " *
+                "or a regular file with link count 1 (link count $(st.nlink)); " *
+                "local_data_dir forbids it"))
+        end
+        if check_root
+            root = rstrip(realpath(c.local_data_dir), '/')
+            real = realpath(path)
+            startswith(real, root * "/") || throw(ExtPathRefused(
+                "external-table path refused: \"$path\" resolves to \"$real\", outside " *
+                "the configured local_data_dir \"$root\""))
+        end
+    catch
+        Base.close(io)
+        rethrow()
+    end
+    io
+end
+ispath_fifo(st) = (st.mode & 0o170000) == 0o010000
+
+# Unload and log open: a violation goes to the null device, as a containment
+# refusal does; the statement fails at ReadyForQuery.
+function open_ext_write(c::Connection, target)
+    nul = Sys.iswindows() ? "NUL" : "/dev/null"
+    target === nothing && return open(nul, "a")
+    try
+        return open_ext_file(c, target, true, false)
+    catch e
+        e isa ExtPathRefused || rethrow()
+        ext_refuse!(c, e.msg)
+        return open(nul, "a")
+    end
+end
+
 function ext_unload_init(c::Connection)
     read_n(c, 10); read_n(c, 16)
     # path may arrive NUL-terminated with the NUL counted — strip it
@@ -812,7 +908,7 @@ function ext_unload_init(c::Connection)
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
     target = checked_ext_path(c, path)
-    io = open(target === nothing ? (Sys.iswindows() ? "NUL" : "/dev/null") : target, "a")
+    io = open_ext_write(c, target)
     raw_write(c, UInt8[0, 0, 0, 0])   # ack: file open, start sending
     io
 end
@@ -874,9 +970,9 @@ function ext_load_file(c::Connection)
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     io = try
-        open(load_from, "r")
+        open_ext_file(c, load_from, false, true)
     catch e
-        e isa Union{SystemError,Base.IOError} || rethrow()
+        e isa Union{SystemError,Base.IOError,ExtPathRefused} || rethrow()
         ext_load_fail(c, e, load_from)
     end
     try
@@ -904,7 +1000,8 @@ end
 # close the connection and mark it closed. Never sends DONE: that reads as an
 # empty file.
 function ext_load_fail(c::Connection, e, path::String)
-    msg = e isa SystemError ? "$(e.prefix): $(Libc.strerror(e.errnum))" : sprint(showerror, e)
+    msg = e isa SystemError ? "$(e.prefix): $(Libc.strerror(e.errnum))" :
+          e isa ExtPathRefused ? e.msg : sprint(showerror, e)
     frame = pack_i32(EXTAB_ERROR)
     for s in (msg, path)
         b = Vector{UInt8}(s)
@@ -946,12 +1043,15 @@ function ext_receive_log(c::Connection)
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
     log_to = checked_ext_path(c, joinpath(dir, String(name) * suffix))
-    open(log_to === nothing ? (Sys.iswindows() ? "NUL" : "/dev/null") : log_to, "a") do io
+    io = open_ext_write(c, log_to)
+    try
         while true
             n = read_i32(c)
             n == 0 && break            # zero length = end of file stream
             write(io, read_n(c, n))
         end
+    finally
+        Base.close(io)
     end
 end
 
