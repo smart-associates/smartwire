@@ -2709,30 +2709,69 @@ class Connection():
         return resolved == root or resolved.startswith(
             root.rstrip(os.sep) + os.sep)
 
-    def _open_ext_write(self, target, mode):
-        # Open an unload or log file (#37). With local_data_dir set, a
-        # symlink at the final component is refused with O_NOFOLLOW, so a
-        # link inside the root cannot redirect the write out of it. The
-        # data then goes to os.devnull and execute raises the refusal
-        # after 'Z'. A FIFO is not a link and still opens.
-        if not self._local_data_dir or target == os.devnull:
-            return open(target, mode)
-        flags = os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        flags |= os.O_RDWR if "+" in mode else os.O_WRONLY
+    def _open_contained(self, target, write, mode):
+        # Open an external-table file with local_data_dir set (#37, #51).
+        # The final component is opened with O_NOFOLLOW, then the OPENED
+        # descriptor is checked: a FIFO passes; a regular file must have one
+        # link, so a hard link inside the root to a file outside it is
+        # refused. The open never truncates: a refused hard link must not
+        # empty the outside file; a write truncates only after the check.
+        # Without O_NOFOLLOW (Windows), the name is lstat'ed first and the
+        # opened descriptor must match it by device and inode.
+        # Returns a file object, or None after recording the refusal.
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if write:
+            flags = os.O_CREAT | (os.O_RDWR if "+" in mode else os.O_WRONLY)
+        else:
+            flags = os.O_RDONLY
+        flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
+        before = None
         try:
-            if not hasattr(os, "O_NOFOLLOW") and os.path.islink(target):
-                # No O_NOFOLLOW (Windows): check the link before the open.
-                raise OSError("symlink at the final component")
+            if not nofollow:
+                try:
+                    before = os.lstat(target)
+                except FileNotFoundError:
+                    before = None
+                if before is not None and stat.S_ISLNK(before.st_mode):
+                    raise IsADirectoryError("link")  # handled below as a refusal
             fd = os.open(target, flags, 0o666)
         except OSError:
-            if not os.path.islink(target):
-                raise
+            if os.path.islink(target):
+                self._ext_refuse(
+                    "external-table path refused: the server asked for %r, "
+                    "which is a symlink; local_data_dir refuses a symlink at "
+                    "the final component (#51 containment check)" % (target,))
+                return None
+            raise
+        st = os.fstat(fd)
+        why = None
+        if before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            why = "the file changed between the check and the open"
+        elif stat.S_ISFIFO(st.st_mode):
+            pass
+        elif not stat.S_ISREG(st.st_mode):
+            why = "it is neither a regular file nor a FIFO"
+        elif st.st_nlink != 1:
+            why = "it has %d hard links (a hard link may point outside " \
+                  "local_data_dir)" % st.st_nlink
+        if why is not None:
+            os.close(fd)
             self._ext_refuse(
-                "external-table path refused: the server asked for %r, "
-                "which is a symlink; local_data_dir refuses a symlink at the "
-                "final component (#37 containment check)" % (target,))
-            return open(os.devnull, mode)
+                "external-table path refused: the server asked for %r: %s "
+                "(#51 containment check)" % (target, why))
+            return None
+        if write and stat.S_ISREG(st.st_mode) and "a" not in mode:
+            os.ftruncate(fd, 0)
         return os.fdopen(fd, mode)
+
+    def _open_ext_write(self, target, mode):
+        # Open an unload or log file (#37, #51). With local_data_dir set, a
+        # refused target (link, hard link, other file type) sends the data
+        # to os.devnull, and execute raises the refusal after 'Z'.
+        if not self._local_data_dir or target == os.devnull:
+            return open(target, mode)
+        fh = self._open_contained(target, True, mode)
+        return fh if fh is not None else open(os.devnull, mode)
 
     def _checked_ext_path(self, candidate):
         # Resolve a server-supplied external-table path; None when refused.
@@ -2814,12 +2853,26 @@ class Connection():
                     "local_data_dir (#37 containment check)"
                     % (filename, real))
                 load_from = None
+        preopened = None
+        if load_from is not None and self._local_data_dir:
+            # (#51) Open the final component without following a link and
+            # check the opened descriptor (one link, regular file or FIFO).
+            try:
+                preopened = self._open_contained(load_from, False, "rb")
+            except OSError:
+                preopened = None   # an ordinary open error: the #29 path below
+            else:
+                if preopened is None:
+                    load_from = None
         if load_from is None:
             # Refused (#37). The version exchange is done and the server
             # waits for data blocks. Send ERROR, never DONE: DONE reads as
             # an empty file, and in autocommit the server would commit a
             # 0-row load. execute raises the refusal after ReadyForQuery.
-            msg = (self._extab_refused or "external-table path refused").encode("utf-8", "replace")[:32767]
+            # The server gets a fixed text only: the detailed reason (the
+            # resolved path, the root) would let a hostile server probe the
+            # client file system. The detail stays in the local error (#51).
+            msg = b"external table path refused by client policy"
             obj = filename.encode("utf-8", "replace")[:32767]
             self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
                                   h_pack(len(msg)) + msg +
@@ -2830,7 +2883,7 @@ class Connection():
 
         filehandle = None
         try:
-            filehandle = open(filename, 'rb')
+            filehandle = preopened if preopened is not None else open(filename, 'rb')
             self.log.info("Successfully opened External"
                           " file to read:%s", filename)
             while True:

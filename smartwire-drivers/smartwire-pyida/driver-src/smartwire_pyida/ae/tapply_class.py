@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
-# (upstream: nzpyida).
+# (upstream: nzpyida). Also: the output table name becomes SQL through
+# result_builder.table_sql().
 # -----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -17,6 +18,7 @@ In-Database User defined functions
 import inspect
 import textwrap
 from smartwire_pyida import IdaDataFrame
+from smartwire_pyida.ae import result_builder
 
 
 class NZClassTApply(object):
@@ -68,9 +70,9 @@ class NZClassTApply(object):
         # print(query)
         if self.output_table:
             if self.db.exists_table(self.output_table):
-              create_string = "insert into "+self.output_table+" "
+              create_string = "insert into "+result_builder.table_sql(self.db, self.output_table)+" "
             else:
-              create_string = "create table " + self.output_table + " as "
+              create_string = "create table " + result_builder.table_sql(self.db, self.output_table) + " as "
             query = create_string+query
             result = self.df.ida_query(query)
             idadf = IdaDataFrame(self.db, self.output_table)

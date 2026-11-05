@@ -12,17 +12,17 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-05): all 18 installers are current, build 75, version 0.2.0.**
-> Rebuilt for the security fixes #36-#48 (audit run 1): bounded C result
-> decoders, TLS strip and anonymous-cipher refusal when verification is
-> requested, Kerberos server verification, `local_data_dir` for PHP, a
-> leading space before numeric parameters, and the JDBC SSO helper path
-> check. The JDBC Windows SSO helper is rebuilt with the `DONE MUTUAL`
-> marker. Built from branch `security-fixes-36-48`: `.rpm`/`.deb` on Linux;
-> `.msi` with WiX 5.0.2 on the Windows host from payloads cross-built on
-> Linux; `.pkg` on the Mac, with the C and Rust libraries built natively and
-> the same JDBC jar and .NET assembly as the other formats. Every artifact
-> passed `verify_artifact.py` (`packaging/proof/transcripts/installers-build-75.log`).
+> **Rebuild status (2026-11-05): all 18 installers are current, build 76, version 0.2.1.**
+> Rebuilt for #49, #51, #52 and #13: `local_data_dir` opens external-table
+> files without following a link and refuses a hard link to a file outside
+> the folder; a refused load answers with a fixed error text; malformed
+> server messages give errors in the C, Go and .NET drivers instead of
+> crashes or hangs. Built from branch `security-hardening-49-52`:
+> `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2 on the Windows host from
+> payloads cross-built on Linux; `.pkg` on the Mac, with the C and Rust
+> libraries built natively and the same JDBC jar and .NET assembly as the
+> other formats. Every artifact passed `verify_artifact.py`
+> (`packaging/proof/transcripts/installers-build-76.log`).
 > Not repeated for this build: an install and uninstall test on each platform.
 
 ## Which package do I want?
@@ -48,7 +48,7 @@ explanation instead.
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.0.msi -Algorithm SHA256`
+On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.1.msi -Algorithm SHA256`
 
 ## These packages are NOT code-signed
 

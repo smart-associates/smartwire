@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
-# (upstream: nzpyida).
+# (upstream: nzpyida). Also: the package name is checked when NZInstall is
+# created.
 # -----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -27,7 +28,7 @@ class NZInstall(object):
         """
         Constructor for install
         """
-        self.package_name=package_name
+        self.package_name = shaper.check_package_name(package_name)
         self.db =idadb
 
 

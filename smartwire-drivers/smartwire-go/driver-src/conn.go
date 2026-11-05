@@ -1066,12 +1066,12 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			return emptyRows, commandTag, err
 		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recv_n_bytes(4)
+		cn.recvN(4)
 		switch response {
 
 		case 'C':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			res, commandTag, err = cn.parseComplete(responseBuf.string())
 		case 'Z': /* Backend is ready for new query (6.4) */
 			if err != nil {
@@ -1088,8 +1088,8 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			}
 			return res, commandTag, nil
 		case 'E':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, err := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			errorString := responseBuf.string()
 			err = errors.New(errorString)
 			if err != nil {
@@ -1105,8 +1105,8 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			}
 			return res, commandTag, nil
 		case 'N':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			elog.Infoln(funName(), responseBuf.string())
 		case 'l':
 			err := cn.xferTable()
@@ -1116,7 +1116,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			}
 			break
 		case 'x': /* handle Ext Tbl parser abort */
-			cn.recv_n_bytes(4)
+			cn.recvN(4)
 			errorString := fmt.Sprintf("Error operation cancel")
 			err = errors.New(errorString)
 			if err != nil {
@@ -1125,15 +1125,15 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			}
 			return res, commandTag, nil
 		case 'e':
-			length, _ := cn.recv_n_bytes(4)
-			logDir, _ := cn.recv_n_bytes(int(length.int32()))
-			char, _ := cn.recvSingleByte()
+			length := cn.recvN(4)
+			logDir := cn.recvN(int(length.int32()))
+			char := cn.recvByte()
 			for char != 0 {
 				filename = append(filename, char)
-				char, _ = cn.recvSingleByte()
+				char = cn.recvByte()
 			}
 			filename = append(filename, '\x00') /* null terminate it */
-			logType, _ := cn.recv_n_bytes(4)
+			logType := cn.recvN(4)
 			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
 				elog.Debugln(chopPath(funName()), "Error in writing file received from BE")
 			}
@@ -1141,12 +1141,12 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		case 'u': /* unload - initialize application protocol */
 			// in ODBC, the first 10 bytes are utilized to populate clientVersion, formatType and bufSize
 			// these are not needed in go lang, hence ignoring 10 bytes
-			cn.recv_n_bytes(10)
+			cn.recvN(10)
 			/* Next 16 bytes are Reserved Bytes for future extension*/
-			cn.recv_n_bytes(16)
+			cn.recvN(16)
 			/* Get the filename (specified in dataobject)*/
-			fileSpecSize, _ := cn.recv_n_bytes(4)
-			fname, _ := cn.recv_n_bytes(fileSpecSize.int32())
+			fileSpecSize := cn.recvN(4)
+			fname := cn.recvN(fileSpecSize.int32())
 			fname = append(fname, '\x00') /* null terminate it */
 			// Refused: keep speaking the protocol -- ack and stream as usual --
 			// but send the bytes to the null device so nothing lands outside the
@@ -1155,7 +1155,8 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if unloadTarget == "" {
 				unloadTarget = os.DevNull
 			}
-			fh, err = os.OpenFile(unloadTarget, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+			// #51: no-follow, link count 1.
+			fh, err = cn.openExtTabSink(unloadTarget)
 			if err != nil { // file open failed
 				// Report error to the client
 				elog.Fatalf(chopPath(funName()), err.Error())
@@ -1184,12 +1185,13 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 /* This is for unloading data recvd via named pipe spawned by datawriter */
 func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) error {
 
-	cn.recv_n_bytes(4)
+	cn.recvN(4)
 	allDone := false
 	for !allDone {
 		//  Get EXTAB_SOCK Status
 		status, err := cn.recv_n_bytes(4)
 		if err != nil {
+			cn.bad = true
 			elog.Infof(chopPath(funName()), "Error while retrieving status, closing unload file: %q", err)
 			// Close the file
 			if err := file.Close(); err != nil {
@@ -1203,8 +1205,8 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 
 		case EXTAB_SOCK_DATA:
 			// get number of bytes in block
-			numBytes, _ := cn.recv_n_bytes(4)
-			blockBuffer, _ := cn.recv_n_bytes(numBytes.int32())
+			numBytes := cn.recvN(4)
+			blockBuffer := cn.recvN(numBytes.int32())
 			if _, err := file.Write([]byte(blockBuffer)); err != nil {
 				return elog.Fatalf(chopPath(funName()), "Error in writing data to file: %q", err)
 			} else {
@@ -1223,13 +1225,13 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 
 		case EXTAB_SOCK_ERROR:
 
-			errNo, _ := cn.recv_n_bytes(2)
+			errNo := cn.recvN(2)
 			len := errNo.int16()
-			errorMsg, _ := cn.recv_n_bytes(len)
+			errorMsg := cn.recvN(len)
 
-			errNo, _ = cn.recv_n_bytes(2)
+			errNo = cn.recvN(2)
 			len = errNo.int16()
-			errorObject, _ := cn.recv_n_bytes(len)
+			errorObject := cn.recvN(len)
 
 			elog.Infof(chopPath(funName()), "unload - ErrorMsg: %q, ErrorObj: %q", errorMsg, errorObject)
 
@@ -1269,35 +1271,53 @@ func (cn *conn) sendExtabError(msg, obj string) {
 
 func (cn *conn) xferTable() error {
 
-	cn.recv_n_bytes(4)
+	cn.recvN(4)
 	var clientversion int = 1
 	var filename readBuf
 	var byteread int
-	char, _ := cn.recvSingleByte()
+	char := cn.recvByte()
 	for char != 0 {
 		filename = append(filename, char)
-		char, _ = cn.recvSingleByte()
+		char = cn.recvByte()
 	}
 	filename = append(filename, '\x00') /* null terminate it */
-	hostversion, _ := cn.recv_n_bytes(4)
+	hostversion := cn.recvN(4)
 
 	_, _ = cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(clientversion)})
 
-	format, _ := cn.recv_n_bytes(4)
-	blockSizebuf, _ := cn.recv_n_bytes(4)
+	format := cn.recvN(4)
+	blockSizebuf := cn.recvN(4)
 	blockSize := blockSizebuf.int32()
+	// #52: the client allocates one block of this size; a size of 0 or less
+	// panicked or looped, and a size near 2^31 allocated 2 GB.
+	if blockSize <= 0 || blockSize > maxMessageBody {
+		cn.bad = true
+		malformed("external table block size %d", blockSize)
+	}
 	byteread = blockSize
 	elog.Debugf(chopPath(funName()), "Format=%d Block size=%d Host version=%d ", format.int32(), blockSize, hostversion)
 
-	loadFrom := cn.checkedExtTabPath(filename.string())
+	serverName := filename.string() // string() consumes the buffer: read it once
+	loadFrom := cn.checkedExtTabPath(serverName)
 	if loadFrom == "" {
 		// The version exchange has happened and the server is waiting for data
-		// blocks, so send an immediate DONE rather than abandoning the
-		// conversation; an early return would desync the connection.
-		_, err := cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
-		return err
+		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
+		// reports an empty, successful load (#51). The server then ends the
+		// session, as for an open failure.
+		// The frame holds a fixed text and the name the server sent: the
+		// detailed reason stays local, so a hostile server cannot use the
+		// refusal to probe the client file system (#51).
+		cn.sendExtabError(extTabRefusedFrameText, serverName)
+		cn.bad = true
+		return elog.Fatalf(chopPath(funName()), "external table load refused: %s", cn.extRefused)
 	}
-	filehandle, err := os.Open(loadFrom)
+	filehandle, err := cn.openExtTab(loadFrom, false) // #51: no-follow, link count 1, inside root
+	if errors.Is(err, errExtTabRefused) {
+		cn.extRefuse(err.Error())
+		cn.sendExtabError(extTabRefusedFrameText, serverName)
+		cn.bad = true
+		return elog.Fatalf(chopPath(funName()), "external table load refused: %v", err)
+	}
 	if err != nil { // file open failed
 		// The server waits for an answer: ERROR, then the message and the
 		// object, each with an int16 length, the same frame as the server's
@@ -1346,10 +1366,12 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	var fh *os.File
 	var err error
 
-	// If no explicit -logDir mentioned (defaulted by backend to /tmp)
+	// If no explicit -logDir mentioned (defaulted by backend to /tmp).
+	// Upstream built the path for windows and linux only, so on darwin and the
+	// BSDs the log went to a relative ".nzlog" in the working directory.
 	if runtime.GOOS == "windows" {
 		fullpath = fmt.Sprintf("%s\\%s", logDir, filename)
-	} else if runtime.GOOS == "linux" {
+	} else {
 		fullpath = fmt.Sprintf("%s/%s", logDir, filename)
 	}
 
@@ -1371,24 +1393,36 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		if logTarget == "" {
 			logTarget = os.DevNull
 		}
-		fh, err = os.OpenFile(logTarget, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
+	} else {
+		// An unknown log type: drain the stream and write nothing (fh stays nil).
+		status = false
 	}
 
 	if err != nil { // file open failed
 		elog.Infof(chopPath(funName()), "Error opening file: %q", err)
 		status = false
 	}
+	// Close the file however the function ends: a malformed message makes
+	// recvN raise, which used to leak the open handle.
+	defer func() {
+		if fh != nil {
+			if err := fh.Close(); err != nil {
+				elog.Infof(chopPath(funName()), "Unable to close the file: %q", err)
+			}
+		}
+	}()
 
 	for {
 
-		numBytesbuf, _ := cn.recv_n_bytes(4)
+		numBytesbuf := cn.recvN(4)
 		numBytes := numBytesbuf.int32()
 
 		if numBytes == 0 { // zeros means EOF, no more data
 			break
 		}
 
-		dataBuffer, _ := cn.recv_n_bytes(numBytes)
+		dataBuffer := cn.recvN(numBytes)
 
 		if status {
 			if _, err := fh.Write([]byte(dataBuffer)); err != nil {
@@ -1398,10 +1432,6 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 				elog.Debugln(chopPath(funName()), "Successfully written data into file", fh.Name())
 			}
 		}
-	}
-
-	if err := fh.Close(); err != nil {
-		elog.Infof(chopPath(funName()), "Unable to close the file: %q", err)
 	}
 
 	return status
@@ -1416,7 +1446,7 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			return nil, err
 		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recv_n_bytes(4)
+		cn.recvN(4)
 		switch response {
 
 		case 'A': /* Asynchronous Messages are ignored */
@@ -1426,8 +1456,8 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 		case 'L': /* This is receieved from server for batch queries after processing rows */
 			break
 		case 'C': /* portal query command, no tuples returned */
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			resStr := fmt.Sprintf("%s", responseBuf.string())
 			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", resStr)
 			break
@@ -1438,8 +1468,8 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			}
 			return res, nil
 		case 'N':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			res = &rows{cn: cn}
 			res.noticetag = responseBuf.string()
 			elog.Debugf(chopPath(funName()), "notice received from backend: %s \n", res.noticetag)
@@ -1449,13 +1479,13 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 				colNames: column,
 			}
 		case 'P': /* get the Portal name */
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", responseBuf.string())
 			break
 		case 'T':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, err := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			res = &rows{cn: cn}
 			res.rowsHeader = parsePortalRowDescribe(&responseBuf)
 			if err != nil {
@@ -1476,8 +1506,8 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			}
 			return res, nil
 		case 'E':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, err := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			errorString := responseBuf.string()
 			err = errors.New(errorString)
 			if err != nil {
@@ -1493,7 +1523,7 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			}
 			break
 		case 'x': /* handle Ext Tbl parser abort */
-			cn.recv_n_bytes(4)
+			cn.recvN(4)
 			errorString := fmt.Sprintf("Error operation cancel")
 			err = errors.New(errorString)
 			if err != nil {
@@ -1502,15 +1532,15 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			}
 			return res, nil
 		case 'e':
-			length, _ := cn.recv_n_bytes(4)
-			logDir, _ := cn.recv_n_bytes(int(length.int32()))
-			char, _ := cn.recvSingleByte()
+			length := cn.recvN(4)
+			logDir := cn.recvN(int(length.int32()))
+			char := cn.recvByte()
 			for char != 0 {
 				filename = append(filename, char)
-				char, _ = cn.recvSingleByte()
+				char = cn.recvByte()
 			}
 			filename = append(filename, '\x00') /* null terminate it */
-			logType, _ := cn.recv_n_bytes(4)
+			logType := cn.recvN(4)
 			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
 				elog.Debugln(chopPath(funName()), "Error in writing file received from BE")
 			}
@@ -1721,22 +1751,22 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 			return nil, err
 		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recv_n_bytes(4)
+		cn.recvN(4)
 		switch response {
 
 		case 'P': /* get the Portal name */
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", responseBuf.string())
 			break
 		case 'T':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			st.rowsHeader = parsePortalRowDescribe(&responseBuf)
 			return st, nil
 		case 'E':
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			return st, elog.Fatalf(chopPath(funName()), responseBuf.string())
 		default:
 			cn.bad = true
@@ -2178,6 +2208,19 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 }
 
 func (cn *conn) startup(o values) (err error) {
+	// (#52) A malformed handshake or authentication message must give an
+	// error, not a runtime panic that crashes the application.
+	defer cn.errRecover(&err)
+	// (#52) A step that fails must never report success: every failed step
+	// returns an error and marks the connection bad.
+	fail := func(step string, e error) error {
+		cn.bad = true
+		if e == nil {
+			e = fmt.Errorf("smartwire: connection setup failed at %s", step)
+		}
+		elog.Fatalf(chopPath(funName()), e.Error())
+		return e
+	}
 	// Send the backend the name of the database we want to connect to, and the
 	// user we want to connect as.  Additionally, we send over any run-time
 	// parameters potentially included in the connection string.  If the server
@@ -2193,12 +2236,17 @@ func (cn *conn) startup(o values) (err error) {
 	elog.Debugln(chopPath(funName()), "Sending version ", versionPacket.version)
 	err = cn.send(b)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return err
+		return fail("sending the protocol version", err)
 	}
 	//Handskhake negotiation with server
-	for {
-		beresp, _ := cn.recvSingleByte()
+	for rounds := 0; ; rounds++ {
+		if rounds >= 8 {
+			return fail("version negotiation", fmt.Errorf("smartwire: the server kept refusing every protocol version"))
+		}
+		beresp, rerr := cn.recvSingleByte()
+		if rerr != nil {
+			return fail("version negotiation", rerr)
+		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", beresp)
 		if beresp == 'N' {
 			cn.hsVersion = versionPacket.version
@@ -2207,7 +2255,10 @@ func (cn *conn) startup(o values) (err error) {
 			break
 		} else if beresp == 'M' {
 			/* Backend doesnt support this version */
-			version, _ := cn.recvSingleByte()
+			version, rerr := cn.recvSingleByte()
+			if rerr != nil {
+				return fail("version negotiation", rerr)
+			}
 			elog.Debugf(chopPath(funName()), "Version received from backend : %c \n", version)
 			if version == '2' {
 				/* Backend that support handshake version 2 return the version number
@@ -2234,17 +2285,16 @@ func (cn *conn) startup(o values) (err error) {
 			elog.Debugln(chopPath(funName()), "Sending version ", versionPacket.version)
 			err = cn.send(b)
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
+				return fail("sending the protocol version", err)
 			}
 
 		} else if beresp == 'E' {
 			/* We no longer support the old startup packet approach for
 			 * establishing connection
 			 */
-			return elog.Fatalf(chopPath(funName()), "Bad attribute value error")
+			return fail("version negotiation", fmt.Errorf("smartwire: Bad attribute value error"))
 		} else {
-			return elog.Fatalf(chopPath(funName()), "Bad protocol error")
+			return fail("version negotiation", fmt.Errorf("smartwire: Bad protocol error"))
 		}
 
 	}
@@ -2268,29 +2318,18 @@ func (cn *conn) startup(o values) (err error) {
 	elog.Infoln("Send handshake information to server")
 	success, err := cn.Conn_send_database(o)
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("sending the database", err)
 	}
 
 	success = cn.Conn_set_next_dataprotocol()
+	err = nil // the bool-only step must not inherit an earlier err
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the data protocol", err)
 	}
 
 	success, err = cn.Conn_secure_session()
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the TLS negotiation", err)
 	}
 
 	switch cn.hsVersion {
@@ -2309,32 +2348,22 @@ func (cn *conn) startup(o values) (err error) {
 		break
 	}
 	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+		return fail("the handshake", err)
 	}
 
 	//Authenticate the user
 	success, err = cn.Conn_authenticate(o)
 	if success != true {
-		if err != nil {
-			return err
-		}
-		return nil
+		return fail("authentication", err)
 	}
 
 	//Restricted session related code
 	cn.commandNumber = -1
 
-	err = cn.Conn_send_query()
-	if success != true {
-		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return err
-		}
-		return nil
+	// The session setup query (nz_encoding and friends): its error was
+	// ignored because the code tested the stale success flag.
+	if err = cn.Conn_send_query(); err != nil {
+		return fail("the session setup query", err)
 	}
 
 	cn.commandNumber = 0
@@ -2505,10 +2534,10 @@ func (res *rows) NextForCatalogueQuery(dest []driver.Value) (err error) {
 			return io.EOF
 
 		case 'D':
-			cn.recv_n_bytes(7)
-			length, _ := cn.recvSingleByte()
-			cn.recvSingleByte()
-			responseBuf, _ := cn.recv_n_bytes(int(length))
+			cn.recvN(7)
+			length := cn.recvByte()
+			cn.recvByte()
+			responseBuf := cn.recvN(int(length))
 			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
 			err = cn.saveMessage(response, &responseBuf)
 			response, err = res.readTuplesForCatalogueQuery(dest)
@@ -2518,10 +2547,10 @@ func (res *rows) NextForCatalogueQuery(dest []driver.Value) (err error) {
 			}
 			// for processing result set which return multiple rows
 			for response == 68 {
-				cn.recv_n_bytes(7)
-				length, _ := cn.recvSingleByte()
-				cn.recvSingleByte()
-				responseBuf, _ := cn.recv_n_bytes(int(length))
+				cn.recvN(7)
+				length := cn.recvByte()
+				cn.recvByte()
+				responseBuf := cn.recvN(int(length))
 				elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
 				err = cn.saveMessage(response, &responseBuf)
 				response, err = res.readTuplesForCatalogueQuery(dest)
@@ -2625,9 +2654,9 @@ func (res *rows) Next(dest []driver.Value) (err error) {
 			return io.EOF
 
 		case 'D':
-			cn.recv_n_bytes(4)
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			cn.recvN(4)
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
 			err = cn.saveMessage(response, &responseBuf)
 			err = res.readTuples(dest)
@@ -2637,9 +2666,9 @@ func (res *rows) Next(dest []driver.Value) (err error) {
 			}
 			return
 		case 'E':
-			cn.recv_n_bytes(4)
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			cn.recvN(4)
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			errorString := responseBuf.string()
 			err = errors.New(errorString)
 			elog.Infoln(funName(), errorString)
@@ -2656,9 +2685,9 @@ func (res *rows) Next(dest []driver.Value) (err error) {
 			return nil
 
 		case 'X': //	get dbos tuple descriptor
-			cn.recv_n_bytes(4)
-			length, _ := cn.recv_n_bytes(4)
-			responseBuf, _ := cn.recv_n_bytes(int(length.int32()))
+			cn.recvN(4)
+			length := cn.recvN(4)
+			responseBuf := cn.recvN(int(length.int32()))
 			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
 			res.Res_get_dbos_column_descriptions(&responseBuf)
 			res.dbosTuple = true
@@ -2689,7 +2718,20 @@ func CTable_FieldAt(tupdesc DbosTupleDesc, recP readBuf, field int) readBuf {
 	return CTable_i_varFieldPtr(recP, tupdesc.fixedFieldsSize, tupdesc.field_offset[field])
 }
 
+// fixedField returns the first w bytes of a fixed-size field (#52). The
+// decoders read w bytes from it; before #52 they read them through an unsafe
+// pointer, past the end of the slice when the server sent a shorter size.
+func fixedField(b []byte, w int) []byte {
+	if len(b) < w {
+		malformed("fixed field needs %d bytes, has %d", w, len(b))
+	}
+	return b[:w]
+}
+
 func CTable_i_fixedFieldPtr(recP readBuf, offset int) readBuf {
+	if offset < 0 || offset > len(recP) {
+		malformed("DBOS field offset %d outside a %d-byte record", offset, len(recP))
+	}
 	recP = recP[offset:]
 	return recP
 }
@@ -2698,9 +2740,18 @@ func CTable_i_varFieldPtr(recP readBuf, fixedOffset int, varDex int) readBuf {
 	var lenP readBuf
 	var ctr int
 	var length int
-	lenP = recP[fixedOffset:]
+	lenP = CTable_i_fixedFieldPtr(recP, fixedOffset)
 	for ctr = 0; ctr < varDex; ctr++ {
+		// #52: a varying field holds at least its 2-byte length, so a length
+		// below 2 is malformed. Before #52 a 0 length made no progress and a
+		// large varDex spun for up to 2^31 iterations.
+		if len(lenP) < 2 {
+			malformed("DBOS varying field %d runs past the record", ctr)
+		}
 		length = int(binary.LittleEndian.Uint16(lenP))
+		if length < 2 || length+length%2 > len(lenP) {
+			malformed("DBOS varying field %d has length %d, %d bytes remain", ctr, length, len(lenP))
+		}
 		if length%2 == 0 {
 			lenP = lenP[length:]
 		} else {
@@ -3097,6 +3148,15 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 	tupdesc.fixedFieldsSize = r.int32()
 	tupdesc.maxRecordSize = r.int32()
 	tupdesc.numFields = r.int32()
+	// #52: each field takes 9 int32 values (36 bytes) in this message, so a
+	// count that the remaining bytes cannot hold is malformed. Before #52 a
+	// count near 2^31 made 9 huge allocations before any read failed.
+	if tupdesc.numFields < 0 || tupdesc.numFields > len(*r)/36 {
+		malformed("DBOS descriptor has %d fields in %d bytes", tupdesc.numFields, len(*r))
+	}
+	if tupdesc.fixedFieldsSize < 0 {
+		malformed("DBOS descriptor fixedFieldsSize %d", tupdesc.fixedFieldsSize)
+	}
 
 	tupdesc.field_type = make([]int, tupdesc.numFields)
 	tupdesc.field_size = make([]int, tupdesc.numFields)
@@ -3147,12 +3207,12 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 	numFields := res.dbosTupleDescriptor.numFields
 
 	// The dbos tuple length
-	conn.recv_n_bytes(8)
-	reclenbuf, _ := conn.recv_n_bytes(4)
+	conn.recvN(8)
+	reclenbuf := conn.recvN(4)
 	reclen := int(reclenbuf.int32())
 
 	// The dbos data tuple
-	r, _ := conn.recv_n_bytes(reclen)
+	r := conn.recvN(reclen)
 
 	if int(reclen) > res.dbosTupleDescriptor.maxRecordSize {
 		res.dbosTupleDescriptor.maxRecordSize = int(reclen)
@@ -3164,6 +3224,22 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 	bitmaplen := numFields / 8
 	if (numFields % 8) > 0 {
 		bitmaplen++
+	}
+
+	// #52: check the server values that index the record before use.
+	if len(r) < 2+bitmaplen {
+		malformed("DBOS tuple of %d bytes has no room for a %d-byte null bitmap", len(r), bitmaplen)
+	}
+	if len(dest) < numFields {
+		if dest != nil {
+			malformed("DBOS tuple has %d fields, the row has %d columns", numFields, len(dest))
+		}
+		dest = make([]driver.Value, numFields) // rows.Close discards the row
+	}
+	for i := 0; i < numFields; i++ {
+		if p := res.dbosTupleDescriptor.field_physField[i]; p < 0 || p >= bitmaplen*8 {
+			malformed("DBOS field %d has physical position %d", i, p)
+		}
 	}
 
 	// We ignore first 2 bytes as that denotes length of message. Then in a loop we read one byte
@@ -3282,8 +3358,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 		switch fldtype {
 		case NzTypeChar:
 			dest[field_lf] = ""
-			byteBuf := make([]byte, fldlen)
-			copy(byteBuf, fieldDataP.next(fldlen)) //make a copy
+			byteBuf := append([]byte(nil), fieldDataP.next(fldlen)...) //make a copy
 
 			// Smart Associates fork: CHAR is LATIN9 on the wire — decode it
 			// (upstream string(byteBuf) corrupted €/Š/ž/œ/Ÿ). See decodeLatin9.
@@ -3299,8 +3374,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			// spaces to the declared width, in bytes (LATIN9 = 1 byte/char).
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
-			byteBuf := make([]byte, cursize)
-			copy(byteBuf, fieldDataP.next(cursize))
+			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			decoded := decodeLatin9(byteBuf)
 			for pad := cursize; pad < fldlen; pad++ {
 				decoded += " "
@@ -3315,8 +3389,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			// "ab" came back with 18 trailing spaces instead of 3.
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
-			byteBuf := make([]byte, cursize)
-			copy(byteBuf, fieldDataP.next(cursize))
+			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			cps := 0
 			for _, bb := range byteBuf {
 				if bb&0xC0 != 0x80 {
@@ -3337,8 +3410,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			// corrupting €/Š/ž/œ/Ÿ.
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
-			byteBuf := make([]byte, cursize)
-			copy(byteBuf, fieldDataP.next(cursize))
+			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			dest[field_lf] = decodeLatin9(byteBuf)
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
@@ -3359,8 +3431,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2 //to ignore 2 bytes
 			fieldDataP.next(2)                                         //ignoring 2 bytes
 			dest[field_lf] = ""
-			byteBuf := make([]byte, cursize)
-			copy(byteBuf, fieldDataP.next(cursize)) //make a copy
+			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...) //make a copy
 
 			dest[field_lf] = string(byteBuf)
 			fldlen = cursize
@@ -3368,33 +3439,33 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 
 		case NzTypeInt8: //int64
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = *(*int64)(unsafe.Pointer(&byteBuf[0]))
+			dest[field_lf] = int64(binary.LittleEndian.Uint64(fixedField(byteBuf, 8)))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt8, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt: //int32
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = *(*int32)(unsafe.Pointer(&byteBuf[0]))
+			dest[field_lf] = int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4)))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt2: //int16
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = *(*int16)(unsafe.Pointer(&byteBuf[0]))
+			dest[field_lf] = int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2)))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt1: //int8
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = *(*int8)(unsafe.Pointer(&byteBuf[0]))
+			dest[field_lf] = int8(fixedField(byteBuf, 1)[0])
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeDouble: //double precision 64bits
 			byteBuf := fieldDataP.next(fldlen)
-			bits := (*(*uint64)(unsafe.Pointer(&byteBuf[0])))
+			bits := binary.LittleEndian.Uint64(fixedField(byteBuf, 8))
 			dest[field_lf] = fmt.Sprintf("%.15g", math.Float64frombits(bits))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
-			bits := (*(*uint32)(unsafe.Pointer(&byteBuf[0])))
+			bits := binary.LittleEndian.Uint32(fixedField(byteBuf, 4))
 			dest[field_lf] = math.Float32frombits(bits)
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
@@ -3406,7 +3477,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 					day:   0,
 				}
 				byteBuf := fieldDataP[:fldlen]
-				workspace = int64(*(*int32)(unsafe.Pointer(&byteBuf[0])))
+				workspace = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 				j2date((workspace + date2j(2000, 1, 1)), &date_value.year, &date_value.month, &date_value.day)
 				dest[field_lf] = fmt.Sprintf("%02d-%02d-%02d", date_value.year, date_value.month, date_value.day)
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
@@ -3437,7 +3508,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 			}
 			interval.time = int64(binary.LittleEndian.Uint64(fieldDataP[:fldlen-4]))
 			byteBuf := fieldDataP[fldlen-4 : fldlen]
-			interval.month = int(*(*int32)(unsafe.Pointer(&byteBuf[0])))
+			interval.month = int(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			dest[field_lf] = IntervalToText(&interval)
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=INTERVAL, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 			break
@@ -3450,7 +3521,7 @@ func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
 
 			timetz_value.time = int64(binary.LittleEndian.Uint64(fieldDataP[:fldlen-4]))
 			byteBuf := fieldDataP[fldlen-4 : fldlen]
-			timetz_value.zone = int(*(*int32)(unsafe.Pointer(&byteBuf[0])))
+			timetz_value.zone = int(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			/*** convert to TIME_STRUCT ***/
 			dest[field_lf] = timetz_out_timetzadt(&timetz_value)
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
@@ -3545,64 +3616,81 @@ func (cn *conn) Sock_clear_socket() {
 	cn.c.Read(p)
 }
 
+// Conn_processAuthResponse reads the server messages after the password
+// until ReadyForQuery. Every read error ends the loop: the connection is
+// marked bad and the error goes to the caller (#49). Before #49 an EOF here
+// made the loop spin forever, and so did an unexpected message type.
 func (cn *conn) Conn_processAuthResponse() (status bool, err error) {
-	flg := false
-	res := true
-	for flg != true {
-		t, _ := cn.recvSingleByte()
+	fail := func(e error) (bool, error) {
+		cn.bad = true
+		return false, elog.Fatalf(chopPath(funName()), "authentication: %v", e)
+	}
+	for {
+		t, err := cn.recvSingleByte()
+		if err != nil {
+			return fail(err)
+		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", t)
 		if t != 'R' && t != 'N' && t != 'E' {
-			cn.recv_n_bytes(8) // do not use this just ignore
+			if _, err := cn.recv_n_bytes(8); err != nil { // do not use this just ignore
+				return fail(err)
+			}
 		}
 		switch t {
 		case 'R':
-			x, _ := cn.recv_n_bytes(4)
+			x, err := cn.recv_n_bytes(4)
+			if err != nil {
+				return fail(err)
+			}
 			areq := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response  %d \n", areq)
 
 		case 'K':
-			x, _ := cn.recv_n_bytes(8)
-
+			x, err := cn.recv_n_bytes(8)
+			if err != nil {
+				return fail(err)
+			}
 			areq := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", areq)
-
 			areq = x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response KEY  %d \n", areq)
 
 		case 'Z':
 			elog.Debugln(chopPath(funName()), "Authentication Successful")
-			flg = true
-			break
+			return true, nil
 
 		case 'E':
-			responseBuf, _ := cn.recv_n_bytes(2000)
+			// The server sends a short text and closes the session, so a read
+			// error after part of the text is expected: report the text.
+			responseBuf, rerr := cn.recv_n_bytes(2000)
 			errorString := responseBuf.string()
-			err = errors.New(errorString)
-			elog.Fatalf(chopPath(funName()), errorString)
-			res = false
-			flg = true
+			if errorString == "" && rerr != nil {
+				return fail(rerr)
+			}
+			cn.bad = true
+			elog.Fatalf(chopPath(funName()), "%s", errorString)
+			return false, errors.New(errorString)
 
 		case 'N':
-			cn.recv_n_bytes(4) // ignore first 4 bytes
-			x, _ := cn.recv_n_bytes(4)
+			if _, err := cn.recv_n_bytes(4); err != nil { // ignore first 4 bytes
+				return fail(err)
+			}
+			x, err := cn.recv_n_bytes(4)
+			if err != nil {
+				return fail(err)
+			}
 			len := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend message(Notice) length %d\n", len)
-
-			responseBuf, _ := cn.recv_n_bytes(len)
-			notice := &rows{cn: cn}
-			notice.noticetag = responseBuf.string()
-			elog.Infof(chopPath(funName()), "Message(Notice) received %s\n", notice.noticetag)
+			responseBuf, err := cn.recv_n_bytes(len)
+			if err != nil {
+				return fail(err)
+			}
+			elog.Infof(chopPath(funName()), "Message(Notice) received %s\n", responseBuf.string())
 
 		default:
-			err = elog.Fatalf(chopPath(funName()), "Unexpected response: %q", t)
-			res = false
+			return fail(fmt.Errorf("unexpected response: %q", t))
 		}
 	}
-	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return res, err
-	}
-	return res, nil
 }
 
 func isJWT(token string) bool {
@@ -3616,19 +3704,30 @@ func isJWT(token string) bool {
 func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	var x readBuf
-	t, _ := cn.recvSingleByte() //Expecting 'R'
-	if t == 'N' {
-		t, _ = cn.recvSingleByte() //Expecting 'R'
+	t, err := cn.recvSingleByte() //Expecting 'R'
+	if err == nil && t == 'N' {
+		t, err = cn.recvSingleByte() //Expecting 'R'
+	}
+	if err != nil {
+		cn.bad = true
+		return false, err
 	}
 	elog.Debugf(chopPath(funName()), "Backend response  %c\n", t)
 
 	if t != 'R' {
-		errBuf, _ := cn.recv_n_bytes(500) // Read the error message from backend
+		cn.bad = true
+		errBuf, rerr := cn.recv_n_bytes(500) // Read the error message from backend
 		errMsg := errBuf.string()
+		if errMsg == "" && rerr != nil {
+			return false, rerr
+		}
 		return false, errors.New(errMsg)
 	}
 
-	x, _ = cn.recv_n_bytes(4) //type of password
+	if x, err = cn.recv_n_bytes(4); err != nil { //type of password
+		cn.bad = true
+		return false, err
+	}
 
 	res := true
 	switch code := x.int32(); code {
@@ -3654,7 +3753,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_MD5: //md5
 		elog.Debugln(chopPath(funName()), "Password type MD5")
-		salt, _ := cn.recv_n_bytes(2) //salt value
+		salt, err := cn.recv_n_bytes(2) //salt value
+		if err != nil {
+			cn.bad = true
+			return false, err
+		}
 		saltStr := string(salt)
 		w := cn.writeBuf('p')
 
@@ -3677,7 +3780,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_SHA256:
 		elog.Debugln(chopPath(funName()), "Password type SHA256")
-		salt, _ := cn.recv_n_bytes(2) //salt value
+		salt, err := cn.recv_n_bytes(2) //salt value
+		if err != nil {
+			cn.bad = true
+			return false, err
+		}
 		saltStr := string(salt)
 		w := cn.writeBuf('p')
 		sFinal := ""

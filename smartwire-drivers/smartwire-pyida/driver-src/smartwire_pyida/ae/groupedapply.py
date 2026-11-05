@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
-# (upstream: nzpyida).
+# (upstream: nzpyida). The grouping column (index) must be a column of the
+# data frame and enters SQL through quote_identifier (#13).
 # -----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -17,6 +18,7 @@ In-Database User defined functions
 import inspect
 import textwrap
 from smartwire_pyida.ae import shaper, result_builder
+from smartwire_pyida.utils import quote_identifier
 
 
 class NZFunGroupedApply(object):
@@ -76,8 +78,18 @@ class NZFunGroupedApply(object):
                     ", table with final (" + ae_name + columns_string + ")) as ae_output"
         else:
             ae_name = "nzpyida..py_udtf_any"
-            query = "(select row_number() over (partition by " + self.index + " order by " + self.index + ") as  rn,  count(*)  over (partition" + \
-                    " by " + self.index + ") as   ct,    " + self.table_name + ".*   from " + self.table_name + ") as input_t"
+            # (#13) The grouping column was concatenated as is. It must name a
+            # column of the frame; its catalog name is quoted so case and
+            # special characters are kept exactly.
+            # Match without regard to case (Netezza folded the unquoted name
+            # before), then quote the catalog name of the column.
+            matches = [c for c in self.df.columns.tolist()
+                       if isinstance(self.index, str) and c.upper() == self.index.upper()]
+            if len(matches) != 1:
+                raise ValueError("index %r is not one column of the data frame" % (self.index,))
+            idx = quote_identifier(matches[0])
+            query = "(select row_number() over (partition by " + idx + " order by " + idx + ") as  rn,  count(*)  over (partition" + \
+                    " by " + idx + ") as   ct,    " + self.table_name + ".*   from " + self.table_name + ") as input_t"
             query = "select ae_output.* from " + \
                     query + \
                     ", table with final (" + ae_name + "(rn,ct," + columns_string + ")) as ae_output"

@@ -77,6 +77,8 @@ defmodule SmartWire do
 
   # (#44) Largest external-table block size the client accepts; matches C.
   @ext_max_block_size 16 * 1024 * 1024
+  # The only text a refused load puts on the wire (#51): no path, no root, no errno.
+  @ext_policy_msg "external table path refused by client policy"
 
   # ---- public API ------------------------------------------------------------
 
@@ -708,8 +710,7 @@ defmodule SmartWire do
     # Refused: keep speaking the protocol (ack and stream as usual) but send the
     # bytes to the null device, so nothing lands outside local_data_dir. The
     # statement fails at 'Z'.
-    target = checked_ext_path(conn, path) || null_device()
-    {:ok, f} = File.open(target, [:append, :binary])
+    f = open_ext_write(conn, checked_ext_path(conn, path))
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
@@ -762,19 +763,22 @@ defmodule SmartWire do
 
     case checked_ext_path(conn, path) do
       nil ->
-        # The server waits for data blocks: answer DONE (an early return would
-        # desync the connection). The statement fails at 'Z'.
-        transport_send(conn, <<@extab_done::signed-32>>)
+        # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+        # (DONE reads as an empty file) and never the detail (the resolved path,
+        # the root or errno text would let a server probe the client's file
+        # system). The detail stays in the local error.
+        detail = Process.delete({__MODULE__, :ext_refused}) || "refused"
+        ext_load_fail(conn, {:policy, detail}, path)
 
       load_from ->
-        ext_load_open(conn, load_from, block_size)
+        ext_load_open(conn, load_from, block_size, path)
     end
   end
 
-  defp ext_load_open(conn, path, block_size) do
+  defp ext_load_open(conn, path, block_size, sent_name) do
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
-    case File.open(path, [:read, :binary]) do
+    case open_ext_file(conn, path, [:read, :binary], true) do
       {:ok, f} ->
         result = stream_file(conn, f, block_size)
         File.close(f)
@@ -782,6 +786,9 @@ defmodule SmartWire do
           :ok -> transport_send(conn, <<@extab_done::signed-32>>)
           {:error, reason} -> ext_load_fail(conn, reason, path)
         end
+
+      {:refused, reason} ->
+        ext_load_fail(conn, {:policy, reason}, sent_name)
 
       {:error, reason} ->
         ext_load_fail(conn, reason, path)
@@ -804,14 +811,15 @@ defmodule SmartWire do
   # close the socket: the next call on this connection fails at once with
   # "connection is closed". Never sends DONE: that reads as an empty file.
   defp ext_load_fail(conn, reason, path) do
-    msg =
+    {msg, wire_msg} =
       case reason do
-        {:message, m} -> m
-        _ -> reason |> :file.format_error() |> to_string()
+        {:policy, m} -> {m, @ext_policy_msg}
+        {:message, m} -> {m, m}
+        _ -> m = reason |> :file.format_error() |> to_string(); {m, m}
       end
 
     frame =
-      for s <- [msg, path], into: <<@extab_error::signed-32>> do
+      for s <- [wire_msg, path], into: <<@extab_error::signed-32>> do
         s = binary_part(s, 0, min(byte_size(s), 32767))
         <<byte_size(s)::16, s::binary>>
       end
@@ -854,8 +862,7 @@ defmodule SmartWire do
     suffix = %{1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats"} |> Map.get(log_type, ".log")
     # A refusal must NOT return early: the log stream is already in flight.
     # Drain to the terminator and write nothing.
-    target = checked_ext_path(conn, Path.join(dir, name <> suffix)) || null_device()
-    {:ok, f} = File.open(target, [:append, :binary])
+    f = open_ext_write(conn, checked_ext_path(conn, Path.join(dir, name <> suffix)))
     receive_log_blocks(conn, f)
     File.close(f)
   end
@@ -865,6 +872,114 @@ defmodule SmartWire do
     if n > 0 do
       IO.binwrite(f, read_n(conn, n))
       receive_log_blocks(conn, f)
+    end
+  end
+
+  # (#51) Open a path that checked_ext_path approved. Returns {:ok, io},
+  # {:refused, reason} or {:error, posix}. With no local_data_dir this is the
+  # plain File.open the driver always did.
+  #
+  # Erlang has no O_NOFOLLOW and cannot fstat an opened file, so the check is
+  # best effort and NOT race free: read_link_info on the final component before
+  # and after the open must show the same file (type, inode, device), never a
+  # symlink or a directory, and a regular file must have link count 1. A swap
+  # between the second read_link_info and the use of the handle is not
+  # detected. A FIFO and a device both report type `other` and are both
+  # allowed. For a load, the real path must still be inside the root.
+  defp open_ext_file(%{local_data_dir: dir}, path, modes, _check_root) when dir in [nil, ""],
+    do: File.open(path, modes)
+
+  defp open_ext_file(%{local_data_dir: dir}, path, modes, check_root) do
+    pre = File.lstat(path)
+    refuse = fn why -> {:refused, "external-table path refused: #{inspect(path)} #{why}"} end
+
+    case pre do
+      {:ok, %{type: :symlink}} ->
+        refuse.("is a symbolic link; local_data_dir forbids following links")
+
+      _ ->
+        case File.open(path, modes) do
+          {:ok, f} ->
+            case verify_opened(pre, dir, check_root, path) do
+              :ok ->
+                {:ok, f}
+
+              {:refused, why} ->
+                File.close(f)
+                refuse.(why)
+            end
+
+          other ->
+            other
+        end
+    end
+  end
+
+  defp verify_opened(pre, dir, check_root, path) do
+    post = File.lstat(path)
+
+    cond do
+      match?({:ok, %{type: :symlink}}, post) ->
+        {:refused, "became a symbolic link during the open"}
+
+      not match?({:ok, _}, post) ->
+        {:refused, "vanished during the open"}
+
+      match?({:ok, _}, pre) and not same_file?(elem(pre, 1), elem(post, 1)) ->
+        {:refused, "changed between the check and the open"}
+
+      elem(post, 1).type == :directory ->
+        {:refused, "is a directory"}
+
+      elem(post, 1).type == :regular and elem(post, 1).links != 1 ->
+        {:refused,
+         "is a regular file with link count #{elem(post, 1).links}, not 1 (hard link); " <>
+           "local_data_dir forbids it"}
+
+      check_root ->
+        prefix = String.trim_trailing(elem(realpath_or(dir), 1), "/") <> "/"
+
+        case realpath(path) do
+          {:ok, real} ->
+            if String.starts_with?(real, prefix),
+              do: :ok,
+              else: {:refused, "resolves to #{inspect(real)}, outside the configured local_data_dir"}
+
+          {:error, _} ->
+            {:refused, "cannot be resolved"}
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp realpath_or(dir) do
+    case realpath(dir) do
+      {:ok, r} -> {:ok, r}
+      _ -> {:ok, dir}
+    end
+  end
+
+  defp same_file?(a, b),
+    do: a.type == b.type and a.inode == b.inode and a.major_device == b.major_device
+
+  # Unload and log open: a refusal goes to the null device, as a containment
+  # refusal does; the statement fails at ReadyForQuery.
+  defp open_ext_write(_conn, nil), do: elem(File.open(null_device(), [:append, :binary]), 1)
+
+  defp open_ext_write(conn, target) do
+    case open_ext_file(conn, target, [:append, :binary], false) do
+      {:ok, f} ->
+        f
+
+      {:refused, reason} ->
+        ext_refuse(reason)
+        {:ok, f} = File.open(null_device(), [:append, :binary])
+        f
+
+      {:error, reason} ->
+        raise Error, message: "cannot open #{target}: #{:file.format_error(reason)}"
     end
   end
 

@@ -114,13 +114,26 @@ public sealed class WireProtocol : IDisposable
         if (b < 0) throw new SmartWireException("connection closed by server");
         return (byte)b;
     }
+    /// <summary>Upper bound for one server-supplied length (#52). A real
+    /// message body is far smaller; 1 GiB is the 64-bit varlena ceiling.</summary>
+    internal const int MaxMessageBytes = 1 << 30;
+    private const int ReadChunk = 1 << 20;
+
+    /// <summary>Read exactly n bytes. n comes from the server (#52): a
+    /// negative or absurd length is a protocol error, never an
+    /// OverflowException, and the buffer grows only as bytes arrive, so a
+    /// lying length followed by EOF cannot force a huge allocation.</summary>
     private byte[] ReadN(int n)
     {
-        var buf = new byte[n];
+        if (n < 0 || n > MaxMessageBytes)
+            throw new SmartWireException($"malformed server message: length {n} is out of range");
+        var buf = new byte[Math.Min(n, ReadChunk)];
         int off = 0;
         while (off < n)
         {
-            int r = _s.Read(buf, off, n - off);
+            if (off == buf.Length)
+                Array.Resize(ref buf, (int)Math.Min((long)n, (long)buf.Length * 2));
+            int r = _s.Read(buf, off, buf.Length - off);
             if (r <= 0) throw new SmartWireException("connection closed mid-message");
             off += r;
         }
@@ -375,7 +388,12 @@ public sealed class WireProtocol : IDisposable
             if (r == 'N') { hsVersion = version; break; }
             if (r == 'M')
             {
-                version = (ushort)(ReadByte() - '0');
+                int offered = ReadByte() - '0';
+                // #52: the server may only walk DOWN; anything else is
+                // malformed and would loop forever.
+                if (offered < 1 || offered >= version)
+                    throw new SmartWireException($"version negotiation: server offered invalid version {offered}");
+                version = (ushort)offered;
                 Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
             }
             else if (r == 'E') throw new SmartWireException($"version negotiation: authentication failed: {ReadErrorBody()} (frame 'E')");
@@ -518,8 +536,12 @@ public sealed class WireProtocol : IDisposable
         finally { neg.Dispose(); }
     }
 
-    /// <summary>Test seam: replace the transport stream.</summary>
-    internal void UseStream(Stream s) => _s = s;
+    private const int MaxGssRounds = 8;
+
+    /// <summary>Test seam: replace the transport stream. Query() then runs
+    /// against it without a TcpClient.</summary>
+    internal void UseStream(Stream s) { _s = s; _streamOnly = true; }
+    private bool _streamOnly;
 
     /// <summary>The GSS continuation loop, split from the context build so a
     /// test can drive it with a fake context. AUTH_OK is accepted only after
@@ -533,6 +555,7 @@ public sealed class WireProtocol : IDisposable
                 throw KerberosAuth.TranslateStatusFailure(status, Host);
             if (outgoing is { Length: > 0 }) Send(outgoing);
             bool serverSentToken = false;
+            int rounds = 0;
 
             // Loop through AUTH_REQ_GSS_CONTINUE rounds (normally exactly one,
             // carrying the server's AP-REP, per PROTOCOL.md's single-round-trip
@@ -578,13 +601,18 @@ public sealed class WireProtocol : IDisposable
                 }
                 if (c != AUTH_REQ_GSS_CONTINUE)
                     throw new SmartWireException($"GSS auth: unexpected code {c} (expected GSS_CONTINUE=8 or OK=0)");
+                // #52: a Kerberos exchange is one round; a server that
+                // never stops sending CONTINUE must not keep us here.
+                if (++rounds > MaxGssRounds)
+                    throw new SmartWireException($"GSS auth: more than {MaxGssRounds} continuation rounds; refusing");
                 serverSentToken = true;
                 byte[] serverToken = ReadN(ReadI32());
                 byte[]? next = neg.GetOutgoingBlob(serverToken, out status);
-                if (status == NegotiateAuthenticationStatusCode.GenericFailure
-                    || status == NegotiateAuthenticationStatusCode.InvalidToken
-                    || status == NegotiateAuthenticationStatusCode.CredentialsExpired
-                    || status == NegotiateAuthenticationStatusCode.InvalidCredentials)
+                // #52: every status other than Completed/ContinueNeeded is a
+                // failure (OutOfSequence, MessageAltered, ...), reported
+                // here rather than as a later "context not complete".
+                if (status != NegotiateAuthenticationStatusCode.Completed
+                    && status != NegotiateAuthenticationStatusCode.ContinueNeeded)
                     throw KerberosAuth.TranslateStatusFailure(status, Host);
                 if (next is { Length: > 0 }) Send(next);
                 // If next is empty/null and status is Completed, the context is
@@ -603,7 +631,7 @@ public sealed class WireProtocol : IDisposable
     public NpsResult? Query(string sql)
     {
         // (#29) a load error ends the session and closes the connection
-        if (_tcp is null) throw new SmartWireException("connection is closed");
+        if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         var q = Encoding.UTF8.GetBytes(sql);
         var msg = new byte[q.Length + 6];
@@ -642,16 +670,21 @@ public sealed class WireProtocol : IDisposable
                     case 'T': // row descriptor
                     {
                         var body = ReadN(ReadI32());
-                        var p = new Cursor(body);
-                        int n = p.I16();
-                        res = new NpsResult();
-                        for (int i = 0; i < n; i++)
+                        res = Malformed("'T' row descriptor", () =>
                         {
-                            string name = p.CStr();
-                            int oid = p.I32();
-                            p.I16(); p.I32(); p.U8(); // typlen, atttypmod, format
-                            res.Columns.Add(new NpsColumn(name, oid));
-                        }
+                            var p = new Cursor(body);
+                            int n = p.I16();
+                            if (n < 0) throw new ArgumentException($"{n} columns");
+                            var t = new NpsResult();
+                            for (int i = 0; i < n; i++)
+                            {
+                                string name = p.CStr();
+                                int oid = p.I32();
+                                p.I16(); p.I32(); p.U8(); // typlen, atttypmod, format
+                                t.Columns.Add(new NpsColumn(name, oid));
+                            }
+                            return t;
+                        });
                         break;
                     }
                     case 'D': // PG-style row: null bitmap (MSB first) + len-prefixed values
@@ -659,29 +692,37 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'D' before 'T'");
                         int n = res.Columns.Count;
-                        var p = new Cursor(body);
-                        var bm = p.Take((n + 7) / 8);
-                        var row = new string?[n];
-                        for (int i = 0; i < n; i++)
+                        res.Rows.Add(Malformed("'D' data row", () =>
                         {
-                            bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
-                            if (!present) { row[i] = null; continue; }
-                            int inclLen = p.I32(); // includes its own 4 bytes
-                            // on our UTF-8 session every 'D'-format value is UTF-8
-                            row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
-                        }
-                        res.Rows.Add(row);
+                            var p = new Cursor(body);
+                            var bm = p.Take((n + 7) / 8);
+                            var row = new string?[n];
+                            for (int i = 0; i < n; i++)
+                            {
+                                bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
+                                if (!present) { row[i] = null; continue; }
+                                int inclLen = p.I32(); // includes its own 4 bytes
+                                // on our UTF-8 session every 'D'-format value is UTF-8
+                                row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
+                            }
+                            return row;
+                        }));
                         break;
                     }
                     case 'X': // dbos tuple descriptor (real-table scans)
-                        _dbos = DbosDesc.Parse(ReadN(ReadI32()));
+                    {
+                        var body = ReadN(ReadI32());
+                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body));
                         break;
+                    }
                     case 'Y': // dbos data tuple
                     {
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'Y' before 'T'");
                         if (_dbos is null) throw new SmartWireException("'Y' before 'X'");
-                        res.Rows.Add(_dbos.DecodeTuple(body, res.Columns.Count));
+                        var desc = _dbos;
+                        int cols = res.Columns.Count;
+                        res.Rows.Add(Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols)));
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -725,6 +766,19 @@ public sealed class WireProtocol : IDisposable
         finally
         {
             unloadFile?.Dispose(); // never leak the handle on an error path
+        }
+    }
+
+    /// <summary>#52: run a decoder over a server-supplied body. An offset,
+    /// length or count that points outside the body is a malformed message,
+    /// reported as SmartWireException, never IndexOutOfRange/Overflow.</summary>
+    private static TR Malformed<TR>(string what, Func<TR> decode)
+    {
+        try { return decode(); }
+        catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException
+                                  or OverflowException or OutOfMemoryException)
+        {
+            throw new SmartWireException($"malformed server message: {what}: {e.Message}", e);
         }
     }
 
@@ -845,7 +899,10 @@ public sealed class WireProtocol : IDisposable
             return null;
         }
 
-        string rootPrefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        // TrimEndingDirectorySeparator keeps a bare root ("/"), so add the
+        // separator only when it is not already there: "/" must not become "//".
+        string trimmed = Path.TrimEndingDirectorySeparator(root);
+        string rootPrefix = Path.EndsInDirectorySeparator(trimmed) ? trimmed : trimmed + Path.DirectorySeparatorChar;
         if (resolved != Path.TrimEndingDirectorySeparator(root) && !resolved.StartsWith(rootPrefix, StringComparison.Ordinal))
         {
             ExtRefuse($"external-table path refused: the server asked for \"{candidate}\", which "
@@ -854,7 +911,151 @@ public sealed class WireProtocol : IDisposable
                     + "appliance (or something impersonating one) names a path outside the allowlist.");
             return null;
         }
+        _extRoot = Path.TrimEndingDirectorySeparator(root);
         return resolved;
+    }
+
+    // ---- #51: open the final component without following a link -----------
+
+    /// <summary>The canonical LocalDataDir of the last containment check.</summary>
+    private string _extRoot = "";
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int SysOpen(string path, int flags, int mode);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int SysStatx(int dirfd, string path, int flags, uint mask, byte[] buf);
+
+    private const int ELOOP = 40;
+    private const ushort S_IFMT = 0xF000, S_IFREG = 0x8000, S_IFIFO = 0x1000;
+
+    /// <summary>Linux open(2) flags. O_NOFOLLOW is 0x20000 on x86/x64 and
+    /// 0x8000 on the asm-generic ABI (arm64); the other flags are shared.</summary>
+    private static int LinuxFlags(bool write)
+    {
+        // O_NOFOLLOW differs per Linux architecture. Map the known ones and
+        // fail closed on any other: a wrong value would silently follow links.
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+        int noFollow = arch switch
+        {
+            System.Runtime.InteropServices.Architecture.X64
+                or System.Runtime.InteropServices.Architecture.X86
+                or System.Runtime.InteropServices.Architecture.S390x
+                or System.Runtime.InteropServices.Architecture.LoongArch64 => 0x20000,
+            System.Runtime.InteropServices.Architecture.Arm
+                or System.Runtime.InteropServices.Architecture.Arm64
+                or System.Runtime.InteropServices.Architecture.Ppc64le => 0x8000,
+            _ => throw new SmartWireException(
+                $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
+        };
+        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000;
+        return (write ? O_WRONLY | O_CREAT | O_APPEND : 0) | O_CLOEXEC | noFollow;
+    }
+
+    /// <summary>
+    /// #51: open a contained path (LocalDataDir is set) so that a link at the
+    /// final component is refused, and check the OPENED file: a FIFO passes; a
+    /// regular file must have link count 1, so a hard link to a file outside
+    /// the root is refused. For a load (read) the opened file's real path must
+    /// also stay inside the root. Returns the stream, or the refusal reason.
+    /// </summary>
+    /// <remarks>
+    /// Linux: open(O_NOFOLLOW) closes the check/open race for the final
+    /// component; statx(AT_EMPTY_PATH) on the descriptor gives the type and the
+    /// link count; /proc/self/fd gives the real path. Other platforms: .NET
+    /// has no public no-follow open or link count, so the final component is
+    /// checked for a link (ReparsePoint/LinkTarget) before and after the open.
+    /// That leaves a short race window and no hard-link check there.
+    /// </remarks>
+    private FileStream? OpenContained(string path, bool write, out string? refused)
+    {
+        refused = null;
+        if (!OperatingSystem.IsLinux())
+        {
+            if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
+            var fs = write ? new FileStream(path, FileMode.Append, FileAccess.Write) : File.OpenRead(path);
+            if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            return fs;
+        }
+
+        string real = "";
+        int fd = SysOpen(path, LinuxFlags(write), Convert.ToInt32("666", 8));
+        if (fd < 0)
+        {
+            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
+            if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
+            if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': errno {errno}");
+        }
+        var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, ownsHandle: true);
+        try
+        {
+            var st = new byte[256];
+            const int AT_EMPTY_PATH = 0x1000;
+            const uint STATX_TYPE = 0x1, STATX_NLINK = 0x4;
+            if (SysStatx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_NLINK, st) != 0)
+                throw new IOException($"cannot stat '{path}': errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+            uint nlink = BitConverter.ToUInt32(st, 16);
+            ushort mode = BitConverter.ToUInt16(st, 28);
+            bool fifo = (mode & S_IFMT) == S_IFIFO, regular = (mode & S_IFMT) == S_IFREG;
+            if (!fifo && !regular)
+                refused = "the opened file is neither a regular file nor a FIFO";
+            else if (regular && nlink != 1)
+                refused = $"the opened file has {nlink} hard links (a hard link may point outside LocalDataDir)";
+            else
+            {
+                // The real path of the OPENED descriptor, for loads and writes
+                // alike: a parent directory swapped after the name check shows up
+                // here (#51).
+                real = new FileInfo($"/proc/self/fd/{fd}").LinkTarget ?? "";
+                string rp = _extRoot.EndsWith('/') ? _extRoot : _extRoot + "/";
+                if (real != _extRoot && !real.StartsWith(rp, StringComparison.Ordinal))
+                    refused = $"the opened file resolves to \"{real}\", outside LocalDataDir \"{_extRoot}\"";
+            }
+            if (refused is not null)
+            {
+                handle.Dispose();
+                // No cleanup by path: a delete by name after the check could
+                // remove a file swapped in by someone else. A refused write open
+                // can leave an empty file; nothing is written to it.
+                return null;
+            }
+            var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
+            if (write && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
+            return stream;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsLink(string path)
+    {
+        var fi = new FileInfo(path);
+        if (fi.LinkTarget is not null) return true;   // also a dangling link
+        return fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0;
+    }
+
+    /// <summary>Open an unload/log target. Unset LocalDataDir: unchanged. A
+    /// #51 refusal records the reason and returns Stream.Null, so the bytes go
+    /// nowhere and the statement fails at ReadyForQuery.</summary>
+    private Stream OpenExtWrite(string target)
+    {
+        if (LocalDataDir is null) return new FileStream(target, FileMode.Append, FileAccess.Write);
+        FileStream? fs;
+        string? why;
+        try { fs = OpenContained(target, write: true, out why); }
+        catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
+        {
+            why = $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}";
+            fs = null;
+        }
+        if (fs is not null) return fs;
+        ExtRefuse($"external-table path refused: \"{target}\": {why} (#51 LocalDataDir check)");
+        return Stream.Null;
     }
 
     /// <summary>'u' — unload init: preamble (ignored), reserved, path. Open
@@ -874,7 +1075,7 @@ public sealed class WireProtocol : IDisposable
         string? target = CheckedExtTabPath(path);
         Stream f = target is null
             ? Stream.Null
-            : new FileStream(target, FileMode.Append, FileAccess.Write);
+            : OpenExtWrite(target);
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
@@ -908,6 +1109,22 @@ public sealed class WireProtocol : IDisposable
         finally { f.Dispose(); }
     }
 
+    private const int MaxBlockBytes = 64 << 20;
+    private const int MaxNameBytes = 64 << 10;
+
+    /// <summary>NUL-terminated name from the server, bounded (#52).</summary>
+    private List<byte> ReadCString(string what)
+    {
+        var name = new List<byte>();
+        for (byte b; (b = ReadByte()) != 0;)
+        {
+            if (name.Count >= MaxNameBytes)
+                throw new SmartWireException($"{what}: file name longer than {MaxNameBytes} bytes");
+            name.Add(b);
+        }
+        return name;
+    }
+
     private string ReadPrefixed16()
     {
         var b = ReadN(2);
@@ -920,29 +1137,54 @@ public sealed class WireProtocol : IDisposable
     private void ExtLoadFile()
     {
         ReadN(4); // fixed pad
-        var name = new List<byte>();
-        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        var name = ReadCString("external table load");
         ReadN(4); // host version
         _s.Write(I32(1)); // client version = 1
         _s.Flush();
         ReadN(4); // format (unused)
         int blockSize = ReadI32();
+        // #52: the server picks the block size; bound it before new byte[].
+        if (blockSize <= 0 || blockSize > MaxBlockBytes)
+            throw new SmartWireException($"external table load: server block size {blockSize} is out of range");
         string path = Encoding.UTF8.GetString(name.ToArray());
         string? loadFrom = CheckedExtTabPath(path);
         if (loadFrom is null)
         {
-            // The version exchange has happened and the server is waiting for data
-            // blocks, so send an immediate DONE instead of abandoning the
-            // conversation; an early return would desync the connection.
-            _s.Write(I32(EXTAB_SOCK_DONE));
-            _s.Flush();
+            // Refused by LocalDataDir. Send ERROR, never DONE: DONE reads as an
+            // empty file and an autocommit load would commit 0 rows (#51).
+            ExtLoadRefused(path, _extRefused ?? "external-table path refused by LocalDataDir");
             return;
         }
         // A file that cannot be opened or read (#29) is answered with
         // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
         // then ends the session, so ExtLoadFailed closes the connection.
         FileStream file;
-        try { file = File.OpenRead(loadFrom); }
+        try
+        {
+            if (LocalDataDir is null) file = File.OpenRead(loadFrom);
+            else
+            {
+                // #51: a link or an escaping real path is answered with
+                // EXTAB_SOCK_ERROR, never DONE, like an unreadable file.
+                FileStream? opened;
+                string? why;
+                try { opened = OpenContained(loadFrom, write: false, out why); }
+                catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
+                {
+                    // statx missing (musl < 1.2.5), ENOSYS (kernel < 4.11), no
+                    // /proc, or an unknown architecture: the check cannot run,
+                    // so refuse (fail closed) and keep the protocol in step.
+                    ExtLoadRefused(path, $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}");
+                    return;
+                }
+                if (opened is null)
+                {
+                    ExtLoadRefused(path, $"refused by the LocalDataDir check (#51): {why}");
+                    return;
+                }
+                file = opened;
+            }
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             ExtLoadFailed(path, e);
@@ -981,6 +1223,23 @@ public sealed class WireProtocol : IDisposable
         _s.Flush();
     }
 
+    /// <summary>(#51) A load refused by LocalDataDir. The server gets the
+    /// EXTAB_SOCK_ERROR frame with a fixed text and its own file name only: the
+    /// detailed reason (resolved path, the root) would let a hostile server probe
+    /// the client file system. The caller gets the detail. Always throws.</summary>
+    private void ExtLoadRefused(string path, string localReason)
+    {
+        _extRefused = null;
+        try { ExtLoadFailed(path, new IOException(RefusalText)); }
+        catch (SmartWireException)
+        {
+            throw new SmartWireException(
+                $"external table load refused: {localReason}; the server ended the session, the connection is closed");
+        }
+    }
+
+    internal const string RefusalText = "external table path refused by client policy";
+
     /// <summary>(#29) The client file cannot be opened or read. Send
     /// EXTAB_SOCK_ERROR: int32 status, then the message and the object (the file
     /// name), each as int16 length + bytes (capped at 32767). The server answers
@@ -991,7 +1250,7 @@ public sealed class WireProtocol : IDisposable
     {
         // .NET's own text for a missing file ("Could not find file ...") has no
         // OS error text, so lead with the POSIX wording the other drivers send.
-        string why = cause switch
+        string why = cause.Message == RefusalText ? RefusalText : cause switch
         {
             FileNotFoundException or DirectoryNotFoundException => $"No such file or directory ({cause.Message})",
             UnauthorizedAccessException => $"Permission denied ({cause.Message})",
@@ -1028,8 +1287,7 @@ public sealed class WireProtocol : IDisposable
     {
         int dirLen = ReadI32();
         string dir = Encoding.UTF8.GetString(ReadN(dirLen)).TrimEnd('\0').Trim();
-        var name = new List<byte>();
-        for (byte b; (b = ReadByte()) != 0;) name.Add(b);
+        var name = ReadCString("external table log");
         int logType = ReadI32();
         string suffix = logType switch { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
         string path = Path.Combine(dir, Encoding.UTF8.GetString(name.ToArray()) + suffix);
@@ -1039,7 +1297,7 @@ public sealed class WireProtocol : IDisposable
         string? logTo = CheckedExtTabPath(path);
         using Stream f = logTo is null
             ? Stream.Null
-            : new FileStream(logTo, FileMode.Append, FileAccess.Write);
+            : OpenExtWrite(logTo);
         while (true)
         {
             int n = ReadI32();
@@ -1080,6 +1338,8 @@ public sealed class WireProtocol : IDisposable
         }
         public byte[] Take(int n)
         {
+            if (n < 0 || n > _b.Length - _p)
+                throw new ArgumentOutOfRangeException(nameof(n), $"length {n} exceeds the message body");
             var s = new byte[n];
             Array.Copy(_b, _p, s, 0, n);
             _p += n;

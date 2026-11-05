@@ -39,6 +39,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.SslVerifyParamTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
+  biz.smartassociates.smartwire.jdbc.proto.ExtTabLinkTest
   biz.smartassociates.smartwire.jdbc.proto.SspiHelperPathTest
   biz.smartassociates.smartwire.jdbc.proto.TlsStripTest
   biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest

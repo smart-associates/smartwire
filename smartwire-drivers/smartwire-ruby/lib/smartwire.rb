@@ -86,6 +86,8 @@ module SmartWire
     EXTAB_SOCK_DATA  = 1
     EXTAB_SOCK_ERROR = 2
     EXTAB_SOCK_DONE  = 3
+    # The only text a refused load puts on the wire (#51): no path, no root, no errno.
+    EXT_POLICY_MSG = 'external table path refused by client policy'
 
     # dbos field type codes (the DBOS engine enum, not PG OIDs)
     SW_DOUBLE = 2; SW_INT = 3; SW_FLOAT = 4; SW_DATE = 6; SW_NUMERIC = 7
@@ -766,6 +768,99 @@ module SmartWire
       resolved
     end
 
+    # (#51) Raised by open_ext_file when the OPENED file breaks the
+    # local_data_dir rules. Internal: callers turn it into the refusal path.
+    class ExtPathRefused < StandardError; end
+
+    # Open a path that checked_ext_path already approved. With local_data_dir
+    # unset this is the plain open the driver always did. With it set:
+    #   1. open the final component with O_NOFOLLOW, so a symlink there fails
+    #      (ELOOP) instead of being followed;
+    #   2. check the OPENED file, not the name: a FIFO is allowed, a regular
+    #      file must have link count 1 (a hard link to a file outside the root
+    #      has count 2 or more), anything else (device, socket) is refused;
+    #   3. for a load, realpath of the opened name must still be inside the
+    #      root (a rename between the check and the open).
+    # The no-follow open flag, or 0 where the platform has none. Its own
+    # method so a test can force the fallback.
+    def ext_nofollow_flag
+      File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0
+    end
+
+    def open_ext_file(path, write, inside_root_check)
+      if @local_data_dir.nil? || @local_data_dir.empty?
+        return File.open(path, write ? 'ab' : 'rb')
+      end
+
+      nofollow = ext_nofollow_flag
+      # No no-follow open flag on this platform: never open blindly. lstat the
+      # final component and refuse a symlink; after the open, the opened handle
+      # must be the same file (dev + ino) as the name (checked below).
+      pre = nil
+      if nofollow.zero?
+        pre = begin
+          File.lstat(path)
+        rescue Errno::ENOENT
+          nil
+        end
+        if pre&.symlink?
+          raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
+                                'and local_data_dir forbids following links'
+        end
+      end
+      flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
+      f = begin
+        File.open(path, flags | nofollow, 0o666)
+      rescue Errno::ELOOP
+        raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
+                              'and local_data_dir forbids following links'
+      end
+      begin
+        st = f.stat
+        if nofollow.zero?
+          post = File.lstat(path)
+          if post.symlink? || post.dev != st.dev || post.ino != st.ino ||
+             (pre && (pre.dev != st.dev || pre.ino != st.ino))
+            raise ExtPathRefused, "external-table path refused: #{path.inspect} changed " \
+                                  'between the check and the open (symbolic link or swapped file)'
+          end
+        end
+        unless st.pipe? || (st.file? && st.nlink == 1)
+          raise ExtPathRefused,
+                "external-table path refused: #{path.inspect} is not a FIFO or a regular " \
+                "file with link count 1 (hard link or special file, link count #{st.nlink}); " \
+                'local_data_dir forbids it'
+        end
+        if inside_root_check
+          root = File.realpath(@local_data_dir)
+          real = File.realpath(path)
+          unless real.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
+            raise ExtPathRefused, "external-table path refused: #{path.inspect} resolves to " \
+                                  "#{real.inspect}, outside the configured local_data_dir #{root.inspect}"
+          end
+        end
+      rescue ExtPathRefused
+        f.close
+        raise
+      rescue SystemCallError => e
+        f.close
+        raise ExtPathRefused, "external-table path refused: #{path.inspect}: #{e.message}"
+      end
+      f.binmode
+      f
+    end
+
+    # Unload/log open: a violation goes to the null device, as a containment
+    # refusal does; the statement fails at ReadyForQuery.
+    def open_ext_write(target)
+      return File.open(File::NULL, 'ab') if target.nil?
+
+      open_ext_file(target, true, false)
+    rescue ExtPathRefused => e
+      ext_refuse(e.message)
+      File.open(File::NULL, 'ab')
+    end
+
     def ext_unload_init
       read_n(10)
       read_n(16)
@@ -775,7 +870,7 @@ module SmartWire
       # the bytes to the null device so nothing lands outside the allowlist and no
       # temp litter is left. The statement fails at 'Z'.
       target = checked_ext_path(path)
-      f = File.open(target || File::NULL, 'ab')
+      f = open_ext_write(target)
       @s.write("\0\0\0\0") # ack: file open, start sending
       @s.flush
       f
@@ -819,19 +914,22 @@ module SmartWire
       end
       load_from = checked_ext_path(name)
       if load_from.nil?
-        # The version exchange has happened and the server is waiting for data
-        # blocks, so send an immediate DONE rather than abandoning the
-        # conversation; an early return would desync the connection.
-        @s.write([EXTAB_SOCK_DONE].pack('N'))
-        @s.flush
-        return
+        # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
+        # DONE (DONE reads as an empty file) and never the detail (the resolved
+        # path, the root or errno text would let a server probe the client's
+        # file system). The detail stays in the local error.
+        detail = @ext_refused
+        @ext_refused = nil
+        ext_load_failed(name, Error.new(detail), EXT_POLICY_MSG)
       end
       # A file that cannot be opened or read (#29) is answered with
       # EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
       # then ends the session, so ext_load_failed closes the connection.
       # Socket errors are NOT file errors: only the file calls are rescued.
       f = begin
-        File.open(load_from, 'rb')
+        open_ext_file(load_from, false, true)
+      rescue ExtPathRefused => e
+        ext_load_failed(name, e, EXT_POLICY_MSG)
       rescue SystemCallError, IOError => e
         ext_load_failed(name, e)
       end
@@ -860,8 +958,8 @@ module SmartWire
     # and ends the session, so read to the end of the stream, close the
     # connection (every later call fails at once with "connection is closed")
     # and raise the file error. Always raises.
-    def ext_load_failed(name, cause)
-      msg = cause.message.b[0, 32_767]
+    def ext_load_failed(name, cause, wire_msg = nil)
+      msg = (wire_msg || cause.message).b[0, 32_767]
       obj = name.b[0, 32_767]
       @s.write([EXTAB_SOCK_ERROR].pack('N') + [msg.bytesize].pack('n') + msg +
                [obj.bytesize].pack('n') + obj)
@@ -889,12 +987,15 @@ module SmartWire
       # abandoning it mid-message desyncs the connection. Drain to the terminator
       # either way and write nothing.
       log_to = checked_ext_path(File.join(dir, name + suffix))
-      File.open(log_to || File::NULL, 'ab') do |f|
+      f = open_ext_write(log_to)
+      begin
         loop do
           n = read_i32
           break if n.zero? # zero length = end of file stream
           f.write(read_n(n))
         end
+      ensure
+        f.close
       end
     end
   end

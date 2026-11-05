@@ -76,9 +76,15 @@ jobs:
           python test/quoting_test.py
           python test/connection_test.py
           python test/identifier_lint_test.py
+          python test/percent_state_test.py
+          python test/procedure_list_test.py
+          python test/ae_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
+          python test/percent_state_test.py
+          python test/procedure_list_test.py
+          python test/ae_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -240,9 +246,11 @@ jobs:
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
       - run: ruby smartwire-ruby/test/security_44_42_test.rb
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
+      - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
+      - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
@@ -258,6 +266,8 @@ jobs:
         with: {version: "1"}
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/local_data_dir_51_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -268,6 +278,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/numeric_literal_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/local_data_dir_51_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/local_data_dir_51_test.R
         working-directory: smartwire-drivers/smartwire-r

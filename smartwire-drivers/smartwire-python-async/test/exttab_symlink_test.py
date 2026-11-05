@@ -23,6 +23,7 @@ SECRET = b"DUMMY-SECRET-123\n"
 
 async def _query(server_bytes, root):
     seen = bytearray()
+    done = asyncio.Event()
 
     async def fake_server(reader, writer):
         writer.write(server_bytes)
@@ -36,6 +37,7 @@ async def _query(server_bytes, root):
         except asyncio.TimeoutError:
             pass
         writer.close()
+        done.set()
 
     server = await asyncio.start_server(fake_server, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -49,6 +51,7 @@ async def _query(server_bytes, root):
     except SmartWireError as e:
         err = str(e)
     await conn.close()
+    await asyncio.wait_for(done.wait(), 5)   # the handler has read everything
     server.close()
     await server.wait_closed()
     return err, bytes(seen)
@@ -79,13 +82,33 @@ async def main() -> None:
         err, seen = await _query(_l_frame(link) + READY, root)
         assert err is not None and "symlink" in err, err
         assert SECRET not in seen, seen
-        print("ok   'l' final-component symlink out of root: refused")
+        # ERROR, never DONE (DONE reads as an empty file), with the fixed text
+        # and the server's own file name only (#37, #51).
+        fixed = b"external table path refused by client policy"
+        frame = (i32(2) + struct.pack(">H", len(fixed)) + fixed
+                 + struct.pack(">H", len(link.encode())) + link.encode())
+        assert frame in seen, seen
+        assert outside.encode() not in seen and root.encode() + b"'" not in seen, seen
+        print("ok   'l' final-component symlink out of root: refused with the fixed ERROR frame")
 
         err, _ = await _query(_u_frame(link, b"PAYLOAD") + READY, root)
         assert err is not None and "symlink" in err, err
         with open(outside, "rb") as f:
             assert f.read() == SECRET
         print("ok   'u' final-component symlink out of root: refused")
+
+        # (#51) A hard link inside the root to the outside file: no upload,
+        # no write.
+        hard = os.path.join(root, "hard.dat")
+        os.link(outside, hard)
+        err, seen = await _query(_l_frame(hard) + READY, root)
+        assert err is not None and "hard links" in err, err
+        assert SECRET not in seen, seen
+        err, _ = await _query(_u_frame(hard, b"EVIL") + READY, root)
+        assert err is not None and "hard links" in err, err
+        with open(outside, "rb") as f:
+            assert f.read() == SECRET
+        print("ok   hard link to an outside file: load and unload refused")
 
         inside = os.path.join(root, "real.dat")
         err, _ = await _query(_u_frame(inside, b"PAYLOAD") + READY, root)

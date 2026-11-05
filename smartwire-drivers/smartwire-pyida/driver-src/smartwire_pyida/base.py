@@ -9,7 +9,9 @@
 # call through utils.quote_string, and each uploaded column name through
 # utils.quote_identifier; reconnect() keeps the autocommit setting; reads
 # the message of a pyodbc error from args; fixes a %-format in a TypeError;
-# says how to install pyodbc, which is now optional.
+# says how to install pyodbc, which is now optional; writes a list parameter
+# of a stored procedure as its values, joined by the separator that the
+# procedures read (_list_parameter).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -2313,6 +2315,25 @@ class IdaDataBase(object):
         else:
             return True
 
+    def _list_parameter(self, key, values):
+        """
+        Return the text of a list parameter of a stored procedure: the values
+        in one string, separated by ";" (INZA and Db2 IDAX both name the
+        entries of incolumn and quantiles that way, e.g. incolumn=A;B). Upstream
+        wrote " ".join(str(values)), the characters of the repr of the list.
+        A value that holds the separator, a comma (it ends the parameter) or
+        a double quote cannot be written, so it raises ValueError.
+        """
+        if not values:
+            raise ValueError("Parameter %s: an empty list has no value" % key)
+        separator = ";"
+        items = [str(value) for value in values]
+        for item in items:
+            if separator in item or "," in item or '"' in item or not item:
+                raise ValueError("Parameter %s: the value %r is empty or holds "
+                                 "%r, a comma or a double quote" % (key, item, separator))
+        return separator.join(items)
+
     def _call_stored_procedure(self, sp_name, **kwargs):
         """
         Call a specific IDAX/INZA stored procedure and return its result.
@@ -2344,7 +2365,7 @@ class IdaDataBase(object):
                 else:
                     tmp.append("%s=\"%s\"" % (key, value))  # lint: not-an-identifier (INZA parameter, quoted by quote_string below)
             elif isinstance(value, list):
-                tmp.append("%s=\"%s\"" % (key, " ".join(str(value))))  # lint: not-an-identifier
+                tmp.append("%s=\"%s\"" % (key, self._list_parameter(key, value)))  # lint: not-an-identifier
             else:
                 tmp.append("%s=%s" % (key, value))
         try:
