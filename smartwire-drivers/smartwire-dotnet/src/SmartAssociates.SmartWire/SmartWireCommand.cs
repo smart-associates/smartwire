@@ -100,11 +100,14 @@ public sealed class SmartWireCommand : DbCommand
     {
         null or DBNull => "NULL",
         bool b => b ? "true" : "false",
+        // Numbers are wrapped in parentheses so a sign cannot join the template
+        // text: "100-@x" with -1 must not render "100--1", where "--" starts a
+        // line comment and drops the rest of the statement (#46).
         sbyte or byte or short or ushort or int or uint or long or ulong
-            => Convert.ToString(v, CultureInfo.InvariantCulture)!,
-        float f => f.ToString("R", CultureInfo.InvariantCulture),
-        double d => d.ToString("R", CultureInfo.InvariantCulture),
-        decimal m => m.ToString(CultureInfo.InvariantCulture),
+            => "(" + Convert.ToString(v, CultureInfo.InvariantCulture) + ")",
+        float f => "(" + f.ToString("R", CultureInfo.InvariantCulture) + ")",
+        double d => "(" + d.ToString("R", CultureInfo.InvariantCulture) + ")",
+        decimal m => "(" + m.ToString(CultureInfo.InvariantCulture) + ")",
         DateOnly d => $"DATE '{d:yyyy-MM-dd}'",
         TimeOnly t => $"TIME '{t:HH:mm:ss}'",
         DateTime dt => $"TIMESTAMP '{dt:yyyy-MM-dd HH:mm:ss.ffffff}'",

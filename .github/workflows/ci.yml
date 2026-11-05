@@ -219,6 +219,8 @@ jobs:
         with: {dotnet-version: "8.0.x"}
       - run: dotnet run --project tests/ErrorFrameTest
         working-directory: smartwire-drivers/smartwire-dotnet
+      - run: dotnet run --project tests/AuthSecurityTest
+        working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:
     name: ruby / perl / php offline suites
