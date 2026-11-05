@@ -1,0 +1,48 @@
+package smartwire
+
+// Offline regression test for #39 (pre-TLS N reply). No appliance, no network.
+
+import (
+	"bytes"
+	"net"
+	"testing"
+)
+
+// feedConn is a net.Conn that returns fixed bytes on read and records writes.
+type feedConn struct {
+	net.Conn
+	in      *bytes.Reader
+	written bytes.Buffer
+}
+
+func newFeedConn(in []byte) *feedConn { return &feedConn{in: bytes.NewReader(in)} }
+
+func (f *feedConn) Read(p []byte) (int, error)  { return f.in.Read(p) }
+func (f *feedConn) Write(p []byte) (int, error) { return f.written.Write(p) }
+
+// #39: a server answer 'N' to SSL_NEGOTIATE must be fatal when the caller
+// asked for certificate verification, and must stay allowed otherwise.
+func TestPreTlsNIsFatalWhenVerificationRequested(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, tc := range []struct {
+		name  string
+		opts  values
+		fatal bool
+	}{
+		{"verify-ca", values{"sslmode": "verify-ca"}, true},
+		{"verify-full", values{"sslmode": "verify-full"}, true},
+		{"sslrootcert", values{"sslmode": "require", "sslrootcert": "/tmp/ca.pem"}, true},
+		{"securityLevel 3", values{"securityLevel": "3"}, true},
+		{"securityLevel 2 no verify", values{"securityLevel": "2", "sslmode": "require"}, false},
+		{"default", values{}, false},
+	} {
+		cn := &conn{c: newFeedConn([]byte("N")), opts: tc.opts}
+		ok, err := cn.Conn_secure_session()
+		if tc.fatal && (err == nil || ok) {
+			t.Errorf("%s: 'N' was accepted (ok=%v err=%v)", tc.name, ok, err)
+		}
+		if !tc.fatal && (err != nil || !ok) {
+			t.Errorf("%s: 'N' was refused (ok=%v err=%v)", tc.name, ok, err)
+		}
+	}
+}

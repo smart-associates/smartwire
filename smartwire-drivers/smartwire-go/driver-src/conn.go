@@ -3722,6 +3722,16 @@ func (cn *conn) Conn_send_database(o values) (bool, error) {
 	}
 }
 
+// tlsVerificationRequested reports whether the caller asked for certificate
+// verification. A pre-TLS 'N' reply must then be fatal.
+func tlsVerificationRequested(o values) bool {
+	switch o["sslmode"] {
+	case "verify-ca", "verify-full":
+		return true
+	}
+	return o["sslrootcert"] != ""
+}
+
 /*
 Cases which will fail:
 Client-> Preferred secured; Server-> Only Unsecured
@@ -3830,6 +3840,15 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"securityLevel=3 requires a secured session; refusing to " +
+							"continue in cleartext")
+				}
+				// The same holds when the caller asked for verification:
+				// sslmode=verify-ca or verify-full, or a root certificate.
+				if tlsVerificationRequested(cn.opts) {
+					return false, fmterrorf(
+						"server (or an on-path attacker) refused TLS ('N') but " +
+							"certificate verification was requested (sslmode " +
+							"verify-ca or verify-full, or sslrootcert); refusing to " +
 							"continue in cleartext")
 				}
 				if information == HSV2_SSL_NEGOTIATE {
