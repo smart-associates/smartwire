@@ -42,9 +42,9 @@ internal static class Kerberos42
     // one CONTINUE round (2-byte token) before AUTH_OK
     private static readonly byte[] WithRound = { (byte)'R', 0, 0, 0, 8, 0, 0, 0, 2, 9, 9, (byte)'R', 0, 0, 0, 0 };
 
-    private static string Gss(bool authenticated, bool mutual, byte[] server)
+    private static string Gss(bool authenticated, bool mutual, byte[] server, bool requireKrb = false)
     {
-        var wp = new WireProtocol();
+        var wp = new WireProtocol { RequireKerberos = requireKrb };
         wp.UseStream(new ScriptStream(server));
         try
         {
@@ -67,12 +67,16 @@ internal static class Kerberos42
 
     public static void Run()
     {
-        T.Check(Gss(true, true, ROk) == "OK", "complete + mutual context: AUTH_OK accepted");
-        string m = Gss(false, true, ROk);
-        T.Check(m.Contains("not complete"), $"incomplete context: AUTH_OK refused, got: {m}");
-        m = Gss(true, false, ROk);
-        T.Check(m.Contains("not mutually authenticated"), $"non-mutual context: AUTH_OK refused, got: {m}");
+        // No AP-REP from the server (measured on NPS 7.2 and 11.2 for .NET):
+        // the server cannot be verified. Default: warn and continue.
+        // Kerberos=true: refuse.
+        T.Check(Gss(false, true, ROk) == "OK", "AUTH_OK without AP-REP, default: warn and continue");
+        string m = Gss(false, true, ROk, requireKrb: true);
+        T.Check(m.Contains("without an AP-REP"), $"AUTH_OK without AP-REP, Kerberos=true: refused, got: {m}");
+        // The server sent its AP-REP: it must verify and be mutual.
         T.Check(Gss(true, true, WithRound) == "OK", "continue round then AUTH_OK accepted");
+        m = Gss(false, true, WithRound);
+        T.Check(m.Contains("not complete"), $"continue round, incomplete context: refused, got: {m}");
         m = Gss(true, false, WithRound);
         T.Check(m.Contains("not mutually authenticated"), $"continue round, non-mutual: refused, got: {m}");
 

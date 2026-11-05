@@ -532,6 +532,7 @@ public sealed class WireProtocol : IDisposable
                 && status != NegotiateAuthenticationStatusCode.ContinueNeeded)
                 throw KerberosAuth.TranslateStatusFailure(status, Host);
             if (outgoing is { Length: > 0 }) Send(outgoing);
+            bool serverSentToken = false;
 
             // Loop through AUTH_REQ_GSS_CONTINUE rounds (normally exactly one,
             // carrying the server's AP-REP, per PROTOCOL.md's single-round-trip
@@ -546,17 +547,38 @@ public sealed class WireProtocol : IDisposable
                 int c = ReadI32();
                 if (c == AUTH_REQ_OK)
                 {
-                    if (!neg.IsAuthenticated)
+                    if (serverSentToken)
+                    {
+                        // The server sent its AP-REP: it must verify (#42).
+                        if (!neg.IsAuthenticated)
+                            throw new SmartWireException(
+                                "GSS auth: the security context is not complete; refusing AUTH_OK from an unauthenticated server");
+                        if (!neg.IsMutuallyAuthenticated)
+                            throw new SmartWireException(
+                                "GSS auth: the context is not mutually authenticated; the server did not prove its identity");
+                    }
+                    else if (RequireKerberos || _krb5Opts.HasExplicitCredential)
+                    {
+                        // Measured live: NPS 7.2 and 11.2 end the .NET GSS
+                        // exchange with AUTH_OK and no AP-REP, so the server
+                        // never proves its identity. Kerberos=true (or an
+                        // explicit KerberosUsername) asks for that proof.
                         throw new SmartWireException(
-                            "GSS auth: the security context is not complete; refusing AUTH_OK from an unauthenticated server");
-                    if (!neg.IsMutuallyAuthenticated)
-                        throw new SmartWireException(
-                            "GSS auth: the context is not mutually authenticated; the server did not prove its identity");
+                            "GSS auth: the server sent AUTH_OK without an AP-REP, so it did not prove its identity; "
+                          + "Kerberos=true requires mutual authentication, refusing the connection");
+                    }
+                    else
+                    {
+                        Console.Error.WriteLine(
+                            "smartwire: WARNING - the server ended the Kerberos exchange without an AP-REP, "
+                          + "so its identity is not verified (set Kerberos=true to refuse such a server)");
+                    }
                     _krbCompleted = true;
                     return; // caller's normal post-auth loop (K/Z) picks up from here
                 }
                 if (c != AUTH_REQ_GSS_CONTINUE)
                     throw new SmartWireException($"GSS auth: unexpected code {c} (expected GSS_CONTINUE=8 or OK=0)");
+                serverSentToken = true;
                 byte[] serverToken = ReadN(ReadI32());
                 byte[]? next = neg.GetOutgoingBlob(serverToken, out status);
                 if (status == NegotiateAuthenticationStatusCode.GenericFailure

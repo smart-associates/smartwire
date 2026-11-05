@@ -345,6 +345,7 @@ public final class WireConnection {
      *  context is complete AND mutually authenticated (#42). */
     void gssLoop(KerberosAuth.GssApiResult r) throws IOException {
         send(r.initToken);
+        boolean serverSentToken=false;
         // Loop through AUTH_REQ_GSS_CONTINUE rounds until the server signals
         // AUTH_REQ_OK. A bad AP-REQ/expired ticket surfaces here as a
         // GSSException from initSecContext, translated to an actionable
@@ -355,12 +356,26 @@ public final class WireConnection {
             if(t!='R') throw new IOException("GSS auth: expected 'R' continuation, got '"+(char)t+"'");
             int code=readI32();
             if(code==AUTH_REQ_OK){                // let the caller's normal post-auth loop pick up from here
-                KerberosAuth.requireMutual(r);
+                if(serverSentToken){
+                    // The server sent its AP-REP: it must verify (#42).
+                    KerberosAuth.requireMutual(r);
+                }else if(kerberos){
+                    // Measured live: NPS 11.2 (and NPS 7.2 for some client
+                    // types) ends the GSS exchange with AUTH_OK and no AP-REP,
+                    // so the server never proves its identity. kerberos=true
+                    // asks for that proof, so refuse.
+                    throw new IOException("GSS auth: the server sent AUTH_OK without an AP-REP, so it did not "
+                        +"prove its identity; kerberos=true requires mutual authentication, refusing the connection");
+                }else{
+                    System.err.println("smartwire: WARNING - the server ended the Kerberos exchange without an AP-REP, "
+                        +"so its identity is not verified (set kerberos=true to refuse such a server)");
+                }
                 krbCompleted=true;
                 return;
             }
             if(code!=AUTH_REQ_GSS_CONTINUE)
                 throw new IOException("GSS auth: unexpected code "+code+" (expected GSS_CONTINUE=8 or OK=0)");
+            serverSentToken=true;
             byte[] serverToken=readAuthToken();
             byte[] next=KerberosAuth.continueGssApi(r, serverToken);
             if(next!=null && next.length>0) send(next);

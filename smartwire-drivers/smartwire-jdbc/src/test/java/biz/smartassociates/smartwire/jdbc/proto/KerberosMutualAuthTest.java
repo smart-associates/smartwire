@@ -96,7 +96,12 @@ public class KerberosMutualAuthTest {
     private static final byte[] R_OK = {'R', 0, 0, 0, 0};
 
     private static String gss(boolean established, boolean mutual, byte[] server) {
+        return gss(established, mutual, server, false);
+    }
+
+    private static String gss(boolean established, boolean mutual, byte[] server, boolean kerberosRequired) {
         WireConnection wc = wire(server);
+        wc.kerberos = kerberosRequired;
         try {
             wc.gssLoop(new KerberosAuth.GssApiResult(new byte[]{1}, ctx(established, mutual, false), new Subject()));
             return wc.krbCompleted ? "OK" : "returned-without-completing";
@@ -107,16 +112,18 @@ public class KerberosMutualAuthTest {
     }
 
     private static void testGssLoop() {
-        check(gss(true, true, R_OK).equals("OK"), "complete + mutual context: AUTH_OK accepted");
-        String m = gss(false, true, R_OK);
-        check(m.contains("not complete"), "incomplete context: AUTH_OK refused, got: " + m);
-        m = gss(true, false, R_OK);
-        check(m.contains("not mutually authenticated"), "non-mutual context: AUTH_OK refused, got: " + m);
-        // one CONTINUE round (token of 2 bytes) before AUTH_OK
+        // No AP-REP from the server (NPS 11.2 behaviour): the server cannot
+        // be verified. Default: warn and continue. kerberos=true: refuse.
+        check(gss(false, true, R_OK).equals("OK"), "AUTH_OK without AP-REP, default: warn and continue");
+        String m = gss(false, true, R_OK, true);
+        check(m.contains("without an AP-REP"), "AUTH_OK without AP-REP, kerberos=true: refused, got: " + m);
+        // The server sent its AP-REP (NPS 7.2): it must verify and be mutual.
         byte[] withRound = {'R', 0, 0, 0, 8, 0, 0, 0, 2, 9, 9, 'R', 0, 0, 0, 0};
         check(gss(true, true, withRound).equals("OK"), "continue round then AUTH_OK accepted");
         m = gss(true, false, withRound);
         check(m.contains("not mutually authenticated"), "continue round, non-mutual: refused, got: " + m);
+        m = gss(false, true, withRound);
+        check(m.contains("not complete"), "continue round, incomplete context: refused, got: " + m);
     }
 
     private static void testSendauthApRep() {
