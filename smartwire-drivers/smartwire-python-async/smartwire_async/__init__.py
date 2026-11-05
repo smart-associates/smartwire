@@ -764,9 +764,15 @@ class Connection:
                 load_from = None
         if load_from is None:
             # The version exchange has happened and the server is waiting for
-            # data blocks, so send an immediate DONE rather than abandoning the
-            # conversation; an early return would desync the connection.
-            self._w.write(struct.pack(">i", _EXTAB_DONE))
+            # data blocks. Send ERROR, never DONE: DONE reads as an empty file
+            # and an autocommit load would commit 0 rows (#37). The server gets
+            # a fixed text and its own file name only; the detailed reason
+            # would let a hostile server probe the client file system (#51).
+            msg = b"external table path refused by client policy"
+            obj = bytes(name)[:32767]
+            self._w.write(struct.pack(">i", _EXTAB_ERROR)
+                          + struct.pack(">H", len(msg)) + msg
+                          + struct.pack(">H", len(obj)) + obj)
             await self._w.drain()
             return
         try:

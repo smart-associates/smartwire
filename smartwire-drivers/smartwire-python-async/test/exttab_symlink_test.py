@@ -79,7 +79,14 @@ async def main() -> None:
         err, seen = await _query(_l_frame(link) + READY, root)
         assert err is not None and "symlink" in err, err
         assert SECRET not in seen, seen
-        print("ok   'l' final-component symlink out of root: refused")
+        # ERROR, never DONE (DONE reads as an empty file), with the fixed text
+        # and the server's own file name only (#37, #51).
+        fixed = b"external table path refused by client policy"
+        frame = (i32(2) + struct.pack(">H", len(fixed)) + fixed
+                 + struct.pack(">H", len(link.encode())) + link.encode())
+        assert frame in seen, seen
+        assert outside.encode() not in seen and root.encode() + b"'" not in seen, seen
+        print("ok   'l' final-component symlink out of root: refused with the fixed ERROR frame")
 
         err, _ = await _query(_u_frame(link, b"PAYLOAD") + READY, root)
         assert err is not None and "symlink" in err, err

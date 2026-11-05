@@ -2819,7 +2819,10 @@ class Connection():
             # waits for data blocks. Send ERROR, never DONE: DONE reads as
             # an empty file, and in autocommit the server would commit a
             # 0-row load. execute raises the refusal after ReadyForQuery.
-            msg = (self._extab_refused or "external-table path refused").encode("utf-8", "replace")[:32767]
+            # The server gets a fixed text only: the detailed reason (the
+            # resolved path, the root) would let a hostile server probe the
+            # client file system. The detail stays in the local error (#51).
+            msg = b"external table path refused by client policy"
             obj = filename.encode("utf-8", "replace")[:32767]
             self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
                                   h_pack(len(msg)) + msg +
