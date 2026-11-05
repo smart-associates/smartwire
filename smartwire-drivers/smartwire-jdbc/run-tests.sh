@@ -39,6 +39,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.SslVerifyParamTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
+  biz.smartassociates.smartwire.jdbc.proto.SspiHelperPathTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a

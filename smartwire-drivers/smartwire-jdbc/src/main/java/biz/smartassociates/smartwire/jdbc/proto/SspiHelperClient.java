@@ -61,9 +61,34 @@ final class SspiHelperClient implements Closeable {
      *         non-fatal case for every non-Windows install and every
      *         Windows install that simply didn't opt into shipping it).
      */
+    /**
+     * The explicit path is passed to ProcessBuilder, so it must name a local
+     * file the operator can see: reject UNC paths (a network share would run
+     * code from another host) and relative paths (they resolve against the
+     * working directory, which an application does not control) (#47).
+     * Package-private for the unit test.
+     */
+    static Path validateExplicitPath(String explicitPath) throws IOException {
+        if (explicitPath.startsWith("\\\\") || explicitPath.startsWith("//")) {
+            throw new IOException("winSsoHelperPath '" + explicitPath
+                + "' is a UNC/network path; only an absolute local path is accepted.");
+        }
+        Path p;
+        try {
+            p = Paths.get(explicitPath);
+        } catch (java.nio.file.InvalidPathException e) {
+            throw new IOException("winSsoHelperPath '" + explicitPath + "' is not a valid path: " + e.getMessage(), e);
+        }
+        if (!p.isAbsolute()) {
+            throw new IOException("winSsoHelperPath '" + explicitPath
+                + "' is not an absolute path; only an absolute local path is accepted.");
+        }
+        return p;
+    }
+
     static Path tryLocate(String explicitPath) throws IOException {
         if (explicitPath != null && !explicitPath.isEmpty()) {
-            Path p = Paths.get(explicitPath);
+            Path p = validateExplicitPath(explicitPath);
             if (!Files.isRegularFile(p)) {
                 throw new IOException("winSsoHelperPath is set to '" + explicitPath
                     + "' but no file exists there — refusing to silently ignore a misconfigured path.");
