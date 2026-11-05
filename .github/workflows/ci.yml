@@ -228,7 +228,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ruby smartwire-ruby/test/error_frame_test.rb
       - run: ruby smartwire-ruby/test/literal_nul_test.rb
+      - run: ruby smartwire-ruby/test/security_44_42_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
+      - run: perl smartwire-perl/test/block_size_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
 
   other-runtimes:
@@ -245,6 +247,8 @@ jobs:
       - run: elixir test/literal_nul_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/extab_load_error_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/security_44_48_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
