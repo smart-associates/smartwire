@@ -439,7 +439,7 @@ public sealed class WireProtocol : IDisposable
             case AUTH_REQ_OK:
                 // AUTH_OK is a cleartext server claim. With Kerberos requested
                 // it counts only after a completed mutual exchange (#42).
-                if (_krb5Opts.HasExplicitCredential && !_krbCompleted)
+                if ((_krb5Opts.HasExplicitCredential || RequireKerberos) && !_krbCompleted)
                     throw new SmartWireException(
                         "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
                       + "requested; the server is not authenticated, refusing to continue");
@@ -749,6 +749,14 @@ public sealed class WireProtocol : IDisposable
     /// off by default, which lets a man-in-the-middle choose these paths.
     /// </remarks>
     public string? LocalDataDir { get; set; }
+
+    /// <summary>
+    /// #42: the caller requires Kerberos (connection string <c>Kerberos=true</c>).
+    /// Set before <see cref="Connect"/>. With it, a bare AUTH_OK that did not
+    /// follow a completed mutual Kerberos exchange is refused, also for callers
+    /// that rely on the ambient ticket cache and give no KerberosUsername.
+    /// </summary>
+    public bool RequireKerberos { get; set; }
 
     /// <summary>
     /// A containment refusal recorded mid-statement. It cannot be thrown where it

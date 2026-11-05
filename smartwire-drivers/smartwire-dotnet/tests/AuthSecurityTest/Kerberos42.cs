@@ -54,9 +54,9 @@ internal static class Kerberos42
         catch (SmartWireException e) { return e.Message; }
     }
 
-    private static string Connect(FakeNps f, string? krbUser)
+    private static string Connect(FakeNps f, string? krbUser, bool requireKrb = false)
     {
-        var wp = new WireProtocol();
+        var wp = new WireProtocol { RequireKerberos = requireKrb };
         try
         {
             wp.Connect("127.0.0.1", f.Port, "DB", "user", "pw", 0, krb5Username: krbUser);
@@ -80,6 +80,11 @@ internal static class Kerberos42
         {
             m = Connect(f, "user@REALM");
             T.Check(m.Contains("without a Kerberos exchange"), $"bare AUTH_OK refused when Kerberos requested, got: {m}");
+        }
+        using (var f = new FakeNps(0))   // ticket-cache-only caller with Kerberos=true
+        {
+            m = Connect(f, null, requireKrb: true);
+            T.Check(m.Contains("without a Kerberos exchange"), $"bare AUTH_OK refused with RequireKerberos and no username, got: {m}");
         }
         using (var f = new FakeNps(0))   // control: Kerberos not requested
         {

@@ -22,6 +22,10 @@ namespace SmartAssociates.SmartWire;
 /// For unattended/service-account use, supply an explicit principal via
 /// <c>KerberosUsername</c>/<c>KerberosPassword</c> (optionally
 /// <c>KerberosDomain</c> = the realm, if not implied by the username).
+/// Set <c>Kerberos=true</c> to require Kerberos when you use the ambient
+/// ticket cache: the connection then fails if the server answers AUTH_OK
+/// without a completed, mutually authenticated Kerberos exchange (#42).
+/// With <c>KerberosUsername</c> set, this check is already on.
 /// The SPN (<c>netezza/&lt;host&gt;@&lt;REALM&gt;</c>) is always derived from
 /// <c>Host</c> — never a separate connection-string property.
 ///
@@ -84,6 +88,15 @@ public sealed class SmartWireConnection : DbConnection
         var p = Parse(_connectionString);
         try
         {
+            // #42: explicit Kerberos requirement for ticket-cache-only callers.
+            var krb = p.GetValueOrDefault("kerberos");
+            Wire.RequireKerberos = krb switch
+            {
+                null or "" => false,
+                _ when krb.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+                _ when krb.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+                _ => throw new SmartWireException($"connection string: Kerberos must be true or false, got '{krb}'"),
+            };
             Wire.Connect(
                 p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required"),
                 int.Parse(p.GetValueOrDefault("port") ?? "5480"),
