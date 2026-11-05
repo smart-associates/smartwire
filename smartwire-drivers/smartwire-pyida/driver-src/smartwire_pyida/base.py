@@ -2318,15 +2318,15 @@ class IdaDataBase(object):
     def _list_parameter(self, key, values):
         """
         Return the text of a list parameter of a stored procedure: the values
-        in one string, separated by ";" for NZA (INZA names the entries of
-        incolumn and quantiles that way) and by a space for IDAX. Upstream
+        in one string, separated by ";" (INZA and Db2 IDAX both name the
+        entries of incolumn and quantiles that way, e.g. incolumn=A;B). Upstream
         wrote " ".join(str(values)), the characters of the repr of the list.
         A value that holds the separator, a comma (it ends the parameter) or
         a double quote cannot be written, so it raises ValueError.
         """
         if not values:
             raise ValueError("Parameter %s: an empty list has no value" % key)
-        separator = ";" if self._is_netezza_system() else " "
+        separator = ";"
         items = [str(value) for value in values]
         for item in items:
             if separator in item or "," in item or '"' in item or not item:

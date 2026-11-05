@@ -85,6 +85,9 @@ def test_output_table_is_quoted():
     # Without a schema and with one; the result is one identifier per part.
     check("table", result_builder.table_sql(db, "my_out"), '"MY_OUT"')
     check("schema", result_builder.table_sql(db, "sch.my_out"), '"SCH"."MY_OUT"')
+    check("three parts", result_builder.table_sql(db, "db.sch.my_out"), '"DB"."SCH"."MY_OUT"')
+    check("DB..TABLE", result_builder.table_sql(db, "db..my_out"), '"DB".."MY_OUT"')
+    check("delimited part kept", result_builder.table_sql(db, 'sch."MyTab"'), '"SCH"."MyTab"')
     # A plain output table (the branch that does not merge).
     try:
         result_builder.build_result("my_out", False, db, df, {}, "SCH.T",
@@ -95,7 +98,7 @@ def test_output_table_is_quoted():
 
 
 def test_hostile_output_table_is_refused():
-    for bad in ('x" (a int); drop table t; --', "x'y", "a.b.c", "a b", "x;y"):
+    for bad in ('x" (a int); drop table t; --', "x'y", "a.b.c.d", "a b", "x;y", ".t", "a.", '"x"y"'):
         db = StubDb()
         df = StubDf(db)
         try:
@@ -147,6 +150,9 @@ def test_columns_string_blocks_and_quoting():
 
 
 def test_grouped_apply_index_is_quoted():
+    q = _grouped_query("grp")   # lower case on an upper-case catalog
+    if 'partition by "GRP"' not in q:
+        FAILURES.append("lower-case index not matched to the catalog name: %s" % q)
     q = _grouped_query("Mixed Case")
     if 'partition by "Mixed Case" order by "Mixed Case"' not in q:
         FAILURES.append("grouping column not quoted: %s" % q)

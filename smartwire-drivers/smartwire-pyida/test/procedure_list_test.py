@@ -45,7 +45,7 @@ def test_netezza_list():
 def test_db2_list():
     db = database(False)
     db._call_stored_procedure("X", incolumn=["A", "B"])
-    check("db2 list", db.calls, ["CALL IDAX.X('incolumn=\"A B\"')"])
+    check("db2 list", db.calls, ["CALL IDAX.X('incolumn=\"A;B\"')"])
 
 
 def test_quote_in_value_is_one_literal():

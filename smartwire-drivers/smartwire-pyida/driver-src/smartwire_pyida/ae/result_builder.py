@@ -9,13 +9,28 @@ from smartwire_pyida.utils import check_tablename, quote_identifier
 
 def table_sql(db, name):
     """
-    Return the table name as SQL: the name is checked as IdaDataFrame checks it
-    (upper or lower case as the database folds it; only letters, digits, "_"
-    and one "."), then each part is a delimited identifier. A name that
-    check_tablename refuses raises ValueError and no SQL is built.
+    Return the table name as SQL. Up to three parts are accepted: TABLE,
+    SCHEMA.TABLE, DB.SCHEMA.TABLE and the Netezza form DB..TABLE. Each part
+    is checked as IdaDataFrame checks a name (case folded as the database
+    folds it; letters, digits and "_") and then quoted; a part that is
+    already a delimited identifier ("MyTab", no quote inside) is kept as
+    written. Anything else raises ValueError and no SQL is built.
     """
-    checked = check_tablename(name, db._upper_cased)
-    return ".".join(quote_identifier(part) for part in checked.split("."))
+    if not isinstance(name, str) or not name:
+        raise ValueError("output table name must be a non-empty string")
+    parts = name.split(".")
+    if len(parts) > 3 or (len(parts) == 3 and (not parts[0] or not parts[2])) \
+            or (len(parts) < 3 and not all(parts)):
+        raise ValueError("output table name %r is not valid" % (name,))
+    out = []
+    for part in parts:
+        if part == "":
+            out.append("")          # DB..TABLE: the default schema
+        elif len(part) >= 2 and part[0] == part[-1] == '"' and '"' not in part[1:-1]:
+            out.append(part)        # already delimited
+        else:
+            out.append(quote_identifier(check_tablename(part, db._upper_cased)))
+    return ".".join(out)
 
 
 def build_result(output_table, merge_output, db, df, output_signature, table_name, query, id):

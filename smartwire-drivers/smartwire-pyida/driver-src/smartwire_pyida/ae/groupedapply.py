@@ -81,9 +81,13 @@ class NZFunGroupedApply(object):
             # (#13) The grouping column was concatenated as is. It must name a
             # column of the frame; its catalog name is quoted so case and
             # special characters are kept exactly.
-            if self.index not in self.df.columns.tolist():
-                raise ValueError("index %r is not a column of the data frame" % (self.index,))
-            idx = quote_identifier(self.index)
+            # Match without regard to case (Netezza folded the unquoted name
+            # before), then quote the catalog name of the column.
+            matches = [c for c in self.df.columns.tolist()
+                       if isinstance(self.index, str) and c.upper() == self.index.upper()]
+            if len(matches) != 1:
+                raise ValueError("index %r is not one column of the data frame" % (self.index,))
+            idx = quote_identifier(matches[0])
             query = "(select row_number() over (partition by " + idx + " order by " + idx + ") as  rn,  count(*)  over (partition" + \
                     " by " + idx + ") as   ct,    " + self.table_name + ".*   from " + self.table_name + ") as input_t"
             query = "select ae_output.* from " + \
