@@ -40,12 +40,39 @@ def test_unknown_types_refused():
 
 
 def test_numbers_and_bools_bare():
-    cases = [(7, "7"), (-3, "-3"), (1.5, "1.5"),
-             (decimal.Decimal("12.50"), "12.50"),
+    # A number renders with a leading space (#46); bool as true/false.
+    cases = [(7, " 7"), (-3, " -3"), (1.5, " 1.5"),
+             (decimal.Decimal("12.50"), " 12.50"),
              (True, "true"), (False, "false")]
     for value, want in cases:
         assert _prepare(value) == Q.replace("?", want), (value, _prepare(value))
-    print("ok   int, float, Decimal bare; bool as true/false")
+    print("ok   int, float, Decimal with a leading space; bool as true/false")
+
+
+def test_negative_number_cannot_form_comment():
+    sql = _prepare(-1, "DELETE FROM a WHERE b > 100-? AND owner_id = 42")
+    assert "--" not in sql, sql
+    print("ok   100-? with -1 does not form a -- comment:", sql)
+
+
+def test_numpy_scalars_and_non_finite():
+    try:
+        import numpy as np
+    except ImportError:
+        print("skip numpy scalars: numpy not installed")
+    else:
+        assert _prepare(np.int64(-4)) == Q.replace("?", " -4")
+        assert _prepare(np.float64(2.5)) == Q.replace("?", " 2.5")
+        assert _prepare(np.bool_(True)) == Q.replace("?", "true")
+        print("ok   numpy int64, float64 and bool_ accepted")
+    for bad in (float("nan"), float("inf"), decimal.Decimal("NaN")):
+        try:
+            _prepare(bad)
+        except core.InterfaceError:
+            pass
+        else:
+            raise AssertionError("non-finite %r must be refused" % bad)
+    print("ok   NaN and infinity refused")
 
 
 def test_text_types_still_quoted():
@@ -59,5 +86,7 @@ def test_text_types_still_quoted():
 if __name__ == "__main__":
     test_unknown_types_refused()
     test_numbers_and_bools_bare()
+    test_negative_number_cannot_form_comment()
+    test_numpy_scalars_and_non_finite()
     test_text_types_still_quoted()
     print("all prepare render tests passed")
