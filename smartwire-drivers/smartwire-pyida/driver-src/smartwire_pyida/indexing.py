@@ -19,6 +19,7 @@ import warnings
 
 import six
 from smartwire_pyida.exceptions import IdaDataBaseError
+from smartwire_pyida.utils import quote_identifier
 
 #----------------------------------------------------------------------------
 # Class for the loc object for IdaDataFrames
@@ -87,7 +88,7 @@ class Loc(object):
 
                 if self.idadf.indexer is not None:
                     if self.idadf.indexer not in cols:
-                        newidadf.internal_state.columndict[self.idadf.indexer] = "\""+self.idadf.indexer+"\""
+                        newidadf.internal_state.columndict[self.idadf.indexer] = quote_identifier(self.idadf.indexer)
 
                 newidadf.internal_state.index = index
                 newidadf.internal_state.update()

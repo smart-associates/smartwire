@@ -8,7 +8,7 @@ Created on Mon Nov 23 09:05:39 2015
 @author: efouche
 """
 from smartwire_pyida.internals import idadf_state
-from smartwire_pyida.utils import timed, quote_string
+from smartwire_pyida.utils import timed, quote_string, quote_names
 from collections import OrderedDict
 
 import pandas as pd
@@ -55,8 +55,8 @@ def entropy(idadf, target=None, mode="normal", execute=True, ignore_indexer=True
         if isinstance(target, six.string_types):
             target = [target]
             
-        targetstr = "\",\"".join(target)
-        subquery = "SELECT COUNT(*) AS a FROM %s GROUP BY \"%s\""%(idadf.name,targetstr)
+        targetstr = quote_names(target)
+        subquery = "SELECT COUNT(*) AS a FROM %s GROUP BY %s"%(idadf.name,targetstr)
         if mode == "normal":
             length = len(idadf)
             query = "SELECT (SUM(-a*LOG(a))/%s+LOG(%s))/LOG(2) FROM (%s) AS T"%(length, length, subquery)

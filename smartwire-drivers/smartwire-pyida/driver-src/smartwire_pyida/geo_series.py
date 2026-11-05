@@ -24,6 +24,7 @@ import six
 import smartwire_pyida
 from smartwire_pyida.series import IdaSeries
 from smartwire_pyida.exceptions import IdaGeoDataFrameError
+from smartwire_pyida.utils import quote_identifier
 
 from smartwire.core import ProgrammingError
 
@@ -1810,7 +1811,7 @@ class IdaGeoSeries(smartwire_pyida.IdaSeries):
         new_columndict[result_column_key] = result_column
 
         idaseries._reset_attributes(["get_columns", "shape", "dtypes"])
-        idaseries.internal_state.columns = ['\"' + result_column_key + '\"']
+        idaseries.internal_state.columns = [quote_identifier(result_column_key)]
 
         idaseries.internal_state.columndict = new_columndict
         idaseries.internal_state.update()

@@ -14,7 +14,7 @@ from smartwire_pyida.feature_selection import entropy
 from smartwire_pyida.feature_selection.private import _check_input
 
 from smartwire_pyida.internals import idadf_state
-from smartwire_pyida.utils import timed
+from smartwire_pyida.utils import timed, quote_identifier
 
 import pandas as pd
 import numpy as np
@@ -118,18 +118,18 @@ def outer_su(idadf1, key1, idadf2, key2, target = None, features1 = None, featur
     if key2 not in idadf2.columns:
         raise ValueError("%s is not a column in idadf2")
        
-    condition = "a.\"%s\" = b.\"%s\""%(key1,key2)
+    condition = "a.%s = b.%s"%(quote_identifier(key1), quote_identifier(key2))
     
     if key2 in features2:
         features2.remove(key2)
     
-    afeaturesas = ", ".join(["a.\"%s\" as \"a.%s\" "%(feature, feature) for feature in features1])
-    bfeaturesas = ", ".join(["b.\"%s\" as \"b.%s\" "%(feature, feature) for feature in features2])
+    afeaturesas = ", ".join(["a.%s as %s "%(quote_identifier(feature), quote_identifier("a." + feature)) for feature in features1])
+    bfeaturesas = ", ".join(["b.%s as %s "%(quote_identifier(feature), quote_identifier("b." + feature)) for feature in features2])
     
     selectlist = [afeaturesas, bfeaturesas]
     
     if target1 is not None:
-        atargetas = ", ".join(["a.\"%s\" as \"a.%s\" "%(tar, tar) for tar in [target1]])
+        atargetas = ", ".join(["a.%s as %s "%(quote_identifier(tar), quote_identifier("a." + tar)) for tar in [target1]])
         selectlist.append(atargetas)
         atarget = "a." + target1
     else:

@@ -404,16 +404,15 @@ class Connection:
                 raise SmartWireError(
                     f"Kerberos: expected a bare AP-REP (tag 0x6f), got {got}")
 
-            # Complete mutual auth. The server already accepted our AP-REQ
-            # by this point (it could not have produced an AP-REP
-            # otherwise), so a hiccup here does not make the connection
-            # unusable — but it must never be silently swallowed.
+            # Complete mutual auth. A failure is FATAL (#42): a rogue
+            # acceptor never validates the AP-REQ and can send any blob
+            # tagged 0x6f, so only a verified AP-REP authenticates the server.
             try:
-                ctx.step(_kerberos.wrap_gss(ap_rep))
+                _tok, complete = ctx.step(_kerberos.wrap_gss(ap_rep))
+                _kerberos.require_mutual(complete, ctx.ret_flags,
+                                         "the sendauth AP-REP")
             except _kerberos.KerberosError as e:
-                import sys
-                print(f"smartwire_async: warning: Kerberos AP-REP mutual-auth "
-                      f"verification failed: {e}", file=sys.stderr)
+                raise SmartWireError(str(e)) from e
         finally:
             ctx.close()
 
@@ -439,6 +438,14 @@ class Connection:
                         f"GSS auth: expected 'R' continuation, got 0x{tag:02x}")
                 code = await self._read_i32()
                 if code == _AUTH_OK:
+                    # AUTH_OK counts only after a complete, mutually
+                    # authenticated context (#42).
+                    try:
+                        _kerberos.require_mutual(
+                            _complete, getattr(ctx, "ret_flags", 0),
+                            "the GSS exchange")
+                    except _kerberos.KerberosError as e:
+                        raise SmartWireError(str(e)) from e
                     return
                 if code != _AUTH_GSS_CONTINUE:
                     raise SmartWireError(
@@ -670,6 +677,36 @@ class Connection:
             return None
         return resolved
 
+    def _inside_root(self, resolved: str) -> bool:
+        root = _os.path.realpath(self._local_data_dir)
+        return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
+
+    def _open_ext_append(self, target):
+        """Open an unload or log target for append; None means refused.
+
+        With local_data_dir set, a symlink at the final component is refused
+        with O_NOFOLLOW, so a link inside the root cannot redirect the write
+        out of it. The data then goes to os.devnull and the statement fails at
+        'Z'. A FIFO is not a link and still opens."""
+        if target is None:
+            return open(_os.devnull, "ab")
+        if not getattr(self, "_local_data_dir", None):
+            return open(target, "ab")
+        flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
+                 | getattr(_os, "O_NOFOLLOW", 0))
+        try:
+            if not hasattr(_os, "O_NOFOLLOW") and _os.path.islink(target):
+                raise OSError("symlink at the final component")
+            fd = _os.open(target, flags, 0o666)
+        except OSError:
+            if not _os.path.islink(target):
+                raise
+            self._ext_refuse(f"external-table path refused: the server asked for "
+                             f"{target!r}, which is a symlink; local_data_dir "
+                             f"refuses a symlink at the final component")
+            return open(_os.devnull, "ab")
+        return _os.fdopen(fd, "ab")
+
     async def _ext_unload_init(self):
         await self._read_n(26)                    # 10 preamble + 16 reserved
         raw = await self._read_n(await self._read_i32())
@@ -679,7 +716,7 @@ class Connection:
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
-        f = open(target if target is not None else _os.devnull, "ab")
+        f = self._open_ext_append(target)
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._w.drain()
         return f
@@ -715,6 +752,16 @@ class Connection:
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
+        if load_from is not None and getattr(self, "_local_data_dir", None):
+            # The parent check does not follow a symlink at the final
+            # component. A load reads an existing file, so resolve the full
+            # path too: a link inside the root that points out is refused.
+            real = _os.path.realpath(load_from)
+            if not self._inside_root(real):
+                self._ext_refuse(f"external-table path refused: the server asked "
+                                 f"for {load_from!r}, a symlink that resolves to "
+                                 f"{real!r}, outside the configured local_data_dir")
+                load_from = None
         if load_from is None:
             # The version exchange has happened and the server is waiting for
             # data blocks, so send an immediate DONE rather than abandoning the
@@ -768,7 +815,7 @@ class Connection:
         # terminator either way and write nothing.
         log_to = self._checked_ext_path(
             _os.path.join(directory, bytes(name).decode() + suffix))
-        with open(log_to if log_to is not None else _os.devnull, "ab") as f:
+        with self._open_ext_append(log_to) as f:
             while True:
                 n = await self._read_i32()
                 if n == 0:
@@ -1021,6 +1068,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
         # post-auth drain loop below resumes exactly as it does for
         # password auth.
+    elif kerberos and code == _AUTH_OK:
+        # (#42) A bare AUTH_OK with no Kerberos exchange proves nothing
+        # about the server: any rogue server or on-path peer can send it.
+        raise SmartWireError(
+            "kerberos=True was requested but the server sent AUTH_OK with "
+            "no Kerberos exchange; the server is not authenticated, "
+            "refusing to continue")
     elif kerberos:
         # Asked for Kerberos, offered a password code: there is no
         # ticket-based path here at all — say so instead of silently

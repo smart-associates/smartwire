@@ -63,7 +63,7 @@ class NZFunApply(object):
         compressions_string = result_builder.compress_columns_string(self.columns)
 
         # send the code as dynamic variable to ae function
-        columns_string = compressions_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"
+        columns_string = compressions_string + ",'CODE_TO_EXECUTE=" + "\"" + code_string + "\"" + "'"  # lint: not-an-identifier (AE code string)
 
 
 

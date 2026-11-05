@@ -149,6 +149,16 @@ def _fail(lib, what, major, minor):
     raise KerberosError("Kerberos %s failed: %s / %s" % (what, gtext, mtext))
 
 
+def _require_mutual(complete, ret_flags, what):
+    """The server is authenticated only when the context is complete and
+    GSS_C_MUTUAL_FLAG is in the returned flags (#42)."""
+    if not complete or not (ret_flags & GSS_C_MUTUAL_FLAG):
+        raise KerberosError(
+            "Kerberos: %s did not complete mutual authentication (context "
+            "complete=%s, flags=0x%x); the server is not authenticated"
+            % (what, bool(complete), ret_flags))
+
+
 class _Context(object):
     """One GSS security context, from SPN import to release. The service
     component is the literal "netezza" — the same constant sent in
@@ -206,6 +216,8 @@ class _Context(object):
         if outbuf.value:
             ig = OM_uint32(0)
             self.lib.gss_release_buffer(ctypes.byref(ig), ctypes.byref(outbuf))
+        # Kept for the mutual-authentication check (#42).
+        self.ret_flags = flags.value
         return out, not (major & GSS_S_CONTINUE_NEEDED)
 
     def close(self):
@@ -347,17 +359,11 @@ def sendauth_exchange(write, read, flush, host):
                 "Kerberos: expected a bare AP-REP (tag 0x6f), got %d bytes "
                 "starting 0x%02x" % (len(ap_rep), ap_rep[0] if ap_rep else 0))
 
-        # Complete mutual auth against the AP-REP. The server has already
-        # accepted our AP-REQ by this point (it could not have produced an
-        # AP-REP otherwise), so a hiccup here does not make the connection
-        # unusable — but it is never silently swallowed: surface it as an
-        # explicit warning rather than pretending mutual auth succeeded.
-        try:
-            ctx.step(_wrap_gss(ap_rep))
-        except KerberosError as e:
-            import sys
-            print("smartwire: warning: Kerberos AP-REP mutual-auth verification "
-                  "failed: %s" % e, file=sys.stderr)
+        # Complete mutual auth against the AP-REP. A failure is FATAL (#42):
+        # a rogue acceptor never validates the AP-REQ and can send any blob
+        # tagged 0x6f, so only a verified AP-REP authenticates the server.
+        _token, complete = ctx.step(_wrap_gss(ap_rep))
+        _require_mutual(complete, ctx.ret_flags, "the sendauth AP-REP")
         return True
     finally:
         ctx.close()
@@ -386,6 +392,10 @@ def gss_exchange(write, read, flush, host, read_i32, send_framed):
                     "GSS auth: expected 'R' continuation, got %r" % tag)
             code = read_i32()
             if code == 0:
+                # AUTH_OK counts only after a complete, mutually
+                # authenticated context (#42).
+                _require_mutual(_complete, getattr(ctx, "ret_flags", 0),
+                                "the GSS exchange")
                 return True
             if code != AUTH_REQ_GSS_CONTINUE:
                 raise KerberosError(
