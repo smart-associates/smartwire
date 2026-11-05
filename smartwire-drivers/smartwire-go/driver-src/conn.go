@@ -3545,64 +3545,81 @@ func (cn *conn) Sock_clear_socket() {
 	cn.c.Read(p)
 }
 
+// Conn_processAuthResponse reads the server messages after the password
+// until ReadyForQuery. Every read error ends the loop: the connection is
+// marked bad and the error goes to the caller (#49). Before #49 an EOF here
+// made the loop spin forever, and so did an unexpected message type.
 func (cn *conn) Conn_processAuthResponse() (status bool, err error) {
-	flg := false
-	res := true
-	for flg != true {
-		t, _ := cn.recvSingleByte()
+	fail := func(e error) (bool, error) {
+		cn.bad = true
+		return false, elog.Fatalf(chopPath(funName()), "authentication: %v", e)
+	}
+	for {
+		t, err := cn.recvSingleByte()
+		if err != nil {
+			return fail(err)
+		}
 		elog.Debugf(chopPath(funName()), "Backend response  %c \n", t)
 		if t != 'R' && t != 'N' && t != 'E' {
-			cn.recv_n_bytes(8) // do not use this just ignore
+			if _, err := cn.recv_n_bytes(8); err != nil { // do not use this just ignore
+				return fail(err)
+			}
 		}
 		switch t {
 		case 'R':
-			x, _ := cn.recv_n_bytes(4)
+			x, err := cn.recv_n_bytes(4)
+			if err != nil {
+				return fail(err)
+			}
 			areq := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response  %d \n", areq)
 
 		case 'K':
-			x, _ := cn.recv_n_bytes(8)
-
+			x, err := cn.recv_n_bytes(8)
+			if err != nil {
+				return fail(err)
+			}
 			areq := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", areq)
-
 			areq = x.int32()
 			elog.Debugf(chopPath(funName()), "Backend response KEY  %d \n", areq)
 
 		case 'Z':
 			elog.Debugln(chopPath(funName()), "Authentication Successful")
-			flg = true
-			break
+			return true, nil
 
 		case 'E':
-			responseBuf, _ := cn.recv_n_bytes(2000)
+			// The server sends a short text and closes the session, so a read
+			// error after part of the text is expected: report the text.
+			responseBuf, rerr := cn.recv_n_bytes(2000)
 			errorString := responseBuf.string()
-			err = errors.New(errorString)
-			elog.Fatalf(chopPath(funName()), errorString)
-			res = false
-			flg = true
+			if errorString == "" && rerr != nil {
+				return fail(rerr)
+			}
+			cn.bad = true
+			elog.Fatalf(chopPath(funName()), "%s", errorString)
+			return false, errors.New(errorString)
 
 		case 'N':
-			cn.recv_n_bytes(4) // ignore first 4 bytes
-			x, _ := cn.recv_n_bytes(4)
+			if _, err := cn.recv_n_bytes(4); err != nil { // ignore first 4 bytes
+				return fail(err)
+			}
+			x, err := cn.recv_n_bytes(4)
+			if err != nil {
+				return fail(err)
+			}
 			len := x.int32()
 			elog.Debugf(chopPath(funName()), "Backend message(Notice) length %d\n", len)
-
-			responseBuf, _ := cn.recv_n_bytes(len)
-			notice := &rows{cn: cn}
-			notice.noticetag = responseBuf.string()
-			elog.Infof(chopPath(funName()), "Message(Notice) received %s\n", notice.noticetag)
+			responseBuf, err := cn.recv_n_bytes(len)
+			if err != nil {
+				return fail(err)
+			}
+			elog.Infof(chopPath(funName()), "Message(Notice) received %s\n", responseBuf.string())
 
 		default:
-			err = elog.Fatalf(chopPath(funName()), "Unexpected response: %q", t)
-			res = false
+			return fail(fmt.Errorf("unexpected response: %q", t))
 		}
 	}
-	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return res, err
-	}
-	return res, nil
 }
 
 func isJWT(token string) bool {
@@ -3616,19 +3633,30 @@ func isJWT(token string) bool {
 func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	var x readBuf
-	t, _ := cn.recvSingleByte() //Expecting 'R'
-	if t == 'N' {
-		t, _ = cn.recvSingleByte() //Expecting 'R'
+	t, err := cn.recvSingleByte() //Expecting 'R'
+	if err == nil && t == 'N' {
+		t, err = cn.recvSingleByte() //Expecting 'R'
+	}
+	if err != nil {
+		cn.bad = true
+		return false, err
 	}
 	elog.Debugf(chopPath(funName()), "Backend response  %c\n", t)
 
 	if t != 'R' {
-		errBuf, _ := cn.recv_n_bytes(500) // Read the error message from backend
+		cn.bad = true
+		errBuf, rerr := cn.recv_n_bytes(500) // Read the error message from backend
 		errMsg := errBuf.string()
+		if errMsg == "" && rerr != nil {
+			return false, rerr
+		}
 		return false, errors.New(errMsg)
 	}
 
-	x, _ = cn.recv_n_bytes(4) //type of password
+	if x, err = cn.recv_n_bytes(4); err != nil { //type of password
+		cn.bad = true
+		return false, err
+	}
 
 	res := true
 	switch code := x.int32(); code {
@@ -3654,7 +3682,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_MD5: //md5
 		elog.Debugln(chopPath(funName()), "Password type MD5")
-		salt, _ := cn.recv_n_bytes(2) //salt value
+		salt, err := cn.recv_n_bytes(2) //salt value
+		if err != nil {
+			cn.bad = true
+			return false, err
+		}
 		saltStr := string(salt)
 		w := cn.writeBuf('p')
 
@@ -3677,7 +3709,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_SHA256:
 		elog.Debugln(chopPath(funName()), "Password type SHA256")
-		salt, _ := cn.recv_n_bytes(2) //salt value
+		salt, err := cn.recv_n_bytes(2) //salt value
+		if err != nil {
+			cn.bad = true
+			return false, err
+		}
 		saltStr := string(salt)
 		w := cn.writeBuf('p')
 		sFinal := ""
