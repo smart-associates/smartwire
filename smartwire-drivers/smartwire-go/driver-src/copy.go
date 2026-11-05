@@ -139,6 +139,20 @@ func (ci *copyin) flush(buf []byte) {
 }
 
 func (ci *copyin) resploop() {
+	// #52: this goroutine has no caller to recover a decoder panic (for
+	// example parseError on an 'E' with no terminator), so one malformed
+	// message crashed the process. Report it as the COPY error instead.
+	defer func() {
+		if e := recover(); e != nil {
+			ci.setBad()
+			if pe, ok := e.(error); ok {
+				ci.setError(pe)
+			} else {
+				ci.setError(fmt.Errorf("smartwire: malformed server message during CopyIn: %v", e))
+			}
+			ci.done <- true
+		}
+	}()
 	for {
 		var r readBuf
 		t, err := ci.cn.recvMessage(&r)

@@ -3,19 +3,41 @@ package smartwire
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 
 	"biz.smartassociates/smartwire-go/v12/oid"
 )
 
+// protocolError reports a malformed or truncated server message, or a read
+// error in the middle of one (#52). It is raised with panic inside the
+// decoders, and errRecover turns it into an error and marks the connection
+// bad: after a malformed message the stream position is unknown.
+type protocolError struct{ msg string }
+
+func (e *protocolError) Error() string { return "smartwire: malformed server message: " + e.msg }
+
+func malformed(format string, args ...interface{}) {
+	panic(&protocolError{msg: fmt.Sprintf(format, args...)})
+}
+
 type readBuf []byte
 
+// need raises a protocolError when fewer than n bytes remain.
+func (b *readBuf) need(n int, what string) {
+	if n < 0 || len(*b) < n {
+		malformed("%s needs %d bytes, %d remain", what, n, len(*b))
+	}
+}
+
 func (b *readBuf) int32() (n int) {
+	b.need(4, "int32")
 	n = int(int32(binary.BigEndian.Uint32(*b)))
 	*b = (*b)[4:]
 	return
 }
 
 func (b *readBuf) oid() (n oid.Oid) {
+	b.need(4, "oid")
 	n = oid.Oid(binary.BigEndian.Uint32(*b))
 	*b = (*b)[4:]
 	return
@@ -23,11 +45,15 @@ func (b *readBuf) oid() (n oid.Oid) {
 
 // N.B: this is actually an unsigned 16-bit integer, unlike int32
 func (b *readBuf) int16() (n int) {
+	b.need(2, "int16")
 	n = int(binary.BigEndian.Uint16(*b))
 	*b = (*b)[2:]
 	return
 }
 
+// string returns the text up to the NUL terminator. A missing terminator
+// gives "" and consumes nothing, as before #52: several fork call sites read
+// fixed-size buffers that may hold no terminator.
 func (b *readBuf) string() string {
 	i := bytes.IndexByte(*b, 0)
 	if i < 0 {
@@ -40,6 +66,7 @@ func (b *readBuf) string() string {
 }
 
 func (b *readBuf) next(n int) (v []byte) {
+	b.need(n, "field")
 	v = (*b)[:n]
 	*b = (*b)[n:]
 	return
@@ -47,6 +74,28 @@ func (b *readBuf) next(n int) (v []byte) {
 
 func (b *readBuf) byte() byte {
 	return b.next(1)[0]
+}
+
+// recvN reads n bytes for a decoder that runs under errRecover. A read error
+// marks the connection bad and raises a protocolError: before #52 the callers
+// ignored the error and decoded a zero-filled buffer.
+func (cn *conn) recvN(n int) readBuf {
+	r, err := cn.recv_n_bytes(n)
+	if err != nil {
+		cn.bad = true
+		malformed("read of %d bytes failed: %v", n, err)
+	}
+	return r
+}
+
+// recvByte is recvN for one byte.
+func (cn *conn) recvByte() byte {
+	t, err := cn.recvSingleByte()
+	if err != nil {
+		cn.bad = true
+		malformed("read of 1 byte failed: %v", err)
+	}
+	return t
 }
 
 type writeBuf struct {

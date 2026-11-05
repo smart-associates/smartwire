@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"runtime/debug"
 )
 
 // Error severities
@@ -483,9 +484,17 @@ func (c *conn) errRecover(err *error) {
 	switch v := e.(type) {
 	case nil:
 		// Do nothing
-	case runtime.Error:
+	case *protocolError:
 		c.bad = true
-		panic(v)
+		*err = v
+	case runtime.Error:
+		// A decoder index or slice fault on server data (#52). Upstream lib/pq
+		// re-panicked here, which crashed the application on one malformed
+		// message. Return an error instead, mark the connection bad, and log
+		// the stack so that a driver defect stays visible.
+		c.bad = true
+		elog.Fatalf("errRecover", "runtime fault while decoding a server message: %v\n%s", v, debug.Stack())
+		*err = &protocolError{msg: v.Error()}
 	case *Error:
 		if v.Fatal() {
 			*err = driver.ErrBadConn
