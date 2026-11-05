@@ -40,6 +40,9 @@ public final class WireConnection {
     // this is the fallback that still works on a Credential Guard machine,
     // where pure-Java Kerberos cannot authenticate at all).
     public String winSsoHelper, winSsoHelperPath;
+    /** The caller set kerberos=true: Kerberos is required, so a bare AUTH_OK
+     *  with no completed mutual exchange is fatal (#42). */
+    public boolean kerberos;
 
     void send(byte[] payload) throws IOException {
         // wire = [int32 totalLen][payload]; totalLen counts the 4 len bytes
@@ -280,16 +283,7 @@ public final class WireConnection {
 
         readI32();                         // status word ahead of the AP-REP (observed 0 on success)
         byte[] apRep=readAuthToken();
-        try {
-            KerberosAuth.verifyApRep(apReq, apRep);
-        } catch (org.ietf.jgss.GSSException e) {
-            // The server already accepted the AP-REQ (it sent an AP-REP at
-            // all) by this point, so a mutual-auth verification hiccup does
-            // not make the connection unusable — surface it as a warning,
-            // not a hard failure, and let the subsequent 'R'+AUTH_REQ_OK
-            // read decide whether the server actually considers us in.
-            System.err.println("Kerberos: AP-REP mutual-auth verification warning: "+e.getMessage());
-        }
+        finishKrb5(apReq, apRep);
         // apReq.context is null on the SSPI-backed path (see KerberosAuth.
         // ApReqResult) -- SSPI never hands the driver a GSSName object, only
         // opaque tokens, so there is no getSrcName() to call there; report
@@ -302,6 +296,24 @@ public final class WireConnection {
             principalName="(via Windows SSPI helper)";
         }
         System.out.println("  auth=KRB5 (principal="+principalName+")");
+    }
+
+    /**
+     * Verify the server's AP-REP. The AP-REP is the ONLY proof that the
+     * server holds the service key. A failed verification, or a context that
+     * is not complete and mutual, is fatal (#42): a rogue server can send any
+     * blob tagged 0x6f, so "the server sent an AP-REP at all" proves nothing.
+     * Split out so a test can drive it with a fake context.
+     */
+    void finishKrb5(KerberosAuth.ApReqResult apReq, byte[] apRep) throws IOException {
+        try {
+            KerberosAuth.verifyApRep(apReq, apRep);
+        } catch (org.ietf.jgss.GSSException e) {
+            throw new IOException("Kerberos: AP-REP mutual-auth verification failed ("+e.getMessage()
+                +"); the server is not authenticated, refusing to continue",e);
+        }
+        KerberosAuth.requireMutual(apReq);
+        krbCompleted=true;
     }
 
     /**
@@ -325,6 +337,13 @@ public final class WireConnection {
         KerberosAuth.Options opts=new KerberosAuth.Options();
         opts.keytabPath=krb5Keytab; opts.principal=krb5Principal; opts.winSsoHelper=winSsoHelper; opts.winSsoHelperPath=winSsoHelperPath;
         KerberosAuth.GssApiResult r=KerberosAuth.buildGssApiToken(host, opts);
+        gssLoop(r);
+    }
+
+    /** The GSS continuation loop, split from the token build so a test can
+     *  drive it with a fake context. AUTH_OK is accepted only after the
+     *  context is complete AND mutually authenticated (#42). */
+    void gssLoop(KerberosAuth.GssApiResult r) throws IOException {
         send(r.initToken);
         // Loop through AUTH_REQ_GSS_CONTINUE rounds until the server signals
         // AUTH_REQ_OK. A bad AP-REQ/expired ticket surfaces here as a
@@ -335,7 +354,11 @@ public final class WireConnection {
             if(t=='E') throw new IOException("GSS auth: authentication failed: "+readErrorBody()+" (frame 'E')");
             if(t!='R') throw new IOException("GSS auth: expected 'R' continuation, got '"+(char)t+"'");
             int code=readI32();
-            if(code==AUTH_REQ_OK) return;         // let the caller's normal post-auth loop pick up from here
+            if(code==AUTH_REQ_OK){                // let the caller's normal post-auth loop pick up from here
+                KerberosAuth.requireMutual(r);
+                krbCompleted=true;
+                return;
+            }
             if(code!=AUTH_REQ_GSS_CONTINUE)
                 throw new IOException("GSS auth: unexpected code "+code+" (expected GSS_CONTINUE=8 or OK=0)");
             byte[] serverToken=readAuthToken();
@@ -350,6 +373,30 @@ public final class WireConnection {
         out.write(i32(payload.length));
         out.write(payload);
     }
+
+    /** True when the caller asked for TLS in any way that a cleartext 'N'
+     *  reply would void: securityLevel 3, a certificate check, or a pinned
+     *  root certificate (#39). */
+    boolean requiresTls(int securityLevel){
+        return securityLevel>=3
+            || "ca".equals(sslVerify) || "full".equals(sslVerify)
+            || (sslRootCert!=null && !sslRootCert.isEmpty());
+    }
+
+    /** True when the caller asked for Kerberos: kerberos=true, a keytab, an
+     *  explicit principal, or winSsoHelper=true (#42). Once a code 2 or code 7
+     *  exchange has started, AUTH_OK is accepted only inside that exchange,
+     *  after the mutual check, whatever this method returns. */
+    boolean kerberosRequested(){
+        return kerberos
+            || (krb5Keytab!=null && !krb5Keytab.isEmpty())
+            || (krb5Principal!=null && !krb5Principal.isEmpty())
+            || "true".equalsIgnoreCase(winSsoHelper);
+    }
+
+    /** Set once a Kerberos exchange (sendauth or GSS) completed with a
+     *  verified, mutually authenticated context. */
+    boolean krbCompleted=false;
 
     void expectN(String step) throws IOException {
         int r=readByte();
@@ -397,12 +444,14 @@ public final class WireConnection {
         if(s=='N'){
             // The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
             // to 'N' and strip the TLS the caller demanded. Level 3 means
-            // "only secured session" -- accepting 'N' under it silently
-            // voided that guarantee (and any sslVerify with it). Fail closed.
-            if(securityLevel>=3) throw new IOException(
+            // "only secured session". A certificate check (sslVerify=ca/full
+            // or sslRootCert) is a demand for TLS too: it runs only after
+            // an 'S', so accepting 'N' would void it silently (#39). Fail
+            // closed.
+            if(requiresTls(securityLevel)) throw new IOException(
                 "server (or an on-path attacker) refused TLS ('N') but "
-                +"securityLevel=3 requires a secured session; refusing to "
-                +"continue in cleartext");
+                +"TLS is required (securityLevel=3, sslVerify=ca/full or "
+                +"sslRootCert is set); refusing to continue in cleartext");
             /* unsecured session */
         }
         else if(s=='S'){
@@ -424,7 +473,13 @@ public final class WireConnection {
         int t=readByte(); if(t=='N') t=readByte();
         if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
         int code=readI32();
-        if(code==AUTH_REQ_OK){ /* nothing */ }
+        if(code==AUTH_REQ_OK){
+            // AUTH_OK is a cleartext server claim. With Kerberos requested,
+            // it counts only after a completed mutual exchange (#42).
+            if(kerberosRequested() && !krbCompleted) throw new IOException(
+                "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
+                +"requested; the server is not authenticated, refusing to continue");
+        }
         else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
         else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
         else if(code==AUTH_REQ_PASSWORD){ send(str(pw)); }

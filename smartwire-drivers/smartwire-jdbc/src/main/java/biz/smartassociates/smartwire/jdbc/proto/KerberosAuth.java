@@ -167,9 +167,8 @@ final class KerberosAuth {
      * in a minimal GSS envelope before handing it to JGSS — JGSS only accepts
      * its own token format on the accept side of initSecContext.
      *
-     * If this step fails, the AP-REQ was still accepted by the server (it
-     * already sent AUTH_REQ_OK by the time we get here per PROTOCOL.md) — so a
-     * failure here is downgraded to a warning by the caller, not a hard abort.
+     * If this step fails, the server did not prove its identity. The caller
+     * treats that as fatal (#42).
      */
     static void verifyApRep(ApReqResult r, byte[] bareApRep) throws GSSException {
         if (r.sspi != null) {
@@ -183,9 +182,6 @@ final class KerberosAuth {
             try {
                 r.sspi.continueWith(wrapped);
             } catch (java.io.IOException e) {
-                // Same "server already accepted the AP-REQ" reasoning as the
-                // JGSS path below: a mutual-auth verification hiccup here
-                // does not make the connection unusable.
                 throw new GSSException(GSSException.FAILURE, -1, "SSPI helper AP-REP verification warning: " + e.getMessage());
             }
             return;
@@ -200,6 +196,39 @@ final class KerberosAuth {
             if (e.getCause() instanceof GSSException) throw (GSSException) e.getCause();
             throw new GSSException(GSSException.FAILURE, -1, String.valueOf(e.getCause()));
         }
+    }
+
+    /** Fail unless the sendauth context is complete and mutually
+     *  authenticated (#42). The SSPI helper reports ISC_RET_MUTUAL_AUTH in
+     *  its DONE line; both "established" and "mutual" are required. */
+    static void requireMutual(ApReqResult r) throws java.io.IOException {
+        if (r.sspi != null) {
+            if (!r.sspi.isEstablished()) throw new java.io.IOException(
+                "Kerberos: SSPI context is not complete after the AP-REP; server not authenticated");
+            if (!r.sspi.isMutual()) throw new java.io.IOException(
+                "Kerberos: SSPI did not report mutual authentication; the server did not prove its identity");
+            return;
+        }
+        requireMutual(r.context);
+    }
+
+    /** Same check for the GSS (code 7) path. */
+    static void requireMutual(GssApiResult r) throws java.io.IOException {
+        if (r.sspi != null) {
+            if (!r.sspi.isEstablished()) throw new java.io.IOException(
+                "GSS auth: SSPI context is not complete; refusing AUTH_OK from an unauthenticated server");
+            if (!r.sspi.isMutual()) throw new java.io.IOException(
+                "GSS auth: SSPI did not report mutual authentication; the server did not prove its identity");
+            return;
+        }
+        requireMutual(r.context);
+    }
+
+    private static void requireMutual(GSSContext ctx) throws java.io.IOException {
+        if (ctx == null || !ctx.isEstablished()) throw new java.io.IOException(
+            "Kerberos: security context is not complete; refusing to treat the server as authenticated");
+        if (!ctx.getMutualAuthState()) throw new java.io.IOException(
+            "Kerberos: the context is not mutually authenticated; the server did not prove its identity");
     }
 
     /**

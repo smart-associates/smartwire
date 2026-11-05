@@ -35,6 +35,7 @@ final class SspiHelperClient implements Closeable {
     private final BufferedReader stdout;
     private final OutputStream stdin;
     private boolean complete;
+    private boolean mutual; // set with 'complete' from the DONE line's MUTUAL/NOMUTUAL marker
     private byte[] pendingToken; // token to send next (may be empty/zero-length), or null
 
     private SspiHelperClient(Process proc) throws IOException {
@@ -61,9 +62,66 @@ final class SspiHelperClient implements Closeable {
      *         non-fatal case for every non-Windows install and every
      *         Windows install that simply didn't opt into shipping it).
      */
+    /**
+     * The explicit path is passed to ProcessBuilder, so it must name a local
+     * file the operator can see: reject UNC paths (a network share would run
+     * code from another host) and relative paths (they resolve against the
+     * working directory, which an application does not control) (#47).
+     * Package-private for the unit test.
+     */
+    static Path validateExplicitPath(String explicitPath) throws IOException {
+        // (1) Before any filesystem access: after mapping '/' to '\\', two
+        // leading separators mean a UNC path or a device form. Mixed
+        // separators are covered by the mapping.
+        rejectNetworkOrDevice(explicitPath, explicitPath);
+        Path p;
+        try {
+            p = Paths.get(explicitPath);
+        } catch (java.nio.file.InvalidPathException e) {
+            throw new IOException("winSsoHelperPath '" + explicitPath + "' is not a valid path: " + e.getMessage(), e);
+        }
+        // (2) Absolute local path. On Windows the root must be exactly a
+        // drive letter, a colon and one backslash (a drive-relative path
+        // such as "C:x.exe" has root "C:").
+        requireLocalAbsolute(p, explicitPath);
+        // (3) Resolve symlinks and junctions, then apply (1) and (2) again.
+        Path real;
+        try {
+            real = p.toRealPath();
+        } catch (java.nio.file.NoSuchFileException e) {
+            throw new IOException("winSsoHelperPath is set to '" + explicitPath
+                + "' but no file exists there — refusing to silently ignore a misconfigured path.", e);
+        }
+        rejectNetworkOrDevice(real.toString(), explicitPath);
+        requireLocalAbsolute(real, explicitPath);
+        return real;
+    }
+
+    private static void rejectNetworkOrDevice(String s, String shown) throws IOException {
+        if (s.replace('/', '\\').startsWith("\\\\")) {
+            throw new IOException("winSsoHelperPath '" + shown
+                + "' is a UNC/network or device path; only an absolute local path is accepted.");
+        }
+    }
+
+    private static void requireLocalAbsolute(Path p, String shown) throws IOException {
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows");
+        boolean ok;
+        if (windows) {
+            Path root = p.getRoot();
+            ok = root != null && root.toString().matches("^[A-Za-z]:\\\\$");
+        } else {
+            ok = p.isAbsolute();
+        }
+        if (!ok) {
+            throw new IOException("winSsoHelperPath '" + shown
+                + "' is not an absolute local path; only an absolute local path is accepted.");
+        }
+    }
+
     static Path tryLocate(String explicitPath) throws IOException {
         if (explicitPath != null && !explicitPath.isEmpty()) {
-            Path p = Paths.get(explicitPath);
+            Path p = validateExplicitPath(explicitPath);   // (4) then require a regular file
             if (!Files.isRegularFile(p)) {
                 throw new IOException("winSsoHelperPath is set to '" + explicitPath
                     + "' but no file exists there — refusing to silently ignore a misconfigured path.");
@@ -128,6 +186,12 @@ final class SspiHelperClient implements Closeable {
         return complete;
     }
 
+    /** True when the helper reported ISC_RET_MUTUAL_AUTH on completion: the
+     *  server proved its identity. Mirrors GSSContext.getMutualAuthState(). */
+    boolean isMutual() {
+        return complete && mutual;
+    }
+
     /**
      * Feeds the server's next token (e.g. the AP-REP, base64'd by us here)
      * into the SAME SSPI security context and returns the helper's next
@@ -160,7 +224,17 @@ final class SspiHelperClient implements Closeable {
             pendingToken = Base64.getDecoder().decode(line.substring(6).trim());
             complete = false;
         } else if (line.equals("DONE") || line.startsWith("DONE ")) {
-            pendingToken = line.length() > 4 ? Base64.getDecoder().decode(line.substring(5).trim()) : new byte[0];
+            // "DONE MUTUAL [<b64>]" / "DONE NOMUTUAL [<b64>]". A legacy line
+            // with no marker leaves mutual=false: unknown is never trusted.
+            String rest = line.length() > 4 ? line.substring(5).trim() : "";
+            mutual = false;
+            if (rest.equals("MUTUAL") || rest.startsWith("MUTUAL ")) {
+                mutual = true;
+                rest = rest.substring("MUTUAL".length()).trim();
+            } else if (rest.equals("NOMUTUAL") || rest.startsWith("NOMUTUAL ")) {
+                rest = rest.substring("NOMUTUAL".length()).trim();
+            }
+            pendingToken = rest.isEmpty() ? new byte[0] : Base64.getDecoder().decode(rest);
             complete = true;
         } else {
             throw new IOException("smartwire-sso-helper: unrecognised protocol line: " + line);

@@ -73,6 +73,9 @@ public class SmartWireDriver implements Driver {
         /** GH #5: confine external-table local file I/O to this directory. */
         public String localDataDir;
         public String krb5Principal;
+        /** #42: kerberos=true requires Kerberos. The driver then refuses a
+         *  bare AUTH_OK that has no completed mutual-auth exchange. */
+        public boolean kerberos;
         // Controls the optional Windows SSPI helper (proto.SspiHelperClient),
         // tried only after existing Java credentials (ticket cache/keytab)
         // come up empty, and only on Windows. Three states, not a boolean:
@@ -154,6 +157,11 @@ public class SmartWireDriver implements Driver {
                 if ("none".equals(p.sslVerify)) p.sslVerify = "ca";
                 break;
             case "krb5Principal": p.krb5Principal = v; break;
+            case "kerberos":
+                if ("true".equalsIgnoreCase(v)) p.kerberos = true;
+                else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
+                else throw new IllegalArgumentException("kerberos must be true or false (got \"" + v + "\")");
+                break;
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
             default: /* ignore unknown */

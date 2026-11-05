@@ -54,11 +54,15 @@
  *
  *   TOKEN <base64>          -- more legs expected; caller must feed the
  *                              server's reply back as the next input line.
- *   DONE <base64>           -- context is ALREADY complete after this single
- *                              call (rare, but SSPI permits a one-leg
- *                              Kerberos exchange when no mutual-auth token
- *                              needs to come back) -- send <base64> to the
+ *   DONE MUTUAL <base64>    -- context is complete AND SSPI reports
+ *   DONE NOMUTUAL <base64>     ISC_RET_MUTUAL_AUTH (MUTUAL) or not (NOMUTUAL).
+ *                              The Java side requires MUTUAL before it
+ *                              trusts the server (#42). Send <base64> to the
  *                              server, then no further input is expected.
+ *                              <base64> is omitted when SSPI produced no
+ *                              output token ("DONE MUTUAL"). A legacy
+ *                              "DONE [<base64>]" line without the marker is
+ *                              treated by Java as NOT mutual.
  *   ERROR <message>         -- could not even start (no credentials handle,
  *                              bad target name, etc). Process exits after
  *                              printing this -- never silently exits with no
@@ -281,18 +285,25 @@ int main(int argc, char **argv) {
         haveCtx = TRUE;
 
         BOOL complete = (st == SEC_E_OK);
+        /* ctxAttr holds the ISC_RET_* flags SSPI actually granted. Report
+         * whether mutual authentication happened: ISC_REQ_MUTUAL_AUTH only
+         * ASKS for it. */
+        BOOL mutual = (ctxAttr & ISC_RET_MUTUAL_AUTH) != 0;
 
         if (outBuf.cbBuffer > 0 && outBuf.pvBuffer != NULL) {
             DWORD encLen;
             char *enc = b64_encode((unsigned char *)outBuf.pvBuffer, outBuf.cbBuffer, &encLen);
-            printf("%s %s\n", complete ? "DONE" : "TOKEN", enc);
+            if (complete)
+                printf("DONE %s %s\n", mutual ? "MUTUAL" : "NOMUTUAL", enc);
+            else
+                printf("TOKEN %s\n", enc);
             fflush(stdout);
             free(enc);
             FreeContextBuffer(outBuf.pvBuffer);
         } else if (complete) {
             /* Context established with nothing further to send -- still a
              * clearly-marked line, never a silent nothing. */
-            printf("DONE\n");
+            printf("DONE %s\n", mutual ? "MUTUAL" : "NOMUTUAL");
             fflush(stdout);
         }
 
