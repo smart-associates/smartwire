@@ -257,6 +257,45 @@ _RPM_FORBIDDEN_TAGS = ("PREUNTRANS", "POSTUNTRANS", "PREUNTRANSPROG", "POSTUNTRA
                        "TRANSFILETRIGGERSCRIPTS", "TRANSFILETRIGGERSCRIPTPROG")
 
 
+def rpm_header_tags(artifact):
+    """Tag numbers in the signature and main headers of an rpm, read from the
+    file itself (lead 96 bytes, then two headers: magic 8eade801, 4 reserved
+    bytes, index count, data size, 16-byte index entries, data; the signature
+    header is padded to 8 bytes). Independent of the local rpm version."""
+    import struct
+    with open(artifact, "rb") as f:
+        b = f.read()
+    if b[:4] != b"\xed\xab\xee\xdb":
+        raise ManifestError("%s: not an rpm (bad lead magic)" % artifact)
+    off, tags = 96, []
+    for n in range(2):
+        if b[off:off + 4] != b"\x8e\xad\xe8\x01":
+            raise ManifestError("%s: bad rpm header magic" % artifact)
+        nindex, hsize = struct.unpack(">II", b[off + 8:off + 16])
+        if nindex > 100000 or hsize > len(b):
+            raise ManifestError("%s: implausible rpm header size" % artifact)
+        for i in range(nindex):
+            tags.append((n, struct.unpack(">I", b[off + 16 + 16 * i:off + 20 + 16 * i])[0]))
+        off += 16 + 16 * nindex + hsize
+        if n == 0:
+            off += (8 - off % 8) % 8
+    return tags
+
+
+def unknown_rpm_header_tags(artifact):
+    """Main-header tag numbers that the local rpm library cannot name. Such a
+    tag (for example a newer rpm's PREUNTRANS script) cannot be checked, so
+    it is a failure, never a pass. Fails closed if the rpm module is missing."""
+    try:
+        import rpm as _rpm
+    except ImportError:
+        raise ManifestError("python rpm module not available (install python3-rpm): "
+                            "rpm header tags cannot be checked")
+    known = set(_rpm.tagnames)
+    # 1000..: header tags; 100..: region/i18n bookkeeping tags (HEADERIMAGE etc).
+    return sorted({t for h, t in rpm_header_tags(artifact) if h == 1 and t not in known and t >= 1000})
+
+
 def _rpm_known_tags():
     out = subprocess.check_output(["rpm", "--querytags"], stderr=subprocess.DEVNULL)
     return set(out.decode("utf-8", "replace").split())
@@ -524,7 +563,14 @@ def _msi_expected_tables(driver):
 
 
 def _msi_rows(artifact, table):
-    rows = subprocess.check_output(["msiinfo", "export", artifact, table]).decode("utf-8", "replace").splitlines()[3:]
+    # msiinfo writes the streams of some tables (Binary, Icon) into its
+    # working directory: run it in a throwaway directory, never the caller's.
+    tmp = tempfile.mkdtemp(prefix="smartwire-msiinfo-")
+    try:
+        rows = subprocess.check_output(["msiinfo", "export", os.path.abspath(artifact), table],
+                                       cwd=tmp).decode("utf-8", "replace").splitlines()[3:]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return [r.split("\t") for r in rows if r.strip()]
 
 
@@ -640,12 +686,13 @@ def inspect(driver, fmt, artifact_path):
                 elif (is_.strip() if fmt == "rpm" else is_) != (want.strip() if fmt == "rpm" else want):
                     failures.append("install-time script %s differs from the builder output" % k)
             if fmt == "rpm":
-                # A tag the local rpm cannot read (rpm >= 4.20 *UNTRANS) is not
-                # a pass: it is reported UNVERIFIED, and --strict fails on it.
+                # A forbidden tag the local rpm cannot read by name (rpm >= 4.20
+                # *UNTRANS) is caught by number: any main-header tag the rpm
+                # library cannot name fails.
                 meta = _rpm_actual_meta(artifact_path)
                 failures += check_rpm_meta(_rpm_expected_meta(driver), meta)
-                failures += [UNVERIFIED_PREFIX + "rpm tag %s cannot be read by the local rpm" % t
-                             for t in meta["unknown_tags"]]
+                failures += ["rpm header carries tag %d, unknown to the local rpm library; "
+                             "it cannot be checked" % t for t in unknown_rpm_header_tags(artifact_path)]
             else:
                 failures += check_deb_meta(_deb_expected_meta(driver, fmt), _deb_actual_meta(artifact_path))
         elif fmt == "msi":
@@ -670,7 +717,7 @@ def inspect(driver, fmt, artifact_path):
     return failures, shipped
 
 
-def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, strict=False):
+def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, strict=True):
     """Returns (ok: bool, message: str). Never raises for a verification
     failure — only for a genuinely broken invocation (bad driver/format)."""
     drivers = load_manifest(manifest_path)
@@ -747,7 +794,8 @@ def main(argv=None):
     ap.add_argument("--format", dest="fmt", required=True, choices=["rpm", "deb", "msi", "pkg"])
     ap.add_argument("--artifact", required=True, help="path to the built artifact")
     ap.add_argument("--manifest", default=_DEFAULT_MANIFEST)
-    ap.add_argument("--strict", action="store_true", help="fail on any check the local tools cannot run")
+    ap.add_argument("--allow-unverified", action="store_true",
+                    help="report checks the local tools cannot run as UNVERIFIED instead of failing")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.artifact):
@@ -755,7 +803,7 @@ def main(argv=None):
         return 2
 
     try:
-        ok, message = verify(args.driver, args.fmt, args.artifact, args.manifest, strict=args.strict)
+        ok, message = verify(args.driver, args.fmt, args.artifact, args.manifest, strict=not args.allow_unverified)
     except ManifestError as exc:
         print("verify error: %s" % exc, file=sys.stderr)
         return 2

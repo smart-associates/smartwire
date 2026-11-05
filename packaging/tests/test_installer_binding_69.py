@@ -280,10 +280,22 @@ def test_file_capabilities_are_reported():
 
 
 @needs_rpm
-def test_unreadable_rpm_tag_is_unverified_not_pass(monkeypatch):
-    # A forbidden tag that the local rpm cannot read must not pass silently.
-    rpm = _committed("redhat_fedora-smartwire-jdbc-*.rpm")
-    real = va._rpm_known_tags
-    monkeypatch.setattr(va, "_rpm_known_tags", lambda: set(real()) - {va._RPM_FORBIDDEN_TAGS[0]})
-    failures, _ = va.inspect(DRIVERS["jdbc"], "rpm", rpm)
-    assert any(x.startswith(va.UNVERIFIED_PREFIX) and va._RPM_FORBIDDEN_TAGS[0] in x for x in failures), failures
+def test_unknown_rpm_header_tag_fails(monkeypatch):
+    # A main-header tag the rpm library cannot name (for example a newer rpm's
+    # PREUNTRANS) must fail, never pass or stay UNVERIFIED.
+    import rpm as _rpm
+    rpm_file = _committed("redhat_fedora-smartwire-jdbc-*.rpm")
+    assert va.unknown_rpm_header_tags(rpm_file) == []
+    present = {t for h, t in va.rpm_header_tags(rpm_file) if h == 1 and t >= 1000}
+    victim = sorted(present)[0]
+    monkeypatch.setattr(_rpm, "tagnames", {k: v for k, v in _rpm.tagnames.items() if k != victim})
+    failures, _ = va.inspect(DRIVERS["jdbc"], "rpm", rpm_file)
+    assert any(("tag %d" % victim) in x for x in failures), failures
+    assert not any(x.startswith(va.UNVERIFIED_PREFIX) for x in failures)
+
+
+def test_rpm_header_parser_rejects_non_rpm(tmp_path):
+    p = tmp_path / "x.rpm"
+    p.write_bytes(b"not an rpm" * 20)
+    with pytest.raises(va.ManifestError):
+        va.rpm_header_tags(str(p))

@@ -244,7 +244,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml
+      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml python3-rpm
       - run: python3 packaging/verify_installers.py
 
   dotnet:
