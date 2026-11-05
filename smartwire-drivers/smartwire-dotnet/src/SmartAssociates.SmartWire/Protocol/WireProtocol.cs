@@ -899,7 +899,10 @@ public sealed class WireProtocol : IDisposable
             return null;
         }
 
-        string rootPrefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        // TrimEndingDirectorySeparator keeps a bare root ("/"), so add the
+        // separator only when it is not already there: "/" must not become "//".
+        string trimmed = Path.TrimEndingDirectorySeparator(root);
+        string rootPrefix = Path.EndsInDirectorySeparator(trimmed) ? trimmed : trimmed + Path.DirectorySeparatorChar;
         if (resolved != Path.TrimEndingDirectorySeparator(root) && !resolved.StartsWith(rootPrefix, StringComparison.Ordinal))
         {
             ExtRefuse($"external-table path refused: the server asked for \"{candidate}\", which "
@@ -1006,7 +1009,8 @@ public sealed class WireProtocol : IDisposable
                 // alike: a parent directory swapped after the name check shows up
                 // here (#51).
                 real = new FileInfo($"/proc/self/fd/{fd}").LinkTarget ?? "";
-                if (real != _extRoot && !real.StartsWith(_extRoot + "/", StringComparison.Ordinal))
+                string rp = _extRoot.EndsWith('/') ? _extRoot : _extRoot + "/";
+                if (real != _extRoot && !real.StartsWith(rp, StringComparison.Ordinal))
                     refused = $"the opened file resolves to \"{real}\", outside LocalDataDir \"{_extRoot}\"";
             }
             if (refused is not null)
@@ -1041,7 +1045,14 @@ public sealed class WireProtocol : IDisposable
     private Stream OpenExtWrite(string target)
     {
         if (LocalDataDir is null) return new FileStream(target, FileMode.Append, FileAccess.Write);
-        var fs = OpenContained(target, write: true, out var why);
+        FileStream? fs;
+        string? why;
+        try { fs = OpenContained(target, write: true, out why); }
+        catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
+        {
+            why = $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}";
+            fs = null;
+        }
         if (fs is not null) return fs;
         ExtRefuse($"external-table path refused: \"{target}\": {why} (#51 LocalDataDir check)");
         return Stream.Null;
@@ -1155,7 +1166,17 @@ public sealed class WireProtocol : IDisposable
             {
                 // #51: a link or an escaping real path is answered with
                 // EXTAB_SOCK_ERROR, never DONE, like an unreadable file.
-                var opened = OpenContained(loadFrom, write: false, out var why);
+                FileStream? opened;
+                string? why;
+                try { opened = OpenContained(loadFrom, write: false, out why); }
+                catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
+                {
+                    // statx missing (musl < 1.2.5), ENOSYS (kernel < 4.11), no
+                    // /proc, or an unknown architecture: the check cannot run,
+                    // so refuse (fail closed) and keep the protocol in step.
+                    ExtLoadRefused(path, $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}");
+                    return;
+                }
                 if (opened is null)
                 {
                     ExtLoadRefused(path, $"refused by the LocalDataDir check (#51): {why}");

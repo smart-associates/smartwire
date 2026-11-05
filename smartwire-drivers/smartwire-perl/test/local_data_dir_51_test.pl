@@ -102,6 +102,11 @@ spew($secret, 'SECRET');
     check(!defined $err && $got eq pack('NN', 1, 5) . 'HELLO' . pack('N', 3),
           'load of a plain file inside root must work: ' . ($err // ''));
     print "ok #51 control: load of a plain file\n";
+    # local_data_dir = "/" allows every absolute path (it used to refuse all).
+    my ($err2, $got2) = load('/', "$root/in.dat");
+    check(!defined $err2 && $got2 eq pack('NN', 1, 5) . 'HELLO' . pack('N', 3),
+          'local_data_dir=/ load must work: ' . ($err2 // ''));
+    print "ok local_data_dir=/ load\n";
 }
 {
     mkfifo("$root/out.fifo", 0600) or die "mkfifo: $!";

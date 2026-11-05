@@ -73,6 +73,9 @@ internal static class Contain51
             T.Check(m == "OK" && File.ReadAllText(plain) == "hello", $"#51 unload plain file inside: written, got: {m}");
             (m, w) = Q(Load(plain), dir);
             T.Check(m == "OK" && Contains(w, Encoding.UTF8.GetBytes("hello")), $"#51 load plain file inside: sent, got: {m}");
+            // LocalDataDir = "/" allows every absolute path (it used to refuse all).
+            (m, w) = Q(Load(plain), "/");
+            T.Check(m == "OK" && Contains(w, Encoding.UTF8.GetBytes("hello")), $"LocalDataDir=/ load: sent, got: {m}");
 
             // 2. symlink at the final component, pointing outside
             string sym = Path.Combine(dir, "sym.dat");

@@ -615,7 +615,8 @@ sub _open_ext_file {
         my $root = Cwd::realpath($cfg);
         my $real = Cwd::realpath($path);
         (my $rtrim = defined $root ? $root : '') =~ s{/+$}{};
-        unless (defined $real && length $rtrim && index($real, "$rtrim/") == 0) {
+        # A root of "/" trims to "": then every absolute real path is inside.
+        unless (defined $real && defined $root && index($real, "$rtrim/") == 0) {
             close $fh;
             return (undef, "external-table path refused: '$path' resolves to '"
                          . ($real // '?') . "', outside the configured "
