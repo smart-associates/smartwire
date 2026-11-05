@@ -150,6 +150,22 @@ else {
     warn "SKIP hard link tests: $!\n";
 }
 
+# ---- the wire frame of a refused load: fixed message, the server's file name ----
+{
+    my $policy = 'external table path refused by client policy';
+    my @refused = (['final symlink', "$root/link.dat"], ['outside the root', $secret],
+                   ['..-traversal', "$root/../outside/secret.txt"]);
+    push @refused, ['hard link', "$root/hard.dat"] if -e "$root/hard.dat";
+    for my $r (@refused) {
+        my ($label, $path) = @$r;
+        my ($err, $got) = load($root, $path);
+        my $want = pack('N', 2) . pack('n', length $policy) . $policy . pack('n', length $path) . $path;
+        check($got eq $want, "$label: the refused load must send exactly EXTAB_ERROR + policy message + the server's file name, got " . unpack('H*', $got));
+        check(defined $err && $err =~ /refused/ && $err !~ /^\s*$/, "$label: the local error keeps the detail: " . ($err // 'none'));
+    }
+    print "ok #51 refused load sends the exact policy frame\n";
+}
+
 # ---- unset local_data_dir: behaviour unchanged --------------------------------
 {
     my ($err, $got) = load(undef, "$root/link.dat");

@@ -28,6 +28,9 @@ our $VERSION = '0.2.0';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
+# The only text a refused load puts on the wire (#51): no path, no root, no errno.
+use constant EXT_POLICY_MSG => 'external table path refused by client policy';
+
 use constant {
     HSV2_CLIENT_BEGIN  => 1,
     HSV2_DB            => 2,
@@ -701,12 +704,12 @@ sub _ext_load_file {
     }
     my $load_from = $self->_checked_ext_path($name);
     unless (defined $load_from) {
-        # The version exchange has happened and the server is waiting for data
-        # blocks, so send an immediate DONE rather than abandoning the
-        # conversation; an early return would desync the connection.
-        print {$s} pack('N', EXTAB_SOCK_DONE);
-        $s->flush;
-        return;
+        # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
+        # DONE (DONE reads as an empty file) and never the detail (the resolved
+        # path, the root or errno text would let a server probe the client's
+        # file system). The detail stays in the local error.
+        my $detail = delete $self->{ext_refused};
+        $self->_ext_load_fail($name, $detail, EXT_POLICY_MSG);
     }
     my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
     # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
@@ -714,7 +717,8 @@ sub _ext_load_file {
     unless ($fh) {
         my $cfg = $self->{local_data_dir};
         Carp::croak("load: $why") unless defined $cfg && length $cfg;   # unchanged
-        $self->_ext_load_fail($name, $why);
+        $self->_ext_load_fail($name, $why,
+            $why =~ /^external-table path refused/ ? EXT_POLICY_MSG : undef);
     }
     while (1) {
         my $data = '';
@@ -734,9 +738,9 @@ sub _ext_load_file {
 # (capped at 32767). The server ends the session, so close the connection
 # and croak. Never sends DONE: that reads as an empty file. Always croaks.
 sub _ext_load_fail {
-    my ($self, $name, $msg) = @_;
+    my ($self, $name, $msg, $wire_msg) = @_;
     my $s = $self->{s};
-    my $m = substr($msg,  0, 32767);
+    my $m = substr($wire_msg // $msg,  0, 32767);
     my $o = substr($name, 0, 32767);
     print {$s} pack('N', EXTAB_SOCK_ERROR) . pack('n', length $m) . $m
              . pack('n', length $o) . $o;
