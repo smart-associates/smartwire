@@ -37,7 +37,7 @@ def test_deb_postinst_ships_kerberos_for_every_driver():
 
 def test_control_has_mandatory_debian_fields(drivers):
     control = render(drivers["libnz"], "deb")
-    for field in ("Package: smartwire", "Version: 0.1.0",
+    for field in ("Package: smartwire", f"Version: {drivers['libnz'].version}",
                   "Architecture: amd64", "Maintainer:", "Description:"):
         assert field in control
 
@@ -54,7 +54,7 @@ def test_tls_off_does_not_declare_libssl(drivers):
 
 def test_php_depends_on_libnz_with_debian_syntax(drivers):
     control = render(drivers["php"], "deb")
-    assert "smartwire (>= 0.1.0)" in control
+    assert f"smartwire (>= {drivers['libnz'].version})" in control
 
 
 def test_description_continuation_lines_are_indented(drivers):
