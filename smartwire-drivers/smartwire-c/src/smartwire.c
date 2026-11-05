@@ -26,6 +26,7 @@
 #include "smartwire.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <netdb.h>
@@ -37,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -809,6 +811,16 @@ static void clean_path(char *s)
  * fails on a missing file, so the DIRECTORY is canonicalised and the basename
  * re-attached — the same approach as the JDBC driver's getCanonicalFile().
  */
+/* 1 when resolved lies below root. Root gets a '/' appended so a sibling that
+ * merely shares the prefix ("/allowedevil" vs "/allowed") cannot pass. */
+static int ext_inside(const char *root, const char *resolved)
+{
+    size_t rlen = strlen(root);
+    if (rlen && root[rlen - 1] == '/')         /* root is "/" */
+        return strncmp(resolved, root, rlen) == 0;
+    return strncmp(resolved, root, rlen) == 0 && resolved[rlen] == '/';
+}
+
 static int ext_path_allowed(smartwire_conn *c, const char *path)
 {
     if (!c->local_data_dir) return 0;          /* unset: behaviour unchanged */
@@ -856,12 +868,7 @@ static int ext_path_allowed(smartwire_conn *c, const char *path)
         return -1;
     }
 
-    size_t rlen = strlen(root);
-    int inside;
-    if (rlen && root[rlen - 1] == '/')         /* root is "/" */
-        inside = strncmp(resolved, root, rlen) == 0;
-    else
-        inside = strncmp(resolved, root, rlen) == 0 && resolved[rlen] == '/';
+    int inside = ext_inside(root, resolved);
     if (!inside) {
         nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
                    "which resolves to \"%s\", outside the configured "
@@ -871,6 +878,69 @@ static int ext_path_allowed(smartwire_conn *c, const char *path)
         return -1;
     }
     return 0;
+}
+
+/*
+ * GH #51. ext_path_allowed() canonicalises the PARENT directory and then the
+ * final component is opened by name, so a symlink there is followed, a hard
+ * link to an outside file is opened, and a rename between the check and the
+ * open swaps the target. When local_data_dir is set, this opens the final
+ * component with O_NOFOLLOW (the open is the check), then validates the OPENED
+ * descriptor with fstat(): a FIFO is allowed; a regular file must have link
+ * count 1; anything else is refused. A load also re-resolves the opened path
+ * and requires it to stay inside the root.
+ *
+ * Returns the stream. On NULL, *violation tells a policy refusal (c->err is
+ * set; the caller takes its refusal path) from an ordinary open failure
+ * (errno is kept for the caller's message). With local_data_dir unset this is
+ * plain fopen(), unchanged.
+ */
+static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int *violation)
+{
+    *violation = 0;
+    if (!c->local_data_dir) return fopen(path, load ? "rb" : "ab");
+
+    int fd = load ? open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                  : open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        if (errno == ELOOP || errno == EMLINK) {   /* final component is a symlink */
+            *violation = 1;
+            nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
+                       "whose final component is a symbolic link (GH #51). "
+                       "local_data_dir does not allow links to be followed.", path);
+        }
+        return NULL;                               /* errno intact for the caller */
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return NULL;
+    }
+    const char *why = NULL;
+    if (S_ISFIFO(st.st_mode)) {
+        /* allowed */
+    } else if (!S_ISREG(st.st_mode)) {
+        why = "is not a regular file or a FIFO";
+    } else if (st.st_nlink != 1) {
+        why = "is a regular file with more than one hard link";
+    } else if (load) {
+        char root[PATH_MAX], real[PATH_MAX];
+        if (!realpath(c->local_data_dir, root) || !realpath(path, real)
+            || !ext_inside(root, real))
+            why = "resolves outside the configured local_data_dir";
+    }
+    if (why) {
+        *violation = 1;
+        nz_set_err(c, "external-table path refused: the opened file \"%s\" %s "
+                   "(GH #51 containment check).", path, why);
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, load ? "rb" : "ab");
+    if (!f) { int e = errno; close(fd); errno = e; }
+    return f;
 }
 
 static FILE *ext_unload_init(smartwire_conn *c)
@@ -897,8 +967,13 @@ static FILE *ext_unload_init(smartwire_conn *c)
         f = fopen("/dev/null", "ab");
         if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
     } else {
-        f = fopen(path, "ab");
-        if (!f) nz_set_err(c, "unload: cannot open %s: %s", path, strerror(errno));
+        int violation;
+        f = ext_open_checked(c, path, 0, &violation);      /* GH #51 */
+        if (violation) {
+            ext_refuse(c);                     /* same path as a containment refusal */
+            f = fopen("/dev/null", "ab");
+            if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
+        } else if (!f) nz_set_err(c, "unload: cannot open %s: %s", path, strerror(errno));
     }
     free(path);
     if (!f) return NULL;
@@ -1022,7 +1097,17 @@ static int ext_load_file(smartwire_conn *c)
         put_i32(done, EXTAB_DONE);
         return raw_write(c, done, 4) ? -1 : 0;
     }
-    FILE *f = fopen(name.p ? name.p : "", "rb");
+    int violation;
+    FILE *f = ext_open_checked(c, name.p ? name.p : "", 1, &violation);   /* GH #51 */
+    if (!f && violation) {
+        /* Policy refusal: answer with the EXTAB error frame (never DONE, which
+         * the server reads as an empty file), as for an unreadable file. */
+        char why[512]; snprintf(why, sizeof why, "%s", c->err);
+        ext_refuse(c);
+        ext_load_error(c, why, name.p ? name.p : "");
+        free(name.p);
+        return -1;
+    }
     if (!f) {
         char why[256]; snprintf(why, sizeof why, "%s", strerror(errno));
         nz_set_err(c, "load: cannot open %s: %s", name.p, why);
@@ -1093,7 +1178,12 @@ static int ext_receive_log(smartwire_conn *c)
      * set by ext_path_allowed(). */
     int refused = ext_path_allowed(c, path) != 0;
     if (refused) ext_refuse(c);
-    FILE *f = refused ? NULL : fopen(path, "ab");
+    FILE *f = NULL;
+    if (!refused) {
+        int violation;
+        f = ext_open_checked(c, path, 0, &violation);   /* GH #51 */
+        if (violation) ext_refuse(c);                   /* drain, write nothing */
+    }
     for (;;) {
         int32_t n;
         if (read_i32(c, &n)) { if (f) fclose(f); return -1; }

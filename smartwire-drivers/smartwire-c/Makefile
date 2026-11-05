@@ -115,6 +115,13 @@ build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/krb_mutual_test.c -ldl
 
+# (#51) Unity build, socketpair fake server: a symlink or a multiply-linked
+# file at the final component of an external-table path must be refused when
+# local_data_dir is set. Always built without TLS; needs no network.
+build/ext_links_test: test/ext_links_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ test/ext_links_test.c -ldl
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -142,10 +149,10 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # had no build rule and was never compiled by anything. Same failure mode as
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
-       build/anon_tls_test build/krb_mutual_test build/version_test
+       build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
-	./build/krb_mutual_test && ./build/version_test
+	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
