@@ -23,6 +23,7 @@ SECRET = b"DUMMY-SECRET-123\n"
 
 async def _query(server_bytes, root):
     seen = bytearray()
+    done = asyncio.Event()
 
     async def fake_server(reader, writer):
         writer.write(server_bytes)
@@ -36,6 +37,7 @@ async def _query(server_bytes, root):
         except asyncio.TimeoutError:
             pass
         writer.close()
+        done.set()
 
     server = await asyncio.start_server(fake_server, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -49,6 +51,7 @@ async def _query(server_bytes, root):
     except SmartWireError as e:
         err = str(e)
     await conn.close()
+    await asyncio.wait_for(done.wait(), 5)   # the handler has read everything
     server.close()
     await server.wait_closed()
     return err, bytes(seen)
