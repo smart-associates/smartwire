@@ -33,6 +33,25 @@ internal static class KerberosAuth
         public bool HasExplicitCredential => !string.IsNullOrEmpty(Username);
     }
 
+    /// <summary>What the GSS loop needs from a security context. The real one
+    /// wraps NegotiateAuthentication (a sealed class); tests supply a fake.</summary>
+    internal interface IGssContext
+    {
+        byte[]? GetOutgoingBlob(byte[]? incoming, out NegotiateAuthenticationStatusCode status);
+        bool IsAuthenticated { get; }
+        bool IsMutuallyAuthenticated { get; }
+    }
+
+    internal sealed class NegotiateContext : IGssContext
+    {
+        private readonly NegotiateAuthentication _n;
+        public NegotiateContext(NegotiateAuthentication n) { _n = n; }
+        public byte[]? GetOutgoingBlob(byte[]? incoming, out NegotiateAuthenticationStatusCode status)
+            => _n.GetOutgoingBlob(incoming, out status);
+        public bool IsAuthenticated => _n.IsAuthenticated;
+        public bool IsMutuallyAuthenticated => _n.IsMutuallyAuthenticated;
+    }
+
     /// <summary>
     /// Build the SPN the appliance expects: "netezza@&lt;fqdn&gt;" in GSS
     /// host-based-service form (NegotiateAuthentication/SSPI derive the

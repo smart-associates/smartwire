@@ -80,6 +80,10 @@ public sealed class WireProtocol : IDisposable
     /// this appliance actually sends (GSS=7) differ (see dotnet-kerberos-report.md).</summary>
     public int? LastKerberosAuthCode { get; private set; }
 
+    /// <summary>True once a GSS exchange finished with a complete, mutually
+    /// authenticated context (#42).</summary>
+    private bool _krbCompleted;
+
     public bool IsOpen => _tcp?.Connected ?? false;
 
     // ---- low-level reads/writes (message envelope is BIG-endian) -----------
@@ -353,6 +357,7 @@ public sealed class WireProtocol : IDisposable
     {
         SslVerify = NormaliseSslVerify(sslVerify, sslRootCert);
         SslRootCert = sslRootCert;
+        _krbCompleted = false;
         _krb5Opts = new KerberosAuth.Options { Username = krb5Username, Password = krb5Password, Domain = krb5Domain };
         Host = host; Database = database; User = user;
         _tcp = new TcpClient();
@@ -431,7 +436,14 @@ public sealed class WireProtocol : IDisposable
         int code = ReadI32();
         switch (code)
         {
-            case AUTH_REQ_OK: break;
+            case AUTH_REQ_OK:
+                // AUTH_OK is a cleartext server claim. With Kerberos requested
+                // it counts only after a completed mutual exchange (#42).
+                if (_krb5Opts.HasExplicitCredential && !_krbCompleted)
+                    throw new SmartWireException(
+                        "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
+                      + "requested; the server is not authenticated, refusing to continue");
+                break;
             case AUTH_REQ_PASSWORD:
                 Send(Str(password));
                 break;
@@ -502,7 +514,18 @@ public sealed class WireProtocol : IDisposable
         try { neg = KerberosAuth.BeginGssApi(Host, _krb5Opts); }
         catch (Exception e) { throw KerberosAuth.TranslateFailure(e, Host); }
 
-        try
+        try { RunGssExchange(new KerberosAuth.NegotiateContext(neg)); }
+        finally { neg.Dispose(); }
+    }
+
+    /// <summary>Test seam: replace the transport stream.</summary>
+    internal void UseStream(Stream s) => _s = s;
+
+    /// <summary>The GSS continuation loop, split from the context build so a
+    /// test can drive it with a fake context. AUTH_OK is accepted only after
+    /// the context is authenticated AND mutually authenticated (#42).</summary>
+    internal void RunGssExchange(KerberosAuth.IGssContext neg)
+    {
         {
             byte[]? outgoing = neg.GetOutgoingBlob((byte[]?)null, out var status);
             if (status != NegotiateAuthenticationStatusCode.Completed
@@ -521,7 +544,17 @@ public sealed class WireProtocol : IDisposable
                 if (t == 'E') throw new SmartWireException($"GSS auth: authentication failed: {ReadErrorBody()} (frame 'E')");
                 if (t != 'R') throw new SmartWireException($"GSS auth: expected 'R' continuation, got 0x{t:x2}");
                 int c = ReadI32();
-                if (c == AUTH_REQ_OK) return; // caller's normal post-auth loop (K/Z) picks up from here
+                if (c == AUTH_REQ_OK)
+                {
+                    if (!neg.IsAuthenticated)
+                        throw new SmartWireException(
+                            "GSS auth: the security context is not complete; refusing AUTH_OK from an unauthenticated server");
+                    if (!neg.IsMutuallyAuthenticated)
+                        throw new SmartWireException(
+                            "GSS auth: the context is not mutually authenticated; the server did not prove its identity");
+                    _krbCompleted = true;
+                    return; // caller's normal post-auth loop (K/Z) picks up from here
+                }
                 if (c != AUTH_REQ_GSS_CONTINUE)
                     throw new SmartWireException($"GSS auth: unexpected code {c} (expected GSS_CONTINUE=8 or OK=0)");
                 byte[] serverToken = ReadN(ReadI32());
@@ -537,7 +570,6 @@ public sealed class WireProtocol : IDisposable
                 // 'R'+AUTH_REQ_OK — it always sends that per PROTOCOL.md.
             }
         }
-        finally { neg.Dispose(); }
     }
 
     // ---- query channel ------------------------------------------------------

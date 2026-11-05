@@ -1,0 +1,90 @@
+using System.Net.Security;
+using SmartAssociates.SmartWire;
+using SmartAssociates.SmartWire.Protocol;
+
+// (#42) Kerberos must fail unless the server proved its identity: a GSS
+// context that is incomplete or not mutually authenticated at AUTH_OK is
+// refused, and a bare AUTH_OK with no exchange is refused when Kerberos was
+// requested. NegotiateAuthentication is sealed and needs a KDC, so the GSS
+// loop runs against a fake KerberosAuth.IGssContext.
+internal static class Kerberos42
+{
+    private sealed class FakeCtx : KerberosAuth.IGssContext
+    {
+        public bool Authenticated, Mutual;
+        public byte[]? GetOutgoingBlob(byte[]? incoming, out NegotiateAuthenticationStatusCode status)
+        {
+            status = NegotiateAuthenticationStatusCode.Completed;
+            return null;
+        }
+        public bool IsAuthenticated => Authenticated;
+        public bool IsMutuallyAuthenticated => Mutual;
+    }
+
+    /// <summary>Reads from a fixed byte array, discards writes.</summary>
+    private sealed class ScriptStream : Stream
+    {
+        private readonly MemoryStream _in;
+        public ScriptStream(byte[] server) { _in = new MemoryStream(server); }
+        public override int Read(byte[] b, int o, int c) => _in.Read(b, o, c);
+        public override void Write(byte[] b, int o, int c) { }
+        public override void Flush() { }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Seek(long o, SeekOrigin so) => throw new NotSupportedException();
+        public override void SetLength(long v) => throw new NotSupportedException();
+    }
+
+    private static readonly byte[] ROk = { (byte)'R', 0, 0, 0, 0 };
+    // one CONTINUE round (2-byte token) before AUTH_OK
+    private static readonly byte[] WithRound = { (byte)'R', 0, 0, 0, 8, 0, 0, 0, 2, 9, 9, (byte)'R', 0, 0, 0, 0 };
+
+    private static string Gss(bool authenticated, bool mutual, byte[] server)
+    {
+        var wp = new WireProtocol();
+        wp.UseStream(new ScriptStream(server));
+        try
+        {
+            wp.RunGssExchange(new FakeCtx { Authenticated = authenticated, Mutual = mutual });
+            return "OK";
+        }
+        catch (SmartWireException e) { return e.Message; }
+    }
+
+    private static string Connect(FakeNps f, string? krbUser)
+    {
+        var wp = new WireProtocol();
+        try
+        {
+            wp.Connect("127.0.0.1", f.Port, "DB", "user", "pw", 0, krb5Username: krbUser);
+            return "";
+        }
+        catch (Exception e) { return e.Message; }
+    }
+
+    public static void Run()
+    {
+        T.Check(Gss(true, true, ROk) == "OK", "complete + mutual context: AUTH_OK accepted");
+        string m = Gss(false, true, ROk);
+        T.Check(m.Contains("not complete"), $"incomplete context: AUTH_OK refused, got: {m}");
+        m = Gss(true, false, ROk);
+        T.Check(m.Contains("not mutually authenticated"), $"non-mutual context: AUTH_OK refused, got: {m}");
+        T.Check(Gss(true, true, WithRound) == "OK", "continue round then AUTH_OK accepted");
+        m = Gss(true, false, WithRound);
+        T.Check(m.Contains("not mutually authenticated"), $"continue round, non-mutual: refused, got: {m}");
+
+        using (var f = new FakeNps(0))
+        {
+            m = Connect(f, "user@REALM");
+            T.Check(m.Contains("without a Kerberos exchange"), $"bare AUTH_OK refused when Kerberos requested, got: {m}");
+        }
+        using (var f = new FakeNps(0))   // control: Kerberos not requested
+        {
+            m = Connect(f, null);
+            T.Check(!m.Contains("without a Kerberos exchange"), $"control: plain AUTH_OK is not refused: {m}");
+        }
+    }
+}
