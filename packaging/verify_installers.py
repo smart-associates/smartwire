@@ -10,9 +10,13 @@
 3. A payload whose source is a build output that is not in git (the C and
    Rust libraries, the .NET assembly) cannot be compared with source here.
    Every installer that ships the same source file must ship the same bytes,
-   so one substituted copy is a failure. These payloads are reported as
-   "build output, not in git"; verify_artifact.py checks them on the build
-   hosts against the fresh build.
+   so one substituted copy is a failure. When the build output exists on
+   this machine (a build host), the installer copy must equal it. Otherwise
+   the payload is reported UNVERIFIED, never OK; with --strict every
+   UNVERIFIED payload is a failure (use --strict on the build hosts and in
+   the release checklist).
+4. An installer whose manifest entry has no payloads, or in which no payload
+   was checked, is a failure.
 
 A .pkg payload check needs macOS pkgutil; on other hosts a .pkg is reported
 SKIPPED, never OK.
@@ -73,8 +77,16 @@ def build_output_mismatches(untracked_seen):
             for src, by_hash in sorted(untracked_seen.items()) if len(by_hash) > 1]
 
 
-def main(installers_dir=INSTALLERS):
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("installers_dir", nargs="?", default=INSTALLERS)
+    ap.add_argument("--strict", action="store_true",
+                    help="fail on any build output that cannot be compared (build hosts)")
+    args = ap.parse_args(argv)
+    installers_dir = args.installers_dir
     failures = []
+    unverified = []
     files = sorted(f for f in os.listdir(installers_dir)
                    if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
     if not files:
@@ -94,7 +106,10 @@ def main(installers_dir=INSTALLERS):
         if fmt == "pkg" and shutil.which("pkgutil") is None:
             print("%s: SKIPPED (not FAILED), .pkg needs macOS pkgutil" % name)
             continue
-        payloads = drivers[driver].payloads.get(fmt) or []
+        payloads = drivers[driver].payloads.get(fmt) if driver in drivers else None
+        if not payloads:
+            failures.append("%s: manifest has no payloads for %s %s" % (name, driver, fmt))
+            continue
         work = tempfile.mkdtemp(prefix="smartwire-installers-")
         try:
             try:
@@ -116,6 +131,16 @@ def main(installers_dir=INSTALLERS):
                 else:
                     n_build += 1
                     untracked_seen.setdefault(p.src, {}).setdefault(h, []).append(name)
+                    local = os.path.join(REPO, p.src)
+                    if os.path.isfile(local):
+                        if h != sha256(local):
+                            failures.append("%s: %s differs from the local build output %s"
+                                            % (name, p.dest, p.src))
+                    else:
+                        unverified.append("%s: %s (build output %s not on this machine)"
+                                          % (name, p.dest, p.src))
+            if n_git + n_build == 0:
+                failures.append("%s: no payload checked" % name)
             print("%s: %d payload(s) equal to git, %d build output(s) not in git"
                   % (name, n_git, n_build))
         finally:
@@ -123,11 +148,16 @@ def main(installers_dir=INSTALLERS):
 
     failures += build_output_mismatches(untracked_seen)
 
+    for line in unverified:
+        print("UNVERIFIED " + line, file=sys.stderr)
+    if args.strict:
+        failures += ["UNVERIFIED in --strict mode: " + u for u in unverified]
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
-    print("installers checked: %d, failures: %d" % (len(files), len(failures)))
+    print("installers checked: %d, failures: %d, unverified build outputs: %d"
+          % (len(files), len(failures), len(unverified)))
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(main())

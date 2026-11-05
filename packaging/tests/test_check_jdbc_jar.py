@@ -65,5 +65,5 @@ def test_newer_maven_manifest_shape_is_ignored():
                                    "Main-Class: biz.smartassociates.smartwire.jdbc.Cli\n")
     new = _base()
     new["META-INF/MANIFEST.MF"] = ("Manifest-Version: 1.0\nCreated-By: Maven JAR Plugin 3.4.1\n"
-                                   "Build-Jdk-Spec: 17\nMain-Class: biz.smartassociates.smartwire.jdbc.Cli\n")
+                                   "Build-Jdk-Spec: 17\nJava-Version: 11\nMain-Class: biz.smartassociates.smartwire.jdbc.Cli\n")
     assert cj.compare(_jar(old), _jar(new)) == []

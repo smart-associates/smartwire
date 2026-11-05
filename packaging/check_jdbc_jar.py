@@ -18,7 +18,7 @@ The committed jar is read from git (`git show HEAD:<path>`) by default, because
 
 Normalisation: entry order and zip timestamps are ignored. In
 META-INF/MANIFEST.MF the build-environment lines Archiver-Version, Built-By,
-Build-Jdk, Build-Jdk-Spec and Created-By are ignored (they differ between
+Build-Jdk, Build-Jdk-Spec, Java-Version and Created-By are ignored (they differ between
 Maven and jar-plugin versions; CI runs a newer Maven than the build host).
 In META-INF/maven/**/pom.properties comment lines (the build date) are ignored.
 Every other byte must be equal, so the build JDK major version must match the
@@ -41,7 +41,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.abspath(os.path.join(_HERE, ".."))
 _JDBC = os.path.join(_REPO, "smartwire-drivers", "smartwire-jdbc")
 _JAR_REL = "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar"
-_MANIFEST_IGNORED = ("Archiver-Version:", "Built-By:", "Build-Jdk:", "Build-Jdk-Spec:",
+_MANIFEST_IGNORED = ("Archiver-Version:", "Built-By:", "Build-Jdk:", "Build-Jdk-Spec:", "Java-Version:",
                      "Created-By:")
 
 
