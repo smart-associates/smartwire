@@ -198,6 +198,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo test
         working-directory: smartwire-drivers/smartwire-rust
+      - run: cargo test --features tls
+        working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
     name: JDBC driver (mvn verify = 71 offline checks)

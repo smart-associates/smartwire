@@ -61,6 +61,8 @@ extern "C" {
     fn X509_VERIFY_PARAM_set1_host(param: *mut c_void, name: *const i8, len: usize) -> c_int;
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut c_void, ip: *const i8) -> c_int;
     fn SSL_get_verify_result(ssl: *mut SSL) -> c_long;
+    fn SSL_get1_peer_certificate(ssl: *const SSL) -> *mut c_void;
+    fn X509_free(x: *mut c_void);
     fn X509_verify_cert_error_string(n: c_long) -> *const i8;
 }
 
@@ -164,7 +166,7 @@ impl SslStream {
             // alone is not enough because the DEFAULT cipher list has the
             // security level baked into it.
             SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_VERSION, std::ptr::null_mut());
-            let ciphers = std::ffi::CString::new("ALL:@SECLEVEL=0").unwrap();
+            let ciphers = std::ffi::CString::new(CIPHER_LIST).unwrap();
             SSL_CTX_set_cipher_list(ctx, ciphers.as_ptr());
             // Naming a certificate to trust and then not verifying against it is
             // never intended, so a root cert on its own implies Ca.
@@ -260,10 +262,32 @@ impl SslStream {
                 SSL_free(ssl); SSL_CTX_free(ctx);
                 return Err(Error(detail));
             }
+            // (#40) Defence in depth: in ca/full modes the peer must have
+            // presented a certificate that verified. An anonymous handshake
+            // sends none, and SSL_VERIFY_PEER does not reject that.
+            if effective != SslVerify::None && !peer_verified(ssl) {
+                SSL_free(ssl); SSL_CTX_free(ctx);
+                return Err(Error(format!(
+                    "TLS peer {host} presented no verifiable certificate; refusing an \
+                     unauthenticated session")));
+            }
             Ok(SslStream { ctx, ssl, _keep: keep })
         }
     }
 }
+
+/// (#40) A non-NULL peer certificate and a verify result of X509_V_OK (0).
+unsafe fn peer_verified(ssl: *mut SSL) -> bool {
+    let cert = SSL_get1_peer_certificate(ssl);
+    if cert.is_null() { return false; }
+    X509_free(cert);
+    SSL_get_verify_result(ssl) == 0
+}
+
+/// The cipher list the client installs. SECLEVEL=0 relaxes key, hash and
+/// protocol strength only; `!aNULL:!eNULL` keep authentication and
+/// encryption mandatory.
+pub(crate) const CIPHER_LIST: &str = "ALL:!aNULL:!eNULL:@SECLEVEL=0";
 
 impl Read for SslStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -290,6 +314,49 @@ impl Drop for SslStream {
         unsafe {
             SSL_free(self.ssl);
             SSL_CTX_free(self.ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// (#40) The cipher list must exclude anonymous and null suites.
+    #[test]
+    fn cipher_list_excludes_anonymous_and_null() {
+        assert!(CIPHER_LIST.contains("!aNULL"));
+        assert!(CIPHER_LIST.contains("!eNULL"));
+        assert!(CIPHER_LIST.contains("@SECLEVEL=0"));
+    }
+
+    /// (#40) A server that offers only anonymous suites must be refused in
+    /// ca and full modes. Needs the `openssl` CLI; skipped loudly if absent.
+    #[test]
+    fn anonymous_only_server_is_refused_when_verifying() {
+        let probe = std::process::Command::new("openssl").arg("version").output();
+        if probe.is_err() { eprintln!("SKIP: no openssl CLI"); return; }
+        for (mode, label) in [(SslVerify::Ca, "ca"), (SslVerify::Full, "full")] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            drop(l);
+            let mut srv = std::process::Command::new("openssl")
+                .args(["s_server", "-accept", &format!("127.0.0.1:{port}"), "-nocert",
+                       "-cipher", "aNULL:@SECLEVEL=0", "-tls1_2", "-naccept", "1", "-www"])
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn().unwrap();
+            let mut tcp = None;
+            for _ in 0..50 {
+                if let Ok(t) = std::net::TcpStream::connect(("127.0.0.1", port)) { tcp = Some(t); break; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let tcp = tcp.expect("openssl s_server did not start");
+            let fd = tcp.as_raw_fd();
+            let r = SslStream::connect_verified(fd, "127.0.0.1", Box::new(tcp), &mode, None);
+            let _ = srv.kill();
+            let _ = srv.wait();
+            assert!(r.is_err(), "{label}: anonymous handshake must be refused");
         }
     }
 }
