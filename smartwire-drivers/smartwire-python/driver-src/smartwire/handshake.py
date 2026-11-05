@@ -621,6 +621,14 @@ class Handshake():
         self.log.debug("areq =%s", areq)
 
         if areq == AUTH_REQ_OK:
+            if self._krb_requested:
+                # (#42) kerberos=True asks the server to prove its identity.
+                # A bare AUTH_OK with no Kerberos exchange proves nothing:
+                # any rogue server or on-path peer can send it.
+                raise core.InterfaceError(
+                    "kerberos=True was requested but the server sent "
+                    "AUTH_OK with no Kerberos exchange; the server is not "
+                    "authenticated, refusing to continue")
             self.log.info("success")
             return True
 
@@ -655,7 +663,7 @@ class Handshake():
             # from here exactly as it does for password auth.
             return True
 
-        if self._krb_requested and areq != AUTH_REQ_OK:
+        if self._krb_requested:
             # Asked for Kerberos, offered a password code: there is no
             # ticket-based path here at all, so say so plainly instead of
             # silently falling back to a password that may not even have

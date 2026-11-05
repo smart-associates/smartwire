@@ -404,16 +404,15 @@ class Connection:
                 raise SmartWireError(
                     f"Kerberos: expected a bare AP-REP (tag 0x6f), got {got}")
 
-            # Complete mutual auth. The server already accepted our AP-REQ
-            # by this point (it could not have produced an AP-REP
-            # otherwise), so a hiccup here does not make the connection
-            # unusable — but it must never be silently swallowed.
+            # Complete mutual auth. A failure is FATAL (#42): a rogue
+            # acceptor never validates the AP-REQ and can send any blob
+            # tagged 0x6f, so only a verified AP-REP authenticates the server.
             try:
-                ctx.step(_kerberos.wrap_gss(ap_rep))
+                _tok, complete = ctx.step(_kerberos.wrap_gss(ap_rep))
+                _kerberos.require_mutual(complete, ctx.ret_flags,
+                                         "the sendauth AP-REP")
             except _kerberos.KerberosError as e:
-                import sys
-                print(f"smartwire_async: warning: Kerberos AP-REP mutual-auth "
-                      f"verification failed: {e}", file=sys.stderr)
+                raise SmartWireError(str(e)) from e
         finally:
             ctx.close()
 
@@ -439,6 +438,14 @@ class Connection:
                         f"GSS auth: expected 'R' continuation, got 0x{tag:02x}")
                 code = await self._read_i32()
                 if code == _AUTH_OK:
+                    # AUTH_OK counts only after a complete, mutually
+                    # authenticated context (#42).
+                    try:
+                        _kerberos.require_mutual(
+                            _complete, getattr(ctx, "ret_flags", 0),
+                            "the GSS exchange")
+                    except _kerberos.KerberosError as e:
+                        raise SmartWireError(str(e)) from e
                     return
                 if code != _AUTH_GSS_CONTINUE:
                     raise SmartWireError(
@@ -1021,6 +1028,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
         # post-auth drain loop below resumes exactly as it does for
         # password auth.
+    elif kerberos and code == _AUTH_OK:
+        # (#42) A bare AUTH_OK with no Kerberos exchange proves nothing
+        # about the server: any rogue server or on-path peer can send it.
+        raise SmartWireError(
+            "kerberos=True was requested but the server sent AUTH_OK with "
+            "no Kerberos exchange; the server is not authenticated, "
+            "refusing to continue")
     elif kerberos:
         # Asked for Kerberos, offered a password code: there is no
         # ticket-based path here at all — say so instead of silently

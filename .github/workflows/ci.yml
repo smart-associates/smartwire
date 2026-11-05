@@ -52,6 +52,7 @@ jobs:
         run: |
           python test/error_frame_test.py
           python test/literal_nul_test.py
+          python test/kerberos_mutual_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -61,6 +62,7 @@ jobs:
           python test/client_type_test.py
           python test/local_data_dir_test.py
           python test/prepare_render_test.py
+          python test/handshake_security_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
