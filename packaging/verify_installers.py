@@ -34,6 +34,7 @@ PackageInfo and Distribution. No .pkg is ever SKIPPED.
 Exit status: 0 all checks pass, 1 any failure, 2 bad invocation.
 """
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -86,6 +87,18 @@ def check_sums(installers_dir, files, failures):
 _BUILD_PLATFORM = {"rpm": "linux", "deb": "linux", "msi": "linux", "pkg": "darwin"}
 
 
+NATIVE_PINS = os.path.join(REPO, "packaging", "native-outputs.json")
+
+
+def load_native_pins(path=NATIVE_PINS):
+    """{platform: {src: sha256}} recorded from the native build host."""
+    try:
+        with open(path) as f:
+            return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+    except FileNotFoundError:
+        return {}
+
+
 def build_output_mismatches(untracked_seen):
     """untracked_seen: {manifest src: {sha256: [installer names]}}. A build
     output shipped with two different hashes is a failure."""
@@ -104,7 +117,7 @@ def main(argv=None):
     installers_dir = args.installers_dir
     failures = []
     unverified = []
-    foreign = []
+    pins = load_native_pins()
     files = sorted(f for f in os.listdir(installers_dir)
                    if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
     if not files:
@@ -138,7 +151,8 @@ def main(argv=None):
             else:
                 failures.append("%s: %s" % (name, pr))
         n_git = n_build = 0
-        native_here = _BUILD_PLATFORM[fmt] == sys.platform.replace("linux2", "linux")
+        host = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else None
+        native_here = host is not None and _BUILD_PLATFORM[fmt] == host
         for dest, src, h in shipped:
             if src in tracked:
                 n_git += 1
@@ -146,16 +160,27 @@ def main(argv=None):
                     failures.append("%s: %s differs from the committed %s" % (name, dest, src))
             else:
                 n_build += 1
-                untracked_seen.setdefault("%s (%s build)" % (src, _BUILD_PLATFORM[fmt]), {}).setdefault(h, []).append(name)
+                # Only an output pinned as native to a platform is grouped per
+                # platform; a portable output (the .NET assembly) must be the
+                # same in every installer.
+                native = any(src in v for v in pins.values())
+                key = "%s (%s build)" % (src, _BUILD_PLATFORM[fmt]) if native else src
+                untracked_seen.setdefault(key, {}).setdefault(h, []).append(name)
                 local = os.path.join(REPO, src)
                 if os.path.isfile(local) and h == sha256(local):
                     pass            # equal to this host's build output
                 elif not native_here:
-                    # Bound on its own build host: build.py verifies the
-                    # package there (see the build transcript). Not a strict
-                    # failure here, because this host cannot rebuild it.
-                    foreign.append("%s: %s (native %s build output; verify on that host)"
-                                   % (name, dest, _BUILD_PLATFORM[fmt]))
+                    # This host cannot rebuild it: compare with the hash
+                    # recorded from the native build host. No pin is
+                    # UNVERIFIED (a failure under --strict); a wrong pin fails.
+                    pin = pins.get(_BUILD_PLATFORM[fmt], {}).get(src)
+                    if pin is None:
+                        unverified.append("%s: %s (native %s build output, no pin in %s)"
+                                          % (name, dest, _BUILD_PLATFORM[fmt],
+                                             os.path.basename(NATIVE_PINS)))
+                    elif h != pin:
+                        failures.append("%s: %s differs from the pinned %s build output %s"
+                                        % (name, dest, _BUILD_PLATFORM[fmt], src))
                 elif os.path.isfile(local):
                     if h != sha256(local):
                         failures.append("%s: %s differs from the local build output %s"
@@ -170,8 +195,6 @@ def main(argv=None):
 
     failures += build_output_mismatches(untracked_seen)
 
-    for line in foreign:
-        print("NOT-NATIVE " + line, file=sys.stderr)
     for line in unverified:
         print("UNVERIFIED " + line, file=sys.stderr)
     if args.strict:
