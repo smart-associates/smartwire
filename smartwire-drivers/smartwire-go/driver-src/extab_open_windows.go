@@ -6,7 +6,9 @@ package smartwire
 import (
 	"errors"
 	"os"
+	"strings"
 	"syscall"
+	"unsafe"
 )
 
 var errReparsePoint = errors.New("final component is a reparse point")
@@ -48,4 +50,29 @@ func linkCount(f *os.File, _ os.FileInfo) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(fi.NumberOfLinks), true
+}
+
+var procGetFinalPathNameByHandleW = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFinalPathNameByHandleW")
+
+// openBeneath on Windows uses the reparse-point checks of openNoFollow; the
+// real path of the opened handle is then checked by fdRealPath (#98).
+func openBeneath(_ string, path string, flag int, perm os.FileMode) (*os.File, error) {
+	return openNoFollow(path, flag, perm)
+}
+
+// fdRealPath uses GetFinalPathNameByHandleW (#98). The \\?\ prefix is
+// removed so the result compares with the EvalSymlinks form of the root.
+func fdRealPath(f *os.File) (string, bool) {
+	buf := make([]uint16, 32768)
+	n, _, _ := procGetFinalPathNameByHandleW.Call(f.Fd(), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	if n == 0 || int(n) >= len(buf) {
+		return "", false
+	}
+	p := syscall.UTF16ToString(buf[:n])
+	if strings.HasPrefix(p, `\\?\UNC\`) {
+		p = `\\` + p[len(`\\?\UNC\`):]
+	} else {
+		p = strings.TrimPrefix(p, `\\?\`)
+	}
+	return p, true
 }

@@ -44,7 +44,7 @@ class NZClassTApply(object):
 
     def get_result(self):
         # we need a comma separated string of column values
-        columns_string = ",".join(self.columns)
+        columns_string = result_builder.compress_columns_string(self.columns)
         # print(columns_string)
 
         # get the default ae class coupled with client ml code

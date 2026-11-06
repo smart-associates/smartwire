@@ -787,7 +787,18 @@ end
 literal(::Missing) = "NULL"
 literal(::Nothing) = "NULL"
 literal(v::Bool) = v ? "true" : "false"
-literal(v::Real) = " " * string(v)
+# Numbers render bare with a leading space (#46). Only an Integer or a finite
+# AbstractFloat renders bare (#93): NaN and Inf would reach the server as
+# identifiers, and string() of other Real types (an Irrational such as pi, a
+# Rational 1//3) is not a numeric literal either. Float16/Float32 go through
+# Float64 because string(1.5f0) is "1.5f0".
+literal(v::Integer) = " " * string(v)
+function literal(v::AbstractFloat)
+    isfinite(v) || throw(SmartWireError("NaN and infinity have no SQL literal: $v"))
+    " " * string(v isa Union{Float16,Float32} ? Float64(v) : v)
+end
+literal(v::Real) = throw(SmartWireError(
+    "a $(typeof(v)) parameter has no SQL literal; convert it to an Integer, a finite float or a string"))
 # The simple-query wire message is the SQL text followed by a single
 # trailing NUL, so the appliance reads the query as a NUL-terminated
 # string. A parameter value containing '\0' would truncate the rendered
@@ -945,12 +956,23 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
                 "or a regular file with link count 1 (link count $(st.nlink)); " *
                 "local_data_dir forbids it"))
         end
+        root = rstrip(realpath(c.local_data_dir), '/')
         if check_root
-            root = rstrip(realpath(c.local_data_dir), '/')
             real = realpath(path)
             startswith(real, root * "/") || throw(ExtPathRefused(
                 "external-table path refused: \"$path\" resolves to \"$real\", outside " *
                 "the configured local_data_dir \"$root\""))
+        end
+        # #98: the parent was checked by name, then opened by name again, so a
+        # co-user who swaps an intermediate directory for a symlink between
+        # the two steps moves the open outside the root. Check where the
+        # OPENED descriptor really is, for writes and loads alike.
+        real_fd = ext_fd_path(io)
+        if real_fd !== nothing && !startswith(real_fd, root * "/")
+            throw(ExtPathRefused(
+                "external-table path refused: the opened file for \"$path\" is " *
+                "\"$real_fd\", outside the configured local_data_dir \"$root\" " *
+                "(a directory changed between the check and the open)"))
         end
     catch
         Base.close(io)
@@ -959,6 +981,26 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
     io
 end
 ispath_fifo(st) = (st.mode & 0o170000) == 0o010000
+
+# #98: the real path of an open descriptor, or `nothing` where the platform
+# gives no way to ask (Windows and other systems: the name-based checks stay
+# the only defence there). Linux: readlink of /proc/self/fd/N. macOS:
+# fcntl(F_GETPATH). A test can set EXT_FD_PATH_OVERRIDE to simulate a swap.
+const EXT_FD_PATH_OVERRIDE = Ref{Union{Nothing,Function}}(nothing)
+function ext_fd_path(io)
+    EXT_FD_PATH_OVERRIDE[] !== nothing && return EXT_FD_PATH_OVERRIDE[](io)
+    n = Int(Base.cconvert(Cint, fd(io)))
+    if Sys.islinux()
+        return readlink("/proc/self/fd/$n")
+    elseif Sys.isapple()
+        buf = zeros(UInt8, 1024)            # MAXPATHLEN
+        F_GETPATH = Cint(50)
+        r = GC.@preserve buf @ccall fcntl(n::Cint, F_GETPATH::Cint; pointer(buf)::Ptr{UInt8})::Cint
+        r == -1 && throw(SystemError("fcntl(F_GETPATH)", Libc.errno()))
+        return String(buf[1:something(findfirst(==(0x00), buf), length(buf) + 1) - 1])
+    end
+    nothing
+end
 
 # Unload and log open: a violation goes to the null device, as a containment
 # refusal does; the statement fails at ReadyForQuery.

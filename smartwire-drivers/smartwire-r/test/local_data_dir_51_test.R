@@ -132,6 +132,36 @@ check(is.null(r$caught) && grepl("SECRET", rawToChar(r$got[r$got != 0]), fixed =
       "with local_data_dir unset a symlink must still be followed")
 cat("ok #51 unset local_data_dir: unchanged\n")
 
+# ---- #98: a parent directory swapped for a symlink after the check -----------
+# .checked_ext_path approved root/swap/x98.dat; then a co-user replaced
+# root/swap with a symlink to `outside`. .open_ext_file gets the approved name,
+# as the driver does after the check: the open must be refused for a write and
+# for a load, and no data may land outside the root.
+swapdir <- file.path(root, "swap"); dir.create(swapdir)
+c98 <- new.env(parent = emptyenv()); c98$local_data_dir <- root; c98$ext_refused <- NULL
+approved <- .checked_ext_path(c98, file.path(swapdir, "x98.dat"))
+check(identical(approved, file.path(root, "swap", "x98.dat")), paste("#98 setup: the check approves:", approved))
+unlink(swapdir, recursive = TRUE)
+invisible(file.symlink(outside, swapdir))
+writeBin(charToRaw("SECRET98"), file.path(outside, "in98.dat"))
+for (case in list(list("write", "x98.dat", "ab"), list("load", "in98.dat", "rb"))) {
+  e <- tryCatch({ fh <- .open_ext_file(c98, file.path(swapdir, case[[2]]), case[[3]])
+                  if (case[[3]] == "ab") writeBin(charToRaw("LEAK"), fh)
+                  close(fh); NULL }, error = function(e) e)
+  check(inherits(e, "error") && grepl("^external-table path refused", conditionMessage(e)) &&
+          grepl("outside the configured local_data_dir", conditionMessage(e)),
+        paste("#98", case[[1]], "through a swapped parent must be refused:", if (is.null(e)) "accepted" else conditionMessage(e)))
+}
+leak <- file.path(outside, "x98.dat")
+check(!file.exists(leak) || file.info(leak)$size == 0, "#98 no server data may land outside the root")
+# The unload entry point through .open_ext_write: refusal recorded, null device.
+w <- .open_ext_write(c98, file.path(swapdir, "z98.dat")); writeBin(charToRaw("LEAK"), w); close(w)
+check(!is.null(c98$ext_refused), "#98 .open_ext_write records the refusal")
+z <- file.path(outside, "z98.dat")
+check(!file.exists(z) || file.info(z)$size == 0, "#98 .open_ext_write: no data outside the root")
+unlink(swapdir)
+cat("ok #98 swapped parent refused after the open (write and load)\n")
+
 unlink(base, recursive = TRUE)
 if (failures > 0L) { message(failures, " failure(s)"); quit(status = 1L) }
 cat("[OK] local_data_dir_51_test\n")

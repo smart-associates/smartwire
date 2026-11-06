@@ -74,7 +74,10 @@ struct GssBufferDesc {
 }
 type GssBufferT = *mut GssBufferDesc;
 
-#[repr(C)]
+// (#99) Apple's GSS.framework and Homebrew MIT krb5 headers use
+// #pragma pack(2) on Intel macOS: `elements` sits at offset 4 there.
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), repr(C, packed(2)))]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "x86_64")), repr(C))]
 struct GssOidDesc {
     length: OmUint32,
     elements: *mut c_void,
@@ -153,17 +156,33 @@ unsafe fn dlsym_required(h: *mut c_void, name: &str) -> std::result::Result<*mut
     }
 }
 
+/// (#99) GSSAPI library candidates in load order. On macOS dyld searches
+/// the current directory for a bare leaf name, so only absolute paths are
+/// tried there. glibc never searches the current directory, so Linux tries
+/// the absolute distribution paths first and then the versioned sonames.
+#[cfg(target_os = "macos")]
+pub(crate) const GSS_CANDIDATES: &[&CStr] = &[
+    c"/System/Library/Frameworks/GSS.framework/GSS",
+    c"/opt/homebrew/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+    c"/usr/local/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+];
+#[cfg(not(target_os = "macos"))]
+pub(crate) const GSS_CANDIDATES: &[&CStr] = &[
+    c"/usr/lib64/libgssapi_krb5.so.2",                  // RHEL family
+    c"/usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2",   // Debian family
+    c"/usr/lib/aarch64-linux-gnu/libgssapi_krb5.so.2",
+    c"/usr/lib/libgssapi_krb5.so.2",
+    // Versioned soname next: what every distribution ships, and it survives
+    // a host with the runtime but not the -devel symlink.
+    c"libgssapi_krb5.so.2",
+    c"libgssapi_krb5.so",
+    c"libgssapi.so.3", // Heimdal
+];
+
 fn load() -> Result<&'static GssApi> {
     let loaded = GSSAPI.get_or_init(|| unsafe {
-        // Versioned soname first: what every distribution actually ships,
-        // and it survives a host with the runtime but not the -devel symlink.
-        let candidates = [
-            c"libgssapi_krb5.so.2",
-            c"libgssapi_krb5.so",
-            c"libgssapi.so.3", // Heimdal
-        ];
         let mut handle = std::ptr::null_mut();
-        for name in candidates {
+        for name in GSS_CANDIDATES {
             handle = dlopen(name.as_ptr(), RTLD_LAZY);
             if !handle.is_null() {
                 break;
@@ -526,6 +545,19 @@ pub fn wrap_gss_aprep(ap: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// (#99) No bare leaf name on macOS; absolute paths first everywhere.
+    #[cfg(unix)]
+    #[test]
+    fn gss_candidates_have_no_bare_name_on_macos() {
+        let all: Vec<_> = crate::kerberos::platform::GSS_CANDIDATES.iter().map(|c| c.to_str().unwrap()).collect();
+        assert!(all[0].starts_with('/'), "first candidate must be absolute: {all:?}");
+        if cfg!(target_os = "macos") {
+            assert!(all.iter().all(|n| n.starts_with('/')), "bare name on macOS: {all:?}");
+        }
+        let first_bare = all.iter().position(|n| !n.starts_with('/')).unwrap_or(all.len());
+        assert!(all[first_bare..].iter().all(|n| !n.starts_with('/')),
+                "absolute paths must come before sonames: {all:?}");
+    }
     use super::*;
 
     #[test]

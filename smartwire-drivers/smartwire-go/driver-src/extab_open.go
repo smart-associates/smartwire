@@ -5,8 +5,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+// errDirSwapped marks an open that found a symbolic link, or a path outside
+// the root, on a directory of the path (#98).
+var errDirSwapped = errors.New("a directory on the path is a symbolic link")
+
+// pathInside reports whether real is root or lies below it.
+func pathInside(root, real string) bool {
+	real = filepath.Clean(real)
+	if runtime.GOOS == "windows" { // NTFS names compare without case
+		root, real = strings.ToLower(root), strings.ToLower(real)
+	}
+	return real == root || strings.HasPrefix(real, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator))
+}
 
 // errExtTabRefused marks a local_data_dir refusal that the open helpers found
 // on the opened file (#51). The callers send it through the existing refusal
@@ -51,8 +65,15 @@ func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 	refuse := func(why string) error {
 		return fmt.Errorf("%w: the server asked for %q, %s (local_data_dir, #51)", errExtTabRefused, path, why)
 	}
-	f, err := openNoFollow(path, flag, 0644)
+	root := cn.extTabRoot()
+	if root == "" {
+		return nil, refuse("and the configured localdatadir cannot be resolved")
+	}
+	f, err := openBeneath(root, path, flag, 0644)
 	if err != nil {
+		if errors.Is(err, errDirSwapped) {
+			return nil, fmt.Errorf("%w: the server asked for %q, and a directory on that path is a symbolic link or no longer lies inside localdatadir (#98)", errExtTabRefused, path)
+		}
 		if isSymlinkOpenError(err) {
 			return nil, refuse("whose final component is a symbolic link")
 		}
@@ -80,8 +101,15 @@ func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 		f.Close()
 		return nil, refuse(fmt.Sprintf("which is not a regular file or a FIFO (mode %v)", mode))
 	}
+	// (#98) The real path of the OPENED descriptor, for a write and a load:
+	// a directory swapped for a symlink between the containment check and the
+	// open would otherwise redirect the open outside the root. Nothing is
+	// removed on a refusal; a file outside the root is not ours to delete.
+	if real, ok := fdRealPath(f); ok && !pathInside(root, real) {
+		f.Close()
+		return nil, fmt.Errorf("%w: the server asked for %q, but the opened file is %q, outside the configured localdatadir (#98)", errExtTabRefused, path, real)
+	}
 	if !forWrite {
-		root := cn.extTabRoot()
 		real, err := filepath.EvalSymlinks(path)
 		if err == nil {
 			real, err = filepath.Abs(real)

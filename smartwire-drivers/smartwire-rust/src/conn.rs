@@ -153,6 +153,10 @@ impl Value {
             // of a negative value cannot join a '-' in the template and form
             // a '--' line comment (e.g. `100-?` with -1 gives `100- -1`).
             Value::Int(i) => Ok(format!(" {i}")),
+            // (#93) NaN and infinity have no SQL literal: format! gives
+            // NaN / inf / -inf, which the server reads as identifiers.
+            Value::Float(f) if !f.is_finite() => Err(Error(format!(
+                "parameter value {f} is not a finite number; NaN and infinity have no SQL literal"))),
             Value::Float(f) => Ok(format!(" {f}")),
             Value::Text(s) => {
                 if s.contains('\0') {
@@ -313,6 +317,7 @@ const EXT_REFUSED_MSG: &str = "external table path refused by client policy";
 // (#65) Bounds on server-supplied sizes. A violation is a protocol error: the
 // call returns Err and the connection is closed, never a panic.
 const MAX_MSG_LEN: usize = 64 << 20;          // one message body or block
+const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
@@ -1075,6 +1080,22 @@ impl Connection {
         }
     }
 
+    /// (#95) A NUL-terminated external-table name, capped at
+    /// `MAX_EXT_NAME` bytes. Past the cap the error is `malformed`, so
+    /// `query` closes the connection.
+    fn read_ext_name(&mut self, what: &str) -> Result<Vec<u8>> {
+        let mut name = Vec::new();
+        loop {
+            let b = self.read_byte()?;
+            if b == 0 { return Ok(name); }
+            if name.len() >= MAX_EXT_NAME {
+                return Err(malformed(format!(
+                    "external-table {what} name longer than {MAX_EXT_NAME} bytes")));
+            }
+            name.push(b);
+        }
+    }
+
     fn read_prefixed16(&mut self) -> Result<String> {
         let b = self.read_n(2)?;
         let n = u16::from_be_bytes(b.try_into().unwrap()) as usize;
@@ -1085,12 +1106,7 @@ impl Connection {
     /// DATA-framed blocks of the server's block size, then DONE.
     fn ext_load_file(&mut self) -> Result<()> {
         self.read_n(4)?; // fixed pad
-        let mut name = Vec::new();
-        loop {
-            let b = self.read_byte()?;
-            if b == 0 { break; }
-            name.push(b);
-        }
+        let name = self.read_ext_name("load file")?;
         self.read_n(4)?; // host version
         self.s.write_all(&1i32.to_be_bytes())?; // client version = 1
         self.s.flush()?;
@@ -1174,12 +1190,7 @@ impl Connection {
         let raw = self.read_n(dir_len)?;
         let dir = String::from_utf8_lossy(&raw);
         let dir = dir.trim_end_matches('\0').trim().to_string(); // NUL counted in length
-        let mut name = Vec::new();
-        loop {
-            let b = self.read_byte()?;
-            if b == 0 { break; }
-            name.push(b);
-        }
+        let name = self.read_ext_name("log file")?;
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
         let path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
@@ -1595,6 +1606,99 @@ mod tests {
         assert_eq!(Value::Text("o'brien; DROP TABLE x--".into()).literal().unwrap(),
                    "'o''brien; DROP TABLE x--'");
         assert_eq!(Value::Null.literal().unwrap(), "NULL");
+    }
+
+    /// (#93) NaN and +/-inf are refused before anything goes on the wire.
+    #[test]
+    fn non_finite_float_refused_and_no_query_sent() {
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = fake_conn(client);
+            let err = c.query_params("SELECT * FROM t WHERE price < ?", &[Value::Float(f)])
+                .err().expect("non-finite float must be refused");
+            assert!(err.0.contains("not a finite number"), "{}", err.0);
+            server.set_nonblocking(true).unwrap();
+            let mut got = [0u8; 16];
+            assert!(server.read(&mut got).is_err(), "no query bytes may be sent for {f}");
+        }
+        assert_eq!(Value::Float(12.5).literal().unwrap(), " 12.5");
+    }
+
+    /// (#95) A NUL-terminated load or log name over 64 KiB is a malformed
+    /// message: the handler fails, and `query` closes the connection.
+    #[test]
+    fn ext_name_over_cap_is_malformed() {
+        for log in [false, true] {
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = fake_conn(client);
+            let t = std::thread::spawn(move || {
+                let _ = server.write_all(&[0u8; 4]);          // pad / log-dir length 0
+                let _ = server.write_all(&vec![b'A'; MAX_EXT_NAME + 1]);
+                server
+            });
+            let err = if log { c.ext_receive_log_file() } else { c.ext_load_file() }
+                .expect_err("over-long name must fail");
+            assert!(err.0.starts_with(MALFORMED), "{}", err.0);
+            assert!(err.0.contains("65536"), "{}", err.0);
+            drop(t.join().unwrap());
+        }
+    }
+
+    /// (#98) The parent directory becomes a symlink to outside the root
+    /// between the containment check and the open: no file may appear
+    /// outside, for a write, and the load must be refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ext_parent_swap_refused() {
+        let t = Tree::new("swap98");
+        let outside_dir = t.root.parent().unwrap().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("in.dat"), b"secret").unwrap();
+        let sub = t.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("in.dat"), b"inside").unwrap();
+        let root = t.root.to_string_lossy().into_owned();
+        let swap = {
+            let (sub, old, out) = (sub.clone(), t.root.join("sub.old"), outside_dir.clone());
+            move || {
+                std::fs::rename(&sub, &old).unwrap();
+                std::os::unix::fs::symlink(&out, &sub).unwrap();
+            }
+        };
+        let unswap = || {
+            std::fs::remove_file(&sub).unwrap();
+            std::fs::rename(t.root.join("sub.old"), &sub).unwrap();
+        };
+        // write, swap inside the open's race window: only the walk catches it
+        let target = sub.join("out.dat");
+        crate::extopen::test_hook::HOOK.with(|h| *h.borrow_mut() = Some(Box::new(swap.clone())));
+        match crate::extopen::open_checked(&target.to_string_lossy(), false, &root) {
+            Err(OpenFail::Violation(why)) => assert!(why.contains("#98"), "{why}"),
+            other => panic!("write after a parent swap must be refused: {:?}", other.map(|_| ())),
+        }
+        assert!(!outside_dir.join("out.dat").exists(), "a file was created outside the root");
+        unswap();
+        // write, swap before the open (after the caller's check)
+        swap.clone()();
+        match crate::extopen::open_checked(&target.to_string_lossy(), false, &root) {
+            Err(OpenFail::Violation(_)) => {}
+            other => panic!("write after a parent swap must be refused: {:?}", other.map(|_| ())),
+        }
+        assert!(!outside_dir.join("out.dat").exists(), "a file was created outside the root");
+        unswap();
+        // load, swap inside the race window
+        crate::extopen::test_hook::HOOK.with(|h| *h.borrow_mut() = Some(Box::new(swap)));
+        match crate::extopen::open_checked(&sub.join("in.dat").to_string_lossy(), true, &root) {
+            Err(OpenFail::Violation(_)) => {}
+            other => panic!("load after a parent swap must be refused: {:?}", other.map(|_| ())),
+        }
+        unswap();
+        // control: no swap, the write lands inside
+        let f = crate::extopen::open_checked(&target.to_string_lossy(), false, &root);
+        assert!(f.is_ok(), "control write inside root must work");
+        assert!(target.exists());
+        let real = crate::extopen::fd_path_for_test(&f.unwrap()).unwrap();
+        assert!(real.starts_with(&t.root), "{real:?}");
     }
 
     #[test]

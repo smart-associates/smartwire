@@ -26,6 +26,7 @@
 # telling the operator what to install or to use a password instead.
 
 import ctypes
+import sys
 
 # ---- GSSAPI v2 C ABI (RFC 2744) --------------------------------------------
 # Layouts are ABI-stable across MIT krb5 and Heimdal and have not changed
@@ -68,6 +69,26 @@ _lib = None   # resolved once per process: dlopen/dlsym cost is real,
               # and a connection pool would otherwise pay it every connect
 
 
+_LINUX_NAMES = ("libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi.so.3")
+# macOS (#99): dyld searches the current directory for a bare leaf name, so a
+# library planted where the client starts would load. Only absolute paths of
+# the system framework and of the Homebrew krb5 prefixes are tried there.
+_DARWIN_PATHS = (
+    "/System/Library/Frameworks/GSS.framework/GSS",
+    "/opt/homebrew/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+    "/usr/local/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+)
+
+
+def _candidates(platform=None):
+    """The GSSAPI libraries to try, in order. On macOS every entry is an
+    absolute path; a bare name is never given to dlopen there."""
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        return _DARWIN_PATHS
+    return _LINUX_NAMES
+
+
 def _load():
     global _lib
     if _lib is not None:
@@ -75,7 +96,7 @@ def _load():
     tried = []
     # Versioned soname first: what every distro actually ships, and it
     # survives a host with the runtime but not the -devel symlink.
-    for name in ("libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi.so.3"):
+    for name in _candidates():
         try:
             lib = ctypes.CDLL(name)
         except OSError as e:

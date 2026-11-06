@@ -314,6 +314,101 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $Utf8NoBom)
 }
 
+# ---- #97: safe writes under C:\ProgramData\MIT\Kerberos5 ------------------
+# This script runs as LocalSystem from the MSI. C:\ProgramData lets Users
+# create folders, so a standard user can own C:\ProgramData\MIT, plant a
+# junction there, or pre-create a predictable temporary file. The helpers
+# below refuse a reparse point on each component, give the directories an
+# explicit owner and ACL, write temporary and backup files with a random
+# name and CreateNew (never an existing file), and set the ACL of the final
+# krb5.ini explicitly (a move keeps the owner of the moved file).
+
+# True on Windows (Windows PowerShell 5.1 has no $IsWindows variable).
+$OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or ((Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue) -eq $true)
+
+# Refuse a path that is a reparse point (junction, symbolic link, mount
+# point). A path that does not exist passes.
+function Assert-NotReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "refusing to write: $Path is a reparse point (junction or symbolic link)"
+    }
+}
+
+# The ACL for the MIT directories and krb5.ini: owner Administrators,
+# SYSTEM and Administrators full control, Users read and execute, and no
+# inherited entry (so CREATOR OWNER and Users write from C:\ProgramData do
+# not apply).
+function Set-KrbSecureAcl([string]$Path, [bool]$IsDirectory) {
+    if (-not $OnWindows) { return }
+    $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $system = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $users  = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    if ($IsDirectory) {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    } else {
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+        $inherit = [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $acl.SetOwner($admins)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @(
+        (New-Object System.Security.AccessControl.FileSystemAccessRule($system, 'FullControl', $inherit, $prop, $allow)),
+        (New-Object System.Security.AccessControl.FileSystemAccessRule($admins, 'FullControl', $inherit, $prop, $allow)),
+        (New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inherit, $prop, $allow)))) {
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# Make the directory chain of the MIT target safe before any write: refuse a
+# reparse point on <data>\MIT, <data>\MIT\Kerberos5 and krb5.ini, create a
+# missing directory, set the explicit owner and ACL, then check the chain
+# again (after the ACL change a standard user can no longer change it).
+# The ACL step runs on Windows, and with -Root only when elevated, so the
+# -Root test hook keeps working for a standard user.
+function Initialize-MitKrbDirectory([string]$DataRoot, [string]$TargetPath) {
+    $mitDir = Join-Path $DataRoot 'MIT'
+    $krbDir = Join-Path $mitDir 'Kerberos5'
+    $chain = @($mitDir, $krbDir, $TargetPath)
+    foreach ($p in $chain) { Assert-NotReparsePoint $p }
+    $secure = $OnWindows -and ((-not $Root) -or (Test-IsAdministrator))
+    foreach ($d in @($mitDir, $krbDir)) {
+        if (-not (Test-Path -LiteralPath $d -PathType Container)) {
+            New-Item -ItemType Directory -Path $d | Out-Null
+        }
+        Assert-NotReparsePoint $d
+        if ($secure) { Set-KrbSecureAcl $d $true }
+    }
+    foreach ($p in $chain) { Assert-NotReparsePoint $p }
+}
+
+# Write UTF-8 (no BOM) to a NEW file with a random name next to $Target.
+# FileMode CreateNew fails if the name exists, so a planted file is never
+# reused. Returns the path of the new file.
+function New-KrbTempFile([string]$Target, [string]$Content, [string]$Suffix = 'tmp') {
+    $name = '{0}.{1}.{2}' -f (Split-Path -Leaf $Target), ([guid]::NewGuid().ToString('N')), $Suffix
+    $path = Join-Path (Split-Path -Parent $Target) $name
+    $bytes = $Utf8NoBom.GetBytes($Content)
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+    return $path
+}
+
+# Copy the existing file to a NEW backup file (random name, CreateNew).
+function New-KrbBackupFile([string]$Target) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $name = '{0}.{1}-{2}.bak' -f (Split-Path -Leaf $Target), $stamp, ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $path = Join-Path (Split-Path -Parent $Target) $name
+    $bytes = [System.IO.File]::ReadAllBytes($Target)
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+    return $path
+}
+
 function Write-HandoffRequest {
     param(
         [string]$Reason,
@@ -1299,7 +1394,17 @@ $anyHardFailure = $false
 
 foreach ($t in $targets) {
     $dir = Split-Path -Parent $t.Path
-    if (-not (Test-Path $dir)) {
+    $isMit = $t.Label -eq 'MIT Kerberos for Windows'
+    if ($isMit) {
+        # #97: refuse a junction, set the owner and ACL, before any write.
+        try {
+            Initialize-MitKrbDirectory $dataRoot $t.Path
+        } catch {
+            Write-Error "refusing to configure $($t.Path): $($_.Exception.Message)" -ErrorAction Continue
+            $anyHardFailure = $true
+            continue
+        }
+    } elseif (-not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 
@@ -1307,15 +1412,18 @@ foreach ($t in $targets) {
 
     if (-not $state.Exists) {
         # ---- brand-new file: write our full default content --------------
-        $tmp = "$($t.Path).tmp"
-        Write-Utf8NoBom $tmp $content
+        # #97: a random name and CreateNew, never a planted krb5.ini.tmp.
+        $tmp = New-KrbTempFile $t.Path $content
         $head = [System.IO.File]::ReadAllBytes($tmp) | Select-Object -First 3
         if ($head.Count -eq 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) {
-            Remove-Item $tmp -Force
+            Remove-Item -LiteralPath $tmp -Force
             Write-Error "internal write produced a UTF-8 BOM -- refusing to install it ($($t.Path))" -ErrorAction Continue
             exit $ExitError
         }
-        Move-Item -Path $tmp -Destination $t.Path -Force
+        if ($isMit) { Assert-NotReparsePoint $t.Path }
+        Move-Item -LiteralPath $tmp -Destination $t.Path -Force
+        # A move keeps the owner of the moved file: set it explicitly.
+        if ($isMit -and $OnWindows -and ((-not $Root) -or (Test-IsAdministrator))) { Set-KrbSecureAcl $t.Path $false }
         Write-Host "Wrote Kerberos config ($($t.Label)) to: $($t.Path)"
         $writtenPaths.Add($t.Path)
         continue
@@ -1342,21 +1450,15 @@ foreach ($t in $targets) {
 
         # Timestamped backup FIRST, so there is always a way back even if
         # something below goes wrong. Matches merge-krb5.py's own ordering.
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $backup = "$($t.Path).$stamp.bak"
-        $suffix = 1
-        while (Test-Path $backup) {
-            $backup = "$($t.Path).$stamp-$suffix.bak"
-            $suffix++
-        }
-        Copy-Item -Path $t.Path -Destination $backup -Force
+        # #97: the backup and the temporary file get a random name and
+        # CreateNew, so a file a user planted is never reused.
+        $backup = New-KrbBackupFile $t.Path
 
-        $tmp = "$($t.Path).tmp"
-        Write-Utf8NoBom $tmp $plan.NewText
+        $tmp = New-KrbTempFile $t.Path $plan.NewText
 
         $tmpBytes = [System.IO.File]::ReadAllBytes($tmp)
         if ($tmpBytes.Length -ge 3 -and $tmpBytes[0] -eq 0xEF -and $tmpBytes[1] -eq 0xBB -and $tmpBytes[2] -eq 0xBF) {
-            Remove-Item $tmp -Force
+            Remove-Item -LiteralPath $tmp -Force
             Write-Error "internal write produced a UTF-8 BOM -- refusing to install it ($($t.Path)); original file untouched, backup at $backup" -ErrorAction Continue
             $anyHardFailure = $true
             continue
@@ -1368,13 +1470,18 @@ foreach ($t in $targets) {
         $onDiskText = [System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::UTF8)
         $postCheck = Test-RevalidateKrbConfig $onDiskText
         if (-not $postCheck.Ok) {
-            Remove-Item $tmp -Force
+            Remove-Item -LiteralPath $tmp -Force
             Write-Error "merge failed: on-disk file failed re-validation: $($postCheck.Why); original restored from $backup (untouched -- backup was a copy, not a move)" -ErrorAction Continue
             $anyHardFailure = $true
             continue
         }
 
-        Move-Item -Path $tmp -Destination $t.Path -Force
+        if ($isMit) { Assert-NotReparsePoint $t.Path }
+        Move-Item -LiteralPath $tmp -Destination $t.Path -Force
+        if ($isMit -and $OnWindows -and ((-not $Root) -or (Test-IsAdministrator))) {
+            Set-KrbSecureAcl $t.Path $false
+            Set-KrbSecureAcl $backup $false
+        }
         Write-Host "Backed up existing config to: $backup"
         Write-Host "Added (everything pre-existing was left untouched):"
         foreach ($a in $plan.Added) { Write-Host "  - $a" }

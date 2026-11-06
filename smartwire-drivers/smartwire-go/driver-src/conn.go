@@ -4463,6 +4463,15 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			// closed the literal early -- injection-shaped.
 			return fmt.Sprintf("X'%x'", v), nil
 		case float32, float64:
+			// (#93) NaN and infinity have no SQL literal: %v gives NaN,
+			// +Inf and -Inf, which the server reads as identifiers.
+			f, _ := v.(float64)
+			if f32, ok := v.(float32); ok {
+				f = float64(f32)
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return "", fmt.Errorf("parameter value %v is not a finite number; NaN and infinity have no SQL literal", v)
+			}
 			return fmt.Sprintf(" %v", v), nil
 		case time.Time:
 			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil

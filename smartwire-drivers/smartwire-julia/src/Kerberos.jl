@@ -81,10 +81,20 @@ end
 
 const _LIB = Ref{Union{Lib,Nothing}}(nothing)
 
+# #99: on macOS dyld searches the current directory for a bare leaf name, so a
+# planted libgssapi_krb5.so.2 in the cwd would be loaded. Load only absolute
+# paths there. Linux glibc does not search the cwd for a bare soname.
+function gss_candidates(apple::Bool=Sys.isapple())
+    apple && return ("/System/Library/Frameworks/GSS.framework/GSS",
+                             "/opt/homebrew/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+                             "/usr/local/opt/krb5/lib/libgssapi_krb5.2.2.dylib")
+    ("libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi.so.3")
+end
+
 function load()
     _LIB[] !== nothing && return _LIB[]
     tried = String[]
-    for name in ("libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi.so.3")
+    for name in gss_candidates()
         handle = Libdl.dlopen(name, throw_error=false)
         if handle == C_NULL
             push!(tried, name)

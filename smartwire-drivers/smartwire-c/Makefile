@@ -122,6 +122,13 @@ build/ext_links_test: test/ext_links_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -o $@ test/ext_links_test.c -ldl
 
+# (#95, #98, #99) Unity build: an over-long NUL-terminated external-table
+# name, a parent directory swapped for a symlink after the containment check,
+# and the GSSAPI dlopen candidate list. No network.
+build/ext_guard_test: test/ext_guard_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -o $@ test/ext_guard_test.c -ldl
+
 # (#80) Unity build: the placeholder lexer must skip comments, quoted
 # identifiers and '' escapes, and refuse unterminated ones. No network.
 build/param_lexer_test: test/param_lexer_test.c src/smartwire.c include/smartwire.h
@@ -156,11 +163,11 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
-       build/param_lexer_test
+       build/param_lexer_test build/ext_guard_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
-	./build/param_lexer_test
+	./build/param_lexer_test && ./build/ext_guard_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

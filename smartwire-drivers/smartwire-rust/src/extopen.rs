@@ -17,6 +17,10 @@
 //! 4. The name still refers to the opened file (same device and inode), so a
 //!    rename between the checks and the open is detected.
 //! 5. For a load, the canonical path stays inside the canonical root.
+//! 6. (#98) For a write and a load, the real path of the OPENED descriptor
+//!    (/proc/self/fd/N on Linux, F_GETPATH on macOS, GetFinalPathNameByHandleW
+//!    on Windows) stays inside the canonical root, so an intermediate
+//!    directory swapped for a symlink after the check is refused.
 //!
 //! Windows is best effort. Stable Rust does not expose the link count of a
 //! handle there, so a hard link to an outside file is NOT detected on Windows
@@ -102,7 +106,17 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
         use std::os::windows::fs::OpenOptionsExt;
         oo.custom_flags(0x0020_0000);   // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = match oo.open(p) {
+    // (#98) On Linux, walk down from a descriptor of the canonical root with
+    // O_NOFOLLOW on every directory component (through /proc/self/fd, so no
+    // libc binding is needed). A directory swapped for a symlink after the
+    // containment check then fails here, before the leaf is created.
+    #[cfg(target_os = "linux")]
+    let _walk = walk_beneath(path, root)?;
+    #[cfg(target_os = "linux")]
+    let open_at: &Path = match &_walk { Some((_, leaf)) => leaf.as_path(), None => p };
+    #[cfg(not(target_os = "linux"))]
+    let open_at: &Path = p;
+    let file = match oo.open(open_at) {
         Ok(f) => f,
         Err(e) => {
             // ELOOP (or EMLINK on FreeBSD) from O_NOFOLLOW: a link appeared.
@@ -159,8 +173,8 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
 
     // 5. canonical containment. Always for a load; best effort elsewhere on
     // Windows, where steps 3 and 4 cannot see a hard link.
+    let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
     if load || cfg!(windows) {
-        let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
         let real = std::fs::canonicalize(p).map_err(OpenFail::Io)?;
         if !real.starts_with(&real_root) {
             return Err(violation(format!(
@@ -168,5 +182,113 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
                  configured local_data_dir {real_root:?} (GH #51)")));
         }
     }
+
+    // 6. (#98) The real path of the OPENED descriptor, for a write AND a
+    // load. Steps 1-5 check names; a directory on the path swapped for a
+    // symlink between the containment check and the open would redirect
+    // the open outside the root. Nothing is deleted on a refusal: a file
+    // the open created outside the root is not ours to unlink.
+    if let Some(real) = fd_path(&file) {
+        if !real.starts_with(&real_root) {
+            return Err(violation(format!(
+                "external-table path refused: the opened file {path:?} is {real:?}, outside \
+                 the configured local_data_dir {real_root:?} (a directory on the path was \
+                 swapped; GH #98)")));
+        }
+    }
     Ok(file)
+}
+
+/// (#98) The real path of an open file, or None when the platform cannot
+/// tell. Linux: /proc/self/fd/N. macOS: fcntl(F_GETPATH).
+#[cfg(target_os = "linux")]
+fn fd_path(f: &File) -> Option<std::path::PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn fd_path(f: &File) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
+    const F_GETPATH: i32 = 50;
+    const MAXPATHLEN: usize = 1024;
+    let mut buf = [0u8; MAXPATHLEN];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes, NUL included.
+    let r = unsafe { fcntl(f.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    if r == -1 { return None; }
+    let n = buf.iter().position(|&b| b == 0)?;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+}
+
+#[cfg(windows)]
+fn fd_path(f: &File) -> Option<std::path::PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn GetFinalPathNameByHandleW(h: *mut core::ffi::c_void, buf: *mut u16, n: u32, flags: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: the buffer length is passed; the handle is live for the call.
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if n == 0 || n as usize >= buf.len() { return None; }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    // canonicalize() on Windows also returns the \\?\ form, so the prefix test matches.
+    Some(std::path::PathBuf::from(s))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn fd_path(_f: &File) -> Option<std::path::PathBuf> { None }
+
+#[cfg(test)]
+pub(crate) fn fd_path_for_test(f: &File) -> Option<std::path::PathBuf> { fd_path(f) }
+
+/// (#98) Linux: open each directory of `path` below the canonical `root` with
+/// O_NOFOLLOW, from a descriptor of the root. Returns the open parent
+/// directory (keep it alive) and the leaf path relative to its descriptor,
+/// or None when /proc is not available (the fd check in step 6 still runs).
+#[cfg(target_os = "linux")]
+fn walk_beneath(path: &str, root: &str) -> Result<Option<(File, std::path::PathBuf)>, OpenFail> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    if !Path::new("/proc/self/fd").is_dir() { return Ok(None); }
+    let p = Path::new(path);
+    let base = match p.file_name() { Some(b) => b, None => return Ok(None) };
+    let parent = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let swapped = || violation(format!(
+        "external-table path refused: a directory on the path {path:?} is a symbolic link \
+         or no longer lies inside local_data_dir (GH #98)"));
+    let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
+    let real_dir = std::fs::canonicalize(&parent).map_err(OpenFail::Io)?;
+    let rel = real_dir.strip_prefix(&real_root).map_err(|_| swapped())?.to_path_buf();
+    let mut dir = File::open(&real_root).map_err(OpenFail::Io)?;
+    #[cfg(test)]
+    test_hook::fire();
+    let mut named = real_root.clone();
+    for comp in rel.components() {
+        named.push(comp.as_os_str());
+        let next = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())).join(comp.as_os_str());
+        // ELOOP's number differs by architecture, so look at the name instead.
+        let d = OpenOptions::new().read(true).custom_flags(flags::O_NOFOLLOW).open(&next)
+            .map_err(|e| match std::fs::symlink_metadata(&named) {
+                Ok(m) if m.file_type().is_symlink() => swapped(),
+                _ => OpenFail::Io(e),
+            })?;
+        if !d.metadata().map_err(OpenFail::Io)?.is_dir() { return Err(swapped()); }
+        dir = d;
+    }
+    let leaf = Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())).join(base);
+    Ok(Some((dir, leaf)))
+}
+
+/// Test-only hook: runs inside `walk_beneath` after the parent has been
+/// resolved, so a test can swap a directory in the race window.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_hook {
+    use std::cell::RefCell;
+    thread_local! { pub static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    pub fn fire() { HOOK.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
 }

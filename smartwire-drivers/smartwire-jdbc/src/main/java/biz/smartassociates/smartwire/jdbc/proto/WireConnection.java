@@ -1232,10 +1232,22 @@ public final class WireConnection {
      * tells us its block size; we send the file in DATA-framed blocks and
      * finish with DONE. The version exchange mirrors the reference drivers.
      */
+    /**
+     * #95: read a NUL-terminated server-chosen name with a MAX_EXT_NAME cap.
+     * Without the cap a peer that never sends the NUL grows the heap until
+     * OutOfMemoryError.
+     */
+    void readExtName(StringBuilder fn, String what) throws IOException {
+        int b; while((b=readByte())!=0) {
+            if(fn.length()>=MAX_EXT_NAME) throw malformed(what+" longer than "+MAX_EXT_NAME+" bytes");
+            fn.append((char)b);
+        }
+    }
+
     private void extLoadFile() throws IOException {
         readN(4);                        // message length field — layout is fixed, skip
         StringBuilder fn=new StringBuilder();
-        int b; while((b=readByte())!=0) fn.append((char)b);   // null-terminated path
+        readExtName(fn, "load file name");   // null-terminated path, capped (#95)
         readN(4);                        // host version
         out.write(new byte[]{0,0,0,1}); out.flush();          // client version = 1
         readN(4);                        // format (unused)
@@ -1348,7 +1360,7 @@ public final class WireConnection {
         String logDir=new String(readN(dirLen),StandardCharsets.UTF_8);
         int nul=logDir.indexOf('\0'); if(nul>=0) logDir=logDir.substring(0,nul);
         StringBuilder fn=new StringBuilder();
-        int b; while((b=readByte())!=0) fn.append((char)b);
+        readExtName(fn, "log file name");   // capped (#95)
         int logType=readI32();
         String suffix = logType==1 ? ".nzlog" : logType==2 ? ".nzbad" : logType==3 ? ".nzstats" : ".log";
         // Refusal must not throw mid-stream (see extLoadFile): record it,

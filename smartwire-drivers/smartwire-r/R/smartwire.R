@@ -382,6 +382,10 @@ sw_query_params <- function(con, sql, params) {
 # verified rather than assumed, and stated here so the absence reads as a
 # deliberate N/A and not an oversight.
 .sw_literal <- function(v) {
+  # (#93) NaN and infinity have no SQL literal: format() gives "NaN" / "Inf",
+  # a bare identifier on the server. NA (not NaN) is still NULL.
+  if (is.numeric(v) && length(v) == 1 && (is.nan(v) || is.infinite(v)))
+    stop("NaN and infinity have no SQL literal: ", format(v), call. = FALSE)
   if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
   if (is.logical(v)) return(if (v) "true" else "false")
   # (#46) Give numbers a leading space so a leading '-' can never join a '-' in
@@ -428,6 +432,38 @@ sw_query_params <- function(con, sql, params) {
     buf <- c(buf, chunk)
   }
   buf
+}
+# (#95) A NUL-terminated server-chosen name, capped at .SW_EXT_MAX_NAME bytes.
+# The buffer doubles, so a long name costs linear time, not one copy per byte.
+.SW_EXT_MAX_NAME <- 65536L
+.sw_read_cstr <- function(con, what, max = .SW_EXT_MAX_NAME) {
+  buf <- raw(64L)
+  n <- 0L
+  repeat {
+    b <- .sw_read(con, 1)
+    if (b == 0) break
+    if (n >= max) {
+      try(close(con$s), silent = TRUE)
+      con$closed <- TRUE
+      stop(sprintf("malformed server message: %s longer than %d bytes; the connection is closed",
+                   what, max), call. = FALSE)
+    }
+    n <- n + 1L
+    if (n > length(buf)) buf <- c(buf, raw(length(buf)))
+    buf[n] <- b
+  }
+  buf[seq_len(n)]
+}
+# (#95) A server-chosen length word, checked against 0..max before any read.
+.sw_read_len <- function(con, what, max = .SW_EXT_MAX_NAME) {
+  n <- .unpack_i32(.sw_read(con, 4))
+  if (is.na(n) || n < 0 || n > max) {
+    try(close(con$s), silent = TRUE)
+    con$closed <- TRUE
+    stop(sprintf("malformed server message: %s %s out of range 0..%d; the connection is closed",
+                 what, format(n), max), call. = FALSE)
+  }
+  n
 }
 .sw_read_avail <- function(con, n) readBin(con$s, "raw", n)
 .sw_byte <- function(con) as.integer(.sw_read(con, 1))
@@ -532,9 +568,15 @@ sw_query_params <- function(con, sql, params) {
 #   3. Sys.readlink() and file.info() after the open: a symlink that appeared,
 #      or a change of size, mtime or mode, means the name was swapped between
 #      the check and the open, and the open is refused;
-#   4. for a load, the real path of the name must still be inside the root.
+#   4. for a load and for a write (#98), the real path of the name after the
+#      open must still be inside the root.
 # A swap that keeps size, mtime and mode, and a hard link to an outside file
-# (no link count is visible from base R), are NOT detected. Use a driver with
+# (no link count is visible from base R), are NOT detected. (#98) Base R
+# cannot ask where an open connection really is (no fd, no inode in
+# file.info), so step 4 checks the NAME after the open, not the descriptor.
+# A co-user who swaps a parent directory out before the open and back before
+# step 4 is NOT detected, and a write open that is refused can leave an empty
+# file outside the root (file() created it; no data is written). Use a driver with
 # O_NOFOLLOW and fstat (C, Python, Ruby, Perl, Julia, Go) where that matters.
 # Refusal is an R error whose message starts "external-table path refused".
 .ext_info <- function(path) {
@@ -565,12 +607,14 @@ sw_query_params <- function(con, sql, params) {
   if (!is.null(pre) && !isTRUE(all.equal(pre, post, check.attributes = FALSE)))
     refuse("changed between the check and the open")
   if (isTRUE(file.info(path)$isdir)) refuse("is a directory")
-  if (check_root) {
-    root <- sub("/+$", "", suppressWarnings(normalizePath(con$local_data_dir, mustWork = FALSE)))
-    real <- suppressWarnings(normalizePath(path, mustWork = FALSE))
-    if (substr(real, 1, nchar(root) + 1) != paste0(root, "/"))
-      refuse(sprintf("resolves to '%s', outside the configured local_data_dir '%s'", real, root))
-  }
+  # (#98) For writes and loads alike: after the open, the real path of the
+  # name must still be inside the root. An intermediate directory swapped for a
+  # symlink between .checked_ext_path and file() resolves outside and is
+  # refused before any byte is written. check_root is kept for the callers.
+  root <- sub("/+$", "", suppressWarnings(normalizePath(con$local_data_dir, mustWork = FALSE)))
+  real <- suppressWarnings(normalizePath(path, mustWork = FALSE))
+  if (substr(real, 1, nchar(root) + 1) != paste0(root, "/"))
+    refuse(sprintf("resolves to '%s', outside the configured local_data_dir '%s'", real, root))
   ok <- TRUE
   fh
 }
@@ -617,8 +661,7 @@ sw_query_params <- function(con, sql, params) {
 
 .ext_load_file <- function(con) {
   .sw_read(con, 4)                         # fixed pad
-  name <- raw(0)
-  repeat { b <- .sw_read(con, 1); if (b == 0) break; name <- c(name, b) }
+  name <- .sw_read_cstr(con, "load file name")   # (#95) capped
   .sw_read(con, 4)                         # host version
   writeBin(.pack_i32(1L), con$s); flush(con$s)   # client version = 1
   .sw_read(con, 4)                         # format (unused)
@@ -705,10 +748,9 @@ sw_query_params <- function(con, sql, params) {
 }
 
 .ext_receive_log <- function(con) {
-  dir <- trimws(.raw_str(.sw_read(con, .unpack_i32(.sw_read(con, 4)))))
+  dir <- trimws(.raw_str(.sw_read(con, .sw_read_len(con, "log directory length"))))
   # NUL counted in the length — .raw_str truncates at it
-  name <- raw(0)
-  repeat { b <- .sw_read(con, 1); if (b == 0) break; name <- c(name, b) }
+  name <- .sw_read_cstr(con, "log file name")     # (#95) capped
   type <- .unpack_i32(.sw_read(con, 4))
   suffix <- c("1" = ".nzlog", "2" = ".nzbad", "3" = ".nzstats")[as.character(type)]
   if (is.na(suffix)) suffix <- ".log"

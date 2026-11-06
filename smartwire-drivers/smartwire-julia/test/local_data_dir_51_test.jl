@@ -186,6 +186,41 @@ finally
     SmartWire.EXT_NOFOLLOW_OVERRIDE[] = nothing
 end
 
+# ---- #98: a parent directory swapped for a symlink after the check ----------
+# checked_ext_path approved root/swap/x; then a co-user replaced root/swap with
+# a symlink to `outside`. open_ext_file is called with the approved name, as
+# the driver does after the check. The opened descriptor is outside the root:
+# the open must be refused for a write and for a load, and no data written.
+if Sys.islinux() || Sys.isapple()
+    swapdir = joinpath(root, "swap")
+    mkpath(swapdir)
+    approved = SmartWire.checked_ext_path(SmartWire.Connection(Sockets.TCPSocket(), C_NULL, C_NULL,
+                   "h", "SYSTEM", "u", root, nothing, false), joinpath(swapdir, "x98.dat"))
+    check(approved == joinpath(root, "swap", "x98.dat"), "#98 setup: the check approves the path: $approved")
+    rm(swapdir; recursive=true)
+    symlink(outside, swapdir)
+    write(joinpath(outside, "in98.dat"), "SECRET98")
+    for (label, name, wr) in (("write", "x98.dat", true), ("load", "in98.dat", false))
+        local err, c
+        (err, _, c) = session(root, conn -> nothing, c -> begin
+                io = SmartWire.open_ext_file(c, joinpath(swapdir, name), wr, false)
+                wr && (write(io, "LEAK"); flush(io))
+                close(io)
+            end)
+        check(err isa SmartWire.ExtPathRefused && occursin("outside the configured local_data_dir", err.msg),
+              "#98 $label through a swapped parent must be refused: $err")
+    end
+    leaked = joinpath(outside, "x98.dat")
+    check(!isfile(leaked) || filesize(leaked) == 0, "#98 no server data may land outside the root")
+    # The unload entry point: refusal recorded, payload sent to the null device.
+    (err, c) = unload(root, joinpath(swapdir, "y98.dat"))
+    check(c.ext_refused !== nothing, "#98 unload entry point through the swapped parent is refused: $(c.ext_refused)")
+    y = joinpath(outside, "y98.dat")
+    check(!isfile(y) || filesize(y) == 0, "#98 unload: no payload outside the root")
+    rm(swapdir)
+    println("ok #98 swapped parent refused after the open (write and load)")
+end
+
 rm(base; recursive=true, force=true)
 if failures > 0
     println(stderr, "$failures failure(s)")
