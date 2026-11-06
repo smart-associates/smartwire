@@ -26,11 +26,11 @@ internal static class Lexer80
         T.Check(b == "SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ''' OR 1=1 --'", $"quoted identifier: {b}");
         string c = R("SELECT 'it''s @x', @x /* @x 'q */ -- @x\n", ("@x", "v"));
         T.Check(c == "SELECT 'it''s @x', 'v' /* @x 'q */ -- @x\n", $"literal and comments: {c}");
-        string d = R("SELECT \"a\"\"@x\", /* /* @x */ @x */ @x", ("@x", "v"));
-        T.Check(d == "SELECT \"a\"\"@x\", /* /* @x */ @x */ 'v'", $"identifier escape and nested comment: {d}");
+        string d = R("SELECT \"a\"\"@x\", /* @x */ @x", ("@x", "v"));
+        T.Check(d == "SELECT \"a\"\"@x\", /* @x */ 'v'", $"identifier escape and block comment: {d}");
         string e = R("INSERT INTO t VALUES (@a, @b, @unknown)", ("@a", "a"), ("@b", null));
         T.Check(e == "INSERT INTO t VALUES ('a', NULL, @unknown)", $"ordinary SQL: {e}");
-        foreach (var bad in new[] { "SELECT 'open @x", "SELECT \"open @x", "SELECT /* open @x", "SELECT /* /* n */ @x" })
+        foreach (var bad in new[] { "SELECT 'open @x", "SELECT \"open @x", "SELECT /* open @x", "SELECT /* /* n */ @x", "SELECT /* /* @x */ @x */ @x" })
             T.Check(Throws(bad), $"unterminated construct must fail: {bad}");
     }
 }

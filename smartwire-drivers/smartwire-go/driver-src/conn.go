@@ -4515,7 +4515,7 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 
 // scanSQLPlaceholders calls fn with the byte offset of each '?' placeholder
 // in query. It skips '...' literals and "..." identifiers (a doubled quote
-// is an escape), -- comments to end of line and nested block comments
+// is an escape), -- comments to end of line and block comments
 // (GH #80). An unterminated literal, identifier or block comment is an
 // error: a guess there is how a bound value becomes SQL.
 func scanSQLPlaceholders(query string, fn func(i int) error) error {
@@ -4553,6 +4553,9 @@ func scanSQLPlaceholders(query string, fn func(i int) error) error {
 					return fmt.Errorf("unterminated block comment in SQL text")
 				}
 				if query[i] == '/' && i+1 < n && query[i+1] == '*' {
+					if depth > 0 {
+						return fmt.Errorf("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")
+					}
 					depth++
 					i += 2
 				} else if query[i] == '*' && i+1 < n && query[i+1] == '/' {

@@ -1486,7 +1486,7 @@ fn j2date(jd: i64) -> (i64, i64, i64) {
 
 /// GH #80: render `?` placeholders with a lexer that agrees with the
 /// server about what is outside SQL text. It skips `--` line comments,
-/// nested block comments, `"..."` identifiers (`""` escape) and `'...'`
+/// block comments (nesting refused), `"..."` identifiers (`""` escape) and `'...'`
 /// literals (`''` escape). An unterminated literal, identifier or block
 /// comment is an error, because a guess there lets a bound value become SQL.
 fn render_params(sql: &str, params: &[Value]) -> Result<String> {
@@ -1521,7 +1521,9 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                     if i >= b.len() {
                         return Err(Error("unterminated block comment in SQL text".into()));
                     }
-                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        if depth > 0 { return Err(Error("nested block comment in SQL text (refused: the server's nesting rule is not assumed)".into())); }
+                        depth += 1; i += 2; }
                     else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
                         depth -= 1; i += 2;
                         if depth == 0 { break; }
@@ -1564,7 +1566,8 @@ mod tests {
         assert_eq!(render_params("SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", &one).unwrap(),
                    "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n");
         assert_eq!(render_params("SELECT \"a\"\"?\", ?", &one).unwrap(), "SELECT \"a\"\"?\", 'x'");
-        assert_eq!(render_params("SELECT /* /* ? */ ? */ ?", &one).unwrap(), "SELECT /* /* ? */ ? */ 'x'");
+        assert_eq!(render_params("SELECT /* ? */ ?", &one).unwrap(), "SELECT /* ? */ 'x'");
+        assert!(render_params("SELECT /* /* ? */ ? */ ?", &one).is_err());
         assert_eq!(render_params("SELECT ? -- end ?", &one).unwrap(), "SELECT 'x' -- end ?");
         assert_eq!(render_params("INSERT INTO t VALUES (?, ?)", &[Value::Text("a".into()), Value::Null]).unwrap(),
                    "INSERT INTO t VALUES ('a', NULL)");

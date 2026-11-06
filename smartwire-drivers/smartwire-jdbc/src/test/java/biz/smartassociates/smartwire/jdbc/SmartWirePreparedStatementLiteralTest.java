@@ -83,18 +83,18 @@ public class SmartWirePreparedStatementLiteralTest {
         check(b.equals("SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ''' OR 1=1 --'"), "quoted identifier: " + b);
         String c = r("SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", "x");
         check(c.equals("SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n"), "literal and comments: " + c);
-        String d = r("SELECT \"a\"\"?\", /* /* ? */ ? */ ?", "x");
-        check(d.equals("SELECT \"a\"\"?\", /* /* ? */ ? */ 'x'"), "identifier escape and nested comment: " + d);
+        String d = r("SELECT \"a\"\"?\", /* ? */ ?", "x");
+        check(d.equals("SELECT \"a\"\"?\", /* ? */ 'x'"), "identifier escape and block comment: " + d);
         String e = r("INSERT INTO t VALUES (?, ?)", "a", null);
         check(e.equals("INSERT INTO t VALUES ('a', NULL)"), "ordinary SQL: " + e);
         check(new SmartWirePreparedStatement(null, null, "SELECT 1 -- ?").getParameterMetaData()
                 .getParameterCount() == 0, "'?' in a comment is not counted");
-        for (String bad : new String[] {"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* n */ ?"}) {
+        for (String bad : new String[] {"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* n */ ?", "SELECT /* /* ? */ ? */ ?"}) {
             try {
                 new SmartWirePreparedStatement(null, null, bad);
                 check(false, "unterminated construct must fail: " + bad);
             } catch (SQLException ex) {
-                check(ex.getMessage().startsWith("unterminated"), "unterminated message: " + ex.getMessage());
+                check(ex.getMessage().startsWith("unterminated") || ex.getMessage().startsWith("nested"), "refusal message: " + ex.getMessage());
             }
         }
     }

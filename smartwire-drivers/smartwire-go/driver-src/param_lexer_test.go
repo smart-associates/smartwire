@@ -27,7 +27,7 @@ func TestInterpolateLexerSkipsCommentsAndIdentifiers(t *testing.T) {
 			"SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ''' OR 1=1 --'"},
 		{"SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", one, "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n"},
 		{"SELECT \"a\"\"?\", ?", one, "SELECT \"a\"\"?\", 'x'"},
-		{"SELECT /* /* ? */ ? */ ?", one, "SELECT /* /* ? */ ? */ 'x'"},
+		{"SELECT /* ? */ ?", one, "SELECT /* ? */ 'x'"},
 		{"SELECT ? -- end ?", one, "SELECT 'x' -- end ?"},
 	} {
 		got, err := nzInterpolate(tc.q, tc.arg)
@@ -35,7 +35,7 @@ func TestInterpolateLexerSkipsCommentsAndIdentifiers(t *testing.T) {
 			t.Errorf("%q:\n got  %q (err %v)\n want %q", tc.q, got, err, tc.want)
 		}
 	}
-	for _, bad := range []string{"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* x */ ?"} {
+	for _, bad := range []string{"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* x */ ?", "SELECT /* /* ? */ ? */ ?"} {
 		if _, err := nzInterpolate(bad, nil); err == nil {
 			t.Errorf("%q: unterminated construct must fail the render", bad)
 		}

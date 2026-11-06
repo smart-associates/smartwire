@@ -382,6 +382,15 @@ HANDOFF_USER=$(id -un)
 if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   HANDOFF_USER="$SUDO_USER"
 fi
+# A root run without sudo (macOS postinstall, rpm/deb scriptlets): on macOS
+# the handoff goes to the user at the console, never to root.
+if [ "$HANDOFF_USER" = "root" ] && [ "$(uname -s)" = "Darwin" ]; then
+  console_user=$(stat -f %Su /dev/console 2>/dev/null || true)
+  case "$console_user" in
+    ""|root|loginwindow|_mbsetupuser) ;;
+    *) HANDOFF_USER="$console_user" ;;
+  esac
+fi
 if [ -n "${SMARTWIRE_HANDOFF_ROOT:-}" ]; then
   HANDOFF_ROOT="$SMARTWIRE_HANDOFF_ROOT"
 else

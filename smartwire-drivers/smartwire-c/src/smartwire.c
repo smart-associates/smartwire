@@ -1506,7 +1506,7 @@ fail:
  */
 
 /* GH #80: the placeholder scanner must agree with the server lexer about
- * what is "outside" SQL text. It skips -- line comments, nested slash-star
+ * what is "outside" SQL text. It skips -- line comments, slash-star
  * block comments, "double-quoted" identifiers ("" escape) and 'string'
  * literals ('' escape). A '?' counts as a placeholder only outside all of
  * them. An unterminated literal, identifier or block comment fails the
@@ -1540,7 +1540,9 @@ static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
             int depth = 0;
             do {
                 if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); return -1; }
-                if (s[0] == '/' && s[1] == '*') { buf_putc(out, *s++); buf_putc(out, *s++); depth++; }
+                if (s[0] == '/' && s[1] == '*') {
+                    if (depth > 0) { nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)"); return -1; }
+                    buf_putc(out, *s++); buf_putc(out, *s++); depth++; }
                 else if (s[0] == '*' && s[1] == '/') { buf_putc(out, *s++); buf_putc(out, *s++); depth--; }
                 else buf_putc(out, *s++);
             } while (depth > 0);

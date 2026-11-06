@@ -42,7 +42,8 @@ int main(void)
     expect("SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", 1, one,
            "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n");
     expect("SELECT \"a\"\"?\" , ?", 1, one, "SELECT \"a\"\"?\" , 'x'");
-    expect("SELECT /* /* ? */ ? */ ?", 1, one, "SELECT /* /* ? */ ? */ 'x'");
+    expect("SELECT /* ? */ ?", 1, one, "SELECT /* ? */ 'x'");
+    expect("SELECT /* /* ? */ ? */ ?", 1, one, NULL);   /* nested: refused */
     /* line comment running to end of text is fine */
     expect("SELECT ? -- trailing ?", 1, one, "SELECT 'x' -- trailing ?");
     /* ordinary SQL unchanged; NULL binding */

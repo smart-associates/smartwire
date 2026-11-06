@@ -57,7 +57,7 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      * The placeholder lexer (GH #80). It must agree with the server lexer
      * about what is outside SQL text, or a bound value can become SQL. It
      * skips {@code '...'} literals and {@code "..."} identifiers (a doubled
-     * quote is an escape), {@code --} comments to end of line and nested
+     * quote is an escape), {@code --} comments to end of line and
      * block comments. An unterminated literal, identifier or block comment
      * throws, because a guess there is unsafe.
      */
@@ -85,7 +85,10 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                 int depth = 0;
                 while (true) {
                     if (i >= n) throw new SQLException("unterminated block comment in SQL text", "42601");
-                    if (s.charAt(i) == '/' && i + 1 < n && s.charAt(i + 1) == '*') { depth++; i += 2; }
+                    if (s.charAt(i) == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                        if (depth > 0) throw new SQLException("nested block comment in SQL text (refused: the server's nesting rule is not assumed)", "42601");
+                        depth++; i += 2;
+                    }
                     else if (s.charAt(i) == '*' && i + 1 < n && s.charAt(i + 1) == '/') {
                         depth--; i += 2;
                         if (depth == 0) break;

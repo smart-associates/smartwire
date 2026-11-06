@@ -68,7 +68,7 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Substitute @name parameters for their SQL literals (GH #80).
     /// The scanner skips '...' literals and "..." identifiers (a doubled
-    /// quote is an escape), -- comments to end of line and nested block
+    /// quote is an escape), -- comments to end of line and block
     /// comments, so an @name counts only outside all of them. An
     /// unterminated literal, identifier or block comment throws, because a
     /// guess there lets a bound value become SQL.</summary>
@@ -113,7 +113,11 @@ public sealed class SmartWireCommand : DbCommand
                 while (true)
                 {
                     if (i >= n) throw new SmartWireException("unterminated block comment in SQL text");
-                    if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') { depth++; i += 2; }
+                    if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*')
+                    {
+                        if (depth > 0) throw new SmartWireException("nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
+                        depth++; i += 2;
+                    }
                     else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/')
                     {
                         depth--; i += 2;

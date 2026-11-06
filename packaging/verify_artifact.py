@@ -156,6 +156,11 @@ def _extract_pkg(artifact, workdir):
 # component holds Bom, PackageInfo, Payload and (here, always) Scripts.
 # Payload and Scripts are gzip-compressed cpio archives in the odc ("070707")
 # format.
+#
+# Not compared: the Bom (the bill of materials that pkgutil --files reports).
+# The Installer extracts the Payload cpio, whose paths, modes and owners are
+# bound below; a tampered Bom changes the receipt, not the installed files.
+# Follow-up issue tracks a Bom parser.
 
 _PKG_MAX_BYTES = 1 << 30          # refuse a member that inflates past 1 GiB
 _PKG_COMPONENT_MEMBERS = {"Bom", "PackageInfo", "Payload", "Scripts"}
@@ -229,6 +234,17 @@ def _read_cpio_odc(data, what):
                                 % (what, name, mode))
 
 
+def _xar_int(elem, tag):
+    """A required, non-negative integer child of a xar TOC element."""
+    try:
+        v = int((elem.findtext(tag) or "").strip())
+    except ValueError:
+        v = -1
+    if v < 0:
+        raise ManifestError("xar TOC <%s> is missing or negative" % tag)
+    return v
+
+
 def _xar_members(artifact):
     """{path inside the xar: bytes, or None for a directory}."""
     with open(artifact, "rb") as fh:
@@ -246,11 +262,13 @@ def _xar_members(artifact):
         raise ManifestError("xar TOC has no <toc>")
     # The TOC checksum (sha1 = algorithm 1) sits at the heap offset that
     # <checksum> names; a mismatch means a corrupt or hand-edited archive.
-    ck = t.find("checksum")
-    if cksum_alg == 1 and ck is not None:
-        off, size = int(ck.findtext("offset")), int(ck.findtext("size"))
-        if raw[heap + off:heap + off + size] != hashlib.sha1(toc_z).digest():
-            raise ManifestError("xar TOC checksum mismatch")
+    # productbuild always writes it, so a missing or non-sha1 checksum fails.
+    cks = t.findall("checksum")
+    if cksum_alg != 1 or len(cks) != 1 or cks[0].get("style") != "sha1":
+        raise ManifestError("xar TOC has no single sha1 checksum (algorithm %d)" % cksum_alg)
+    off, size = _xar_int(cks[0], "offset"), _xar_int(cks[0], "size")
+    if size != 20 or raw[heap + off:heap + off + size] != hashlib.sha1(toc_z).digest():
+        raise ManifestError("xar TOC checksum mismatch")
     for child in t:
         if child.tag not in ("creation-time", "checksum", "file"):
             # e.g. <signature> or <x-signature>: this builder does not sign.
@@ -268,6 +286,9 @@ def _xar_members(artifact):
             path = prefix + name
             if path in out:
                 raise ManifestError("duplicate xar entry %s" % path)
+            for tag in ("type", "data"):
+                if len(f.findall(tag)) > 1:
+                    raise ManifestError("xar entry %s has more than one <%s>" % (path, tag))
             typ = f.findtext("type")
             if typ == "directory":
                 out[path] = None
@@ -279,13 +300,18 @@ def _xar_members(artifact):
                 if d is None:
                     out[path] = b""
                     continue
-                off, length = int(d.findtext("offset")), int(d.findtext("length"))
+                for tag in ("offset", "length", "size", "encoding", "archived-checksum",
+                            "extracted-checksum"):
+                    if len(d.findall(tag)) > 1:
+                        raise ManifestError("xar entry %s has more than one <%s>" % (path, tag))
+                off, length = _xar_int(d, "offset"), _xar_int(d, "length")
                 blob = raw[heap + off:heap + off + length]
                 if len(blob) != length:
                     raise ManifestError("xar entry %s runs past the end of the file" % path)
                 arch = d.find("archived-checksum")
-                if arch is not None and arch.get("style") == "sha1" and \
-                        hashlib.sha1(blob).hexdigest() != (arch.text or "").strip().lower():
+                if arch is None or arch.get("style") != "sha1":
+                    raise ManifestError("xar entry %s has no sha1 archived checksum" % path)
+                if hashlib.sha1(blob).hexdigest() != (arch.text or "").strip().lower():
                     raise ManifestError("xar entry %s archived checksum mismatch" % path)
                 enc = d.find("encoding")
                 style = enc.get("style") if enc is not None else "application/octet-stream"
