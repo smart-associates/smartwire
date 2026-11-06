@@ -379,3 +379,7 @@ Some of these defects are now IBM issues that have stayed open for years.
 nzpyida has had no upstream commit since November 2023. If you run any of
 these four libraries against a Netezza appliance in production, check your
 version against this list.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
