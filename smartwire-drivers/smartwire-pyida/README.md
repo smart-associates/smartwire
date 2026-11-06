@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.7: `wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 1.2+smart.8: `wheels/smartwire_pyida-1.2+smart.8-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
 | Python | 3.9 or later |
 
 ## Install
@@ -27,11 +27,11 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.17-py3-none-any.whl \
-            wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.18-py3-none-any.whl \
+            wheels/smartwire_pyida-1.2+smart.8-py3-none-any.whl
 ```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl[odbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.8-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
 
 ## Coming from IBM nzpyida
@@ -73,6 +73,7 @@ Executable functions (see below), and the upstream documentation prose in
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 1.2+smart.8: `tapply` and `tapply_class` quote every column name in the AE call (#94) | Before, a column name could change the SQL that the AE call runs |
 | 1.2+smart.7: a dict DSN passes every `smartwire.connect` option (`ssl`, `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `kerberos` and the rest) to the driver and refuses an unknown key (#89) | Before, pyida dropped these options, so a caller who asked for TLS verification or file containment got neither |
 | 1.2+smart.6: one shared INZA value check (`utils.inza_value`, `inza_list_item`) covers `_call_stored_procedure`, `map_to_props`, `ModelManager` and `train_test_split` fraction/seed (#70) | Before, the analytics package could add a parameter through a comma in a model, user or privilege value |
 | 1.2+smart.5: a comma or double quote in a single-value NZA parameter, and a comma in a column name that `cov()`/`corr()` pass as `incolumn`, raise ValueError before any CALL (#60) | Before, such a value could add or override a parameter such as `outtable` |

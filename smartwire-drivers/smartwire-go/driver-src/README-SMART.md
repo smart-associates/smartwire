@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.11`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.12`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -269,6 +269,11 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #39: with `sslmode=verify-ca`, `sslmode=verify-full` or `sslrootcert` set, a cleartext 'N' reply to the TLS request is fatal.
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
+
+## smart.12 (November 2026) — #93, #98
+
+- **#93:** a NaN or infinite float parameter is refused before anything is sent; it used to render as a bare SQL word.
+- **#98:** external-table opens walk from the root directory with `O_NOFOLLOW` on Linux and check the real path of every opened file, so a swapped parent directory cannot move a write outside `localdatadir`.
 
 ## smart.11 (November 2026) — #80, #86
 
