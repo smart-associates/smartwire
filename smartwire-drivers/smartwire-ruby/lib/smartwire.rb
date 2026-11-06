@@ -880,6 +880,38 @@ module SmartWire
       buf.split("\0", 2).first
     end
 
+    # (#98) On Linux, open path by a walk from the canonical root: each
+    # directory through /proc/self/fd/<dir>/<component> with
+    # O_NOFOLLOW, then the leaf the same way. A parent swapped for a symlink
+    # fails with ELOOP or ENOTDIR before anything is created outside the
+    # root. Returns nil where /proc is absent or the path is not below the
+    # root (the caller then uses the plain open plus the fd-path check).
+    def ext_walk_open(path, flags)
+      return nil unless File.directory?('/proc/self/fd') && File.const_defined?(:NOFOLLOW)
+
+      root = File.realpath(@local_data_dir)
+      prefix = root.chomp(File::SEPARATOR) + File::SEPARATOR
+      return nil unless path.start_with?(prefix)
+
+      comps = path[prefix.length..].split(File::SEPARATOR).reject(&:empty?)
+      return nil if comps.empty? || comps.any? { |c| ['.', '..'].include?(c) }
+
+      # Ruby has no File::DIRECTORY: O_NOFOLLOW refuses a symlink component
+      # (ELOOP) and the stat refuses anything that is not a directory.
+      dir = File.open(root, File::RDONLY | File::NOFOLLOW)
+      begin
+        comps[0..-2].each do |c|
+          nxt = File.open("/proc/self/fd/#{dir.fileno}/#{c}", File::RDONLY | File::NOFOLLOW)
+          dir.close
+          dir = nxt
+          raise Errno::ENOTDIR, c unless dir.stat.directory?
+        end
+        File.open("/proc/self/fd/#{dir.fileno}/#{comps[-1]}", flags | File::NOFOLLOW, 0o666)
+      ensure
+        dir.close
+      end
+    end
+
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
         return File.open(path, write ? 'ab' : 'rb')
@@ -903,8 +935,9 @@ module SmartWire
       end
       flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
       f = begin
-        File.open(path, flags | nofollow, 0o666)
-      rescue Errno::ELOOP
+        walked = ext_walk_open(path, flags | nofollow)
+        walked || File.open(path, flags | nofollow, 0o666)
+      rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
                               'and local_data_dir forbids following links'
       end

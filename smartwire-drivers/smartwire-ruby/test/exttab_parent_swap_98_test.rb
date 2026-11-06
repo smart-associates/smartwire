@@ -48,6 +48,10 @@ end
     leaked = File.join(outside, 'unload.dat')
     check(!File.exist?(leaked) || File.size(leaked).zero?,
           "#{label}: write: server data landed outside local_data_dir")
+    # (#98) With the Linux walk, the open fails before it creates anything.
+    if File.directory?('/proc/self/fd')
+      check(!File.exist?(leaked), "#{label}: write: an empty file was created outside local_data_dir")
+    end
     check(c.instance_variable_get(:@ext_refused), "#{label}: write: no refusal was recorded")
   end
   with_tree do |c, root, outside|

@@ -335,6 +335,19 @@ function Assert-NotReparsePoint([string]$Path) {
     }
 }
 
+# Refuse an existing path whose owner is not SYSTEM, Administrators or
+# TrustedInstaller. A path that does not exist passes.
+function Assert-TrustedOwner([string]$Path) {
+    if (-not $OnWindows) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $trusted = @('S-1-5-18', 'S-1-5-32-544',
+                 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if ($trusted -notcontains $owner) {
+        throw "refusing to write: $Path is owned by $owner, not by SYSTEM, Administrators or TrustedInstaller; an administrator must check and remove it"
+    }
+}
+
 # The ACL for the MIT directories and krb5.ini: owner Administrators,
 # SYSTEM and Administrators full control, Users read and execute, and no
 # inherited entry (so CREATOR OWNER and Users write from C:\ProgramData do
@@ -376,6 +389,14 @@ function Initialize-MitKrbDirectory([string]$DataRoot, [string]$TargetPath) {
     $chain = @($mitDir, $krbDir, $TargetPath)
     foreach ($p in $chain) { Assert-NotReparsePoint $p }
     $secure = $OnWindows -and ((-not $Root) -or (Test-IsAdministrator))
+    # An existing directory or krb5.ini that a standard user owns is refused,
+    # never reused or merged: its owner could have planted content or could
+    # swap it for a junction between this check and the ACL change. A
+    # directory or file that SYSTEM, Administrators or TrustedInstaller owns
+    # cannot be replaced by a standard user (no DELETE right).
+    if ($secure) {
+        foreach ($p in $chain) { Assert-TrustedOwner $p }
+    }
     foreach ($d in @($mitDir, $krbDir)) {
         if (-not (Test-Path -LiteralPath $d -PathType Container)) {
             New-Item -ItemType Directory -Path $d | Out-Null
@@ -1435,6 +1456,8 @@ foreach ($t in $targets) {
 
     if (-not $plan.Changed) {
         Write-Host "Already has everything this driver needs -- left completely untouched."
+        # #97: the content stays, but the ACL is still made explicit.
+        if ($isMit -and $OnWindows -and ((-not $Root) -or (Test-IsAdministrator))) { Set-KrbSecureAcl $t.Path $false }
     } else {
         # Re-parse gate BEFORE touching the real file -- a bad insertion must
         # never reach disk. Mirrors merge-krb5.py's _revalidate() call before
