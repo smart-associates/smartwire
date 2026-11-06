@@ -4,7 +4,7 @@ defmodule SmartWire.MixProject do
   def project do
     [
       app: :smart_wire,
-      version: "0.2.3",
+      version: "0.2.4",
       elixir: "~> 1.14",
       description:
         "Smart Associates pure-Elixir driver for IBM Netezza (NPS) — " <>

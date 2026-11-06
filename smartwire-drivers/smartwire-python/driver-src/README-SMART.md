@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.16`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.17`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.16-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.17-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,11 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.17 (November 2026) — security audit run 4 (#80, #83)
+
+- **#80:** the `?` placeholder scanner skips `--` and `/* */` comments, double-quoted identifiers and `''` escapes. An apostrophe in a comment or identifier can no longer turn a bound value into SQL. Unterminated SQL fails the render.
+- **#83:** the external-table load refuses a server block size outside 1 to 16 MiB and answers with the error frame, as the async driver does since #71.
 
 ## smart.16 (November 2026) — security audit run 3 (#72, #73, #74)
 

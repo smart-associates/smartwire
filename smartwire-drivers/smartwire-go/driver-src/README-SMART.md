@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.10`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.11`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -269,6 +269,11 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #39: with `sslmode=verify-ca`, `sslmode=verify-full` or `sslrootcert` set, a cleartext 'N' reply to the TLS request is fatal.
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
+
+## smart.11 (November 2026) — #80, #86
+
+- **#80:** the client-side `?` interpolation and the prepare-time placeholder count now use one lexer. It skips `--` and `/* */` comments, double-quoted identifiers and `''` escapes, so an apostrophe in a comment or an identifier can no longer turn a bound value into SQL. Unterminated SQL fails the render.
+- **#86:** `Connector.open` copies the options map for each connection, so one attempt with a missing `sslrootcert` can no longer turn off CA verification for later connections.
 
 ## smart.10 (November 2026) — #56
 
