@@ -79,6 +79,13 @@ def check_sums(installers_dir, files, failures):
             failures.append("SHA256SUMS mismatch: %s" % name)
 
 
+# Native build outputs come from the host that builds each format: rpm, deb
+# and the msi payloads on Linux, .pkg on the Mac. The same manifest src path
+# (for example libsmartwire.a) holds different native bytes on each host, so
+# build outputs are grouped and compared per build platform.
+_BUILD_PLATFORM = {"rpm": "linux", "deb": "linux", "msi": "linux", "pkg": "darwin"}
+
+
 def build_output_mismatches(untracked_seen):
     """untracked_seen: {manifest src: {sha256: [installer names]}}. A build
     output shipped with two different hashes is a failure."""
@@ -97,6 +104,7 @@ def main(argv=None):
     installers_dir = args.installers_dir
     failures = []
     unverified = []
+    foreign = []
     files = sorted(f for f in os.listdir(installers_dir)
                    if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
     if not files:
@@ -130,6 +138,7 @@ def main(argv=None):
             else:
                 failures.append("%s: %s" % (name, pr))
         n_git = n_build = 0
+        native_here = _BUILD_PLATFORM[fmt] == sys.platform.replace("linux2", "linux")
         for dest, src, h in shipped:
             if src in tracked:
                 n_git += 1
@@ -137,9 +146,17 @@ def main(argv=None):
                     failures.append("%s: %s differs from the committed %s" % (name, dest, src))
             else:
                 n_build += 1
-                untracked_seen.setdefault(src, {}).setdefault(h, []).append(name)
+                untracked_seen.setdefault("%s (%s build)" % (src, _BUILD_PLATFORM[fmt]), {}).setdefault(h, []).append(name)
                 local = os.path.join(REPO, src)
-                if os.path.isfile(local):
+                if os.path.isfile(local) and h == sha256(local):
+                    pass            # equal to this host's build output
+                elif not native_here:
+                    # Bound on its own build host: build.py verifies the
+                    # package there (see the build transcript). Not a strict
+                    # failure here, because this host cannot rebuild it.
+                    foreign.append("%s: %s (native %s build output; verify on that host)"
+                                   % (name, dest, _BUILD_PLATFORM[fmt]))
+                elif os.path.isfile(local):
                     if h != sha256(local):
                         failures.append("%s: %s differs from the local build output %s"
                                         % (name, dest, src))
@@ -153,6 +170,8 @@ def main(argv=None):
 
     failures += build_output_mismatches(untracked_seen)
 
+    for line in foreign:
+        print("NOT-NATIVE " + line, file=sys.stderr)
     for line in unverified:
         print("UNVERIFIED " + line, file=sys.stderr)
     if args.strict:
