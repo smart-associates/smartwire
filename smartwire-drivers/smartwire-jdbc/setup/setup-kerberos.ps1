@@ -405,6 +405,12 @@ function Initialize-MitKrbDirectory([string]$DataRoot, [string]$TargetPath) {
         if ($secure) { Set-KrbSecureAcl $d $true }
     }
     foreach ($p in $chain) { Assert-NotReparsePoint $p }
+    # After the lockdown a standard user can no longer create or replace an
+    # item here, so this second owner check closes the window between the
+    # first check and the ACL change (a krb5.ini planted in between).
+    if ($secure) {
+        foreach ($p in $chain) { Assert-TrustedOwner $p }
+    }
 }
 
 # Write UTF-8 (no BOM) to a NEW file with a random name next to $Target.
