@@ -11,9 +11,11 @@ IBM has released four Netezza client libraries as open source: **nzpy**, the
 Python DB-API driver; **nzgo**, the Go `database/sql` driver; **nzalchemy**,
 the SQLAlchemy dialect; and **nzpyida**, the Python interface to in-database
 analytics (INZA). They are the only Netezza drivers that IBM publishes as
-source. Everything else in the SmartWire programme (JDBC, .NET, C, Rust, PHP,
-Ruby, Perl, Julia, R, Elixir and the async Python driver) is our own code, and
-this article leaves it out.
+source. IBM's JDBC driver, `nzjdbc.jar`, is a closed binary behind a support
+login, so there was nothing to fork: we wrote our own, and section 5 covers it.
+The rest of the SmartWire programme (.NET, C, Rust, PHP, Ruby, Perl, Julia, R,
+Elixir and the async Python driver) is also our own code, and this article
+leaves it out.
 
 We forked the four IBM projects because we needed them to work on both Netezza
 generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
@@ -289,6 +291,79 @@ The SQLAlchemy statement cache, multi-row `INSERT ... VALUES` and cached
 reflection were already correct in nzalchemy, and we left them alone. For
 real bulk loads, external tables through the driver are still faster than
 row inserts by orders of magnitude, and they now work on NPS 7 too.
+
+## 5. JDBC: the driver we wrote because there was nothing to fork
+
+For JVM users, the usual routine is to fetch `nzjdbc.jar` from IBM, match its
+version to the appliance, copy it to where each tool can see it, and register
+it by hand, on every machine and in every container image. We wrote
+`smartwire-jdbc` to remove those steps. It is an independent implementation
+of the NPS wire protocol, verified against IBM's published nzgo and nzpy
+drivers. It contains no code from another driver, and no IBM binary was
+decompiled to write it.
+
+**One jar, found automatically.** It is a pure-Java Type 4 driver: no JNI, no
+ODBC and no dependencies. It registers itself through JDBC 4.0 service
+discovery, so DBeaver, DataGrip, Spark, Flink, Trino and Spring Boot find it
+with no `Class.forName` and no driver class typed into a dialog. The same jar
+connects to NPS 7.2, which uses MD5 authentication, and to NPS 11.2, which uses
+SHA-256, with no configuration flag.
+
+**Windows single sign-on, including under Credential Guard.** On a
+domain-joined Windows machine with Defender Credential Guard, every Java
+Kerberos client fails. The Kerberos session key stays inside the enclave, and
+Java's GSS implementation needs that key to build its token. IBM's JDBC driver
+has the same limit. The usual workaround, the `allowtgtsessionkey` registry
+value, changes nothing under Credential Guard, and we watched it change
+nothing. Our driver falls back to a 100 KB helper written in C that calls the
+Windows SSPI. The LSA builds the token inside the enclave, and only opaque
+tokens cross to Java. The session key never leaves the enclave, which is more
+than the registry workaround can say. The result: DBeaver connects with the
+password field empty, with no MIT Kerberos installed and no `kinit`.
+
+**DBeaver set up in one command.** `java -jar smartwirejdbc.jar
+--install-dbeaver`, or one setup script per platform for a machine with no
+Java on its PATH, writes the DBeaver driver entry. That includes the class
+name, the URL template, the jar path, and the setting nobody guesses: *Allow
+Empty Password*, without which DBeaver never tries a Kerberos connection. It
+configures the current user only. It refuses to run while DBeaver is open,
+because DBeaver rewrites its configuration from memory on exit and would
+silently discard the change. It writes the XML without a byte-order mark,
+because one stray BOM makes DBeaver drop its entire driver configuration.
+
+**The Kerberos plumbing comes with the installer.** Java cannot learn the
+realm from the domain join the way Windows `klist` does, so a machine with no
+`krb5.ini` gives the unhelpful error *"Unable to obtain Principal Name for
+authentication"*. The rpm, deb, msi and pkg installers write that
+configuration when it is missing. They take the realm from the machine's own
+domain membership. On Windows they ask the domain-controller locator for a
+KDC and check that it answers on TCP port 88 before they write it down. They
+merge only missing keys into a file that already exists.
+
+**The same features as the rest of the programme.** Prepared statements with
+injection-safe binding. External tables in both directions, with `.nzlog` and
+`.nzbad` retrieval. TLS at `securityLevel` 2 and 3, including the old
+self-signed appliance certificates. `DatabaseMetaData` browsing, and LATIN9
+decoding for CHAR and VARCHAR. All of it is live-tested on both generations.
+
+**Built to the same security bar.** The JDBC driver went through the same
+three audits as the forks, and got the same fixes:
+
+- An `N` answer to the TLS request is fatal when verification is configured.
+- With `kerberos=true`, a server that asks for a password instead gets nothing.
+  The server must also prove its identity with a mutual-authentication AP-REP.
+- A configured path to the Windows SSO helper must be a local absolute path:
+  UNC and device paths are refused, also after symbolic links and junctions
+  are resolved.
+- `localDataDir` confines the files that the server can name.
+- Server-chosen lengths and block sizes are capped before any allocation, and
+  the row decoder bounds the varying-field walk.
+- The CI build checks that the committed jar matches a clean build of the
+  source, entry for entry.
+
+**What it does not do yet.** Scrollable cursors, updatable result sets, batch
+execution and stored-procedure calls. Each throws an exception that names the
+method, so you never get a silent wrong answer.
 
 ## How we found them
 
