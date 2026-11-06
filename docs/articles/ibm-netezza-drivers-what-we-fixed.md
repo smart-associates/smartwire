@@ -1,0 +1,381 @@
+# What we fixed in IBM's open-source Netezza drivers
+
+## nzpy, nzgo, nzalchemy and nzpyida: security holes, bugs and the performance traps we took out
+
+*Draft for internal review before publication. Publication depends on the
+programme's legal checkpoint.*
+
+---
+
+IBM has released four Netezza client libraries as open source: **nzpy**, the
+Python DB-API driver; **nzgo**, the Go `database/sql` driver; **nzalchemy**,
+the SQLAlchemy dialect; and **nzpyida**, the Python interface to in-database
+analytics (INZA). They are the only Netezza drivers that IBM publishes as
+source. IBM's JDBC driver, `nzjdbc.jar`, is a closed binary behind a support
+login, so there was nothing to fork: we wrote our own, and section 5 covers it.
+The rest of the SmartWire programme (.NET, C, Rust, PHP, Ruby, Perl, Julia, R,
+Elixir and the async Python driver) is also our own code, and this article
+leaves it out.
+
+We forked the four IBM projects because we needed them to work on both Netezza
+generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
+of what we changed and why. Every item was found by reading the source, by a
+security audit or by a live test, and every fix has a regression test. All of
+them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
+
+| Our fork | IBM upstream | Fork point |
+|---|---|---|
+| `smartwire-python` 1.17.6+smart.16 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-go` 12.0.12+smart.10 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
+| `smartwire-sqlalchemy` 11.1.1+smart.4 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 1.2+smart.6 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+
+We checked the nzgo defects against every IBM release tag from v11.0.0 to
+v12.0.12. Each one is present in all of them.
+
+## 1. The changes that make the drivers usable at all
+
+Some fixes are not about security or speed. Without them, the drivers simply
+do not work on an NPS 7 appliance, which is still most of the installed base
+we see.
+
+**Parameterised queries fail on NPS 7 (nzpy and nzgo).** Before it runs a
+statement with `?` placeholders, each driver sends `<query> ANALYZE` to fetch
+the row description. NPS 7 refuses that from a Python or Go client, so every
+parameterised query failed. The driver interpolates the parameters on the
+client in any case, so the describe was never necessary. We skip it where the
+server refuses it.
+
+**External tables fail on NPS 7 (nzpy and nzgo).** The `REMOTESOURCE 'python'`
+and `REMOTESOURCE 'golang'` literals are compiled into the NPS 11 option parser
+and unknown to NPS 7. No single literal works on both generations, and the list
+is compiled into the appliance backend, so no catalog setting changes it. The
+drivers now rewrite the literal for the connected server, and only inside an
+`EXTERNAL` statement, so the same words in a string value or a comment are
+left alone.
+
+**Sessions nobody can kill (nzpy and nzgo).** The drivers announced client type
+13 (Python) and 12 (Go). NPS 7 does not know either type. It lists the session
+as `unknown`, and `DROP SESSION` and `nzsession abort` refuse it with `invalid
+client type`. A hung Python or Go session could not be ended by an
+administrator. Our builds announce ODBC, which both generations understand.
+The old behaviour is one environment variable away for anyone who filters
+sessions by type.
+
+**nzalchemy does not load on SQLAlchemy 2.0.** Reflection used 1.x-only calls:
+bare SQL strings passed to `execute()`, keyword-style bind parameters, and an
+`Engine` passed where a connection was needed. `has_table` crashed on the 2.0
+inspector's `info_cache` argument, which is also IBM issue #11 ("has_table
+returns wrong result": the wrong result was the crash). The pyodbc dialect
+imported a module that SQLAlchemy 2.0 removed. All of it now works on 2.0.51
+and 1.4.54.
+
+**nzgo does not build.** Pristine IBM master does not `go build`: `go.mod`
+declares no requirements while `conn.go` imports a JWT library, and the
+`hstore` subpackage calls unexported functions of the parent package. `go vet`
+failed on nine unreachable statements and a broken `Fatalln`, which blocked
+`go test` for the whole package. The test file that did run reported about
+twenty tests as passing while connected to nothing.
+
+**nzpyida breaks under pandas 3.** Column types were chosen by comparing dtypes
+by identity, so text and date columns became `DOUBLE` and every upload failed.
+`np.array_split` now returns arrays, not DataFrames, so any upload of more than
+one chunk failed. One-column statistics read `series[0]`, which pandas 3 treats
+as a label. All three are fixed, and the upload test runs under pandas 2 and
+pandas 3 in CI.
+
+## 2. Security fixes
+
+These are the changes where the stock driver let a value, a server or an
+on-path attacker do something it should not. We group them by the kind of
+boundary they cross.
+
+### SQL injection through bound parameters
+
+All four libraries build SQL text on the client, so the escaping is the only
+thing between a parameter and the statement.
+
+- **nzgo** interpolated strings with `fmt.Sprintf("'%s'", arg)` and no escaping
+  at all. `O'Brien` broke the statement, and a crafted value ran as SQL.
+  `nzpy` had the same defect.
+- Both drivers substituted placeholders with a loop that rescanned the text it
+  had just inserted. A bound value that contained `?` captured the next
+  placeholder, so the next value landed inside the first one's quotes. A `?`
+  inside a string literal of the SQL was also treated as a placeholder. The
+  substitution is now one quote-aware pass, and a wrong number of arguments
+  raises an error.
+- `bytes` and `[]byte` parameters went into `x'...'` raw. A `0x27` byte closed
+  the literal. They are now hex-encoded.
+- `nzpy` rendered any parameter type it did not recognise with `str()` and no
+  quotes. Only `int`, `float`, `Decimal` and `bool` render bare now. Anything
+  else raises.
+- In **nzpy**, a parameter that contained a NUL byte truncated the statement on
+  the wire, because the simple-query frame is NUL-terminated. A trailing `AND`
+  clause simply disappeared. Such values now raise.
+
+### SQL injection in nzpyida
+
+nzpyida is an analytics library, so table and column names come from the
+catalog and from the analyst's DataFrame. In the live tests on NPS 7.2:
+
+- a filter on the value `nobody') OR ('1'='1` returned every row of the table;
+- an `id` passed to `train_test_split` ended the parameter literal of the NZA
+  procedure call and dropped a table;
+- a column name with a double quote, read from the catalog, left its
+  identifier and ran as SQL with the analyst's privileges.
+
+Every value between single quotes now goes through one quoting function, and
+every identifier through another. A lint test fails the build if anyone
+concatenates a raw quote again. A second layer covers the INZA parameter
+string itself (`key=value,key=value`), where a comma in a model, user or
+privilege name added a parameter to the procedure call. One shared check now
+covers every place that builds that string.
+
+nzpyida's upstream example notebooks also contain a real Watson Studio project
+id and access token. We replaced them with placeholders. We cannot revoke the
+token, and it remains in the public upstream history.
+
+### TLS that silently downgrades
+
+The TLS negotiation starts in cleartext: the client asks, and the server
+answers `S` or `N`. An on-path attacker can change `S` to `N`.
+
+- **Both drivers** continued in cleartext on an `N` even when the caller had
+  configured certificate verification. The attacker could then ask for the
+  password in cleartext. With verification configured, an `N` is now fatal.
+- **nzpy** retried in cleartext after a TLS setup error, for example an
+  unreadable CA file, even when verification was configured. It now raises.
+- **nzpy** never checked the server's host name: `check_hostname` was off on
+  every path. With a CA bundle as the trust anchor, a certificate that the
+  same CA issued for any other name was accepted. In a loopback test the stock
+  driver completed TLS with a certificate for `other.invalid` while it
+  connected to `127.0.0.1`. Our build has `ssl_verify=none|ca|full`, and `full`
+  checks the name.
+- An unrelated nzpy bug pointed the other way. The downgrade guard also refused
+  the `N` that the server sends *inside* TLS once the upgrade is done, so
+  `securityLevel=3` could never connect to a TLS-enabled server.
+
+### Credentials in logs
+
+- **nzgo** wrote the password in cleartext at DEBUG level. At its default
+  level, INFO, it wrote every SQL statement to a file in the process working
+  directory. Logging is now off by default and never writes the password, the
+  salt or the digests.
+- **nzpy** wrote the salt and the MD5 or SHA-256 password digest at DEBUG.
+  Those lines are gone.
+- **nzalchemy** called `logging.basicConfig(filename='nzalchemy.log')` at
+  import. That wrote a log into the working directory of every application
+  that imported it, took over the host application's root logger, and made
+  two processes fight over one file lock (IBM issue #14). Logging is now
+  opt-in.
+
+### Kerberos (nzpy)
+
+We added Kerberos to nzpy. It is opt-in, and when the caller asks for it the
+server must prove its identity. A failed AP-REP check, a context without the
+mutual flag, or an `AUTH_OK` with no Kerberos exchange at all fails the
+connection. A server that answers a Kerberos request with a password request
+gets nothing.
+
+### Files the server can name (nzpy and nzgo)
+
+In an external-table load or unload, the server names the client-side file.
+With the stock drivers, a server (or anyone who can impersonate one) can read
+or write any file the client process can reach. Both drivers now take a
+`local_data_dir` option. Inside it, a path that leaves the directory is
+refused, a symbolic link at the final component is refused, and a file with a
+second hard link is refused. The refusal sends the server a fixed message, so
+the error cannot be used to probe which files exist.
+
+### A malicious or broken server
+
+A client driver must survive the server it talks to, and an attacker in the
+middle can impersonate that server.
+
+- **nzgo** panicked on a message length below 4, and allocated whatever a
+  length up to 2 GiB asked for. It now refuses lengths outside 4 bytes to
+  256 MiB.
+- **nzpy** allocated the full server-chosen length before any byte arrived:
+  a 5-byte header could make the client reserve 2 GiB. It now refuses lengths
+  above 1 GiB and reads large bodies in 1 MiB pieces, so memory grows only
+  with the bytes that actually arrive.
+- In **nzpy**, the decoder for table-scan rows walked a varying-field index
+  that the server chooses. A zero-length field did not move the walk forward,
+  so one crafted row with the index at 2,147,483,647 kept a CPU core busy for
+  minutes. In our sandbox test the stock decoder was still running after
+  60 seconds on an 8-byte row. The decoder now bounds the index and requires
+  each step to move forward.
+- **nzgo** turned malformed rows, descriptors and load block sizes into
+  runtime panics, large allocations or hangs. Each of them is now an error
+  that marks the connection bad.
+- **nzgo** looped forever when the server closed the connection during
+  authentication, and a load from a client file that did not open hung the
+  statement until the socket timed out. Both now fail at once.
+
+## 3. Bugs that return wrong data
+
+Wrong data is worse than an error, because nothing tells you about it.
+
+**Character corruption on every read (nzpy and nzgo).** Netezza stores CHAR
+and VARCHAR as LATIN9 (ISO 8859-15), and it sends those bytes even when the
+session asks for UTF-8. nzpy decoded them as LATIN1, and nzgo did no decoding
+at all. So `€`, `Š`, `ž`, `œ` and `Ÿ` came back wrong in Python and as invalid
+UTF-8 in Go. Both now decode LATIN9. We checked fourteen scripts byte for byte
+on both generations, including CJK, right-to-left text and emoji in NVARCHAR.
+
+**nzgo decode errors.**
+- NUMERIC values with scale 0 came back with a trailing NUL byte (`"123\x00"`).
+- Timestamp fractions below 0.1 s were printed in nanoseconds with `%02d`, so
+  `12:00:00.000123` became `.123000`, a thousand times too large.
+- NCHAR was padded in bytes, not characters: an `NCHAR(5)` holding `"ab"` came
+  back with 18 trailing spaces.
+- The whole statement was lowercased before execution, so any parameterised
+  query that touched a double-quoted identifier failed with "relation does not
+  exist".
+- In a container with an arbitrary UID and no passwd entry, every connection
+  panicked on a nil pointer. nzpy had the same defect, as a `KeyError`
+  (IBM issue #67).
+
+**nzpy decode errors.** `abstime` timestamps reused the previous field's value
+or raised `UnboundLocalError` (IBM issue #61). TIMETZ values west of UTC
+rendered as `12:00+-5:30`.
+
+**nzalchemy typed results.** Every typed fetch of a DateTime, Date, Time or
+float Numeric column raised `AttributeError`, because the result processors
+were defined but never exported. Once that was fixed, a second bug appeared:
+fractions were read as digits, not microseconds, so `12:00:00.5` became
+5 µs instead of 500,000 µs.
+
+**nzpyida.**
+- `mad()` measured the deviation from `abs(mean)`. For a column with a negative
+  mean the result was wrong: 7.75 instead of 2.125 in the live test.
+- An upload stored each backslash as an apostrophe, so `C:\temp` became
+  `C:'temp`.
+- After `reconnect()`, autocommit went back to the driver default. An INSERT
+  then committed at once, and `rollback()` undid nothing.
+- The database name came from a system table that a least-privilege account
+  cannot read, so those users could not connect at all.
+
+**Connection handling (nzpy).** A closed connection was never detected. The
+response loop read zero bytes, matched no message type and read again, so one
+dead connection held a CPU core at 100% until the process ended. `close()`
+left the TLS socket open after an upgrade. A refused login on NPS 11.2.1.14
+was reported as "server closed the connection", so a wrong password looked
+like a dead server.
+
+## 4. Performance
+
+We did not set out to make these drivers faster. The wire protocol and the
+appliance set the pace, and 200 parameterised queries cost the same few
+seconds over our lab WAN before and after. What we removed are the cases where
+a driver burns resources for no reason:
+
+- **CPU spin on a dead connection (nzpy).** One closed socket meant one core
+  at 100%, forever. It now raises `ConnectionClosedError` at once.
+- **A memory leak per NUMERIC value (nzpy).** The NUMERIC decoder appended four
+  entries to a module-global list for every value it decoded, for the life of
+  the process. It is now built once.
+- **Quadratic padding (nzgo).** CHAR and NCHAR padding appended one space at a
+  time to a string, which is quadratic in the field width. It is now one
+  `strings.Repeat`, and the field width is capped at 64 KiB.
+- **Up-front allocations (nzpy and nzgo).** Both drivers sized buffers from the
+  server's length before data arrived. They now grow with the data.
+- **Logging I/O (nzgo and nzalchemy).** nzgo wrote every statement to disk at
+  its default level, and nzalchemy opened a log file at import. Both are now
+  off unless you ask for them.
+- **No extra round trips.** The NPS version probe runs at most once per
+  connection, only when an external-table statement needs it, and in the ODBC
+  mode it does not run at all.
+
+The SQLAlchemy statement cache, multi-row `INSERT ... VALUES` and cached
+reflection were already correct in nzalchemy, and we left them alone. For
+real bulk loads, external tables through the driver are still faster than
+row inserts by orders of magnitude, and they now work on NPS 7 too.
+
+## 5. JDBC: the driver we wrote because there was nothing to fork
+
+For JVM users, the usual routine is to fetch `nzjdbc.jar` from IBM, match its
+version to the appliance, copy it to where each tool can see it, and register
+it by hand, on every machine and in every container image. We wrote
+`smartwire-jdbc` to remove those steps. It is an independent implementation
+of the NPS wire protocol, verified against IBM's published nzgo and nzpy
+drivers. It contains no code from another driver, and no IBM binary was
+decompiled to write it.
+
+**One jar, found automatically.** It is a pure-Java Type 4 driver: no JNI, no
+ODBC and no dependencies. It registers itself through JDBC 4.0 service
+discovery, so DBeaver, DataGrip, Spark, Flink, Trino and Spring Boot find it
+with no `Class.forName` and no driver class typed into a dialog. The same jar
+connects to NPS 7.2, which uses MD5 authentication, and to NPS 11.2, which uses
+SHA-256, with no configuration flag.
+
+**Windows single sign-on, including under Credential Guard.** On a
+domain-joined Windows machine with Defender Credential Guard, every Java
+Kerberos client fails. The Kerberos session key stays inside the enclave, and
+Java's GSS implementation needs that key to build its token. IBM's JDBC driver
+has the same limit. The usual workaround, the `allowtgtsessionkey` registry
+value, changes nothing under Credential Guard, and we watched it change
+nothing. Our driver falls back to a 100 KB helper written in C that calls the
+Windows SSPI. The LSA builds the token inside the enclave, and only opaque
+tokens cross to Java. The session key never leaves the enclave, which is more
+than the registry workaround can say. The result: DBeaver connects with the
+password field empty, with no MIT Kerberos installed and no `kinit`.
+
+**DBeaver set up in one command.** `java -jar smartwirejdbc.jar
+--install-dbeaver`, or one setup script per platform for a machine with no
+Java on its PATH, writes the DBeaver driver entry. That includes the class
+name, the URL template, the jar path, and the setting nobody guesses: *Allow
+Empty Password*, without which DBeaver never tries a Kerberos connection. It
+configures the current user only. It refuses to run while DBeaver is open,
+because DBeaver rewrites its configuration from memory on exit and would
+silently discard the change. It writes the XML without a byte-order mark,
+because one stray BOM makes DBeaver drop its entire driver configuration.
+
+**The Kerberos plumbing comes with the installer.** Java cannot learn the
+realm from the domain join the way Windows `klist` does, so a machine with no
+`krb5.ini` gives the unhelpful error *"Unable to obtain Principal Name for
+authentication"*. The rpm, deb, msi and pkg installers write that
+configuration when it is missing. They take the realm from the machine's own
+domain membership. On Windows they ask the domain-controller locator for a
+KDC and check that it answers on TCP port 88 before they write it down. They
+merge only missing keys into a file that already exists.
+
+**The same features as the rest of the programme.** Prepared statements with
+injection-safe binding. External tables in both directions, with `.nzlog` and
+`.nzbad` retrieval. TLS at `securityLevel` 2 and 3, including the old
+self-signed appliance certificates. `DatabaseMetaData` browsing, and LATIN9
+decoding for CHAR and VARCHAR. All of it is live-tested on both generations.
+
+**Built to the same security bar.** The JDBC driver went through the same
+three audits as the forks, and got the same fixes:
+
+- An `N` answer to the TLS request is fatal when verification is configured.
+- With `kerberos=true`, a server that asks for a password instead gets nothing.
+  The server must also prove its identity with a mutual-authentication AP-REP.
+- A configured path to the Windows SSO helper must be a local absolute path:
+  UNC and device paths are refused, also after symbolic links and junctions
+  are resolved.
+- `localDataDir` confines the files that the server can name.
+- Server-chosen lengths and block sizes are capped before any allocation, and
+  the row decoder bounds the varying-field walk.
+- The CI build checks that the committed jar matches a clean build of the
+  source, entry for entry.
+
+**What it does not do yet.** Scrollable cursors, updatable result sets, batch
+execution and stored-procedure calls. Each throws an exception that names the
+method, so you never get a silent wrong answer.
+
+## How we found them
+
+The functional bugs came from running the drivers against real appliances on
+both generations: external tables, parameters, character sets, Kerberos and
+TLS. The security issues came from three source audits. Each finding was
+reproduced in a sandbox or against a fake server, fixed, and given a test that
+fails on the old code. The fixes are in public pull requests in the
+[SmartWire repository](https://github.com/smart-associates/smartwire), and the
+changelog of each fork lists every change with its issue number.
+
+Some of these defects are now IBM issues that have stayed open for years.
+nzpyida has had no upstream commit since November 2023. If you run any of
+these four libraries against a Netezza appliance in production, check your
+version against this list.
