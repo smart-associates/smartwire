@@ -301,3 +301,76 @@ def test_rpm_header_parser_rejects_non_rpm(tmp_path):
     p.write_bytes(b"not an rpm" * 20)
     with pytest.raises(va.ManifestError):
         va.rpm_header_tags(str(p))
+
+
+# ---- #75: Directory, Component, File, Property, Upgrade binding ------------
+
+def _layout_pair():
+    msi = _committed("windows-smartwire-jdbc-*.msi")
+    return va.msi_expected_layout(DRIVERS["jdbc"]), va._msi_actual_layout(msi)
+
+
+@needs_msi
+def test_committed_msi_layout_passes():
+    exp, act = _layout_pair()
+    assert va.check_msi_layout(exp, act) == []
+
+
+@needs_msi
+def test_moved_file_directory_is_reported():
+    exp, act = _layout_pair()
+    act["components"]["cmp_smartwirejdbc.jar"] = ("dir_Smart_Associates_SmartWire",) + \
+        act["components"]["cmp_smartwirejdbc.jar"][1:]
+    f = va.check_msi_layout(exp, act)
+    assert any("components row cmp_smartwirejdbc.jar" in x for x in f), f
+
+
+@needs_msi
+def test_extra_property_is_reported():
+    exp, act = _layout_pair()
+    act["properties"]["MSIFASTINSTALL"] = "7"
+    f = va.check_msi_layout(exp, act)
+    assert any("Property MSIFASTINSTALL not declared" in x for x in f), f
+
+
+@needs_msi
+def test_changed_property_value_is_reported():
+    exp, act = _layout_pair()
+    act["properties"]["ALLUSERS"] = "2"
+    f = va.check_msi_layout(exp, act)
+    assert any("Property ALLUSERS" in x for x in f), f
+
+
+@needs_msi
+def test_changed_upgrade_row_is_reported():
+    exp, act = _layout_pair()
+    act["upgrade"] = [tuple(r[:4]) + ("1",) + tuple(r[5:]) if r[4] == "513" else r for r in act["upgrade"]]
+    f = va.check_msi_layout(exp, act)
+    assert any("MSI Upgrade rows" in x for x in f), f
+
+
+@needs_msi
+def test_extra_directory_row_is_reported():
+    exp, act = _layout_pair()
+    act["directories"]["dir_evil"] = ("TARGETDIR", "Windows")
+    f = va.check_msi_layout(exp, act)
+    assert any("directories row dir_evil not declared" in x for x in f), f
+
+
+@needs_msi
+def test_file_moved_on_disk_layout_is_reported(tmp_path, monkeypatch):
+    # Full-path matching: a payload extracted to another directory is an extra
+    # file plus a missing one, even though its basename is unchanged.
+    msi = _committed("windows-smartwire-jdbc-*.msi")
+    real = va._EXTRACTORS["msi"]
+
+    def moved(artifact, workdir):
+        out = real(artifact, workdir)
+        src = os.path.join(workdir, "PFiles64/Smart Associates/SmartWire/java/smartwirejdbc.jar")
+        os.rename(src, os.path.join(workdir, "PFiles64/Smart Associates/SmartWire/smartwirejdbc.jar"))
+        return out
+    monkeypatch.setitem(va._EXTRACTORS, "msi", moved)
+    f, _ = va.inspect(DRIVERS["jdbc"], "msi", msi)
+    assert any("MISSING in artifact: PFiles64/Smart Associates/SmartWire/java/smartwirejdbc.jar" in x for x in f), f
+    assert any("file not produced by the builder: PFiles64/Smart Associates/SmartWire/smartwirejdbc.jar" in x
+               for x in f), f
