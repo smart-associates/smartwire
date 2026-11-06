@@ -14,7 +14,7 @@ $script = Join-Path (Split-Path -Parent $PSScriptRoot) 'setup-kerberos.ps1'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "parse errors: $($errors -join '; ')" }
-$want = 'Assert-NotReparsePoint', 'Set-KrbSecureAcl', 'Initialize-MitKrbDirectory', 'New-KrbTempFile', 'New-KrbBackupFile', 'Test-IsAdministrator'
+$want = 'Assert-NotReparsePoint', 'Assert-TrustedOwner', 'Set-KrbSecureAcl', 'Initialize-MitKrbDirectory', 'New-KrbTempFile', 'New-KrbBackupFile', 'Test-IsAdministrator'
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
