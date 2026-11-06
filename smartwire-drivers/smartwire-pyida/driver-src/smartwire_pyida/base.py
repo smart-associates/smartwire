@@ -249,31 +249,49 @@ class IdaDataBase(object):
 
 
         if self._con_type == 'nzpy':
-            #parse dict
-            host=''
-            port=0
-            database=''
-            securityLevel=0
-            logLevel=0
-            user =''
-            password=''
-            for key,value in dsn.items():
-                if(key=='host'):
-                    host=value
-                if (key=='port'):
-                    port=value
-                if (key=='database'):
-                    database=value
-                if (key=='securityLevel') :
-                    securityLevel=value
-                if (key=='logLevel') :
-                    logLevel=value
-                if (key == 'user'):
-                    user = value
-                if (key == 'password'):
-                    password = value
-
+            # #89: forward EVERY smartwire.connect option in the dict (ssl,
+            # local_data_dir, kerberos, timeout, ...). An unknown key raises
+            # IdaDataBaseError, so a requested security control is never
+            # silently absent. ssl_verify / ssl_root_cert are accepted as
+            # top-level convenience keys and are merged into the ssl dict
+            # that smartwire.connect expects ({'ssl_verify', 'ca_certs'}).
+            import inspect as _inspect
             import smartwire as nzpy
+            _allowed = set(_inspect.signature(nzpy.connect).parameters)
+            conn_kwargs = {}
+            ssl_extra = {}
+            for key, value in dsn.items():
+                if key == 'ssl_verify':
+                    ssl_extra['ssl_verify'] = value
+                elif key == 'ssl_root_cert':
+                    ssl_extra['ca_certs'] = value
+                elif key in _allowed:
+                    conn_kwargs[key] = value
+                else:
+                    raise IdaDataBaseError(
+                        "Unknown key %r in the smartwire connection dict; "
+                        "valid keys: %s" % (key, ', '.join(
+                            sorted(_allowed | {'ssl_verify', 'ssl_root_cert'}))))
+            if ssl_extra:
+                base_ssl = conn_kwargs.get('ssl')
+                if base_ssl is None:
+                    base_ssl = {}
+                elif not isinstance(base_ssl, dict):
+                    raise IdaDataBaseError(
+                        "ssl must be a dict when ssl_verify or ssl_root_cert "
+                        "is given")
+                merged = dict(base_ssl)
+                for k, v in ssl_extra.items():
+                    if k in merged and merged[k] != v:
+                        raise IdaDataBaseError(
+                            "Ambiguous TLS option %r: given both in ssl and "
+                            "as a top-level key" % k)
+                    merged[k] = v
+                conn_kwargs['ssl'] = merged
+            user = conn_kwargs.get('user', '')
+            password = conn_kwargs.get('password', '')
+            port = conn_kwargs.get('port', 0)
+
             missingCredentialsMsg = ("Missing credentials to connect via NZPY.")
             ambiguousDefinitionMsg = ("Ambiguous definition of userID or password: " +
                                       "Cannot be defined in uid and pwd parameters " +
@@ -299,20 +317,29 @@ class IdaDataBase(object):
 
             # throw an exception if either uid or pwd are specified,
             # i.e. not both or none of the two
-            if (uidSpecified ^ pwdSpecified):
+            # kerberos=True authenticates from the ticket cache: no password.
+            if (uidSpecified ^ pwdSpecified) and not conn_kwargs.get('kerberos'):
                 raise IdaDataBaseError(missingCredentialsMsg)
 
 
 
             try:
-                if port <= 0:
+                if not port or port <= 0:
                     port = 5480
-                self._con = nzpy.connect(user=user, password=password,host=host, port=port,
-                                        database=database, securityLevel=securityLevel,logLevel=logLevel)
+                conn_kwargs['user'] = user
+                conn_kwargs['password'] = password
+                conn_kwargs['port'] = port
+                conn_kwargs.setdefault('host', '')
+                conn_kwargs.setdefault('database', '')
+                conn_kwargs.setdefault('securityLevel', 0)
+                conn_kwargs.setdefault('logLevel', 0)
+                self._con = nzpy.connect(**conn_kwargs)
+            except IdaDataBaseError:
+                raise
             except Exception as e:
                 raise IdaDataBaseError(str(e))
-            self._connection_string ={'user':user,'password':password,'host':host,
-                'port':port, 'database':database, 'securityLevel':securityLevel,'logLevel':logLevel}
+            # reconnect() passes this same dict to nzpy.connect (#89).
+            self._connection_string = dict(conn_kwargs)
             self._database_system = 'netezza'
             self._con.autocommit = autocommit
 

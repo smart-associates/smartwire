@@ -350,17 +350,115 @@ discover_realm() {
 # blocker a five-minute email instead of a support call. HANDOFF_DIR is
 # overridable for tests via SMARTWIRE_HANDOFF_ROOT so this can be exercised
 # without writing to a real user's Desktop.
-HANDOFF_ROOT="${SMARTWIRE_HANDOFF_ROOT:-$HOME}"
-if [ -d "$HANDOFF_ROOT/Desktop" ]; then
+#
+# SECURITY (#84): package scriptlets run this script as root, and $HOME can
+# then be the home of an unprivileged user. That user could pre-plant
+# SmartWire-IT-Request, or a file in it, as a symlink and redirect a root
+# write. So:
+#   - $HOME is never trusted when the script runs as root. The target user is
+#     $SUDO_USER (root through sudo) or the effective user. The home
+#     directory comes from the account database (getent passwd, or dscl).
+#   - Each handoff write runs AS the target user (runuser or sudo -u). A
+#     planted symlink can then reach only files that this user can write.
+#   - The writer refuses a parent directory, a handoff directory or a target
+#     file that is a symlink or that the target user does not own. It writes
+#     a mktemp file in the handoff directory and renames it into place (mv).
+#   - When no privilege drop is possible, the script skips the handoff file
+#     with a warning. The krb5.conf result itself does not change.
+_handoff_home_of() {
+  # $1 = user name. Prints the home directory from the account database.
+  _h=""
+  if command -v getent >/dev/null 2>&1; then
+    _h=$(getent passwd "$1" 2>/dev/null | cut -d: -f6) || _h=""
+  fi
+  if [ -z "$_h" ] && command -v dscl >/dev/null 2>&1; then
+    _h=$(dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null \
+         | sed -n 's/^NFSHomeDirectory: *//p') || _h=""
+  fi
+  printf '%s' "$_h"
+}
+
+HANDOFF_USER=$(id -un)
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+  HANDOFF_USER="$SUDO_USER"
+fi
+# A root run without sudo (macOS postinstall, rpm/deb scriptlets): on macOS
+# the handoff goes to the user at the console, never to root.
+if [ "$HANDOFF_USER" = "root" ] && [ "$(uname -s)" = "Darwin" ]; then
+  console_user=$(stat -f %Su /dev/console 2>/dev/null || true)
+  case "$console_user" in
+    ""|root|loginwindow|_mbsetupuser) ;;
+    *) HANDOFF_USER="$console_user" ;;
+  esac
+fi
+if [ -n "${SMARTWIRE_HANDOFF_ROOT:-}" ]; then
+  HANDOFF_ROOT="$SMARTWIRE_HANDOFF_ROOT"
+else
+  HANDOFF_ROOT=$(_handoff_home_of "$HANDOFF_USER")
+  if [ -z "$HANDOFF_ROOT" ] && [ "$(id -u)" != "0" ]; then
+    # Not root: only our own account is at risk, so $HOME is acceptable.
+    HANDOFF_ROOT="${HOME:-}"
+  fi
+fi
+if [ -n "$HANDOFF_ROOT" ] && [ -d "$HANDOFF_ROOT/Desktop" ] && [ ! -L "$HANDOFF_ROOT/Desktop" ]; then
   HANDOFF_DIR="$HANDOFF_ROOT/Desktop/SmartWire-IT-Request"
 else
   HANDOFF_DIR="$HANDOFF_ROOT/SmartWire-IT-Request"
 fi
 
+# The writer runs as the target user. Arguments: the handoff directory and
+# the file name. Content: stdin.
+# shellcheck disable=SC2016
+_HANDOFF_WRITER='set -eu
+d=$1; n=$2
+p=$(dirname -- "$d")
+case "$n" in */*|""|.|..) echo "refusing file name $n" >&2; exit 1;; esac
+if [ -L "$p" ] || [ ! -d "$p" ] || [ ! -O "$p" ]; then
+  echo "refusing $p: a symlink, not a directory, or not owned by $(id -un)" >&2; exit 1
+fi
+if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+  mkdir -m 0755 -- "$d"
+fi
+if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then
+  echo "refusing $d: a symlink, not a directory, or not owned by $(id -un)" >&2; exit 1
+fi
+t=$(mktemp "$d/.$n.XXXXXX")
+if ! cat > "$t"; then rm -f -- "$t"; exit 1; fi
+chmod 0644 -- "$t"
+if [ -L "$d/$n" ] || [ -d "$d/$n" ] || { [ -e "$d/$n" ] && [ ! -O "$d/$n" ]; }; then
+  rm -f -- "$t"
+  echo "refusing $d/$n: a symlink, a directory, or not owned by $(id -un)" >&2; exit 1
+fi
+mv -f -- "$t" "$d/$n"'
+
+handoff_put() {
+  # $1 = file name in HANDOFF_DIR; content on stdin. On failure it writes a
+  # warning to stderr and returns non-zero.
+  if [ -z "$HANDOFF_ROOT" ]; then
+    echo "warning: no home directory found for $HANDOFF_USER; handoff file $1 not written." >&2
+    cat >/dev/null
+    return 1
+  fi
+  if [ "$(id -u)" = "0" ] && [ "$HANDOFF_USER" != "$(id -un)" ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$HANDOFF_USER" -- /bin/sh -c "$_HANDOFF_WRITER" sh "$HANDOFF_DIR" "$1" && return 0
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo -n -u "$HANDOFF_USER" /bin/sh -c "$_HANDOFF_WRITER" sh "$HANDOFF_DIR" "$1" && return 0
+    else
+      echo "warning: cannot drop privileges to $HANDOFF_USER (no runuser or sudo); handoff file $1 not written." >&2
+      cat >/dev/null
+      return 1
+    fi
+  else
+    /bin/sh -c "$_HANDOFF_WRITER" sh "$HANDOFF_DIR" "$1" && return 0
+  fi
+  echo "warning: handoff file $HANDOFF_DIR/$1 not written." >&2
+  return 1
+}
+
 write_handoff_request() {
   # $1 = human reason line for why we could not write the file ourselves.
   reason="$1"
-  mkdir -p "$HANDOFF_DIR"
   # CONTENT is only ever built in the fresh-write branch (it needs a
   # resolved realm to fill in default_realm), so it is UNSET when this is
   # called from the "no realm could be determined" branch -- `set -u` would
@@ -369,11 +467,11 @@ write_handoff_request() {
   # genuinely no content to preview yet until an admin supplies --realm.
   if [ -n "${CONTENT:-}" ]; then
     cp_or_note="$HANDOFF_DIR/krb5.conf"
-    printf '%s' "$CONTENT" > "$cp_or_note"
+    printf '%s' "$CONTENT" | handoff_put krb5.conf || cp_or_note="(not written; see the warning above)"
   else
     cp_or_note="(none yet -- no realm was determined; see the command below)"
   fi
-  cat > "$HANDOFF_DIR/README-FOR-IT-ADMIN.md" <<EOF
+  if handoff_put README-FOR-IT-ADMIN.md <<EOF
 # SmartWire driver -- Kerberos configuration request
 
 This machine's user tried to set up Kerberos single sign-on for the
@@ -451,13 +549,14 @@ real fix is code signing (tracked as a roadmap item on our side), not an
 AppLocker/WDAC exception rule -- an unsigned-binary exception is a broader
 hole than most security teams want to open for one vendor's tool.
 EOF
-  echo "Wrote an IT-admin request to: $HANDOFF_DIR"
-  echo "(Contains the exact file to install, the destination path, and why it's needed.)"
+  then
+    echo "Wrote an IT-admin request to: $HANDOFF_DIR"
+    echo "(Contains the exact file to install, the destination path, and why it's needed.)"
+  fi
 }
 
 write_success_record() {
-  mkdir -p "$HANDOFF_DIR"
-  cat > "$HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md" <<EOF
+  if handoff_put README-WHAT-WAS-CONFIGURED.md <<EOF
 # SmartWire driver -- what this installer configured
 
 - Wrote Kerberos client config to: $TARGET
@@ -473,7 +572,9 @@ sudo rm "$TARGET"
 
 Only do this if nothing else on the machine has started depending on it.
 EOF
-  echo "Recorded what was configured to: $HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md"
+  then
+    echo "Recorded what was configured to: $HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md"
+  fi
 }
 
 # Clean up the discovery-source log on any exit path.
@@ -626,8 +727,7 @@ if [ -f "$TARGET" ]; then
     WORST=$(printf '%s\n' "$FINDINGS" | print_findings_and_get_worst)
   fi
   if [ "$RESULT" = "merged" ] || [ -n "$CONFLICTS" ]; then
-    mkdir -p "$HANDOFF_DIR"
-    {
+    if {
       echo "# SmartWire driver -- Kerberos config merge record"
       echo ""
       echo "Target: $TARGET"
@@ -655,8 +755,9 @@ if [ -f "$TARGET" ]; then
           echo "  $detail"
         done
       fi
-    } > "$HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md"
-    echo "Recorded what was configured/found to: $HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md"
+    } | handoff_put README-WHAT-WAS-CONFIGURED.md; then
+      echo "Recorded what was configured/found to: $HANDOFF_DIR/README-WHAT-WAS-CONFIGURED.md"
+    fi
   fi
   exit "$WORST"
 fi

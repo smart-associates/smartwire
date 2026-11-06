@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.6: `wheels/smartwire_pyida-1.2+smart.6-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 1.2+smart.7: `wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
 | Python | 3.9 or later |
 
 ## Install
@@ -27,11 +27,11 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.16-py3-none-any.whl \
-            wheels/smartwire_pyida-1.2+smart.6-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.17-py3-none-any.whl \
+            wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl
 ```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.6-py3-none-any.whl[odbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.7-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
 
 ## Coming from IBM nzpyida
@@ -67,11 +67,13 @@ Executable functions (see below), and the upstream documentation prose in
 | `loc` writes a list of index values as SQL literals | Upstream wrote the Python repr of the list (`["O'Brien"]` became the identifier `"O'Brien"`), and its `replace("'", "\'")` changed nothing |
 | `reconnect()` keeps the `autocommit` setting of `__init__`; an ODBC reconnect also keeps the UTF-8 setup (`_connect_odbc`, one place for both) | Upstream reconnected at the driver's default. For smartwire that is autocommit on: after a reconnect of an `IdaDataBase(..., autocommit=False)`, an INSERT committed at once and `rollback()` undid nothing (live test, NPS 7.2 and 11.2) |
 | An ODBC error message is read from `e.args`, not `e.value` (`rename`, `_check_connection`) | A pyodbc error has no `.value` (the pypyodbc one had): the handler raised `AttributeError`, hid the real message, and so `reconnect()`, which catches `IdaDataBaseError`, never ran for ODBC |
+| The smartwire connection dict goes to `smartwire.connect` complete, on connect and on `reconnect()`: `ssl`, `local_data_dir`, `kerberos`, `timeout` and every other `connect` option. `ssl_verify` and `ssl_root_cert` are also accepted as top-level keys and go into the `ssl` dict. An unknown key raises `IdaDataBaseError` (#89) | Upstream copied 7 keys and ignored the others without an error, so a requested TLS check or file confinement was silently absent |
 | A wrong type for `dsn`, `uid` or `pwd` raises the intended `TypeError` | The message had `%,` in it, so it raised `ValueError: unsupported format character` |
 | `pyodbc` is the extra `odbc` (`pip install 'smartwire-pyida[odbc]'`); `pypyodbc` is no longer required | The smartwire path needs neither. `pyodbc` needs the unixODBC library at run time; `pypyodbc` was not imported anywhere. An ODBC connection without `pyodbc` says how to install it. Checked: a clean install has neither library and connects to NPS 7.2 and 11.2 |
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 1.2+smart.7: a dict DSN passes every `smartwire.connect` option (`ssl`, `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `kerberos` and the rest) to the driver and refuses an unknown key (#89) | Before, pyida dropped these options, so a caller who asked for TLS verification or file containment got neither |
 | 1.2+smart.6: one shared INZA value check (`utils.inza_value`, `inza_list_item`) covers `_call_stored_procedure`, `map_to_props`, `ModelManager` and `train_test_split` fraction/seed (#70) | Before, the analytics package could add a parameter through a comma in a model, user or privilege value |
 | 1.2+smart.5: a comma or double quote in a single-value NZA parameter, and a comma in a column name that `cov()`/`corr()` pass as `incolumn`, raise ValueError before any CALL (#60) | Before, such a value could add or override a parameter such as `outtable` |
 | 1.2+smart.4: a `%` in a column name works; list parameters of NZA calls are `A;B`, not the characters of a repr; in `ae/` the package name is validated, table and column names are quoted, the 64-column blocks are correct and the install code imports `os` (#13) | Before, `get_state()` failed on a `%` in a name and a list parameter reached the procedure as `[ ' A ' ,   ' B ' ]` |
@@ -138,3 +140,20 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## TLS and file confinement with the connection dict
+
+```python
+idadb = IdaDataBase({
+    "host": "nps.example.com", "database": "SALES", "user": "u", "password": "p",
+    "securityLevel": 3,
+    "ssl_verify": "full",              # none | ca | full
+    "ssl_root_cert": "/etc/pki/ca.pem",
+    "local_data_dir": "/srv/etl",      # confine server-named external-table files
+})
+```
+
+The keys are the parameters of `smartwire.connect`, plus `ssl_verify` and
+`ssl_root_cert`. A key that `smartwire.connect` does not accept raises
+`IdaDataBaseError` before the connection opens. Test (offline):
+`python3 -m pytest test/nzpy_dict_89_test.py`.

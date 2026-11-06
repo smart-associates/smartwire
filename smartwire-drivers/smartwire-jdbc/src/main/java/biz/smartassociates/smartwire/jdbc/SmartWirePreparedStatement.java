@@ -27,29 +27,78 @@ import java.sql.*;
  *   <li><b>NULL</b> emits the bare keyword {@code NULL}.</li>
  * </ul>
  *
- * <p>Placeholders inside string literals or comments in the SQL template are
- * intentionally left untouched (see {@link #render()}).
+ * <p>Placeholders inside string literals, double-quoted identifiers and
+ * {@code --} or block comments in the SQL template are intentionally left
+ * untouched; an unterminated literal, identifier or block comment fails the
+ * prepare with an {@link SQLException} (GH #80, see {@link #scanPlaceholders}).
  */
 final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private final String sql;
     private Object[] params;
 
-    SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) {
+    SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
     }
 
-    /** Count '?' placeholders that are NOT inside a string literal. */
-    private static int countPlaceholders(String s) {
-        int n = 0; boolean inStr = false;
-        for (int i = 0; i < s.length(); i++) {
+    /** Count '?' placeholders outside literals, identifiers and comments (GH #80). */
+    private static int countPlaceholders(String s) throws SQLException {
+        final int[] n = {0};
+        scanPlaceholders(s, i -> n[0]++);
+        return n[0];
+    }
+
+    /** Called with the index of each real '?' placeholder. */
+    interface PlaceholderSink { void at(int index) throws SQLException; }
+
+    /**
+     * The placeholder lexer (GH #80). It must agree with the server lexer
+     * about what is outside SQL text, or a bound value can become SQL. It
+     * skips {@code '...'} literals and {@code "..."} identifiers (a doubled
+     * quote is an escape), {@code --} comments to end of line and
+     * block comments. An unterminated literal, identifier or block comment
+     * throws, because a guess there is unsafe.
+     */
+    static void scanPlaceholders(String s, PlaceholderSink sink) throws SQLException {
+        int n = s.length();
+        int i = 0;
+        while (i < n) {
             char ch = s.charAt(i);
-            if (ch == '\'') inStr = !inStr;
-            else if (ch == '?' && !inStr) n++;
+            if (ch == '\'' || ch == '"') {
+                i++;
+                while (true) {
+                    if (i >= n) throw new SQLException(ch == '\''
+                            ? "unterminated string literal in SQL text"
+                            : "unterminated quoted identifier in SQL text", "42601");
+                    if (s.charAt(i) == ch) {
+                        i++;
+                        if (i < n && s.charAt(i) == ch) { i++; continue; }
+                        break;
+                    }
+                    i++;
+                }
+            } else if (ch == '-' && i + 1 < n && s.charAt(i + 1) == '-') {
+                while (i < n && s.charAt(i) != '\n') i++;
+            } else if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                int depth = 0;
+                while (true) {
+                    if (i >= n) throw new SQLException("unterminated block comment in SQL text", "42601");
+                    if (s.charAt(i) == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                        if (depth > 0) throw new SQLException("nested block comment in SQL text (refused: the server's nesting rule is not assumed)", "42601");
+                        depth++; i += 2;
+                    }
+                    else if (s.charAt(i) == '*' && i + 1 < n && s.charAt(i + 1) == '/') {
+                        depth--; i += 2;
+                        if (depth == 0) break;
+                    } else i++;
+                }
+            } else {
+                if (ch == '?') sink.at(i);
+                i++;
+            }
         }
-        return n;
     }
 
     // ---- parameter setters -------------------------------------------------
@@ -116,21 +165,17 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         return s.replace("'", "''");
     }
 
-    /** Substitute bound parameters for '?' placeholders outside string literals. */
+    /** Substitute bound parameters for real '?' placeholders (see {@link #scanPlaceholders}). */
     String render() throws SQLException {
         StringBuilder out = new StringBuilder(sql.length() + 32);
-        boolean inStr = false; int p = 0;
-        for (int i = 0; i < sql.length(); i++) {
-            char ch = sql.charAt(i);
-            if (ch == '\'') inStr = !inStr;
-            if (ch == '?' && !inStr) {
-                if (p >= params.length) throw new SQLException("Too few parameters bound");
-                out.append(literal(params[p++]));
-            } else {
-                out.append(ch);
-            }
-        }
-        if (p != params.length) throw new SQLException("Parameter " + (p + 1) + " was never set");
+        final int[] st = {0, 0};   // [0] = next parameter, [1] = start of pending verbatim text
+        scanPlaceholders(sql, i -> {
+            if (st[0] >= params.length) throw new SQLException("Too few parameters bound");
+            out.append(sql, st[1], i).append(literal(params[st[0]++]));
+            st[1] = i + 1;
+        });
+        out.append(sql, st[1], sql.length());
+        if (st[0] != params.length) throw new SQLException("Parameter " + (st[0] + 1) + " was never set");
         return out.toString();
     }
 

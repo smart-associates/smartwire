@@ -133,4 +133,24 @@ local({
             rawToChar(r$got[13:22]) == "dummy-data", all(r$got[23:26] == .pack_i32(3L)))
   cat("ok control block_size 4096 sends data\n")
 })
+# ---- Regression test #80: placeholder scanner -------------------------------
+local({
+  pay <- "' OR 1=1 --"; safe <- "''' OR 1=1 --'"
+  chop <- function(q) substr(q, 1L, nchar(q) - 1L)
+  for (q in c("SELECT * FROM t -- don't\nWHERE status <> 'pending?' AND owner = ?",
+              "SELECT /* it's */ * FROM t WHERE a = '?' AND b = ?",
+              "SELECT * FROM t WHERE \"o'brien\" = 1 AND c = '?' AND d = ?"))
+    stopifnot(.sw_render_params(q, list(pay)) == paste0(chop(q), safe))
+  stopifnot(.sw_render_params("SELECT 1 -- what?\nWHERE a = ?", list(7)) ==
+              "SELECT 1 -- what?\nWHERE a =  7")
+  q <- "SELECT 'it''s ?', \"a\"\"?\", /**/ 'x' FROM t WHERE a = ?"
+  stopifnot(.sw_render_params(q, list(7)) == paste0(chop(q), " 7"))
+  stopifnot(.sw_render_params("SELECT a - ? FROM t WHERE b = ?", list(1, "x")) ==
+              "SELECT a -  1 FROM t WHERE b = 'x'")
+  stopifnot(.sw_render_params("SELECT 1", list()) == "SELECT 1")
+  for (bad in c("SELECT 'abc WHERE a = ?", "SELECT \"abc WHERE a = ?",
+                "SELECT /* abc WHERE a = ?", "SELECT /* /* */ ? */ WHERE a = ?", "SELECT /*/"))
+    stopifnot(inherits(try(.sw_render_params(bad, list(1)), silent = TRUE), "try-error"))
+  cat("ok placeholder scanner #80\n")
+})
 cat("[OK] unit tests\n")

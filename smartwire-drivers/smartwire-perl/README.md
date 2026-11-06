@@ -21,6 +21,17 @@ while (my @row = $sth->fetchrow_array) { print "@row\n" }
 my $n = $dbh->do('UPDATE customers SET active = false WHERE id = 42');
 ```
 
+The DSN also accepts `ssl_verify` (`none` default, `ca`, `full`),
+`ssl_root_cert` and `local_data_dir`. These keys and `security_level` can
+also come from the connect attributes with the `sw_` prefix. An unknown DSN
+key fails the connect.
+
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
+    . 'security_level=3;ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem',
+    'admin', 'secret', { RaiseError => 1, sw_local_data_dir => '/srv/nzdata' });
+```
+
 ## Direct client
 
 ```perl

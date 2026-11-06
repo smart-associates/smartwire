@@ -1,0 +1,8 @@
+{
+  "_note": "SHA-256 of Mac-native build outputs inside the .pkg files of build 79. Source: the .pkg SHA-256 printed on the Mac build host equal the committed .pkg files (packaging/proof/transcripts/installers-build-79.log). Update with every .pkg rebuild.",
+  "darwin": {
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "888641969ba326ab40b91e8343b2b143d54ba6b1ee132c95cd74104376ddb812",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "39db1f22eceb630ff15fd838ad4c2a2e4b596a9da39b5f395851b8573d1ab09a",
+    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "ce8bf7ccfc42957bb1c6b7a2c7222f0eb53eab6d6b7da2cc4351ccec753bb3be"
+  }
+}

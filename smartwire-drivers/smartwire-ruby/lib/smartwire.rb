@@ -46,6 +46,48 @@ module SmartWire
     end
   end
 
+  # Indexes of each '?' outside '...' literals, "..." identifiers (both
+  # with doubled-quote escapes), -- comments and /* */ comments (#80). An
+  # unterminated literal, identifier or block comment, or a nested /*,
+  # raises Error.
+  def self.placeholder_positions(sql)
+    pos = []
+    i = 0
+    n = sql.length
+    while i < n
+      c = sql[i]
+      if c == "'" || c == '"'
+        j = i + 1
+        loop do
+          k = sql.index(c, j)
+          if k.nil?
+            kind = c == "'" ? 'string literal' : 'quoted identifier'
+            raise Error, "unterminated #{kind} at offset #{i}"
+          end
+          if k + 1 < n && sql[k + 1] == c
+            j = k + 2
+            next
+          end
+          i = k + 1
+          break
+        end
+      elsif c == '-' && sql[i + 1] == '-'
+        k = sql.index("\n", i)
+        i = k.nil? ? n : k + 1
+      elsif c == '/' && sql[i + 1] == '*'
+        k = sql.index('*/', i + 2)
+        raise Error, "unterminated /* comment at offset #{i}" if k.nil?
+        inner = sql.index('/*', i + 2)
+        raise Error, "nested /* comment at offset #{i}" if inner && inner < k
+        i = k + 2
+      else
+        pos << i if c == '?'
+        i += 1
+      end
+    end
+    pos
+  end
+
   class Client
     # ---- HSV2 handshake opcodes / auth codes / the master key --------------
     HSV2_CLIENT_BEGIN  = 1
@@ -260,23 +302,26 @@ module SmartWire
     # (NPS's simple-query channel has no server-side binds). Strings are
     # single-quoted with every quote doubled — on NPS a backslash is a
     # literal character, so quote-doubling is the complete defence.
-    # Placeholders inside string literals in the template are untouched.
+    # Placeholders inside string literals, quoted identifiers and comments
+    # in the template are untouched (#80).
     def query_params(sql, params)
+      query(render_params(sql, params))
+    end
+
+    # Render '?' placeholders as literals (#80). Public for tests.
+    def render_params(sql, params)
       out = +''
-      in_str = false
+      prev = 0
       p = 0
-      sql.each_char do |ch|
-        in_str = !in_str if ch == "'"
-        if ch == '?' && !in_str
-          raise Error, "parameter #{p + 1} not supplied" if p >= params.size
-          out << literal(params[p])
-          p += 1
-        else
-          out << ch
-        end
+      SmartWire.placeholder_positions(sql).each do |i|
+        raise Error, "parameter #{p + 1} not supplied" if p >= params.size
+        out << sql[prev...i] << literal(params[p])
+        p += 1
+        prev = i + 1
       end
+      out << sql[prev..]
       raise Error, "#{params.size} parameters supplied but #{p} placeholders" if p != params.size
-      query(out)
+      out
     end
 
     def close

@@ -403,7 +403,7 @@ defmodule SmartWire do
         warn_unverified_tls_once()
         base ++ [verify: :verify_none]
       else
-        base ++ verify_opts(mode, root)
+        base ++ verify_opts(mode, root, conn.host)
       end
 
     case :ssl.connect(tcp, opts, 10_000) do
@@ -441,13 +441,14 @@ defmodule SmartWire do
   # Accepting it ONLY when the presented certificate is byte-identical to the one
   # pinned is a stronger statement than chain validation, and is exactly what
   # "pin this certificate" means.
-  defp verify_opts(mode, nil) do
+  @doc false
+  def verify_opts(mode, nil, _host) do
     # No pinned certificate: ordinary chain validation against the system store.
     [verify: :verify_peer, depth: 10, cacerts: :public_key.cacerts_get()] ++
       hostname_check(mode)
   end
 
-  defp verify_opts(mode, root) do
+  def verify_opts(mode, root, host) do
     # ssl_root_cert accepts a single path OR a list of paths, so several
     # appliances can be trusted by one connection profile without maintaining a
     # concatenated bundle by hand. Every certificate found across the files
@@ -479,7 +480,15 @@ defmodule SmartWire do
          cert, {:bad_cert, reason}, state
          when reason in [:selfsigned_peer, :selfsigned_peer_cert, :unknown_ca] ->
            if :public_key.pkix_encode(:OTPCertificate, cert, :otp) in state.pins do
-             {:valid, state}
+             # #85: accepting here ends OTP path validation, so the
+             # customize_hostname_check of "full" never runs. Under "full"
+             # the pinned certificate must also name the host; under "ca"
+             # the pin alone binds, as documented.
+             if state.mode != "full" or pinned_host_ok?(cert, state.host) do
+               {:valid, state}
+             else
+               {:fail, {:bad_cert, :hostname_check_failed}}
+             end
            else
              {:fail, {:bad_cert, :pinned_certificate_mismatch}}
            end
@@ -496,10 +505,27 @@ defmodule SmartWire do
 
          _cert, :valid_peer, state ->
            {:valid, state}
-       end, %{pins: pins}}
+       end, %{pins: pins, mode: mode, host: host}}
 
     [verify: :verify_peer, depth: 10, cacerts: pins, verify_fun: verify_fun] ++
       hostname_check(mode)
+  end
+
+  # #85: the name check for a pinned certificate under "full", the same
+  # rule as the https match_fun that hostname_check("full") configures. An
+  # IP host is checked against the iPAddress subjectAltName entries.
+  defp pinned_host_ok?(cert, host) do
+    chost = String.to_charlist(host)
+
+    ref =
+      case :inet.parse_address(chost) do
+        {:ok, ip} -> [ip: ip]
+        {:error, _} -> [dns_id: chost]
+      end
+
+    :public_key.pkix_verify_hostname(cert, ref,
+      match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+    )
   end
 
   # Hostname checking is "full" only: a stock appliance certificate has no
@@ -676,23 +702,70 @@ defmodule SmartWire do
 
   # ---- parameter interpolation (the security boundary) -----------------------
 
-  defp interpolate(sql, params) do
-    {out, left, in_str} =
-      for <<ch::utf8 <- sql>>, reduce: {[], params, false} do
-        {acc, ps, in_str} ->
-          in_str = if ch == ?', do: !in_str, else: in_str
-          if ch == ?? and not in_str do
-            case ps do
-              [p | rest] -> {[literal(p) | acc], rest, in_str}
-              [] -> raise Error, message: "more placeholders than parameters"
-            end
-          else
-            {[<<ch::utf8>> | acc], ps, in_str}
-          end
-      end
-    _ = in_str
+  # The scanner (#80) skips -- comments, /* */ comments, "..." identifiers
+  # and '...' literals (both with doubled-quote escapes), the same lexical
+  # states as the server. A '?' or an apostrophe inside any of them cannot
+  # move a bound value out of its literal. An unterminated literal,
+  # identifier or block comment, or a nested /*, raises: never a guess.
+  @doc false
+  def interpolate(sql, params) do
+    {out, left} = scan(sql, [], params)
     if left != [], do: raise(Error, message: "#{length(left)} parameters left unbound")
     out |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp scan(<<>>, acc, ps), do: {acc, ps}
+
+  defp scan(<<q, rest::binary>>, acc, ps) when q in [?', ?"] do
+    {body, rest} = quoted(rest, q)
+    scan(rest, [body, <<q>> | acc], ps)
+  end
+
+  defp scan(<<"--", rest::binary>>, acc, ps) do
+    case :binary.split(rest, "\n") do
+      [c, r] -> scan(r, ["--" <> c <> "\n" | acc], ps)
+      [c] -> {["--" <> c | acc], ps}
+    end
+  end
+
+  defp scan(<<"/*", rest::binary>>, acc, ps) do
+    case :binary.split(rest, "*/") do
+      [c, r] ->
+        if :binary.match(c, "/*") != :nomatch,
+          do: raise(Error, message: "nested /* comment in statement")
+
+        scan(r, ["/*" <> c <> "*/" | acc], ps)
+
+      [_] ->
+        raise Error, message: "unterminated /* comment in statement"
+    end
+  end
+
+  defp scan(<<"?", rest::binary>>, acc, [p | ps]), do: scan(rest, [literal(p) | acc], ps)
+
+  defp scan(<<"?", _::binary>>, _acc, []),
+    do: raise(Error, message: "more placeholders than parameters")
+
+  defp scan(<<c, rest::binary>>, acc, ps), do: scan(rest, [<<c>> | acc], ps)
+
+  # The text after an opening quote, up to and including the closing quote
+  # (a doubled quote is an escape), and the rest of the statement.
+  defp quoted(bin, q) do
+    case :binary.match(bin, <<q>>) do
+      :nomatch ->
+        kind = if q == ?', do: "string literal", else: "quoted identifier"
+        raise Error, message: "unterminated #{kind} in statement"
+
+      {i, 1} ->
+        case bin do
+          <<head::binary-size(i), ^q, ^q, rest::binary>> ->
+            {more, rest} = quoted(rest, q)
+            {[head, <<q, q>> | more], rest}
+
+          <<head::binary-size(i), ^q, rest::binary>> ->
+            {[head, <<q>>], rest}
+        end
+    end
   end
 
   @doc false

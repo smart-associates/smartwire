@@ -24,7 +24,7 @@ use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
 
-our $VERSION = '0.2.3';
+our $VERSION = '0.2.4';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -453,23 +453,66 @@ sub do {
 # simple-query channel has no server-side binds). Strings are single-quoted
 # with every quote doubled — on NPS a backslash is a literal character, so
 # quote-doubling is the complete defence. Placeholders inside string
-# literals in the SQL template are left untouched.
+# literals, quoted identifiers and comments are left untouched (#80).
 sub query_params {
     my ($self, $sql, @params) = @_;
-    my $out    = '';
-    my $in_str = 0;
-    my $p      = 0;
-    for my $ch (split //, $sql) {
-        $in_str = !$in_str if $ch eq "'";
-        if ($ch eq '?' && !$in_str) {
-            Carp::croak('parameter ' . ($p + 1) . ' not supplied') if $p >= @params;
-            $out .= _literal($params[$p++]);
+    return $self->query(render_params($sql, @params));
+}
+
+# Indexes of each '?' outside '...' literals, "..." identifiers (both with
+# doubled-quote escapes), -- comments and /* */ comments (#80). An
+# unterminated literal, identifier or block comment, or a nested /*, croaks.
+sub _placeholder_positions {
+    my ($sql) = @_;
+    my @pos;
+    my ($i, $n) = (0, length $sql);
+    while ($i < $n) {
+        my $c = substr($sql, $i, 1);
+        if ($c eq "'" || $c eq '"') {
+            my $j = $i + 1;
+            while (1) {
+                my $k = index($sql, $c, $j);
+                if ($k < 0) {
+                    my $kind = $c eq "'" ? 'string literal' : 'quoted identifier';
+                    Carp::croak("unterminated $kind at offset $i");
+                }
+                if ($k + 1 < $n && substr($sql, $k + 1, 1) eq $c) { $j = $k + 2; next }
+                $i = $k + 1;
+                last;
+            }
         }
-        else { $out .= $ch }
+        elsif (substr($sql, $i, 2) eq '--') {
+            my $k = index($sql, "\n", $i);
+            $i = $k < 0 ? $n : $k + 1;
+        }
+        elsif (substr($sql, $i, 2) eq '/*') {
+            my $k = index($sql, '*/', $i + 2);
+            Carp::croak("unterminated /* comment at offset $i") if $k < 0;
+            my $inner = index($sql, '/*', $i + 2);
+            Carp::croak("nested /* comment at offset $i") if $inner >= 0 && $inner < $k;
+            $i = $k + 2;
+        }
+        else {
+            push @pos, $i if $c eq '?';
+            $i++;
+        }
     }
+    return @pos;
+}
+
+# Render '?' placeholders as literals (#80). A plain function, for tests.
+sub render_params {
+    my ($sql, @params) = @_;
+    my ($out, $prev, $p) = ('', 0, 0);
+    for my $i (_placeholder_positions($sql)) {
+        Carp::croak('parameter ' . ($p + 1) . ' not supplied') if $p >= @params;
+        $out .= substr($sql, $prev, $i - $prev) . _literal($params[$p++]);
+        $prev = $i + 1;
+    }
+    $out .= substr($sql, $prev);
     Carp::croak(scalar(@params) . " parameters supplied but $p placeholders")
         if $p != @params;
-    return $self->query($out);
+    return $out;
 }
 
 sub _literal {

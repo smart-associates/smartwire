@@ -471,6 +471,49 @@ FC_TEXT = 0
 FC_BINARY = 1
 
 
+def _placeholder_positions(query):
+    """Return the indexes of each '?' placeholder outside SQL literals,
+    quoted identifiers and comments (#80). An unterminated literal,
+    identifier or block comment raises ProgrammingError."""
+    positions = []
+    i = 0
+    n = len(query)
+    while i < n:
+        c = query[i]
+        if c == "'" or c == '"':
+            j = i + 1
+            while True:
+                k = query.find(c, j)
+                if k < 0:
+                    raise ProgrammingError(
+                        "unterminated %s at offset %d in statement"
+                        % ("string literal" if c == "'" else
+                           "quoted identifier", i))
+                if k + 1 < n and query[k + 1] == c:
+                    j = k + 2
+                    continue
+                i = k + 1
+                break
+        elif c == '-' and query.startswith('--', i):
+            k = query.find('\n', i)
+            i = n if k < 0 else k + 1
+        elif c == '/' and query.startswith('/*', i):
+            k = query.find('*/', i + 2)
+            if k < 0:
+                raise ProgrammingError(
+                    "unterminated /* comment at offset %d in statement" % i)
+            if query.find('/*', i + 2, k) >= 0:
+                # Nesting rules differ between lexers; refuse, never guess.
+                raise ProgrammingError(
+                    "nested /* comment at offset %d in statement" % i)
+            i = k + 2
+        else:
+            if c == '?':
+                positions.append(i)
+            i += 1
+    return positions
+
+
 def convert_paramstyle(style, query):
     # I don't see any way to avoid scanning the query string char by char,
     # so we might as well take that careful approach and create a
@@ -1226,6 +1269,7 @@ CONN_CANCELLED = 4
 
 EXTAB_SOCK_DATA = 1  # block of records
 EXTAB_SOCK_ERROR = 2  # error message
+_MAX_EXT_BLOCK = 16 << 20  # #83: load block size 1..16 MiB, as async #71
 EXTAB_SOCK_DONE = 3  # normal wrap-up
 EXTAB_SOCK_FLUSH = 4  # Flush the current buffer/data
 
@@ -2077,21 +2121,23 @@ class Connection():
         # quotes — corrupt SQL and a second-order injection vector — and
         # (b) a '?' inside a string literal of the SQL itself was treated as
         # a placeholder. Both proven with live probes in the review.
+        # The scanner (#80) skips -- comments, /* */ comments, "..."
+        # identifiers and '...' literals (with '' and "" escapes), the same
+        # lexical states as the server, so a '?' or an apostrophe inside
+        # any of them cannot shift a bound value out of its literal.
         out = []
-        in_str = False
         bound = 0
-        for ch in query:
-            if ch == "'":
-                in_str = not in_str
-            if ch == '?' and not in_str:
-                if bound >= len(args):
-                    raise ProgrammingError(
-                        "statement has more ? placeholders than the %d "
-                        "parameters supplied" % len(args))
-                out.append(render(args[bound]))
-                bound += 1
-            else:
-                out.append(ch)
+        prev = 0
+        for pos in _placeholder_positions(query):
+            out.append(query[prev:pos])
+            if bound >= len(args):
+                raise ProgrammingError(
+                    "statement has more ? placeholders than the %d "
+                    "parameters supplied" % len(args))
+            out.append(render(args[bound]))
+            bound += 1
+            prev = pos + 1
+        out.append(query[prev:])
         if bound == 0:
             return query
         if bound != len(args):
@@ -2907,6 +2953,14 @@ class Connection():
                     "local_data_dir (#37 containment check)"
                     % (filename, real))
                 load_from = None
+        if load_from is not None and not 1 <= blockSize <= _MAX_EXT_BLOCK:
+            # #83: 0 ends the load empty, a negative value reads the whole
+            # file into desynchronised frames, a huge value asks for a huge
+            # buffer. Refuse with ERROR, as smartwire_async does (#71).
+            self._ext_refuse(
+                "external-table load refused: server block size %d is "
+                "outside 1..%d" % (blockSize, _MAX_EXT_BLOCK))
+            load_from = None
         preopened = None
         if load_from is not None and self._local_data_dir:
             # (#51) Open the final component without following a link and

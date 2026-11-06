@@ -26,6 +26,7 @@ public class SmartWirePreparedStatementLiteralTest {
         testRejectsEmbeddedNul();
         testOrdinaryEscapingUnaffected();
         testNegativeNumberCannotFormComment();
+        testLexerSkipsCommentsAndIdentifiers();
         System.out.println("[OK] SmartWirePreparedStatementLiteralTest: " + checks + " checks passed");
     }
 
@@ -65,5 +66,36 @@ public class SmartWirePreparedStatementLiteralTest {
                         .equals("'o''brien; DROP TABLE x--'"),
                 "ordinary quote-doubling must still work");
         check(SmartWirePreparedStatement.literal(null).equals("NULL"), "null must render as NULL");
+    }
+
+    private static String r(String sql, Object... vals) throws SQLException {
+        SmartWirePreparedStatement ps = new SmartWirePreparedStatement(null, null, sql);
+        for (int i = 0; i < vals.length; i++) ps.setObject(i + 1, vals[i]);
+        return ps.render();
+    }
+
+    /** (#80) Comments, quoted identifiers and '' escapes must not shift placeholder state. */
+    private static void testLexerSkipsCommentsAndIdentifiers() throws SQLException {
+        String inj = "' OR 1=1 --";
+        String a = r("SELECT * FROM t WHERE s <> 'p' -- don't\nAND o = ?", inj);
+        check(a.equals("SELECT * FROM t WHERE s <> 'p' -- don't\nAND o = ''' OR 1=1 --'"), "comment apostrophe: " + a);
+        String b = r("SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ?", inj);
+        check(b.equals("SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ''' OR 1=1 --'"), "quoted identifier: " + b);
+        String c = r("SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", "x");
+        check(c.equals("SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n"), "literal and comments: " + c);
+        String d = r("SELECT \"a\"\"?\", /* ? */ ?", "x");
+        check(d.equals("SELECT \"a\"\"?\", /* ? */ 'x'"), "identifier escape and block comment: " + d);
+        String e = r("INSERT INTO t VALUES (?, ?)", "a", null);
+        check(e.equals("INSERT INTO t VALUES ('a', NULL)"), "ordinary SQL: " + e);
+        check(new SmartWirePreparedStatement(null, null, "SELECT 1 -- ?").getParameterMetaData()
+                .getParameterCount() == 0, "'?' in a comment is not counted");
+        for (String bad : new String[] {"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* n */ ?", "SELECT /* /* ? */ ? */ ?"}) {
+            try {
+                new SmartWirePreparedStatement(null, null, bad);
+                check(false, "unterminated construct must fail: " + bad);
+            } catch (SQLException ex) {
+                check(ex.getMessage().startsWith("unterminated") || ex.getMessage().startsWith("nested"), "refusal message: " + ex.getMessage());
+            }
+        }
     }
 }

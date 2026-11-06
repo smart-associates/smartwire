@@ -682,10 +682,36 @@ public final class WireConnection {
         return p;
     }
 
+    /** #81: payload length of the varying field at p. The uint16 word counts
+     *  itself, so it must be >= 2 and the payload must end inside the record. */
+    private IOException badVar(String why) { return malformed("dbos tuple varying field "+why); }
+    private int varLen(byte[] rec, int p) throws IOException {
+        if(p<0 || p+2>rec.length) throw badVar("past record end");
+        int w=leU16(rec,p);
+        if(w<2 || p+w>rec.length) throw badVar("length "+w+" at offset "+p+" outside a "+rec.length+"-byte record");
+        return w-2;
+    }
+
     /** Decode one 'Y' message body (already in rbuf) into a row of Strings. */
     private String[] decodeDbosTuple(int cols) throws IOException {
         if(dbos==null) throw new IOException("dbos tuple ('Y') before descriptor ('X')");
-        int recLen=(int)gI32();
+        // #81: every length below comes from the server. Bound it by the bytes
+        // the body actually holds BEFORE the allocation, and turn any other
+        // out-of-record index into a protocol error that closes the socket,
+        // never an unchecked exception that escapes the JDBC API.
+        try {
+            return decodeDbosTuple0(cols);
+        } catch (IndexOutOfBoundsException | NegativeArraySizeException e) {
+            throw malformed("dbos tuple field outside the record ("+e.getClass().getSimpleName()+")");
+        }
+    }
+
+    private String[] decodeDbosTuple0(int cols) throws IOException {
+        if(rbuf.length-rpos<4) throw malformed("dbos tuple shorter than its length word");
+        long recLen0=gI32();
+        if(recLen0>rbuf.length-rpos)
+            throw malformed("dbos tuple length "+recLen0+" exceeds the "+(rbuf.length-rpos)+" bytes in the message");
+        int recLen=(int)recLen0;
         byte[] rec=new byte[recLen];
         System.arraycopy(rbuf,rpos,rec,0,recLen);
         DbosDesc d=dbos;
@@ -711,7 +737,7 @@ public final class WireConnection {
                 break;
             }
             case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // LATIN9, uint16 length incl. itself
-                int n=leU16(rec,p)-2;
+                int n=varLen(rec,p);
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.decode(v);
                 if(d.type[i]==NZ_VARFIXEDCHAR){       // CHAR stored varying: pad to declared width
@@ -721,7 +747,7 @@ public final class WireConnection {
                 break;
             }
             case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
-                int n=leU16(rec,p)-2;                 // UTF-8 on the wire
+                int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.utf8(v);
                 if(d.type[i]==NZ_NCHAR){              // NCHAR pads to declared width in CHARS
@@ -731,7 +757,7 @@ public final class WireConnection {
                 break;
             }
             case NZ_BINARY: case NZ_VARBINARY: case NZ_GEOMETRY: {
-                int n=leU16(rec,p)-2;                 // raw bytes; ISO-8859-1 preserves them 1:1
+                int n=varLen(rec,p);                  // raw bytes; ISO-8859-1 preserves them 1:1
                 row[i]=new String(rec,p+2,n,StandardCharsets.ISO_8859_1);
                 break;
             }
@@ -863,12 +889,19 @@ public final class WireConnection {
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
                 int n=res.cols(); int bmBytes=(n+7)/8;
+                // #81: bitmap and every inclLen are bounded by the body bytes
+                // before any allocation; otherwise close and fail.
+                if(bmBytes>rbuf.length) throw malformed("'D' row null bitmap of "+bmBytes+" bytes in a "+rbuf.length+"-byte body");
                 byte[] bm=new byte[bmBytes]; System.arraycopy(rbuf,rpos,bm,0,bmBytes); rpos+=bmBytes;
                 String[] row=new String[n];
                 for(int i=0;i<n;i++){
                     boolean present=((bm[i/8]>>(7-(i%8)))&1)!=0;
                     if(!present){ row[i]=null; continue; }
-                    int inclLen=(int)gI32(); int vlen=inclLen-4; // length includes its own 4 bytes
+                    if(rbuf.length-rpos<4) throw malformed("'D' row value "+i+" has no length word");
+                    long inclLen=gI32(); // length includes its own 4 bytes
+                    if(inclLen<4 || inclLen-4>rbuf.length-rpos)
+                        throw malformed("'D' row value length "+inclLen+" with "+(rbuf.length-rpos)+" bytes left in the body");
+                    int vlen=(int)(inclLen-4);
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
                     row[i]= decodeText(res.oids[i], v);
                 }

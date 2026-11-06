@@ -1005,25 +1005,10 @@ impl Connection {
 
     /// Run a query with `?` placeholders bound by injection-safe client-side
     /// interpolation (NPS's simple-query channel has no server-side binds).
-    /// Placeholders inside string literals are left untouched.
+    /// Placeholders inside string literals, double-quoted identifiers and
+    /// `--` or block comments are left untouched (GH #80).
     pub fn query_params(&mut self, sql: &str, params: &[Value]) -> Result<Option<Rows>> {
-        let mut out = String::with_capacity(sql.len() + 32);
-        let mut in_str = false;
-        let mut p = 0usize;
-        for ch in sql.chars() {
-            if ch == '\'' { in_str = !in_str; }
-            if ch == '?' && !in_str {
-                let v = params.get(p)
-                    .ok_or_else(|| Error(format!("parameter {} not supplied", p + 1)))?;
-                out.push_str(&v.literal()?);
-                p += 1;
-            } else {
-                out.push(ch);
-            }
-        }
-        if p != params.len() {
-            return Err(Error(format!("{} parameters supplied but {} placeholders", params.len(), p)));
-        }
+        let out = render_params(sql, params)?;
         self.query(&out)
     }
 
@@ -1499,9 +1484,99 @@ fn j2date(jd: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// GH #80: render `?` placeholders with a lexer that agrees with the
+/// server about what is outside SQL text. It skips `--` line comments,
+/// block comments (nesting refused), `"..."` identifiers (`""` escape) and `'...'`
+/// literals (`''` escape). An unterminated literal, identifier or block
+/// comment is an error, because a guess there lets a bound value become SQL.
+fn render_params(sql: &str, params: &[Value]) -> Result<String> {
+    let b = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut p = 0usize;
+    let mut i = 0usize;
+    let mut seg = 0usize; // start of the pending verbatim segment
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                loop {
+                    if i >= b.len() {
+                        return Err(Error(format!("unterminated {} in SQL text",
+                            if q == b'\'' { "string literal" } else { "quoted identifier" })));
+                    }
+                    if b[i] == q {
+                        i += 1;
+                        if i < b.len() && b[i] == q { i += 1; continue; }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut depth = 0usize;
+                loop {
+                    if i >= b.len() {
+                        return Err(Error("unterminated block comment in SQL text".into()));
+                    }
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        if depth > 0 { return Err(Error("nested block comment in SQL text (refused: the server's nesting rule is not assumed)".into())); }
+                        depth += 1; i += 2; }
+                    else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1; i += 2;
+                        if depth == 0 { break; }
+                    } else { i += 1; }
+                }
+            }
+            b'?' => {
+                out.push_str(&sql[seg..i]);
+                let v = params.get(p)
+                    .ok_or_else(|| Error(format!("parameter {} not supplied", p + 1)))?;
+                out.push_str(&v.literal()?);
+                p += 1;
+                i += 1;
+                seg = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&sql[seg..]);
+    if p != params.len() {
+        return Err(Error(format!("{} parameters supplied but {} placeholders", params.len(), p)));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GH #80 regression: comment apostrophes, quoted identifiers and
+    /// '?' inside literals or comments must not shift placeholder state.
+    #[test]
+    fn render_params_lexer() {
+        let inj = [Value::Text("' OR 1=1 --".into())];
+        assert_eq!(render_params("SELECT * FROM t WHERE s <> 'p' -- don't\nAND o = ?", &inj).unwrap(),
+                   "SELECT * FROM t WHERE s <> 'p' -- don't\nAND o = ''' OR 1=1 --'");
+        assert_eq!(render_params("SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ?", &inj).unwrap(),
+                   "SELECT 1 FROM t WHERE \"o'brien\" = 1 AND d = ''' OR 1=1 --'");
+        let one = [Value::Text("x".into())];
+        assert_eq!(render_params("SELECT 'it''s ?', ? /* ? 'q */ -- ?\n", &one).unwrap(),
+                   "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n");
+        assert_eq!(render_params("SELECT \"a\"\"?\", ?", &one).unwrap(), "SELECT \"a\"\"?\", 'x'");
+        assert_eq!(render_params("SELECT /* ? */ ?", &one).unwrap(), "SELECT /* ? */ 'x'");
+        assert!(render_params("SELECT /* /* ? */ ? */ ?", &one).is_err());
+        assert_eq!(render_params("SELECT ? -- end ?", &one).unwrap(), "SELECT 'x' -- end ?");
+        assert_eq!(render_params("INSERT INTO t VALUES (?, ?)", &[Value::Text("a".into()), Value::Null]).unwrap(),
+                   "INSERT INTO t VALUES ('a', NULL)");
+        for bad in ["SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* x */ ?"] {
+            assert!(render_params(bad, &[]).is_err(), "must refuse: {bad}");
+        }
+        assert!(render_params("SELECT 1 -- ?", &one).is_err());
+        assert!(render_params("SELECT ?, ?", &one).is_err());
+    }
     #[test]
     fn julian_roundtrip() {
         let jd = date2j(2026, 7, 22);

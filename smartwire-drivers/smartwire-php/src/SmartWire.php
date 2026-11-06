@@ -98,18 +98,28 @@ final class SmartWire
      *        this directory. null (default) = unrestricted, as before. This
      *        is defence in depth against a compromised or spoofed appliance,
      *        which TLS without verification cannot exclude.
+     * @param string|null $sslVerify TLS certificate verification (#88):
+     *        null or 'none' (default) = encrypt without verification; 'ca' =
+     *        verify the chain against $sslRootCert or the system trust store;
+     *        'full' = 'ca' plus the hostname check. 'ca' and 'full' REQUIRE
+     *        TLS: a cleartext answer to the TLS request fails the connect.
+     * @param string|null $sslRootCert PEM file with the appliance certificate
+     *        or its issuing CA. Setting it implies 'ca'.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
                                    int $securityLevel = 0,
                                    ?string $libPath = null,
-                                   ?string $localDataDir = null): self
+                                   ?string $localDataDir = null,
+                                   ?string $sslVerify = null,
+                                   ?string $sslRootCert = null): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
             'user' => $user, 'password' => $password,
             'security_level' => $securityLevel, 'kerberos' => 0,
             'local_data_dir' => $localDataDir,
+            'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
         ], $libPath, 'connect failed');
     }
 
@@ -128,7 +138,8 @@ final class SmartWire
         $opts = $ffi->new('smartwire_opts');     // zeroed: every unset field = old behaviour
         $owned = [];
         try {
-            foreach (['host', 'database', 'user', 'password', 'local_data_dir'] as $f) {
+            foreach (['host', 'database', 'user', 'password', 'local_data_dir',
+                      'ssl_verify', 'ssl_root_cert'] as $f) {
                 $v = $o[$f] ?? null;
                 if ($v === null) {
                     continue;
@@ -195,12 +206,16 @@ final class SmartWire
      *        (else libraryPath() resolves it from the libnz package's
      *        install location, or SMARTWIRE_LIB).
      * @param string|null $localDataDir external-table containment; see connect().
+     * @param string|null $sslVerify see connect().
+     * @param string|null $sslRootCert see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
                                    int $securityLevel = 0,
                                    ?string $libPath = null,
-                                   ?string $localDataDir = null): self
+                                   ?string $localDataDir = null,
+                                   ?string $sslVerify = null,
+                                   ?string $sslRootCert = null): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -210,6 +225,7 @@ final class SmartWire
             'user' => $user, 'password' => null,
             'security_level' => $securityLevel, 'kerberos' => 1,
             'local_data_dir' => $localDataDir,
+            'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
         ], $libPath, 'kerberos connect failed');
     }
 
