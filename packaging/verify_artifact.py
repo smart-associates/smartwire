@@ -13,10 +13,9 @@ never require root):
     deb  -> dpkg-deb -x            (dpkg-deb itself)
     msi  -> msiextract             (msitools; Linux-only tool, reads an MSI's
                                      cabinet without invoking Windows Installer)
-    pkg  -> NOT verifiable here. pkgutil --expand-full is macOS-only, and this
-            project has no reachable Mac (see CLAUDE.md). Prints a loud
-            "SKIPPED, run pkgutil --expand-full by hand on a Mac" instead of
-            silently passing — a skip must never look like a pass.
+    pkg  -> pure Python, stdlib only (#82): the xar header and zlib TOC, then
+            the gzip cpio Payload and Scripts, PackageInfo and Distribution
+            (read_pkg). No pkgutil and no macOS host are needed.
 
 Usage:
     python3 verify_artifact.py --driver jdbc --format rpm --artifact out/smartwire-jdbc-0.1.0.rpm
@@ -31,7 +30,10 @@ import os
 import shutil
 import subprocess
 import sys
+import struct
 import tempfile
+import xml.etree.ElementTree as ET
+import zlib
 
 from manifest_loader import ManifestError, load_manifest
 
@@ -117,30 +119,331 @@ def _extract_msi(artifact, workdir):
 
 
 def _extract_pkg(artifact, workdir):
-    # macOS flat installer: `pkgutil --expand-full` unpacks the component
-    # package(s), each carrying its files under <component>.pkg/Payload/. The
-    # payload dest paths are absolute (/usr/local/...), rooted at Payload/.
-    if shutil.which("pkgutil") is None:
-        raise ManifestError(
-            "pkgutil not found — .pkg payloads can only be verified on macOS. "
-            "Run this on the Mac build host, or `pkgutil --expand-full` by hand.")
-    expanded = os.path.join(workdir, "expanded")
-    subprocess.check_call(["pkgutil", "--expand-full", artifact, expanded])
-    payload_roots = []
-    for root, dirs, _files in os.walk(expanded):
-        if os.path.basename(root) == "Payload":
-            payload_roots.append(root)
+    # #82: a pure-Python reader (xar + gzip cpio, stdlib only), so a .pkg is
+    # checked on every host, not only on macOS with pkgutil. The payload of
+    # each component is written under workdir/<component>/; dest paths are
+    # absolute (/usr/local/...), rooted at that directory.
+    pkg = read_pkg(artifact)
+    roots = []
+    for comp, info in sorted(pkg["components"].items()):
+        root = os.path.join(workdir, comp)
+        roots.append(root)
+        for rel, (_mode, _uid, _gid, data) in info["payload"].items():
+            if data is None:
+                os.makedirs(os.path.join(root, rel), exist_ok=True)
+                continue
+            target = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as fh:
+                fh.write(data)
 
     def _resolve(dest):
         rel = dest.lstrip("/")
-        for proot in payload_roots:
-            candidate = os.path.join(proot, rel)
+        for root in roots:
+            candidate = os.path.join(root, rel)
             if os.path.isfile(candidate):
                 return candidate
-        # Return a definitely-absent path so the caller reports it MISSING
-        # rather than this raising.
-        return os.path.join(payload_roots[0] if payload_roots else expanded, rel)
+        return os.path.join(roots[0] if roots else workdir, rel)
     return _resolve
+
+
+# ---- #82: macOS flat package (xar) reader -----------------------------------
+#
+# A flat .pkg is a xar archive: a 28-byte big-endian header ("xar!", header
+# size, version, compressed and uncompressed TOC length, checksum algorithm),
+# a zlib-compressed XML table of contents, then the heap. productbuild output
+# holds "Distribution" and one directory per component package; each
+# component holds Bom, PackageInfo, Payload and (here, always) Scripts.
+# Payload and Scripts are gzip-compressed cpio archives in the odc ("070707")
+# format.
+
+_PKG_MAX_BYTES = 1 << 30          # refuse a member that inflates past 1 GiB
+_PKG_COMPONENT_MEMBERS = {"Bom", "PackageInfo", "Payload", "Scripts"}
+
+
+def _xml(data, what):
+    """ElementTree over expat resolves no external entity; a DOCTYPE (and so
+    any entity definition) is refused outright, which also stops entity
+    expansion bombs. The builder never writes one."""
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise ManifestError("%s carries a DOCTYPE or ENTITY declaration" % what)
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as e:
+        raise ManifestError("%s is not well-formed XML (%s)" % (what, e))
+
+
+def _inflate(data, what):
+    d = zlib.decompressobj()
+    out = d.decompress(data, _PKG_MAX_BYTES)
+    if d.unconsumed_tail:
+        raise ManifestError("%s inflates past %d bytes" % (what, _PKG_MAX_BYTES))
+    return out + d.flush()
+
+
+def _gunzip(data, what):
+    if data[:2] != b"\x1f\x8b":
+        raise ManifestError("%s is not gzip data (pbzx or another encoding is not supported)" % what)
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = d.decompress(data, _PKG_MAX_BYTES)
+    if d.unconsumed_tail:
+        raise ManifestError("%s inflates past %d bytes" % (what, _PKG_MAX_BYTES))
+    return out + d.flush()
+
+
+def _read_cpio_odc(data, what):
+    """{relative path: (mode, uid, gid, bytes or None for a directory)}.
+    Any member that is not a regular file or a directory, or whose path is
+    absolute or has a ".." component, is a failure."""
+    out, i = {}, 0
+    while True:
+        h = data[i:i + 76]
+        if len(h) < 76 or h[:6] != b"070707":
+            raise ManifestError("%s: bad cpio header at offset %d" % (what, i))
+        try:
+            mode, uid, gid = int(h[18:24], 8), int(h[24:30], 8), int(h[30:36], 8)
+            namesize, filesize = int(h[59:65], 8), int(h[65:76], 8)
+        except ValueError:
+            raise ManifestError("%s: bad cpio header at offset %d" % (what, i))
+        name = data[i + 76:i + 76 + namesize].rstrip(b"\0").decode("utf-8", "replace")
+        i += 76 + namesize
+        body = data[i:i + filesize]
+        i += filesize
+        if name == "TRAILER!!!":
+            return out
+        if len(body) != filesize:
+            raise ManifestError("%s: truncated cpio member %s" % (what, name))
+        rel = name[2:] if name.startswith("./") else name
+        if rel in (".", ""):
+            continue
+        if _unsafe_member(rel):
+            raise ManifestError("%s member path leaves the extract directory: %s" % (what, name))
+        if rel in out:
+            raise ManifestError("%s: duplicate cpio member %s" % (what, name))
+        if stat.S_ISDIR(mode):
+            out[rel] = (mode, uid, gid, None)
+        elif stat.S_ISREG(mode):
+            out[rel] = (mode, uid, gid, body)
+        else:
+            raise ManifestError("%s member is not a regular file or directory: %s (mode %o)"
+                                % (what, name, mode))
+
+
+def _xar_members(artifact):
+    """{path inside the xar: bytes, or None for a directory}."""
+    with open(artifact, "rb") as fh:
+        raw = fh.read()
+    if len(raw) < 28:
+        raise ManifestError("not a xar archive (too short)")
+    magic, hsize, _ver, toc_len, _toc_raw, cksum_alg = struct.unpack(">4sHHQQI", raw[:28])
+    if magic != b"xar!" or hsize < 28 or hsize + toc_len > len(raw):
+        raise ManifestError("not a xar archive (bad header)")
+    toc_z = raw[hsize:hsize + toc_len]
+    heap = hsize + toc_len
+    toc = _xml(_inflate(toc_z, "xar TOC"), "xar TOC")
+    t = toc.find("toc")
+    if t is None:
+        raise ManifestError("xar TOC has no <toc>")
+    # The TOC checksum (sha1 = algorithm 1) sits at the heap offset that
+    # <checksum> names; a mismatch means a corrupt or hand-edited archive.
+    ck = t.find("checksum")
+    if cksum_alg == 1 and ck is not None:
+        off, size = int(ck.findtext("offset")), int(ck.findtext("size"))
+        if raw[heap + off:heap + off + size] != hashlib.sha1(toc_z).digest():
+            raise ManifestError("xar TOC checksum mismatch")
+    for child in t:
+        if child.tag not in ("creation-time", "checksum", "file"):
+            # e.g. <signature> or <x-signature>: this builder does not sign.
+            raise ManifestError("xar TOC element <%s> not produced by the builder" % child.tag)
+    out = {}
+
+    def walk(elem, prefix):
+        for f in elem.findall("file"):
+            names = {n.text for n in f.findall("name")}
+            if len(names) != 1:
+                raise ManifestError("xar entry with %d names" % len(names))
+            name = names.pop() or ""
+            if "/" in name or name in ("", ".", ".."):
+                raise ManifestError("xar entry name %r leaves the archive" % name)
+            path = prefix + name
+            if path in out:
+                raise ManifestError("duplicate xar entry %s" % path)
+            typ = f.findtext("type")
+            if typ == "directory":
+                out[path] = None
+                walk(f, path + "/")
+            elif typ == "file":
+                if f.findall("file"):
+                    raise ManifestError("xar file entry %s has children" % path)
+                d = f.find("data")
+                if d is None:
+                    out[path] = b""
+                    continue
+                off, length = int(d.findtext("offset")), int(d.findtext("length"))
+                blob = raw[heap + off:heap + off + length]
+                if len(blob) != length:
+                    raise ManifestError("xar entry %s runs past the end of the file" % path)
+                arch = d.find("archived-checksum")
+                if arch is not None and arch.get("style") == "sha1" and \
+                        hashlib.sha1(blob).hexdigest() != (arch.text or "").strip().lower():
+                    raise ManifestError("xar entry %s archived checksum mismatch" % path)
+                enc = d.find("encoding")
+                style = enc.get("style") if enc is not None else "application/octet-stream"
+                if style == "application/x-gzip":        # xar's name for zlib deflate
+                    blob = _inflate(blob, path)
+                elif style != "application/octet-stream":
+                    raise ManifestError("xar entry %s has unsupported encoding %s" % (path, style))
+                out[path] = blob
+            else:
+                raise ManifestError("xar entry %s has type %r (only file and directory)" % (path, typ))
+    walk(t, "")
+    return out
+
+
+def read_pkg(artifact):
+    """Parse a productbuild .pkg. Returns {"distribution": text,
+    "components": {name: {"payload": cpio dict, "scripts": cpio dict,
+    "packageinfo": text}}}. A member the builder does not produce fails."""
+    members = _xar_members(artifact)
+    top = {p for p in members if "/" not in p}
+    comps = sorted(p for p in top if members[p] is None)
+    for p in sorted(top - set(comps) - {"Distribution"}):
+        raise ManifestError("pkg member not produced by the builder: %s" % p)
+    if "Distribution" not in members:
+        raise ManifestError("pkg has no Distribution")
+    result = {"distribution": members["Distribution"].decode("utf-8", "replace"), "components": {}}
+    for c in comps:
+        if not c.endswith(".pkg"):
+            raise ManifestError("pkg member not produced by the builder: %s/" % c)
+        inner = {p[len(c) + 1:]: v for p, v in members.items() if p.startswith(c + "/")}
+        for p in sorted(set(inner) - _PKG_COMPONENT_MEMBERS):
+            raise ManifestError("pkg member not produced by the builder: %s/%s" % (c, p))
+        for need in ("PackageInfo", "Payload"):
+            if inner.get(need) is None:
+                raise ManifestError("pkg component %s has no %s" % (c, need))
+        result["components"][c] = {
+            "payload": _read_cpio_odc(_gunzip(inner["Payload"], c + "/Payload"), c + "/Payload"),
+            "scripts": (_read_cpio_odc(_gunzip(inner["Scripts"], c + "/Scripts"), c + "/Scripts")
+                        if inner.get("Scripts") is not None else {}),
+            "packageinfo": inner["PackageInfo"].decode("utf-8", "replace"),
+        }
+    if not comps:
+        raise ManifestError("pkg has no component package")
+    return result
+
+
+def _pkg_expected(driver):
+    """(files {dest: (src, mode)}, scripts {name: text}) as build._build_pkg
+    stages them, from the same build.py constants and functions."""
+    import build
+    from renderers import package_name
+    name = package_name(driver)
+    files = {p.dest: (p.src, int(p.mode, 8)) for p in driver.payloads["pkg"]}
+    files[build._KERBEROS_INSTALLED_PATH] = (build._KERBEROS_SCRIPT_SRC, 0o755)
+    files[build._MERGE_INSTALLED_PATH] = (build._MERGE_SCRIPT_SRC, 0o644)
+    jdbc = name == "smartwire-jdbc"
+    if jdbc:
+        files[build._DBEAVER_INSTALLED_PATH] = (build._DBEAVER_SCRIPT_SRC, 0o755)
+    scripts = {"postinstall": build._postinstall_script(driver, jdbc)}
+    if driver.depends_resolved:
+        scripts["preinstall"] = build._preinstall_script(driver)
+    return name, files, scripts
+
+
+def _xml_canon(elem):
+    return (elem.tag, tuple(sorted(elem.attrib.items())), (elem.text or "").strip(),
+            tuple(_xml_canon(c) for c in elem))
+
+
+def _pkg_distribution_problems(driver, text, comp):
+    """Compare the shipped Distribution with the rendered template. productbuild
+    adds installKBytes/updateKBytes, a "#" before the component name and a
+    bundle-version pkg-ref; those are removed before the compare. Any other
+    difference fails, so an added <script> or installation-check cannot pass."""
+    try:
+        want = _xml(_rendered(driver, "pkg").encode("utf-8"), "rendered Distribution")
+        got = _xml(text.encode("utf-8"), "pkg Distribution")
+    except ManifestError as e:
+        return [str(e)]
+    for ref in list(got.findall("pkg-ref")):
+        ref.attrib.pop("installKBytes", None)
+        ref.attrib.pop("updateKBytes", None)
+        if ref.text and ref.text.startswith("#"):
+            ref.text = ref.text[1:]
+        if [c.tag for c in ref] == ["bundle-version"] and not (ref.text or "").strip() \
+                and set(ref.attrib) == {"id"} and len(ref[0]) == 0 and not ref[0].attrib:
+            got.remove(ref)
+    if _xml_canon(want) != _xml_canon(got):
+        return ["pkg Distribution differs from the rendered template"]
+    if not any((r.text or "").strip() == comp for r in got.findall("pkg-ref")):
+        return ["pkg Distribution does not reference component %s" % comp]
+    return []
+
+
+def _pkg_packageinfo_problems(text, name, version, script_names):
+    try:
+        pi = _xml(text.encode("utf-8"), "pkg PackageInfo")
+    except ManifestError as e:
+        return [str(e)]
+    f = []
+    want_id = "biz.smartassociates.%s" % name.replace("-", ".")
+    for k, v in (("identifier", want_id), ("version", version), ("install-location", "/"),
+                 ("auth", "root")):
+        if pi.get(k) != v:
+            f.append("pkg PackageInfo %s is %r, the builder produces %r" % (k, pi.get(k), v))
+    sc = pi.find("scripts")
+    got = {} if sc is None else {c.tag: c.get("file") for c in sc}
+    want = {n: "./" + n for n in script_names}
+    if got != want:
+        f.append("pkg PackageInfo scripts %r, the builder produces %r" % (got, want))
+    allowed = {"payload", "bundle-version", "upgrade-bundle", "update-bundle",
+               "atomic-update-bundle", "strict-identifier", "relocate", "scripts"}
+    for c in pi:
+        if c.tag not in allowed or (c.tag != "scripts" and c.tag != "payload" and len(c)):
+            f.append("pkg PackageInfo element <%s> not produced by the builder" % c.tag)
+    return f
+
+
+def _pkg_inspect(driver, artifact):
+    """(failures, shipped) for a .pkg, as inspect() returns them."""
+    failures, shipped = [], []
+    name, files, scripts = _pkg_expected(driver)
+    pkg = read_pkg(artifact)
+    want_comp = "%s-%s-component.pkg" % (name, driver.version)
+    if sorted(pkg["components"]) != [want_comp]:
+        return ["pkg components %s, the builder produces [%s]"
+                % (sorted(pkg["components"]), want_comp)], []
+    comp = pkg["components"][want_comp]
+    failures += _pkg_distribution_problems(driver, pkg["distribution"], want_comp)
+    failures += _pkg_packageinfo_problems(comp["packageinfo"], name, driver.version, sorted(scripts))
+    payload = comp["payload"]
+    got_files = {"/" + rel: v for rel, v in payload.items() if v[3] is not None}
+    for extra in sorted(set(got_files) - set(files)):
+        failures.append("file not produced by the builder: %s" % extra)
+    for dest in sorted(files):
+        if dest not in got_files:
+            failures.append("MISSING in artifact: %s" % dest)
+            continue
+        mode, uid, gid, data = got_files[dest]
+        src, want_mode = files[dest]
+        if stat.S_IMODE(mode) != want_mode:
+            failures.append("%s mode %o, the builder stages %o" % (dest, stat.S_IMODE(mode), want_mode))
+        if (uid, gid) != (0, 0):
+            failures.append("%s owner %d:%d, expected root:wheel (0:0)" % (dest, uid, gid))
+        shipped.append((dest, src, hashlib.sha256(data).hexdigest()))
+    for rel, (mode, uid, gid, data) in sorted(payload.items()):
+        if data is None and (stat.S_IMODE(mode) & 0o7022 or (uid, gid) != (0, 0)):
+            failures.append("pkg payload directory /%s has mode %o owner %d:%d"
+                            % (rel, stat.S_IMODE(mode), uid, gid))
+    got_scripts = {rel: v for rel, v in comp["scripts"].items() if v[3] is not None}
+    for k in sorted(set(got_scripts) | set(scripts)):
+        if k not in scripts:
+            failures.append("install-time script %s not generated by the builder" % k)
+        elif k not in got_scripts:
+            failures.append("install-time script %s missing" % k)
+        elif got_scripts[k][3].decode("utf-8", "replace") != scripts[k]:
+            failures.append("install-time script %s differs from the builder output" % k)
+    return failures, shipped
 
 
 _EXTRACTORS = {"rpm": _extract_rpm, "deb": _extract_deb, "msi": _extract_msi,
@@ -475,9 +778,13 @@ _MSI_SEQUENCE_TABLES = ("InstallExecuteSequence", "InstallUISequence", "AdminExe
                         "AdminUISequence", "AdvtExecuteSequence")
 # Rows that the WiX 5.0.2 extensions add when the wxs uses them. They are
 # WiX toolset output, pinned here by the toolset version the build uses
-# (packaging/proof/transcripts/installers-build-*.log); the CA code itself
-# lives in the extension Binary streams, which no repository source can bind:
-# that is the one documented limit of this gate.
+# (packaging/proof/transcripts/installers-build-*.log). The CA code itself
+# lives in the extension Binary streams. #82: each stream is bound by its
+# SHA-256, pinned below for WiX 5.0.2. Wix4UtilCA_X64 holds the code of the
+# deferred no-impersonate (LocalSystem) action
+# Wix4CloseApplicationsDeferred_X64, so a stream with the right name and other
+# bytes must fail. A WiX upgrade changes these hashes: update them from the
+# new toolset build, in a separate reviewed change.
 _WIX5_EXTENSIONS = {
     "<util:CloseApplication": {
         "actions": {"Wix4CloseApplications_X64": (1, "Wix4UtilCA_X64", "WixCloseApplications"),
@@ -485,15 +792,20 @@ _WIX5_EXTENSIONS = {
                     "Wix4CheckRebootRequired_X64": (65, "Wix4UtilCA_X64", "WixCheckRebootRequired")},
         "sequence": {("InstallExecuteSequence", "Wix4CloseApplications_X64"): "VersionNT > 400",
                      ("InstallExecuteSequence", "Wix4CheckRebootRequired_X64"): 'NOT REMOVE~="ALL" AND VersionNT > 400'},
-        "binaries": {"Wix4UtilCA_X64"},
+        "binaries": {"Wix4UtilCA_X64": "7aacd4c18710e9bc4ff2034895a0a0c8f80f21809fb177d520e93f7688216e6d"},
         "tables": {"Wix4CloseApplication"},
         "doaction": set(),
     },
     "<ui:WixUI": {
         "actions": {"WixUIPrintEula_X64": (65, "WixUiCa_X64", "PrintEula")},
         "sequence": {},
-        "binaries": {"WixUiCa_X64", "WixUI_Bmp_Banner", "WixUI_Bmp_Dialog", "WixUI_Ico_Exclam",
-                     "WixUI_Ico_Info", "WixUI_Bmp_New", "WixUI_Bmp_Up"},
+        "binaries": {"WixUiCa_X64": "9d6745913a51d4c6749a4119f87da410cb226c45a72d6dbc3231efe5b928f491",
+                     "WixUI_Bmp_Banner": "92b3a0a230bbc2fa58e67e9ea3c4ac4e5296e3fe957049d3d24ed536409b1008",
+                     "WixUI_Bmp_Dialog": "ab097eab826add34f1f44d4fa1bf7ba93374640da04a6abd2684ce1037b23671",
+                     "WixUI_Ico_Exclam": "593f94ef1405422b3e453f4422b22c990d84303668d60344c6fd257318e92428",
+                     "WixUI_Ico_Info": "9ae4a96bf2a349667e844acc1e2ac4f89361a6182268438f4d063df3a6fc47bc",
+                     "WixUI_Bmp_New": "4f92e804a11453382ebff7fb0958879bae88fe3366306911dec9d811cd306eed",
+                     "WixUI_Bmp_Up": "573e3260eed63604f24f6f10ce5294e25e22fda9e5bfd9010134de6e684bab98"},
         "tables": {"ControlEvent", "Control", "CheckBox", "ListBox", "ControlCondition", "Dialog",
                    "TextStyle", "RadioButton", "EventMapping", "UIText", "InstallUISequence",
                    "AdminUISequence"},
@@ -522,7 +834,7 @@ def _msi_expected_tables(driver):
     """Every CustomAction row (Type, Source, Target), every sequence row that
     runs a custom action, the Environment rows, and the allowed table set."""
     wxs = _rendered(driver, "msi")
-    actions, sequence, doaction, binaries = {}, {}, set(), set()
+    actions, sequence, doaction, binaries = {}, {}, set(), {}
     tables = set(_MSI_BASE_TABLES)
     for m in re.finditer(r"<CustomAction\b(.*?)/>", wxs, re.S):
         a = _xml_attrs(m.group(1))
@@ -542,7 +854,7 @@ def _msi_expected_tables(driver):
             actions.update(ext["actions"])
             sequence.update(ext["sequence"])
             doaction |= ext["doaction"]
-            binaries |= ext["binaries"]
+            binaries.update(ext["binaries"])
             tables |= ext["tables"]
     for marker, table in _MSI_ELEMENT_TABLES.items():
         if marker in wxs:
@@ -724,6 +1036,30 @@ def _msi_rows(artifact, table):
     return [r.split("\t") for r in rows if r.strip()]
 
 
+_MSI_STREAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,71}$")
+
+
+def _msi_binary_hashes(artifact, rows):
+    """{Binary row name: SHA-256 of its stream} (#82). Each stream is read with
+    `msiinfo extract`; a row whose stream cannot be read maps to None, which
+    never equals a pinned hash."""
+    out = {}
+    for r in rows:
+        name = r[0]
+        stream = r[1].strip() if len(r) > 1 else ""
+        if not _MSI_STREAM_NAME.match(name) or stream != "Binary." + name:
+            out[name] = None
+            continue
+        try:
+            data = subprocess.check_output(["msiinfo", "extract", os.path.abspath(artifact), stream],
+                                           stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            out[name] = None
+            continue
+        out[name] = hashlib.sha256(data).hexdigest()
+    return out
+
+
 def _msi_actual_tables(artifact):
     if shutil.which("msiinfo") is None:
         raise ManifestError("msiinfo not found (part of msitools) -- needed to read the MSI tables")
@@ -739,7 +1075,7 @@ def _msi_actual_tables(artifact):
     doaction = set()
     if "ControlEvent" in tables:
         doaction = {r[3] for r in _msi_rows(artifact, "ControlEvent") if len(r) > 3 and r[2] == "DoAction"}
-    binaries = {r[0] for r in _msi_rows(artifact, "Binary")} if "Binary" in tables else set()
+    binaries = _msi_binary_hashes(artifact, _msi_rows(artifact, "Binary")) if "Binary" in tables else {}
     env = {}
     if "Environment" in tables:
         env = {r[0]: (r[1], r[2], r[3]) for r in _msi_rows(artifact, "Environment")}
@@ -769,8 +1105,13 @@ def check_msi_tables(expected, actual):
             failures.append("%s condition of %s is %r, the builder produces %r" % (k[0], k[1], got, want))
     for a in sorted(actual["doaction"] - expected["doaction"]):
         failures.append("ControlEvent DoAction %s not generated by the builder" % a)
-    for b in sorted(actual["binaries"] - expected["binaries"]):
+    for b in sorted(set(actual["binaries"]) - set(expected["binaries"])):
         failures.append("Binary stream %s not generated by the builder" % b)
+    for b in sorted(set(actual["binaries"]) & set(expected["binaries"])):
+        got = actual["binaries"][b]
+        if got != expected["binaries"][b]:
+            failures.append("Binary stream %s has SHA-256 %s, the pinned WiX 5.0.2 value is %s"
+                            % (b, got or "(unreadable)", expected["binaries"][b]))
     for t in sorted(actual["tables"] - expected["tables"]):
         failures.append("MSI table %s not declared by the builder's wxs" % t)
     for k in sorted(set(actual["environment"]) | set(expected["environment"])):
@@ -860,6 +1201,11 @@ def inspect(driver, fmt, artifact_path):
                     shipped.append((rel, want[rel], _sha256(os.path.join(workdir, rel))))
             failures += check_msi_tables(_msi_expected_tables(driver), _msi_actual_tables(artifact_path))
             failures += check_msi_layout(layout, _msi_actual_layout(artifact_path))
+        elif fmt == "pkg":
+            # #82: payload, scripts, PackageInfo and Distribution, read
+            # without pkgutil (see read_pkg).
+            f, shipped = _pkg_inspect(driver, artifact_path)
+            failures += f
         else:
             raise ManifestError("inspect() does not support format %r" % fmt)
     finally:
@@ -877,12 +1223,6 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, stri
     payloads = driver.payloads.get(fmt)
     if not payloads:
         raise ManifestError("driver %r has no payloads for format %r" % (driver_key, fmt))
-
-    if fmt == "pkg" and shutil.which("pkgutil") is None:
-        return (None, "SKIPPED (not FAILED) — .pkg payload hashes need "
-                       "`pkgutil --expand-full`, which is macOS-only. Run this "
-                       "on the Mac build host to verify (it is no longer a "
-                       "hand step: _extract_pkg does it when pkgutil is present).")
 
     extractor = _EXTRACTORS.get(fmt)
     if extractor is None:
@@ -904,7 +1244,7 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, stri
             if source_hash != extracted_hash:
                 mismatches.append((payload.dest, source_hash, extracted_hash))
         problems, notes = [], []
-        if fmt in ("rpm", "deb", "msi"):
+        if fmt in ("rpm", "deb", "msi", "pkg"):
             # #69: bind the whole package, not only the manifest payloads. On a
             # build host every staged source is present, so each shipped file
             # is compared with its source on disk as well.
@@ -929,7 +1269,7 @@ def verify(driver_key, fmt, artifact_path, manifest_path=_DEFAULT_MANIFEST, stri
         msg = ("payload verification OK for %s %s: %d file(s) match the source "
                "exactly%s." % (driver_key, fmt, len(payloads),
                                "; whole package and install-time scripts match the builder"
-                               if fmt in ("rpm", "deb", "msi") else ""))
+                               if fmt in ("rpm", "deb", "msi", "pkg") else ""))
         if notes:
             msg += "".join("\n  UNVERIFIED (not a pass; --strict fails): " + n for n in notes)
         return (True, msg)

@@ -1505,38 +1505,80 @@ fail:
  * shape it would take.
  */
 
-smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
-                           int nparams, const char *const *params)
+/* GH #80: the placeholder scanner must agree with the server lexer about
+ * what is "outside" SQL text. It skips -- line comments, nested slash-star
+ * block comments, "double-quoted" identifiers ("" escape) and 'string'
+ * literals ('' escape). A '?' counts as a placeholder only outside all of
+ * them. An unterminated literal, identifier or block comment fails the
+ * render: guessing the server's view there is how a bound value becomes SQL.
+ * On success *out holds the rendered text (caller frees out->p). */
+static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
+                            const char *const *params, nz_buf *out)
 {
-    nz_buf out = {0};
-    int in_str = 0, p = 0;
-    for (const char *s = sql; *s; s++) {
-        if (*s == '\'') in_str = !in_str;
-        if (*s == '?' && !in_str) {
+    int p = 0;
+    const char *s = sql;
+    while (*s) {
+        if (*s == '\'' || *s == '"') {
+            char qc = *s;
+            buf_putc(out, *s++);
+            for (;;) {
+                if (!*s) {
+                    nz_set_err(c, "unterminated %s in SQL text",
+                               qc == '\'' ? "string literal" : "quoted identifier");
+                    return -1;
+                }
+                if (*s == qc) {
+                    buf_putc(out, *s++);
+                    if (*s == qc) { buf_putc(out, *s++); continue; }   /* doubled = escape */
+                    break;
+                }
+                buf_putc(out, *s++);
+            }
+        } else if (s[0] == '-' && s[1] == '-') {
+            while (*s && *s != '\n') buf_putc(out, *s++);
+        } else if (s[0] == '/' && s[1] == '*') {
+            int depth = 0;
+            do {
+                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); return -1; }
+                if (s[0] == '/' && s[1] == '*') { buf_putc(out, *s++); buf_putc(out, *s++); depth++; }
+                else if (s[0] == '*' && s[1] == '/') { buf_putc(out, *s++); buf_putc(out, *s++); depth--; }
+                else buf_putc(out, *s++);
+            } while (depth > 0);
+        } else if (*s == '?') {
+            s++;
             if (p >= nparams) {
                 nz_set_err(c, "parameter %d not supplied", p + 1);
-                free(out.p);
-                return NULL;
+                return -1;
             }
             const char *v = params[p++];
             if (!v) {
-                buf_puts(&out, "NULL");
+                buf_puts(out, "NULL");
             } else {
-                /* single-quote with every embedded quote doubled — the
+                /* single-quote with every embedded quote doubled -- the
                  * complete injection defence on NPS (backslash is literal) */
-                buf_putc(&out, '\'');
+                buf_putc(out, '\'');
                 for (const char *q = v; *q; q++) {
-                    if (*q == '\'') buf_putc(&out, '\'');
-                    buf_putc(&out, *q);
+                    if (*q == '\'') buf_putc(out, '\'');
+                    buf_putc(out, *q);
                 }
-                buf_putc(&out, '\'');
+                buf_putc(out, '\'');
             }
         } else {
-            buf_putc(&out, *s);
+            buf_putc(out, *s++);
         }
     }
     if (p != nparams) {
         nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, p);
+        return -1;
+    }
+    return 0;
+}
+
+smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
+                           int nparams, const char *const *params)
+{
+    nz_buf out = {0};
+    if (sw_render_params(c, sql, nparams, params, &out) != 0) {
         free(out.p);
         return NULL;
     }

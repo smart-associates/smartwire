@@ -40,7 +40,8 @@ $nz->close();
 ```
 
 `connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS),
-`libPath` and `localDataDir`. `connectKerberos()` takes the same last two.
+`libPath`, `localDataDir`, `sslVerify` and `sslRootCert`. `connectKerberos()`
+takes the same last four.
 
 `localDataDir` turns on external-table file containment. The appliance names
 the client file for each external-table load, unload and log transfer. With
@@ -52,6 +53,22 @@ trusted:
 $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
                          localDataDir: '/srv/nz-exchange');
 ```
+
+`sslVerify` turns on TLS certificate verification (#88). The default (`null`,
+or `'none'`) encrypts but does not verify, so an on-path attacker can present
+any certificate. `'ca'` verifies the chain against `sslRootCert` or the system
+trust store. `'full'` also checks the hostname. A stock appliance certificate
+has no subjectAltName, so use `'ca'` with the appliance certificate from
+`<data-dir>/security/server-cert.pem`. `'ca'`, `'full'` and `sslRootCert` also
+require TLS: a cleartext answer to the TLS request fails the connect.
+
+```php
+$nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
+                         securityLevel: 3, sslVerify: 'ca',
+                         sslRootCert: '/etc/smartwire/appliance.pem');
+```
+
+Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 

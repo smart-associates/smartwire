@@ -713,25 +713,75 @@ Run a query with `?` placeholders bound by injection-safe client-side
 interpolation (NPS's simple-query channel has no server-side binds).
 Strings are single-quoted with every quote doubled — on NPS a backslash is
 a literal character, so quote-doubling is the complete defence.
-Placeholders inside string literals in the template are untouched.
+Placeholders inside string literals, quoted identifiers and comments in
+the template are untouched (#80).
 """
-function query_params(c::Connection, sql::String, params::Vector)::Result
-    out = IOBuffer()
-    in_str = false
-    p = 0
-    for ch in sql
-        ch == '\'' && (in_str = !in_str)
-        if ch == '?' && !in_str
-            p += 1
-            p <= length(params) || throw(SmartWireError("parameter $p not supplied"))
-            print(out, literal(params[p]))
+query_params(c::Connection, sql::String, params::Vector)::Result =
+    query(c, render_params(sql, params))
+
+"""
+Byte indexes of each `?` outside '...' literals, "..." identifiers (both
+with doubled-quote escapes), -- comments and /* */ comments (#80). An
+unterminated literal, identifier or block comment, or a nested /*, throws.
+All delimiters are ASCII, so a scan over the UTF-8 code units is exact.
+"""
+function placeholder_positions(sql::AbstractString)::Vector{Int}
+    b = codeunits(sql)
+    n = length(b)
+    pos = Int[]
+    i = 1
+    while i <= n
+        ch = b[i]
+        if ch == UInt8('\'') || ch == UInt8('"')
+            j = i + 1
+            while true
+                k = findnext(==(ch), b, j)
+                if k === nothing
+                    kind = ch == UInt8('\'') ? "string literal" : "quoted identifier"
+                    throw(SmartWireError("unterminated $kind at offset $(i - 1)"))
+                end
+                if k < n && b[k + 1] == ch
+                    j = k + 2
+                    continue
+                end
+                i = k + 1
+                break
+            end
+        elseif ch == UInt8('-') && i < n && b[i + 1] == UInt8('-')
+            k = findnext(==(UInt8('\n')), b, i)
+            i = k === nothing ? n + 1 : k + 1
+        elseif ch == UInt8('/') && i < n && b[i + 1] == UInt8('*')
+            k = findnext(codeunits("*/"), b, i + 2)
+            k === nothing && throw(SmartWireError("unterminated /* comment at offset $(i - 1)"))
+            inner = findnext(codeunits("/*"), b, i + 2)
+            inner !== nothing && first(inner) < first(k) &&
+                throw(SmartWireError("nested /* comment at offset $(i - 1)"))
+            i = last(k) + 1
         else
-            print(out, ch)
+            ch == UInt8('?') && push!(pos, i)
+            i += 1
         end
     end
+    pos
+end
+
+"Render `?` placeholders as literals (#80); see `placeholder_positions`."
+function render_params(sql::String, params::Vector)::String
+    b = codeunits(sql)
+    out = IOBuffer()
+    prev = 1
+    p = 0
+    for i in placeholder_positions(sql)
+        p += 1
+        p <= length(params) || throw(SmartWireError("parameter $p not supplied"))
+        write(out, view(b, prev:i-1))
+        print(out, literal(params[p]))
+        prev = i + 1
+    end
+    write(out, view(b, prev:length(b)))
     p == length(params) ||
         throw(SmartWireError("$(length(params)) parameters supplied but $p placeholders"))
-    query(c, String(take!(out)))
+    String(take!(out))
 end
 
 literal(::Missing) = "NULL"

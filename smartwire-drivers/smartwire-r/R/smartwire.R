@@ -315,20 +315,60 @@ sw_execute <- function(con, sql) {
 # simple-query channel has no server-side binds). Strings are single-quoted
 # with every quote doubled — on NPS a backslash is a literal character, so
 # quote-doubling is the complete defence. Placeholders inside string
-# literals in the template are untouched.
+# literals, quoted identifiers and comments are untouched (#80).
 sw_query_params <- function(con, sql, params) {
-  out <- character(0); in_str <- FALSE; p <- 0L
-  for (chr in strsplit(sql, "")[[1]]) {
-    if (chr == "'") in_str <- !in_str
-    if (chr == "?" && !in_str) {
-      p <- p + 1L
-      if (p > length(params)) stop("parameter ", p, " not supplied")
-      out <- c(out, .sw_literal(params[[p]]))
-    } else out <- c(out, chr)
+  sw_query(con, .sw_render_params(sql, params))
+}
+
+# Positions (character indexes) of each '?' outside '...' literals, "..."
+# identifiers (both with doubled-quote escapes), -- comments and /* */
+# comments (#80). An unterminated literal, identifier or block comment, or a
+# nested /*, stops with an error.
+.sw_placeholder_positions <- function(chars) {
+  n <- length(chars); pos <- integer(0); i <- 1L
+  nxt <- function(i) if (i + 1L <= n) chars[i + 1L] else ""
+  while (i <= n) {
+    ch <- chars[i]
+    if (ch == "'" || ch == '"') {
+      j <- i + 1L
+      repeat {
+        while (j <= n && chars[j] != ch) j <- j + 1L
+        if (j > n)
+          stop("unterminated ", if (ch == "'") "string literal" else "quoted identifier",
+               " at offset ", i - 1L)
+        if (j + 1L <= n && chars[j + 1L] == ch) { j <- j + 2L; next }
+        break
+      }
+      i <- j + 1L
+    } else if (ch == "-" && nxt(i) == "-") {
+      while (i <= n && chars[i] != "\n") i <- i + 1L
+      i <- i + 1L
+    } else if (ch == "/" && nxt(i) == "*") {
+      j <- i + 2L
+      while (j < n && !(chars[j] == "*" && chars[j + 1L] == "/")) {
+        if (chars[j] == "/" && chars[j + 1L] == "*")
+          stop("nested /* comment at offset ", i - 1L)
+        j <- j + 1L
+      }
+      if (j >= n) stop("unterminated /* comment at offset ", i - 1L)
+      i <- j + 2L
+    } else {
+      if (ch == "?") pos <- c(pos, i)
+      i <- i + 1L
+    }
   }
-  if (p != length(params))
-    stop(length(params), " parameters supplied but ", p, " placeholders")
-  sw_query(con, paste(out, collapse = ""))
+  pos
+}
+
+.sw_render_params <- function(sql, params) {
+  chars <- strsplit(sql, "")[[1]]
+  pos <- .sw_placeholder_positions(chars)
+  if (length(pos) > length(params))
+    stop("parameter ", length(params) + 1L, " not supplied")
+  if (length(pos) != length(params))
+    stop(length(params), " parameters supplied but ", length(pos), " placeholders")
+  for (k in seq_along(pos)) chars[pos[k]] <- .sw_literal(params[[k]])
+  paste(chars, collapse = "")
 }
 
 # On NUL bytes in parameters (GH #4): the other ports reject an embedded NUL

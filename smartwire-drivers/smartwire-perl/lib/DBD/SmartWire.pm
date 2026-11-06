@@ -11,9 +11,18 @@ package DBD::SmartWire;
 #   $sth->execute("O'Brien");
 #   while (my @row = $sth->fetchrow_array) { ... }
 #
-# DSN keys: host (required), database (required), port (default 5480),
-# security_level (0 prefer clear [default], 1 only clear, 2 prefer TLS,
-# 3 require TLS).
+# DSN keys: host (required), database (required; db and dbname are
+# aliases), port (default 5480), security_level (0 prefer clear [default],
+# 1 only clear, 2 prefer TLS, 3 require TLS), ssl_verify (none [default],
+# ca, full), ssl_root_cert (PEM file of the CA or the pinned appliance
+# certificate) and local_data_dir (the directory that confines
+# external-table file I/O). Each of the last four can also come from the
+# connect attributes with the sw_ prefix, for example
+# { sw_ssl_verify => 'full', sw_ssl_root_cert => '/etc/nz/ca.pem' }.
+# A DSN value wins over an attribute. An unknown DSN key fails the connect.
+#
+#   DBI->connect('dbi:SmartWire:host=nps;database=DEV;security_level=3;'
+#              . 'ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem', $u, $p);
 #
 # Parameters are bound by injection-safe client-side interpolation (see
 # Smart::Wire::Client::query_params — NPS's simple-query channel has no
@@ -45,11 +54,34 @@ sub CLONE { undef $drh }
 package DBD::SmartWire::dr;
 our $imp_data_size = 0;
 
+# DSN keys that connect accepts. db and dbname are aliases of database.
+# Any other key is refused, so a misspelt security option cannot be
+# dropped in silence (#87).
+our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
+    security_level ssl_verify ssl_root_cert local_data_dir);
+# Security options that the connect attribute hash can also give, with the
+# driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
+our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir);
+
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
-    # DSN: "host=...;database=...;port=...;security_level=..."
-    my %p = map { my ($k, $v) = split /=/, $_, 2; (lc($k // ''), $v) }
-            split /;/, ($dsn // '');
+    # DSN: "host=...;database=...;port=...;security_level=...;ssl_verify=..."
+    my %p;
+    for my $part (split /;/, ($dsn // '')) {
+        next if $part =~ /^\s*\z/;
+        my ($k, $v) = split /=/, $part, 2;
+        $k = lc($k // '');
+        $k =~ s/^\s+|\s+\z//g;
+        return $drh->set_err($DBI::stderr,
+            "connect failed: unknown DSN key '$k' (accepted: "
+            . join(', ', sort keys %DSN_KEYS) . ')')
+            unless $DSN_KEYS{$k};
+        $p{$k} = $v;
+    }
+    for my $k (@ATTR_KEYS) {
+        my $v = ref $attr eq 'HASH' ? delete $attr->{"sw_$k"} : undef;
+        $p{$k} //= $v;
+    }
     my $client = eval {
         Smart::Wire::Client->connect(
             host           => $p{host},
@@ -58,6 +90,9 @@ sub connect {
             user           => $user,
             password       => $auth,
             security_level => $p{security_level},
+            ssl_verify     => $p{ssl_verify},
+            ssl_root_cert  => $p{ssl_root_cert},
+            local_data_dir => $p{local_data_dir},
         );
     };
     if (!$client) {
@@ -80,13 +115,14 @@ our $imp_data_size = 0;
 sub prepare {
     my ($dbh, $statement, @attribs) = @_;
     my ($outer, $sth) = DBI::_new_sth($dbh, { Statement => $statement });
-    # count '?' placeholders outside string literals for NUM_OF_PARAMS
-    my ($in_str, $n) = (0, 0);
-    for my $ch (split //, $statement) {
-        $in_str = !$in_str if $ch eq "'";
-        $n++ if $ch eq '?' && !$in_str;
+    # count '?' placeholders outside literals, quoted identifiers and
+    # comments for NUM_OF_PARAMS, with the same lexer as the render (#80)
+    my @pos = eval { Smart::Wire::Client::_placeholder_positions($statement) };
+    if ($@) {
+        (my $e = $@) =~ s/ at .*//s;
+        return $dbh->set_err($DBI::stderr, $e);
     }
-    $sth->STORE(NUM_OF_PARAMS => $n);
+    $sth->STORE(NUM_OF_PARAMS => scalar @pos);
     return $outer;
 }
 
@@ -225,6 +261,45 @@ DBD::SmartWire - pure-Perl DBI driver for IBM Netezza (no ODBC)
 
 Thin DBI adapter over L<Smart::Wire::Client>, Smart Associates' pure-Perl NPS
 wire-protocol implementation. Verified live on NPS 7.2 and NPS 11.2.
+
+=head1 DSN KEYS
+
+=over 4
+
+=item host, port, database (aliases db, dbname)
+
+The appliance address and the database. The default port is 5480.
+
+=item security_level
+
+0 prefer clear (default), 1 only clear, 2 prefer TLS, 3 require TLS.
+
+=item ssl_verify
+
+none (default), ca (check the chain against ssl_root_cert) or full (also
+check the host name). Use ca or full in production.
+
+=item ssl_root_cert
+
+The PEM file of the CA, or of the pinned appliance certificate.
+
+=item local_data_dir
+
+The directory that confines external-table file I/O. Unset, the
+appliance can name any client file.
+
+=back
+
+security_level, ssl_verify, ssl_root_cert and local_data_dir can also come
+from the connect attributes with the C<sw_> prefix. A DSN value wins.
+An unknown DSN key fails the connect with an error.
+
+    my $dbh = DBI->connect(
+        'dbi:SmartWire:host=nps;database=DEV;security_level=3',
+        'admin', 'secret',
+        { RaiseError => 1, sw_ssl_verify => 'full',
+          sw_ssl_root_cert => '/etc/nz/ca.pem',
+          sw_local_data_dir => '/srv/nzdata' });
 
 =head1 AUTHOR
 

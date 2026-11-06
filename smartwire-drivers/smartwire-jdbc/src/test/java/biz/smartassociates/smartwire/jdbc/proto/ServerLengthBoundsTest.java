@@ -11,7 +11,8 @@ import java.nio.ByteBuffer;
 /**
  * Offline regression tests for #67 (server-chosen lengths are bounded before
  * allocation) and #72 (the DBOS varying-field walk is bounded and always
- * moves forward). Plain main(), no appliance.
+ * moves forward), and #81 (the 'Y' recLen, the varying length words and
+ * the 'D' inclLen are bounded by the body). Plain main(), no appliance.
  */
 public class ServerLengthBoundsTest {
     private static int checks = 0;
@@ -92,6 +93,70 @@ public class ServerLengthBoundsTest {
         d.offset[0] = 1;
         check(WireConnection.fieldPos(d, new byte[]{0, 0, 4, 0, 'a', 'b', 0, 0}, 0) == 6, "control: one 4-byte field ends at 6");
 
+        // #81 'Y': recLen and the varying length words are bounded by the body.
+        for (long recLen : new long[]{0x7ffffff0L, 0xffffffffL, 64}) {
+            WireConnection w = wc(new byte[0]);
+            m = fails(() -> tuple(w, ByteBuffer.allocate(8).putInt((int) recLen).putInt(0).array()));
+            check(m != null && m.contains("malformed server message") && m.contains("exceeds"),
+                    "'Y' recLen " + recLen + " must be refused, got " + m);
+            check(w.sock.isClosed(), "'Y' recLen refusal must close the socket");
+        }
+        for (int word : new int[]{0, 1, 0xffff, 7}) {     // record: 2 pad bytes + word + 2 bytes
+            WireConnection w = wc(new byte[0]);
+            byte[] body = ByteBuffer.allocate(10).putInt(6).put(new byte[]{0, 0, (byte) word, (byte) (word >>> 8), 'a', 'b'}).array();
+            m = fails(() -> tuple(w, body));
+            check(m != null && m.contains("varying field"), "'Y' varying word " + word + " must be refused, got " + m);
+            check(w.sock.isClosed(), "'Y' varying word refusal must close the socket");
+        }
+        WireConnection okY = wc(new byte[0]);
+        String[] row = tuple(okY, ByteBuffer.allocate(10).putInt(6).put(new byte[]{0, 0, 4, 0, 'a', 'b'}).array());
+        check("ab".equals(row[0]), "control: 'Y' VARCHAR 'ab' decodes, got " + row[0]);
+        // A short body: the tuple runs past rbuf inside the record walk.
+        WireConnection shortY = wc(new byte[0]);
+        m = fails(() -> tuple(shortY, new byte[]{0, 0}));
+        check(m != null && m.contains("malformed server message"), "'Y' 2-byte body must be refused, got " + m);
+
+        // #81 'D': inclLen must be >= 4 and fit in the body.
+        for (int inclLen : new int[]{0x7fffffff, 0, 3, -1, 9}) {
+            WireConnection w = wc(cat(frameT(), frame('D', ByteBuffer.allocate(5 + 1).put((byte) 0x80).putInt(inclLen).put((byte) 'x').array())));
+            m = fails(() -> w.query("SELECT 1"));
+            check(m != null && m.contains("malformed server message"), "'D' inclLen " + inclLen + " must be refused, got " + m);
+            check(w.sock.isClosed(), "'D' inclLen refusal must close the socket");
+        }
+        WireConnection okD = wc(cat(frameT(), frame('D', ByteBuffer.allocate(6).put((byte) 0x80).putInt(5).put((byte) '7').array()),
+                frame('Z', new byte[0])));
+        WireConnection.Result rs = okD.query("SELECT 1");
+        check(rs.rows.size() == 1 && "7".equals(rs.rows.get(0)[0]), "control: 'D' row with one value decodes");
+
         System.out.println("[OK] ServerLengthBoundsTest: " + checks + " checks passed");
+    }
+
+    private static String[] tuple(WireConnection w, byte[] body) throws Exception {
+        WireConnection.DbosDesc d = new WireConnection.DbosDesc();
+        d.numFields = 1; d.fixedFieldsSize = 2; d.nullsAllowed = 0;
+        d.type = new int[]{WireConnection.NZ_VARCHAR}; d.size = new int[]{10}; d.trueSize = new int[]{10};
+        d.offset = new int[]{0}; d.physField = new int[]{0}; d.fixedSize = new int[]{0};
+        java.lang.reflect.Field f = WireConnection.class.getDeclaredField("dbos"); f.setAccessible(true); f.set(w, d);
+        f = WireConnection.class.getDeclaredField("rbuf"); f.setAccessible(true); f.set(w, body);
+        f = WireConnection.class.getDeclaredField("rpos"); f.setAccessible(true); f.setInt(w, 0);
+        Method m = WireConnection.class.getDeclaredMethod("decodeDbosTuple", int.class); m.setAccessible(true);
+        try { return (String[]) m.invoke(w, 1); }
+        catch (InvocationTargetException e) { throw (Exception) e.getCause(); }
+    }
+
+    private static byte[] frame(char type, byte[] body) {
+        return ByteBuffer.allocate(9 + body.length).put((byte) type).putInt(0).putInt(body.length).put(body).array();
+    }
+
+    /** 'T' with one int4 column named "c". */
+    private static byte[] frameT() {
+        return frame('T', ByteBuffer.allocate(2 + 2 + 4 + 2 + 4 + 1).putShort((short) 1).put(new byte[]{'c', 0})
+                .putInt(23).putShort((short) 4).putInt(-1).put((byte) 0).array());
+    }
+
+    private static byte[] cat(byte[]... parts) {
+        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+        for (byte[] p : parts) o.writeBytes(p);
+        return o.toByteArray();
     }
 }

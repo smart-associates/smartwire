@@ -1,4 +1,5 @@
 Literal46.Run();
+Lexer80.Run();
 Tls39.Run();
 Kerberos42.Run();
 Malformed52.Run();

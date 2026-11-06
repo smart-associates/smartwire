@@ -595,23 +595,9 @@ class Connection:
         simple-query channel has no server-side binds). Strings are
         single-quoted with every quote doubled — on NPS a backslash is a
         literal character, so quote-doubling is the complete defence.
-        Placeholders inside string literals in the template are untouched."""
-        out = []
-        in_str = False
-        p = 0
-        for ch in sql:
-            if ch == "'":
-                in_str = not in_str
-            if ch == "?" and not in_str:
-                if p >= len(params):
-                    raise SmartWireError(f"parameter {p + 1} not supplied")
-                out.append(_literal(params[p]))
-                p += 1
-            else:
-                out.append(ch)
-        if p != len(params):
-            raise SmartWireError(f"{len(params)} parameters supplied but {p} placeholders")
-        return await self.query("".join(out))
+        Placeholders inside string literals, quoted identifiers and
+        comments in the template are untouched (#80)."""
+        return await self.query(_render_params(sql, params))
 
     async def close(self) -> None:
         self._w.close()
@@ -925,6 +911,59 @@ def _literal(v) -> str:
 # --- TLS certificate verification (GH #3) -----------------------------------
 
 _TLS_WARNED = False
+
+
+def _placeholder_positions(sql: str) -> list:
+    """Indexes of each '?' outside '...' literals, "..." identifiers (both
+    with doubled-quote escapes), -- comments and /* */ comments (#80).
+    An unterminated literal, identifier or block comment, or a nested
+    /*, raises SmartWireError: the server lexer decides, never a guess."""
+    pos, i, n = [], 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    kind = "string literal" if c == "'" else "quoted identifier"
+                    raise SmartWireError(f"unterminated {kind} at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                i = k + 1
+                break
+        elif sql.startswith("--", i):
+            k = sql.find("\n", i)
+            i = n if k < 0 else k + 1
+        elif sql.startswith("/*", i):
+            k = sql.find("*/", i + 2)
+            if k < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
+            if sql.find("/*", i + 2, k) >= 0:
+                raise SmartWireError(f"nested /* comment at offset {i}")
+            i = k + 2
+        else:
+            if c == "?":
+                pos.append(i)
+            i += 1
+    return pos
+
+
+def _render_params(sql: str, params: Sequence) -> str:
+    """Render '?' placeholders as literals; see _placeholder_positions."""
+    out, prev, p = [], 0, 0
+    for i in _placeholder_positions(sql):
+        if p >= len(params):
+            raise SmartWireError(f"parameter {p + 1} not supplied")
+        out.append(sql[prev:i])
+        out.append(_literal(params[p]))
+        p += 1
+        prev = i + 1
+    out.append(sql[prev:])
+    if p != len(params):
+        raise SmartWireError(f"{len(params)} parameters supplied but {p} placeholders")
+    return "".join(out)
 
 
 def _warn_unverified_tls_once() -> None:

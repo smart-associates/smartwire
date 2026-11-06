@@ -20,18 +20,22 @@
    the payload is reported UNVERIFIED, never OK; with --strict every
    UNVERIFIED payload is a failure (use --strict on the build hosts and in
    the release checklist).
+   #82: this build-output case is the ONLY check that may end UNVERIFIED
+   without --strict. Any other check that cannot run (an unreadable rpm tag,
+   an unreadable package) is a failure in every mode, so CI, which cannot
+   have the untracked build outputs, still fails on it.
 4. An installer whose manifest entry has no payloads, or in which no payload
    was checked, is a failure.
 
-A .pkg payload check needs macOS pkgutil; on other hosts a .pkg is reported
-SKIPPED, never OK.
+A .pkg is read in pure Python (verify_artifact.read_pkg: xar, gzip cpio), so
+it is checked on every host like the other formats (#82): payload, Scripts,
+PackageInfo and Distribution. No .pkg is ever SKIPPED.
 
 Exit status: 0 all checks pass, 1 any failure, 2 bad invocation.
 """
 import hashlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,9 +113,6 @@ def main(argv=None):
             failures.append("unrecognised installer name: %s" % name)
             continue
         driver, fmt = m.group(1) or "libnz", m.group(2)
-        if fmt == "pkg" and shutil.which("pkgutil") is None:
-            print("%s: SKIPPED (not FAILED), .pkg needs macOS pkgutil" % name)
-            continue
         payloads = drivers[driver].payloads.get(fmt) if driver in drivers else None
         if not payloads:
             failures.append("%s: manifest has no payloads for %s %s" % (name, driver, fmt))
@@ -123,7 +124,9 @@ def main(argv=None):
             continue
         for pr in problems:
             if pr.startswith(UNVERIFIED_PREFIX):
-                unverified.append("%s: %s" % (name, pr[len(UNVERIFIED_PREFIX):]))
+                # #82: only an absent build output may stay UNVERIFIED without
+                # --strict; any other check that could not run is a failure.
+                failures.append("%s: check could not run: %s" % (name, pr[len(UNVERIFIED_PREFIX):]))
             else:
                 failures.append("%s: %s" % (name, pr))
         n_git = n_build = 0
@@ -156,7 +159,7 @@ def main(argv=None):
         failures += ["UNVERIFIED in --strict mode: " + u for u in unverified]
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
-    print("installers checked: %d, failures: %d, unverified (build outputs or unreadable rpm tags): %d"
+    print("installers checked: %d, failures: %d, unverified (build outputs absent on this host): %d"
           % (len(files), len(failures), len(unverified)))
     return 1 if failures else 0
 

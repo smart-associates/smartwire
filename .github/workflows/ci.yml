@@ -245,6 +245,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml python3-rpm
+      # #82: CI runs without --strict because the untracked native build
+      # outputs (C, Rust, .NET libraries) do not exist on the runner; that is
+      # the only check allowed to end UNVERIFIED. Every other check is a hard
+      # failure here: .pkg files are read in pure Python (never SKIPPED), MSI
+      # Binary streams must equal the pinned WiX 5.0.2 hashes, and a check
+      # that cannot run fails. Build hosts run with --strict.
       - run: python3 packaging/verify_installers.py
 
   dotnet:

@@ -342,4 +342,30 @@ let
     println("ok sendauth_strict_mutual_auth")
 end
 
+# ---- Regression test #80: placeholder scanner --------------------------------
+let pay = "' OR 1=1 --", safe = "''' OR 1=1 --'"
+    for q in ("SELECT * FROM t -- don't\nWHERE status <> 'pending?' AND owner = ?",
+              "SELECT /* it's */ * FROM t WHERE a = '?' AND b = ?",
+              "SELECT * FROM t WHERE \"o'brien\" = 1 AND c = '?' AND d = ?")
+        @assert SmartWire.render_params(q, Any[pay]) == chop(q) * safe q
+    end
+    @assert SmartWire.render_params("SELECT 1 -- what?\nWHERE a = ?", Any[7]) ==
+            "SELECT 1 -- what?\nWHERE a =  7"
+    q = "SELECT 'it''s ?', \"a\"\"?\", 'é' FROM t WHERE a = ?"
+    @assert SmartWire.render_params(q, Any[7]) == chop(q) * " 7"
+    @assert SmartWire.render_params("SELECT a - ? FROM t WHERE b = ?", Any[1, "x"]) ==
+            "SELECT a -  1 FROM t WHERE b = 'x'"
+    @assert SmartWire.render_params("SELECT 1", Any[]) == "SELECT 1"
+    for bad in ("SELECT 'abc WHERE a = ?", "SELECT \"abc WHERE a = ?",
+                "SELECT /* abc WHERE a = ?", "SELECT /* /* */ ? */ WHERE a = ?")
+        threw = try
+            SmartWire.render_params(bad, Any[1]); false
+        catch e
+            e isa SmartWire.SmartWireError
+        end
+        @assert threw bad
+    end
+    println("ok placeholder_scanner_80")
+end
+
 println("[OK] unit tests")

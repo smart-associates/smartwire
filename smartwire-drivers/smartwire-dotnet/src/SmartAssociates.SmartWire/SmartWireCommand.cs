@@ -13,7 +13,8 @@ namespace SmartAssociates.SmartWire;
 /// backslash is a literal character, so quote-doubling is the complete
 /// injection defence); numbers/booleans go in bare; null becomes NULL;
 /// dates/times become typed literals matching the ISO DateStyle set at
-/// connect. Placeholders inside string literals in the SQL are untouched.
+/// connect. Placeholders inside string literals, double-quoted identifiers
+/// and -- or block comments in the SQL are untouched (GH #80).
 /// </summary>
 public sealed class SmartWireCommand : DbCommand
 {
@@ -65,32 +66,84 @@ public sealed class SmartWireCommand : DbCommand
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
 
-    /// <summary>Substitute @name parameters for their SQL literals, skipping
-    /// matches inside single-quoted string literals.</summary>
+    /// <summary>Substitute @name parameters for their SQL literals (GH #80).
+    /// The scanner skips '...' literals and "..." identifiers (a doubled
+    /// quote is an escape), -- comments to end of line and nested block
+    /// comments, so an @name counts only outside all of them. An
+    /// unterminated literal, identifier or block comment throws, because a
+    /// guess there lets a bound value become SQL.</summary>
     internal string Render()
     {
         if (_params.Count == 0) return CommandText;
         var sql = CommandText;
         var outp = new StringBuilder(sql.Length + 32);
-        bool inStr = false;
-        for (int i = 0; i < sql.Length; i++)
+        int n = sql.Length;
+        int i = 0;
+        while (i < n)
         {
             char ch = sql[i];
-            if (ch == '\'') inStr = !inStr;
-            if (ch == '@' && !inStr)
+            int start = i;
+            if (ch == '\'' || ch == '"')
+            {
+                i++;
+                while (true)
+                {
+                    if (i >= n)
+                        throw new SmartWireException(ch == '\''
+                            ? "unterminated string literal in SQL text"
+                            : "unterminated quoted identifier in SQL text");
+                    if (sql[i] == ch)
+                    {
+                        i++;
+                        if (i < n && sql[i] == ch) { i++; continue; }
+                        break;
+                    }
+                    i++;
+                }
+                outp.Append(sql, start, i - start);
+            }
+            else if (ch == '-' && i + 1 < n && sql[i + 1] == '-')
+            {
+                while (i < n && sql[i] != '\n') i++;
+                outp.Append(sql, start, i - start);
+            }
+            else if (ch == '/' && i + 1 < n && sql[i + 1] == '*')
+            {
+                int depth = 0;
+                while (true)
+                {
+                    if (i >= n) throw new SmartWireException("unterminated block comment in SQL text");
+                    if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') { depth++; i += 2; }
+                    else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/')
+                    {
+                        depth--; i += 2;
+                        if (depth == 0) break;
+                    }
+                    else i++;
+                }
+                outp.Append(sql, start, i - start);
+            }
+            else if (ch == '@')
             {
                 int j = i + 1;
-                while (j < sql.Length && (char.IsLetterOrDigit(sql[j]) || sql[j] == '_')) j++;
-                string name = sql[i..j];
-                var p = _params.Find(name);
+                while (j < n && (char.IsLetterOrDigit(sql[j]) || sql[j] == '_')) j++;
+                var p = _params.Find(sql[i..j]);
                 if (p is not null)
                 {
                     outp.Append(Literal(p.Value));
-                    i = j - 1;
-                    continue;
+                    i = j;
+                }
+                else
+                {
+                    outp.Append(ch);
+                    i++;
                 }
             }
-            outp.Append(ch);
+            else
+            {
+                outp.Append(ch);
+                i++;
+            }
         }
         return outp.ToString();
     }

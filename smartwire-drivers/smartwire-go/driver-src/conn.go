@@ -674,7 +674,14 @@ func DialOpen(d Dialer, dsn string) (_ driver.Conn, err error) {
 }
 
 func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
-	o := c.opts
+	// GH #86: each connection works on a private copy. ssl() deletes
+	// sslrootcert and handlePgpass writes password into cn.opts; on the
+	// shared Connector map that weakened the TLS policy of every later
+	// connection from this Connector.
+	o := make(values, len(c.opts))
+	for k, v := range c.opts {
+		o[k] = v
+	}
 
 	cn = &conn{
 		opts:   o,
@@ -1699,10 +1706,12 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 	lquery := strings.ToLower(query)
 	st := &stmt{cn: cn, name: stmtName, query: query}
 
-	var placeholder string
-	placeholder = "?"
-
-	placeholderCount := strings.Count(query, placeholder)
+	// GH #80: count with the same lexer as nzInterpolate, so a '?' inside a
+	// literal, identifier or comment is not a parameter.
+	placeholderCount := 0
+	if err := scanSQLPlaceholders(query, func(int) error { placeholderCount++; return nil }); err != nil {
+		return nil, err
+	}
 	st.paramTyps = make([]oid.Oid, placeholderCount)
 
 	index := strings.Index(lquery, "select")
@@ -1726,7 +1735,19 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 	}
 	// For the describe request we must send the query with placeholders
 	// neutralised (the row shape doesn't depend on bind values).
-	query = strings.ReplaceAll(query, placeholder, "NULL")
+	// GH #80: only real placeholders, not a '?' inside a literal or comment.
+	{
+		var nb strings.Builder
+		seg := 0
+		_ = scanSQLPlaceholders(query, func(i int) error { // already validated above
+			nb.WriteString(query[seg:i])
+			nb.WriteString("NULL")
+			seg = i + 1
+			return nil
+		})
+		nb.WriteString(query[seg:])
+		query = nb.String()
+	}
 	// " ANALYZE" after a ';' is a syntax error on both generations (live,
 	// #11), so a trailing ';' is dropped from the describe.
 	query = strings.TrimRight(query, "; \t\r\n")
@@ -4460,39 +4481,100 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			return "", fmt.Errorf("unknown type of parameter: %T", a)
 		}
 	}
-	// One left-to-right pass with quote tracking, the same semantics as the C
-	// reference (smartwire_query_params): a ? inside a '...' literal is text,
-	// and substituted values are never re-scanned. The previous
-	// strings.Replace-in-a-loop restarted from the beginning each time, so a
-	// bound value containing '?' swallowed the next placeholder and the next
-	// value landed INSIDE the first one's quotes -- corrupt SQL, and a
-	// second-order injection vector.
+	// One left-to-right pass (GH #80): scanSQLPlaceholders skips '...'
+	// literals, "..." identifiers, -- and block comments the way the server
+	// lexer does, so a '?' counts only outside all of them, and substituted
+	// values are never re-scanned. (The older strings.Replace loop let a
+	// bound value containing '?' swallow the next placeholder.)
 	var out strings.Builder
-	inStr := false
 	next := 0
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if ch == '\'' {
-			inStr = !inStr
+	seg := 0
+	err := scanSQLPlaceholders(query, func(i int) error {
+		if next >= len(arg) {
+			return fmt.Errorf("statement has more ? placeholders than the %d parameters supplied", len(arg))
 		}
-		if ch == '?' && !inStr {
-			if next >= len(arg) {
-				return "", fmt.Errorf("statement has more ? placeholders than the %d parameters supplied", len(arg))
-			}
-			str, err := renderArg(arg[next])
-			if err != nil {
-				return "", err
-			}
-			next++
-			out.WriteString(str)
-			continue
+		str, err := renderArg(arg[next])
+		if err != nil {
+			return err
 		}
-		out.WriteByte(ch)
+		next++
+		out.WriteString(query[seg:i])
+		out.WriteString(str)
+		seg = i + 1
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
+	out.WriteString(query[seg:])
 	if next != len(arg) {
 		return "", fmt.Errorf("got %d parameters but the statement has %d ? placeholders", len(arg), next)
 	}
 	return out.String(), nil
+}
+
+// scanSQLPlaceholders calls fn with the byte offset of each '?' placeholder
+// in query. It skips '...' literals and "..." identifiers (a doubled quote
+// is an escape), -- comments to end of line and nested block comments
+// (GH #80). An unterminated literal, identifier or block comment is an
+// error: a guess there is how a bound value becomes SQL.
+func scanSQLPlaceholders(query string, fn func(i int) error) error {
+	n := len(query)
+	for i := 0; i < n; {
+		ch := query[i]
+		switch {
+		case ch == '\'' || ch == '"':
+			i++
+			for {
+				if i >= n {
+					if ch == '\'' {
+						return fmt.Errorf("unterminated string literal in SQL text")
+					}
+					return fmt.Errorf("unterminated quoted identifier in SQL text")
+				}
+				if query[i] == ch {
+					i++
+					if i < n && query[i] == ch {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+		case ch == '-' && i+1 < n && query[i+1] == '-':
+			for i < n && query[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < n && query[i+1] == '*':
+			depth := 0
+			for {
+				if i >= n {
+					return fmt.Errorf("unterminated block comment in SQL text")
+				}
+				if query[i] == '/' && i+1 < n && query[i+1] == '*' {
+					depth++
+					i += 2
+				} else if query[i] == '*' && i+1 < n && query[i+1] == '/' {
+					depth--
+					i += 2
+					if depth == 0 {
+						break
+					}
+				} else {
+					i++
+				}
+			}
+		case ch == '?':
+			if err := fn(i); err != nil {
+				return err
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return nil
 }
 
 func (st *stmt) execQuery(arg []driver.Value) (r driver.Rows, err error) {
