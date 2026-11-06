@@ -4,6 +4,7 @@ package smartwire
 // options shared across connections). No appliance, no network.
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"net"
@@ -86,7 +87,7 @@ func TestConnectorOpenDoesNotMutateSharedOpts(t *testing.T) {
 	}}
 	before := len(c.opts)
 	for i := 0; i < 2; i++ {
-		if _, err := c.open(t.Context()); !errors.Is(err, errNoDial) {
+		if _, err := c.open(context.Background()); !errors.Is(err, errNoDial) {
 			t.Fatalf("open %d: err = %v, want the dial error", i, err)
 		}
 	}
