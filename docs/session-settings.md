@@ -163,3 +163,12 @@ A driver keeps at most the last 100 NOTICE messages of one statement. It drops o
 
 ### 9.8 Cost per connection
 The driver loads and checks the shipped catalog and the time zone list once per process. It reloads the site catalog only when its path, size or modification time changes.
+
+### 9.9 Rules added after the second review
+1. **Trust on every connect.** The driver runs the trust checks of the site catalog, the machine file and the user file on every connect. A cache may save only the parsing, never the trust check.
+2. **Long numbers.** An `int` or `number` input longer than 64 characters is the normal value error before any parse. A parse error is always the normal value error, never a runtime exception.
+3. **A cancel that fails.** If the timer cannot send the cancel, the driver logs a WARNING with the cause, and the statement runs on. The driver clears its "timeout fired" flag, so a later error of that statement is never reported as a timeout. A cancel connect error from `cancel()` is the driver's normal error class, and the driver closes the socket.
+4. **cancel() with nothing to cancel.** When nothing of the object runs, `cancel()` returns and does nothing, whether or not the server sent a `K`. The no-key error of 9.6.1 applies only while a statement runs.
+5. **Number literal.** An integral value with a magnitude below 1e15 is its integer digits. Every other value is written in scientific form from its shortest round-trip digits: the first digit, then `.` and the other digits if there are any, then `e`, then the exponent with a `-` sign if negative, no `+` and no leading zeros. Examples: `1e15`, `1.5e20`, `1e-7`, `2.5e-10`.
+6. **Site row names.** A site row replaces a shipped row when their names are equal after normalisation (section 3).
+7. **Cancel after close.** A cancel that a timer or `cancel()` sends just after `close()` can reach a backend pid that the server has given to a new session. This is the same protocol limit as 9.6.5, and the client cannot close it.
