@@ -324,13 +324,57 @@ def test_windows_acl_verdict():
     def fake(target):
         seen.append(target)
         return (SYS, ok_aces) if len(seen) == 1 else (USERS, ok_aces)
+    fake_msvcrt = mock.MagicMock()
+    fake_msvcrt.get_osfhandle = lambda fd: 1000 + fd
     with mock.patch.object(session.os, "name", "nt"), \
+            mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}), \
             mock.patch.object(session, "_windows_security", fake):
         _expect(session.SettingError,
                 lambda: session._check_owner(r"C:\PD\SW\session.conf", None,
-                                             "machine"),
+                                             "machine", 7),
                 "its folder", "owned by " + USERS)
-    assert len(seen) == 2
+    # The file by its open handle; the folder by path.
+    assert seen[0] == 1007 and isinstance(seen[1], str), seen
+
+
+def test_links_refused():
+    real = _file("real.conf", "[default]\npriority = LOW\n")
+    link = os.path.join(TMP, "link.conf")
+    os.symlink(real, link)
+    _expect(session.SettingError,
+            lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": link}),
+            link, "symbolic link")
+    d = tempfile.mkdtemp(prefix="sw102d-")
+    _file_in = os.path.join(d, "session.conf")
+    with open(_file_in, "w") as f:
+        f.write("[default]\n")
+    os.chmod(_file_in, 0o600)
+    dlink = os.path.join(TMP, "dirlink")
+    os.symlink(d, dlink)
+    p = os.path.join(dlink, "session.conf")
+    _expect(session.SettingError,
+            lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
+            "its folder", "symbolic link")
+    # A Windows junction: lstat reports FILE_ATTRIBUTE_REPARSE_POINT.
+    st = mock.Mock(st_mode=0o40755, st_file_attributes=0x400)
+    assert session._is_link(st)
+    assert not session._is_link(mock.Mock(st_mode=0o100600,
+                                          st_file_attributes=0x20))
+
+
+def test_check_and_read_use_one_descriptor():
+    # The checked fd is the read fd: swap the path after the check and the
+    # read must still see the checked content.
+    good = _file("swap.conf", "[default]\npriority = LOW\n")
+    evil = _file("evil.conf", "[default]\npriority = CRITICAL\n")
+    real_check = session._check_owner
+
+    def check_then_swap(path, st, kind, fd=None):
+        real_check(path, st, kind, fd)
+        os.replace(evil, good)
+    with mock.patch.object(session, "_check_owner", check_then_swap):
+        r = _resolve(env={"SMARTWIRE_SESSION_USER_FILE": good})
+    assert r["priority"][0] == "LOW", r
 
 
 # ------------------------------------------------------------ site catalog
@@ -587,6 +631,34 @@ def test_cancel_only_while_running():
     assert not isinstance(exc, smartwire.QueryTimeoutError)
     assert srv.cancels == [(16, 80877102, PID, KEY)]
     cur.execute("select 1")
+    c.close()
+
+
+def test_tls_cancel_warns_once():
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv)
+    cur = c.cursor()
+    with mock.patch.object(core, "_is_tls_socket", lambda s: True), \
+            mock.patch.object(c.log, "warning") as warn:
+        for _ in range(2):
+            threading.Timer(0.3, c.cancel).start()
+            _expect(smartwire.ProgrammingError,
+                    lambda: cur.execute("select SLOWQUERY"), "cancelled")
+            srv.cancelled.clear()
+    tls = [a for a in warn.call_args_list if "plaintext" in a[0][0]]
+    assert len(tls) == 1, warn.call_args_list
+    assert len(srv.cancels) == 2, "the cancel must still be sent"
+    c.close()
+    # A plain session never warns.
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv)
+    with mock.patch.object(c.log, "warning") as warn:
+        threading.Timer(0.3, c.cancel).start()
+        _expect(smartwire.ProgrammingError,
+                lambda: c.cursor().execute("select SLOWQUERY"), "cancelled")
+    assert not any("plaintext" in a[0][0] for a in warn.call_args_list)
     c.close()
 
 

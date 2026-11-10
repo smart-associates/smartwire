@@ -278,33 +278,82 @@ def windows_acl_verdict(kind, owner_sid, aces, user_sid=None):
     return None
 
 
-def _windows_security(path):
-    """(owner SID, aces) of path through advapi32, with no pywin32."""
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_link(st):
+    """A symlink, junction or other reparse point (os.lstat result)."""
+    return (stat.S_ISLNK(st.st_mode)
+            or bool(getattr(st, "st_file_attributes", 0)
+                    & FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def _advapi():
     import ctypes
     from ctypes import wintypes
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    PV = ctypes.c_void_p
+    PPV = ctypes.POINTER(ctypes.c_void_p)
+    advapi.GetSecurityInfo.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                       wintypes.DWORD, PPV, PPV, PPV, PPV,
+                                       PPV]
+    advapi.GetSecurityInfo.restype = wintypes.DWORD
+    advapi.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                             wintypes.DWORD, PPV, PPV, PPV,
+                                             PPV, PPV]
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.ConvertSidToStringSidW.argtypes = [PV, ctypes.POINTER(
+        wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi.GetAce.argtypes = [PV, wintypes.DWORD, PPV]
+    advapi.GetAce.restype = wintypes.BOOL
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, PV,
+                                           wintypes.DWORD,
+                                           ctypes.POINTER(wintypes.DWORD)]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [PV]
+    kernel.LocalFree.restype = PV
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return ctypes, wintypes, advapi, kernel
+
+
+def _sid_text(ctypes, wintypes, advapi, kernel, psid):
+    out = wintypes.LPWSTR()
+    if not advapi.ConvertSidToStringSidW(psid, ctypes.byref(out)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return out.value
+    finally:
+        kernel.LocalFree(ctypes.cast(out, ctypes.c_void_p))
+
+
+def _windows_security(target):
+    """(owner SID, aces) through advapi32, with no pywin32. target is an
+    open file handle (int, from msvcrt.get_osfhandle) or a path (str)."""
+    ctypes, wintypes, advapi, kernel = _advapi()
     owner = ctypes.c_void_p()
     dacl = ctypes.c_void_p()
     sd = ctypes.c_void_p()
-    rc = advapi.GetNamedSecurityInfoW(
-        ctypes.c_wchar_p(path), 1, 0x1 | 0x4, ctypes.byref(owner), None,
-        ctypes.byref(dacl), None, ctypes.byref(sd))
+    if isinstance(target, int):
+        rc = advapi.GetSecurityInfo(target, 1, 0x1 | 0x4, ctypes.byref(owner),
+                                    None, ctypes.byref(dacl), None,
+                                    ctypes.byref(sd))
+    else:
+        rc = advapi.GetNamedSecurityInfoW(target, 1, 0x1 | 0x4,
+                                          ctypes.byref(owner), None,
+                                          ctypes.byref(dacl), None,
+                                          ctypes.byref(sd))
     if rc != 0:
-        raise OSError(rc, "GetNamedSecurityInfoW failed")
-
-    def sid_text(psid):
-        out = ctypes.c_wchar_p()
-        if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(psid),
-                                             ctypes.byref(out)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return out.value
-        finally:
-            kernel.LocalFree(out)
-
+        raise OSError(rc, "GetSecurityInfo failed")
     try:
-        owner_sid = sid_text(owner.value)
+        owner_sid = _sid_text(ctypes, wintypes, advapi, kernel, owner.value)
         if not dacl.value:
             return owner_sid, None
         count = ctypes.cast(dacl.value + 4,
@@ -319,7 +368,8 @@ def _windows_security(path):
             if ace_type in (ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE):
                 mask = ctypes.cast(ace.value + 4, ctypes.POINTER(
                     wintypes.DWORD)).contents.value
-                aces.append((ace_type, flags, sid_text(ace.value + 8), mask))
+                aces.append((ace_type, flags, _sid_text(
+                    ctypes, wintypes, advapi, kernel, ace.value + 8), mask))
             else:
                 aces.append((ace_type, flags, None, None))
         return owner_sid, aces
@@ -328,11 +378,7 @@ def _windows_security(path):
 
 
 def _windows_user_sid():
-    import ctypes
-    from ctypes import wintypes
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    ctypes, wintypes, advapi, kernel = _advapi()
     token = wintypes.HANDLE()
     if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x8,
                                    ctypes.byref(token)):
@@ -345,43 +391,44 @@ def _windows_user_sid():
                                           ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
         psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
-        out = ctypes.c_wchar_p()
-        if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(psid),
-                                             ctypes.byref(out)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return out.value
-        finally:
-            kernel.LocalFree(out)
+        return _sid_text(ctypes, wintypes, advapi, kernel, psid)
     finally:
         kernel.CloseHandle(token)
 
 
-def _check_windows(path, kind):
-    targets = [path]
+def _check_windows(path, kind, fd):
+    """The open file (by handle) and, for the machine file, its folder (by
+    path, after the reparse check)."""
+    import msvcrt
+    targets = [(path, msvcrt.get_osfhandle(fd))]
     if kind == "machine":
-        targets.append(os.path.dirname(os.path.abspath(path)))
+        folder = os.path.dirname(os.path.abspath(path))
+        targets.append((folder, folder))
     user_sid = _windows_user_sid() if kind == "user" else None
-    for target in targets:
+    for label, target in targets:
         try:
             owner_sid, aces = _windows_security(target)
         except OSError as exc:
             raise SettingError("the %s session file %s is refused: cannot "
                                "read the security of %s: %s"
-                               % (kind, path, target, exc))
+                               % (kind, path, label, exc))
         why = windows_acl_verdict(kind, owner_sid, aces, user_sid)
         if why:
             raise SettingError("the %s session file %s is refused: %s%s"
-                               % (kind, path, "" if target == path else
-                                  "its folder %s: " % target, why))
+                               % (kind, path, "" if label == path else
+                                  "its folder %s: " % label, why))
 
 
-def _check_owner(path, st, kind):
+def _check_owner(path, st, kind, fd=None):
+    """st is os.fstat of the open fd: the check and the read use one file."""
     if os.name == "nt":
-        _check_windows(path, kind)
+        _check_windows(path, kind, fd)
         return
     if os.name != "posix":
         return
+    if not stat.S_ISREG(st.st_mode):
+        raise SettingError("the %s session file %s is refused: it is not a "
+                           "regular file" % (kind, path))
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise SettingError("the %s session file %s is refused: it is group-"
                            "writable or world-writable" % (kind, path))
@@ -391,6 +438,45 @@ def _check_owner(path, st, kind):
                            "uid %d, not %s" % (kind, path, st.st_uid,
                                                "root" if kind == "machine"
                                                else "the current user"))
+
+
+def _open_checked(path, kind):
+    """Refuse a link or reparse point (the file or its folder), open the
+    file, check it through the open descriptor, and return a text file
+    object on that descriptor. None when the file does not exist."""
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SettingError("cannot read the %s session file %s: %s"
+                           % (kind, path, exc))
+    folder = os.path.dirname(os.path.abspath(path))
+    if _is_link(lst):
+        raise SettingError("the %s session file %s is refused: it is a "
+                           "symbolic link, junction or reparse point"
+                           % (kind, path))
+    try:
+        if _is_link(os.lstat(folder)):
+            raise SettingError("the %s session file %s is refused: its folder"
+                               " %s is a symbolic link, junction or reparse "
+                               "point" % (kind, path, folder))
+    except OSError as exc:
+        raise SettingError("cannot read the folder of the %s session file "
+                           "%s: %s" % (kind, path, exc))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SettingError("cannot read the %s session file %s: %s"
+                           % (kind, path, exc))
+    try:
+        _check_owner(path, os.fstat(fd), kind, fd)
+        return open(fd, "r", encoding="utf-8", closefd=True)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _section_matches(section, host, port, database):
@@ -405,14 +491,9 @@ def _section_matches(section, host, port, database):
 def read_file(path, kind, host, port, database):
     """Returns {key: value} for this target: [default], then the matching
     [host:port/database] section on top. A missing file gives {}."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
+    f = _open_checked(path, kind)
+    if f is None:
         return {}
-    except OSError as exc:
-        raise SettingError("cannot read the %s session file %s: %s"
-                           % (kind, path, exc))
-    _check_owner(path, st, kind)
     # Only '=' separates key and value: ':' stays free for the
     # [host:port/database] section names (configparser never splits a
     # section header).
@@ -421,7 +502,7 @@ def read_file(path, kind, host, port, database):
         inline_comment_prefixes=None, interpolation=None,
         default_section="\x00none", strict=True)
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with f:
             parser.read_file(f, source=path)
     except configparser.MissingSectionHeaderError as exc:
         raise SettingError("cannot parse the %s session file %s: line %s: "

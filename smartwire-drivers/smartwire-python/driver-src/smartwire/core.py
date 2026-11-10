@@ -1211,6 +1211,11 @@ TERMINATE = b'X'
 CLOSE = b'C'
 
 
+def _is_tls_socket(sock):
+    import ssl
+    return isinstance(sock, ssl.SSLSocket)
+
+
 def _server_text(exc):
     """The server error text, without the 'ERROR:' prefix and the NUL."""
     text = str(exc.args[0] if isinstance(exc, Exception) and exc.args
@@ -1365,6 +1370,7 @@ class Connection():
     _local_data_dir = None
     _extab_refused = None
     _timed_out = None
+    _cancel_tls_warned = False
     _query_timeout_source = None
 
     # DBAPI Extension: supply exceptions as attributes on the connection
@@ -1934,6 +1940,15 @@ class Connection():
                                  "connection cannot cancel a statement")
         pid, key = self._backend_key_data
         packet = struct.pack("!iiii", 16, 80877102, pid, key)
+        # NPS does TLS only inside its own handshake: a TLS-first cancel
+        # socket hangs, and a plaintext cancel works on a TLS session
+        # (measured on 7.2 and 11.2). So the cancel stays plaintext.
+        if not self._cancel_tls_warned and _is_tls_socket(self._usock):
+            self._cancel_tls_warned = True
+            self.log.warning(
+                "query cancel on a TLS session is sent in plaintext: an "
+                "observer on the network learns this session's cancel key "
+                "and can cancel its statements (no data is exposed)")
         target = self._cancel_target
         if len(target) == 1:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
