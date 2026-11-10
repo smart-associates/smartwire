@@ -585,12 +585,17 @@ public final class WireConnection {
      *  must make sure a statement of this connection runs (the guard is in
      *  SmartWireConnection). Without a 'K' message there is nothing to send. */
     /** True when this session runs over TLS. */
+    public boolean hasBackendKey(){ return haveBackendKey; }
+
+    /** 9.7: at most this many NOTICE messages per statement; older ones drop. */
+    static final int MAX_NOTICES=100;
+
     public boolean isTls(){ return sock instanceof javax.net.ssl.SSLSocket; }
 
     public void sendCancel() throws IOException {
         if(!haveBackendKey) throw new IOException("cancel: the server sent no BackendKeyData ('K') in the handshake");
         try(Socket c=new Socket()){
-            c.connect(new java.net.InetSocketAddress(host,port), 10000);
+            c.connect(new java.net.InetSocketAddress(host,port), 5000);   // 9.6.3
             c.setTcpNoDelay(true);
             OutputStream o=c.getOutputStream();
             o.write(cancelRequest(backendPid, backendKey)); o.flush();
@@ -963,6 +968,7 @@ public final class WireConnection {
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
                 lastNotices.add(new String(readN(readI32()),StandardCharsets.UTF_8).trim());
+                if(lastNotices.size()>MAX_NOTICES) lastNotices.remove(0);
                 break;
             }
             case 'P': case 'L': {      // portal name / log — informational, skip body

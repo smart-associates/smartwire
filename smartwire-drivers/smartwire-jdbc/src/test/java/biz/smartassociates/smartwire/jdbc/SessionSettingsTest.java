@@ -44,6 +44,14 @@ public class SessionSettingsTest {
             precedence();
             fileErrors();
             siteCatalog();
+            catalogRules();
+            siteTrustAndCache();
+            givenTwice();
+            folderVariables();
+            noCancelKey();
+            lateTimerDoesNotCancelNextRun();
+            cancelSendsOutsideTheLock();
+            noticeCap();
             windowsChecks();
             linksAndRaces();
             plainCancelWarning();
@@ -85,8 +93,8 @@ public class SessionSettingsTest {
         e.putIfAbsent(SessionSettings.ENV_MACHINE_FILE, "");
         e.putIfAbsent(SessionSettings.ENV_USER_FILE, "");
         s.env = e;
-        s.machineOwner = System.getProperty("user.name");   // tests do not run as root
-        s.userOwner = System.getProperty("user.name");
+        try { s.machineUid = SessionSettings.processUid(); s.userUid = s.machineUid; }   // tests do not run as root
+        catch (SQLException ex) { throw new IllegalStateException(ex); }
         return s;
     }
 
@@ -172,7 +180,13 @@ public class SessionSettingsTest {
         check(ok("inlist_threshold", "+10").equals("10"), "int with sign");
         bad("inlist_threshold", "1", "below the minimum 2");
         bad("inlist_threshold", "2147483648", "above the maximum");
-        bad("inlist_threshold", "99999999999999999999999", "above the maximum");
+        bad("inlist_threshold", "99999999999999999999999", "outside the 64-bit integer range");
+        bad("inlist_threshold", "9223372036854775808", "outside the 64-bit integer range");
+        bad("factrel_size_threshold", "1e999999999", "finite decimal");
+        bad("factrel_size_threshold", "1e2147483648", "finite decimal");
+        bad("factrel_size_threshold", "-1e999999999", "finite decimal");
+        check(ok("factrel_size_threshold", "1e20").equals("1e20"), "number >= 1e15 uses the e form: " + ok("factrel_size_threshold", "1e20"));
+        check(ok("factrel_size_threshold", "123456789012345").equals("123456789012345"), "integral below 1e15 is digits");
         bad("inlist_threshold", "3.5", "decimal integer");
         bad("inlist_threshold", "1e3", "decimal integer");
         bad("inlist_threshold", "5; DROP", "decimal integer");
@@ -208,6 +222,10 @@ public class SessionSettingsTest {
         bad("time_zone", "-02:00", "offset is not allowed");
         bad("time_zone", "Mars/Olympus", "not an IANA time zone");
         bad("time_zone", "", "offset is not allowed");
+        for (String z : new String[]{"Etc/GMT+5", "Etc/GMT-3", "GMT0", "Etc/UTC+1", "UTC+05:30", "Etc/GMT0", "5"})
+            bad("time_zone", z, "offset is not allowed");
+        check(ok("time_zone", "Etc/UTC").equals("Etc/UTC"), "Etc/UTC accepted");
+        check(ok("time_zone", "America/Argentina/Buenos_Aires").equals("America/Argentina/Buenos_Aires"), "deep zone accepted");
     }
 
     // ---- unknown name and inactive row -------------------------------------
@@ -329,16 +347,21 @@ public class SessionSettingsTest {
             "user file " + ww, "world-writable");
         Path good = file("good.conf", "[default]\ntime_zone = UTC\n");
         SessionSettings.Sources s = sources(map(SessionSettings.ENV_MACHINE_FILE, good.toString()));
-        s.machineOwner = "root-but-not-me";
-        expectError("machine file not owned by root", () -> SessionSettings.resolve(s, null, "h", 5480, "D"),
-            "machine file " + good, "owned by '" + System.getProperty("user.name") + "', not by 'root-but-not-me'");
+        s.machineUid = 987654;
+        expectError("machine file not owned by the expected uid", () -> SessionSettings.resolve(s, null, "h", 5480, "D"),
+            "machine file " + good, "owned by uid " + SessionSettings.processUid(), "not by uid 987654");
         SessionSettings.Sources u = sources(map(SessionSettings.ENV_USER_FILE, good.toString()));
-        u.userOwner = "someone-else";
-        expectError("user file owned by another user", () -> SessionSettings.resolve(u, null, "h", 5480, "D"),
-            "user file " + good, "not by 'someone-else'");
-        // The default owners: machine file root, user file the current user.
+        u.userUid = 987655;
+        expectError("user file owned by another uid", () -> SessionSettings.resolve(u, null, "h", 5480, "D"),
+            "user file " + good, "not by uid 987655");
+        // The default owners: machine file uid 0, user file the process uid,
+        // which -Duser.name cannot change (9.5).
         SessionSettings.Sources d = new SessionSettings.Sources();
-        check("root".equals(d.machineOwner) && System.getProperty("user.name").equals(d.userOwner), "default owners");
+        String saved = System.getProperty("user.name");
+        System.setProperty("user.name", "root-impostor");
+        try {
+            check(d.machineUid == 0 && d.userUid() == SessionSettings.processUid(), "default owners by uid, not by user.name");
+        } finally { System.setProperty("user.name", saved); }
     }
 
     // ---- Windows owner and ACL rules (pure functions; no Windows needed) -----
@@ -376,6 +399,20 @@ public class SessionSettingsTest {
             .setPermissions(java.nio.file.attribute.AclEntryPermission.WRITE_DATA, java.nio.file.attribute.AclEntryPermission.APPEND_DATA)
             .setFlags(java.nio.file.attribute.AclEntryFlag.DIRECTORY_INHERIT).build());
         check(SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", pd) != null, "inherited Users (WD,AD) on the directory refused");
+        // 9.5 user file: owner may be the user or an admin account; write
+        // rights only for the user and the admin accounts.
+        List<java.nio.file.attribute.AclEntry> userAcl = new ArrayList<>(safe);
+        userAcl.add(ace("HOST\\alice", A, java.nio.file.attribute.AclEntryPermission.values()));
+        check(SessionSettings.windowsRefusal("HOST\\alice", userAcl, "alice", "HOST") == null, "user file owned by the user");
+        check(SessionSettings.windowsRefusal("BUILTIN\\Administrators", userAcl, "alice", "HOST") == null,
+            "user file owned by Administrators (elevated editor) passes");
+        check(SessionSettings.windowsRefusal("HOST\\bob", userAcl, "alice", "HOST") != null, "user file owned by another user refused");
+        List<java.nio.file.attribute.AclEntry> userBad = new ArrayList<>(userAcl);
+        userBad.add(ace("Everyone", A, java.nio.file.attribute.AclEntryPermission.WRITE_DATA));
+        String ub = SessionSettings.windowsRefusal("HOST\\alice", userBad, "alice", "HOST");
+        check(ub != null && ub.contains("Everyone"), "user file writable by Everyone refused: " + ub);
+        check(SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", userAcl) != null,
+            "the same ACL is refused for a machine file (alice may write)");
         check(SessionSettings.windowsIsCurrentUser("HOST\\alice", "alice", "HOST"), "user file owner DOMAIN\\user");
         check(SessionSettings.windowsIsCurrentUser("alice", "Alice", null), "user file owner without domain");
         check(!SessionSettings.windowsIsCurrentUser("OTHER\\alice", "alice", "HOST"), "same name, other domain refused");
@@ -481,6 +518,7 @@ public class SessionSettingsTest {
         volatile Socket session;
         /** Statements that fail with this server error. */
         final Map<String, String> errors = new HashMap<>();
+        volatile boolean sendKey = true;
 
         FakeServer() throws IOException {
             Thread t = new Thread(() -> {
@@ -526,9 +564,11 @@ public class SessionSettingsTest {
                     out.write('N'); out.flush();
                 }
                 out.write('R'); out.write(new byte[4]);                      // AUTH_OK
-                out.write('K'); out.write(new byte[8]);                      // marker + length
-                out.write(new byte[]{0, 0, (byte) (PID >>> 8), (byte) PID,
-                    (byte) (KEY >>> 24), (byte) (KEY >>> 16), (byte) (KEY >>> 8), (byte) KEY});
+                if (sendKey) {
+                    out.write('K'); out.write(new byte[8]);                  // marker + length
+                    out.write(new byte[]{0, 0, (byte) (PID >>> 8), (byte) PID,
+                        (byte) (KEY >>> 24), (byte) (KEY >>> 16), (byte) (KEY >>> 8), (byte) KEY});
+                }
                 out.write('Z'); out.write(new byte[8]);
                 out.flush();
                 while (true) {
@@ -540,7 +580,18 @@ public class SessionSettingsTest {
                     while ((c = in.read()) > 0) q.write(c);
                     String sql = q.toString(StandardCharsets.UTF_8);
                     queries.add(sql);
-                    if (sql.equals("SLOW")) {
+                    if (sql.equals("DELAY")) {
+                        Thread.sleep(1300);
+                        msg(out, 'C', "SET VARIABLE");
+                    } else if (sql.equals("SLOW2")) {
+                        // Ends normally after 2 s unless a cancel arrives.
+                        if (cancelled.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                            msg(out, 'E', "ERROR:  Query was cancelled.");
+                        else msg(out, 'C', "SET VARIABLE");
+                    } else if (sql.equals("NOTICES")) {
+                        for (int i = 1; i <= 150; i++) msg(out, 'N', "NOTICE:  n" + i);
+                        msg(out, 'C', "SET VARIABLE");
+                    } else if (sql.equals("SLOW")) {
                         // Runs until a CancelRequest arrives (at most 20 s).
                         if (cancelled.await(20, java.util.concurrent.TimeUnit.SECONDS))
                             msg(out, 'E', "ERROR:  Query was cancelled.");
@@ -579,6 +630,216 @@ public class SessionSettingsTest {
         }
 
         @Override public void close() throws IOException { srv.close(); if (session != null) session.close(); }
+    }
+
+    // ---- 9.1 catalog rules ---------------------------------------------------
+
+    static String row(String name, String apply, String template, String type, String allowed, String aliases) {
+        return "{\"rule_order\":600,\"name\":\"" + name + "\",\"aliases\":[" + aliases + "],\"apply\":\"" + apply + "\","
+            + "\"sql_template\":" + (template == null ? "null" : "\"" + template.replace("\"", "\\\"") + "\"")
+            + ",\"show\":null,\"type\":\"" + type + "\",\"allowed\":" + allowed
+            + ",\"min\":null,\"max\":null,\"max_length\":64,\"is_active\":true,\"status\":\"enabled\",\"reason_excluded\":null}";
+    }
+
+    static Path site(String name, String... rows) throws IOException {
+        return file(name, "{\"version\":1,\"settings\":[" + String.join(",", rows) + "]}");
+    }
+
+    static void siteError(String what, Path site, String... parts) {
+        expectError(what, () -> resolve(map(SessionSettings.ENV_CATALOG, site.toString()), null), parts);
+    }
+
+    static void catalogRules() throws Exception {
+        String[][] badTemplates = {
+            {"SET X TO {value} {value}", "exactly once"}, {"SET X TO 1", "exactly once"},
+            {"SELECT {value}", "must start with"}, {"DROP TABLE t {value}", "must start with"},
+            {"SET X TO {value}; DROP TABLE t", "must not contain"}, {"SET X TO '{value}'", "must not contain"},
+            {"SET X TO {value} -- c", "must not contain"}, {"SET X TO {value} /* c */", "must not contain"},
+            {"SET X TO \"{value}\"", "must not contain"}};
+        int i = 0;
+        for (String[] t : badTemplates)
+            siteError("template " + t[0], site("tpl" + i++ + ".json", row("site_x", "set", t[0], "int", "null", "")), "sql_template", t[1]);
+        check(resolve(map(SessionSettings.ENV_CATALOG, site("tplok.json", row("site_x", "set", "alter session set X to {value}", "int", "null", "")).toString()),
+            map("site_x", "4")).statements.size() == 1, "a lower-case ALTER SESSION SET template is accepted");
+        siteError("enum word with a space", site("en1.json", row("site_e", "set", "SET E TO {value}", "enum", "[\"LOW\",\"A B\"]", "")),
+            "allowed value 'A B'");
+        siteError("enum word with a quote", site("en2.json", row("site_e", "set", "SET E TO {value}", "enum", "[\"X'Y\"]", "")),
+            "allowed value 'X'Y'");
+        siteError("enum word with a semicolon", site("en3.json", row("site_e", "set", "SET E TO {value}", "enum", "[\"A;DROP\"]", "")),
+            "must match ^[A-Za-z0-9_]+$");
+        siteError("client row other than query_timeout", site("cl.json", row("site_c", "client", null, "int", "null", "")),
+            "session setting 'site_c': apply=client is not implemented by this driver");
+        // A client row that replaces query_timeout by its name is accepted.
+        check(resolve(map(SessionSettings.ENV_CATALOG, site("qt.json", row("query_timeout", "client", null, "int", "null", "")).toString()),
+            map("query_timeout", "5")).queryTimeoutSeconds == 5, "a site query_timeout client row is accepted");
+        siteError("alias collides with a shipped name", site("co1.json", row("site_y", "set", "SET Y TO {value}", "int", "null", "\"time-zone\"")),
+            "collide on the name 'time_zone'");
+        siteError("alias collides with a shipped alias", site("co2.json", row("site_y", "set", "SET Y TO {value}", "int", "null", "\"TimeZone\"")),
+            "collide on the name 'timezone'");
+        siteError("two site rows collide", site("co3.json", row("site_a", "set", "SET A TO {value}", "int", "null", "\"k\""),
+            row("site_b", "set", "SET B TO {value}", "int", "null", "\"K\"")), "collide on the name 'k'");
+        siteError("a normalised spelling of a shipped name is not a replacement", site("co4.json",
+            row("Time-Zone", "set", "SET Y TO {value}", "int", "null", "")), "collide on the name 'time_zone'");
+        siteError("huge rule_order", file("ro.json", "{\"settings\":[" + row("site_r", "set", "SET R TO {value}", "int", "null", "").replace("\"rule_order\":600", "\"rule_order\":1e999999999") + "]}"),
+            "rule_order must be an integer");
+    }
+
+    static void siteTrustAndCache() throws Exception {
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) == null) return;
+        Path ok = site("trust.json", row("site_t", "set", "SET T TO {value}", "int", "null", ""));
+        Files.setPosixFilePermissions(ok, PosixFilePermissions.fromString("rw-rw-r--"));
+        siteError("group-writable site catalog", ok, "site catalog " + ok, "group-writable");
+        Files.setPosixFilePermissions(ok, PosixFilePermissions.fromString("rw-r--r--"));
+        SessionSettings.Sources s = sources(map(SessionSettings.ENV_CATALOG, ok.toString()));
+        s.machineUid = 987654;
+        expectError("site catalog not owned by root", () -> SessionSettings.resolve(s, null, "h", 5480, "D"), "site catalog " + ok, "not by uid 987654");
+        Path ln = tmp.resolve("trust-link.json");
+        Files.createSymbolicLink(ln, ok);
+        siteError("symlinked site catalog", ln, "site catalog " + ln, "symbolic link");
+        expectError("relative site catalog path", () -> resolve(map(SessionSettings.ENV_CATALOG, "rel.json"), null), "absolute path");
+        // 9.8: parsed once until path, size or mtime changes; shipped catalog once.
+        int before = SessionSettings.siteParses;
+        resolve(map(SessionSettings.ENV_CATALOG, ok.toString()), map("site_t", "1"));
+        resolve(map(SessionSettings.ENV_CATALOG, ok.toString()), map("site_t", "2"));
+        check(SessionSettings.siteParses == before + 1, "the site catalog is parsed once for the same file: " + (SessionSettings.siteParses - before));
+        Files.write(ok, (new String(Files.readAllBytes(ok), StandardCharsets.UTF_8) + " ").getBytes(StandardCharsets.UTF_8));
+        resolve(map(SessionSettings.ENV_CATALOG, ok.toString()), map("site_t", "3"));
+        check(SessionSettings.siteParses == before + 2, "a changed site catalog is parsed again");
+        check(SessionSettings.shippedCatalog() == SessionSettings.shippedCatalog(), "the shipped catalog is loaded once per process");
+    }
+
+    // ---- 9.2 names given twice ------------------------------------------------
+
+    static void givenTwice() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("session.timezone", "UTC");
+        props.setProperty("session.time-zone", "UTC");
+        SmartWireDriver.Params p = SmartWireDriver.parse("jdbc:smartwire://h:5480/D", props);
+        expectError("alias and name in Properties", () -> SessionSettings.resolve(sources(Collections.emptyMap()), p.session, "h", 5480, "D"),
+            "session setting 'time_zone' is given twice in the connection properties (as '");
+        SmartWireDriver.Params u = SmartWireDriver.parse("jdbc:smartwire://h:5480/D?session.timezone=UTC&session.time_zone=UTC", null);
+        expectError("alias and name in the URL", () -> SessionSettings.resolve(sources(Collections.emptyMap()), u.session, "h", 5480, "D"),
+            "is given twice in the connection properties (as 'timezone' and 'time_zone')");
+        expectError("alias and name in the environment", () -> resolve(map("SMARTWIRE_SESSION_TIMEZONE", "UTC", "SMARTWIRE_SESSION_TIME_ZONE", "UTC"), null),
+            "session setting 'time_zone' is given twice in the environment (as 'TIMEZONE' and 'TIME_ZONE')");
+        Path f = file("twice.conf", "[default]\ntimezone = UTC\ntime_zone = UTC\n");
+        expectError("twice in one section", () -> resolve(map(SessionSettings.ENV_USER_FILE, f.toString()), null),
+            "is given twice in the user file " + f + " section [default] (as 'timezone' and 'time_zone')");
+        Path g = file("twice-ok.conf", "[default]\ntimezone = UTC\n[nz1.example.com:5480/SALES]\ntime_zone = Europe/Warsaw\n");
+        SessionSettings.Resolved r = resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null);
+        check(find(r, "time_zone").value.equals("Europe/Warsaw"), "[default] alias then target name: target wins, no error");
+    }
+
+    // ---- 9.4 folder variables ------------------------------------------------
+
+    static void folderVariables() throws Exception {
+        SessionSettings.Sources s = new SessionSettings.Sources();
+        s.windows = false;
+        s.env = map();
+        check(s.userFile() == null, "no HOME: no user file");
+        s.env = map("HOME", "");
+        check(s.userFile() == null, "empty HOME: no user file");
+        s.env = map("HOME", "relative/dir");
+        check(s.userFile() == null, "relative HOME: no user file");
+        s.env = map("HOME", "/home/x");
+        check(s.userFile().equals(Paths.get("/home/x/.smartwire/session.conf")), "HOME gives the user file");
+        s.windows = true;
+        s.env = map();
+        check(s.userFile() == null && s.machineFile() == null, "Windows without APPDATA and ProgramData: no files");
+        s.env = map("APPDATA", "", "ProgramData", "");
+        check(s.userFile() == null && s.machineFile() == null, "Windows with empty APPDATA and ProgramData: no files");
+        s.env = map(SessionSettings.ENV_USER_FILE, "rel.conf");
+        expectError("relative override", s::userFile, "must be an absolute path");
+    }
+
+    // ---- 9.6 query_timeout and cancel ----------------------------------------
+
+    static void noCancelKey() throws Exception {
+        try (FakeServer f = new FakeServer()) {
+            f.sendKey = false;
+            try (SmartWireConnection c = connect(f, Collections.emptyMap(), null); Statement s = c.createStatement()) {
+                try (ResultSet rs = s.executeQuery("SELECT 1")) { check(rs.next(), "no K and no timeout: statements run"); }
+                s.setQueryTimeout(3);
+                int n = f.queries.size();
+                expectError("no K and a timeout", () -> s.executeQuery("SELECT 1"), SmartWireConnection.NO_CANCEL_KEY);
+                check(f.queries.size() == n, "the statement was not sent");
+                expectError("cancel() without K", s::cancel, SmartWireConnection.NO_CANCEL_KEY);
+            }
+        }
+        try (FakeServer f = new FakeServer()) {
+            f.sendKey = false;
+            Properties props = new Properties();
+            props.setProperty("session.query_timeout", "5");
+            try (SmartWireConnection c = connect(f, Collections.emptyMap(), props); Statement s = c.createStatement()) {
+                expectError("no K and a session query_timeout", () -> s.execute("SELECT 1"), "the server sent no cancel key");
+            }
+        }
+    }
+
+    /** The old guard compared the Statement object: a timer task that had
+     *  already started cancelled the NEXT run of the same Statement. */
+    static void lateTimerDoesNotCancelNextRun() throws Exception {
+        try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null);
+             Statement s = c.createStatement()) {
+            SmartWireStatement.timerHookForTests = () -> {
+                try { Thread.sleep(800); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            };
+            try {
+                s.setQueryTimeout(1);
+                s.execute("DELAY");          // 1.3 s; the timer fires at 1 s and waits 0.8 s in the hook
+                s.setQueryTimeout(0);
+                long t0 = System.nanoTime();
+                try {
+                    s.execute("SLOW2");      // runs while the late timer task wakes up
+                    check(true, "the next run ended normally");
+                } catch (SQLException e) {
+                    check(false, "a late timer cancelled the next run: " + e);
+                }
+                check((System.nanoTime() - t0) / 1e9 > 1.5, "the next run ran its full length");
+                check(f.cancels.isEmpty(), "no CancelRequest was sent: " + f.cancels.size());
+            } finally {
+                SmartWireStatement.timerHookForTests = null;
+            }
+        }
+    }
+
+    /** 9.6.3: a slow cancel send must not block the end of the run. */
+    static void cancelSendsOutsideTheLock() throws Exception {
+        try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null)) {
+            SmartWireStatement st = (SmartWireStatement) c.createStatement();
+            long run = c.beginRun(st);
+            java.util.concurrent.CountDownLatch inSend = new java.util.concurrent.CountDownLatch(1);
+            SmartWireConnection.beforeCancelSendForTests = () -> {
+                inSend.countDown();
+                try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            };
+            try {
+                Thread t = new Thread(() -> { try { c.cancelRun(run); } catch (SQLException e) { System.out.println("cancel: " + e); } });
+                t.start();
+                check(inSend.await(2, java.util.concurrent.TimeUnit.SECONDS), "the cancel reached its send step");
+                long t0 = System.nanoTime();
+                c.endRun(run);
+                long nextRun = c.beginRun(st);
+                c.endRun(nextRun);
+                double ms = (System.nanoTime() - t0) / 1e6;
+                check(ms < 300, "endRun and the next beginRun do not wait for the cancel socket: " + ms + " ms");
+                t.join();
+            } finally {
+                SmartWireConnection.beforeCancelSendForTests = null;
+            }
+        }
+    }
+
+    // ---- 9.7 notices -----------------------------------------------------------
+
+    static void noticeCap() throws Exception {
+        try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null);
+             Statement s = c.createStatement()) {
+            s.execute("NOTICES");
+            List<String> n = c.wire().lastNotices;
+            check(n.size() == 100, "at most 100 notices kept: " + n.size());
+            check(n.get(0).endsWith("n51") && n.get(99).endsWith("n150"), "the last 100 are kept: " + n.get(0) + " .. " + n.get(99));
+        }
     }
 
     static SmartWireConnection connect(FakeServer f, Map<String, String> env, Properties props) throws SQLException {

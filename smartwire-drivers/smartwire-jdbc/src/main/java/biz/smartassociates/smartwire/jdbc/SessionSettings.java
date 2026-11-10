@@ -85,13 +85,21 @@ final class SessionSettings {
         final List<Row> rows;
         private final Map<String, Row> byName = new HashMap<>();
 
-        Catalog(List<Row> rows) {
+        Catalog(List<Row> rows) throws SQLException {
             List<Row> sorted = new ArrayList<>(rows);
             sorted.sort(Comparator.comparingInt(r -> r.ruleOrder));
             this.rows = Collections.unmodifiableList(sorted);
             for (Row r : sorted) {
-                byName.put(normalise(r.name), r);
-                for (String a : r.aliases) byName.putIfAbsent(normalise(a), r);
+                List<String> keys = new ArrayList<>();
+                keys.add(r.name);
+                keys.addAll(r.aliases);
+                for (String k : keys) {
+                    Row prev = byName.get(normalise(k));
+                    if (prev != null && prev != r)   // 9.1.5: a collision is an error
+                        throw new SQLException("session settings: catalog rows '" + prev.name + "' (" + prev.origin
+                            + ") and '" + r.name + "' (" + r.origin + ") collide on the name '" + normalise(k) + "'");
+                    byName.put(normalise(k), r);
+                }
             }
         }
 
@@ -101,29 +109,79 @@ final class SessionSettings {
 
     /** The shipped catalog, then the site rows (section 2). */
     static Catalog loadCatalog(Map<String, String> env) throws SQLException {
-        List<Row> rows;
+        Sources s = new Sources();
+        s.env = env;
+        return loadCatalog(s);
+    }
+
+    /** 9.8: the shipped catalog is parsed and checked once per process. */
+    private static Catalog shipped;
+    /** 9.8: the merged catalog for the last site file, keyed by path, size
+     *  and modification time. */
+    private static String siteKey;
+    private static Catalog siteCatalog;
+    /** Tests: how many times a site catalog was parsed. */
+    static int siteParses;
+
+    static synchronized Catalog shippedCatalog() throws SQLException {
+        if (shipped != null) return shipped;
         try (InputStream in = SessionSettings.class.getResourceAsStream(CATALOG_RESOURCE)) {
             if (in == null) throw new SQLException("session settings: the shipped catalog " + CATALOG_RESOURCE + " is missing from the driver jar");
-            rows = parseCatalog(new String(in.readAllBytes(), StandardCharsets.UTF_8), "shipped catalog");
+            shipped = new Catalog(parseCatalog(new String(in.readAllBytes(), StandardCharsets.UTF_8), "shipped catalog"));
+            return shipped;
         } catch (IOException e) {
             throw new SQLException("session settings: cannot read the shipped catalog: " + e.getMessage(), e);
         }
-        String site = env.get(ENV_CATALOG);
-        if (site != null && !site.isEmpty()) {
-            String text;
-            try {
-                text = new String(Files.readAllBytes(Paths.get(site)), StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                throw new SQLException("session settings: cannot read the site catalog " + site
-                    + " (named by " + ENV_CATALOG + "): " + e, e);
-            }
-            List<Row> siteRows = parseCatalog(text, "site catalog " + site);
-            Map<String, Row> merged = new LinkedHashMap<>();
-            for (Row r : rows) merged.put(normalise(r.name), r);
-            for (Row r : siteRows) merged.put(normalise(r.name), r);   // replace or add
-            rows = new ArrayList<>(merged.values());
+    }
+
+    static Catalog loadCatalog(Sources src) throws SQLException {
+        Catalog base = shippedCatalog();
+        String site = src.env.get(ENV_CATALOG);
+        if (site == null || site.isEmpty()) return base;
+        Path p = Paths.get(site);
+        String kind = "site catalog";
+        if (!p.isAbsolute()) throw new SQLException("session settings: the " + kind + " " + site
+            + " (named by " + ENV_CATALOG + ") must be an absolute path");
+        if (!Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new SQLException("session settings: cannot read the " + kind + " " + site
+                + " (named by " + ENV_CATALOG + "): the file does not exist");
+        // 9.1.1: the same trust checks as the machine file, on every connect.
+        checkNotLink(p, kind);
+        java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
+        trust(src, p, kind, src.machineUid);
+        String key = p.toAbsolutePath() + "|" + before.size() + "|" + before.lastModifiedTime();
+        synchronized (SessionSettings.class) {
+            if (key.equals(siteKey)) return siteCatalog;
         }
-        return new Catalog(rows);
+        String text = readChecked(p, kind, before);
+        siteParses++;
+        List<Row> siteRows = parseCatalog(text, kind + " " + site);
+        for (Row r : siteRows)
+            if (!r.apply.equals("set") && !CLIENT_ROWS.contains(normalise(r.name)))
+                throw new SQLException("session setting '" + r.name + "': apply=client is not implemented by this driver");
+        Map<String, Row> merged = new LinkedHashMap<>();
+        for (Row r : base.rows) merged.put(r.name, r);
+        for (Row r : siteRows) merged.put(r.name, r);   // 9.1.5: replace only by the same name
+        Catalog c = new Catalog(new ArrayList<>(merged.values()));
+        synchronized (SessionSettings.class) { siteKey = key; siteCatalog = c; }
+        return c;
+    }
+
+    /** 9.1.2: the client rows this driver implements. */
+    static final Set<String> CLIENT_ROWS = Collections.singleton("query_timeout");
+
+    private static final java.util.regex.Pattern ENUM_WORD = java.util.regex.Pattern.compile("[A-Za-z0-9_]+");
+    private static final java.util.regex.Pattern TEMPLATE_START =
+        java.util.regex.Pattern.compile("(?i)^(SET |ALTER SESSION SET ).*", java.util.regex.Pattern.DOTALL);
+
+    /** 9.1.3: one {value}, starts with SET or ALTER SESSION SET, no ; ' " -- or /*. */
+    static String templateProblem(String t) {
+        int first = t.indexOf("{value}");
+        if (first < 0 || t.indexOf("{value}", first + 1) >= 0) return "must contain {value} exactly once";
+        if (!TEMPLATE_START.matcher(t).matches()) return "must start with 'SET ' or 'ALTER SESSION SET '";
+        if (t.contains(";") || t.contains("'") || t.contains("\"") || t.contains("--") || t.contains("/*"))
+            return "must not contain ';', a quote, '--' or '/*'";
+        return null;
     }
 
     static List<Row> parseCatalog(String json, String origin) throws SQLException {
@@ -147,7 +205,8 @@ final class SessionSettings {
             where = where + " ('" + r.name + "')";
             Object ro = m.get("rule_order");
             if (!(ro instanceof BigDecimal)) throw new SQLException("session settings: " + where + ": rule_order must be a number");
-            r.ruleOrder = ((BigDecimal) ro).intValueExact();
+            try { r.ruleOrder = ((BigDecimal) ro).intValueExact(); }
+            catch (ArithmeticException e) { throw new SQLException("session settings: " + where + ": rule_order must be an integer", e); }
             Object al = m.get("aliases");
             if (al instanceof List) for (Object a : (List<?>) al) r.aliases.add(String.valueOf(a));
             r.apply = reqString(m, "apply", where);
@@ -164,12 +223,23 @@ final class SessionSettings {
             r.min = optNumber(m, "min", where);
             r.max = optNumber(m, "max", where);
             BigDecimal ml = optNumber(m, "max_length", where);
-            r.maxLength = ml == null ? null : ml.intValueExact();
+            try { r.maxLength = ml == null ? null : ml.intValueExact(); }
+            catch (ArithmeticException e) { throw new SQLException("session settings: " + where + ": max_length must be an integer", e); }
             Object act = m.get("is_active");
             if (!(act instanceof Boolean)) throw new SQLException("session settings: " + where + ": is_active must be true or false");
             r.isActive = (Boolean) act;
             r.status = optString(m, "status");
             r.reasonExcluded = optString(m, "reason_excluded");
+            if (r.sqlTemplate != null) {
+                String why = templateProblem(r.sqlTemplate);
+                if (why != null) throw new SQLException("session settings: " + where + ": sql_template " + why);
+            }
+            if (r.allowed != null)
+                for (String a : r.allowed)
+                    if (!ENUM_WORD.matcher(a).matches())
+                        throw new SQLException("session settings: " + where + ": allowed value '" + a + "' must match ^[A-Za-z0-9_]+$");
+            if (r.apply.equals("client") && !CLIENT_ROWS.contains(normalise(r.name)))
+                throw new SQLException("session setting '" + r.name + "': apply=client is not implemented by this driver");
             if (r.isActive) {
                 if (!TYPES.contains(r.type))
                     throw new SQLException("session settings: " + where + ": unknown type '" + r.type + "'");
@@ -231,15 +301,22 @@ final class SessionSettings {
             }
             case "int": {
                 if (!INT.matcher(v).matches()) throw new SQLException(bad + "expected a decimal integer");
-                BigInteger n = new BigInteger(v);
-                checkRange(new BigDecimal(n), r, bad);
-                return n.toString();
+                long n;
+                try { n = Long.parseLong(v.startsWith("+") ? v.substring(1) : v); }
+                catch (NumberFormatException e) { throw new SQLException(bad + "outside the 64-bit integer range"); }
+                checkRange(BigDecimal.valueOf(n), r, bad);
+                return Long.toString(n);
             }
             case "number": {
+                // 9.3: a finite IEEE double; never BigDecimal on raw input (a
+                // huge exponent costs memory or throws a runtime exception).
                 if (!NUMBER.matcher(v).matches()) throw new SQLException(bad + "expected a finite decimal number");
-                BigDecimal n = new BigDecimal(v);
-                checkRange(n, r, bad);
-                return n.stripTrailingZeros().toPlainString();
+                double d;
+                try { d = Double.parseDouble(v); }
+                catch (NumberFormatException e) { throw new SQLException(bad + "expected a finite decimal number"); }
+                if (Double.isNaN(d) || Double.isInfinite(d)) throw new SQLException(bad + "expected a finite decimal number");
+                checkRange(new BigDecimal(d), r, bad);
+                return numberLiteral(d);
             }
             case "enum": {
                 for (String a : r.allowed) if (a.equalsIgnoreCase(v)) return a.toUpperCase(Locale.ROOT);
@@ -258,7 +335,7 @@ final class SessionSettings {
             case "timezone": {
                 // NPS takes any string and falls back to UTC in silence; only a
                 // zone name that the client knows passes. Offsets are refused.
-                if (v.isEmpty() || v.charAt(0) == '+' || v.charAt(0) == '-' || Character.isDigit(v.charAt(0)))
+                if (v.isEmpty() || OFFSET.matcher(v).find())
                     throw new SQLException(bad + "an offset is not allowed; use an IANA zone name such as Europe/Warsaw or UTC");
                 String z = ZONES.get(v.toLowerCase(Locale.ROOT));
                 if (z == null) throw new SQLException(bad + "not an IANA time zone name known to this Java runtime");
@@ -267,6 +344,18 @@ final class SessionSettings {
             default:
                 throw new SQLException(bad + "the catalog type '" + r.type + "' is not known to this driver");
         }
+    }
+
+    /** 9.3: names that NPS would read as an offset (and then use UTC). */
+    static final java.util.regex.Pattern OFFSET =
+        java.util.regex.Pattern.compile("(?i)(^[+\\-0-9])|((^|/)(gmt|utc|ut|uct)[+\\-]?[0-9])|[+]");
+
+    /** 9.3: integer digits when integral and below 1e15, else the shortest
+     *  round-trip form with a lower-case e. */
+    static String numberLiteral(double d) {
+        if (d == Math.rint(d) && Math.abs(d) < 1e15) return Long.toString((long) d);
+        String s = Double.toString(d).replace('E', 'e');
+        return s.replace(".0e", "e");
     }
 
     private static void checkRange(BigDecimal n, Row r, String bad) throws SQLException {
@@ -298,21 +387,41 @@ final class SessionSettings {
     static final class Sources {
         Map<String, String> env = System.getenv();
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
-        String home = System.getProperty("user.home");
-        /** Owner a POSIX machine file must have. */
-        String machineOwner = "root";
-        /** Owner a POSIX user file must have. */
-        String userOwner = System.getProperty("user.name");
+        /** 9.5: numeric uid a POSIX machine file (and site catalog) must have. */
+        long machineUid = 0;
+        /** 9.5: numeric uid a POSIX user file must have: the process uid. */
+        long userUid = -2;   // resolved on first use
 
-        Path machineFile() {
-            if (env.containsKey(ENV_MACHINE_FILE)) { String v = env.get(ENV_MACHINE_FILE); return v.isEmpty() ? null : Paths.get(v); }
-            if (windows) { String pd = env.get("ProgramData"); return pd == null ? null : Paths.get(pd, "SmartWire", "session.conf"); }
+        long userUid() throws SQLException {
+            if (userUid == -2) userUid = processUid();
+            return userUid;
+        }
+
+        Path machineFile() throws SQLException {
+            if (env.containsKey(ENV_MACHINE_FILE)) return override(ENV_MACHINE_FILE);
+            if (windows) return under("ProgramData", "machine file", "SmartWire", "session.conf");
             return Paths.get("/etc/smartwire/session.conf");
         }
-        Path userFile() {
-            if (env.containsKey(ENV_USER_FILE)) { String v = env.get(ENV_USER_FILE); return v.isEmpty() ? null : Paths.get(v); }
-            if (windows) { String ad = env.get("APPDATA"); return ad == null ? null : Paths.get(ad, "SmartWire", "session.conf"); }
-            return home == null ? null : Paths.get(home, ".smartwire", "session.conf");
+        Path userFile() throws SQLException {
+            if (env.containsKey(ENV_USER_FILE)) return override(ENV_USER_FILE);
+            if (windows) return under("APPDATA", "user file", "SmartWire", "session.conf");
+            return under("HOME", "user file", ".smartwire", "session.conf");
+        }
+        private Path override(String var) throws SQLException {
+            String v = env.get(var);
+            if (v.isEmpty()) return null;
+            Path p = Paths.get(v);
+            if (!p.isAbsolute()) throw new SQLException("session settings: " + var + " must be an absolute path (got '" + v + "')");
+            return p;
+        }
+        /** 9.4: a missing, empty or relative folder variable means no file. */
+        private Path under(String var, String kind, String a, String b) {
+            String v = env.get(var);
+            if (v == null || v.isEmpty() || !Paths.get(v).isAbsolute()) {
+                SmartWireConnection.LOG.fine("session settings: no " + kind + ", because " + var + " is missing, empty or relative");
+                return null;
+            }
+            return Paths.get(v, a, b);
         }
     }
 
@@ -341,59 +450,71 @@ final class SessionSettings {
      */
     static Resolved resolve(Sources src, Map<String, String> connection, String host, int port, String database)
             throws SQLException {
-        Catalog cat = loadCatalog(src.env);
+        Catalog cat = loadCatalog(src);
         // name (normalised row name) -> {checked value, source}; higher sources put later.
         Map<String, Applied> chosen = new HashMap<>();
-        readFile(src, cat, src.machineFile(), "machine file", src.machineOwner, host, port, database, chosen);
-        readFile(src, cat, src.userFile(), "user file", src.userOwner, host, port, database, chosen);
+        readFile(src, cat, src.machineFile(), "machine file", src.machineUid, host, port, database, chosen);
+        Path uf = src.userFile();
+        if (uf != null) readFile(src, cat, uf, "user file", src.windows ? -1 : src.userUid(), host, port, database, chosen);
         Map<String, String> env = new TreeMap<>(src.env);   // sorted: deterministic errors
+        Map<String, String> seen = new HashMap<>();
         for (Map.Entry<String, String> e : env.entrySet()) {
             String k = e.getKey();
             if (!k.startsWith(ENV_PREFIX) || k.equals(ENV_CATALOG) || k.equals(ENV_MACHINE_FILE) || k.equals(ENV_USER_FILE)) continue;
-            put(cat, chosen, k.substring(ENV_PREFIX.length()), e.getValue(), "environment variable " + k);
+            put(cat, chosen, seen, "the environment", k.substring(ENV_PREFIX.length()), e.getValue(), "environment variable " + k);
         }
-        if (connection != null)
+        if (connection != null) {
+            seen = new HashMap<>();
             for (Map.Entry<String, String> e : connection.entrySet())
-                put(cat, chosen, e.getKey(), e.getValue(), "connection property " + PROPERTY_PREFIX + e.getKey());
+                put(cat, chosen, seen, "the connection properties", e.getKey(), e.getValue(), "connection property " + PROPERTY_PREFIX + e.getKey());
+        }
 
         Resolved out = new Resolved();
         List<Applied> all = new ArrayList<>(chosen.values());
         all.sort(Comparator.comparingInt(a -> a.row.ruleOrder));
         for (Applied a : all) {
             if (a.row.apply.equals("set")) out.statements.add(a);
-            else if (a.row.type.equals("int")) {   // the only client row: query_timeout (section 7)
-                out.queryTimeoutSeconds = Integer.parseInt(a.value);
+            else if (normalise(a.row.name).equals("query_timeout") && a.row.type.equals("int")) {   // 9.1.2
+                long t = Long.parseLong(a.value);
+                if (t < 0 || t > Integer.MAX_VALUE)
+                    throw new SQLException("invalid value '" + a.value + "' for session setting '" + a.row.name
+                        + "' (from " + a.source + "): outside 0.." + Integer.MAX_VALUE);
+                out.queryTimeoutSeconds = (int) t;
                 out.queryTimeoutSource = a.source;
             } else {
-                throw new SQLException("session setting '" + a.row.name + "' (from " + a.source
-                    + "): apply=client is supported only for an int timeout row");
+                throw new SQLException("session setting '" + a.row.name + "': apply=client is not implemented by this driver");
             }
         }
         return out;
     }
 
-    private static void put(Catalog cat, Map<String, Applied> chosen, String name, String value, String source)
-            throws SQLException {
+    /** seen: row name -> the spelling already given in this source (9.2). */
+    private static void put(Catalog cat, Map<String, Applied> chosen, Map<String, String> seen, String sourceName,
+                            String name, String value, String source) throws SQLException {
         Row r = cat.lookup(name);
         if (r == null) throw new SQLException("unknown session setting '" + name + "' (from " + source + ")");
         if (!r.isActive)
             throw new SQLException("session setting '" + name + "' is not enabled: " + r.reasonExcluded + " (from " + source + ")");
+        String prev = seen.put(r.name, name);
+        if (prev != null)
+            throw new SQLException("session setting '" + r.name + "' is given twice in " + sourceName
+                + " (as '" + prev + "' and '" + name + "')");
         chosen.put(normalise(r.name), new Applied(r, checkValue(r, value, source), source));
     }
 
     // ---- section 4.1: the INI file ------------------------------------------
 
-    private static void readFile(Sources src, Catalog cat, Path p, String kind, String owner,
+    private static void readFile(Sources src, Catalog cat, Path p, String kind, long uid,
                                  String host, int port, String database, Map<String, Applied> chosen)
             throws SQLException {
         if (p == null || !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;   // missing: not an error
         checkNotLink(p, kind);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
-        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, owner);
-        else if (src.windows) checkWindows(p, kind, src.env);
+        trust(src, p, kind, uid);
         List<String> lines = java.util.Arrays.asList(readChecked(p, kind, before).split("\\r?\\n", -1));
-        // [default] first, then the target section, so the target wins in this file.
-        List<String[]> defaults = new ArrayList<>(), target = new ArrayList<>();
+        // [default] first, then the target section, so the target wins in this
+        // file. Each section is its own source for the "given twice" rule (9.2).
+        List<List<String[]>> defaults = new ArrayList<>(), target = new ArrayList<>();
         List<String[]> current = null;
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i).trim();
@@ -404,8 +525,10 @@ final class SessionSettings {
                 if (!line.endsWith("]"))
                     throw new SQLException("session settings: " + kind + " " + p + " line " + no + ": a section header must end with ']'");
                 String sec = line.substring(1, line.length() - 1).trim();
-                if (sec.equalsIgnoreCase("default")) current = defaults;
-                else current = sectionMatches(sec, host, port, database, kind, p, no) ? target : new ArrayList<>();
+                current = new ArrayList<>();
+                current.add(new String[]{sec});   // header row: the section name
+                if (sec.equalsIgnoreCase("default")) defaults.add(current);
+                else if (sectionMatches(sec, host, port, database, kind, p, no)) target.add(current);
                 continue;
             }
             int eq = line.indexOf('=');
@@ -416,8 +539,13 @@ final class SessionSettings {
                     + ": a setting must be inside a [default] or [host:port/database] section");
             current.add(new String[]{line.substring(0, eq).trim(), line.substring(eq + 1).trim(), String.valueOf(no)});
         }
-        for (String[] kv : defaults) put(cat, chosen, kv[0], kv[1], kind + " " + p + " line " + kv[2]);
-        for (String[] kv : target) put(cat, chosen, kv[0], kv[1], kind + " " + p + " line " + kv[2]);
+        for (List<List<String[]>> group : java.util.Arrays.asList(defaults, target))
+            for (List<String[]> sec : group) {
+                Map<String, String> seen = new HashMap<>();
+                String name = "the " + kind + " " + p + " section [" + sec.get(0)[0] + "]";
+                for (String[] kv : sec.subList(1, sec.size()))
+                    put(cat, chosen, seen, name, kv[0], kv[1], kind + " " + p + " line " + kv[2]);
+            }
     }
 
     /** Refuse the file or its directory when it is a symbolic link, a
@@ -509,26 +637,52 @@ final class SessionSettings {
             && sec.substring(slash + 1).trim().equalsIgnoreCase(database == null ? "" : database);
     }
 
-    /** POSIX: the owner must be the expected one and the file must not be
-     *  group- or world-writable (section 4.1). No check where the file
-     *  system has no POSIX attributes (Windows). */
-    static void checkPosix(Path p, String kind, String owner) throws SQLException {
-        PosixFileAttributeView view = Files.getFileAttributeView(p, PosixFileAttributeView.class);
-        if (view == null) return;
+    /** The owner and permission checks of 4.1, 9.1.1 and 9.5. uid is the
+     *  POSIX owner the file must have. */
+    static void trust(Sources src, Path p, String kind, long uid) throws SQLException {
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, uid);
+        else if (src.windows) checkWindows(p, kind, src.env);
+        else throw new SQLException("session settings: refusing the " + kind + " " + p
+            + ": this file system has neither POSIX nor Windows ACL attributes");
+    }
+
+    /** POSIX: the numeric owner must be uid (9.5) and the file must not be
+     *  group- or world-writable (section 4.1). */
+    static void checkPosix(Path p, String kind, long uid) throws SQLException {
         PosixFileAttributes a;
+        long actual;
         try {
-            a = view.readAttributes();
-        } catch (IOException e) {
-            throw new SQLException("session settings: cannot read the attributes of the " + kind + " " + p + ": " + e, e);
+            a = Files.readAttributes(p, PosixFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            actual = ((Number) Files.getAttribute(p, "unix:uid", java.nio.file.LinkOption.NOFOLLOW_LINKS)).longValue();
+        } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
+            throw new SQLException("session settings: cannot read the owner of the " + kind + " " + p + ": " + e, e);
         }
         Set<PosixFilePermission> perms = a.permissions();
         if (perms.contains(PosixFilePermission.GROUP_WRITE) || perms.contains(PosixFilePermission.OTHERS_WRITE))
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": it is group-writable or world-writable");
-        String actual = a.owner().getName();
-        if (owner == null || !owner.equals(actual))
+        if (actual != uid)
             throw new SQLException("session settings: refusing the " + kind + " " + p
-                + ": it is owned by '" + actual + "', not by '" + owner + "'");
+                + ": it is owned by uid " + actual + " (" + a.owner().getName() + "), not by uid " + uid);
+    }
+
+    /** The real uid of this process: the unix:uid of a file it creates. This
+     *  does not depend on -Duser.name. Cached once per process. */
+    private static long processUid = -1;
+    static synchronized long processUid() throws SQLException {
+        if (processUid >= 0) return processUid;
+        Path t = null;
+        try {
+            t = Files.createTempFile("smartwire-uid-", ".tmp");
+            processUid = ((Number) Files.getAttribute(t, "unix:uid")).longValue();
+            return processUid;
+        } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
+            throw new SQLException("session settings: cannot find the uid of this process: " + e, e);
+        } finally {
+            if (t != null) try { Files.deleteIfExists(t); } catch (IOException e) {
+                SmartWireConnection.LOG.warning("session settings: cannot delete " + t + ": " + e);
+            }
+        }
     }
 
     // ---- section 4.1 on Windows (security review of #102) ---------------------
@@ -558,37 +712,50 @@ final class SessionSettings {
 
     static void checkWindows(Path p, String kind, Map<String, String> env) throws SQLException {
         try {
-            if (kind.equals("machine file")) {
+            if (!kind.equals("user file")) {
                 Path dir = p.toAbsolutePath().getParent();
                 for (Path x : dir == null ? java.util.Arrays.asList(p) : java.util.Arrays.asList(p, dir)) {
                     java.nio.file.attribute.AclFileAttributeView v =
                         Files.getFileAttributeView(x, java.nio.file.attribute.AclFileAttributeView.class);
                     if (v == null) throw new SQLException("session settings: refusing the " + kind + " " + p
                         + ": cannot read the owner and ACL of " + x);
-                    String why = windowsMachineRefusal(v.getOwner().getName(), v.getAcl());
+                    String why = windowsRefusal(v.getOwner().getName(), v.getAcl(), null, null);
                     if (why != null) throw new SQLException("session settings: refusing the " + kind + " " + p
                         + ": " + (x == p ? "the file" : "its directory " + x) + " " + why);
                 }
             } else {
-                java.nio.file.attribute.FileOwnerAttributeView v =
-                    Files.getFileAttributeView(p, java.nio.file.attribute.FileOwnerAttributeView.class);
-                String owner = v == null ? "?" : v.getOwner().getName();
-                if (!windowsIsCurrentUser(owner, System.getProperty("user.name"), env.get("USERDOMAIN")))
-                    throw new SQLException("session settings: refusing the " + kind + " " + p
-                        + ": it is owned by '" + owner + "', not by the current user");
+                java.nio.file.attribute.AclFileAttributeView v =
+                    Files.getFileAttributeView(p, java.nio.file.attribute.AclFileAttributeView.class);
+                if (v == null) throw new SQLException("session settings: refusing the " + kind + " " + p
+                    + ": cannot read its owner and ACL");
+                String why = windowsRefusal(v.getOwner().getName(), v.getAcl(),
+                    env.getOrDefault("USERNAME", System.getProperty("user.name")), env.get("USERDOMAIN"));
+                if (why != null) throw new SQLException("session settings: refusing the " + kind + " " + p + ": the file " + why);
             }
         } catch (IOException e) {
             throw new SQLException("session settings: cannot read the owner or ACL of the " + kind + " " + p + ": " + e, e);
         }
     }
 
-    /** Pure check: null when the owner and the ACL are safe, else the reason. */
+    /** Machine file and site catalog: user == null. */
     static String windowsMachineRefusal(String owner, List<java.nio.file.attribute.AclEntry> acl) {
-        if (!WINDOWS_TRUSTED.contains(owner))
-            return "is owned by '" + owner + "', not by SYSTEM, Administrators or TrustedInstaller";
+        return windowsRefusal(owner, acl, null, null);
+    }
+
+    /** Pure check: null when the owner and the ACL are safe, else the reason.
+     *  user == null: machine rules (owner SYSTEM, Administrators or
+     *  TrustedInstaller). Otherwise user-file rules (9.5): the owner may also
+     *  be that user, and that user may also hold write rights. */
+    static String windowsRefusal(String owner, List<java.nio.file.attribute.AclEntry> acl, String user, String domain) {
+        boolean ownerOk = WINDOWS_TRUSTED.contains(owner) || (user != null && windowsIsCurrentUser(owner, user, domain));
+        if (!ownerOk)
+            return "is owned by '" + owner + "', not by " + (user == null ? "" : "the current user, ")
+                + "SYSTEM, Administrators or TrustedInstaller";
         for (java.nio.file.attribute.AclEntry e : acl) {
             if (e.type() != java.nio.file.attribute.AclEntryType.ALLOW) continue;
-            if (WINDOWS_TRUSTED.contains(e.principal().getName())) continue;
+            String who = e.principal().getName();
+            if (WINDOWS_TRUSTED.contains(who)) continue;
+            if (user != null && windowsIsCurrentUser(who, user, domain)) continue;
             Set<java.nio.file.attribute.AclEntryPermission> w = java.util.EnumSet.noneOf(java.nio.file.attribute.AclEntryPermission.class);
             w.addAll(e.permissions());
             w.retainAll(WINDOWS_WRITE);
