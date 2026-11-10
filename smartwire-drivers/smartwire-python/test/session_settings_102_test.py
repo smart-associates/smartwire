@@ -926,6 +926,37 @@ def test_98_loaded_once():
         assert again is not first and not again["serializable"]["is_active"]
 
 
+def test_95_two_target_sections():
+    p = _file("two95.conf", "[default]\npriority = LOW\n\n[h:5480/DB]\n"
+              "priority = NORMAL\n[H:5480/db]\npriority = HIGH\n")
+    _expect(session.SettingError,
+            lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
+            p, "[h:5480/DB] (line 4)", "[H:5480/db] (line 6)",
+            "both match")
+    # Another target is not affected by them.
+    r = _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}, port=5481)
+    assert r["priority"][0] == "LOW"
+
+
+def test_95_posix_user_file_owned_by_current_uid_or_root():
+    p = _file("own95.conf", "[default]\npriority = LOW\n")
+    real = os.stat(p).st_uid
+    # Owned by the current uid (root is something else).
+    with mock.patch.object(session.os, "geteuid", lambda: real), \
+            mock.patch.object(session, "MACHINE_FILE_OWNER_UID", real + 1):
+        assert _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p})["priority"]
+    # Owned by root (the current uid is something else).
+    with mock.patch.object(session.os, "geteuid", lambda: real + 1), \
+            mock.patch.object(session, "MACHINE_FILE_OWNER_UID", real):
+        assert _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p})["priority"]
+    # Neither: refused.
+    with mock.patch.object(session.os, "geteuid", lambda: real + 1), \
+            mock.patch.object(session, "MACHINE_FILE_OWNER_UID", real + 2):
+        _expect(session.SettingError,
+                lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
+                "not the current user")
+
+
 if __name__ == "__main__":
     failed = 0
     names = [n for n in sorted(globals()) if n.startswith("test_")]

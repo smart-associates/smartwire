@@ -651,7 +651,8 @@ def read_file(path, kind, host, port, database):
         default_section="\x00none", strict=True)
     try:
         with f:
-            parser.read_file(f, source=path)
+            text = f.read()
+        parser.read_string(text, source=path)
     except configparser.MissingSectionHeaderError as exc:
         raise SettingError("cannot parse the %s session file %s: line %s: "
                            "no [section] header before it"
@@ -672,9 +673,22 @@ def read_file(path, kind, host, port, database):
     for section in parser.sections():
         if section.strip().lower() == "default":
             out.append((section, dict(parser.items(section))))
-    for section in parser.sections():
-        if _section_matches(section, host, port, database):
-            out.append((section, dict(parser.items(section))))
+    targets = [sec for sec in parser.sections()
+               if _section_matches(sec, host, port, database)]
+    if len(targets) > 1:
+        # s.9.5: two different headers for this target are an error.
+        lines = {}
+        for n, line in enumerate(text.splitlines(), 1):
+            m = parser.SECTCRE.match(line.strip())
+            if m and m.group("header") in targets:
+                lines.setdefault(m.group("header"), n)
+        raise SettingError(
+            "the %s session file %s: sections [%s] (line %s) and [%s] (line "
+            "%s) both match this connection" % (
+                kind, path, targets[0], lines.get(targets[0]), targets[1],
+                lines.get(targets[1])))
+    for section in targets:
+        out.append((section, dict(parser.items(section))))
     return out
 
 
