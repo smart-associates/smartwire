@@ -887,7 +887,11 @@ public class SessionSettingsTest {
         // 9.9.3 a failed timer cancel clears the fired flag
         try (FakeServer f = new FakeServer(); SmartWireConnection cn = connect(f, Collections.emptyMap(), null);
              Statement s = cn.createStatement()) {
-            SmartWireConnection.beforeCancelSendForTests = () -> { try { f.srv.close(); } catch (IOException e) { /* closed */ } };
+            // Inject the failure: closing the server socket frees its port, and
+            // another test process can take it, so the cancel could succeed.
+            SmartWireConnection.beforeCancelSendForTests = () -> {
+                throw new IllegalStateException("injected cancel failure", new java.net.ConnectException("Connection refused (injected)"));
+            };
             java.util.logging.Logger log = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
             List<String> warn = Collections.synchronizedList(new ArrayList<>());
             java.util.logging.Handler h = new java.util.logging.Handler() {
@@ -950,11 +954,12 @@ public class SessionSettingsTest {
         // progress when an unrelated server error ends the statement. The
         // error must stay itself: a timeout needs the flag AND the server's
         // "Query was cancelled". The hook holds the send for 1 s, so the
-        // error (at 4 s) always arrives while the cancel is in progress (1 s + 3 s hold).
+        // error (at 4 s) always arrives while the cancel is in progress (1 s + 5 s hold).
         try (FakeServer f = new FakeServer(); SmartWireConnection cn = connect(f, Collections.emptyMap(), null);
              Statement s = cn.createStatement()) {
             SmartWireConnection.beforeCancelSendForTests = () -> {
-                try { Thread.sleep(3000); f.srv.close(); } catch (Exception e) { /* closed */ }
+                try { Thread.sleep(5000); } catch (InterruptedException e) { /* end */ }
+                throw new IllegalStateException("injected cancel failure", new java.net.ConnectException("Connection refused (injected)"));
             };
             try {
                 s.setQueryTimeout(1);
@@ -965,7 +970,7 @@ public class SessionSettingsTest {
             } catch (SQLException e) {
                 check(e.getMessage().contains("something else went wrong"), "an error during an in-progress cancel stays itself: " + e.getMessage());
             } finally {
-                Thread.sleep(1500);   // let the timer thread finish before the hook is removed
+                Thread.sleep(3000);   // let the timer thread finish before the hook is removed
                 SmartWireConnection.beforeCancelSendForTests = null;
             }
         }
