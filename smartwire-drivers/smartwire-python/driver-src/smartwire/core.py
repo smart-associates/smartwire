@@ -912,6 +912,12 @@ class Cursor():
         # connection's query_timeout; 0 means no limit.
         self.query_timeout = None
 
+    def cancel(self):
+        """Cancel the statement that this cursor runs now (s.9.6.4).
+        Returns False, and sends nothing, when no statement of this cursor
+        runs."""
+        return self._c._cancel_run(self)
+
     def __enter__(self):
         return self
 
@@ -1211,6 +1217,18 @@ TERMINATE = b'X'
 CLOSE = b'C'
 
 
+MAX_NOTICES = 100
+
+
+def _add_notice(cursor, notice):
+    # s.9.7: keep the last 100 notices of one statement. cursor.notices
+    # stays a list, as before.
+    notices = cursor.notices
+    notices.append(notice)
+    if len(notices) > MAX_NOTICES:
+        del notices[:len(notices) - MAX_NOTICES]
+
+
 def _is_tls_socket(sock):
     import ssl
     return isinstance(sock, ssl.SSLSocket)
@@ -1371,6 +1389,8 @@ class Connection():
     _extab_refused = None
     _timed_out = None
     _cancel_tls_warned = False
+    _running_cursor = None
+    _backend_key_data = None
     _query_timeout_source = None
 
     # DBAPI Extension: supply exceptions as attributes on the connection
@@ -1423,15 +1443,19 @@ class Connection():
         # here, and no socket is opened.
         try:
             self._session_settings = session_settings.resolve(
-                host, port, database, session)
+                host, port, database, session,
+                log=logging.getLogger("smartwire.session"))
         except session_settings.SettingError as exc:
             raise ProgrammingError(str(exc)) from None
+        # The setup queries of the handshake run with no limit; the session
+        # value applies from the first session setting on.
         self.query_timeout = 0
+        self._session_query_timeout = 0
         self._query_timeout_source = None
         for row, checked, _lit, source in self._session_settings:
             if row["apply"] == "client" and \
                     session_settings.normalise(row["name"]) == "query_timeout":
-                self.query_timeout = checked
+                self._session_query_timeout = checked
                 self._query_timeout_source = source
         # Cancel state (s.7). _cancel_lock guards _running; the cancel
         # thread never touches self._sock.
@@ -1884,6 +1908,7 @@ class Connection():
             raise ProgrammingError(self.error)
 
         self.in_transaction = False
+        self.query_timeout = self._session_query_timeout
         self._apply_session_settings()
 
     def _apply_session_settings(self):
@@ -1914,55 +1939,82 @@ class Connection():
         self._read = self._write = self._flush = _closed
 
     def cancel(self):
-        """Cancel the statement that this connection runs now (#102, s.7).
+        """Cancel the statement that this connection runs now (#102, s.7,
+        s.9.6).
 
         Sends a CancelRequest (int32 16, int32 80877102, pid, key) on a new
         socket to the same server. Safe to call from another thread: it never
         writes to the socket of this connection. Returns True when a request
         was sent, False when no statement of this connection runs."""
+        return self._cancel_run(None)
+
+    def _cancel_run(self, cursor):
+        # cursor None: any run of this connection; else only a run of that
+        # cursor (s.9.6.4).
+        self._require_cancel_key("cancel()")
         with self._cancel_lock:
-            if self._running is None:
+            if self._running is None or (
+                    cursor is not None and self._running_cursor is not cursor):
                 return False
-            return self._send_cancel()
+            ticket = self._cancel_ticket()
+        return self._send_cancel(ticket)
 
     def _cancel_if_running(self, seq):
-        # The timer thread: cancel only the statement that started it.
+        # The timer thread: cancel only the run that started it (s.9.6.2).
         with self._cancel_lock:
             if self._running != seq:
                 return
             self._timed_out = seq
-            self._send_cancel()
+            ticket = self._cancel_ticket()
+        try:
+            self._send_cancel(ticket)
+        except Exception as exc:
+            # The statement then runs on: say so at WARNING (s.4 rules).
+            self.log.warning("query_timeout: the cancel was not sent, the "
+                             "statement runs on: %s", exc)
 
-    def _send_cancel(self):
-        # Caller holds _cancel_lock.
+    def _require_cancel_key(self, what):
         if self._backend_key_data is None:
-            raise InterfaceError("the server sent no BackendKeyData: this "
-                                 "connection cannot cancel a statement")
+            raise OperationalError(
+                "%s is set but the server sent no cancel key, so the driver "
+                "cannot enforce it" % what if what == "query_timeout" else
+                "%s: the server sent no cancel key, so the driver cannot "
+                "cancel a statement" % what)
+
+    def _cancel_ticket(self):
+        # Caller holds _cancel_lock (s.9.6.3): take pid and key here, send
+        # outside the lock.
+        warn_tls = False
+        if not self._cancel_tls_warned and _is_tls_socket(self._usock):
+            self._cancel_tls_warned = warn_tls = True
         pid, key = self._backend_key_data
+        return pid, key, warn_tls
+
+    CANCEL_CONNECT_TIMEOUT = 5.0
+
+    def _send_cancel(self, ticket):
+        pid, key, warn_tls = ticket
         packet = struct.pack("!iiii", 16, 80877102, pid, key)
         # NPS does TLS only inside its own handshake: a TLS-first cancel
         # socket hangs, and a plaintext cancel works on a TLS session
         # (measured on 7.2 and 11.2). So the cancel stays plaintext.
-        if not self._cancel_tls_warned and _is_tls_socket(self._usock):
-            self._cancel_tls_warned = True
+        if warn_tls:
             self.log.warning(
                 "query cancel on a TLS session is sent in plaintext: an "
                 "observer on the network learns this session's cancel key "
                 "and can cancel its statements (no data is exposed)")
         target = self._cancel_target
-        if len(target) == 1:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            addr = target[0]
-        else:
-            s = None
-            addr = target
+        s = None
         try:
-            if s is None:
-                s = socket.create_connection(
-                    addr, timeout=self._cancel_timeout or 10)
-            else:
-                s.settimeout(self._cancel_timeout or 10)
+            if len(target) == 1:
+                addr = target[0]
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(self.CANCEL_CONNECT_TIMEOUT)
                 s.connect(addr)
+            else:
+                addr = target
+                s = socket.create_connection(
+                    addr, timeout=self.CANCEL_CONNECT_TIMEOUT)
             s.sendall(packet)
         except socket.error as exc:
             self.log.warning("cancel request to %s failed: %s", addr, exc)
@@ -2326,6 +2378,14 @@ class Connection():
         else:
             query = self.Prepare(cursor, query, vals)
 
+        timeout = getattr(cursor, "query_timeout", None)
+        if timeout is None:
+            timeout = getattr(self, "query_timeout", 0)
+        lock = getattr(self, "_cancel_lock", None)
+        if timeout and lock is not None:
+            # s.9.6.1: never leave a timeout unenforced in silence.
+            self._require_cancel_key("query_timeout")
+
         if self.status == CONN_EXECUTING:
             self._read(4)
 
@@ -2349,16 +2409,13 @@ class Connection():
 
         self.status = CONN_EXECUTING
 
-        timeout = getattr(cursor, "query_timeout", None)
-        if timeout is None:
-            timeout = getattr(self, "query_timeout", 0)
-        lock = getattr(self, "_cancel_lock", None)
         timer = None
         seq = None
         if lock is not None:
             with lock:
                 self._statement_seq += 1
                 seq = self._running = self._statement_seq
+                self._running_cursor = cursor
                 self._timed_out = None
             if timeout:
                 timer = threading.Timer(timeout, self._cancel_if_running,
@@ -2377,6 +2434,7 @@ class Connection():
             if lock is not None:
                 with lock:
                     self._running = None
+                    self._running_cursor = None
                 if timer is not None:
                     timer.cancel()
         if (seq is not None and self._timed_out == seq
@@ -2545,7 +2603,7 @@ class Connection():
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
-                cursor.notices.append(notice)
+                _add_notice(cursor, notice)
                 self.log.debug("Response received from backend:%s", notice)
 
             if response == b"I":
@@ -2554,7 +2612,7 @@ class Connection():
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
-                cursor.notices.append(notice)
+                _add_notice(cursor, notice)
                 self.log.debug("Response received from backend:%s", notice)
                 cursor._cached_rows.append([])
 
