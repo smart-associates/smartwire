@@ -28,7 +28,29 @@ public sealed class SmartWireCommand : DbCommand
 
     [System.Diagnostics.CodeAnalysis.AllowNull]
     public override string CommandText { get; set; } = "";
-    public override int CommandTimeout { get; set; }
+    private int? _timeout;
+
+    /// <summary>
+    /// Seconds before the driver cancels the statement; 0 = no limit (#102).
+    /// The default is the connection's session query_timeout
+    /// (<see cref="SmartWireConnection.SessionQueryTimeout"/>, 0 when not
+    /// set), NOT the ADO.NET convention of 30 s: a statement never gets a
+    /// limit that no one configured. A value set here replaces the session
+    /// value for this command. On expiry the driver sends a CancelRequest and
+    /// the command throws a SmartWireException that says the query timeout
+    /// expired; the connection stays usable.
+    /// </summary>
+    public override int CommandTimeout
+    {
+        get => _timeout ?? _conn?.SessionQueryTimeout ?? 0;
+        set
+        {
+            if (value < 0 || value > MaxTimeout)
+                throw new ArgumentOutOfRangeException(nameof(value), value, $"CommandTimeout must be 0..{MaxTimeout} seconds");
+            _timeout = value;
+        }
+    }
+    private const int MaxTimeout = int.MaxValue / 1000;
     public override CommandType CommandType { get; set; } = CommandType.Text;
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
@@ -45,24 +67,67 @@ public sealed class SmartWireCommand : DbCommand
 
     public override int ExecuteNonQuery()
     {
-        Conn.Wire.Query(Render());
+        Run(Render());
         return (int)Math.Max(Conn.Wire.LastUpdateCount, 0);
     }
 
     public override object? ExecuteScalar()
     {
-        var r = Conn.Wire.Query(Render());
+        var r = Run(Render());
         return r is { Rows.Count: > 0 } ? r.Rows[0][0] : null;
     }
 
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        var r = Conn.Wire.Query(Render())
+        var r = Run(Render())
             ?? throw new SmartWireException($"statement returned no result set: {CommandText}");
         return new SmartWireDataReader(r);
     }
 
-    public override void Cancel() { /* one statement in flight; nothing to cancel */ }
+    /// <summary>Run one statement under the timeout (#102). The timer
+    /// cancels only the statement that this call starts.</summary>
+    private Protocol.NpsResult? Run(string sql)
+    {
+        var wire = Conn.Wire;
+        int timeout = CommandTimeout;
+        if (timeout == 0) return wire.Query(sql);
+        if (!wire.HasBackendKey)
+            throw new SmartWireException("query timeout: the server sent no BackendKeyData, so the driver cannot cancel a statement; set the timeout to 0");
+        long runId = wire.NextRunId;
+        int fired = 0;
+        using var timer = new Timer(_ =>
+        {
+            // The flag is set before the send: the server error can arrive
+            // before CancelRunning returns.
+            Volatile.Write(ref fired, 1);
+            try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
+            catch (Exception e)
+            {
+                Volatile.Write(ref fired, 0);
+                Console.Error.WriteLine($"SmartWire: query timeout cancel failed: {e.Message}");
+            }
+        }, null, timeout * 1000, Timeout.Infinite);
+        try
+        {
+            return wire.Query(sql);
+        }
+        catch (SmartWireException e) when (Volatile.Read(ref fired) == 1)
+        {
+            string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
+                ? $"session query_timeout from {s}" : "CommandTimeout";
+            throw new SmartWireException(
+                $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
+        }
+    }
+
+    /// <summary>Cancel the statement that runs on this command's connection
+    /// now (#102): a CancelRequest with this connection's pid and key, on a
+    /// new socket. Does nothing when no statement runs.</summary>
+    public override void Cancel()
+    {
+        if (_conn is null) return;
+        _conn.Wire.CancelRunning(null);
+    }
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
 

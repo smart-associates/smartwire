@@ -35,6 +35,14 @@ namespace SmartAssociates.SmartWire;
 /// The SPN (<c>netezza/&lt;host&gt;@&lt;REALM&gt;</c>) is always derived from
 /// <c>Host</c> — never a separate connection-string property.
 ///
+/// Session settings (#102, docs/session-settings.md): keys
+/// <c>Session.&lt;name&gt;</c> (for example <c>Session.time_zone=Europe/Warsaw</c>)
+/// win over the environment (<c>SMARTWIRE_SESSION_&lt;NAME&gt;</c>), the user
+/// file and the machine file. The names and their checks come from the
+/// catalog session-settings.json. A value cannot contain ';', because ';'
+/// separates the connection string keys. <c>Session.query_timeout</c> is
+/// enforced by the client (see <see cref="SmartWireCommand.CommandTimeout"/>).
+///
 /// Example:
 /// <code>
 /// using var conn = new SmartWireConnection(
@@ -103,10 +111,16 @@ public sealed class SmartWireConnection : DbConnection
                 _ when krb.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException($"connection string: Kerberos must be true or false, got '{krb}'"),
             };
+            string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
+            int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
+            string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
+            // #102: resolve and check every session setting BEFORE the socket
+            // opens, so a configuration error costs no connection.
+            var session = SessionSettings.Resolve(host, port, database, p);
             Wire.Connect(
-                p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required"),
-                int.Parse(p.GetValueOrDefault("port") ?? "5480"),
-                p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required"),
+                host,
+                port,
+                database,
                 p.GetValueOrDefault("username") ?? p.GetValueOrDefault("user")
                     ?? throw new SmartWireException("connection string: Username is required"),
                 p.GetValueOrDefault("password") ?? "",
@@ -118,11 +132,48 @@ public sealed class SmartWireConnection : DbConnection
                 p.GetValueOrDefault("sslrootcert"));
             // GH #5: external-table local path allowlist. Unset = unchanged.
             Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
+            ApplySession(session);
             _state = ConnectionState.Open;
         }
         catch (Exception e) when (e is not SmartWireException)
         {
             throw new SmartWireException($"connect failed: {e.Message}", e);
+        }
+    }
+
+    /// <summary>The session query_timeout in seconds (0 = no limit): the
+    /// default <see cref="SmartWireCommand.CommandTimeout"/> of every command
+    /// on this connection (#102).</summary>
+    public int SessionQueryTimeout { get; private set; }
+    internal string? SessionQueryTimeoutSource { get; private set; }
+
+    /// <summary>Optional debug sink. When set, the driver writes one line per
+    /// applied session setting, with its source and value (#102).</summary>
+    public static Action<string>? DebugLog
+    {
+        get => SessionSettings.Debug;
+        set => SessionSettings.Debug = value;
+    }
+
+    /// <summary>#102: run the active SET rows in rule_order, one statement
+    /// each. A failure closes the connection; a failed statement is never
+    /// skipped. No setting = no extra round trip.</summary>
+    private void ApplySession(ResolvedSession session)
+    {
+        SessionQueryTimeout = session.QueryTimeout;
+        SessionQueryTimeoutSource = session.QueryTimeoutSource;
+        if (session.QueryTimeoutSource is not null)
+            SessionSettings.Debug?.Invoke($"session setting query_timeout = {session.QueryTimeout} (client side, from {session.QueryTimeoutSource})");
+        foreach (var v in session.SetRows)
+        {
+            try { Wire.Query(v.Sql!); }
+            catch (SmartWireException e)
+            {
+                Close();
+                throw new SmartWireException(
+                    $"session setting '{v.Row.Name}' failed: {e.Message} (from {v.Source}); the connection is closed", e);
+            }
+            SessionSettings.Debug?.Invoke($"session setting {v.Row.Name} = {v.Literal} (from {v.Source})");
         }
     }
 

@@ -374,7 +374,9 @@ public sealed class WireProtocol : IDisposable
         SslRootCert = sslRootCert;
         _krbCompleted = false;
         _krb5Opts = new KerberosAuth.Options { Username = krb5Username, Password = krb5Password, Domain = krb5Domain };
-        Host = host; Database = database; User = user;
+        Host = host; Database = database; User = user; Port = port;
+        HasBackendKey = false;
+        _cancelTlsWarned = false;
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
         _tcp.NoDelay = true;
@@ -503,7 +505,14 @@ public sealed class WireProtocol : IDisposable
             byte r = ReadByte();
             if (r != 'R' && r != 'N' && r != 'E') ReadN(8);
             if (r == 'R') ReadN(4);
-            else if (r == 'K') ReadN(8);
+            else if (r == 'K')
+            {
+                // #102: keep pid and secret key for the CancelRequest.
+                var k = ReadN(8);
+                BackendPid = (k[0] << 24) | (k[1] << 16) | (k[2] << 8) | k[3];
+                BackendKey = (k[4] << 24) | (k[5] << 16) | (k[6] << 8) | k[7];
+                HasBackendKey = true;
+            }
             else if (r == 'Z') break;
             else if (r == 'E')
             {
@@ -642,6 +651,82 @@ public sealed class WireProtocol : IDisposable
     {
         // (#29) a load error ends the session and closes the connection
         if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
+        lock (_runLock) { _runId++; _running = true; }
+        try { return QueryCore(sql); }
+        finally { lock (_runLock) _running = false; }
+    }
+
+    // ---- #102: cancel ---------------------------------------------------------
+
+    public int Port;
+    /// <summary>Backend process id and secret key from the 'K' message.</summary>
+    internal int BackendPid, BackendKey;
+    internal bool HasBackendKey;
+    private readonly object _runLock = new();
+    private long _runId;
+    private bool _running;
+
+    /// <summary>The id that the next Query() call gets. A timer that
+    /// captures it cancels only that statement.</summary>
+    private bool _cancelTlsWarned;
+    /// <summary>Test seam: treat the session as TLS.</summary>
+    internal bool TlsForTest;
+    internal bool IsTlsSession => TlsForTest || _s is System.Net.Security.SslStream;
+
+    internal long NextRunId { get { lock (_runLock) return _runId + 1; } }
+
+    /// <summary>Test seam: sends the 16-byte CancelRequest.</summary>
+    internal Action<string, int, byte[]> CancelSender = SendCancelPacket;
+
+    /// <summary>
+    /// Send a CancelRequest for the running statement: only while a
+    /// statement of THIS connection runs (runId null = any statement of this
+    /// connection, else only that one), and only with this connection's pid
+    /// and key. Returns false when nothing was sent.
+    /// </summary>
+    internal bool CancelRunning(long? runId)
+    {
+        lock (_runLock)
+        {
+            if (!_running || (runId is long id && id != _runId)) return false;
+            if (!HasBackendKey)
+                throw new SmartWireException("cancel: the server sent no BackendKeyData, so this statement cannot be cancelled");
+            if (IsTlsSession && !_cancelTlsWarned)
+            {
+                // Measured on NPS 7.2 and 11.2: a TLS-first cancel socket
+                // hangs (NPS does TLS only inside its own handshake), and a
+                // plaintext CancelRequest works on a TLS session.
+                _cancelTlsWarned = true;
+                const string w = "smartwire: WARNING - this session uses TLS, but the cancel request goes in "
+                    + "plaintext on a new socket. An observer on the network learns this session's cancel key "
+                    + "and can cancel its statements. No query data is exposed.";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+            CancelSender(Host, Port, CancelPacket(BackendPid, BackendKey));
+            return true;
+        }
+    }
+
+    internal static byte[] CancelPacket(int pid, int key) => Cat(I32(16), I32(80877102), I32(pid), I32(key));
+
+    private static void SendCancelPacket(string host, int port, byte[] packet)
+    {
+        using var tcp = new TcpClient();
+        if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(10)))
+            throw new SmartWireException($"cancel: connect to {host}:{port} timed out");
+        tcp.NoDelay = true;
+        var s = tcp.GetStream();
+        s.Write(packet);
+        s.Flush();
+        // The server sends no reply; closing the socket ends the request.
+    }
+
+    /// <summary>NOTICE texts of the last statement (SHOW answers with one).</summary>
+    public List<string> LastNotices { get; } = new();
+
+    private NpsResult? QueryCore(string sql)
+    {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         var q = Encoding.UTF8.GetBytes(sql);
         var msg = new byte[q.Length + 6];
@@ -653,6 +738,7 @@ public sealed class WireProtocol : IDisposable
 
         NpsResult? res = null;
         LastUpdateCount = -1;
+        LastNotices.Clear();
         _dbos = null; // descriptor is per-statement
         Stream? unloadFile = null;
         try
@@ -747,7 +833,10 @@ public sealed class WireProtocol : IDisposable
                         DrainToReady();
                         throw new SmartWireException(emsg);
                     }
-                    case 'N': case 'P': case 'L': // notice / portal / log
+                    case 'N': // notice: kept, SHOW answers with one (#102)
+                        LastNotices.Add(Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim());
+                        break;
+                    case 'P': case 'L': // portal / log
                         ReadN(ReadI32());
                         break;
                     // ---- external-table data channel (REMOTESOURCE 'jdbc') --
