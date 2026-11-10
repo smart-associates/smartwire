@@ -146,7 +146,8 @@ If `HOME` (POSIX) or `APPDATA` (Windows) is missing or empty, there is no user f
 ### 9.5 File trust, completed
 - A user file may also be owned by SYSTEM, Administrators or TrustedInstaller. A file that an administrator saves from an elevated editor is owned by Administrators (measured on Windows).
 - On Windows, the user file must give no write right to any account other than the current user, SYSTEM, Administrators and TrustedInstaller.
-- On POSIX, the driver compares the owner by numeric uid, never by user name.
+- On POSIX, the driver compares the owner by numeric uid, never by user name. A user file may be owned by the current uid or by root (uid 0).
+- In one file, two different section headers that both match the connection target are an error, with the path and both line numbers.
 - The reparse-point check runs on the path before the open, and again on the open handle where the API allows it.
 - Folders above the parent folder are not checked. Java cannot read Windows SIDs or GENERIC_* bits that were not expanded. Its Windows check compares the English account names and fails closed on a localised system.
 
