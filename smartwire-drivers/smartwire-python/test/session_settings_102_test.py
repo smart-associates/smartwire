@@ -128,9 +128,18 @@ def test_number():
     # s.9.3: integral below 1e15 gives the integer digits.
     assert _lit("factrel_size_threshold", "1000") == "1000"
     assert _lit("factrel_size_threshold", "1e8") == "100000000"
-    assert _lit("factrel_size_threshold", "1000.5") == "1000.5"
-    assert _lit("factrel_size_threshold", "1e15") == "1000000000000000.0"
-    assert _lit("factrel_size_threshold", 2.5e20) == "2.5e+20"
+    assert _lit("factrel_size_threshold", "1000.5") == "1.0005e3"
+    # s.9.9.5: scientific form from the shortest round-trip digits.
+    assert _lit("factrel_size_threshold", "1e15") == "1e15"
+    assert _lit("factrel_size_threshold", 2.5e20) == "2.5e20"
+    assert _lit("factrel_size_threshold", "1.5e20") == "1.5e20"
+    assert _lit("factrel_size_threshold", "999999999999999") == "999999999999999"
+    assert _lit("factrel_size_threshold", "1234567.891") == "1.234567891e6"
+    row = dict(_shipped("factrel_size_threshold"), min=None)
+    for v, want in (("1e-7", "1e-7"), ("2.5e-10", "2.5e-10"),
+                    ("-1.5e20", "-1.5e20"), ("0.1", "1e-1"), ("-3", "-3"),
+                    ("1e300", "1e300")):
+        assert session.to_literal(row, v, "t")[1] == want, (v, want)
     for v in ("999.9", "nan", "inf", "1e999", "1,000", "abc", ""):
         _expect(session.SettingError,
                 lambda: _lit("factrel_size_threshold", v),
@@ -852,7 +861,22 @@ def test_96_no_key_fails_before_send():
     with _env():
         c = _connect(srv)
     cur = c.cursor()
-    _expect(smartwire.OperationalError, c.cancel, "no cancel key")
+    # s.9.9.4: nothing runs: cancel() returns, key or not.
+    assert c.cancel() is False and cur.cancel() is False
+    # While a statement runs, no key is the error.
+    seen = {}
+
+    def try_cancel():
+        try:
+            c.cancel()
+        except smartwire.OperationalError as exc:
+            seen["err"] = str(exc)
+        srv.cancelled.set()
+    threading.Timer(0.3, try_cancel).start()
+    _expect(smartwire.ProgrammingError, lambda: cur.execute("select SLOWQUERY"),
+            "cancelled")
+    assert "no cancel key" in seen.get("err", ""), seen
+    srv.cancelled.clear()
     cur.query_timeout = 1
     n = len(srv.queries)
     _expect(smartwire.OperationalError, lambda: cur.execute("select 1"),
@@ -955,6 +979,98 @@ def test_95_posix_user_file_owned_by_current_uid_or_root():
         _expect(session.SettingError,
                 lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
                 "not the current user")
+
+
+def test_99_trust_on_every_connect():
+    path = _site([_shipped("serializable")])
+    env = dict(NO_FILES, SMARTWIRE_SESSION_CATALOG=path)
+    with _site_owner():
+        assert session.load_catalog(env)["serializable"]
+        st = os.stat(path)
+        os.chmod(path, 0o666)
+        # Same size and mtime: only the trust check can see the change.
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with mock.patch.object(session, "_stat_key", lambda p: ("same",)):
+            session._SITE_CACHE[path] = (("same",), session._SITE_CACHE[path][1])
+            _expect(session.SettingError, lambda: session.load_catalog(env),
+                    "world-writable")
+        os.chmod(path, 0o644)
+
+
+def test_99_long_numbers():
+    for name in ("inlist_threshold", "factrel_size_threshold"):
+        _expect(session.SettingError, lambda: _lit(name, "9" * 5000),
+                "too long")
+        _expect(session.SettingError, lambda: _lit(name, "1" * 65), "too long")
+    assert _lit("inlist_threshold", "0" * 63 + "7") == "7"
+    _expect(session.SettingError,
+            lambda: _lit("factrel_size_threshold", "1e99999"), "not a finite")
+
+
+def test_99_failed_timer_cancel_is_not_a_timeout():
+    srv = FakeServer(errors={"FAILLATER": "ERROR:  division by zero"})
+    with _env():
+        c = _connect(srv, session={"query_timeout": 1})
+    cur = c.cursor()
+
+    def refuse(*a, **k):
+        raise OSError("connection refused (test)")
+    real_set = srv.cancelled.set
+    with mock.patch.object(core.socket, "create_connection", refuse), \
+            mock.patch.object(c.log, "warning") as warn:
+        threading.Timer(2.0, real_set).start()   # let the query end
+        exc = _expect(smartwire.ProgrammingError,
+                      lambda: cur.execute("select SLOWQUERY"), "cancelled")
+    assert not isinstance(exc, smartwire.QueryTimeoutError), exc
+    assert c._timed_out is None
+    assert any("cancel was not sent" in a[0][0] and "refused" in str(a)
+               for a in warn.call_args_list), warn.call_args_list
+    srv.cancelled.clear()
+    c.close()
+
+
+def test_99_cancel_connect_error():
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv)
+    socks = []
+
+    class Boom:
+        def __init__(self):
+            self.closed = False
+            socks.append(self)
+
+        def sendall(self, b):
+            raise OSError("reset (test)")
+
+        def close(self):
+            self.closed = True
+    seen = {}
+
+    def go():
+        try:
+            c.cancel()
+        except Exception as exc:
+            seen["exc"] = exc
+        srv.cancelled.set()
+    with mock.patch.object(core.socket, "create_connection",
+                           lambda *a, **k: Boom()):
+        threading.Timer(0.3, go).start()
+        _expect(smartwire.ProgrammingError,
+                lambda: c.cursor().execute("select SLOWQUERY"), "cancelled")
+    assert isinstance(seen.get("exc"), smartwire.InterfaceError), seen
+    assert socks and socks[0].closed
+    srv.cancelled.clear()
+    c.close()
+
+
+def test_99_site_row_replaces_by_normalised_name():
+    row = dict(_shipped("inlist_threshold"), name=" Inlist-Threshold ", max=9)
+    with _site_owner():
+        idx = session.load_catalog(_site_env([row]))
+    assert idx["inlist_threshold"]["max"] == 9
+    assert sum(1 for r in {id(v): v for v in idx.values()}.values()
+               if session.normalise(r["name"]) == "inlist_threshold") == 1
 
 
 if __name__ == "__main__":
