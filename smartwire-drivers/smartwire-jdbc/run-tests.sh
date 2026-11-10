@@ -45,6 +45,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.SspiHelperPathTest
   biz.smartassociates.smartwire.jdbc.proto.TlsStripTest
   biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest
+  biz.smartassociates.smartwire.jdbc.SessionSettingsTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -63,6 +64,8 @@ LIVE_TESTS=(
   "TlsVerifyTest:SMARTWIRE_TEST_CERT_DIR"
   "JarTest:SMARTWIRE_TEST_HOSTS"
   "KrbE2E:SMARTWIRE_TEST_KRB_HOST"
+  # #102: session settings applied, SHOWn back, timeout cancel (see the class doc).
+  "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
