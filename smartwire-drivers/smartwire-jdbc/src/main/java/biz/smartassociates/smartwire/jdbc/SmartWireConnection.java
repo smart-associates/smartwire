@@ -146,10 +146,10 @@ final class SmartWireConnection implements Connection {
 
     /** 9.6.4: cancel the current run of st; nothing when st does not run. */
     boolean cancelRunning(SmartWireStatement st) throws SQLException {
-        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
         synchronized (cancelLock) {
-            if (st == null || running != st || isClosed()) return false;
+            if (st == null || running != st || isClosed()) return false;   // 9.9.4: nothing runs
         }
+        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
         return send();
     }
 
