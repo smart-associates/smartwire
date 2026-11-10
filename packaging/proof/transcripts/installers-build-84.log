@@ -1,4 +1,4 @@
-Installers, build 83 (SMARTWIRE_BUILD_NUMBER=83), 2026-11-10, version 0.2.6,
+Installers, build 84 (SMARTWIRE_BUILD_NUMBER=84), 2026-11-10, version 0.2.6,
 from branch session-settings-102. Hosts are not named here (see
 test_no_internal_identifiers_in_repo.py).
 
@@ -35,3 +35,7 @@ uninstall on each platform.
 
 Build 83 includes the build-82 deb change (#103): each deb has its own setup
 directory, /usr/local/share/<package>/setup.
+
+Build 84 replaces build 83: after the build-83 rebuild, a CI run under load found two
+query_timeout defects (an unrelated error reported as a timeout; one shared
+JDBC timer thread that a slow cancel blocked), fixed in all three drivers.
