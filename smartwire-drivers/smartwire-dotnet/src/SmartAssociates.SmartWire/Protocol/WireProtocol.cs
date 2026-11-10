@@ -80,8 +80,10 @@ public sealed class WireProtocol : IDisposable
     /// this appliance actually sends (GSS=7) differ (see dotnet-kerberos-report.md).</summary>
     public int? LastKerberosAuthCode { get; private set; }
 
-    /// <summary>True once a GSS exchange finished with a complete, mutually
-    /// authenticated context (#42).</summary>
+    /// <summary>True once a GSS exchange ended with AUTH_OK (#42). The context
+    /// is mutually authenticated only when the server sent an AP-REP. Without
+    /// an AP-REP, Kerberos=true refuses the connection; otherwise the driver
+    /// warns and sets this flag, and the server identity is not verified (#96).</summary>
     private bool _krbCompleted;
 
     public bool IsOpen => _tcp?.Connected ?? false;
@@ -463,7 +465,8 @@ public sealed class WireProtocol : IDisposable
         {
             case AUTH_REQ_OK:
                 // AUTH_OK is a cleartext server claim. With Kerberos requested
-                // it counts only after a completed mutual exchange (#42).
+                // it counts only after a GSS exchange that ended with AUTH_OK
+                // (#42); see _krbCompleted for the case with no AP-REP (#96).
                 if ((_krb5Opts.HasExplicitCredential || RequireKerberos) && !_krbCompleted)
                     throw new SmartWireException(
                         "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
