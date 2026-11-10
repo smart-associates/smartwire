@@ -713,7 +713,11 @@ public sealed class WireProtocol : IDisposable
                 Console.Error.WriteLine(w);
                 SessionSettings.Debug?.Invoke(w);
             }
-            CancelSender(host, port, packet);
+            try { CancelSender(host, port, packet); }
+            catch (Exception e) when (e is not SmartWireException)
+            {
+                throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
+            }
             return true;
         }
     }
@@ -725,13 +729,23 @@ public sealed class WireProtocol : IDisposable
 
     private static void SendCancelPacket(string host, int port, byte[] packet)
     {
+        // 9.9.3: every failure is a SmartWireException, and the socket is
+        // closed on every path (using).
         using var tcp = new TcpClient();
-        if (!tcp.ConnectAsync(host, port).Wait(CancelConnectTimeout))
-            throw new SmartWireException($"cancel: connect to {host}:{port} timed out");
-        tcp.NoDelay = true;
-        var s = tcp.GetStream();
-        s.Write(packet);
-        s.Flush();
+        try
+        {
+            if (!tcp.ConnectAsync(host, port).Wait(CancelConnectTimeout))
+                throw new SmartWireException($"cancel: connect to {host}:{port} timed out after {CancelConnectTimeout.TotalSeconds:0} s");
+            tcp.NoDelay = true;
+            var s = tcp.GetStream();
+            s.Write(packet);
+            s.Flush();
+        }
+        catch (Exception e) when (e is not SmartWireException)
+        {
+            var cause = e is AggregateException ae ? ae.InnerException ?? e : e;
+            throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {cause.Message}", cause);
+        }
         // The server sends no reply; closing the socket ends the request.
     }
 

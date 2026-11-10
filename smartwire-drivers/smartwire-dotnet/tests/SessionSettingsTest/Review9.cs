@@ -25,6 +25,7 @@ internal static class Review9
         Cancel();
         Notices();
         Cost(tmp);
+        Second(tmp);
     }
 
     // 9.1
@@ -108,8 +109,8 @@ internal static class Review9
     // 9.3
     static void Values()
     {
-        foreach (var (inp, lit) in new[] { ("+5000", "5000"), ("5000.", "5000"), (".5e4", "5000"), ("1500.25", "1500.25"),
-                                            ("1e15", "1e+15"), ("2.5e20", "2.5e+20"), ("999999999999999", "999999999999999") })
+        foreach (var (inp, lit) in new[] { ("+5000", "5000"), ("5000.", "5000"), (".5e4", "5000"), ("1500.25", "1.50025e3"), ("1000000.5", "1.0000005e6"),
+                                            ("1e15", "1e15"), ("2.5e20", "2.5e20"), ("1.5e20", "1.5e20"), ("999999999999999", "999999999999999") })
             T.Check(Ok("factrel_size_threshold", inp) == lit, $"9.3 number {inp} -> {lit}: {Ok("factrel_size_threshold", inp)}");
         foreach (var bad in new[] { "1e400", "NaN", "e5", ".", "+", "1.2.3", "0x10", " 5 5" })
             T.Check(Lit("factrel_size_threshold", bad).Contains("invalid value"), $"9.3 number bad {bad}: {Lit("factrel_size_threshold", bad)}");
@@ -240,5 +241,91 @@ internal static class Review9
         File.WriteAllText(p, "{\"version\":1,\"settings\":[" + SetRow("knob", "SET KNOB TO {value}", extra: "\"min\":1,\"max\":99") + "]}");
         SessionCatalog.Load(env);
         T.Check(SessionCatalog.SiteLoads == n + 1, "9.8 changed size reloads the site catalog");
+    }
+
+    // 9.9
+    static void Second(string tmp)
+    {
+        // 9.9.1 trust on every connect, even when the parse is cached
+        if (!OperatingSystem.IsWindows())
+        {
+            var p = Site("s-trust.json", SetRow("knob", "SET KNOB TO {value}"));
+            T.Check(LoadErr(p) == "OK", "9.9.1 site catalog loads");
+            File.SetUnixFileMode(p, (UnixFileMode)Convert.ToInt32("666", 8));
+            T.Check(LoadErr(p).Contains("world-writable"), "9.9.1 chmod 666 after a cached load is refused: " + LoadErr(p));
+            var u = WriteFile("trust-user.conf", "[default]\nclient_user_id = a\n");
+            var env = NoFiles(("SMARTWIRE_SESSION_USER_FILE", u));
+            T.Check(T.Err(() => R(env)) == "OK", "9.9.1 user file loads");
+            File.SetUnixFileMode(u, (UnixFileMode)Convert.ToInt32("666", 8));
+            T.Check(T.Err(() => R(env)).Contains("world-writable"), "9.9.1 user file chmod 666 refused on the next connect");
+        }
+
+        // 9.9.2 long numbers
+        T.Check(Lit("inlist_threshold", new string('1', 65)).Contains("longer than 64 characters"), "9.9.2 65-char int refused before parse");
+        T.Check(Lit("factrel_size_threshold", "1" + new string('0', 64)).Contains("longer than 64 characters"), "9.9.2 65-char number refused before parse");
+        T.Check(Ok("inlist_threshold", new string('0', 63) + "7") == "7", "9.9.2 64-char int is parsed");
+
+        // 9.9.5 number literal
+        foreach (var (d, want) in new[] { (1e15, "1e15"), (1.5e20, "1.5e20"), (1e-7, "1e-7"), (2.5e-10, "2.5e-10"),
+                                          (-1.5e20, "-1.5e20"), (0.5, "5e-1"), (123.456, "1.23456e2"), (42.0, "42"), (-7.0, "-7") })
+            T.Check(SessionSettings.NumberLiteral(d) == want, $"9.9.5 literal {d} -> {want}: {SessionSettings.NumberLiteral(d)}");
+
+        // 9.9.6 site row replaces a shipped row by normalised name
+        var off = Site("s-norm.json", "{\"rule_order\":40,\"name\":\"Client-User-ID\",\"aliases\":[],\"apply\":\"set\",\"sql_template\":\"SET CLIENT_USER_ID TO {value}\",\"type\":\"string\",\"is_active\":false,\"reason_excluded\":\"site: off\"}");
+        var e = T.Err(() => R(NoFiles(("SMARTWIRE_SESSION_CATALOG", off)), new() { ["session.client_user_id"] = "a" }));
+        T.Check(e.Contains("is not enabled: site: off"), "9.9.6 normalised site name replaces the shipped row: " + e);
+
+        // 9.9.3 a failed cancel: driver error class from Cancel(), WARNING and no timeout report from the timer
+        using (var f = new FakeSessionNps())
+        using (var c = new SmartWireConnection(Cs(f)))
+        {
+            c.Open();
+            f.Script = sql => sql == "slow" ? "HANG" : null;
+            var closed = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            closed.Start();
+            int deadPort = ((System.Net.IPEndPoint)closed.LocalEndpoint).Port;
+            closed.Stop();
+            c.Wire.Port = deadPort; // real sender, refused connect
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "slow";
+            var t = Task.Run(() => T.Err(() => cmd.ExecuteNonQuery()));
+            Thread.Sleep(300);
+            string ce;
+            try { cmd.Cancel(); ce = "no error"; }
+            catch (SmartWireException x) { ce = "SW: " + x.Message; }
+            catch (Exception x) { ce = "RAW " + x.GetType().Name; }
+            f.CancelSeen.Set();
+            t.Wait();
+            T.Check(ce.StartsWith("SW: cancel: cannot send the cancel request"), "9.9.3 Cancel() connect failure is a SmartWireException: " + ce);
+        }
+        using (var f = new FakeSessionNps())
+        using (var c = new SmartWireConnection(Cs(f, ";Session.query_timeout=1")))
+        {
+            c.Open();
+            f.Script = sql => sql == "slow" ? "HANG" : null;
+            c.Wire.CancelSender = (_, _, _) => throw new AggregateException(new System.Net.Sockets.SocketException(111));
+            var oldErr = Console.Error; var err = new StringWriter(); Console.SetError(err);
+            string e2;
+            try
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "slow";
+                var rel = Task.Run(() => { Thread.Sleep(1800); f.CancelSeen.Set(); });
+                e2 = T.Err(() => cmd.ExecuteNonQuery());
+                rel.Wait();
+            }
+            finally { Console.SetError(oldErr); }
+            T.Check(err.ToString().Contains("WARNING - the query timeout expired but the cancel could not be sent"), "9.9.3 timer cancel failure logs a WARNING with the cause: " + err);
+            T.Check(!e2.Contains("timeout") && e2.Contains("Query was cancelled."), "9.9.3 the later error is not reported as a timeout: " + e2);
+        }
+
+        // 9.9.4 Cancel() with nothing running and no key does nothing
+        using (var f = new FakeSessionNps { SendKey = false })
+        using (var c = new SmartWireConnection(Cs(f)))
+        {
+            c.Open();
+            using var cmd = c.CreateCommand();
+            T.Check(T.Err(cmd.Cancel) == "OK", "9.9.4 Cancel() with nothing running and no key returns");
+        }
     }
 }

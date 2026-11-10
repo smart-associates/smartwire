@@ -111,7 +111,10 @@ public sealed class SmartWireCommand : DbCommand
                 catch (Exception e)
                 {
                     Volatile.Write(ref fired, 0);
-                    Console.Error.WriteLine($"smartwire: WARNING - query timeout cancel failed: {e.Message}");
+                    // 9.9.3: the statement runs on; its later error is not a timeout
+                    string w = $"smartwire: WARNING - the query timeout expired but the cancel could not be sent, so the statement runs on: {e.Message}";
+                    Console.Error.WriteLine(w);
+                    SessionSettings.Debug?.Invoke(w);
                 }
             }, null, timeout * 1000, Timeout.Infinite);
             try
