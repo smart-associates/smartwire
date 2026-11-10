@@ -1,0 +1,114 @@
+# Session settings (#102)
+
+This document is the contract for the session settings feature in the JDBC, .NET and Python drivers. Other drivers follow it later, one issue each.
+
+## 1. What the feature does
+
+A user sets NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) once, at machine level, user level, environment level or connection level. The driver applies them to every new connection, after login and before the connection goes back to the caller.
+
+## 2. The catalog
+
+`smartwire-drivers/session-settings.json` is the only list of settings. Each driver ships an exact copy:
+
+| Driver | Copy |
+|---|---|
+| JDBC | `smartwire-drivers/smartwire-jdbc/src/main/resources/biz/smartassociates/smartwire/jdbc/session-settings.json` |
+| .NET | `smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/session-settings.json` (EmbeddedResource) |
+| Python | `smartwire-drivers/smartwire-python/driver-src/smartwire/session-settings.json` (package data) |
+
+A test in each driver fails when its copy differs from the source file.
+
+Row fields: `rule_order`, `name`, `aliases`, `apply` (`set` or `client`), `sql_template`, `show`, `type`, `allowed`, `min`, `max`, `max_length`, `nps_versions`, `is_active`, `status`, `source`, `first_seen`, `last_confirmed`, `reason_excluded`, `notes`.
+
+Site rows: when the environment variable `SMARTWIRE_SESSION_CATALOG` names a file, the driver loads it after the shipped catalog. A site row replaces the shipped row with the same `name`, or adds a new row. A site can switch a row on or off, or add a new `SET` setting, with no driver release. The file has the same format as the shipped catalog. A missing or malformed file named by that variable is an error at connect time, never ignored.
+
+## 3. Names
+
+The driver normalises a name with one function, on both sides of every lookup: trim, convert to lower case, and replace `-`, `.` and spaces with `_`. A row matches by `name` or by one of its `aliases`.
+
+- A name that matches no row: error `unknown session setting '<name>' (from <source>)`.
+- A row with `is_active=false`: error `session setting '<name>' is not enabled: <reason_excluded> (from <source>)`.
+
+## 4. Sources and precedence
+
+The precedence is from lowest to highest. A higher source replaces the value of a lower source, setting by setting.
+
+1. The machine file. On Linux and macOS: `/etc/smartwire/session.conf`. On Windows: `%ProgramData%\SmartWire\session.conf`.
+2. The user file. On Linux and macOS: `~/.smartwire/session.conf`. On Windows: `%APPDATA%\SmartWire\session.conf`.
+3. Environment variables: `SMARTWIRE_SESSION_<NAME>`, for example `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`. The driver normalises the part after the prefix with the name function.
+4. The connection:
+   - JDBC: URL or `Properties` keys `session.<name>`
+   - .NET: connection string keys `Session.<name>`
+   - Python: `connect(session={"<name>": value})`
+
+The environment variables `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace the two file paths. Tests use them. An empty value switches that file off.
+
+### 4.1 File format
+
+The file format is INI. `#` and `;` start a comment line. Keys are setting names, and values are plain text with no quotes.
+
+```ini
+[default]
+time_zone = Europe/Warsaw
+client_application_name = Finance ETL
+
+[nzhost.example.com:5480/SALES]
+priority = LOW
+query_timeout = 600
+```
+
+`[default]` applies to every connection. A section `[host:port/database]` applies when host, port and database are equal to the connection target, case-insensitive, and it wins over `[default]` in the same file.
+
+A missing file is not an error. A file that exists but cannot be read or parsed is an error at connect time, with the path and the line number. On POSIX, the driver refuses a machine file that is group-writable or world-writable, or that is not owned by root, with an error that gives the path and the reason. The user file must be owned by the current user and must not be group-writable or world-writable.
+
+## 5. Values
+
+| type | Accepted input | SQL literal |
+|---|---|---|
+| `bool` | `true`/`false`/`on`/`off`/`1`/`0`/`yes`/`no` (case-insensitive) | `TRUE` / `FALSE` |
+| `int` | a decimal integer within `min`..`max` | the integer |
+| `number` | a finite decimal number within `min`..`max` | the number, invariant culture |
+| `enum` | one of `allowed` (case-insensitive) | the allowed spelling, upper case, bare |
+| `string` | printable ASCII (0x20..0x7E), length ≤ `max_length` | single-quoted, `'` doubled |
+| `timezone` | an IANA zone name that the client's time zone database knows | single-quoted |
+
+The driver never puts raw input into SQL. It builds the literal from the checked value only, then replaces `{value}` in `sql_template`.
+
+The `timezone` check is needed because NPS accepts any string and falls back to UTC in silence for an unknown name or for an offset such as `+05:30` (measured on 7.2 and 11.2). The driver refuses an offset and an unknown name. It accepts `UTC`.
+
+## 6. Applying the settings
+
+After authentication and the first `ReadyForQuery`, the driver runs the active `set` rows in `rule_order`, one statement each.
+
+- If a statement fails, the driver closes the connection and raises an error with the setting name, the server error text and the source. A failed statement is never skipped.
+- The driver does no extra round trip when no setting is given.
+- At DEBUG level, the driver logs each applied setting with its source and value.
+
+## 7. query_timeout (apply = client)
+
+NPS has no server timeout option. The driver cancels the statement itself.
+
+1. The driver keeps the backend process id and the secret key from the `K` (BackendKeyData) message of the handshake: int32 pid, then int32 key.
+2. When a statement runs longer than the timeout, the driver opens a new TCP connection to the same host and port. It sends 16 bytes in big-endian order: int32 16, int32 80877102, int32 pid, int32 key. Then it closes that socket. The server sends no reply.
+3. The running statement then fails with the server error `Query was cancelled.`. The driver raises its timeout error, which says that the query timeout expired. The connection stays usable (measured).
+4. A timeout of 0 means no limit, and that is the default.
+
+Each driver maps this to its own API:
+- JDBC: `Statement.setQueryTimeout`, `getQueryTimeout` and `cancel()`.
+- .NET: `DbCommand.CommandTimeout` and `Cancel()`.
+- Python: the connection setting, plus `Connection.cancel()`.
+
+The session setting `query_timeout` gives the default. A per-statement value replaces it.
+
+A cancel must never reach another session. Send it only with the pid and key of this connection, and only while a statement of this connection runs.
+
+## 8. Tests that each driver must have
+
+- Precedence: machine < user < environment < connection, and a target section wins over `[default]`.
+- Every type: good values, bad values and limits.
+- An unknown name and an inactive row: each gives the error with its reason.
+- Quoting: a value such as `x'; DROP TABLE t; --` gives one literal, and the SQL statement never contains `DROP` unquoted.
+- A site catalog row that switches a row off, and one that adds a new row: the behaviour changes with no code change.
+- A failed `SET` fails the connection and closes the socket.
+- A catalog copy equal to the source.
+- Live, on NPS 7.2 and 11.2: set each active row, `SHOW` it back, and check a timeout cancel. The live tests run only when the lab environment variables are set. They are never skipped silently in a release run.
