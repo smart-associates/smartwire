@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import sys
+import threading
 
 CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "session-settings.json")
@@ -28,7 +29,9 @@ MACHINE_FILE_OWNER_UID = 0
 
 _INT_RE = re.compile(r"[+-]?[0-9]+\Z")
 _NUMBER_RE = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?\Z")
-_OFFSET_RE = re.compile(r"\A\s*(UTC|GMT)?\s*[+-]?[0-9]", re.IGNORECASE)
+_OFFSET_RE = re.compile(r"(^[+\-0-9])|((^|/)(gmt|utc|ut|uct)[+\-]?[0-9])|[+]",
+                        re.IGNORECASE)
+_INT64 = (-2 ** 63, 2 ** 63 - 1)
 _BOOL_TRUE = ("true", "on", "1", "yes")
 _BOOL_FALSE = ("false", "off", "0", "no")
 
@@ -49,14 +52,15 @@ def normalise(name):
 
 # ---------------------------------------------------------------- catalog
 
-def _read_catalog_file(path, label):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as exc:
-        raise SettingError("cannot read the session catalog %s %s: %s"
-                           % (label, path, exc))
-    rows = data.get("settings") if isinstance(data, dict) else None
+# Client settings that this driver implements (s.9.1.2).
+CLIENT_SETTINGS = ("query_timeout",)
+_TEMPLATE_START = re.compile(r"\A(SET |ALTER SESSION SET )", re.IGNORECASE)
+_TEMPLATE_BANNED = (";", "'", '"', "--", "/*")
+_ENUM_WORD = re.compile(r"\A[A-Za-z0-9_]+\Z")
+
+
+def _check_rows(rows, label, path):
+    """The load-time rules of s.2 and s.9.1.2 to s.9.1.4."""
     if not isinstance(rows, list):
         raise SettingError("the session catalog %s %s has no 'settings' list"
                            % (label, path))
@@ -64,16 +68,113 @@ def _read_catalog_file(path, label):
         if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
                 or row.get("apply") not in ("set", "client")
                 or not isinstance(row.get("rule_order"), int)
-                or not isinstance(row.get("is_active"), bool)):
+                or not isinstance(row.get("is_active"), bool)
+                or not isinstance(row.get("aliases") or [], list)):
             raise SettingError(
                 "the session catalog %s %s: row %d needs name, rule_order, "
                 "apply ('set' or 'client') and is_active" % (label, path, i))
-        if (row["is_active"] and row["apply"] == "set"
-                and "{value}" not in (row.get("sql_template") or "")):
-            raise SettingError(
-                "the session catalog %s %s: active row '%s' has no "
-                "sql_template with {value}" % (label, path, row["name"]))
+        name = row["name"]
+
+        def bad(why):
+            return SettingError("the session catalog %s %s: row '%s': %s"
+                                % (label, path, name, why))
+        if row["apply"] == "client" and normalise(name) not in CLIENT_SETTINGS:
+            raise SettingError("session setting '%s': apply=client is not "
+                               "implemented by this driver (the session "
+                               "catalog %s %s)" % (name, label, path))
+        tpl = row.get("sql_template")
+        if row["apply"] == "set" and (tpl is not None or row["is_active"]):
+            if not isinstance(tpl, str) or tpl.count("{value}") != 1:
+                raise bad("sql_template must contain {value} exactly once")
+            if not _TEMPLATE_START.match(tpl):
+                raise bad("sql_template must start with SET or ALTER "
+                          "SESSION SET")
+            for banned in _TEMPLATE_BANNED:
+                if banned in tpl:
+                    raise bad("sql_template must not contain %r" % banned)
+        if row.get("type") == "enum":
+            for allowed in row.get("allowed") or ():
+                if not isinstance(allowed, str) or not _ENUM_WORD.match(allowed):
+                    raise bad("allowed value %r is not a plain word "
+                              "([A-Za-z0-9_]+)" % (allowed,))
     return rows
+
+
+def _parse_catalog(f, label, path):
+    try:
+        with f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise SettingError("cannot read the session catalog %s %s: %s"
+                           % (label, path, exc))
+    return _check_rows(data.get("settings") if isinstance(data, dict)
+                       else None, label, path)
+
+
+_SHIPPED = []          # [rows], loaded once per process (s.9.8)
+_SITE_CACHE = {}       # {path: (stat key, rows)}
+_INDEX_CACHE = {}      # {site stat key or None: index}
+_CACHE_LOCK = threading.Lock()
+
+
+def _shipped_rows():
+    if not _SHIPPED:
+        try:
+            f = open(CATALOG_FILE, "r", encoding="utf-8")
+        except OSError as exc:
+            raise SettingError("cannot read the session catalog file %s: %s"
+                               % (CATALOG_FILE, exc))
+        _SHIPPED.append(_parse_catalog(f, "file", CATALOG_FILE))
+    return _SHIPPED[0]
+
+
+def _stat_key(path):
+    keys = []
+    for target in (path, os.path.dirname(os.path.abspath(path))):
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return None
+        keys.append((st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino,
+                     st.st_uid, st.st_mode,
+                     getattr(st, "st_file_attributes", 0)))
+    return (path,) + tuple(keys)
+
+
+def _site_rows(path):
+    """Reload only when the path, size, times, owner or mode change."""
+    label = "named by " + ENV_CATALOG
+    key = _stat_key(path)
+    cached = _SITE_CACHE.get(path)
+    if key is not None and cached is not None and cached[0] == key:
+        return key, cached[1]
+    f = _open_checked(path, "site catalog", trust="machine")
+    if f is None:
+        raise SettingError("cannot read the session catalog %s %s: the file "
+                           "does not exist" % (label, path))
+    rows = _parse_catalog(f, label, path)
+    _SITE_CACHE[path] = (key, rows)
+    return key, rows
+
+
+def _build_index(shipped, site):
+    rows = {}
+    for row in shipped:
+        rows[normalise(row["name"])] = row
+    for row in site:
+        rows[normalise(row["name"])] = row     # replace by the same name only
+    index = {}
+    for row in rows.values():
+        keys = [normalise(row["name"])] + [normalise(a) for a in
+                                           row.get("aliases") or ()]
+        for key in keys:
+            other = index.get(key)
+            if other is not None and other is not row:
+                raise SettingError(
+                    "the session catalog: the name '%s' is used by both "
+                    "'%s' and '%s'" % (key, other["name"], row["name"]))
+            index[key] = row
+    return index
 
 
 def load_catalog(env=None):
@@ -81,20 +182,20 @@ def load_catalog(env=None):
     row with the same normalised name, or adds a row. Returns a dict from
     every normalised name and alias to its row."""
     env = os.environ if env is None else env
-    rows = {}
-    for row in _read_catalog_file(CATALOG_FILE, "file"):
-        rows[normalise(row["name"])] = row
-    site = env.get(ENV_CATALOG)
-    if site:
-        for row in _read_catalog_file(site, "named by " + ENV_CATALOG):
-            rows[normalise(row["name"])] = row
-    index = {}
-    for key, row in rows.items():
-        index[key] = row
-    for key, row in rows.items():
-        for alias in row.get("aliases") or ():
-            index.setdefault(normalise(alias), row)
-    return index
+    with _CACHE_LOCK:
+        shipped = _shipped_rows()
+        site = env.get(ENV_CATALOG)
+        if site:
+            key, site_rows = _site_rows(site)
+        else:
+            key, site_rows = None, []
+        index = _INDEX_CACHE.get(key) if key is not None or not site else None
+        if index is None:
+            index = _build_index(shipped, site_rows)
+            if key is not None or not site:
+                _INDEX_CACHE.clear() if len(_INDEX_CACHE) > 16 else None
+                _INDEX_CACHE[key] = index
+        return index
 
 
 def lookup(index, name, source):
@@ -110,15 +211,22 @@ def lookup(index, name, source):
 
 # ---------------------------------------------------------------- values
 
+_ZONES = []
+
+
 def _available_timezones():
-    try:
-        import zoneinfo
-    except ImportError:
+    """{lower-case name: canonical name}, once per process (s.9.8); None
+    when this Python has no zoneinfo."""
+    if not _ZONES:
         try:
-            from backports import zoneinfo
+            import zoneinfo
         except ImportError:
-            return None
-    return zoneinfo.available_timezones()
+            try:
+                from backports import zoneinfo
+            except ImportError:
+                return None
+        _ZONES.append({z.lower(): z for z in zoneinfo.available_timezones()})
+    return _ZONES[0]
 
 
 def to_literal(row, value, source):
@@ -155,17 +263,24 @@ def to_literal(row, value, source):
         if not _INT_RE.match(text):
             raise bad("%r is not a decimal integer" % (value,))
         number = int(text)
+        if not _INT64[0] <= number <= _INT64[1]:
+            raise bad("%r does not fit in a 64-bit integer" % (value,))
         _check_range(row, number, bad)
         return number, str(number)
 
     if kind == "number":
         if not _NUMBER_RE.match(text):
             raise bad("%r is not a decimal number" % (value,))
-        number = float(text)
+        try:
+            number = float(text)
+        except (ValueError, OverflowError):
+            number = float("nan")
         if not math.isfinite(number):
             raise bad("%r is not a finite number" % (value,))
         _check_range(row, number, bad)
-        return number, repr(number)
+        if number == int(number) and abs(number) < 1e15:
+            return number, str(int(number))
+        return number, repr(number).lower()
 
     if kind == "enum":
         for allowed in row.get("allowed") or ():
@@ -186,21 +301,24 @@ def to_literal(row, value, source):
         return text, "'" + text.replace("'", "''") + "'"
 
     if kind == "timezone":
-        if _OFFSET_RE.match(text):
+        if _OFFSET_RE.search(text):
             raise bad("%r is an offset; give an IANA zone name such as "
                       "Europe/Warsaw" % (value,))
-        if text != "UTC":
+        if text.lower() in ("utc", "etc/utc"):
+            canonical = "UTC" if text.lower() == "utc" else "Etc/UTC"
+        else:
             zones = _available_timezones()
             if zones is None:
                 raise bad("the time zone cannot be checked: this Python (%d.%d)"
                           " has no zoneinfo module; use Python 3.9 or later, or "
                           "install backports.zoneinfo" % sys.version_info[:2])
-            if text not in zones:
+            canonical = zones.get(text.lower())
+            if canonical is None:
                 raise bad("%r is not a time zone name that this client knows%s"
                           % (value, "" if zones else
                              " (the client has no time zone database: "
                              "install the tzdata package)"))
-        return text, "'" + text + "'"
+        return canonical, "'" + canonical + "'"
 
     raise bad("the catalog type %r is not supported by this driver" % (kind,))
 
@@ -215,20 +333,40 @@ def _check_range(row, number, bad):
 
 # ---------------------------------------------------------------- sources
 
-def default_paths(env=None):
+def default_paths(env=None, log=None):
+    """(machine file, user file); None for a file that is switched off or
+    has no base folder (s.9.4). Never a relative path."""
     env = os.environ if env is None else env
+    import ntpath
+    import posixpath
+    pathmod = ntpath if os.name == "nt" else posixpath
+
+    def missing(var, which):
+        if log is not None:
+            log.debug("session settings: %s is not set, so there is no %s "
+                      "file", var, which)
+        return None
     if os.name == "nt":
-        machine = os.path.join(env.get("ProgramData", r"C:\ProgramData"),
-                               "SmartWire", "session.conf")
-        user = os.path.join(env.get("APPDATA", ""), "SmartWire",
-                            "session.conf")
+        base = env.get("ProgramData")
+        machine = (pathmod.join(base, "SmartWire", "session.conf")
+                   if base else missing("ProgramData", "machine"))
+        base = env.get("APPDATA")
+        user = (pathmod.join(base, "SmartWire", "session.conf")
+                if base else missing("APPDATA", "user"))
     else:
         machine = "/etc/smartwire/session.conf"
-        user = os.path.join(os.path.expanduser("~"), ".smartwire",
-                            "session.conf")
-    machine = env.get(ENV_MACHINE_FILE, machine)
-    user = env.get(ENV_USER_FILE, user)
-    return machine or None, user or None
+        base = env.get("HOME")
+        user = (pathmod.join(base, ".smartwire", "session.conf")
+                if base else missing("HOME", "user"))
+    if ENV_MACHINE_FILE in env:
+        machine = env[ENV_MACHINE_FILE] or None
+    if ENV_USER_FILE in env:
+        user = env[ENV_USER_FILE] or None
+    for path in (machine, user):
+        if path is not None and not pathmod.isabs(path):
+            raise SettingError("the session file path %r is not absolute"
+                               % (path,))
+    return machine, user
 
 
 # Windows (#102 security review): C:\ProgramData lets a standard user create
@@ -249,18 +387,19 @@ INHERIT_ONLY_ACE = 0x08
 
 
 def windows_acl_verdict(kind, owner_sid, aces, user_sid=None):
-    """Pure decision over a Windows security descriptor.
+    """Pure decision over a Windows security descriptor (s.4.1, s.9.5).
 
-    aces is None for a NULL DACL (everyone has full access), else a list of
-    (ace type, ace flags, SID string or None, access mask). Returns None
-    when the object is acceptable, else the reason it is refused."""
-    if kind == "user":
-        if owner_sid != user_sid:
-            return "it is owned by %s, not the current user" % owner_sid
-        return None
-    if owner_sid not in TRUSTED_SIDS:
-        return ("it is owned by %s, not SYSTEM, Administrators or "
-                "TrustedInstaller" % owner_sid)
+    kind is "machine" (also the site catalog) or "user". aces is None for a
+    NULL DACL (everyone has full access), else a list of (ace type, ace
+    flags, SID string or None, access mask). Returns None when the object
+    is acceptable, else the reason it is refused."""
+    trusted = set(TRUSTED_SIDS)
+    if kind == "user" and user_sid:
+        trusted.add(user_sid)
+    if owner_sid not in trusted:
+        return ("it is owned by %s, not %sSYSTEM, Administrators or "
+                "TrustedInstaller" % (owner_sid, "the current user, "
+                                      if kind == "user" else ""))
     if aces is None:
         return "it has no DACL, so every user can write it"
     for ace_type, flags, sid, mask in aces:
@@ -273,7 +412,7 @@ def windows_acl_verdict(kind, owner_sid, aces, user_sid=None):
                 return ("it has an allow entry of type %d that the driver "
                         "cannot check" % ace_type)
             continue
-        if mask & WRITE_MASK and sid not in TRUSTED_SIDS:
+        if mask & WRITE_MASK and sid not in trusted:
             return "%s may write or change it (mask 0x%08x)" % (sid, mask)
     return None
 
@@ -396,15 +535,16 @@ def _windows_user_sid():
         kernel.CloseHandle(token)
 
 
-def _check_windows(path, kind, fd):
-    """The open file (by handle) and, for the machine file, its folder (by
-    path, after the reparse check)."""
+def _check_windows(path, kind, fd, trust=None):
+    """The open file (by handle) and, for the machine file and the site
+    catalog, its folder (by path, after the reparse check)."""
     import msvcrt
+    trust = trust or kind
     targets = [(path, msvcrt.get_osfhandle(fd))]
-    if kind == "machine":
+    if trust == "machine":
         folder = os.path.dirname(os.path.abspath(path))
         targets.append((folder, folder))
-    user_sid = _windows_user_sid() if kind == "user" else None
+    user_sid = _windows_user_sid() if trust == "user" else None
     for label, target in targets:
         try:
             owner_sid, aces = _windows_security(target)
@@ -412,17 +552,22 @@ def _check_windows(path, kind, fd):
             raise SettingError("the %s session file %s is refused: cannot "
                                "read the security of %s: %s"
                                % (kind, path, label, exc))
-        why = windows_acl_verdict(kind, owner_sid, aces, user_sid)
+        why = windows_acl_verdict(trust, owner_sid, aces, user_sid)
         if why:
             raise SettingError("the %s session file %s is refused: %s%s"
                                % (kind, path, "" if label == path else
                                   "its folder %s: " % label, why))
 
 
-def _check_owner(path, st, kind, fd=None):
-    """st is os.fstat of the open fd: the check and the read use one file."""
+def _check_owner(path, st, kind, fd=None, trust=None):
+    """st is os.fstat of the open fd: the check and the read use one file.
+    trust is "machine" or "user" (default: kind)."""
+    trust = trust or kind
     if os.name == "nt":
-        _check_windows(path, kind, fd)
+        if _is_link(st):
+            raise SettingError("the %s session file %s is refused: the open "
+                               "file is a reparse point" % (kind, path))
+        _check_windows(path, kind, fd, trust)
         return
     if os.name != "posix":
         return
@@ -432,15 +577,17 @@ def _check_owner(path, st, kind, fd=None):
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise SettingError("the %s session file %s is refused: it is group-"
                            "writable or world-writable" % (kind, path))
-    want = MACHINE_FILE_OWNER_UID if kind == "machine" else os.geteuid()
-    if st.st_uid != want:
+    # Numeric uid only (s.9.5). A user file may also be owned by root.
+    want = ((MACHINE_FILE_OWNER_UID,) if trust == "machine"
+            else (os.geteuid(), MACHINE_FILE_OWNER_UID))
+    if st.st_uid not in want:
         raise SettingError("the %s session file %s is refused: it is owned by "
                            "uid %d, not %s" % (kind, path, st.st_uid,
-                                               "root" if kind == "machine"
+                                               "root" if trust == "machine"
                                                else "the current user"))
 
 
-def _open_checked(path, kind):
+def _open_checked(path, kind, trust=None):
     """Refuse a link or reparse point (the file or its folder), open the
     file, check it through the open descriptor, and return a text file
     object on that descriptor. None when the file does not exist."""
@@ -472,7 +619,7 @@ def _open_checked(path, kind):
         raise SettingError("cannot read the %s session file %s: %s"
                            % (kind, path, exc))
     try:
-        _check_owner(path, os.fstat(fd), kind, fd)
+        _check_owner(path, os.fstat(fd), kind, fd, trust)
         return open(fd, "r", encoding="utf-8", closefd=True)
     except BaseException:
         os.close(fd)
@@ -489,11 +636,12 @@ def _section_matches(section, host, port, database):
 
 
 def read_file(path, kind, host, port, database):
-    """Returns {key: value} for this target: [default], then the matching
-    [host:port/database] section on top. A missing file gives {}."""
+    """Returns [(section, {key: value})] for this target: [default] first,
+    then each matching [host:port/database] section. Each section is its
+    own source (s.9.2). A missing file gives []."""
     f = _open_checked(path, kind)
     if f is None:
-        return {}
+        return []
     # Only '=' separates key and value: ':' stays free for the
     # [host:port/database] section names (configparser never splits a
     # section header).
@@ -520,31 +668,31 @@ def read_file(path, kind, host, port, database):
     except (OSError, UnicodeDecodeError) as exc:
         raise SettingError("cannot read the %s session file %s: %s"
                            % (kind, path, exc))
-    values = {}
+    out = []
     for section in parser.sections():
         if section.strip().lower() == "default":
-            values.update(parser.items(section))
+            out.append((section, dict(parser.items(section))))
     for section in parser.sections():
         if _section_matches(section, host, port, database):
-            values.update(parser.items(section))
-    return values
+            out.append((section, dict(parser.items(section))))
+    return out
 
 
-def resolve(host, port, database, session=None, env=None):
+def resolve(host, port, database, session=None, env=None, log=None):
     """The settings of one connection, after precedence (section 4).
 
     Returns a list of (row, checked value, literal, source) in rule_order.
     Raises SettingError for any bad name, value or file."""
     env = os.environ if env is None else env
     index = load_catalog(env)
-    machine, user = default_paths(env)
+    machine, user = default_paths(env, log)
     sources = []
-    if machine:
-        sources.append(("machine file " + machine,
-                        read_file(machine, "machine", host, port, database)))
-    if user:
-        sources.append(("user file " + user,
-                        read_file(user, "user", host, port, database)))
+    for path, kind in ((machine, "machine"), (user, "user")):
+        if path:
+            for section, values in read_file(path, kind, host, port,
+                                             database):
+                sources.append(("%s file %s [%s]" % (kind, path, section),
+                                values))
     env_values = {}
     for key, value in env.items():
         if key.startswith(ENV_PREFIX) and key not in _RESERVED_ENV:

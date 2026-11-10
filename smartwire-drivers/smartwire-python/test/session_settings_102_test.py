@@ -125,8 +125,11 @@ def test_int_limits():
 
 
 def test_number():
-    assert _lit("factrel_size_threshold", "1000") == "1000.0"
-    assert _lit("factrel_size_threshold", "1e8") == "100000000.0"
+    # s.9.3: integral below 1e15 gives the integer digits.
+    assert _lit("factrel_size_threshold", "1000") == "1000"
+    assert _lit("factrel_size_threshold", "1e8") == "100000000"
+    assert _lit("factrel_size_threshold", "1000.5") == "1000.5"
+    assert _lit("factrel_size_threshold", "1e15") == "1000000000000000.0"
     assert _lit("factrel_size_threshold", 2.5e20) == "2.5e+20"
     for v in ("999.9", "nan", "inf", "1e999", "1,000", "abc", ""):
         _expect(session.SettingError,
@@ -161,7 +164,14 @@ def test_timezone():
     for v in ("+05:30", "-01", "UTC+2", "GMT+1", "5"):
         _expect(session.SettingError, lambda: _lit("time_zone", v),
                 "is an offset")
-    for v in ("Mars/Olympus", "europe/warsaw", ""):
+    # s.9.3: case-insensitive, the canonical spelling is sent.
+    assert _lit("time_zone", "europe/WARSAW") == "'Europe/Warsaw'"
+    assert _lit("time_zone", "etc/utc") == "'Etc/UTC'"
+    assert _lit("time_zone", "utc") == "'UTC'"
+    for v in ("Etc/GMT+5", "Etc/GMT-3", "UT+1", "uct-2", "America/X+1"):
+        _expect(session.SettingError, lambda: _lit("time_zone", v),
+                "is an offset")
+    for v in ("Mars/Olympus", ""):
         _expect(session.SettingError, lambda: _lit("time_zone", v),
                 "not a time zone name")
 
@@ -233,7 +243,8 @@ def test_precedence_and_sections():
     assert r["client_accounting_string"][1] == "conn"
     assert r["client_accounting_string"][3] == "connect(session=...)"
     assert r["priority"][1] == "NORMAL", "the target section must win"
-    assert r["priority"][3] == "user file " + user
+    assert r["priority"][3] == ("user file %s [NzHost.Example.COM:5480/sales]"
+                                % user)
     assert "serializable" not in r
     # Another target: [default] only
     with mock.patch.object(session, "MACHINE_FILE_OWNER_UID", os.geteuid()):
@@ -272,7 +283,8 @@ def test_bad_files():
     p = _file("unknown.conf", "[default]\nbogus = 1\n")
     _expect(session.SettingError,
             lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
-            "unknown session setting 'bogus' (from user file " + p + ")")
+            "unknown session setting 'bogus' (from user file " + p
+            + " [default])")
 
 
 def test_posix_permissions():
@@ -291,7 +303,8 @@ def test_posix_permissions():
         _expect(session.SettingError,
                 lambda: _resolve(env={"SMARTWIRE_SESSION_MACHINE_FILE": p}),
                 p, "not root")
-    with mock.patch.object(session.os, "geteuid", lambda: os.getuid() + 1):
+    with mock.patch.object(session.os, "geteuid", lambda: os.getuid() + 1), \
+            mock.patch.object(session, "MACHINE_FILE_OWNER_UID", os.getuid() + 2):
         _expect(session.SettingError,
                 lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
                 p, "not the current user")
@@ -317,7 +330,12 @@ def test_windows_acl_verdict():
     assert v("machine", SYS, [(0, 0x08 | 0x02, "S-1-3-0", full)]) is None
     assert "cannot check" in v("machine", SYS, [(5, 0, None, None)])
     assert v("user", ME, [], ME) is None
-    assert "not the current user" in v("user", ADM, [], ME)
+    assert "not the current user" in v("user", USERS, [], ME)
+    # s.9.5: an elevated editor saves as Administrators; no other writer.
+    assert v("user", ADM, [], ME) is None
+    assert v("user", ME, [(0, 0, ME, full), (0, 0, SYS, full)], ME) is None
+    assert USERS in v("user", ME, [(0, 0, USERS, 0x2)], ME)
+    assert "no DACL" in v("user", ME, None, ME)
     # nt dispatch: the machine file AND its folder are checked.
     seen = []
 
@@ -330,7 +348,7 @@ def test_windows_acl_verdict():
             mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}), \
             mock.patch.object(session, "_windows_security", fake):
         _expect(session.SettingError,
-                lambda: session._check_owner(r"C:\PD\SW\session.conf", None,
+                lambda: session._check_owner(r"C:\PD\SW\session.conf", mock.Mock(st_mode=0o100600, st_file_attributes=0),
                                              "machine", 7),
                 "its folder", "owned by " + USERS)
     # The file by its open handle; the folder by path.
@@ -369,8 +387,8 @@ def test_check_and_read_use_one_descriptor():
     evil = _file("evil.conf", "[default]\npriority = CRITICAL\n")
     real_check = session._check_owner
 
-    def check_then_swap(path, st, kind, fd=None):
-        real_check(path, st, kind, fd)
+    def check_then_swap(path, st, kind, fd=None, trust=None):
+        real_check(path, st, kind, fd, trust)
         os.replace(evil, good)
     with mock.patch.object(session, "_check_owner", check_then_swap):
         r = _resolve(env={"SMARTWIRE_SESSION_USER_FILE": good})
@@ -378,6 +396,10 @@ def test_check_and_read_use_one_descriptor():
 
 
 # ------------------------------------------------------------ site catalog
+
+def _site_owner():
+    return mock.patch.object(session, "MACHINE_FILE_OWNER_UID", os.geteuid())
+
 
 def _site(rows):
     path = os.path.join(TMP, "site-%d.json" % len(os.listdir(TMP)))
@@ -394,6 +416,8 @@ def test_site_catalog_switches_off_and_adds():
                aliases=[], rule_order=500,
                sql_template="SET NEW_SITE_OPTION TO {value}")
     env = {"SMARTWIRE_SESSION_CATALOG": _site([off, new])}
+    owner = _site_owner()
+    owner.start()
     assert _lit("serializable", "on") == "TRUE"
     _expect(session.SettingError,
             lambda: _resolve({"serializable": "on"}, env),
@@ -403,9 +427,15 @@ def test_site_catalog_switches_off_and_adds():
     stmts = session.statements(session.resolve(
         "h", 1, "d", {"new_site_option": 7}, dict(NO_FILES, **env)))
     assert [s[1] for s in stmts] == ["SET NEW_SITE_OPTION TO 7"]
+    owner.stop()
 
 
 def test_site_catalog_missing_or_malformed():
+    with _site_owner():
+        _site_missing_or_malformed()
+
+
+def _site_missing_or_malformed():
     env = {"SMARTWIRE_SESSION_CATALOG": os.path.join(TMP, "absent.json")}
     _expect(session.SettingError, lambda: _resolve(None, env),
             "cannot read the session catalog")
@@ -434,8 +464,9 @@ class FakeServer:
     contains a key of `errors` gets that error. A query with 'SLOWQUERY'
     waits for a CancelRequest on a second connection."""
 
-    def __init__(self, errors=None):
+    def __init__(self, errors=None, send_key=True):
         self.errors = errors or {}
+        self.send_key = send_key
         self.queries = []
         self.cancels = []
         self.client_closed = threading.Event()
@@ -488,7 +519,8 @@ class FakeServer:
                     break
                 peer.sendall(b"N")
             peer.sendall(b"R" + struct.pack("!i", 0))
-            peer.sendall(_frame(b"K", struct.pack("!ii", PID, KEY)))
+            if self.send_key:
+                peer.sendall(_frame(b"K", struct.pack("!ii", PID, KEY)))
             peer.sendall(_frame(b"Z"))
             while True:
                 code = self._exact(peer, 1)
@@ -500,6 +532,9 @@ class FakeServer:
                     sql += self._exact(peer, 1)
                 sql = sql[:-1].decode()
                 self.queries.append(sql)
+                if "NOTICES150" in sql:
+                    for i in range(150):
+                        peer.sendall(_frame(b"N", b"NOTICE:  n%d\0" % i))
                 if "SLOWQUERY" in sql:
                     self.cancelled.wait(10)
                     peer.sendall(_frame(b"E", b"ERROR:  Query was cancelled.\n\0"))
@@ -671,6 +706,224 @@ def test_timer_does_not_cancel_a_later_statement():
     time.sleep(1.5)
     assert srv.cancels == []
     c.close()
+
+
+# ------------------------------------------------------------ section 9
+
+def _shipped(name):
+    return dict({r["name"]: r for r in
+                 json.load(open(SOURCE_CATALOG))["settings"]}[name])
+
+
+def _site_env(rows):
+    return dict(NO_FILES, SMARTWIRE_SESSION_CATALOG=_site(rows))
+
+
+def test_91_site_catalog_trust():
+    path = _site([_shipped("serializable")])
+    env = dict(NO_FILES, SMARTWIRE_SESSION_CATALOG=path)
+    with mock.patch.object(session, "MACHINE_FILE_OWNER_UID", os.geteuid() + 1):
+        _expect(session.SettingError, lambda: session.load_catalog(env),
+                path, "not root")
+    os.chmod(path, 0o664)
+    with _site_owner():
+        _expect(session.SettingError, lambda: session.load_catalog(env),
+                path, "group-writable")
+    os.chmod(path, 0o644)
+    link = path + ".link"
+    os.symlink(path, link)
+    with _site_owner():
+        _expect(session.SettingError, lambda: session.load_catalog(
+            dict(NO_FILES, SMARTWIRE_SESSION_CATALOG=link)), "symbolic link")
+        assert session.load_catalog(env)["serializable"]
+
+
+def test_91_client_rows():
+    ghost = dict(_shipped("query_timeout"), name="ghost", aliases=[])
+    with _site_owner():
+        _expect(session.SettingError,
+                lambda: session.load_catalog(_site_env([ghost])),
+                "session setting 'ghost': apply=client is not implemented "
+                "by this driver")
+        qt = dict(_shipped("query_timeout"), max=10)
+        assert session.load_catalog(_site_env([qt]))["query_timeout"]["max"] == 10
+
+
+def test_91_template_rules():
+    base = _shipped("inlist_threshold")
+    bad = ["SET A TO {value}; DROP TABLE t", "SET A TO {value} -- x",
+           "SET A TO {value} /* x */", "SET A TO '{value}'",
+           'SET A TO "{value}"', "SET A TO {value}{value}", "SET A TO 1",
+           "DROP TABLE t {value}", "SELECT {value}", " SET A TO {value}"]
+    with _site_owner():
+        for tpl in bad:
+            row = dict(base, name="site_x", aliases=[], sql_template=tpl)
+            _expect(session.SettingError,
+                    lambda: session.load_catalog(_site_env([row])),
+                    "row 'site_x'")
+        for tpl in ("set a to {value}", "alter session set B to {value}"):
+            row = dict(base, name="site_x", aliases=[], sql_template=tpl)
+            assert session.load_catalog(_site_env([row]))["site_x"]
+
+
+def test_91_enum_plain_words():
+    row = dict(_shipped("priority"), allowed=["LOW", "LOW; DROP TABLE t"])
+    with _site_owner():
+        _expect(session.SettingError,
+                lambda: session.load_catalog(_site_env([row])),
+                "is not a plain word")
+    # The shipped rows pass the same rule.
+    session._check_rows(json.load(open(SOURCE_CATALOG))["settings"], "file",
+                        SOURCE_CATALOG)
+
+
+def test_91_collisions():
+    row = dict(_shipped("inlist_threshold"), name="site_y",
+               aliases=["Time-Zone"])
+    with _site_owner():
+        _expect(session.SettingError,
+                lambda: session.load_catalog(_site_env([row])),
+                "'time_zone' is used by both")
+        # Replace by the same name only: a site row named by an alias of a
+        # shipped row is a collision, not a replacement.
+        row = dict(_shipped("time_zone"), name="timezone", aliases=[])
+        _expect(session.SettingError,
+                lambda: session.load_catalog(_site_env([row])),
+                "'timezone' is used by both")
+
+
+def test_92_sections_are_sources():
+    p = _file("sect92.conf", "[default]\ntimezone = UTC\npriority = LOW\n"
+              "[h:5480/DB]\ntime_zone = Europe/Warsaw\n")
+    r = _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p})
+    assert r["time_zone"][0] == "Europe/Warsaw", r
+    assert r["time_zone"][2].endswith("[h:5480/DB]")
+    assert r["priority"][0] == "LOW"
+    p = _file("twice92.conf", "[h:5480/DB]\ntimezone = UTC\ntime_zone = UTC\n")
+    _expect(session.SettingError,
+            lambda: _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}),
+            "session setting 'time_zone' is given twice in user file",
+            "(as 'timezone' and 'time_zone')")
+
+
+def test_93_int_overflow_and_bad_number():
+    row = dict(_shipped("inlist_threshold"), max=None)
+    _expect(session.SettingError,
+            lambda: session.to_literal(row, "9" * 30, "t"), "64-bit")
+    assert session.to_literal(row, str(2 ** 63 - 1), "t")[1] == str(2 ** 63 - 1)
+    for v in ("1e400", "-1e999"):
+        _expect(session.SettingError,
+                lambda: _lit("factrel_size_threshold", v), "not a finite")
+
+
+def test_94_missing_folder_variables():
+    with mock.patch.object(session.os, "name", "nt"):
+        m, u = session.default_paths({"ProgramData": r"C:\PD"})
+        assert u is None and m.endswith("session.conf"), (m, u)
+        m, u = session.default_paths({"APPDATA": r"C:\U\AD", "ProgramData": ""})
+        assert m is None and u.endswith("session.conf")
+    m, u = session.default_paths({})
+    assert u is None and m == "/etc/smartwire/session.conf"
+    m, u = session.default_paths({"HOME": ""})
+    assert u is None
+    m, u = session.default_paths({"HOME": "/home/x"})
+    assert u == "/home/x/.smartwire/session.conf"
+    _expect(session.SettingError, lambda: session.default_paths(
+        {"SMARTWIRE_SESSION_USER_FILE": "rel/session.conf"}), "not absolute")
+
+
+def test_95_posix_user_file_owned_by_root():
+    p = _file("root95.conf", "[default]\n")
+    with mock.patch.object(session.os, "geteuid", lambda: os.getuid() + 7), \
+            mock.patch.object(session, "MACHINE_FILE_OWNER_UID", os.getuid()):
+        assert _resolve(env={"SMARTWIRE_SESSION_USER_FILE": p}) == {}
+
+
+def test_96_no_key_fails_before_send():
+    srv = FakeServer(send_key=False)
+    with _env():
+        _expect(smartwire.DatabaseError,
+                lambda: _connect(srv, session={"query_timeout": 5,
+                                               "serializable": "on"}),
+                "query_timeout is set but the server sent no cancel key, so "
+                "the driver cannot enforce it")
+    assert not any("SERIALIZABLE" in q for q in srv.queries), srv.queries
+    srv = FakeServer(send_key=False)
+    with _env():
+        c = _connect(srv)
+    cur = c.cursor()
+    _expect(smartwire.OperationalError, c.cancel, "no cancel key")
+    cur.query_timeout = 1
+    n = len(srv.queries)
+    _expect(smartwire.OperationalError, lambda: cur.execute("select 1"),
+            "cannot enforce it")
+    assert len(srv.queries) == n, "the statement was sent"
+    cur.query_timeout = 0
+    cur.execute("select 1")
+    c.close()
+
+
+def test_96_send_outside_lock_with_5s_timeout():
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv, session={"query_timeout": 1})
+    seen = {}
+    real = socket.create_connection
+
+    def spy(addr, timeout=None):
+        seen["locked"] = c._cancel_lock.locked()
+        seen["timeout"] = timeout
+        return real(addr, timeout=timeout)
+    with mock.patch.object(core.socket, "create_connection", spy):
+        _expect(smartwire.QueryTimeoutError,
+                lambda: c.cursor().execute("select SLOWQUERY"), "expired")
+    assert seen == {"locked": False, "timeout": 5.0}, seen
+    c.close()
+
+
+def test_96_cursor_cancel_only_its_own_run():
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv)
+    a, b = c.cursor(), c.cursor()
+    out = {}
+    threading.Timer(0.4, lambda: out.update(b=b.cancel())).start()
+    threading.Timer(0.8, lambda: out.update(a=a.cancel())).start()
+    _expect(smartwire.ProgrammingError, lambda: a.execute("select SLOWQUERY"),
+            "cancelled")
+    assert out == {"b": False, "a": True}, out
+    assert len(srv.cancels) == 1
+    c.close()
+
+
+def test_97_notices_capped_at_100():
+    srv = FakeServer()
+    with _env():
+        c = _connect(srv)
+    cur = c.cursor()
+    cur.execute("select NOTICES150")
+    assert isinstance(cur.notices, list)
+    assert len(cur.notices) == 100, len(cur.notices)
+    assert cur.notices[0] == "n50" and cur.notices[-1] == "n149", cur.notices[:2]
+    c.close()
+
+
+def test_98_loaded_once():
+    env = dict(NO_FILES)
+    assert session.load_catalog(env) is session.load_catalog(env)
+    assert session._available_timezones() is session._available_timezones()
+    path = _site([_shipped("serializable")])
+    senv = dict(NO_FILES, SMARTWIRE_SESSION_CATALOG=path)
+    with _site_owner():
+        first = session.load_catalog(senv)
+        assert session.load_catalog(senv) is first
+        row = dict(_shipped("serializable"), is_active=False,
+                   reason_excluded="changed")
+        with open(path, "w") as f:
+            json.dump({"settings": [row]}, f)
+        os.utime(path, ns=(time.time_ns() + 10 ** 9,) * 2)
+        again = session.load_catalog(senv)
+        assert again is not first and not again["serializable"]["is_active"]
 
 
 if __name__ == "__main__":
