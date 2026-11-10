@@ -25,6 +25,9 @@ class SmartWireStatement implements Statement {
      *  the default, setQueryTimeout replaces it. */
     private int queryTimeout;
 
+    /** Tests: runs at the start of a timer task, before the run-id check. */
+    static volatile Runnable timerHookForTests;
+
     /** One daemon timer for all statements; a timed-out statement is
      *  cancelled from this thread. */
     private static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER;
@@ -48,14 +51,18 @@ class SmartWireStatement implements Statement {
     private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
-        connection.beginRun(this);
+        connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
+        final long run = connection.beginRun(this);
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
             if (timeout > 0) {
                 timer = TIMER.schedule(() -> {
-                    fired.set(true);
+                    Runnable hook = timerHookForTests;
+                    if (hook != null) hook.run();
                     try {
-                        connection.cancelRunning(this);
+                        // 9.6.2: only this run; a late timer does nothing.
+                        fired.set(true);   // before the send: the error can arrive at once
+                        if (!connection.cancelRun(run)) fired.set(false);
                     } catch (SQLException e) {
                         SmartWireConnection.LOG.warning("query timeout of " + timeout
                             + " s expired but the cancel failed: " + e.getMessage());
@@ -70,7 +77,7 @@ class SmartWireStatement implements Statement {
             throw new SQLException(failPrefix + e.getMessage(), e);
         } finally {
             if (timer != null) timer.cancel(false);
-            connection.endRun(this);
+            connection.endRun(run);
         }
     }
 
