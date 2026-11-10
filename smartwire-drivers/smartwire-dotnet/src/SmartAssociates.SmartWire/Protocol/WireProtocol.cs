@@ -376,6 +376,7 @@ public sealed class WireProtocol : IDisposable
         _krb5Opts = new KerberosAuth.Options { Username = krb5Username, Password = krb5Password, Domain = krb5Domain };
         Host = host; Database = database; User = user; Port = port;
         HasBackendKey = false;
+        _cancelTlsWarned = false;
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
         _tcp.NoDelay = true;
@@ -667,6 +668,11 @@ public sealed class WireProtocol : IDisposable
 
     /// <summary>The id that the next Query() call gets. A timer that
     /// captures it cancels only that statement.</summary>
+    private bool _cancelTlsWarned;
+    /// <summary>Test seam: treat the session as TLS.</summary>
+    internal bool TlsForTest;
+    internal bool IsTlsSession => TlsForTest || _s is System.Net.Security.SslStream;
+
     internal long NextRunId { get { lock (_runLock) return _runId + 1; } }
 
     /// <summary>Test seam: sends the 16-byte CancelRequest.</summary>
@@ -685,6 +691,18 @@ public sealed class WireProtocol : IDisposable
             if (!_running || (runId is long id && id != _runId)) return false;
             if (!HasBackendKey)
                 throw new SmartWireException("cancel: the server sent no BackendKeyData, so this statement cannot be cancelled");
+            if (IsTlsSession && !_cancelTlsWarned)
+            {
+                // Measured on NPS 7.2 and 11.2: a TLS-first cancel socket
+                // hangs (NPS does TLS only inside its own handshake), and a
+                // plaintext CancelRequest works on a TLS session.
+                _cancelTlsWarned = true;
+                const string w = "smartwire: WARNING - this session uses TLS, but the cancel request goes in "
+                    + "plaintext on a new socket. An observer on the network learns this session's cancel key "
+                    + "and can cancel its statements. No query data is exposed.";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
             CancelSender(Host, Port, CancelPacket(BackendPid, BackendKey));
             return true;
         }

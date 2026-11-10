@@ -303,19 +303,39 @@ internal static class SessionSettings
         string path, bool machine, string host, int port, string database)
     {
         string kind = machine ? "machine file" : "user file";
+        // Security review: the file and its directory must not be a link or
+        // other reparse point. Checked without following, before Exists, so
+        // a dangling link is refused too.
+        RefuseReparse(path, kind, "the file");
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (dir is not null) RefuseReparse(dir, kind, "its directory");
         if (!File.Exists(path))
         {
             if (Directory.Exists(path))
                 throw new SmartWireException($"session settings: {kind} '{path}' is a directory");
             return new();
         }
-        if (OperatingSystem.IsWindows()) CheckWindowsAcl(path, machine);
-        else CheckOwnership(path, machine);
         string[] lines;
-        try { lines = File.ReadAllLines(path, new UTF8Encoding(false, true)); }
-        catch (Exception e)
+        // One handle: the owner, mode and ACL checks and the read use the
+        // same open file, so a swap between check and read is not possible.
+        using (var fs = OpenNoFollow(path, kind))
         {
-            throw new SmartWireException($"session settings: cannot read {kind} '{path}': {e.Message}", e);
+            if (OperatingSystem.IsWindows()) CheckWindowsAcl(path, machine, fs);
+            else CheckOwnership(path, machine, fs);
+            // a link swapped in after the first check and before the open
+            RefuseReparse(path, kind, "the file");
+            try
+            {
+                using var rd = new StreamReader(fs, new UTF8Encoding(false, true), false);
+                var list = new List<string>();
+                string? l;
+                while ((l = rd.ReadLine()) is not null) list.Add(l);
+                lines = list.ToArray();
+            }
+            catch (Exception e)
+            {
+                throw new SmartWireException($"session settings: cannot read {kind} '{path}': {e.Message}", e);
+            }
         }
 
         var dflt = new List<(string, string, string)>();
@@ -363,43 +383,138 @@ internal static class SessionSettings
     private static extern uint GetUid();
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int Statx(int dirfd, string path, int flags, uint mask, byte[] buf);
-    [DllImport("libSystem.dylib", EntryPoint = "stat", SetLastError = true)]
-    private static extern int MacStat(string path, byte[] buf);
-    [DllImport("libSystem.dylib", EntryPoint = "stat$INODE64", SetLastError = true)]
-    private static extern int MacStat64(string path, byte[] buf);
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int PosixOpen(string path, int flags);
+    [DllImport("libSystem.dylib", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int MacFstat(int fd, byte[] buf);
+    [DllImport("libSystem.dylib", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static extern int MacFstat64(int fd, byte[] buf);
+    [DllImport("libSystem.dylib", EntryPoint = "lstat", SetLastError = true)]
+    private static extern int MacLstat(string path, byte[] buf);
+    [DllImport("libSystem.dylib", EntryPoint = "lstat$INODE64", SetLastError = true)]
+    private static extern int MacLstat64(string path, byte[] buf);
 
-    /// <summary>Test seam: (owner uid, mode bits) of a path, and the current uid.</summary>
-    internal static Func<string, (uint Uid, uint Mode)> StatOwner = RealStat;
-    internal static Func<uint> CurrentUid = () => GetUid();
+    /// <summary>Refuse a path that is a symbolic link, junction or other
+    /// reparse point. Reads the link itself, never its target.</summary>
+    internal static void RefuseReparse(string path, string kind, string what)
+    {
+        bool link;
+        try
+        {
+            var fi = new FileInfo(path);
+            var di = new DirectoryInfo(path);
+            link = fi.LinkTarget is not null || di.LinkTarget is not null
+                   || ((fi.Exists || di.Exists) && (fi.Attributes & FileAttributes.ReparsePoint) != 0);
+        }
+        catch (Exception e)
+        {
+            throw new SmartWireException($"session settings: cannot check {kind} '{path}' for a link: {e.Message}", e);
+        }
+        if (link)
+            throw new SmartWireException(
+                $"session settings: refused {kind} '{path}': {what} is a symbolic link, junction or other reparse point");
+    }
 
-    private static (uint, uint) RealStat(string path)
+    /// <summary>Open the file once for reading. POSIX: O_NOFOLLOW, and the
+    /// opened handle must be the same inode as the lstat of the path.</summary>
+    private static FileStream OpenNoFollow(string path, string kind)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+                return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int noFollow, cloexec;
+            if (OperatingSystem.IsMacOS()) { noFollow = 0x100; cloexec = 0x1000000; }
+            else
+            {
+                noFollow = RuntimeInformation.ProcessArchitecture switch
+                {
+                    Architecture.X64 or Architecture.X86 or Architecture.S390x or Architecture.LoongArch64 => 0x20000,
+                    Architecture.Arm or Architecture.Arm64 or Architecture.Ppc64le => 0x8000,
+                    var a => throw new IOException($"O_NOFOLLOW is not known for architecture {a}"),
+                };
+                cloexec = 0x80000;
+            }
+            var before = LinkStat(path);
+            int fd = PosixOpen(path, noFollow | cloexec); // O_RDONLY = 0
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                throw new IOException(errno is 40 or 62 ? "the file is a symbolic link" : $"open errno {errno}");
+            }
+            var fs = new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Read);
+            var after = HandleStat(fs);
+            if (after.Dev != before.Dev || after.Ino != before.Ino)
+            {
+                fs.Dispose();
+                throw new IOException("the file changed between the check and the open");
+            }
+            return fs;
+        }
+        catch (Exception e) when (e is not SmartWireException)
+        {
+            throw new SmartWireException($"session settings: cannot read {kind} '{path}': {e.Message}", e);
+        }
+    }
+
+    internal readonly record struct PosixStat(ulong Dev, ulong Ino, uint Uid, uint Mode);
+
+    private static PosixStat LinkStat(string path)
     {
         var buf = new byte[256];
         if (OperatingSystem.IsLinux())
         {
-            const int AT_FDCWD = -100;
-            const uint STATX_MODE = 0x2, STATX_UID = 0x8;
-            if (Statx(AT_FDCWD, path, 0, STATX_MODE | STATX_UID, buf) != 0)
+            const int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100;
+            if (Statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, 0x7FF, buf) != 0)
                 throw new IOException($"statx errno {Marshal.GetLastPInvokeError()}");
-            return (BitConverter.ToUInt32(buf, 20), BitConverter.ToUInt16(buf, 28));
+            return LinuxStat(buf);
+        }
+        int rc = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? MacLstat(path, buf) : MacLstat64(path, buf);
+        if (rc != 0) throw new IOException($"lstat errno {Marshal.GetLastPInvokeError()}");
+        return MacStatBuf(buf);
+    }
+
+    private static PosixStat HandleStat(FileStream fs)
+    {
+        var buf = new byte[256];
+        int fd = (int)fs.SafeFileHandle.DangerousGetHandle();
+        if (OperatingSystem.IsLinux())
+        {
+            const int AT_EMPTY_PATH = 0x1000;
+            if (Statx(fd, "", AT_EMPTY_PATH, 0x7FF, buf) != 0)
+                throw new IOException($"statx errno {Marshal.GetLastPInvokeError()}");
+            return LinuxStat(buf);
         }
         if (OperatingSystem.IsMacOS())
         {
-            // struct stat with 64-bit inodes: st_dev(4) st_mode(2) st_nlink(2) st_ino(8) st_uid(4)
-            int rc = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? MacStat(path, buf) : MacStat64(path, buf);
-            if (rc != 0) throw new IOException($"stat errno {Marshal.GetLastPInvokeError()}");
-            return (BitConverter.ToUInt32(buf, 16), BitConverter.ToUInt16(buf, 4));
+            int rc = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? MacFstat(fd, buf) : MacFstat64(fd, buf);
+            if (rc != 0) throw new IOException($"fstat errno {Marshal.GetLastPInvokeError()}");
+            return MacStatBuf(buf);
         }
         throw new PlatformNotSupportedException($"no owner check for {RuntimeInformation.OSDescription}");
     }
 
+    // struct statx: stx_uid @20, stx_mode @28, stx_ino @32, stx_dev_major @136, stx_dev_minor @140
+    private static PosixStat LinuxStat(byte[] b) =>
+        new(((ulong)BitConverter.ToUInt32(b, 136) << 32) | BitConverter.ToUInt32(b, 140),
+            BitConverter.ToUInt64(b, 32), BitConverter.ToUInt32(b, 20), BitConverter.ToUInt16(b, 28));
+
+    // macOS struct stat (64-bit inodes): st_dev i32 @0, st_mode u16 @4, st_ino u64 @8, st_uid u32 @16
+    private static PosixStat MacStatBuf(byte[] b) =>
+        new(BitConverter.ToUInt32(b, 0), BitConverter.ToUInt64(b, 8), BitConverter.ToUInt32(b, 16), BitConverter.ToUInt16(b, 4));
+
+    /// <summary>Test seam: (owner uid, mode bits) of the open file, and the current uid.</summary>
+    internal static Func<FileStream, (uint Uid, uint Mode)> StatOwner = fs => { var s = HandleStat(fs); return (s.Uid, s.Mode); };
+    internal static Func<uint> CurrentUid = () => GetUid();
+
     /// <summary>The machine file must be owned by root, the user file by the
-    /// current user; neither may be group- or world-writable.</summary>
-    internal static void CheckOwnership(string path, bool machine)
+    /// current user; neither may be group- or world-writable. Checked on the
+    /// handle that is then read.</summary>
+    internal static void CheckOwnership(string path, bool machine, FileStream fs)
     {
         string kind = machine ? "machine file" : "user file";
         (uint uid, uint mode) st;
-        try { st = StatOwner(path); }
+        try { st = StatOwner(fs); }
         catch (Exception e)
         {
             throw new SmartWireException($"session settings: cannot check the owner of {kind} '{path}': {e.Message}", e);
@@ -453,7 +568,7 @@ internal static class SessionSettings
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static void CheckWindowsAcl(string path, bool machine)
+    private static void CheckWindowsAcl(string path, bool machine, FileStream fs)
     {
         string kind = machine ? "machine file" : "user file";
         string? me = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
@@ -463,9 +578,11 @@ internal static class SessionSettings
             string? why;
             try
             {
-                System.Security.AccessControl.FileSystemSecurity sec = Directory.Exists(t)
-                    ? new DirectoryInfo(t).GetAccessControl()
-                    : new FileInfo(t).GetAccessControl();
+                // the file: from the open handle that is then read; the
+                // directory: by path, after its reparse check
+                System.Security.AccessControl.FileSystemSecurity sec = ReferenceEquals(t, path)
+                    ? fs.GetAccessControl()
+                    : new DirectoryInfo(t).GetAccessControl();
                 var owner = sec.GetOwner(typeof(System.Security.Principal.SecurityIdentifier))?.Value;
                 var aces = new List<(bool, string, int)>();
                 foreach (System.Security.AccessControl.FileSystemAccessRule r in

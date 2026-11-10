@@ -299,8 +299,31 @@ internal static class Offline
 
         var real = SessionSettings.StatOwner;
         var path = WriteFile("m.conf", "[default]\nclient_user_id = a\n", "644");
-        var (uid, _) = real(path);
+        uint uid;
+        using (var fs = File.OpenRead(path)) uid = real(fs).Uid;
         T.Check(uid == SessionSettings.CurrentUid(), "statx reads the owner of a file we created");
+
+        // security review: links are refused for the file and its directory
+        var good = WriteFile("good.conf", "[default]\nclient_user_id = a\n", "600");
+        var lnk = Path.Combine(Tmp, "link.conf");
+        File.Delete(lnk); File.CreateSymbolicLink(lnk, good);
+        var dangling = Path.Combine(Tmp, "dangling.conf");
+        File.Delete(dangling); File.CreateSymbolicLink(dangling, Path.Combine(Tmp, "nothing-here.conf"));
+        var realDir = Path.Combine(Tmp, "realdir"); Directory.CreateDirectory(realDir);
+        File.Copy(good, Path.Combine(realDir, "s.conf"), true);
+        var lnkDir = Path.Combine(Tmp, "linkdir");
+        if (Directory.Exists(lnkDir)) Directory.Delete(lnkDir); Directory.CreateSymbolicLink(lnkDir, realDir);
+        foreach (var (p, what, machineFile) in new[] {
+            (lnk, "the file is a symbolic link", false), (lnk, "the file is a symbolic link", true),
+            (dangling, "the file is a symbolic link", false),
+            (Path.Combine(lnkDir, "s.conf"), "its directory is a symbolic link", false) })
+        {
+            var e2 = new Dictionary<string, string>(NoFiles()) { [machineFile ? "SMARTWIRE_SESSION_MACHINE_FILE" : "SMARTWIRE_SESSION_USER_FILE"] = p };
+            var msg = T.Err(() => R(e2));
+            T.Check(msg.Contains(what), $"link refused ({p}): {msg}");
+        }
+        var e3 = new Dictionary<string, string>(NoFiles()) { ["SMARTWIRE_SESSION_USER_FILE"] = Path.Combine(realDir, "s.conf") };
+        T.Check(Sql(R(e3), "client_user_id") == "SET CLIENT_USER_ID TO 'a'", "a plain file in a plain directory is read from the one handle");
         try
         {
             SessionSettings.StatOwner = _ => (1234, Convert.ToUInt32("644", 8));
@@ -418,6 +441,38 @@ internal static class Offline
             T.Check(f.Cancels.Count == 2, "Cancel() sent one CancelRequest");
             T.Check(T.Err(() => { cmd.CommandText = "select 1"; cmd.ExecuteNonQuery(); }) == "OK", "connection usable after Cancel()");
             T.Check(T.Err(() => cmd.CommandTimeout = -1).Contains("BAD ArgumentOutOfRange"), "negative CommandTimeout refused");
+        }
+
+        // security review: on a TLS session the plaintext cancel warns once per connection
+        foreach (bool tls in new[] { true, false })
+        {
+            using var f = new FakeSessionNps();
+            using var c = new SmartWireConnection(Cs(f, ";Session.query_timeout=1"));
+            c.Open();
+            c.Wire.TlsForTest = tls;
+            f.Script = sql => sql == "slow" ? "HANG" : null;
+            var dbg = new List<string>();
+            var oldErr = Console.Error;
+            var err = new StringWriter();
+            Console.SetError(err);
+            SmartWireConnection.DebugLog = dbg.Add;
+            try
+            {
+                using var cmd = c.CreateCommand();
+                for (int i = 0; i < 2; i++)
+                {
+                    f.CancelSeen.Reset();
+                    cmd.CommandText = "slow";
+                    T.Err(() => cmd.ExecuteNonQuery());
+                }
+            }
+            finally { Console.SetError(oldErr); SmartWireConnection.DebugLog = null; }
+            int nErr = Regex.Matches(err.ToString(), "cancel request goes in plaintext").Count;
+            int nDbg = dbg.Count(l => l.Contains("cancel request goes in plaintext"));
+            T.Check(f.Cancels.Count == 2, $"two cancels sent (tls={tls})");
+            T.Check(tls ? nErr == 1 && nDbg == 1 : nErr == 0 && nDbg == 0,
+                    $"plaintext-cancel warning count (tls={tls}): stderr {nErr}, debug {nDbg}");
+            if (tls) T.Check(err.ToString().Contains("smartwire: WARNING - ") && err.ToString().Contains("No query data is exposed"), "warning text: " + err);
         }
 
         // explicit CommandTimeout overrides a session value of 0
