@@ -297,6 +297,42 @@ def test_posix_permissions():
                 p, "not the current user")
 
 
+def test_windows_acl_verdict():
+    v = session.windows_acl_verdict
+    SYS, ADM = "S-1-5-18", "S-1-5-32-544"
+    TI = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    USERS, AUTH, ME = "S-1-5-32-545", "S-1-5-11", "S-1-5-21-1-2-3-1001"
+    full, read = 0x1F01FF, 0x1200A9
+    ok_aces = [(0, 0, SYS, full), (0, 0, ADM, full), (0, 0, TI, full),
+               (0, 0, USERS, read), (1, 0, AUTH, full)]
+    for owner in (SYS, ADM, TI):
+        assert v("machine", owner, ok_aces) is None, owner
+    assert "not SYSTEM" in v("machine", ME, ok_aces)
+    assert "no DACL" in v("machine", SYS, None)
+    # The ProgramData default: Users may create files (WD, AD).
+    assert USERS in v("machine", SYS, ok_aces + [(0, 0, USERS, 0x2 | 0x4)])
+    for bit in (0x2, 0x4, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000):
+        assert v("machine", ADM, [(0, 0, AUTH, bit)]), hex(bit)
+    # Inherit-only entries do not apply to the object itself.
+    assert v("machine", SYS, [(0, 0x08 | 0x02, "S-1-3-0", full)]) is None
+    assert "cannot check" in v("machine", SYS, [(5, 0, None, None)])
+    assert v("user", ME, [], ME) is None
+    assert "not the current user" in v("user", ADM, [], ME)
+    # nt dispatch: the machine file AND its folder are checked.
+    seen = []
+
+    def fake(target):
+        seen.append(target)
+        return (SYS, ok_aces) if len(seen) == 1 else (USERS, ok_aces)
+    with mock.patch.object(session.os, "name", "nt"), \
+            mock.patch.object(session, "_windows_security", fake):
+        _expect(session.SettingError,
+                lambda: session._check_owner(r"C:\PD\SW\session.conf", None,
+                                             "machine"),
+                "its folder", "owned by " + USERS)
+    assert len(seen) == 2
+
+
 # ------------------------------------------------------------ site catalog
 
 def _site(rows):

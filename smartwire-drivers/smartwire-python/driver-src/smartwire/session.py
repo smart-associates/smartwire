@@ -231,7 +231,155 @@ def default_paths(env=None):
     return machine or None, user or None
 
 
+# Windows (#102 security review): C:\ProgramData lets a standard user create
+# files, so the machine file and its folder must be owned by, and writable
+# only by, these SIDs.
+TRUSTED_SIDS = frozenset((
+    "S-1-5-18",          # SYSTEM
+    "S-1-5-32-544",      # Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+))
+# write data/add file, append/add subdir, write EA, delete child, DELETE,
+# WRITE_DAC, WRITE_OWNER, MAXIMUM_ALLOWED, GENERIC_ALL, GENERIC_WRITE
+WRITE_MASK = (0x2 | 0x4 | 0x10 | 0x40 | 0x10000 | 0x40000 | 0x80000
+              | 0x02000000 | 0x10000000 | 0x40000000)
+ACCESS_ALLOWED_ACE_TYPE = 0
+ACCESS_DENIED_ACE_TYPE = 1
+INHERIT_ONLY_ACE = 0x08
+
+
+def windows_acl_verdict(kind, owner_sid, aces, user_sid=None):
+    """Pure decision over a Windows security descriptor.
+
+    aces is None for a NULL DACL (everyone has full access), else a list of
+    (ace type, ace flags, SID string or None, access mask). Returns None
+    when the object is acceptable, else the reason it is refused."""
+    if kind == "user":
+        if owner_sid != user_sid:
+            return "it is owned by %s, not the current user" % owner_sid
+        return None
+    if owner_sid not in TRUSTED_SIDS:
+        return ("it is owned by %s, not SYSTEM, Administrators or "
+                "TrustedInstaller" % owner_sid)
+    if aces is None:
+        return "it has no DACL, so every user can write it"
+    for ace_type, flags, sid, mask in aces:
+        if flags & INHERIT_ONLY_ACE:
+            continue        # applies to children only, not to this object
+        if ace_type == ACCESS_DENIED_ACE_TYPE:
+            continue
+        if ace_type != ACCESS_ALLOWED_ACE_TYPE:
+            if mask is None or mask & WRITE_MASK:
+                return ("it has an allow entry of type %d that the driver "
+                        "cannot check" % ace_type)
+            continue
+        if mask & WRITE_MASK and sid not in TRUSTED_SIDS:
+            return "%s may write or change it (mask 0x%08x)" % (sid, mask)
+    return None
+
+
+def _windows_security(path):
+    """(owner SID, aces) of path through advapi32, with no pywin32."""
+    import ctypes
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = advapi.GetNamedSecurityInfoW(
+        ctypes.c_wchar_p(path), 1, 0x1 | 0x4, ctypes.byref(owner), None,
+        ctypes.byref(dacl), None, ctypes.byref(sd))
+    if rc != 0:
+        raise OSError(rc, "GetNamedSecurityInfoW failed")
+
+    def sid_text(psid):
+        out = ctypes.c_wchar_p()
+        if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(psid),
+                                             ctypes.byref(out)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return out.value
+        finally:
+            kernel.LocalFree(out)
+
+    try:
+        owner_sid = sid_text(owner.value)
+        if not dacl.value:
+            return owner_sid, None
+        count = ctypes.cast(dacl.value + 4,
+                            ctypes.POINTER(wintypes.WORD)).contents.value
+        aces = []
+        for i in range(count):
+            ace = ctypes.c_void_p()
+            if not advapi.GetAce(dacl, i, ctypes.byref(ace)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            raw = ctypes.cast(ace.value, ctypes.POINTER(ctypes.c_ubyte))
+            ace_type, flags = raw[0], raw[1]
+            if ace_type in (ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE):
+                mask = ctypes.cast(ace.value + 4, ctypes.POINTER(
+                    wintypes.DWORD)).contents.value
+                aces.append((ace_type, flags, sid_text(ace.value + 8), mask))
+            else:
+                aces.append((ace_type, flags, None, None))
+        return owner_sid, aces
+    finally:
+        kernel.LocalFree(sd)
+
+
+def _windows_user_sid():
+    import ctypes
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    token = wintypes.HANDLE()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x8,
+                                   ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not advapi.GetTokenInformation(token, 1, buf, size,
+                                          ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        out = ctypes.c_wchar_p()
+        if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(psid),
+                                             ctypes.byref(out)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return out.value
+        finally:
+            kernel.LocalFree(out)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _check_windows(path, kind):
+    targets = [path]
+    if kind == "machine":
+        targets.append(os.path.dirname(os.path.abspath(path)))
+    user_sid = _windows_user_sid() if kind == "user" else None
+    for target in targets:
+        try:
+            owner_sid, aces = _windows_security(target)
+        except OSError as exc:
+            raise SettingError("the %s session file %s is refused: cannot "
+                               "read the security of %s: %s"
+                               % (kind, path, target, exc))
+        why = windows_acl_verdict(kind, owner_sid, aces, user_sid)
+        if why:
+            raise SettingError("the %s session file %s is refused: %s%s"
+                               % (kind, path, "" if target == path else
+                                  "its folder %s: " % target, why))
+
+
 def _check_owner(path, st, kind):
+    if os.name == "nt":
+        _check_windows(path, kind)
+        return
     if os.name != "posix":
         return
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
