@@ -73,5 +73,8 @@ setup(
     },
 
     keywords="Netezza NPS dbapi database driver",
-    packages=("smartwire",)
+    packages=("smartwire",),
+    # The session settings catalog (#102): an exact copy of
+    # smartwire-drivers/session-settings.json; a test checks it.
+    package_data={"smartwire": ["session-settings.json"]},
 )
