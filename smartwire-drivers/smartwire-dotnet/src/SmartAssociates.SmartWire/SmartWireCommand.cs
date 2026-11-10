@@ -28,7 +28,29 @@ public sealed class SmartWireCommand : DbCommand
 
     [System.Diagnostics.CodeAnalysis.AllowNull]
     public override string CommandText { get; set; } = "";
-    public override int CommandTimeout { get; set; }
+    private int? _timeout;
+
+    /// <summary>
+    /// Seconds before the driver cancels the statement; 0 = no limit (#102).
+    /// The default is the connection's session query_timeout
+    /// (<see cref="SmartWireConnection.SessionQueryTimeout"/>, 0 when not
+    /// set), NOT the ADO.NET convention of 30 s: a statement never gets a
+    /// limit that no one configured. A value set here replaces the session
+    /// value for this command. On expiry the driver sends a CancelRequest and
+    /// the command throws a SmartWireException that says the query timeout
+    /// expired; the connection stays usable.
+    /// </summary>
+    public override int CommandTimeout
+    {
+        get => _timeout ?? _conn?.SessionQueryTimeout ?? 0;
+        set
+        {
+            if (value < 0 || value > MaxTimeout)
+                throw new ArgumentOutOfRangeException(nameof(value), value, $"CommandTimeout must be 0..{MaxTimeout} seconds");
+            _timeout = value;
+        }
+    }
+    private const int MaxTimeout = int.MaxValue / 1000;
     public override CommandType CommandType { get; set; } = CommandType.Text;
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
@@ -45,24 +67,84 @@ public sealed class SmartWireCommand : DbCommand
 
     public override int ExecuteNonQuery()
     {
-        Conn.Wire.Query(Render());
+        Run(Render());
         return (int)Math.Max(Conn.Wire.LastUpdateCount, 0);
     }
 
     public override object? ExecuteScalar()
     {
-        var r = Conn.Wire.Query(Render());
+        var r = Run(Render());
         return r is { Rows.Count: > 0 } ? r.Rows[0][0] : null;
     }
 
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        var r = Conn.Wire.Query(Render())
+        var r = Run(Render())
             ?? throw new SmartWireException($"statement returned no result set: {CommandText}");
         return new SmartWireDataReader(r);
     }
 
-    public override void Cancel() { /* one statement in flight; nothing to cancel */ }
+    /// <summary>Run one statement under the timeout (#102). The timer
+    /// cancels only the statement that this call starts.</summary>
+    /// <summary>The run id of this command's statement while it runs (9.6.4).</summary>
+    private long _currentRun;
+
+    private Protocol.NpsResult? Run(string sql)
+    {
+        var wire = Conn.Wire;
+        int timeout = CommandTimeout;
+        // 9.6.1: never leave a timeout unenforced in silence
+        if (timeout > 0 && !wire.HasBackendKey)
+            throw new SmartWireException(Protocol.WireProtocol.NoKeyError);
+        long runId = wire.NextRunId; // 9.6.2: each run gets a new id
+        Interlocked.Exchange(ref _currentRun, runId);
+        try
+        {
+            if (timeout == 0) return wire.Query(sql);
+            int fired = 0;
+            using var timer = new Timer(_ =>
+            {
+                // The flag is set before the send: the server error can arrive
+                // before CancelRunning returns.
+                Volatile.Write(ref fired, 1);
+                try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
+                catch (Exception e)
+                {
+                    Volatile.Write(ref fired, 0);
+                    // 9.9.3: the statement runs on; its later error is not a timeout
+                    string w = $"smartwire: WARNING - the query timeout expired but the cancel could not be sent, so the statement runs on: {e.Message}";
+                    Console.Error.WriteLine(w);
+                    SessionSettings.Debug?.Invoke(w);
+                }
+            }, null, timeout * 1000, Timeout.Infinite);
+            try
+            {
+                return wire.Query(sql);
+            }
+            // A timeout only when the timer fired AND the server reports the
+            // cancel: during a failed cancel the flag is set, and an unrelated
+            // error must stay itself (9.9.3; found by a JDBC CI run under load).
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
+                                               && e.Message.Contains("Query was cancelled", StringComparison.Ordinal))
+            {
+                string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
+                    ? $"session query_timeout from {s}" : "CommandTimeout";
+                throw new SmartWireException(
+                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
+            }
+        }
+        finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
+    }
+
+    /// <summary>Cancel the current run of THIS command (9.6.4): a
+    /// CancelRequest with this connection's pid and key, on a new socket.
+    /// Does nothing when this command runs nothing.</summary>
+    public override void Cancel()
+    {
+        long run = Interlocked.Read(ref _currentRun);
+        if (_conn is null || run == 0) return;
+        _conn.Wire.CancelRunning(run);
+    }
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
 

@@ -9,7 +9,7 @@
 drivers:
 
   libnz:
-    version: "0.2.5"
+    version: "0.2.6"
     package: "smartwire"
     display_name: "SmartWire C Library"
     summary: "Smart Associates C client library for IBM® Netezza® (NPS)"
@@ -52,7 +52,7 @@ drivers:
       # produce .dylib), not on this Linux build host — not a defect.
 
   php:
-    version: "0.2.5"
+    version: "0.2.6"
     package: "smartwire-php"
     display_name: "SmartWire for PHP"
     summary: "Smart Associates PHP FFI driver for IBM® Netezza® (requires libnz)"
@@ -84,16 +84,20 @@ drivers:
         - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
 
   jdbc:
-    version: "0.2.5"
+    version: "0.2.6"
     package: "smartwire-jdbc"
     display_name: "SmartWire JDBC Driver"
     summary: "Smart Associates pure-Java Type-4 JDBC driver for IBM® Netezza®"
     license: MIT
     tls: {rpm: true, deb: true, pkg: true, msi: true}
+    # target/ is deleted first: an incremental "mvn package" reuses class
+    # files left in target/ (for example by local test runs), and the jar
+    # then differs from a clean build of src/ (check_jdbc_jar.py; build 84).
+    # "mvn clean" needs the clean plugin, which an offline build host may lack.
     build:
-      rpm: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
-      deb: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
-      pkg: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      rpm: "rm -rf smartwire-drivers/smartwire-jdbc/target && mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      deb: "rm -rf smartwire-drivers/smartwire-jdbc/target && mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
+      pkg: "rm -rf smartwire-drivers/smartwire-jdbc/target && mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package"
       # The msi build additionally cross-compiles the optional Windows SSPI
       # helper (mingw, x86_64-w64-mingw32-gcc) -- a small, standalone .exe,
       # NOT a build-time dependency of the jar itself (the jar remains
@@ -101,7 +105,7 @@ drivers:
       # java's doc comments for why this is a SEPARATE process, not JNI).
       # Windows-only payload: no rpm/deb/pkg equivalent, and no `unsupported`
       # entry is needed since it is optional payload, not a driver format.
-      msi: "mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package && x86_64-w64-mingw32-gcc -O2 -Wall -o smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.c -lsecur32 -ladvapi32"
+      msi: "rm -rf smartwire-drivers/smartwire-jdbc/target && mvn -q -f smartwire-drivers/smartwire-jdbc/pom.xml package && x86_64-w64-mingw32-gcc -O2 -Wall -o smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.c -lsecur32 -ladvapi32"
     payloads:
       rpm:
         - {src: "smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", dest: "/usr/local/share/java/smartwirejdbc.jar", mode: "0644"}
@@ -120,7 +124,7 @@ drivers:
       - {name: "CLASSPATH", value: "$INSTALLDIR\\java\\smartwirejdbc.jar", action: "set", part: "last"}
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
   dotnet:
-    version: "0.2.5"
+    version: "0.2.6"
     package: "smartwire-dotnet"
     display_name: "SmartWire for .NET"
     summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
@@ -144,7 +148,7 @@ drivers:
     windows_env:
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
   rust:
-    version: "0.2.5"
+    version: "0.2.6"
     package: "smartwire-rust"
     display_name: "SmartWire Rust Library"
     summary: "Smart Associates Rust driver for IBM® Netezza® (FFI shared library)"

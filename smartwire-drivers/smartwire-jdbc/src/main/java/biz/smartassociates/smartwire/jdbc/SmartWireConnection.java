@@ -2,6 +2,7 @@ package biz.smartassociates.smartwire.jdbc;
 
 import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
 
+import java.io.IOException;
 import java.sql.*;
 import java.util.Map;
 import java.util.Properties;
@@ -29,8 +30,32 @@ final class SmartWireConnection implements Connection {
     private boolean closed;
     private boolean autoCommit = true;
 
+    static final java.util.logging.Logger LOG =
+        java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+
+    /** #102: the default query timeout in seconds from the session setting
+     *  query_timeout (0 = no limit). A statement copies it at creation. */
+    private final int defaultQueryTimeout;
+    /** #102 section 7: the statement of THIS connection that runs now, or
+     *  null. A cancel is sent only while it is set, under cancelLock. */
+    private SmartWireStatement running;
+    /** 9.6.2: the id of the current run (0 = none) and the id counter. */
+    private long runId, runSeq;
+    private final Object cancelLock = new Object();
+    /** Tests: runs outside the cancel lock, just before the cancel socket opens. */
+    static volatile Runnable beforeCancelSendForTests;
+    private boolean plainCancelWarned;
+
     SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
+        this(p, new SessionSettings.Sources());
+    }
+
+    SmartWireConnection(SmartWireDriver.Params p, SessionSettings.Sources sources) throws SQLException {
         this.database = p.database;
+        // #102: resolve and check every setting BEFORE the socket opens, so a
+        // configuration error costs no login.
+        SessionSettings.Resolved settings = SessionSettings.resolve(sources, p.session, p.host, p.port, p.database);
+        this.defaultQueryTimeout = settings.queryTimeoutSeconds;
         this.wire = new WireConnection();
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
@@ -49,6 +74,97 @@ final class SmartWireConnection implements Connection {
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
         }
+        applySettings(settings);
+    }
+
+    /** #102 section 6: run the active set rows in rule_order, one statement
+     *  each. A failure closes the connection; a statement is never skipped.
+     *  No setting given: no round trip. */
+    private void applySettings(SessionSettings.Resolved settings) throws SQLException {
+        if (settings.queryTimeoutSource != null && LOG.isLoggable(java.util.logging.Level.FINE))
+            LOG.fine("session setting query_timeout = " + settings.queryTimeoutSeconds + " s (from "
+                + settings.queryTimeoutSource + "), applied by the driver");
+        for (SessionSettings.Applied a : settings.statements) {
+            String sql = a.sql();
+            try {
+                wire.query(sql);
+            } catch (IOException e) {
+                closed = true;
+                try { wire.close(); } catch (IOException ce) {
+                    LOG.warning("close after a failed session setting: " + ce);
+                }
+                throw new SQLException("session setting '" + a.row.name + "' (from " + a.source
+                    + ") failed, the connection is closed: " + e.getMessage(), e);
+            }
+            if (LOG.isLoggable(java.util.logging.Level.FINE))
+                LOG.fine("applied session setting " + a.row.name + " = " + a.value + " (from " + a.source + "): " + sql);
+        }
+    }
+
+    /** NPS does TLS only inside its own handshake, so the CancelRequest goes
+     *  in plaintext even on a TLS session (measured: a TLS-first cancel
+     *  socket hangs). Warn once per connection. Returns true when it warned. */
+    boolean warnPlainCancelOnce(boolean tls) {
+        synchronized (cancelLock) {
+            if (!tls || plainCancelWarned) return false;
+            plainCancelWarned = true;
+        }
+        LOG.warning("smartwire: the cancel request of this TLS session goes in plaintext; an observer on the "
+            + "network learns the session's cancel key and can cancel its statements (no data is exposed)");
+        return true;
+    }
+
+    int defaultQueryTimeout() { return defaultQueryTimeout; }
+
+    /** Tests: the wire client (SHOW answers arrive as NOTICE text there). */
+    WireConnection wire() { return wire; }
+
+    static final String NO_CANCEL_KEY =
+        "query_timeout is set but the server sent no cancel key, so the driver cannot enforce it";
+
+    /** 9.6.1: a timeout (or a cancel) needs the 'K' pid and key. */
+    void requireCancelKey(int timeout) throws SQLException {
+        if (timeout > 0 && !wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
+    }
+
+    /** Mark st as the running statement; returns the new run id (9.6.2). */
+    long beginRun(SmartWireStatement st) {
+        synchronized (cancelLock) { running = st; runId = ++runSeq; return runId; }
+    }
+
+    void endRun(long id) {
+        synchronized (cancelLock) { if (runId == id) { running = null; runId = 0; } }
+    }
+
+    /** 9.6.2: cancel run id only, never a later run. */
+    boolean cancelRun(long id) throws SQLException {
+        synchronized (cancelLock) {
+            if (id == 0 || runId != id || isClosed()) return false;
+        }
+        return send();
+    }
+
+    /** 9.6.4: cancel the current run of st; nothing when st does not run. */
+    boolean cancelRunning(SmartWireStatement st) throws SQLException {
+        synchronized (cancelLock) {
+            if (st == null || running != st || isClosed()) return false;   // 9.9.4: nothing runs
+        }
+        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
+        return send();
+    }
+
+    /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. */
+    private boolean send() throws SQLException {
+        warnPlainCancelOnce(wire.isTls());
+        Runnable hook = beforeCancelSendForTests;
+        if (hook != null) hook.run();
+        try {
+            wire.sendCancel();
+        } catch (IOException e) {
+            throw new SQLException("cancel failed: " + e.getMessage(), e);
+        }
+        LOG.fine("sent a cancel request for the running statement");
+        return true;
     }
 
     /** A human-readable reason for a connect failure, never the string "null".

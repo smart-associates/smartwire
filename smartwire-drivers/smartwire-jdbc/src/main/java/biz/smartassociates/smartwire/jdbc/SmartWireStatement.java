@@ -21,31 +21,102 @@ class SmartWireStatement implements Statement {
     private SmartWireResultSet currentResultSet;
     private int updateCount = -1;
     private boolean closed;
+    /** #102: seconds; 0 = no limit. The session setting query_timeout gives
+     *  the default, setQueryTimeout replaces it. */
+    private int queryTimeout;
+
+    /** Tests: runs at the start of a timer task, before the run-id check. */
+    static volatile Runnable timerHookForTests;
+
+    /** One daemon timer for all statements. It never blocks: when a timer
+     *  fires, it hands the cancel to CANCELLER. A cancel can block in its
+     *  connect for up to 5 s, and on the timer thread that delayed the
+     *  timeouts of every other statement in the process (found under load). */
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER;
+    /** Daemon threads that send the cancels; idle threads end after 30 s. */
+    private static final java.util.concurrent.ExecutorService CANCELLER;
+    static {
+        TIMER = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "smartwire-query-timeout");
+            t.setDaemon(true);
+            return t;
+        });
+        TIMER.setRemoveOnCancelPolicy(true);
+        java.util.concurrent.ThreadPoolExecutor c = new java.util.concurrent.ThreadPoolExecutor(
+            0, Integer.MAX_VALUE, 30, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.SynchronousQueue<>(), r -> {
+                Thread t = new Thread(r, "smartwire-query-cancel");
+                t.setDaemon(true);
+                return t;
+            });
+        CANCELLER = c;
+    }
 
     SmartWireStatement(SmartWireConnection connection, WireConnection wire) {
         this.connection = connection;
         this.wire = wire;
+        // A unit test builds statements with no connection (literal checks only).
+        this.queryTimeout = connection == null ? 0 : connection.defaultQueryTimeout();
+    }
+
+    /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
+    static final String QUERY_CANCELLED = "Query was cancelled";
+
+    /** Run one statement with the timeout and cancel guard of section 7. */
+    private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
+        final int timeout = queryTimeout;
+        final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+        connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
+        final long run = connection.beginRun(this);
+        java.util.concurrent.ScheduledFuture<?> timer = null;
+        try {
+            if (timeout > 0) {
+                timer = TIMER.schedule(() -> CANCELLER.execute(() -> {
+                    Runnable hook = timerHookForTests;
+                    if (hook != null) hook.run();
+                    try {
+                        // 9.6.2: only this run; a late timer does nothing.
+                        fired.set(true);   // before the send: the error can arrive at once
+                        if (!connection.cancelRun(run)) fired.set(false);
+                    } catch (SQLException | RuntimeException e) {
+                        fired.set(false);   // 9.9.3: a later error is not a timeout
+                        SmartWireConnection.LOG.warning("query timeout of " + timeout
+                            + " s expired but the cancel failed, the statement runs on: " + e.getMessage()
+                            + (e.getCause() != null ? " (cause: " + e.getCause() + ")" : ""));
+                    }
+                }), timeout, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            return wire.query(sql);
+        } catch (IOException e) {
+            // A timeout only when the timer fired AND the server reports the
+            // cancel: while a failed cancel is still in progress, the flag is
+            // set, and an unrelated error of the statement must stay itself
+            // (9.9.3; found by a CI run under load).
+            if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
+                throw new SQLTimeoutException("the query timeout of " + timeout
+                    + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
+            throw new SQLException(failPrefix + e.getMessage(), e);
+        } finally {
+            if (timer != null) timer.cancel(false);
+            connection.endRun(run);
+        }
     }
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         checkOpen();
-        try {
-            WireConnection.Result r = wire.query(sql);
-            if (r == null) throw new SQLException("Query returned no result set: " + sql);
-            currentResultSet = new SmartWireResultSet(this, r);
-            updateCount = -1;
-            return currentResultSet;
-        } catch (IOException e) {
-            throw new SQLException("Query failed: " + e.getMessage(), e);
-        }
+        WireConnection.Result r = run(sql, "Query failed: ");
+        if (r == null) throw new SQLException("Query returned no result set: " + sql);
+        currentResultSet = new SmartWireResultSet(this, r);
+        updateCount = -1;
+        return currentResultSet;
     }
 
     @Override
     public boolean execute(String sql) throws SQLException {
         checkOpen();
-        try {
-            WireConnection.Result r = wire.query(sql);
+        {
+            WireConnection.Result r = run(sql, "Statement failed: ");
             if (r != null) {
                 // Row-returning statement: expose it via getResultSet().
                 currentResultSet = new SmartWireResultSet(this, r);
@@ -58,8 +129,6 @@ class SmartWireStatement implements Statement {
             currentResultSet = null;
             updateCount = Math.max(wire.lastUpdateCount, 0);
             return false;
-        } catch (IOException e) {
-            throw new SQLException("Statement failed: " + e.getMessage(), e);
         }
     }
 
@@ -83,8 +152,11 @@ class SmartWireStatement implements Statement {
     @Override public void setMaxRows(int max) { }
     @Override public int getMaxFieldSize() { return 0; }
     @Override public void setMaxFieldSize(int max) { }
-    @Override public int getQueryTimeout() { return 0; }
-    @Override public void setQueryTimeout(int seconds) { }
+    @Override public int getQueryTimeout() { return queryTimeout; }
+    @Override public void setQueryTimeout(int seconds) throws SQLException {
+        if (seconds < 0) throw new SQLException("query timeout must be 0 (no limit) or more seconds (got " + seconds + ")");
+        queryTimeout = seconds;
+    }
     @Override public void setEscapeProcessing(boolean enable) { }
     @Override public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }
     @Override public void setFetchDirection(int direction) { }
@@ -100,7 +172,12 @@ class SmartWireStatement implements Statement {
     @Override public SQLWarning getWarnings() { return null; }
     @Override public void clearWarnings() { }
     @Override public void setCursorName(String name) { }
-    @Override public void cancel() { }
+    /** #102: a real cancel. It does nothing when no statement of this
+     *  Statement runs, so it never reaches another session or statement. */
+    @Override public void cancel() throws SQLException {
+        if (closed) throw new SQLException("Statement is closed");
+        connection.cancelRunning(this);
+    }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {
         if (iface.isInstance(this)) return iface.cast(this);

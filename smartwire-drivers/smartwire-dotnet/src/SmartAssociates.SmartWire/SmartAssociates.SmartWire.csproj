@@ -5,11 +5,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SmartAssociates.SmartWire</AssemblyName>
     <RootNamespace>SmartAssociates.SmartWire</RootNamespace>
-    <Version>0.2.5</Version>
+    <Version>0.2.6</Version>
     <Authors>Smart Associates Limited</Authors>
     <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <!-- Zero package dependencies by design: MD5/SHA-256 come from the BCL
          (System.Security.Cryptography), TLS from SslStream — all in-box. -->
   </PropertyGroup>
+  <ItemGroup>
+    <!-- #102: exact copy of smartwire-drivers/session-settings.json;
+         tests/SessionSettingsTest fails when the two differ. -->
+    <EmbeddedResource Include="session-settings.json" LogicalName="SmartAssociates.SmartWire.session-settings.json" />
+  </ItemGroup>
 </Project>

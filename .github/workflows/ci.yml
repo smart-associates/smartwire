@@ -72,6 +72,7 @@ jobs:
           python test/security_72_74_test.py
           python test/kerberos_load_99_test.py
           python test/exttab_parent_swap_98_test.py
+          python test/session_settings_102_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -240,6 +241,13 @@ jobs:
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with: {distribution: temurin, java-version: "17", cache: maven}
       - run: mvn -B -q verify
+      - name: on failure, rerun the session-settings checks with their output
+        # mvn -q hides the output of the offline checks that antrun runs, so a
+        # failed check shows only "Java returned: 1". This prints each FAIL line.
+        if: failure()
+        run: |
+          mvn -B -q -DskipTests test-compile
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.SessionSettingsTest
       - run: ./run-tests.sh
       - name: committed dist jar matches a clean rebuild of src (#58)
         run: python3 ../../packaging/check_jdbc_jar.py
@@ -275,6 +283,8 @@ jobs:
       - run: dotnet run --project tests/ErrorFrameTest
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/AuthSecurityTest
+        working-directory: smartwire-drivers/smartwire-dotnet
+      - run: dotnet run --project tests/SessionSettingsTest
         working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:

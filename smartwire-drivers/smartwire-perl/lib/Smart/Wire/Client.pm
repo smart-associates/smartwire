@@ -24,7 +24,7 @@ use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
 
-our $VERSION = '0.2.5';
+our $VERSION = '0.2.6';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
