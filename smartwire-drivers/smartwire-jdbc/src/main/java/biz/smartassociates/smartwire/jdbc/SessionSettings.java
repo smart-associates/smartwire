@@ -516,6 +516,7 @@ final class SessionSettings {
         // file. Each section is its own source for the "given twice" rule (9.2).
         List<List<String[]>> defaults = new ArrayList<>(), target = new ArrayList<>();
         List<String[]> current = null;
+        int targetLine = 0;
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i).trim();
             int no = i + 1;
@@ -528,7 +529,14 @@ final class SessionSettings {
                 current = new ArrayList<>();
                 current.add(new String[]{sec});   // header row: the section name
                 if (sec.equalsIgnoreCase("default")) defaults.add(current);
-                else if (sectionMatches(sec, host, port, database, kind, p, no)) target.add(current);
+                else if (sectionMatches(sec, host, port, database, kind, p, no)) {
+                    // 9.5: two section headers that both match the target are an error.
+                    if (targetLine > 0)
+                        throw new SQLException("session settings: " + kind + " " + p + ": the sections at line "
+                            + targetLine + " and line " + no + " both match " + host + ":" + port + "/" + database);
+                    targetLine = no;
+                    target.add(current);
+                }
                 continue;
             }
             int eq = line.indexOf('=');
@@ -661,7 +669,8 @@ final class SessionSettings {
         if (perms.contains(PosixFilePermission.GROUP_WRITE) || perms.contains(PosixFilePermission.OTHERS_WRITE))
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": it is group-writable or world-writable");
-        if (actual != uid)
+        // 9.5: a POSIX user file may also be owned by root.
+        if (actual != uid && !(kind.equals("user file") && actual == 0))
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": it is owned by uid " + actual + " (" + a.owner().getName() + "), not by uid " + uid);
     }

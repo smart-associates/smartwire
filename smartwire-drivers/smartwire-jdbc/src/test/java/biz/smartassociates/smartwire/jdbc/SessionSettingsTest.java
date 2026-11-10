@@ -52,6 +52,7 @@ public class SessionSettingsTest {
             lateTimerDoesNotCancelNextRun();
             cancelSendsOutsideTheLock();
             noticeCap();
+            alignment95();
             windowsChecks();
             linksAndRaces();
             plainCancelWarning();
@@ -352,7 +353,8 @@ public class SessionSettingsTest {
             "machine file " + good, "owned by uid " + SessionSettings.processUid(), "not by uid 987654");
         SessionSettings.Sources u = sources(map(SessionSettings.ENV_USER_FILE, good.toString()));
         u.userUid = 987655;
-        expectError("user file owned by another uid", () -> SessionSettings.resolve(u, null, "h", 5480, "D"),
+        // A root-owned user file is allowed (9.5), so this case needs a non-root run.
+        if (SessionSettings.processUid() != 0) expectError("user file owned by another uid", () -> SessionSettings.resolve(u, null, "h", 5480, "D"),
             "user file " + good, "not by uid 987655");
         // The default owners: machine file uid 0, user file the process uid,
         // which -Duser.name cannot change (9.5).
@@ -840,6 +842,37 @@ public class SessionSettingsTest {
             check(n.size() == 100, "at most 100 notices kept: " + n.size());
             check(n.get(0).endsWith("n51") && n.get(99).endsWith("n150"), "the last 100 are kept: " + n.get(0) + " .. " + n.get(99));
         }
+    }
+
+    static void alignment95() throws Exception {
+        Path two = file("two.conf", "[default]\ntime_zone = UTC\n[nz1.example.com:5480/SALES]\npriority = low\n"
+            + "[NZ1.EXAMPLE.COM:5480/sales]\npriority = high\n");
+        expectError("two matching sections", () -> resolve(map(SessionSettings.ENV_USER_FILE, two.toString()), null),
+            "user file " + two, "line 3 and line 5", "both match");
+        Path one = file("one.conf", "[nz1.example.com:5480/SALES]\npriority = low\n[other:5480/SALES]\npriority = high\n");
+        check(find(resolve(map(SessionSettings.ENV_USER_FILE, one.toString()), null), "priority").value.equals("LOW"),
+            "one matching section and another host: no error");
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) == null) return;
+        long me = SessionSettings.processUid();
+        Path f = file("rootowned.conf", "[default]\ntime_zone = UTC\n");
+        // Simulate both cases with the expected uid instead of chown (tests
+        // may not run as root): the file's owner is "me".
+        SessionSettings.Sources asRootFile = sources(map(SessionSettings.ENV_USER_FILE, f.toString()));
+        if (me == 0) {
+            asRootFile.userUid = 4242;   // the user is someone else; the file is root-owned
+            check(SessionSettings.resolve(asRootFile, null, "h", 5480, "D").statements.size() == 1,
+                "a root-owned user file is accepted for another uid");
+            SessionSettings.Sources m = sources(map(SessionSettings.ENV_MACHINE_FILE, f.toString()));
+            m.machineUid = 4242;
+            expectError("root-owned is not a free pass for the machine file rule", () -> SessionSettings.resolve(m, null, "h", 5480, "D"),
+                "not by uid 4242");
+        } else {
+            System.out.println("NOTE: not root, so the root-owned user file case is not exercised");
+        }
+        SessionSettings.Sources other = sources(map(SessionSettings.ENV_USER_FILE, f.toString()));
+        other.userUid = me + 1;
+        if (me != 0) expectError("user file owned by another non-root uid", () -> SessionSettings.resolve(other, null, "h", 5480, "D"),
+            "not by uid " + (me + 1));
     }
 
     static SmartWireConnection connect(FakeServer f, Map<String, String> env, Properties props) throws SQLException {
