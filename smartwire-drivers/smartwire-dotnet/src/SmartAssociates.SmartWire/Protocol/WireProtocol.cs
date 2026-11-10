@@ -684,36 +684,49 @@ public sealed class WireProtocol : IDisposable
     /// connection, else only that one), and only with this connection's pid
     /// and key. Returns false when nothing was sent.
     /// </summary>
-    internal bool CancelRunning(long? runId)
+    internal const string NoKeyError = "query_timeout is set but the server sent no cancel key, so the driver cannot enforce it";
+
+    /// <summary>9.6.2-9.6.4: cancel only run <paramref name="runId"/>, while it
+    /// runs. The run id, pid and key are read under the lock; the socket is
+    /// opened and written outside it, so a slow host never blocks the end of
+    /// the statement or the next execute.</summary>
+    internal bool CancelRunning(long runId)
     {
+        string host; int port; byte[] packet; bool warn = false;
         lock (_runLock)
         {
-            if (!_running || (runId is long id && id != _runId)) return false;
-            if (!HasBackendKey)
-                throw new SmartWireException("cancel: the server sent no BackendKeyData, so this statement cannot be cancelled");
-            if (IsTlsSession && !_cancelTlsWarned)
+            if (!_running || runId != _runId) return false;
+            if (!HasBackendKey) throw new SmartWireException(NoKeyError);
+            host = Host; port = Port;
+            packet = CancelPacket(BackendPid, BackendKey);
+            if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
+        }
+        {
+            if (warn)
             {
                 // Measured on NPS 7.2 and 11.2: a TLS-first cancel socket
                 // hangs (NPS does TLS only inside its own handshake), and a
                 // plaintext CancelRequest works on a TLS session.
-                _cancelTlsWarned = true;
                 const string w = "smartwire: WARNING - this session uses TLS, but the cancel request goes in "
                     + "plaintext on a new socket. An observer on the network learns this session's cancel key "
                     + "and can cancel its statements. No query data is exposed.";
                 Console.Error.WriteLine(w);
                 SessionSettings.Debug?.Invoke(w);
             }
-            CancelSender(Host, Port, CancelPacket(BackendPid, BackendKey));
+            CancelSender(host, port, packet);
             return true;
         }
     }
 
     internal static byte[] CancelPacket(int pid, int key) => Cat(I32(16), I32(80877102), I32(pid), I32(key));
 
+    /// <summary>9.6.3: connect timeout of the cancel socket.</summary>
+    internal static readonly TimeSpan CancelConnectTimeout = TimeSpan.FromSeconds(5);
+
     private static void SendCancelPacket(string host, int port, byte[] packet)
     {
         using var tcp = new TcpClient();
-        if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(10)))
+        if (!tcp.ConnectAsync(host, port).Wait(CancelConnectTimeout))
             throw new SmartWireException($"cancel: connect to {host}:{port} timed out");
         tcp.NoDelay = true;
         var s = tcp.GetStream();
@@ -724,6 +737,7 @@ public sealed class WireProtocol : IDisposable
 
     /// <summary>NOTICE texts of the last statement (SHOW answers with one).</summary>
     public List<string> LastNotices { get; } = new();
+    internal const int MaxNotices = 100;
 
     private NpsResult? QueryCore(string sql)
     {
@@ -834,6 +848,8 @@ public sealed class WireProtocol : IDisposable
                         throw new SmartWireException(emsg);
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)
+                        // 9.7: keep only the last MaxNotices of one statement
+                        if (LastNotices.Count >= MaxNotices) LastNotices.RemoveAt(0);
                         LastNotices.Add(Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim());
                         break;
                     case 'P': case 'L': // portal / log

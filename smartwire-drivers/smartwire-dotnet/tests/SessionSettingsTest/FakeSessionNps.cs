@@ -91,6 +91,13 @@ internal sealed class FakeSessionNps : IDisposable
                     CancelSeen.Wait(10000);
                     reply = "E:ERROR:  Query was cancelled.";
                 }
+                if (reply is not null && reply.StartsWith("NN:"))
+                {
+                    int count = int.Parse(reply[3..]);
+                    for (int i = 1; i <= count; i++)
+                        ns.Write(Frame('N', Encoding.UTF8.GetBytes($"NOTICE:  n{i}\0")));
+                    reply = null;
+                }
                 if (reply is not null && reply.StartsWith("N:"))
                 {
                     ns.Write(Frame('N', Encoding.UTF8.GetBytes(reply[2..] + "\0")));

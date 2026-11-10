@@ -44,13 +44,13 @@ internal static class Offline
 {
     static readonly string Tmp = Path.Combine(Path.GetTempPath(), "sw102-" + Environment.ProcessId);
 
-    static Func<string, string?> Env(Dictionary<string, string> d)
+    internal static Func<string, string?> Env(Dictionary<string, string> d)
     {
         SessionSettings.EnvNames = () => d.Keys;
         return k => d.TryGetValue(k, out var v) ? v : null;
     }
 
-    static string WriteFile(string name, string text, string mode = "600")
+    internal static string WriteFile(string name, string text, string mode = "600")
     {
         Directory.CreateDirectory(Tmp);
         var p = Path.Combine(Tmp, name);
@@ -59,21 +59,21 @@ internal static class Offline
         return p;
     }
 
-    static ResolvedSession R(Dictionary<string, string> env, Dictionary<string, string>? conn = null,
+    internal static ResolvedSession R(Dictionary<string, string> env, Dictionary<string, string>? conn = null,
                              string host = "nz.example", int port = 5480, string db = "SALES")
         => SessionSettings.Resolve(host, port, db, conn ?? new(), Env(env));
 
-    static Dictionary<string, string> NoFiles(params (string, string)[] extra)
+    internal static Dictionary<string, string> NoFiles(params (string, string)[] extra)
     {
         var d = new Dictionary<string, string> { ["SMARTWIRE_SESSION_MACHINE_FILE"] = "", ["SMARTWIRE_SESSION_USER_FILE"] = "" };
         foreach (var (k, v) in extra) d[k] = v;
         return d;
     }
 
-    static string? Sql(ResolvedSession r, string name) =>
+    internal static string? Sql(ResolvedSession r, string name) =>
         r.SetRows.FirstOrDefault(v => v.Row.Name == name)?.Sql;
 
-    static SessionRow Row(string name) =>
+    internal static SessionRow Row(string name) =>
         SessionCatalog.Load(_ => null).Lookup(name, "test");
 
     // Security review of #102: the Windows owner/ACL decision (pure function).
@@ -110,6 +110,7 @@ internal static class Offline
         SiteCatalog();
         Files();
         FakeServer();
+        Review9.Run(Tmp);
         try { Directory.Delete(Tmp, true); } catch { }
     }
 
@@ -172,9 +173,9 @@ internal static class Offline
         T.Check(r.QueryTimeout == 7 && r.SetRows.Count == 0, "query_timeout is client side, connection beats environment");
     }
 
-    static string Lit(string name, string v) => T.Err(() => Result = SessionSettings.Literal(Row(name), v, "test"));
+    internal static string Lit(string name, string v) => T.Err(() => Result = SessionSettings.Literal(Row(name), v, "test"));
     static string Result = "";
-    static string Ok(string name, string v) => Lit(name, v) == "OK" ? Result : "ERR " + Lit(name, v);
+    internal static string Ok(string name, string v) => Lit(name, v) == "OK" ? Result : "ERR " + Lit(name, v);
 
     // section 8: every type, good values, bad values and limits
     static void Types()
@@ -316,7 +317,7 @@ internal static class Offline
         foreach (var (p, what, machineFile) in new[] {
             (lnk, "the file is a symbolic link", false), (lnk, "the file is a symbolic link", true),
             (dangling, "the file is a symbolic link", false),
-            (Path.Combine(lnkDir, "s.conf"), "its directory is a symbolic link", false) })
+            (Path.Combine(lnkDir, "s.conf"), "its directory '" + lnkDir + "' is a symbolic link", false) })
         {
             var e2 = new Dictionary<string, string>(NoFiles()) { [machineFile ? "SMARTWIRE_SESSION_MACHINE_FILE" : "SMARTWIRE_SESSION_USER_FILE"] = p };
             var msg = T.Err(() => R(e2));
@@ -334,8 +335,12 @@ internal static class Offline
             e = T.Err(() => R(env));
             T.Check(e.Contains("owner uid 1234 is not the current user"), "user file of another user refused: " + e);
             SessionSettings.StatOwner = _ => (0, Convert.ToUInt32("644", 8));
-            SessionSettings.CurrentUid = () => 0;
+            SessionSettings.CurrentUid = () => 1000;
+            T.Check(T.Err(() => R(env)) == "OK", "9.5 user file owned by root is accepted for a non-root user");
+            SessionSettings.StatOwner = _ => (1000, Convert.ToUInt32("644", 8));
             T.Check(T.Err(() => R(env)) == "OK", "user file owned by the current user is accepted");
+            SessionSettings.StatOwner = _ => (1001, Convert.ToUInt32("644", 8));
+            T.Check(T.Err(() => R(env)).Contains("owner uid 1001 is not the current user (1000) or root (0)"), "9.5 user file of uid 1001 refused for uid 1000");
         }
         finally
         {
@@ -344,7 +349,7 @@ internal static class Offline
         }
     }
 
-    static string Cs(FakeSessionNps f, string extra = "") =>
+    internal static string Cs(FakeSessionNps f, string extra = "") =>
         $"Host=127.0.0.1;Port={f.Port};Database=SALES;Username=u;Password=p{extra}";
 
     static void FakeServer()
@@ -495,7 +500,7 @@ internal static class Offline
             c.Open();
             using var cmd = c.CreateCommand();
             cmd.CommandText = "select 1";
-            T.Check(T.Err(() => cmd.ExecuteNonQuery()).Contains("sent no BackendKeyData"), "timeout without BackendKeyData refused");
+            T.Check(T.Err(() => cmd.ExecuteNonQuery()).Contains("query_timeout is set but the server sent no cancel key, so the driver cannot enforce it"), "9.6.1 timeout without BackendKeyData refused");
         }
     }
 }

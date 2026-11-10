@@ -86,47 +86,57 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one statement under the timeout (#102). The timer
     /// cancels only the statement that this call starts.</summary>
+    /// <summary>The run id of this command's statement while it runs (9.6.4).</summary>
+    private long _currentRun;
+
     private Protocol.NpsResult? Run(string sql)
     {
         var wire = Conn.Wire;
         int timeout = CommandTimeout;
-        if (timeout == 0) return wire.Query(sql);
-        if (!wire.HasBackendKey)
-            throw new SmartWireException("query timeout: the server sent no BackendKeyData, so the driver cannot cancel a statement; set the timeout to 0");
-        long runId = wire.NextRunId;
-        int fired = 0;
-        using var timer = new Timer(_ =>
-        {
-            // The flag is set before the send: the server error can arrive
-            // before CancelRunning returns.
-            Volatile.Write(ref fired, 1);
-            try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
-            catch (Exception e)
-            {
-                Volatile.Write(ref fired, 0);
-                Console.Error.WriteLine($"SmartWire: query timeout cancel failed: {e.Message}");
-            }
-        }, null, timeout * 1000, Timeout.Infinite);
+        // 9.6.1: never leave a timeout unenforced in silence
+        if (timeout > 0 && !wire.HasBackendKey)
+            throw new SmartWireException(Protocol.WireProtocol.NoKeyError);
+        long runId = wire.NextRunId; // 9.6.2: each run gets a new id
+        Interlocked.Exchange(ref _currentRun, runId);
         try
         {
-            return wire.Query(sql);
+            if (timeout == 0) return wire.Query(sql);
+            int fired = 0;
+            using var timer = new Timer(_ =>
+            {
+                // The flag is set before the send: the server error can arrive
+                // before CancelRunning returns.
+                Volatile.Write(ref fired, 1);
+                try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
+                catch (Exception e)
+                {
+                    Volatile.Write(ref fired, 0);
+                    Console.Error.WriteLine($"smartwire: WARNING - query timeout cancel failed: {e.Message}");
+                }
+            }, null, timeout * 1000, Timeout.Infinite);
+            try
+            {
+                return wire.Query(sql);
+            }
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1)
+            {
+                string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
+                    ? $"session query_timeout from {s}" : "CommandTimeout";
+                throw new SmartWireException(
+                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
+            }
         }
-        catch (SmartWireException e) when (Volatile.Read(ref fired) == 1)
-        {
-            string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
-                ? $"session query_timeout from {s}" : "CommandTimeout";
-            throw new SmartWireException(
-                $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
-        }
+        finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
 
-    /// <summary>Cancel the statement that runs on this command's connection
-    /// now (#102): a CancelRequest with this connection's pid and key, on a
-    /// new socket. Does nothing when no statement runs.</summary>
+    /// <summary>Cancel the current run of THIS command (9.6.4): a
+    /// CancelRequest with this connection's pid and key, on a new socket.
+    /// Does nothing when this command runs nothing.</summary>
     public override void Cancel()
     {
-        if (_conn is null) return;
-        _conn.Wire.CancelRunning(null);
+        long run = Interlocked.Read(ref _currentRun);
+        if (_conn is null || run == 0) return;
+        _conn.Wire.CancelRunning(run);
     }
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
