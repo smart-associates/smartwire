@@ -157,10 +157,10 @@ def _extract_pkg(artifact, workdir):
 # Payload and Scripts are gzip-compressed cpio archives in the odc ("070707")
 # format.
 #
-# Not compared: the Bom (the bill of materials that pkgutil --files reports).
-# The Installer extracts the Payload cpio, whose paths, modes and owners are
-# bound below; a tampered Bom changes the receipt, not the installed files.
-# Follow-up issue tracks a Bom parser.
+# #90: the Bom (the bill of materials that pkgutil --files and the receipt
+# report) is parsed too. Its Paths tree must list exactly the Payload paths
+# (plus the root "."), with the same type, mode, owner, size and POSIX cksum
+# CRC, so a tampered Bom cannot misreport what the Payload installs.
 
 _PKG_MAX_BYTES = 1 << 30          # refuse a member that inflates past 1 GiB
 _PKG_COMPONENT_MEMBERS = {"Bom", "PackageInfo", "Payload", "Scripts"}
@@ -232,6 +232,205 @@ def _read_cpio_odc(data, what):
         else:
             raise ManifestError("%s member is not a regular file or directory: %s (mode %o)"
                                 % (what, name, mode))
+
+
+def _posix_cksum(data):
+    """The CRC of POSIX cksum(1) (polynomial 0x04C11DB7, length appended,
+    complemented). mkbom stores this value, not zlib's CRC-32."""
+    tbl = _CKSUM_TABLE
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) ^ tbl[((crc >> 24) ^ b) & 0xff]) & 0xffffffff
+    n = len(data)
+    while n:
+        crc = ((crc << 8) ^ tbl[((crc >> 24) ^ n) & 0xff]) & 0xffffffff
+        n >>= 8
+    return ~crc & 0xffffffff
+
+
+def _cksum_table():
+    out = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) if c & 0x80000000 else (c << 1)
+        out.append(c & 0xffffffff)
+    return out
+
+
+_CKSUM_TABLE = _cksum_table()
+_BOM_FILE, _BOM_DIR = 1, 2
+
+
+def _read_bom(data, what):
+    """{relative path: (type, mode, uid, gid, size, cksum)} from the Paths
+    tree of a BOMStore file (all fields big-endian). Layout: header "BOMStore",
+    version, block count, index offset and length, vars offset and length;
+    the index is a count then (address, length) pairs; the vars are a count
+    then (block, name length, name). Paths names a "tree" block whose child
+    is the first BOMPaths node; leaf nodes are linked by their forward
+    pointer, and each entry points at (id, info block) and (parent id, name).
+    Every read is bounds-checked; a loop or a malformed block fails."""
+    def u(fmt, buf, off):
+        size = struct.calcsize(fmt)
+        if off < 0 or off + size > len(buf):
+            raise ManifestError("%s is truncated" % what)
+        return struct.unpack_from(fmt, buf, off)
+
+    magic, ver, _nb, io, il, vo, vl = u(">8sIIIIII", data, 0)
+    if magic != b"BOMStore" or ver != 1 or io + il > len(data) or vo + vl > len(data):
+        raise ManifestError("%s is not a BOMStore file" % what)
+    (n,) = u(">I", data, io)
+    if 4 + 8 * n > il:
+        raise ManifestError("%s block index overruns its length" % what)
+    blocks = [u(">II", data, io + 4 + 8 * i) for i in range(n)]
+
+    def blk(i):
+        if not 0 < i < len(blocks):
+            raise ManifestError("%s refers to block %d of %d" % (what, i, len(blocks)))
+        a, ln = blocks[i]
+        if a + ln > len(data):
+            raise ManifestError("%s block %d runs past the end" % (what, i))
+        return data[a:a + ln]
+
+    def text(raw, kind):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ManifestError("%s has a %s that is not UTF-8: %r" % (what, kind, raw))
+
+    (cnt,) = u(">I", data, vo)
+    p, names = vo + 4, {}
+    for _ in range(cnt):
+        idx, ln = u(">IB", data, p)
+        name = text(data[p + 5:p + 5 + ln], "var name")
+        if name in names:
+            # A reader that takes the first one could see another tree (#90 review).
+            raise ManifestError("%s has two vars named %s" % (what, name))
+        names[name] = idx
+        p += 5 + ln
+    if "Paths" not in names:
+        raise ManifestError("%s has no Paths tree" % what)
+    tmagic, _tv, child, _bs, count = u(">4sIIII", blk(names["Paths"]), 0)
+    if tmagic != b"tree":
+        raise ManifestError("%s Paths is not a tree" % what)
+
+    # Walk every node of the tree: each child of each branch node (and its
+    # forward pointer). The leaves found this way must be exactly the leaves
+    # of the forward chain, so no route through the tree hides entries.
+    tree_leaves, seen, stack = set(), set(), [child]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            raise ManifestError("%s Paths tree has a loop" % what)
+        seen.add(node)
+        d = blk(node)
+        leaf, k, fwd, _b = u(">HHII", d, 0)
+        if leaf:
+            tree_leaves.add(node)
+            continue
+        if not k:
+            raise ManifestError("%s Paths has an empty branch node" % what)
+        kids = [u(">I", d, 12 + 8 * j)[0] for j in range(k)]
+        stack.extend(reversed(kids + ([fwd] if fwd else [])))
+    node = child
+    while True:                                 # the leftmost leaf
+        d = blk(node)
+        leaf, k, _f, _b = u(">HHII", d, 0)
+        if leaf:
+            break
+        (node,) = u(">I", d, 12)
+    entries, chain = {}, []
+    while True:
+        if node in chain or len(chain) > len(tree_leaves):
+            raise ManifestError("%s Paths leaf chain has a loop" % what)
+        chain.append(node)
+        leaf, k, fwd, _b = u(">HHII", d, 0)
+        if not leaf:
+            raise ManifestError("%s Paths leaf chain reaches a branch node" % what)
+        for j in range(k):
+            i0, i1 = u(">II", d, 12 + 8 * j)
+            fid, i2 = u(">II", blk(i0), 0)
+            info = u(">BBHHIIIIBI", blk(i2), 0)
+            f = blk(i1)
+            (parent,) = u(">I", f, 0)
+            name = text(f[4:].split(b"\0", 1)[0], "path name")
+            if fid in entries:
+                raise ManifestError("%s has duplicate path id %d" % (what, fid))
+            entries[fid] = (parent, name, info)
+        if not fwd:
+            break
+        node = fwd
+        d = blk(node)
+    if set(chain) != tree_leaves:
+        raise ManifestError("%s Paths leaf chain and tree reach different leaves" % what)
+    if len(entries) != count:
+        raise ManifestError("%s Paths tree holds %d entries, its header says %d"
+                            % (what, len(entries), count))
+
+    # Resolve each path once (memoised), so a deep chain costs linear time.
+    paths = {}
+
+    def resolve(fid):
+        pending = []
+        cur = fid
+        while cur not in paths:
+            if cur not in entries or cur in pending:
+                raise ManifestError("%s path id %d has a bad parent chain" % (what, fid))
+            pending.append(cur)
+            parent, name, _info = entries[cur]
+            if parent == 0:
+                if name != ".":
+                    raise ManifestError("%s top-level entry %r is not the root ." % (what, name))
+                paths[cur] = "."
+                pending.pop()
+                break
+            cur = parent
+        while pending:
+            cur = pending.pop()
+            parent, name, _info = entries[cur]
+            if name in ("", ".", "..") or "/" in name:
+                raise ManifestError("%s has a bad path name %r" % (what, name))
+            paths[cur] = paths[parent] + "/" + name
+        return paths[fid]
+
+    out = {}
+    for fid, (_parent, _name, info) in entries.items():
+        path = resolve(fid)
+        rel = path[2:] if path.startswith("./") else path
+        if path != "." and _unsafe_member(rel):
+            raise ManifestError("%s path leaves the install root: %s" % (what, path))
+        typ, _u1, _arch, mode, uid, gid, _mt, size, _u2, ck = info
+        if rel in out:
+            raise ManifestError("%s has duplicate path %s" % (what, path))
+        out[rel] = (typ, mode, uid, gid, size, ck)
+    return out
+
+
+def _bom_problems(bom, payload):
+    """Differences between the Bom and the Payload cpio it describes."""
+    f = []
+    root = bom.pop(".", None)
+    if root is None or root[0] != _BOM_DIR or root[1] & 0o7022 or root[2:4] != (0, 0):
+        f.append("pkg Bom root entry is %r, expected a root:wheel directory" % (root,))
+    for rel in sorted(set(bom) - set(payload)):
+        f.append("pkg Bom lists /%s, which the Payload does not install" % rel)
+    for rel in sorted(set(payload) - set(bom)):
+        f.append("pkg Bom omits /%s, which the Payload installs" % rel)
+    for rel in sorted(set(bom) & set(payload)):
+        typ, mode, uid, gid, size, ck = bom[rel]
+        pmode, puid, pgid, body = payload[rel]
+        if (mode, uid, gid) != (pmode, puid, pgid):
+            f.append("pkg Bom /%s mode %o owner %d:%d, the Payload has %o %d:%d"
+                     % (rel, mode, uid, gid, pmode, puid, pgid))
+        if body is None:
+            if typ != _BOM_DIR:
+                f.append("pkg Bom /%s type %d, the Payload has a directory" % (rel, typ))
+        elif typ != _BOM_FILE:
+            f.append("pkg Bom /%s type %d, the Payload has a regular file" % (rel, typ))
+        elif size != len(body) or ck != _posix_cksum(body):
+            f.append("pkg Bom /%s size or checksum differs from the Payload" % rel)
+    return f
 
 
 def _xar_int(elem, tag):
@@ -344,7 +543,7 @@ def read_pkg(artifact):
         inner = {p[len(c) + 1:]: v for p, v in members.items() if p.startswith(c + "/")}
         for p in sorted(set(inner) - _PKG_COMPONENT_MEMBERS):
             raise ManifestError("pkg member not produced by the builder: %s/%s" % (c, p))
-        for need in ("PackageInfo", "Payload"):
+        for need in ("Bom", "PackageInfo", "Payload"):
             if inner.get(need) is None:
                 raise ManifestError("pkg component %s has no %s" % (c, need))
         result["components"][c] = {
@@ -352,6 +551,7 @@ def read_pkg(artifact):
             "scripts": (_read_cpio_odc(_gunzip(inner["Scripts"], c + "/Scripts"), c + "/Scripts")
                         if inner.get("Scripts") is not None else {}),
             "packageinfo": inner["PackageInfo"].decode("utf-8", "replace"),
+            "bom": _read_bom(inner["Bom"], c + "/Bom"),
         }
     if not comps:
         raise ManifestError("pkg has no component package")
@@ -443,6 +643,7 @@ def _pkg_inspect(driver, artifact):
     failures += _pkg_distribution_problems(driver, pkg["distribution"], want_comp)
     failures += _pkg_packageinfo_problems(comp["packageinfo"], name, driver.version, sorted(scripts))
     payload = comp["payload"]
+    failures += _bom_problems(dict(comp["bom"]), payload)
     got_files = {"/" + rel: v for rel, v in payload.items() if v[3] is not None}
     for extra in sorted(set(got_files) - set(files)):
         failures.append("file not produced by the builder: %s" % extra)
