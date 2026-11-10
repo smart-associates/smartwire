@@ -309,7 +309,8 @@ internal static class SessionSettings
                 throw new SmartWireException($"session settings: {kind} '{path}' is a directory");
             return new();
         }
-        if (!OperatingSystem.IsWindows()) CheckOwnership(path, machine);
+        if (OperatingSystem.IsWindows()) CheckWindowsAcl(path, machine);
+        else CheckOwnership(path, machine);
         string[] lines;
         try { lines = File.ReadAllLines(path, new UTF8Encoding(false, true)); }
         catch (Exception e)
@@ -410,6 +411,76 @@ internal static class SessionSettings
         if (st.uid != want)
             throw new SmartWireException(
                 $"session settings: refused {kind} '{path}': owner uid {st.uid} is not {(machine ? "root (0)" : $"the current user ({want})")}");
+    }
+
+    // ---- Windows owner and ACL (security review of #102) -------------------
+    // C:\ProgramData inherits BUILTIN\Users:(CI)(WD,AD), so a standard user
+    // can create C:\ProgramData\SmartWire\session.conf (measured on two
+    // hosts). The machine file and its directory must therefore be owned by
+    // SYSTEM, Administrators or TrustedInstaller, and no other principal may
+    // hold a write-type right on either. The user file must be owned by the
+    // current user.
+
+    internal static readonly string[] TrustedSids =
+    {
+        "S-1-5-18", "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    };
+
+    // WriteData|AppendData|WriteEA|WriteAttributes|DeleteSubdirectoriesAndFiles|
+    // Delete|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL
+    internal const int WriteMask = 0x2 | 0x4 | 0x10 | 0x100 | 0x40 | 0x10000 | 0x40000 | 0x80000
+                                   | 0x40000000 | 0x10000000;
+
+    /// <summary>Pure decision for one path: null when it passes, else the reason.
+    /// aces: (isAllow, sid, rights mask). Only Allow ACEs can grant a right.</summary>
+    internal static string? WindowsAclProblem(string? ownerSid, IEnumerable<(bool Allow, string Sid, int Mask)> aces,
+                                              bool machine, string? currentUserSid)
+    {
+        if (ownerSid is null) return "the owner cannot be read";
+        if (machine)
+        {
+            if (Array.IndexOf(TrustedSids, ownerSid) < 0)
+                return $"owner {ownerSid} is not SYSTEM, Administrators or TrustedInstaller";
+            foreach (var a in aces)
+                if (a.Allow && (a.Mask & WriteMask) != 0 && Array.IndexOf(TrustedSids, a.Sid) < 0)
+                    return $"{a.Sid} has write access (mask 0x{a.Mask:x})";
+            return null;
+        }
+        if (currentUserSid is null || ownerSid != currentUserSid)
+            return $"owner {ownerSid} is not the current user ({currentUserSid ?? "unknown"})";
+        return null;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void CheckWindowsAcl(string path, bool machine)
+    {
+        string kind = machine ? "machine file" : "user file";
+        string? me = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+        var targets = machine ? new[] { path, Path.GetDirectoryName(Path.GetFullPath(path))! } : new[] { path };
+        foreach (var t in targets)
+        {
+            string? why;
+            try
+            {
+                System.Security.AccessControl.FileSystemSecurity sec = Directory.Exists(t)
+                    ? new DirectoryInfo(t).GetAccessControl()
+                    : new FileInfo(t).GetAccessControl();
+                var owner = sec.GetOwner(typeof(System.Security.Principal.SecurityIdentifier))?.Value;
+                var aces = new List<(bool, string, int)>();
+                foreach (System.Security.AccessControl.FileSystemAccessRule r in
+                         sec.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+                    aces.Add((r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow,
+                              r.IdentityReference.Value, (int)r.FileSystemRights));
+                why = WindowsAclProblem(owner, aces, machine, me);
+            }
+            catch (Exception e)
+            {
+                throw new SmartWireException($"session settings: cannot check the owner and ACL of {kind} '{t}': {e.Message}", e);
+            }
+            if (why is not null)
+                throw new SmartWireException($"session settings: refused {kind} '{path}': '{t}': {why}");
+        }
     }
 
     // ---- values -------------------------------------------------------------

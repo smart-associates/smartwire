@@ -76,8 +76,31 @@ internal static class Offline
     static SessionRow Row(string name) =>
         SessionCatalog.Load(_ => null).Lookup(name, "test");
 
+    // Security review of #102: the Windows owner/ACL decision (pure function).
+    static void WindowsAcl()
+    {
+        const string SYS = "S-1-5-18", ADM = "S-1-5-32-544", USERS = "S-1-5-32-545",
+                     AUTH = "S-1-5-11", ME = "S-1-5-21-1-2-3-1001", OTHER = "S-1-5-21-1-2-3-1002";
+        const int RX = 0x1200a9, FULL = 0x1f01ff, ADDFILE = 0x2, ADDSUB = 0x4;
+        var locked = new[] { (true, SYS, FULL), (true, ADM, FULL), (true, USERS, RX) };
+        T.Check(SessionSettings.WindowsAclProblem(SYS, locked, true, ME) is null, "win: locked machine file passes");
+        T.Check(SessionSettings.WindowsAclProblem(ME, locked, true, ME) is not null, "win: machine file owned by a user is refused");
+        // the measured C:\ProgramData inheritance: Users (CI)(WD,AD,WEA,WA)
+        var progdata = new[] { (true, SYS, FULL), (true, ADM, FULL), (true, USERS, RX), (true, USERS, ADDFILE | ADDSUB | 0x10 | 0x100) };
+        T.Check((SessionSettings.WindowsAclProblem(SYS, progdata, true, ME) ?? "").Contains(USERS), "win: Users write (ProgramData default) is refused");
+        T.Check(SessionSettings.WindowsAclProblem(SYS, new[] { (true, AUTH, 0x10000) }, true, ME) is not null, "win: Authenticated Users DELETE is refused");
+        T.Check(SessionSettings.WindowsAclProblem(SYS, new[] { (true, OTHER, 0x40000) }, true, ME) is not null, "win: WRITE_DAC is refused");
+        T.Check(SessionSettings.WindowsAclProblem(SYS, new[] { (true, OTHER, 0x10000000) }, true, ME) is not null, "win: GENERIC_ALL is refused");
+        T.Check(SessionSettings.WindowsAclProblem(SYS, new[] { (false, USERS, FULL) }, true, ME) is null, "win: a Deny ACE grants nothing");
+        T.Check(SessionSettings.WindowsAclProblem(null, locked, true, ME) is not null, "win: unreadable owner is refused");
+        T.Check(SessionSettings.WindowsAclProblem(ME, locked, false, ME) is null, "win: user file owned by me passes");
+        T.Check(SessionSettings.WindowsAclProblem(OTHER, locked, false, ME) is not null, "win: user file owned by another user is refused");
+        T.Check(SessionSettings.WindowsAclProblem(ME, locked, false, null) is not null, "win: user file with unknown current user is refused");
+    }
+
     public static void Run()
     {
+        WindowsAcl();
         CatalogCopy();
         Names();
         Precedence();
