@@ -17,6 +17,8 @@ import re
 import socket
 import struct
 import sys
+import threading
+import time
 from calendar import timegm
 from collections import defaultdict, deque
 from copy import deepcopy
@@ -38,6 +40,7 @@ from warnings import warn
 import smartwire
 
 from . import handshake, numeric
+from . import session as session_settings
 
 # Copyright (c) 2007-2009, Mathieu Fenniak
 # Copyright (c) The Contributors
@@ -377,6 +380,12 @@ class NotSupportedError(DatabaseError):
     This exception is part of the `DBAPI 2.0 specification
     <http://www.python.org/dev/peps/pep-0249/>`_.
     """
+    pass
+
+
+class QueryTimeoutError(OperationalError):
+    """The query timeout (session setting query_timeout, #102) expired and
+    the driver cancelled the statement. The connection stays usable."""
     pass
 
 
@@ -899,6 +908,9 @@ class Cursor():
         self._row_count = -1
         self._cached_rows = deque()
         self.notices = deque()
+        # Seconds, per statement of this cursor (#102). None uses the
+        # connection's query_timeout; 0 means no limit.
+        self.query_timeout = None
 
     def __enter__(self):
         return self
@@ -1199,6 +1211,16 @@ TERMINATE = b'X'
 CLOSE = b'C'
 
 
+def _server_text(exc):
+    """The server error text, without the 'ERROR:' prefix and the NUL."""
+    text = str(exc.args[0] if isinstance(exc, Exception) and exc.args
+               else exc)
+    text = text.strip().rstrip("\x00").strip()
+    if text.startswith("ERROR:"):
+        text = text[len("ERROR:"):].strip()
+    return text
+
+
 def create_message(code, data=b''):
     return code + i_pack(len(data) + 4) + data
 
@@ -1342,6 +1364,8 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    _timed_out = None
+    _query_timeout_source = None
 
     # DBAPI Extension: supply exceptions as attributes on the connection
     Warning = property(lambda self: self._getError(Warning))
@@ -1386,7 +1410,31 @@ class Connection():
             securityLevel, timeout, application_name,
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
-            pgOptions=None, kerberos=False, local_data_dir=None):
+            pgOptions=None, kerberos=False, local_data_dir=None,
+            session=None):
+        # Session settings (#102, docs/session-settings.md). Resolved and
+        # checked before any network I/O: a bad name, value or file fails
+        # here, and no socket is opened.
+        try:
+            self._session_settings = session_settings.resolve(
+                host, port, database, session)
+        except session_settings.SettingError as exc:
+            raise ProgrammingError(str(exc)) from None
+        self.query_timeout = 0
+        self._query_timeout_source = None
+        for row, checked, _lit, source in self._session_settings:
+            if row["apply"] == "client" and \
+                    session_settings.normalise(row["name"]) == "query_timeout":
+                self.query_timeout = checked
+                self._query_timeout_source = source
+        # Cancel state (s.7). _cancel_lock guards _running; the cancel
+        # thread never touches self._sock.
+        self._cancel_lock = threading.Lock()
+        self._running = None
+        self._statement_seq = 0
+        self._cancel_target = (unix_sock,) if unix_sock is not None \
+            else (host, port)
+        self._cancel_timeout = timeout
         # host doubles as the SPN's host component (netezza/<host>@<REALM>)
         # for a Kerberos connection, so it must survive past socket connect
         # for the handshake to use — plain password auth never needed it
@@ -1811,6 +1859,7 @@ class Connection():
             self._flush = response.flush
             self._read = response.read
             self._write = response.write
+            self._backend_key_data = getattr(hs, "backend_key_data", None)
         else:
             why = hs.server_error
             raise ProgrammingError(
@@ -1829,6 +1878,85 @@ class Connection():
             raise ProgrammingError(self.error)
 
         self.in_transaction = False
+        self._apply_session_settings()
+
+    def _apply_session_settings(self):
+        """Run the active 'set' rows in rule_order (s.6). A failure closes
+        the connection; a failed statement is never skipped."""
+        for row, sql, checked, source in \
+                session_settings.statements(self._session_settings):
+            try:
+                self.execute(self._cursor, sql, None)
+            except Exception as exc:
+                self._close_quietly()
+                raise ProgrammingError(
+                    "session setting '%s' failed: %s (from %s)"
+                    % (row["name"], _server_text(exc), source)) from None
+            self.log.debug("session setting %s = %r applied (from %s)",
+                           row["name"], checked, source)
+
+    def _close_quietly(self):
+        for part in (self._sock, self._usock):
+            try:
+                part.close()
+            except Exception:
+                pass
+        self._sock = None
+
+        def _closed(*args):
+            raise ConnectionClosedError()
+        self._read = self._write = self._flush = _closed
+
+    def cancel(self):
+        """Cancel the statement that this connection runs now (#102, s.7).
+
+        Sends a CancelRequest (int32 16, int32 80877102, pid, key) on a new
+        socket to the same server. Safe to call from another thread: it never
+        writes to the socket of this connection. Returns True when a request
+        was sent, False when no statement of this connection runs."""
+        with self._cancel_lock:
+            if self._running is None:
+                return False
+            return self._send_cancel()
+
+    def _cancel_if_running(self, seq):
+        # The timer thread: cancel only the statement that started it.
+        with self._cancel_lock:
+            if self._running != seq:
+                return
+            self._timed_out = seq
+            self._send_cancel()
+
+    def _send_cancel(self):
+        # Caller holds _cancel_lock.
+        if self._backend_key_data is None:
+            raise InterfaceError("the server sent no BackendKeyData: this "
+                                 "connection cannot cancel a statement")
+        pid, key = self._backend_key_data
+        packet = struct.pack("!iiii", 16, 80877102, pid, key)
+        target = self._cancel_target
+        if len(target) == 1:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            addr = target[0]
+        else:
+            s = None
+            addr = target
+        try:
+            if s is None:
+                s = socket.create_connection(
+                    addr, timeout=self._cancel_timeout or 10)
+            else:
+                s.settimeout(self._cancel_timeout or 10)
+                s.connect(addr)
+            s.sendall(packet)
+        except socket.error as exc:
+            self.log.warning("cancel request to %s failed: %s", addr, exc)
+            raise InterfaceError("cancel request failed", exc)
+        finally:
+            if s is not None:
+                s.close()
+        self.log.info("cancel request sent for backend pid %s", pid)
+        return True
 
     def handle_ERROR_RESPONSE(self, data, ps):
         msg = dict(
@@ -2206,6 +2334,22 @@ class Connection():
 
         self.status = CONN_EXECUTING
 
+        timeout = getattr(cursor, "query_timeout", None)
+        if timeout is None:
+            timeout = getattr(self, "query_timeout", 0)
+        lock = getattr(self, "_cancel_lock", None)
+        timer = None
+        seq = None
+        if lock is not None:
+            with lock:
+                self._statement_seq += 1
+                seq = self._running = self._statement_seq
+                self._timed_out = None
+            if timeout:
+                timer = threading.Timer(timeout, self._cancel_if_running,
+                                        (seq,))
+                timer.daemon = True
+                timer.start()
         try:
             response = self.connNextResultSet(cursor)
         except Exception as exc:
@@ -2214,6 +2358,24 @@ class Connection():
             server = exc
         else:
             server = self.error
+        finally:
+            if lock is not None:
+                with lock:
+                    self._running = None
+                if timer is not None:
+                    timer.cancel()
+        if (seq is not None and self._timed_out == seq
+                and self.error is not None
+                and self._extab_load_error is None):
+            server_error, self.error = self.error, None
+            self._extab_refused = None
+            raise QueryTimeoutError(
+                "query timeout expired: the statement ran longer than %s s "
+                "and was cancelled (query_timeout from %s); server: %s"
+                % (timeout, self._query_timeout_source
+                   if getattr(cursor, "query_timeout", None) is None
+                   else "cursor.query_timeout",
+                   _server_text(server_error)))
         if self._extab_load_error is not None:
             # The server ends the session after a client-side load error
             # (live, NPS 7.2 and 11.2): report the file error, and close the

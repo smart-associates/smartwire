@@ -772,6 +772,8 @@ class Handshake():
         length = core.i_unpack(_read(4))[0]
         return str(_read(length), 'utf8', 'replace')
 
+    backend_key_data = None
+
     def conn_connection_complete(self, _read):
         while (1):
             response = _read(1)
@@ -798,11 +800,12 @@ class Handshake():
                                "backend: %s", notices)
 
             if response == core.BACKEND_KEY_DATA:
-                areq = core.i_unpack(_read(4))[0]
-                self.log.debug("Backend response PID: %s", areq)
-
-                areq = core.i_unpack(_read(4))[0]
-                self.log.debug("Backend response KEY: %s", areq)
+                # Kept for the CancelRequest of query_timeout and
+                # Connection.cancel() (#102, docs/session-settings.md s.7).
+                pid = core.i_unpack(_read(4))[0]
+                self.log.debug("Backend response PID: %s", pid)
+                key = core.i_unpack(_read(4))[0]
+                self.backend_key_data = (pid, key)
 
             if response == core.READY_FOR_QUERY:
                 self.log.info("Authentication Successful")
