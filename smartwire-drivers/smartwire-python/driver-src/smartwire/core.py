@@ -2441,8 +2441,12 @@ class Connection():
                     self._running_cursor = None
                 if timer is not None:
                     timer.cancel()
+        # A timeout only when the timer fired AND the server reports the
+        # cancel: during a failed cancel the flag is set, and an unrelated
+        # error must stay itself (9.9.3; found by a JDBC CI run under load).
         if (seq is not None and self._timed_out == seq
                 and self.error is not None
+                and "Query was cancelled" in str(self.error)
                 and self._extab_load_error is None):
             server_error, self.error = self.error, None
             self._extab_refused = None

@@ -28,9 +28,13 @@ class SmartWireStatement implements Statement {
     /** Tests: runs at the start of a timer task, before the run-id check. */
     static volatile Runnable timerHookForTests;
 
-    /** One daemon timer for all statements; a timed-out statement is
-     *  cancelled from this thread. */
+    /** One daemon timer for all statements. It never blocks: when a timer
+     *  fires, it hands the cancel to CANCELLER. A cancel can block in its
+     *  connect for up to 5 s, and on the timer thread that delayed the
+     *  timeouts of every other statement in the process (found under load). */
     private static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER;
+    /** Daemon threads that send the cancels; idle threads end after 30 s. */
+    private static final java.util.concurrent.ExecutorService CANCELLER;
     static {
         TIMER = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "smartwire-query-timeout");
@@ -38,6 +42,14 @@ class SmartWireStatement implements Statement {
             return t;
         });
         TIMER.setRemoveOnCancelPolicy(true);
+        java.util.concurrent.ThreadPoolExecutor c = new java.util.concurrent.ThreadPoolExecutor(
+            0, Integer.MAX_VALUE, 30, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.SynchronousQueue<>(), r -> {
+                Thread t = new Thread(r, "smartwire-query-cancel");
+                t.setDaemon(true);
+                return t;
+            });
+        CANCELLER = c;
     }
 
     SmartWireStatement(SmartWireConnection connection, WireConnection wire) {
@@ -46,6 +58,9 @@ class SmartWireStatement implements Statement {
         // A unit test builds statements with no connection (literal checks only).
         this.queryTimeout = connection == null ? 0 : connection.defaultQueryTimeout();
     }
+
+    /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
+    static final String QUERY_CANCELLED = "Query was cancelled";
 
     /** Run one statement with the timeout and cancel guard of section 7. */
     private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
@@ -56,7 +71,7 @@ class SmartWireStatement implements Statement {
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
             if (timeout > 0) {
-                timer = TIMER.schedule(() -> {
+                timer = TIMER.schedule(() -> CANCELLER.execute(() -> {
                     Runnable hook = timerHookForTests;
                     if (hook != null) hook.run();
                     try {
@@ -69,11 +84,15 @@ class SmartWireStatement implements Statement {
                             + " s expired but the cancel failed, the statement runs on: " + e.getMessage()
                             + (e.getCause() != null ? " (cause: " + e.getCause() + ")" : ""));
                     }
-                }, timeout, java.util.concurrent.TimeUnit.SECONDS);
+                }), timeout, java.util.concurrent.TimeUnit.SECONDS);
             }
             return wire.query(sql);
         } catch (IOException e) {
-            if (fired.get())
+            // A timeout only when the timer fired AND the server reports the
+            // cancel: while a failed cancel is still in progress, the flag is
+            // set, and an unrelated error of the statement must stay itself
+            // (9.9.3; found by a CI run under load).
+            if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
                 throw new SQLTimeoutException("the query timeout of " + timeout
                     + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
             throw new SQLException(failPrefix + e.getMessage(), e);

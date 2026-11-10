@@ -121,7 +121,11 @@ public sealed class SmartWireCommand : DbCommand
             {
                 return wire.Query(sql);
             }
-            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1)
+            // A timeout only when the timer fired AND the server reports the
+            // cancel: during a failed cancel the flag is set, and an unrelated
+            // error must stay itself (9.9.3; found by a JDBC CI run under load).
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
+                                               && e.Message.Contains("Query was cancelled", StringComparison.Ordinal))
             {
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";

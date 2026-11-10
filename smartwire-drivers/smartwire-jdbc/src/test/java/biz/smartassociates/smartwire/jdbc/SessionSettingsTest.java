@@ -584,7 +584,8 @@ public class SessionSettingsTest {
                     String sql = q.toString(StandardCharsets.UTF_8);
                     queries.add(sql);
                     if (sql.equals("FAILLATER")) {
-                        Thread.sleep(1500);
+                        // 4 s: well after the 1 s timer, also on a loaded CI runner.
+                        Thread.sleep(4000);
                         msg(out, 'E', "ERROR:  something else went wrong");
                     } else if (sql.equals("DELAY")) {
                         Thread.sleep(1300);
@@ -907,9 +908,66 @@ public class SessionSettingsTest {
                 check(e.getMessage().contains("something else went wrong"), "the later error is reported as itself: " + e.getMessage());
             } finally {
                 SmartWireConnection.beforeCancelSendForTests = null;
-                log.removeHandler(h);
             }
+            // The timer thread logs after its failed connect; under load that
+            // can be after the statement ended, so wait for it (up to 10 s).
+            long until = System.nanoTime() + 10_000_000_000L;
+            while (warn.stream().noneMatch(w -> w.contains("cancel failed")) && System.nanoTime() < until) Thread.sleep(20);
+            log.removeHandler(h);
             check(warn.stream().anyMatch(w -> w.contains("cancel failed") && w.contains("cause")), "WARNING with the cause: " + warn);
+        }
+        // One slow cancel must not delay other timeouts (found under load):
+        // the timer thread hands each cancel to its own daemon thread.
+        try (FakeServer fa = new FakeServer(); FakeServer fb = new FakeServer();
+             SmartWireConnection ca = connect(fa, Collections.emptyMap(), null);
+             SmartWireConnection cb = connect(fb, Collections.emptyMap(), null);
+             Statement sa = ca.createStatement(); Statement sb = cb.createStatement()) {
+            java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
+            SmartWireStatement.timerHookForTests = () -> {
+                if (first.getAndSet(false)) { try { Thread.sleep(3000); } catch (InterruptedException e) { /* end */ } }
+            };
+            Thread ta = new Thread(() -> {
+                try { sa.setQueryTimeout(1); sa.execute("SLOW2"); } catch (SQLException e) { /* either way */ }
+            });
+            ta.start();
+            Thread.sleep(200);   // A's timer fires first and holds its cancel for 3 s
+            long t0 = System.nanoTime();
+            try {
+                sb.setQueryTimeout(1);
+                sb.execute("SLOW2");
+                check(false, "a blocked cancel of another statement delayed this timeout: SLOW2 ran to its end");
+            } catch (SQLTimeoutException e) {
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                check(ms < 1900, "another statement's timeout fires on time while one cancel blocks (" + ms + " ms)");
+            } catch (SQLException e) {
+                check(false, "unexpected error while one cancel blocks: " + e);
+            } finally {
+                ta.join(6000);
+                SmartWireStatement.timerHookForTests = null;
+            }
+        }
+        // CI race: the timer has fired (flag set) and its cancel is still in
+        // progress when an unrelated server error ends the statement. The
+        // error must stay itself: a timeout needs the flag AND the server's
+        // "Query was cancelled". The hook holds the send for 1 s, so the
+        // error (at 4 s) always arrives while the cancel is in progress (1 s + 3 s hold).
+        try (FakeServer f = new FakeServer(); SmartWireConnection cn = connect(f, Collections.emptyMap(), null);
+             Statement s = cn.createStatement()) {
+            SmartWireConnection.beforeCancelSendForTests = () -> {
+                try { Thread.sleep(3000); f.srv.close(); } catch (Exception e) { /* closed */ }
+            };
+            try {
+                s.setQueryTimeout(1);
+                s.execute("FAILLATER");
+                check(false, "FAILLATER returned");
+            } catch (SQLTimeoutException e) {
+                check(false, "an error during an in-progress cancel was reported as a timeout: " + e);
+            } catch (SQLException e) {
+                check(e.getMessage().contains("something else went wrong"), "an error during an in-progress cancel stays itself: " + e.getMessage());
+            } finally {
+                Thread.sleep(1500);   // let the timer thread finish before the hook is removed
+                SmartWireConnection.beforeCancelSendForTests = null;
+            }
         }
     }
 
