@@ -22,10 +22,16 @@ namespace SmartAssociates.SmartWire;
 /// For unattended/service-account use, supply an explicit principal via
 /// <c>KerberosUsername</c>/<c>KerberosPassword</c> (optionally
 /// <c>KerberosDomain</c> = the realm, if not implied by the username).
-/// Set <c>Kerberos=true</c> to require Kerberos when you use the ambient
-/// ticket cache: the connection then fails if the server answers AUTH_OK
-/// without a completed, mutually authenticated Kerberos exchange (#42).
-/// With <c>KerberosUsername</c> set, this check is already on.
+/// Set <c>Kerberos=true</c> to require Kerberos: the connection then fails
+/// if the server answers AUTH_OK without a completed, mutually authenticated
+/// Kerberos exchange, and also if the server sends no AP-REP (#42, #96).
+/// Only <c>Kerberos=true</c> refuses an AUTH_OK without an AP-REP. NPS 7.2
+/// and 11.2 never send an AP-REP to .NET, so <c>Kerberos=true</c> makes those
+/// connections fail. <c>KerberosUsername</c> alone does not refuse an AUTH_OK
+/// without an AP-REP: the driver writes a warning to stderr and continues, and
+/// the server identity is then not verified. <c>KerberosUsername</c> alone
+/// does refuse a password auth code and a bare AUTH_OK with no Kerberos
+/// exchange at all.
 /// The SPN (<c>netezza/&lt;host&gt;@&lt;REALM&gt;</c>) is always derived from
 /// <c>Host</c> — never a separate connection-string property.
 ///

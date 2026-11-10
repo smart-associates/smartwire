@@ -128,6 +128,22 @@ public class ServerLengthBoundsTest {
         WireConnection.Result rs = okD.query("SELECT 1");
         check(rs.rows.size() == 1 && "7".equals(rs.rows.get(0)[0]), "control: 'D' row with one value decodes");
 
+        // #95: the NUL-terminated load and log file names are capped at
+        // MAX_EXT_NAME. A peer that streams 70000 non-NUL bytes is refused
+        // (IOException, socket closed) instead of growing the heap.
+        byte[] longName = new byte[70000];
+        java.util.Arrays.fill(longName, (byte) 'A');
+        WireConnection ln = wc(cat(new byte[4], longName));
+        String lm = fails(() -> invoke(ln, "extLoadFile"));
+        check(lm != null && lm.contains("load file name longer than 65536"), "#95 load name cap must fire, got " + lm);
+        check(ln.sock.isClosed(), "#95 load name refusal must close the socket");
+        WireConnection lg = wc(cat(i32(2), new byte[]{'/', 0}, longName));
+        lm = fails(() -> invoke(lg, "extReceiveLogFile"));
+        check(lm != null && lm.contains("log file name longer than 65536"), "#95 log name cap must fire, got " + lm);
+        StringBuilder okName = new StringBuilder();
+        wc(cat(str("short.dat"))).readExtName(okName, "x");
+        check(okName.toString().equals("short.dat"), "control: a short name reads, got " + okName);
+
         System.out.println("[OK] ServerLengthBoundsTest: " + checks + " checks passed");
     }
 
@@ -143,6 +159,13 @@ public class ServerLengthBoundsTest {
         try { return (String[]) m.invoke(w, 1); }
         catch (InvocationTargetException e) { throw (Exception) e.getCause(); }
     }
+
+    private static void invoke(WireConnection w, String name) throws Exception {
+        Method m = WireConnection.class.getDeclaredMethod(name); m.setAccessible(true);
+        try { m.invoke(w); } catch (InvocationTargetException e) { throw (Exception) e.getCause(); }
+    }
+    private static byte[] i32(int n) { return ByteBuffer.allocate(4).putInt(n).array(); }
+    private static byte[] str(String x) { return WireConnection.str(x); }
 
     private static byte[] frame(char type, byte[] body) {
         return ByteBuffer.allocate(9 + body.length).put((byte) type).putInt(0).putInt(body.length).put(body).array();

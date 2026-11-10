@@ -153,4 +153,50 @@ local({
     stopifnot(inherits(try(.sw_render_params(bad, list(1)), silent = TRUE), "try-error"))
   cat("ok placeholder scanner #80\n")
 })
+# Regression test (#93): NaN and infinity are refused, not rendered as the
+# identifiers NaN / Inf. NA (not NaN) is still NULL.
+local({
+  for (v in list(NaN, Inf, -Inf)) {
+    e <- tryCatch(.sw_literal(v), error = function(e) e)
+    stopifnot(inherits(e, "error"), grepl("NaN and infinity", conditionMessage(e), fixed = TRUE))
+  }
+  stopifnot(.sw_literal(NA_real_) == "NULL", .sw_literal(NA) == "NULL", .sw_literal(12.5) == " 12.5")
+  cat("ok non-finite literals refused #93\n")
+})
+# Regression test (#95): the NUL-terminated load and log names and the log
+# directory length are capped at 65536. A peer that never sends the NUL is
+# refused and the connection closed; a 1 MiB stream must take linear time.
+local({
+  mk <- function(bytes) {
+    srv <- NULL
+    for (port in sample(20000:60000, 50)) {
+      srv <- tryCatch(serverSocket(port), error = function(e) NULL)
+      if (!is.null(srv)) break
+    }
+    cs <- socketConnection("127.0.0.1", port, open = "r+b", blocking = TRUE, timeout = 10)
+    ss <- socketAccept(srv, blocking = TRUE, open = "r+b", timeout = 10)
+    con <- new.env(parent = emptyenv())
+    con$s <- cs; con$closed <- FALSE; con$local_data_dir <- NULL; con$ext_refused <- NULL
+    writeBin(bytes, ss); flush(ss)
+    list(con = con, ss = ss, srv = srv)
+  }
+  long <- rep(as.raw(0x41), 70000L)
+  for (case in list(list(".ext_load_file", c(raw(4), long), "load file name longer than 65536"),
+                    list(".ext_receive_log", c(.pack_i32(2L), charToRaw("/"), as.raw(0), long),
+                         "log file name longer than 65536"),
+                    list(".ext_receive_log", c(.pack_i32(70000L)), "log directory length 70000 out of range"),
+                    list(".ext_receive_log", c(as.raw(c(0xff, 0xff, 0xff, 0xff))), "log directory length"))) {
+    s <- mk(case[[2]])
+    t0 <- Sys.time()
+    e <- tryCatch(get(case[[1]])(s$con), error = function(e) e)
+    el <- as.numeric(Sys.time() - t0, units = "secs")
+    try(close(s$ss), silent = TRUE); try(close(s$srv), silent = TRUE)
+    stopifnot(inherits(e, "error"), grepl(case[[3]], conditionMessage(e), fixed = TRUE),
+              isTRUE(s$con$closed), el < 10)
+  }
+  s <- mk(c(charToRaw("short.dat"), as.raw(0)))
+  stopifnot(rawToChar(.sw_read_cstr(s$con, "x")) == "short.dat")
+  close(s$ss); close(s$srv); close(s$con$s)
+  cat("ok external-table names capped #95\n")
+})
 cat("[OK] unit tests\n")

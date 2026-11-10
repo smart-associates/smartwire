@@ -56,6 +56,8 @@ jobs:
           python test/exttab_symlink_test.py
           python test/ssl_strip_verify_test.py
           python test/security_71_72_test.py
+          python test/kerberos_load_99_test.py
+          python test/exttab_parent_swap_98_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -68,6 +70,8 @@ jobs:
           python test/handshake_security_test.py
           python test/auth_digest_log_test.py
           python test/security_72_74_test.py
+          python test/kerberos_load_99_test.py
+          python test/exttab_parent_swap_98_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -85,6 +89,7 @@ jobs:
           python test/ae_test.py
           python test/parameter_injection_60_test.py
           python test/parameter_injection_70_test.py
+          python test/tapply_quoting_94_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -244,14 +249,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml python3-rpm
-      # #82: CI runs without --strict because the untracked native build
-      # outputs (C, Rust, .NET libraries) do not exist on the runner; that is
-      # the only check allowed to end UNVERIFIED. Every other check is a hard
-      # failure here: .pkg files are read in pure Python (never SKIPPED), MSI
-      # Binary streams must equal the pinned WiX 5.0.2 hashes, and a check
-      # that cannot run fails. Build hosts run with --strict.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q rpm rpm2cpio cpio msitools python3-yaml python3-rpm python3-pytest
+      # #92: the untracked build outputs (C, Rust, Windows cross-builds, .NET)
+      # do not exist on the runner, so every one of them is compared with its
+      # pin in packaging/native-outputs.json ("linux" for rpm, deb and msi,
+      # "darwin" for pkg, "portable" for the .NET assembly). A missing or
+      # wrong pin is a failure in every mode, so this gate fails closed
+      # without --strict; nothing may end UNVERIFIED. The build host writes
+      # the pins with packaging/update_native_pins.py at every rebuild.
+      # .pkg files are read in pure Python (never SKIPPED), MSI Binary
+      # streams must equal the pinned WiX 5.0.2 hashes, and a check that
+      # cannot run fails. Build hosts run with --strict.
       - run: python3 packaging/verify_installers.py
+      - name: pin gate regression tests (#92), never skipped here
+        env: {SMARTWIRE_REQUIRE_INSTALLER_TOOLS: "1"}
+        run: python3 -m pytest -q packaging/tests/test_native_pins_92.py
 
   dotnet:
     name: .NET driver (offline error-frame suite)
@@ -277,11 +289,14 @@ jobs:
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
+      - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
+      - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
       - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: perl smartwire-perl/test/security_59_63_test.pl
+      - run: perl smartwire-perl/test/exttab_parent_swap_98_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev

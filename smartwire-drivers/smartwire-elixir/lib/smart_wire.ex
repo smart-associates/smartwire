@@ -948,8 +948,15 @@ defmodule SmartWire do
     end
   end
 
+  # (#95) cap for the NUL-terminated load and log names and the log dir length
+  @max_ext_name 65_536
+
   defp ext_receive_log_file(conn) do
     <<dir_len::signed-32>> = read_n(conn, 4)
+    # (#95) a server-chosen length: 0..65536 before any read
+    if dir_len < 0 or dir_len > @max_ext_name,
+      do: raise(Error,
+            message: "malformed server message: log directory length #{dir_len} out of range 0..#{@max_ext_name}")
     dir = read_n(conn, dir_len) |> :binary.split(<<0>>) |> hd() |> String.trim()
     name = read_cstr(conn)
     <<log_type::signed-32>> = read_n(conn, 4)
@@ -1178,10 +1185,21 @@ defmodule SmartWire do
     end
   end
 
-  defp read_cstr(conn) do
+  # (#95) A NUL-terminated server-chosen name. Tail-recursive with a cap: a
+  # peer that never sends the NUL cannot grow the stack or the binary.
+  defp read_cstr(conn), do: read_cstr(conn, [], 0)
+
+  defp read_cstr(conn, acc, n) do
     case read_byte(conn) do
-      0 -> ""
-      b -> <<b>> <> read_cstr(conn)
+      0 ->
+        acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+      _ when n >= @max_ext_name ->
+        raise Error,
+          message: "malformed server message: external-table name longer than #{@max_ext_name} bytes"
+
+      b ->
+        read_cstr(conn, [b | acc], n + 1)
     end
   end
 

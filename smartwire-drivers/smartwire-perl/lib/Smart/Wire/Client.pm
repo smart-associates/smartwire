@@ -24,7 +24,7 @@ use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
 
-our $VERSION = '0.2.4';
+our $VERSION = '0.2.5';
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -606,14 +606,32 @@ sub _checked_ext_path {
 #   2. check the OPENED handle, not the name: a FIFO is allowed, a regular file
 #      must have link count 1 (a hard link to an outside file has 2 or more),
 #      anything else is refused;
-#   3. for a load ($check_root), realpath of the opened name must still be inside
-#      the root (a rename between the check and the open).
+#   3. the kernel path of the opened handle must be inside the root, for a
+#      write and a load (#98: a parent directory swapped after the check).
 # A plain open failure returns ($fh undef, "cannot open ...: $!") with $! kept
 # in the reason, so the callers keep their existing error text.
 # The no-follow open flag, or 0 where the platform has none. Its own sub so a
 # test can force the fallback.
 sub _ext_nofollow_flag {
     return do { local $@; eval { Fcntl::O_NOFOLLOW() } } // 0;
+}
+
+# (#98) The path of an OPEN handle from the kernel: Linux /proc/self/fd/N, macOS
+# fcntl F_GETPATH. undef when the platform has neither. Its own sub so a test
+# can force the fallback.
+sub _ext_fd_real_path {
+    my ($self, $fh) = @_;
+    my $fd = fileno($fh);
+    return undef unless defined $fd;
+    my $link = readlink("/proc/self/fd/$fd");
+    return $link if defined $link;
+    if ($^O eq 'darwin') {
+        my $buf = "\0" x 1024;
+        return undef unless fcntl($fh, 50, $buf);   # F_GETPATH
+        $buf =~ s/\0.*//s;
+        return length $buf ? $buf : undef;
+    }
+    return undef;
 }
 
 sub _open_ext_file {
@@ -661,15 +679,20 @@ sub _open_ext_file {
                      . "regular file with link count 1 (link count $n); "
                      . "local_data_dir forbids it");
     }
-    if ($check_root) {
+    # (#98) The kernel path of the OPENED handle must be inside the root, for a
+    # write as well as a load: a parent directory swapped for a symlink after
+    # _checked_ext_path shows here. Where the platform gives no handle path,
+    # the name is resolved again (racy).
+    {
         require Cwd;
         my $root = Cwd::realpath($cfg);
-        my $real = Cwd::realpath($path);
+        my $real = $self->_ext_fd_real_path($fh);
+        $real = Cwd::realpath($path) unless defined $real;
         (my $rtrim = defined $root ? $root : '') =~ s{/+$}{};
         # A root of "/" trims to "": then every absolute real path is inside.
         unless (defined $real && defined $root && index($real, "$rtrim/") == 0) {
             close $fh;
-            return (undef, "external-table path refused: '$path' resolves to '"
+            return (undef, "external-table path refused: '$path': the opened file is '"
                          . ($real // '?') . "', outside the configured "
                          . "local_data_dir '$rtrim'");
         }

@@ -52,7 +52,7 @@ class NZFunTApply(object):
         if self.code_str and self.fun_name is None:
             raise Exception("fun_name is required")
         # we need a comma separated string of column values
-        columns_string = ",".join(self.columns)
+        columns_string = result_builder.compress_columns_string(self.columns)
 
 
         # get the default ae class coupled with client ml code

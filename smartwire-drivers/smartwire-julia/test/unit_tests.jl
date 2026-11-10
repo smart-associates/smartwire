@@ -124,6 +124,35 @@ let
     println("ok numeric_literals_have_a_leading_space")
 end
 
+# ---- Regression test (#93): non-finite and non-literal Reals are refused ---
+let
+    for v in (NaN, Inf, -Inf, NaN32, Inf32, -Inf16, big(Inf), pi, 1//3)
+        threw = try
+            SmartWire.literal(v); false
+        catch e
+            e isa SmartWire.SmartWireError
+        end
+        @assert threw "literal($v) must be refused"
+    end
+    @assert SmartWire.literal(12.5) == " 12.5"
+    @assert SmartWire.literal(1.5f0) == " 1.5"
+    @assert SmartWire.literal(big(7)) == " 7"
+    @assert SmartWire.literal(true) == "true"
+    println("ok literal_refuses_non_finite_93")
+end
+
+# ---- Regression test (#99): macOS loads GSSAPI only by absolute path ------
+let
+    mac = SmartWire.Kerberos.gss_candidates(true)
+    @assert !isempty(mac)
+    for n in mac
+        @assert startswith(n, "/") "bare GSSAPI name on macOS: $n"
+    end
+    @assert "/System/Library/Frameworks/GSS.framework/GSS" in mac
+    @assert "libgssapi_krb5.so.2" in SmartWire.Kerberos.gss_candidates(false)
+    println("ok gss_candidates_99")
+end
+
 # ---- Regression test: a load from a missing client file (issue #29) ------
 # The server sends 'l'; the client answers the version exchange. A file that
 # cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2) + message

@@ -2,6 +2,7 @@
 # for the list of changes. Original work Copyright (c) 2020 IBM; licensed
 # under the Apache License 2.0 (see LICENSE).
 
+import errno
 import os
 import stat
 import datetime
@@ -15,6 +16,7 @@ import platform
 import re
 import socket
 import struct
+import sys
 from calendar import timegm
 from collections import defaultdict, deque
 from copy import deepcopy
@@ -2809,14 +2811,75 @@ class Connection():
         return resolved == root or resolved.startswith(
             root.rstrip(os.sep) + os.sep)
 
+    @staticmethod
+    def _fd_real_path(fd):
+        # The path of an OPEN descriptor, from the kernel (#98): Linux
+        # /proc/self/fd/N, macOS fcntl F_GETPATH. None when the platform has
+        # neither. The answer reflects the directory tree at open time, so a
+        # parent directory swapped before the open shows here.
+        try:
+            return os.readlink("/proc/self/fd/%d" % fd)
+        except OSError:
+            pass
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        getpath = getattr(fcntl, "F_GETPATH", 50 if sys.platform == "darwin" else None)
+        if getpath is None:
+            return None
+        try:
+            raw = fcntl.fcntl(fd, getpath, bytes(1024))
+        except OSError:
+            return None
+        return os.fsdecode(raw.split(b"\0", 1)[0])
+
+    def _walk_open(self, root, target, flags):
+        # Open target relative to a descriptor of the root, one component at
+        # a time (#98): each directory with O_DIRECTORY|O_NOFOLLOW, the leaf
+        # with O_NOFOLLOW. A symlink anywhere below the root, also one that a
+        # co-user puts in place after the path check, fails the open.
+        # Returns (fd, None) or (None, reason).
+        rel = os.path.relpath(target, root)
+        parts = rel.split(os.sep)
+        if rel in (".", "") or parts[0] == ".." or any(
+                p in ("", ".", "..") for p in parts):
+            return None, "it is not below local_data_dir"
+        dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | \
+            os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        cur = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                      getattr(os, "O_CLOEXEC", 0))
+        try:
+            for part in parts[:-1]:
+                try:
+                    nxt = os.open(part, dflags, dir_fd=cur)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        return None, ("the directory component %r is a "
+                                      "symlink or not a directory" % part)
+                    raise
+                os.close(cur)
+                cur = nxt
+            try:
+                return os.open(parts[-1], flags, 0o666, dir_fd=cur), None
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    return None, ("it is a symlink; local_data_dir refuses a "
+                                  "symlink at the final component")
+                raise
+        finally:
+            os.close(cur)
+
     def _open_contained(self, target, write, mode):
-        # Open an external-table file with local_data_dir set (#37, #51).
-        # The final component is opened with O_NOFOLLOW, then the OPENED
-        # descriptor is checked: a FIFO passes; a regular file must have one
-        # link, so a hard link inside the root to a file outside it is
-        # refused. The open never truncates: a refused hard link must not
-        # empty the outside file; a write truncates only after the check.
-        # Without O_NOFOLLOW (Windows), the name is lstat'ed first and the
+        # Open an external-table file with local_data_dir set (#37, #51, #98).
+        # Where os.open takes dir_fd, every component below the canonical
+        # root is opened relative to its parent descriptor without following
+        # a link (#98). The opened descriptor is then checked: its kernel
+        # path must be inside the root (#98); a FIFO passes; a regular file
+        # must have one link, so a hard link inside the root to a file
+        # outside it is refused. The open never truncates: a refused file
+        # must not be emptied; a write truncates only after the checks.
+        # Without dir_fd (Windows), the name is lstat'ed first and the
         # opened descriptor must match it by device and inode.
         # Returns a file object, or None after recording the refusal.
         nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -2825,27 +2888,41 @@ class Connection():
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
+        root = os.path.realpath(self._local_data_dir)
         before = None
-        try:
-            if not nofollow:
+        walk = nofollow and os.open in os.supports_dir_fd
+        if walk:
+            fd, why = self._walk_open(root, target, flags)
+            if fd is None:
+                self._ext_refuse(
+                    "external-table path refused: the server asked for %r: "
+                    "%s (#98 containment check)" % (target, why))
+                return None
+        else:
+            try:
                 try:
                     before = os.lstat(target)
                 except FileNotFoundError:
                     before = None
                 if before is not None and stat.S_ISLNK(before.st_mode):
                     raise IsADirectoryError("link")  # handled below as a refusal
-            fd = os.open(target, flags, 0o666)
-        except OSError:
-            if os.path.islink(target):
-                self._ext_refuse(
-                    "external-table path refused: the server asked for %r, "
-                    "which is a symlink; local_data_dir refuses a symlink at "
-                    "the final component (#51 containment check)" % (target,))
-                return None
-            raise
+                fd = os.open(target, flags, 0o666)
+            except OSError:
+                if os.path.islink(target):
+                    self._ext_refuse(
+                        "external-table path refused: the server asked for %r, "
+                        "which is a symlink; local_data_dir refuses a symlink at "
+                        "the final component (#51 containment check)" % (target,))
+                    return None
+                raise
         st = os.fstat(fd)
         why = None
-        if before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+        real = self._fd_real_path(fd)
+        if real is None and not walk:
+            real = os.path.realpath(target)
+        if real is not None and not self._inside_root(real):
+            why = "the opened file is %r, outside local_data_dir" % (real,)
+        elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
             why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
@@ -2858,7 +2935,7 @@ class Connection():
             os.close(fd)
             self._ext_refuse(
                 "external-table path refused: the server asked for %r: %s "
-                "(#51 containment check)" % (target, why))
+                "(#51/#98 containment check)" % (target, why))
             return None
         if write and stat.S_ISREG(st.st_mode) and "a" not in mode:
             os.ftruncate(fd, 0)
@@ -2962,13 +3039,17 @@ class Connection():
                 "outside 1..%d" % (blockSize, _MAX_EXT_BLOCK))
             load_from = None
         preopened = None
+        open_error = None
         if load_from is not None and self._local_data_dir:
-            # (#51) Open the final component without following a link and
-            # check the opened descriptor (one link, regular file or FIFO).
+            # (#51, #98) Open each component without following a link and
+            # check the opened descriptor (inside the root, one link,
+            # regular file or FIFO).
             try:
                 preopened = self._open_contained(load_from, False, "rb")
-            except OSError:
-                preopened = None   # an ordinary open error: the #29 path below
+            except OSError as e:
+                # An ordinary open error goes to the #29 path below. There
+                # is no second open by path: it would skip the checks (#98).
+                open_error = e
             else:
                 if preopened is None:
                     load_from = None
@@ -2991,6 +3072,8 @@ class Connection():
 
         filehandle = None
         try:
+            if open_error is not None:
+                raise open_error
             filehandle = preopened if preopened is not None else open(filename, 'rb')
             self.log.info("Successfully opened External"
                           " file to read:%s", filename)

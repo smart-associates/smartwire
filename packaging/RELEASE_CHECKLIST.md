@@ -38,6 +38,23 @@ ownership boundary as `build.py`/`publish.py`.
 
 ## 3. Payload hash verification (MANDATORY — this is the GH #11 gate)
 
+- [ ] Regenerate the build-output pins at EVERY installer rebuild (#92).
+      CI has no untracked build output, so it compares each one with its
+      pin in `packaging/native-outputs.json`. A missing or old pin fails CI.
+      1. On the Linux build host, after build.py, run
+         `python3 packaging/update_native_pins.py`. It writes the `linux`
+         section (rpm, deb and the Linux-built msi payloads, which include
+         `smartwire_rs.dll` and `smartwire-sso-helper.exe`) and the
+         `portable` section (the .NET assembly).
+      2. On the Mac build host, after build.py, run
+         `python3 packaging/update_native_pins.py` with the Linux result
+         in place. It writes the `darwin` section.
+      3. Update the `_note` in the JSON with the build number and the hosts
+         (`--note "..."`).
+      4. Commit `native-outputs.json` together with the installers.
+      5. Run `python3 packaging/verify_installers.py` on a host without
+         build outputs (or let CI run it). It must report 0 failures.
+
 - [ ] `verify_artifact.py` is strict by default (#69): a check that the local
       tools cannot run fails. Do not pass `--allow-unverified` for a release.
       On the repository, run `python3 packaging/verify_installers.py --strict`

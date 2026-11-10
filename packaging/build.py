@@ -171,6 +171,15 @@ def _build_rpm(driver, fmt, control, out_dir):
     return final
 
 
+def deb_setup_dir(name):
+    """The setup-script directory of one .deb. dpkg refuses two packages that
+    ship the same path, so every deb has its own directory: the base
+    smartwire package keeps /usr/local/share/smartwire/setup, and
+    smartwire-jdbc, -dotnet, -php and -rust use /usr/local/share/<package>/setup.
+    rpm and pkg accept identical shared files and keep the shared path."""
+    return "/usr/local/share/%s/setup" % name
+
+
 def deb_extra_files(name):
     """Files every .deb stages beyond the manifest payloads, as (dest, src, mode).
 
@@ -183,10 +192,11 @@ def deb_extra_files(name):
     /usr/share/doc/<pkg>/copyright; NOTICE carries the third-party
     attributions.
     """
-    files = [(_KERBEROS_INSTALLED_PATH, _KERBEROS_SCRIPT_SRC, 0o755),
-             (_MERGE_INSTALLED_PATH, _MERGE_SCRIPT_SRC, 0o644)]
+    d = deb_setup_dir(name)
+    files = [(d + "/setup-kerberos.sh", _KERBEROS_SCRIPT_SRC, 0o755),
+             (d + "/merge-krb5.py", _MERGE_SCRIPT_SRC, 0o644)]
     if name == "smartwire-jdbc":
-        files.append((_DBEAVER_INSTALLED_PATH, _DBEAVER_SCRIPT_SRC, 0o755))
+        files.append((d + "/setup-dbeaver.sh", _DBEAVER_SCRIPT_SRC, 0o755))
     files += [("/usr/share/doc/%s/copyright" % name, "LICENSE", 0o644),
               ("/usr/share/doc/%s/NOTICE" % name, "NOTICE", 0o644)]
     return files
@@ -198,7 +208,7 @@ DEB_SCRIPT_MODE = 0o755
 
 def deb_control_scripts(name):
     """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69)."""
-    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc")}
+    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name))}
 
 
 def _build_deb(driver, fmt, control, out_dir):
@@ -458,7 +468,7 @@ def _preinstall_script(driver):
     return "#!/bin/sh\nset -e\n\n" + "\n\n".join(checks) + "\n\nexit 0\n"
 
 
-def _deb_postinst_script(ship_dbeaver_registration):
+def _deb_postinst_script(ship_dbeaver_registration, setup_dir):
     """dpkg postinst: same Kerberos-always, DBeaver-print-only shape as the
     rpm %post block (see the rpm.spec.j2 comment for the full reasoning on
     why DBeaver registration is a printed command here, not an attempted
@@ -470,7 +480,7 @@ def _deb_postinst_script(ship_dbeaver_registration):
         "#!/bin/sh",
         "set -e",
         "",
-        '"%s" --configure || true' % _KERBEROS_INSTALLED_PATH,
+        '"%s/setup-kerberos.sh" --configure || true' % setup_dir,
     ]
     if ship_dbeaver_registration:
         lines += [
@@ -484,7 +494,7 @@ def _deb_postinst_script(ship_dbeaver_registration):
             '  echo "note: guessed from a root package-install context. Run this once, as"',
             '  echo "note: the account that will actually use DBeaver:"',
             "fi",
-            'echo "note:   %s --install-dbeaver"' % _DBEAVER_INSTALLED_PATH,
+            'echo "note:   %s/setup-dbeaver.sh --install-dbeaver"' % setup_dir,
         ]
     lines += ["", "exit 0", ""]
     return "\n".join(lines)

@@ -54,6 +54,24 @@ internal static class Kerberos42
         catch (SmartWireException e) { return e.Message; }
     }
 
+    private static (string, string) GssExplicit(bool requireKrb)
+    {
+        var wp = new WireProtocol { RequireKerberos = requireKrb };
+        typeof(WireProtocol).GetField("_krb5Opts", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(wp, new KerberosAuth.Options { Username = "user@REALM", Password = "x" });
+        wp.UseStream(new ScriptStream(ROk));
+        var oldErr = Console.Error;
+        var sw = new StringWriter();
+        Console.SetError(sw);
+        try
+        {
+            wp.RunGssExchange(new FakeCtx { Authenticated = false, Mutual = true });
+            return ("OK", sw.ToString());
+        }
+        catch (SmartWireException e) { return (e.Message, sw.ToString()); }
+        finally { Console.SetError(oldErr); }
+    }
+
     private static string Connect(FakeNps f, string? krbUser, bool requireKrb = false)
     {
         var wp = new WireProtocol { RequireKerberos = requireKrb };
@@ -73,6 +91,14 @@ internal static class Kerberos42
         T.Check(Gss(false, true, ROk) == "OK", "AUTH_OK without AP-REP, default: warn and continue");
         string m = Gss(false, true, ROk, requireKrb: true);
         T.Check(m.Contains("without an AP-REP"), $"AUTH_OK without AP-REP, Kerberos=true: refused, got: {m}");
+        // #96: KerberosUsername alone (no Kerberos=true) and no AP-REP:
+        // accepted with a stderr warning (NPS 7.2/11.2 never send one to
+        // .NET). Kerberos=true with the same username: refused.
+        var (r96, err96) = GssExplicit(requireKrb: false);
+        T.Check(r96 == "OK", $"#96 KerberosUsername set, no AP-REP: accepted, got: {r96}");
+        T.Check(err96.Contains("WARNING") && err96.Contains("without an AP-REP"), $"#96 KerberosUsername set, no AP-REP: warning on stderr, got: {err96}");
+        (r96, _) = GssExplicit(requireKrb: true);
+        T.Check(r96.Contains("without an AP-REP"), $"#96 KerberosUsername + Kerberos=true, no AP-REP: refused, got: {r96}");
         // The server sent its AP-REP: it must verify and be mutual.
         T.Check(Gss(true, true, WithRound) == "OK", "continue round then AUTH_OK accepted");
         m = Gss(false, true, WithRound);

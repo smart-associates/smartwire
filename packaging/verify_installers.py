@@ -13,17 +13,20 @@
    committed file byte for byte. check_jdbc_jar.py binds the jar to src/, so
    this gives source -> committed file -> shipped installer.
 3. A payload whose source is a build output that is not in git (the C and
-   Rust libraries, the .NET assembly) cannot be compared with source here.
-   Every installer that ships the same source file must ship the same bytes,
-   so one substituted copy is a failure. When the build output exists on
-   this machine (a build host), the installer copy must equal it. Otherwise
-   the payload is reported UNVERIFIED, never OK; with --strict every
-   UNVERIFIED payload is a failure (use --strict on the build hosts and in
-   the release checklist).
-   #82: this build-output case is the ONLY check that may end UNVERIFIED
-   without --strict. Any other check that cannot run (an unreadable rpm tag,
-   an unreadable package) is a failure in every mode, so CI, which cannot
-   have the untracked build outputs, still fails on it.
+   Rust libraries, the Windows cross-builds, the .NET assembly) cannot be
+   compared with source here. Every installer that ships the same source
+   file must ship the same bytes, so one substituted copy is a failure.
+   When the build output exists on this machine and this machine builds
+   that format (a build host), the installer copy must equal it. Otherwise
+   (#92) the installer copy must equal the pin in native-outputs.json: the
+   section of the build platform ("linux" for rpm, deb and msi, "darwin"
+   for pkg), or the "portable" section for an output that is the same on
+   every platform (the .NET assembly). A missing pin and a wrong pin are
+   failures in every mode, so CI fails closed without --strict.
+   update_native_pins.py writes the pins on the build host at each rebuild.
+   --strict still turns any remaining UNVERIFIED result into a failure.
+   Any other check that cannot run (an unreadable rpm tag, an unreadable
+   package) is a failure in every mode.
 4. An installer whose manifest entry has no payloads, or in which no payload
    was checked, is a failure.
 
@@ -90,13 +93,31 @@ _BUILD_PLATFORM = {"rpm": "linux", "deb": "linux", "msi": "linux", "pkg": "darwi
 NATIVE_PINS = os.path.join(REPO, "packaging", "native-outputs.json")
 
 
+PORTABLE = "portable"
+
+
 def load_native_pins(path=NATIVE_PINS):
-    """{platform: {src: sha256}} recorded from the native build host."""
+    """{platform: {src: sha256}} recorded from the native build host, plus
+    the "portable" section. A missing file gives no pins, so every build
+    output without a local copy then fails (#92)."""
     try:
         with open(path) as f:
             return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
     except FileNotFoundError:
         return {}
+
+
+def pin_platform(src, fmt, pins):
+    """The pin section for a build output: "portable" when it is pinned
+    there, otherwise the build platform of the format."""
+    return PORTABLE if src in pins.get(PORTABLE, {}) else _BUILD_PLATFORM[fmt]
+
+
+def local_output(src):
+    """The build output on this machine, or None. Its own function so a
+    test can simulate a host without build outputs (the CI runner)."""
+    p = os.path.join(REPO, src)
+    return p if os.path.isfile(p) else None
 
 
 def build_output_mismatches(untracked_seen):
@@ -118,6 +139,7 @@ def main(argv=None):
     failures = []
     unverified = []
     pins = load_native_pins()
+    host = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else None
     files = sorted(f for f in os.listdir(installers_dir)
                    if os.path.splitext(f)[1] in (".rpm", ".deb", ".msi", ".pkg"))
     if not files:
@@ -151,8 +173,6 @@ def main(argv=None):
             else:
                 failures.append("%s: %s" % (name, pr))
         n_git = n_build = 0
-        host = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else None
-        native_here = host is not None and _BUILD_PLATFORM[fmt] == host
         for dest, src, h in shipped:
             if src in tracked:
                 n_git += 1
@@ -160,34 +180,29 @@ def main(argv=None):
                     failures.append("%s: %s differs from the committed %s" % (name, dest, src))
             else:
                 n_build += 1
-                # Only an output pinned as native to a platform is grouped per
-                # platform; a portable output (the .NET assembly) must be the
-                # same in every installer.
-                native = any(src in v for v in pins.values())
-                key = "%s (%s build)" % (src, _BUILD_PLATFORM[fmt]) if native else src
+                section = pin_platform(src, fmt, pins)
+                # A native output is grouped per build platform (the same src
+                # holds different bytes on each host); a portable output (the
+                # .NET assembly) must be the same in every installer.
+                key = src if section == PORTABLE else "%s (%s build)" % (src, section)
                 untracked_seen.setdefault(key, {}).setdefault(h, []).append(name)
-                local = os.path.join(REPO, src)
-                if os.path.isfile(local) and h == sha256(local):
-                    pass            # equal to this host's build output
-                elif not native_here:
-                    # This host cannot rebuild it: compare with the hash
-                    # recorded from the native build host. No pin is
-                    # UNVERIFIED (a failure under --strict); a wrong pin fails.
-                    pin = pins.get(_BUILD_PLATFORM[fmt], {}).get(src)
-                    if pin is None:
-                        unverified.append("%s: %s (native %s build output, no pin in %s)"
-                                          % (name, dest, _BUILD_PLATFORM[fmt],
-                                             os.path.basename(NATIVE_PINS)))
-                    elif h != pin:
-                        failures.append("%s: %s differs from the pinned %s build output %s"
-                                        % (name, dest, _BUILD_PLATFORM[fmt], src))
-                elif os.path.isfile(local):
+                local = local_output(src)
+                builds_here = section == PORTABLE or section == host
+                if local is not None and builds_here:
                     if h != sha256(local):
                         failures.append("%s: %s differs from the local build output %s"
                                         % (name, dest, src))
-                else:
-                    unverified.append("%s: %s (build output %s not on this machine)"
-                                      % (name, dest, src))
+                    continue
+                # #92: no local build output (the CI runner) or another
+                # platform's output: the pin decides. A missing pin fails.
+                pin = pins.get(section, {}).get(src)
+                if pin is None:
+                    failures.append("%s: %s: build output %s has no %r pin in %s; "
+                                    "run update_native_pins.py on the build host"
+                                    % (name, dest, src, section, os.path.basename(NATIVE_PINS)))
+                elif h != pin:
+                    failures.append("%s: %s differs from the pinned %s build output %s"
+                                    % (name, dest, section, src))
         if n_git + n_build == 0:
             failures.append("%s: no payload checked" % name)
         print("%s: %d file(s) equal to git, %d build output(s) not in git, scripts %s"
@@ -201,7 +216,7 @@ def main(argv=None):
         failures += ["UNVERIFIED in --strict mode: " + u for u in unverified]
     for line in failures:
         print("FAIL " + line, file=sys.stderr)
-    print("installers checked: %d, failures: %d, unverified (build outputs absent on this host): %d"
+    print("installers checked: %d, failures: %d, unverified: %d"
           % (len(files), len(failures), len(unverified)))
     return 1 if failures else 0
 

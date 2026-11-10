@@ -162,6 +162,10 @@ public sealed class SmartWireCommand : DbCommand
         // line comment and drops the rest of the statement (#46).
         sbyte or byte or short or ushort or int or uint or long or ulong
             => " " + Convert.ToString(v, CultureInfo.InvariantCulture),
+        // #93: NaN and infinity have no SQL literal; "NaN" / "Infinity" would
+        // reach the server as a bare identifier. Refuse them.
+        float f when !float.IsFinite(f) => throw new SmartWireException($"NaN and infinity have no SQL literal: {f}"),
+        double d when !double.IsFinite(d) => throw new SmartWireException($"NaN and infinity have no SQL literal: {d}"),
         float f => " " + f.ToString("R", CultureInfo.InvariantCulture),
         double d => " " + d.ToString("R", CultureInfo.InvariantCulture),
         decimal m => " " + m.ToString(CultureInfo.InvariantCulture),

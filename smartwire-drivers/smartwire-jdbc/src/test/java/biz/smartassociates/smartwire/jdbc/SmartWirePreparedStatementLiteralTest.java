@@ -24,6 +24,7 @@ public class SmartWirePreparedStatementLiteralTest {
 
     public static void main(String[] args) throws Exception {
         testRejectsEmbeddedNul();
+        testRejectsNonFinite();
         testOrdinaryEscapingUnaffected();
         testNegativeNumberCannotFormComment();
         testLexerSkipsCommentsAndIdentifiers();
@@ -33,6 +34,22 @@ public class SmartWirePreparedStatementLiteralTest {
     private static void check(boolean cond, String msg) {
         checks++;
         if (!cond) throw new AssertionError("FAILED: " + msg);
+    }
+
+    /** #93: NaN and infinity must be refused, not rendered as identifiers. */
+    private static void testRejectsNonFinite() throws SQLException {
+        Object[] bad = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                        Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        for (Object v : bad) {
+            try {
+                String r = SmartWirePreparedStatement.literal(v);
+                check(false, "non-finite " + v + " must be refused, rendered: " + r);
+            } catch (SQLException e) {
+                check(e.getMessage().contains("NaN and infinity"), "refusal message for " + v + ": " + e.getMessage());
+            }
+        }
+        check(SmartWirePreparedStatement.literal(12.5d).equals(" 12.5"), "control: finite double renders");
+        check(SmartWirePreparedStatement.literal(Double.MAX_VALUE).equals(" " + Double.MAX_VALUE), "control: max double renders");
     }
 
     private static void testRejectsEmbeddedNul() {

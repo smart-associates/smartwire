@@ -761,7 +761,21 @@ module SmartWire
       when nil then 'NULL'
       when true then 'true'
       when false then 'false'
-      when Numeric then ' ' + v.to_s
+      when Integer then ' ' + v.to_s
+      when Float
+        # NaN and infinity have no SQL literal; to_s gives NaN / Infinity,
+        # which the server reads as an identifier (#93).
+        raise Error, "parameter value #{v} is not finite and has no SQL literal" unless v.finite?
+        ' ' + v.to_s
+      when Numeric
+        # Only a finite BigDecimal renders bare. Rational and Complex render
+        # as expressions (1/3, 1+2i), so they are refused (#93).
+        if defined?(BigDecimal) && v.is_a?(BigDecimal)
+          raise Error, "parameter value #{v} is not finite and has no SQL literal" unless v.finite?
+          ' ' + v.to_s('F')
+        else
+          raise Error, "parameter type #{v.class} has no SQL literal; convert it to Integer, Float or BigDecimal"
+        end
       else
         s = v.to_s
         raise Error, "parameter value contains a NUL byte, which would truncate the query on the wire" if s.include?("\0")
@@ -846,6 +860,58 @@ module SmartWire
       File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0
     end
 
+    # (#98) The path of an OPEN file from the kernel: Linux /proc/self/fd/N,
+    # macOS fcntl F_GETPATH. nil when the platform has neither. Its own
+    # method so a test can force the fallback.
+    def ext_fd_real_path(f)
+      begin
+        return File.readlink("/proc/self/fd/#{f.fileno}")
+      rescue SystemCallError, NotImplementedError
+        nil
+      end
+      return nil unless RUBY_PLATFORM.include?('darwin')
+
+      buf = "\0" * 1024
+      begin
+        f.fcntl(50, buf) # F_GETPATH
+      rescue SystemCallError, NotImplementedError, ArgumentError
+        return nil
+      end
+      buf.split("\0", 2).first
+    end
+
+    # (#98) On Linux, open path by a walk from the canonical root: each
+    # directory through /proc/self/fd/<dir>/<component> with
+    # O_NOFOLLOW, then the leaf the same way. A parent swapped for a symlink
+    # fails with ELOOP or ENOTDIR before anything is created outside the
+    # root. Returns nil where /proc is absent or the path is not below the
+    # root (the caller then uses the plain open plus the fd-path check).
+    def ext_walk_open(path, flags)
+      return nil unless File.directory?('/proc/self/fd') && File.const_defined?(:NOFOLLOW)
+
+      root = File.realpath(@local_data_dir)
+      prefix = root.chomp(File::SEPARATOR) + File::SEPARATOR
+      return nil unless path.start_with?(prefix)
+
+      comps = path[prefix.length..].split(File::SEPARATOR).reject(&:empty?)
+      return nil if comps.empty? || comps.any? { |c| ['.', '..'].include?(c) }
+
+      # Ruby has no File::DIRECTORY: O_NOFOLLOW refuses a symlink component
+      # (ELOOP) and the stat refuses anything that is not a directory.
+      dir = File.open(root, File::RDONLY | File::NOFOLLOW)
+      begin
+        comps[0..-2].each do |c|
+          nxt = File.open("/proc/self/fd/#{dir.fileno}/#{c}", File::RDONLY | File::NOFOLLOW)
+          dir.close
+          dir = nxt
+          raise Errno::ENOTDIR, c unless dir.stat.directory?
+        end
+        File.open("/proc/self/fd/#{dir.fileno}/#{comps[-1]}", flags | File::NOFOLLOW, 0o666)
+      ensure
+        dir.close
+      end
+    end
+
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
         return File.open(path, write ? 'ab' : 'rb')
@@ -869,8 +935,9 @@ module SmartWire
       end
       flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
       f = begin
-        File.open(path, flags | nofollow, 0o666)
-      rescue Errno::ELOOP
+        walked = ext_walk_open(path, flags | nofollow)
+        walked || File.open(path, flags | nofollow, 0o666)
+      rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
                               'and local_data_dir forbids following links'
       end
@@ -890,13 +957,15 @@ module SmartWire
                 "file with link count 1 (hard link or special file, link count #{st.nlink}); " \
                 'local_data_dir forbids it'
         end
-        if inside_root_check
-          root = File.realpath(@local_data_dir)
-          real = File.realpath(path)
-          unless real.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
-            raise ExtPathRefused, "external-table path refused: #{path.inspect} resolves to " \
-                                  "#{real.inspect}, outside the configured local_data_dir #{root.inspect}"
-          end
+        # (#98) The kernel path of the OPENED descriptor must be inside the
+        # root, for a write as well as a load: a parent directory swapped for
+        # a symlink after checked_ext_path shows here. Where the platform
+        # gives no descriptor path, the name is resolved again (racy).
+        root = File.realpath(@local_data_dir)
+        real = ext_fd_real_path(f) || (inside_root_check || write ? File.realpath(path) : nil)
+        if real && !real.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
+          raise ExtPathRefused, "external-table path refused: #{path.inspect}: the opened file is " \
+                                "#{real.inspect}, outside the configured local_data_dir #{root.inspect}"
         end
       rescue ExtPathRefused
         f.close

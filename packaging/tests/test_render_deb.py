@@ -21,12 +21,13 @@ def drivers():
 def test_deb_postinst_ships_kerberos_for_every_driver():
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from build import _deb_postinst_script, _KERBEROS_INSTALLED_PATH
+    from build import _deb_postinst_script, deb_setup_dir
 
     for ship_dbeaver in (True, False):
-        script = _deb_postinst_script(ship_dbeaver)
+        d = deb_setup_dir("smartwire-jdbc" if ship_dbeaver else "smartwire-rust")
+        script = _deb_postinst_script(ship_dbeaver, d)
         assert script.startswith("#!/bin/sh")
-        assert _KERBEROS_INSTALLED_PATH in script and "--configure" in script
+        assert d + "/setup-kerberos.sh" in script and "--configure" in script
         assert ("setup-dbeaver.sh" in script) == ship_dbeaver
         if ship_dbeaver:
             # Same reasoning as the rpm %post: never guess the DBeaver user
@@ -65,3 +66,21 @@ def test_description_continuation_lines_are_indented(drivers):
     for line in body[1:]:
         if line.strip():
             assert line.startswith(" "), "unindented continuation: %r" % line
+
+
+def test_no_two_debs_ship_the_same_path(drivers):
+    # dpkg refuses to unpack a package that ships a path another installed
+    # package owns, so the debs (smartwire-php depends on smartwire) must not
+    # share a single file path.
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from build import deb_extra_files, package_name
+    owner = {}
+    for d in drivers.values():
+        if not d.payloads.get("deb"):
+            continue
+        name = package_name(d)
+        dests = [p.dest for p in d.payloads["deb"]] + [dest for dest, _s, _m in deb_extra_files(name)]
+        for dest in dests:
+            assert dest not in owner, "%s ships %s, already shipped by %s" % (name, dest, owner[dest])
+            owner[dest] = name

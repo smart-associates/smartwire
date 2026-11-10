@@ -883,6 +883,91 @@ static int ext_path_allowed(smartwire_conn *c, const char *path)
     return 0;
 }
 
+/* (#98) The real path of an open descriptor, or -1 when this platform or
+ * host cannot tell (no /proc). Linux: /proc/self/fd/N; macOS: F_GETPATH. */
+static int ext_fd_path(int fd, char *out, size_t cap)
+{
+#if defined(__APPLE__) && defined(F_GETPATH)
+    char tmp[PATH_MAX];
+    if (cap < PATH_MAX || fcntl(fd, F_GETPATH, tmp) == -1) return -1;
+    snprintf(out, cap, "%s", tmp);
+    return 0;
+#else
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, out, cap - 1);
+    if (n < 0 || (size_t)n >= cap - 1) return -1;
+    out[n] = 0;
+    return 0;
+#endif
+}
+
+/* (#98) Open path relative to a descriptor of the canonical root. Each
+ * directory component is opened with O_NOFOLLOW|O_DIRECTORY, so a directory
+ * swapped for a symlink after ext_path_allowed() cannot redirect the open
+ * outside the root. Returns the fd, or -1 with errno set; *escape is set when
+ * the path is not (or no longer) inside the root. */
+#ifdef SMARTWIRE_TEST_HOOKS
+static void (*sw_test_after_realpath)(void);
+#endif
+static int ext_open_beneath(const char *root, const char *path, int flags, int *escape)
+{
+    *escape = 0;
+    char dirbuf[PATH_MAX], dirreal[PATH_MAX];
+    const char *slash = strrchr(path, '/'), *base;
+    if (slash) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen == 0) dlen = 1;
+        if (dlen >= sizeof dirbuf) { errno = ENAMETOOLONG; return -1; }
+        memcpy(dirbuf, path, dlen); dirbuf[dlen] = 0;
+        base = slash + 1;
+    } else {
+        snprintf(dirbuf, sizeof dirbuf, ".");
+        base = path;
+    }
+    if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) { *escape = 1; errno = EINVAL; return -1; }
+    if (!realpath(dirbuf, dirreal)) {
+        /* An intermediate component that no longer resolves is a swap symptom. */
+        if (errno == ELOOP) *escape = 1;
+        return -1;
+    }
+#ifdef SMARTWIRE_TEST_HOOKS
+    if (sw_test_after_realpath) sw_test_after_realpath();   /* race window, tests only */
+#endif
+    size_t rlen = strlen(root);
+    const char *rel;
+    if (strcmp(dirreal, root) == 0) rel = "";
+    else if (ext_inside(root, dirreal)) rel = dirreal + (root[rlen - 1] == '/' ? rlen : rlen + 1);
+    else { *escape = 1; errno = EACCES; return -1; }
+
+    int dfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    char comp[PATH_MAX];
+    while (*rel) {
+        const char *e = strchr(rel, '/');
+        size_t n = e ? (size_t)(e - rel) : strlen(rel);
+        if (n >= sizeof comp) { close(dfd); errno = ENAMETOOLONG; return -1; }
+        memcpy(comp, rel, n); comp[n] = 0;
+        rel += n + (e ? 1 : 0);
+        if (n == 0) continue;
+        int nfd = openat(dfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nfd < 0) {
+            int er = errno;
+            close(dfd);
+            if (er == ELOOP || er == ENOTDIR || er == EMLINK) *escape = 1;
+            errno = er;
+            return -1;
+        }
+        close(dfd);
+        dfd = nfd;
+    }
+    int fd = openat(dfd, base, flags, 0666);
+    int er = errno;
+    close(dfd);
+    errno = er;
+    return fd;
+}
+
 /*
  * GH #51. ext_path_allowed() canonicalises the PARENT directory and then the
  * final component is opened by name, so a symlink there is followed, a hard
@@ -890,8 +975,14 @@ static int ext_path_allowed(smartwire_conn *c, const char *path)
  * open swaps the target. When local_data_dir is set, this opens the final
  * component with O_NOFOLLOW (the open is the check), then validates the OPENED
  * descriptor with fstat(): a FIFO is allowed; a regular file must have link
- * count 1; anything else is refused. A load also re-resolves the opened path
- * and requires it to stay inside the root.
+ * count 1; anything else is refused.
+ *
+ * GH #98. The open walks down from a descriptor of the canonical root with
+ * O_NOFOLLOW on every component (ext_open_beneath), so an intermediate
+ * directory swapped for a symlink after the check is refused. Then, for a
+ * write AND a load, the real path of the opened descriptor must lie inside the
+ * root. Nothing is unlinked on a refusal: a name outside the root is not ours
+ * to delete.
  *
  * Returns the stream. On NULL, *violation tells a policy refusal (c->err is
  * set; the caller takes its refusal path) from an ordinary open failure
@@ -903,10 +994,25 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
     *violation = 0;
     if (!c->local_data_dir) return fopen(path, load ? "rb" : "ab");
 
-    int fd = load ? open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                  : open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666);
+    char root[PATH_MAX];
+    if (!realpath(c->local_data_dir, root)) {
+        *violation = 1;
+        nz_set_err(c, "external-table containment: local_data_dir \"%s\" cannot "
+                   "be resolved: %s", c->local_data_dir, strerror(errno));
+        return NULL;
+    }
+    int escape = 0;
+    int fd = ext_open_beneath(root, path,
+                              load ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                                   : (O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC),
+                              &escape);
     if (fd < 0) {
-        if (errno == ELOOP || errno == EMLINK) {   /* final component is a symlink */
+        if (escape) {
+            *violation = 1;
+            nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
+                       "and a directory on that path is a symbolic link or no longer "
+                       "lies inside local_data_dir (GH #98).", path);
+        } else if (errno == ELOOP || errno == EMLINK) {   /* final component is a symlink */
             *violation = 1;
             nz_set_err(c, "external-table path refused: the server asked for \"%s\", "
                        "whose final component is a symbolic link (GH #51). "
@@ -922,22 +1028,20 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
         return NULL;
     }
     const char *why = NULL;
+    char real[PATH_MAX];
     if (S_ISFIFO(st.st_mode)) {
         /* allowed */
     } else if (!S_ISREG(st.st_mode)) {
         why = "is not a regular file or a FIFO";
     } else if (st.st_nlink != 1) {
         why = "is a regular file with more than one hard link";
-    } else if (load) {
-        char root[PATH_MAX], real[PATH_MAX];
-        if (!realpath(c->local_data_dir, root) || !realpath(path, real)
-            || !ext_inside(root, real))
-            why = "resolves outside the configured local_data_dir";
     }
+    if (!why && ext_fd_path(fd, real, sizeof real) == 0 && !ext_inside(root, real))
+        why = "resolves outside the configured local_data_dir";   /* GH #98 */
     if (why) {
         *violation = 1;
         nz_set_err(c, "external-table path refused: the opened file \"%s\" %s "
-                   "(GH #51 containment check).", path, why);
+                   "(GH #51/#98 containment check).", path, why);
         close(fd);
         return NULL;
     }
@@ -1073,17 +1177,36 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
     c->closed = 1;
 }
 
+/* (#95) A NUL-terminated external-table name from the server. A hostile or
+ * corrupt server could stream bytes with no NUL and grow the buffer without
+ * limit, so the name is capped at EXT_MAX_NAME bytes. Past the cap the
+ * connection is out of phase: it fails with a protocol error and is closed. */
+#define EXT_MAX_NAME 65536
+
+static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
+{
+    for (;;) {
+        int b = read_byte(c);
+        if (b < 0) return -1;
+        if (b == 0) return 0;
+        if (name->len >= EXT_MAX_NAME) {
+            nz_set_err(c, "protocol error: external-table %s name longer than %d "
+                       "bytes (malformed message); connection closed", what, EXT_MAX_NAME);
+            if (c->fd >= 0) close(c->fd);
+            c->fd = -1;
+            c->closed = 1;
+            return -1;
+        }
+        if (buf_putc(name, (char)b)) { nz_set_err(c, "out of memory"); return -1; }
+    }
+}
+
 static int ext_load_file(smartwire_conn *c)
 {
     unsigned char pad[4];
     if (read_n(c, pad, 4)) return -1;                   /* fixed pad */
     nz_buf name = {0};
-    for (;;) {
-        int b = read_byte(c);
-        if (b < 0) { free(name.p); return -1; }
-        if (b == 0) break;
-        buf_putc(&name, (char)b);
-    }
+    if (ext_read_cname(c, &name, "load file")) { free(name.p); return -1; }   /* (#95) */
     if (read_n(c, pad, 4)) { free(name.p); return -1; } /* host version */
     unsigned char one[4]; put_i32(one, 1);              /* client version = 1 */
     if (raw_write(c, one, 4)) { free(name.p); return -1; }
@@ -1159,12 +1282,7 @@ static int ext_receive_log(smartwire_conn *c)
     dir[dl] = 0;
     clean_path(dir);                                    /* NUL counted in len */
     nz_buf name = {0};
-    for (;;) {
-        int b = read_byte(c);
-        if (b < 0) { free(dir); free(name.p); return -1; }
-        if (b == 0) break;
-        buf_putc(&name, (char)b);
-    }
+    if (ext_read_cname(c, &name, "log file")) { free(dir); free(name.p); return -1; }   /* (#95) */
     int32_t type;
     if (read_i32(c, &type)) { free(dir); free(name.p); return -1; }
     const char *suffix = type == 1 ? ".nzlog" : type == 2 ? ".nzbad"
@@ -1618,7 +1736,16 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
  */
 typedef uint32_t sw_om32;
 typedef struct { size_t length; void *value; } sw_gbuf;
+/* (#99) Apple's GSS.framework and Homebrew MIT krb5 headers build with
+ * #pragma pack(2) on Intel macOS, which puts gss_OID_desc.elements at offset
+ * 4. Match that layout, or gss_import_name reads a bad OID pointer. */
+#if defined(__APPLE__) && defined(__x86_64__)
+#pragma pack(push, 2)
+#endif
 typedef struct { sw_om32 length; void *elements; } sw_goid_desc;
+#if defined(__APPLE__) && defined(__x86_64__)
+#pragma pack(pop)
+#endif
 typedef sw_goid_desc *sw_goid;
 typedef void *sw_gname;
 typedef void *sw_gctx;
@@ -1656,14 +1783,36 @@ static sw_gssapi GSSAPI;
 
 typedef struct { sw_gctx ctx; sw_gname target; } krb_state;
 
+/* (#99) GSSAPI library candidates, in load order. NULL-terminated. */
+static const char *const krb_candidates[] = {
+#if defined(__APPLE__)
+    "/System/Library/Frameworks/GSS.framework/GSS",
+    "/opt/homebrew/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+    "/usr/local/opt/krb5/lib/libgssapi_krb5.2.2.dylib",
+#else
+    "/usr/lib64/libgssapi_krb5.so.2",                   /* RHEL family */
+    "/usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2",    /* Debian family */
+    "/usr/lib/aarch64-linux-gnu/libgssapi_krb5.so.2",
+    "/usr/lib/libgssapi_krb5.so.2",
+    /* Versioned soname next: it is what every distribution ships and it
+     * survives a host that has the runtime but not the -devel symlink. */
+    "libgssapi_krb5.so.2",
+    "libgssapi_krb5.so",
+    "libgssapi.so.3",                                   /* Heimdal */
+#endif
+    NULL
+};
+
 static int krb_load(smartwire_conn *c)
 {
     if (GSSAPI.lib) return 0;
-    /* Versioned soname first: it is what every distribution actually ships and
-     * it survives a host that has the runtime but not the -devel symlink. */
-    void *h = dlopen("libgssapi_krb5.so.2", RTLD_LAZY);
-    if (!h) h = dlopen("libgssapi_krb5.so", RTLD_LAZY);
-    if (!h) h = dlopen("libgssapi.so.3", RTLD_LAZY);   /* Heimdal */
+    /* (#99) On macOS dyld searches the current directory for a bare leaf
+     * name, so a planted file there would load into this process. Only
+     * absolute candidates are tried on macOS. glibc never searches the cwd,
+     * so Linux keeps the sonames after the absolute distribution paths. */
+    void *h = NULL;
+    for (size_t i = 0; !h && krb_candidates[i]; i++)
+        h = dlopen(krb_candidates[i], RTLD_LAZY);
     if (!h) {
         /* dlerror() CLEARS the error on read, so it must be called exactly
          * once — calling it twice (e.g. inside a ternary) always reported

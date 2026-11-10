@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.17`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.18`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.17-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.18-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,11 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.18 (November 2026) — security audit run 5 (#98, #99)
+
+- **#98:** with `local_data_dir` set, external-table files are opened by a walk from the root directory (`O_NOFOLLOW` per component), and the real path of every opened file is checked for writes and loads. The plain-open fallback is gone.
+- **#99:** on macOS the Kerberos GSSAPI library is loaded only from absolute paths, never by a bare name that the loader could resolve from the current directory.
 
 ## smart.17 (November 2026) — security audit run 4 (#80, #83)
 

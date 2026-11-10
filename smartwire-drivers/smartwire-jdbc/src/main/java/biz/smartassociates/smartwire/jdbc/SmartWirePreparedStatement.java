@@ -135,6 +135,11 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         // A number gets a leading space so its sign cannot join the
         // template text: "100-?" with -1 must not render "100--1", where "--"
         // starts a line comment and drops the rest of the statement (#46).
+        // #93: NaN and infinity have no SQL literal; " NaN" / " Infinity"
+        // would reach the server as a bare identifier. Refuse them.
+        if ((v instanceof Double && !Double.isFinite((Double) v))
+                || (v instanceof Float && !Float.isFinite((Float) v)))
+            throw new SQLException("NaN and infinity have no SQL literal: " + v, "22000");
         if (v instanceof Number) return " " + v;
         if (v instanceof Boolean) return v.toString();
         if (v instanceof Date) return "DATE '" + v + "'";
