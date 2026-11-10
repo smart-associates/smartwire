@@ -198,7 +198,13 @@ public sealed class SmartWireConnection : DbConnection
         foreach (var part in cs.Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             int eq = part.IndexOf('=');
-            if (eq > 0) map[part[..eq].Trim().ToLowerInvariant()] = part[(eq + 1)..].Trim();
+            if (eq <= 0) continue;
+            string key = part[..eq].Trim().ToLowerInvariant();
+            // #102 9.2: a session setting given twice is an error, never last-wins
+            if (key.StartsWith("session.", StringComparison.Ordinal) && map.ContainsKey(key))
+                throw new SmartWireException(
+                    $"session setting '{part[..eq].Trim()["session.".Length..]}' is given twice in the connection string (as '{key}' and '{key}')");
+            map[key] = part[(eq + 1)..].Trim();
         }
         return map;
     }

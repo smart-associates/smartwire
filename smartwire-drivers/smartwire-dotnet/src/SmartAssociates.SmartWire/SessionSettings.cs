@@ -84,23 +84,47 @@ internal sealed class SessionCatalog
     /// <summary>Shipped rows, then the site rows from the file that
     /// SMARTWIRE_SESSION_CATALOG names. A missing or malformed site file is
     /// an error.</summary>
+    private static readonly Lazy<SessionCatalog> ShippedOnly = new(() =>
+    {
+        var c = new SessionCatalog();
+        foreach (var row in Shipped.Value) c.Put(row, "shipped catalog");
+        c.Reindex();
+        return c;
+    });
+    private static readonly object CacheLock = new();
+    private static string? _siteKey;
+    private static SessionCatalog? _siteCatalog;
+    /// <summary>How many times a site catalog was read and parsed (9.8 test).</summary>
+    internal static int SiteLoads;
+
+    /// <summary>9.8: the shipped catalog loads once per process; the merged
+    /// catalog is reloaded only when the site file's path, size or
+    /// modification time changes.</summary>
     public static SessionCatalog Load(Func<string, string?> getenv)
     {
+        var site = getenv("SMARTWIRE_SESSION_CATALOG");
+        if (string.IsNullOrEmpty(site)) return ShippedOnly.Value;
+        const string kind = "site catalog";
+        if (!Path.IsPathRooted(site))
+            throw new SmartWireException($"session settings: {kind} '{site}' (SMARTWIRE_SESSION_CATALOG) is not an absolute path");
+        string key;
+        try
+        {
+            var fi = new FileInfo(site);
+            key = fi.Exists ? $"{site}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}" : "";
+        }
+        catch (Exception e) { throw new SmartWireException($"session settings: cannot read the {kind} '{site}': {e.Message}", e); }
+        lock (CacheLock)
+            if (key.Length > 0 && key == _siteKey && _siteCatalog is not null) return _siteCatalog;
+
+        // 9.1.1: the same trust checks as the machine file; missing = error
+        string text = SessionSettings.ReadTrustedText(site, kind, machineTrust: true)
+            ?? throw new SmartWireException($"session settings: cannot read the {kind} '{site}' (SMARTWIRE_SESSION_CATALOG): the file does not exist");
         var cat = new SessionCatalog();
         foreach (var row in Shipped.Value) cat.Put(row, "shipped catalog");
-        var site = getenv("SMARTWIRE_SESSION_CATALOG");
-        if (!string.IsNullOrEmpty(site))
-        {
-            string text;
-            try { text = File.ReadAllText(site, Encoding.UTF8); }
-            catch (Exception e)
-            {
-                throw new SmartWireException(
-                    $"session settings: cannot read the site catalog '{site}' (SMARTWIRE_SESSION_CATALOG): {e.Message}", e);
-            }
-            foreach (var row in ParseRows(text, $"site catalog '{site}'")) cat.Put(row, $"site catalog '{site}'");
-        }
+        foreach (var row in ParseRows(text, $"site catalog '{site}'")) cat.Put(row, $"site catalog '{site}'");
         cat.Reindex();
+        lock (CacheLock) { _siteKey = key; _siteCatalog = cat; SiteLoads++; }
         return cat;
     }
 
@@ -174,10 +198,20 @@ internal sealed class SessionCatalog
                 if (!seen.Add(Normalise(r.Name))) throw new FormatException($"row {i}: duplicate name '{r.Name}'");
                 if (r.Apply != "set" && r.Apply != "client") throw new FormatException($"row {i} '{r.Name}': apply '{r.Apply}' is not set or client");
                 if (!Types.Contains(r.Type)) throw new FormatException($"row {i} '{r.Name}': unknown type '{r.Type}'");
-                if (r.IsActive && r.Apply == "set" && (r.SqlTemplate is null || !r.SqlTemplate.Contains("{value}")))
-                    throw new FormatException($"row {i} '{r.Name}': an active set row needs a sql_template with {{value}}");
+                // 9.1.2: a client row only for a client setting this driver implements
+                if (r.Apply == "client" && Array.IndexOf(ClientSettings, Normalise(r.Name)) < 0)
+                    throw new FormatException($"session setting '{r.Name}': apply=client is not implemented by this driver");
+                if (r.IsActive && r.Apply == "set" && r.SqlTemplate is null)
+                    throw new FormatException($"row {i} '{r.Name}': an active set row needs a sql_template");
+                if (r.SqlTemplate is not null && TemplateProblem(r.SqlTemplate) is string tp)
+                    throw new FormatException($"row {i} '{r.Name}': sql_template {tp}");
                 if (r.IsActive && r.Type == "enum" && (r.Allowed is null || r.Allowed.Length == 0))
                     throw new FormatException($"row {i} '{r.Name}': an active enum row needs 'allowed'");
+                // 9.1.4: an enum value goes into SQL bare, so it must be a plain word
+                if (r.Type == "enum" && r.Allowed is not null)
+                    foreach (var a in r.Allowed)
+                        if (!PlainWord.IsMatch(a))
+                            throw new FormatException($"row {i} '{r.Name}': allowed value '{a}' is not a plain word (^[A-Za-z0-9_]+$)");
                 rows.Add(r);
             }
         }
@@ -186,6 +220,23 @@ internal sealed class SessionCatalog
             throw new SmartWireException($"session settings: malformed {where}: {e.Message}", e);
         }
         return rows;
+    }
+
+    /// <summary>Client settings implemented in driver code (9.1.2).</summary>
+    internal static readonly string[] ClientSettings = { "query_timeout" };
+    internal static readonly Regex PlainWord = new("^[A-Za-z0-9_]+$", RegexOptions.CultureInvariant);
+
+    /// <summary>9.1.3: null when the template is acceptable, else the reason.</summary>
+    internal static string? TemplateProblem(string t)
+    {
+        int n = 0;
+        for (int at = t.IndexOf("{value}", StringComparison.Ordinal); at >= 0; at = t.IndexOf("{value}", at + 1, StringComparison.Ordinal)) n++;
+        if (n != 1) return $"must contain {{value}} exactly once (found {n})";
+        if (!t.StartsWith("SET ", StringComparison.OrdinalIgnoreCase) && !t.StartsWith("ALTER SESSION SET ", StringComparison.OrdinalIgnoreCase))
+            return "must start with 'SET ' or 'ALTER SESSION SET '";
+        if (t.Contains(';') || t.Contains('\'') || t.Contains('"') || t.Contains("--") || t.Contains("/*"))
+            return "must not contain ';', a quote, '--' or '/*'";
+        return null;
     }
 
     private static string Req(JsonElement e, string p) =>
@@ -214,24 +265,33 @@ internal static class SessionSettings
         var cat = SessionCatalog.Load(getenv);
         var merged = new Dictionary<SessionRow, (string Raw, string Source)>(ReferenceEqualityComparer.Instance);
 
-        void Add(string name, string value, string source)
+        // One source at a time (9.2): a row given twice in the same source is
+        // an error; a later source replaces an earlier one row by row.
+        void AddSource(string sourceName, IEnumerable<(string Name, string Value, string Source)> items)
         {
-            var row = cat.Lookup(name, source);
-            merged[row] = (value, source);
+            var seen = new Dictionary<SessionRow, string>(ReferenceEqualityComparer.Instance);
+            foreach (var (name, value, source) in items)
+            {
+                var row = cat.Lookup(name, source);
+                if (seen.TryGetValue(row, out var first))
+                    throw new SmartWireException(
+                        $"session setting '{row.Name}' is given twice in {sourceName} (as '{first}' and '{name}')");
+                seen[row] = name;
+                merged[row] = (value, source);
+            }
         }
 
         foreach (var (path, machine) in new[] { (MachineFile(getenv), true), (UserFile(getenv), false) })
         {
             if (string.IsNullOrEmpty(path)) continue;
-            foreach (var (k, v, src) in ReadFile(path, machine, host, port, database)) Add(k, v, src);
+            foreach (var (label, items) in ReadFile(path, machine, host, port, database)) AddSource(label, items);
         }
 
-        foreach (var kv in getenv is null ? Enumerable.Empty<KeyValuePair<string, string>>() : EnvPairs(getenv))
-            Add(kv.Key[Prefix.Length..], kv.Value, $"environment variable {kv.Key}");
+        AddSource("the environment", EnvPairs(getenv).Select(kv => (kv.Key[Prefix.Length..], kv.Value, $"environment variable {kv.Key}")));
 
-        foreach (var kv in connectionKeys)
-            if (kv.Key.StartsWith("session.", StringComparison.OrdinalIgnoreCase))
-                Add(kv.Key["session.".Length..], kv.Value, $"connection string key {kv.Key}");
+        AddSource("the connection string", connectionKeys
+            .Where(kv => kv.Key.StartsWith("session.", StringComparison.OrdinalIgnoreCase))
+            .Select(kv => (kv.Key["session.".Length..], kv.Value, $"connection string key {kv.Key}")));
 
         var res = new ResolvedSession();
         foreach (var (row, (raw, source)) in merged.OrderBy(m => m.Key.RuleOrder).ThenBy(m => m.Key.Name, StringComparer.Ordinal))
@@ -273,23 +333,39 @@ internal static class SessionSettings
         }
     }
 
+    /// <summary>Test seam: the OS that picks the default paths.</summary>
+    internal static Func<bool> IsWindows = OperatingSystem.IsWindows;
+
     internal static string? MachineFile(Func<string, string?> getenv)
     {
         var o = getenv("SMARTWIRE_SESSION_MACHINE_FILE");
-        if (o is not null) return o; // empty switches the file off
-        return OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SmartWire", "session.conf")
-            : "/etc/smartwire/session.conf";
+        if (o is not null) return Absolute(o, "SMARTWIRE_SESSION_MACHINE_FILE"); // empty switches the file off
+        return IsWindows() ? UnderFolder(getenv, "ProgramData", "machine file") : "/etc/smartwire/session.conf";
     }
 
     internal static string? UserFile(Func<string, string?> getenv)
     {
         var o = getenv("SMARTWIRE_SESSION_USER_FILE");
-        if (o is not null) return o;
-        return OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SmartWire", "session.conf")
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".smartwire", "session.conf");
+        if (o is not null) return Absolute(o, "SMARTWIRE_SESSION_USER_FILE");
+        return IsWindows() ? UnderFolder(getenv, "APPDATA", "user file") : UnderFolder(getenv, "HOME", "user file", ".smartwire");
     }
+
+    /// <summary>9.4: a missing or empty folder variable means no file, never
+    /// a relative path.</summary>
+    private static string? UnderFolder(Func<string, string?> getenv, string variable, string kind, string sub = "SmartWire")
+    {
+        var dir = getenv(variable);
+        if (string.IsNullOrEmpty(dir) || !Path.IsPathRooted(dir))
+        {
+            Debug?.Invoke($"session settings: {variable} is {(string.IsNullOrEmpty(dir) ? "missing or empty" : "not an absolute path")}, so there is no {kind}");
+            return null;
+        }
+        return Path.Combine(dir, sub, "session.conf");
+    }
+
+    private static string Absolute(string path, string variable) =>
+        path.Length == 0 || Path.IsPathRooted(path) ? path
+            : throw new SmartWireException($"session settings: {variable} '{path}' is not an absolute path");
 
     private static readonly Regex SectionTarget = new(@"^(?<h>[^:/\s]+):(?<p>[0-9]+)/(?<d>[^/\s]+)$", RegexOptions.CultureInvariant);
 
@@ -299,47 +375,17 @@ internal static class SessionSettings
     /// the section wins. A missing file gives nothing; an unreadable or
     /// malformed file is an error with the path and line number.
     /// </summary>
-    internal static List<(string Key, string Value, string Source)> ReadFile(
+    internal static List<(string Label, List<(string, string, string)> Items)> ReadFile(
         string path, bool machine, string host, int port, string database)
     {
         string kind = machine ? "machine file" : "user file";
-        // Security review: the file and its directory must not be a link or
-        // other reparse point. Checked without following, before Exists, so
-        // a dangling link is refused too.
-        RefuseReparse(path, kind, "the file");
-        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (dir is not null) RefuseReparse(dir, kind, "its directory");
-        if (!File.Exists(path))
-        {
-            if (Directory.Exists(path))
-                throw new SmartWireException($"session settings: {kind} '{path}' is a directory");
-            return new();
-        }
-        string[] lines;
-        // One handle: the owner, mode and ACL checks and the read use the
-        // same open file, so a swap between check and read is not possible.
-        using (var fs = OpenNoFollow(path, kind))
-        {
-            if (OperatingSystem.IsWindows()) CheckWindowsAcl(path, machine, fs);
-            else CheckOwnership(path, machine, fs);
-            // a link swapped in after the first check and before the open
-            RefuseReparse(path, kind, "the file");
-            try
-            {
-                using var rd = new StreamReader(fs, new UTF8Encoding(false, true), false);
-                var list = new List<string>();
-                string? l;
-                while ((l = rd.ReadLine()) is not null) list.Add(l);
-                lines = list.ToArray();
-            }
-            catch (Exception e)
-            {
-                throw new SmartWireException($"session settings: cannot read {kind} '{path}': {e.Message}", e);
-            }
-        }
+        string? text = ReadTrustedText(path, kind, machine);
+        if (text is null) return new();
+        var lines = text.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
 
         var dflt = new List<(string, string, string)>();
         var target = new List<(string, string, string)>();
+        string targetLabel = "";
         List<(string, string, string)>? current = null;
         bool inSection = false;
         string label = "";
@@ -363,6 +409,10 @@ internal static class SessionSettings
                 bool hit = m.Groups["h"].Value.Equals(host, StringComparison.OrdinalIgnoreCase)
                            && int.TryParse(m.Groups["p"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p == port
                            && m.Groups["d"].Value.Equals(database, StringComparison.OrdinalIgnoreCase);
+                if (hit && targetLabel.Length > 0 && targetLabel != sec)
+                    throw new SmartWireException(
+                        $"session settings: {kind} '{path}' line {ln}: a second section [{sec}] for the same target as [{targetLabel}]");
+                if (hit) targetLabel = sec;
                 current = hit ? target : null;
                 continue;
             }
@@ -374,7 +424,40 @@ internal static class SessionSettings
                     $"session settings: {kind} '{path}' line {ln}: a setting must be inside a [default] or [host:port/database] section");
             current?.Add((t[..eq].Trim(), t[(eq + 1)..].Trim(), $"{kind} {path} line {ln} [{label}]"));
         }
-        return dflt.Concat(target).ToList();
+        // each section is its own source (9.2); the target section comes last
+        return new() { ($"{kind} '{path}' [default]", dflt), ($"{kind} '{path}' [{targetLabel}]", target) };
+    }
+
+    /// <summary>
+    /// Read a session file or the site catalog with the trust checks:
+    /// no link or reparse point on the file or its directory (by path, then
+    /// again after the open), one handle for the owner/mode/ACL check and
+    /// the read. Null when the file does not exist.
+    /// </summary>
+    internal static string? ReadTrustedText(string path, string kind, bool machineTrust)
+    {
+        RefuseReparse(path, path, kind, "the file");
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (dir is not null) RefuseReparse(dir, path, kind, "its directory");
+        if (!File.Exists(path))
+        {
+            if (Directory.Exists(path))
+                throw new SmartWireException($"session settings: {kind} '{path}' is a directory");
+            return null;
+        }
+        using var fs = OpenNoFollow(path, kind);
+        if (OperatingSystem.IsWindows()) CheckWindowsAcl(path, machineTrust, fs, kind);
+        else CheckOwnership(path, machineTrust, fs, kind);
+        RefuseReparse(path, path, kind, "the file");
+        try
+        {
+            using var rd = new StreamReader(fs, new UTF8Encoding(false, true), false);
+            return rd.ReadToEnd();
+        }
+        catch (Exception e)
+        {
+            throw new SmartWireException($"session settings: cannot read {kind} '{path}': {e.Message}", e);
+        }
     }
 
     // ---- POSIX ownership and mode ----------------------------------------
@@ -396,7 +479,7 @@ internal static class SessionSettings
 
     /// <summary>Refuse a path that is a symbolic link, junction or other
     /// reparse point. Reads the link itself, never its target.</summary>
-    internal static void RefuseReparse(string path, string kind, string what)
+    internal static void RefuseReparse(string path, string file, string kind, string what)
     {
         bool link;
         try
@@ -412,7 +495,7 @@ internal static class SessionSettings
         }
         if (link)
             throw new SmartWireException(
-                $"session settings: refused {kind} '{path}': {what} is a symbolic link, junction or other reparse point");
+                $"session settings: refused {kind} '{file}': {what}{(path == file ? "" : $" '{path}'")} is a symbolic link, junction or other reparse point");
     }
 
     /// <summary>Open the file once for reading. POSIX: O_NOFOLLOW, and the
@@ -510,9 +593,9 @@ internal static class SessionSettings
     /// <summary>The machine file must be owned by root, the user file by the
     /// current user; neither may be group- or world-writable. Checked on the
     /// handle that is then read.</summary>
-    internal static void CheckOwnership(string path, bool machine, FileStream fs)
+    internal static void CheckOwnership(string path, bool machine, FileStream fs, string? kind = null)
     {
-        string kind = machine ? "machine file" : "user file";
+        kind ??= machine ? "machine file" : "user file";
         (uint uid, uint mode) st;
         try { st = StatOwner(fs); }
         catch (Exception e)
@@ -562,15 +645,24 @@ internal static class SessionSettings
                     return $"{a.Sid} has write access (mask 0x{a.Mask:x})";
             return null;
         }
-        if (currentUserSid is null || ownerSid != currentUserSid)
-            return $"owner {ownerSid} is not the current user ({currentUserSid ?? "unknown"})";
+        // 9.5: the user file may be owned by the current user or by a trusted
+        // account (an elevated editor saves as Administrators), and no other
+        // account may hold a write right.
+        if (currentUserSid is null)
+            return "the current user cannot be read";
+        bool ok(string sid) => sid == currentUserSid || Array.IndexOf(TrustedSids, sid) >= 0;
+        if (!ok(ownerSid))
+            return $"owner {ownerSid} is not the current user ({currentUserSid}), SYSTEM, Administrators or TrustedInstaller";
+        foreach (var a in aces)
+            if (a.Allow && (a.Mask & WriteMask) != 0 && !ok(a.Sid))
+                return $"{a.Sid} has write access (mask 0x{a.Mask:x})";
         return null;
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static void CheckWindowsAcl(string path, bool machine, FileStream fs)
+    private static void CheckWindowsAcl(string path, bool machine, FileStream fs, string? kind = null)
     {
-        string kind = machine ? "machine file" : "user file";
+        kind ??= machine ? "machine file" : "user file";
         string? me = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
         var targets = machine ? new[] { path, Path.GetDirectoryName(Path.GetFullPath(path))! } : new[] { path };
         foreach (var t in targets)
@@ -602,9 +694,38 @@ internal static class SessionSettings
 
     // ---- values -------------------------------------------------------------
 
-    private static readonly Regex IntRe = new(@"^-?[0-9]+$", RegexOptions.CultureInvariant);
-    private static readonly Regex NumRe = new(@"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex TzRe = new(@"^[A-Za-z][A-Za-z0-9_\-]*(/[A-Za-z0-9_\-+]+)*$", RegexOptions.CultureInvariant);
+    // 9.3 grammars, verbatim from the contract
+    private static readonly Regex IntRe = new(@"^[+-]?[0-9]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex NumRe = new(@"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$", RegexOptions.CultureInvariant);
+    private static readonly Regex TzOffset = new(@"(?i)(^[+\-0-9])|((^|/)(gmt|utc|ut|uct)[+\-]?[0-9])|[+]", RegexOptions.CultureInvariant);
+    private static readonly Regex TzRe = new(@"^[A-Za-z][A-Za-z0-9_\-]*(/[A-Za-z0-9_\-]+)*$", RegexOptions.CultureInvariant);
+
+    /// <summary>9.3: integer digits when integral and below 1e15 in
+    /// magnitude, else the shortest round-trip form with a lower-case e.</summary>
+    internal static string NumberLiteral(double d)
+    {
+        if (d == Math.Floor(d) && Math.Abs(d) < 1e15)
+            return ((long)d).ToString(CultureInfo.InvariantCulture);
+        string r = d.ToString("R", CultureInfo.InvariantCulture);
+        if (r.Contains('E')) return r.Replace('E', 'e');
+        if (r.Contains('.')) return r;
+        // .NET prints integral values up to 1e15..1e16 as plain digits; the
+        // shortest form is the exponent form: 1000000000000000 -> 1e+15
+        string sign = r.StartsWith('-') ? "-" : "";
+        string digits = r.TrimStart('-');
+        string sig = digits.TrimEnd('0');
+        return sign + sig[0] + (sig.Length > 1 ? "." + sig[1..] : "") + "e+" + (digits.Length - 1).ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>9.8: the client's zone list, once per process: lower-case
+    /// id to canonical spelling (IANA ids on Linux and macOS).</summary>
+    private static readonly Lazy<Dictionary<string, string>> Zones = new(() =>
+    {
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var z in TimeZoneInfo.GetSystemTimeZones())
+            if (z.HasIanaId) d.TryAdd(z.Id, z.Id);
+        return d;
+    });
 
     /// <summary>Check a raw value against its row and build the SQL literal
     /// from the checked value only (section 5).</summary>
@@ -636,7 +757,7 @@ internal static class SessionSettings
                     return Bad("expected a finite decimal number");
                 if (row.Min is double lo && d < lo) return Bad($"below the minimum {lo.ToString(CultureInfo.InvariantCulture)}");
                 if (row.Max is double hi && d > hi) return Bad($"above the maximum {hi.ToString(CultureInfo.InvariantCulture)}");
-                return d.ToString("R", CultureInfo.InvariantCulture);
+                return NumberLiteral(d);
             }
             case "enum":
             {
@@ -668,7 +789,11 @@ internal static class SessionSettings
     private static string CheckTimeZone(string v, Func<string, string> bad)
     {
         if (v.Equals("UTC", StringComparison.OrdinalIgnoreCase)) return "UTC";
-        if (!TzRe.IsMatch(v)) return bad("expected an IANA time zone name such as Europe/Warsaw; an offset is refused");
+        if (v.Equals("Etc/UTC", StringComparison.OrdinalIgnoreCase)) return "Etc/UTC";
+        if (TzOffset.IsMatch(v)) return bad("an offset is refused; give an IANA time zone name such as Europe/Warsaw");
+        if (!TzRe.IsMatch(v)) return bad("expected an IANA time zone name such as Europe/Warsaw");
+        // case-insensitive match against the zone list, canonical spelling out
+        if (Zones.Value.TryGetValue(v, out var canon)) return canon;
         if (v.StartsWith("posix/", StringComparison.OrdinalIgnoreCase) || v.StartsWith("right/", StringComparison.OrdinalIgnoreCase)
             || v.Equals("localtime", StringComparison.OrdinalIgnoreCase) || v.Equals("posixrules", StringComparison.OrdinalIgnoreCase)
             || v.Equals("Factory", StringComparison.OrdinalIgnoreCase))
@@ -679,7 +804,8 @@ internal static class SessionSettings
         // id to map, so a Windows-only id is never accepted.
         if (OperatingSystem.IsWindows() && !TimeZoneInfo.TryConvertIanaIdToWindowsId(v, out _))
             return bad("not an IANA time zone name known to this client");
-        if (!tz.Id.Equals(v, StringComparison.Ordinal) && !tz.Id.Equals(v, StringComparison.OrdinalIgnoreCase))
+        // a link name (for example US/Eastern) that is not in the list
+        if (!tz.Id.Equals(v, StringComparison.OrdinalIgnoreCase))
             return bad("not an IANA time zone name known to this client");
         return tz.Id;
     }
