@@ -12,6 +12,12 @@ FROM python:3.11-slim@sha256:064f01707f2fc8b06bae86bb43875266c6e41bac7994e77ec5d
 # and wheel are attack surface with no use here: the base image of 2026-11
 # had two fixable High CVEs inside setuptools/_vendor (jaraco.context, wheel).
 RUN python -m pip uninstall -y -q --root-user-action=ignore setuptools wheel pip
+# Debian security fixes reach the archive before upstream rebuilds the base
+# image (2026-11-10: zlib1g CVE-2026-76844 and CVE-2026-85091, fixed in
+# +deb13u1). Apply them at build time; the CI scan checks the result.
+RUN apt-get update -q \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -q --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /airbyte/integration_code
 # smartwire_async is the pure-stdlib transport.
 COPY smartwire-drivers/smartwire-airbyte/smartwire_airbyte ./smartwire_airbyte
