@@ -9,6 +9,22 @@ using System.Text;
 using System.Text.RegularExpressions;
 using SmartAssociates.SmartWire;
 
+// The file tests write their own "machine" files, which only root owns when
+// the suite runs as root. When it runs as a normal user (CI), a file that
+// this user owns reads as root-owned, so the machine-file rule (owner root)
+// is exercised the same way. Tests that fake the owner replace StatOwner
+// themselves; the real owner read is checked with T.RealStat.
+T.RealStat = SessionSettings.StatOwner;
+if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+{
+    uint me = SessionSettings.CurrentUid();
+    if (me != 0)
+    {
+        var realStat = T.RealStat;
+        SessionSettings.StatOwner = fs => { var r = realStat(fs); return (r.Uid == me ? 0u : r.Uid, r.Mode); };
+    }
+}
+
 Offline.Run();
 Console.WriteLine($"SessionSettingsTest offline: {T.Checks} checks, {T.Failures} failures");
 int offlineFailures = T.Failures;
@@ -27,6 +43,7 @@ return T.Failures == 0 ? 0 : 1;
 internal static class T
 {
     public static int Failures, Checks;
+    public static Func<FileStream, (uint Uid, uint Mode)> RealStat = null!;
     public static void Check(bool cond, string msg)
     {
         Checks++;
@@ -298,10 +315,9 @@ internal static class Offline
         env["SMARTWIRE_SESSION_MACHINE_FILE"] = WriteFile("m.conf", "[default]\nclient_user_id = a\n", "666");
         T.Check(T.Err(() => R(env)).Contains("refused machine file"), "world-writable machine file refused");
 
-        var real = SessionSettings.StatOwner;
         var path = WriteFile("m.conf", "[default]\nclient_user_id = a\n", "644");
         uint uid;
-        using (var fs = File.OpenRead(path)) uid = real(fs).Uid;
+        using (var fs = File.OpenRead(path)) uid = T.RealStat(fs).Uid;
         T.Check(uid == SessionSettings.CurrentUid(), "statx reads the owner of a file we created");
 
         // security review: links are refused for the file and its directory
@@ -325,6 +341,7 @@ internal static class Offline
         }
         var e3 = new Dictionary<string, string>(NoFiles()) { ["SMARTWIRE_SESSION_USER_FILE"] = Path.Combine(realDir, "s.conf") };
         T.Check(Sql(R(e3), "client_user_id") == "SET CLIENT_USER_ID TO 'a'", "a plain file in a plain directory is read from the one handle");
+        var real = SessionSettings.StatOwner;
         try
         {
             SessionSettings.StatOwner = _ => (1234, Convert.ToUInt32("644", 8));
