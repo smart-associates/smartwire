@@ -293,11 +293,21 @@ def _read_bom(data, what):
             raise ManifestError("%s block %d runs past the end" % (what, i))
         return data[a:a + ln]
 
+    def text(raw, kind):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ManifestError("%s has a %s that is not UTF-8: %r" % (what, kind, raw))
+
     (cnt,) = u(">I", data, vo)
     p, names = vo + 4, {}
     for _ in range(cnt):
         idx, ln = u(">IB", data, p)
-        names[data[p + 5:p + 5 + ln].decode("ascii", "replace")] = idx
+        name = text(data[p + 5:p + 5 + ln], "var name")
+        if name in names:
+            # A reader that takes the first one could see another tree (#90 review).
+            raise ManifestError("%s has two vars named %s" % (what, name))
+        names[name] = idx
         p += 5 + ln
     if "Paths" not in names:
         raise ManifestError("%s has no Paths tree" % what)
@@ -305,20 +315,36 @@ def _read_bom(data, what):
     if tmagic != b"tree":
         raise ManifestError("%s Paths is not a tree" % what)
 
-    node, seen = child, set()
-    while True:                                 # descend to the first leaf
+    # Walk every node of the tree: each child of each branch node (and its
+    # forward pointer). The leaves found this way must be exactly the leaves
+    # of the forward chain, so no route through the tree hides entries.
+    tree_leaves, seen, stack = set(), set(), [child]
+    while stack:
+        node = stack.pop()
         if node in seen:
             raise ManifestError("%s Paths tree has a loop" % what)
         seen.add(node)
         d = blk(node)
+        leaf, k, fwd, _b = u(">HHII", d, 0)
+        if leaf:
+            tree_leaves.add(node)
+            continue
+        if not k:
+            raise ManifestError("%s Paths has an empty branch node" % what)
+        kids = [u(">I", d, 12 + 8 * j)[0] for j in range(k)]
+        stack.extend(reversed(kids + ([fwd] if fwd else [])))
+    node = child
+    while True:                                 # the leftmost leaf
+        d = blk(node)
         leaf, k, _f, _b = u(">HHII", d, 0)
         if leaf:
             break
-        if not k:
-            raise ManifestError("%s Paths has an empty branch node" % what)
         (node,) = u(">I", d, 12)
-    entries = {}
+    entries, chain = {}, []
     while True:
+        if node in chain or len(chain) > len(tree_leaves):
+            raise ManifestError("%s Paths leaf chain has a loop" % what)
+        chain.append(node)
         leaf, k, fwd, _b = u(">HHII", d, 0)
         if not leaf:
             raise ManifestError("%s Paths leaf chain reaches a branch node" % what)
@@ -328,31 +354,51 @@ def _read_bom(data, what):
             info = u(">BBHHIIIIBI", blk(i2), 0)
             f = blk(i1)
             (parent,) = u(">I", f, 0)
-            name = f[4:].split(b"\0", 1)[0].decode("utf-8", "replace")
+            name = text(f[4:].split(b"\0", 1)[0], "path name")
             if fid in entries:
                 raise ManifestError("%s has duplicate path id %d" % (what, fid))
             entries[fid] = (parent, name, info)
         if not fwd:
             break
-        if fwd in seen:
-            raise ManifestError("%s Paths leaf chain has a loop" % what)
-        seen.add(fwd)
-        d = blk(fwd)
+        node = fwd
+        d = blk(node)
+    if set(chain) != tree_leaves:
+        raise ManifestError("%s Paths leaf chain and tree reach different leaves" % what)
     if len(entries) != count:
         raise ManifestError("%s Paths tree holds %d entries, its header says %d"
                             % (what, len(entries), count))
 
-    out = {}
-    for fid, (parent, name, info) in entries.items():
-        parts, cur, hops = [name], parent, 0
-        while cur:
-            if cur not in entries or hops > len(entries):
+    # Resolve each path once (memoised), so a deep chain costs linear time.
+    paths = {}
+
+    def resolve(fid):
+        pending = []
+        cur = fid
+        while cur not in paths:
+            if cur not in entries or cur in pending:
                 raise ManifestError("%s path id %d has a bad parent chain" % (what, fid))
-            parts.append(entries[cur][1])
-            cur, hops = entries[cur][0], hops + 1
-        path = "/".join(reversed(parts))
+            pending.append(cur)
+            parent, name, _info = entries[cur]
+            if parent == 0:
+                if name != ".":
+                    raise ManifestError("%s top-level entry %r is not the root ." % (what, name))
+                paths[cur] = "."
+                pending.pop()
+                break
+            cur = parent
+        while pending:
+            cur = pending.pop()
+            parent, name, _info = entries[cur]
+            if name in ("", ".", "..") or "/" in name:
+                raise ManifestError("%s has a bad path name %r" % (what, name))
+            paths[cur] = paths[parent] + "/" + name
+        return paths[fid]
+
+    out = {}
+    for fid, (_parent, _name, info) in entries.items():
+        path = resolve(fid)
         rel = path[2:] if path.startswith("./") else path
-        if path != "." and (not path.startswith("./") or _unsafe_member(rel)):
+        if path != "." and _unsafe_member(rel):
             raise ManifestError("%s path leaves the install root: %s" % (what, path))
         typ, _u1, _arch, mode, uid, gid, _mt, size, _u2, ck = info
         if rel in out:

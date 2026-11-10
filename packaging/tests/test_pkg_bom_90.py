@@ -152,3 +152,120 @@ def test_leaf_chain_loop_fails_cleanly():
 def test_truncated_bom_fails_cleanly():
     with pytest.raises(ManifestError):
         va._read_bom(b"BOMStore\0\0\0\1", "t")
+
+
+# ---- a minimal BOMStore writer, for inputs the committed packages lack ----
+
+def _bom_build(entries, leaves=None, dup_paths_var=False):
+    """entries: [(fid, parent, name bytes, typ, mode, size, ck)]. leaves splits
+    the entries over several leaf nodes under one branch node."""
+    blocks = [b""]                          # block 0 is the null block
+
+    def add(b):
+        blocks.append(b)
+        return len(blocks) - 1
+
+    pairs = []
+    for fid, parent, name, typ, mode, size, ck in entries:
+        info = add(struct.pack(">BBHHIIIIBI", typ, 0, 0, mode, 0, 0, 0, size, 0, ck))
+        i0 = add(struct.pack(">II", fid, info))
+        i1 = add(struct.pack(">I", parent) + name + b"\0")
+        pairs.append((i0, i1))
+    groups = leaves or [len(pairs)]
+    leaf_ids, at = [], 0
+    for n in groups:
+        leaf_ids.append(add(b""))
+        at += n
+    at = 0
+    for li, n in enumerate(groups):
+        fwd = leaf_ids[li + 1] if li + 1 < len(leaf_ids) else 0
+        body = b"".join(struct.pack(">II", a, b) for a, b in pairs[at:at + n])
+        blocks[leaf_ids[li]] = struct.pack(">HHII", 1, n, fwd, 0) + body
+        at += n
+    root = leaf_ids[0]
+    if len(leaf_ids) > 1:
+        root = add(struct.pack(">HHII", 0, len(leaf_ids), 0, 0)
+                   + b"".join(struct.pack(">II", l, 0) for l in leaf_ids))
+    tree = add(struct.pack(">4sIIIIB", b"tree", 1, root, 4096, len(entries), 0))
+    names = [(tree, b"Paths")] + ([(tree, b"Paths")] if dup_paths_var else [])
+    vars_ = struct.pack(">I", len(names)) + b"".join(
+        struct.pack(">IB", i, len(n)) + n for i, n in names)
+    heap, addrs = b"", []
+    base = 32
+    for b in blocks:
+        addrs.append((base + len(heap), len(b)))
+        heap += b
+    index = struct.pack(">I", len(blocks)) + b"".join(struct.pack(">II", a, l) for a, l in addrs)
+    io = base + len(heap)
+    vo = io + len(index)
+    head = struct.pack(">8sIIIIII", b"BOMStore", 1, len(blocks), io, len(index), vo, len(vars_))
+    return head + heap + index + vars_
+
+
+_ROOT = (1, 0, b".", 2, 0o40755, 0, 0)
+
+
+def test_writer_control():
+    bom = _bom_build([_ROOT, (2, 1, b"usr", 2, 0o40755, 0, 0)])
+    assert va._read_bom(bom, "t") == {".": (2, 0o40755, 0, 0, 0, 0), "usr": (2, 0o40755, 0, 0, 0, 0)}
+
+
+def test_deep_chain_is_linear():
+    import time
+    n = 20000
+    ents = [_ROOT] + [(i, i - 1, b"a", 2, 0o40755, 0, 0) for i in range(2, n + 2)]
+    bom = _bom_build(ents, leaves=[5000, 5000, 5000, 5001])
+    t = time.time()
+    assert len(va._read_bom(bom, "t")) == n + 1
+    assert time.time() - t < 5
+
+
+def test_two_paths_vars_are_refused():
+    with pytest.raises(ManifestError, match="two vars named Paths"):
+        va._read_bom(_bom_build([_ROOT], dup_paths_var=True), "t")
+
+
+@pytest.mark.parametrize("name", [b"a/b", b"", b"..", b"."])
+def test_bad_names_are_refused(name):
+    with pytest.raises(ManifestError, match="bad path name"):
+        va._read_bom(_bom_build([_ROOT, (2, 1, name, 2, 0o40755, 0, 0)]), "t")
+
+
+def test_non_utf8_name_is_refused():
+    with pytest.raises(ManifestError, match="not UTF-8"):
+        va._read_bom(_bom_build([_ROOT, (2, 1, b"\xff", 2, 0o40755, 0, 0)]), "t")
+
+
+def test_parent_loop_and_unknown_parent_are_refused():
+    with pytest.raises(ManifestError, match="bad parent chain"):
+        va._read_bom(_bom_build([_ROOT, (2, 3, b"a", 2, 0o40755, 0, 0),
+                                 (3, 2, b"b", 2, 0o40755, 0, 0)]), "t")
+    with pytest.raises(ManifestError, match="bad parent chain"):
+        va._read_bom(_bom_build([_ROOT, (2, 9, b"a", 2, 0o40755, 0, 0)]), "t")
+
+
+def test_second_top_level_entry_is_refused():
+    with pytest.raises(ManifestError, match="not the root"):
+        va._read_bom(_bom_build([_ROOT, (2, 0, b"etc", 2, 0o40755, 0, 0)]), "t")
+
+
+def test_leaf_hidden_from_the_chain_is_refused():
+    bom = bytearray(_bom_build([_ROOT, (2, 1, b"a", 2, 0o40755, 0, 0)], leaves=[1, 1]))
+    blocks = _blocks(bytes(bom))
+    for a, ln in blocks:                    # cut the forward link of the first leaf
+        if ln >= 12 and bom[a:a + 2] == b"\0\1" and struct.unpack_from(">I", bom, a + 4)[0]:
+            struct.pack_into(">I", bom, a + 4, 0)
+    with pytest.raises(ManifestError, match="different leaves"):
+        va._read_bom(bytes(bom), "t")
+
+
+def test_type_size_and_extra_entry_are_reported():
+    payload = {"f": (0o100644, 0, 0, b"abc"), "d": (0o40755, 0, 0, None)}
+    ck = va._posix_cksum(b"abc")
+    good = {".": (2, 0o40755, 0, 0, 0, 0), "f": (1, 0o100644, 0, 0, 3, ck), "d": (2, 0o40755, 0, 0, 0, 0)}
+    assert va._bom_problems(dict(good), payload) == []
+    bad = dict(good, f=(1, 0o100644, 0, 0, 4, ck), d=(1, 0o40755, 0, 0, 0, 0), x=(1, 0o100644, 0, 0, 0, 0))
+    problems = va._bom_problems(bad, payload)
+    assert "pkg Bom /f size or checksum differs from the Payload" in problems
+    assert "pkg Bom /d type 1, the Payload has a directory" in problems
+    assert "pkg Bom lists /x, which the Payload does not install" in problems
