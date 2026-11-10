@@ -107,19 +107,13 @@ internal sealed class SessionCatalog
         const string kind = "site catalog";
         if (!Path.IsPathRooted(site))
             throw new SmartWireException($"session settings: {kind} '{site}' (SMARTWIRE_SESSION_CATALOG) is not an absolute path");
-        string key;
-        try
-        {
-            var fi = new FileInfo(site);
-            key = fi.Exists ? $"{site}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}" : "";
-        }
-        catch (Exception e) { throw new SmartWireException($"session settings: cannot read the {kind} '{site}': {e.Message}", e); }
-        lock (CacheLock)
-            if (key.Length > 0 && key == _siteKey && _siteCatalog is not null) return _siteCatalog;
-
-        // 9.1.1: the same trust checks as the machine file; missing = error
+        // 9.1.1 and 9.9.1: the machine-file trust checks run on EVERY load;
+        // missing = error. Only the parse is cached, keyed on path and text.
         string text = SessionSettings.ReadTrustedText(site, kind, machineTrust: true)
             ?? throw new SmartWireException($"session settings: cannot read the {kind} '{site}' (SMARTWIRE_SESSION_CATALOG): the file does not exist");
+        string key = site + "\0" + text;
+        lock (CacheLock)
+            if (key == _siteKey && _siteCatalog is not null) return _siteCatalog;
         var cat = new SessionCatalog();
         foreach (var row in Shipped.Value) cat.Put(row, "shipped catalog");
         foreach (var row in ParseRows(text, $"site catalog '{site}'")) cat.Put(row, $"site catalog '{site}'");
@@ -708,15 +702,24 @@ internal static class SessionSettings
     {
         if (d == Math.Floor(d) && Math.Abs(d) < 1e15)
             return ((long)d).ToString(CultureInfo.InvariantCulture);
+        // 9.9.5: scientific form from the shortest round-trip digits:
+        // first digit, '.' and the rest if any, 'e', exponent with '-' only
+        // when negative, no '+', no leading zeros (1e15, 1.5e20, 1e-7).
         string r = d.ToString("R", CultureInfo.InvariantCulture);
-        if (r.Contains('E')) return r.Replace('E', 'e');
-        if (r.Contains('.')) return r;
-        // .NET prints integral values up to 1e15..1e16 as plain digits; the
-        // shortest form is the exponent form: 1000000000000000 -> 1e+15
         string sign = r.StartsWith('-') ? "-" : "";
-        string digits = r.TrimStart('-');
-        string sig = digits.TrimEnd('0');
-        return sign + sig[0] + (sig.Length > 1 ? "." + sig[1..] : "") + "e+" + (digits.Length - 1).ToString(CultureInfo.InvariantCulture);
+        r = r.TrimStart('-');
+        int exp = 0;
+        int ei = r.IndexOfAny(new[] { 'E', 'e' });
+        if (ei >= 0) { exp = int.Parse(r[(ei + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture); r = r[..ei]; }
+        int dot = r.IndexOf('.');
+        string digits = dot < 0 ? r : r[..dot] + r[(dot + 1)..];
+        int point = dot < 0 ? r.Length : dot;
+        int lz = 0;
+        while (lz < digits.Length - 1 && digits[lz] == '0') lz++;
+        digits = digits[lz..].TrimEnd('0');
+        if (digits.Length == 0) digits = "0";
+        exp += point - lz - 1;
+        return sign + digits[0] + (digits.Length > 1 ? "." + digits[1..] : "") + "e" + exp.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>9.8: the client's zone list, once per process: lower-case
@@ -747,6 +750,7 @@ internal static class SessionSettings
                 }
             case "int":
             {
+                if (v.Length > 64) return Bad("longer than 64 characters");
                 if (!IntRe.IsMatch(v) || !long.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n))
                     return Bad("expected a decimal integer");
                 if (row.Min is double lo && n < lo) return Bad($"below the minimum {lo.ToString(CultureInfo.InvariantCulture)}");
@@ -755,6 +759,7 @@ internal static class SessionSettings
             }
             case "number":
             {
+                if (v.Length > 64) return Bad("longer than 64 characters");
                 if (!NumRe.IsMatch(v) || !double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) || !double.IsFinite(d))
                     return Bad("expected a finite decimal number");
                 if (row.Min is double lo && d < lo) return Bad($"below the minimum {lo.ToString(CultureInfo.InvariantCulture)}");
