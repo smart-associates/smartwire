@@ -584,6 +584,9 @@ public final class WireConnection {
      *  host and port, then close it. The server sends no reply. The caller
      *  must make sure a statement of this connection runs (the guard is in
      *  SmartWireConnection). Without a 'K' message there is nothing to send. */
+    /** True when this session runs over TLS. */
+    public boolean isTls(){ return sock instanceof javax.net.ssl.SSLSocket; }
+
     public void sendCancel() throws IOException {
         if(!haveBackendKey) throw new IOException("cancel: the server sent no BackendKeyData ('K') in the handshake");
         try(Socket c=new Socket()){

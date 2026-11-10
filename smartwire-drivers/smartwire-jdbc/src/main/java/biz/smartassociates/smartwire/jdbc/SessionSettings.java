@@ -386,15 +386,12 @@ final class SessionSettings {
     private static void readFile(Sources src, Catalog cat, Path p, String kind, String owner,
                                  String host, int port, String database, Map<String, Applied> chosen)
             throws SQLException {
-        if (p == null || !Files.exists(p)) return;   // missing: not an error
+        if (p == null || !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;   // missing: not an error
+        checkNotLink(p, kind);
+        java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, owner);
         else if (src.windows) checkWindows(p, kind, src.env);
-        List<String> lines;
-        try {
-            lines = Files.readAllLines(p, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new SQLException("session settings: cannot read the " + kind + " " + p + ": " + e, e);
-        }
+        List<String> lines = java.util.Arrays.asList(readChecked(p, kind, before).split("\\r?\\n", -1));
         // [default] first, then the target section, so the target wins in this file.
         List<String[]> defaults = new ArrayList<>(), target = new ArrayList<>();
         List<String[]> current = null;
@@ -421,6 +418,76 @@ final class SessionSettings {
         }
         for (String[] kv : defaults) put(cat, chosen, kv[0], kv[1], kind + " " + p + " line " + kv[2]);
         for (String[] kv : target) put(cat, chosen, kv[0], kv[1], kind + " " + p + " line " + kv[2]);
+    }
+
+    /** Refuse the file or its directory when it is a symbolic link, a
+     *  junction or another reparse point. Java reports a Windows reparse
+     *  point that is not a symbolic link (a junction, a mount point) as
+     *  isOther() with NOFOLLOW_LINKS. */
+    static void checkNotLink(Path p, String kind) throws SQLException {
+        Path dir = p.toAbsolutePath().getParent();
+        for (Path x : dir == null ? java.util.Arrays.asList(p) : java.util.Arrays.asList(p, dir)) {
+            String what = x == p ? "it" : "its directory " + x;
+            if (Files.isSymbolicLink(x))
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": " + what + " is a symbolic link");
+            java.nio.file.attribute.BasicFileAttributes a = attrs(x, kind);
+            if (a.isOther())
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": " + what
+                    + " is a junction, reparse point or special file");
+            if (x == p && !a.isRegularFile())
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": it is not a regular file");
+        }
+    }
+
+    static java.nio.file.attribute.BasicFileAttributes attrs(Path x, String kind) throws SQLException {
+        try {
+            return Files.readAttributes(x, java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            throw new SQLException("session settings: cannot read the attributes of the " + kind + " " + x + ": " + e, e);
+        }
+    }
+
+    /** Read the file through one channel opened with NOFOLLOW_LINKS, then
+     *  refuse it when the file key, size or modification time differ from
+     *  the values taken at the check, or the channel size differs. Java
+     *  cannot read attributes from an open channel, so the "after" values
+     *  come from the path again (see the report for the limits). */
+    static String readChecked(Path p, String kind, java.nio.file.attribute.BasicFileAttributes before) throws SQLException {
+        byte[] data;
+        long chanSize;
+        try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(p,
+                java.nio.file.StandardOpenOption.READ, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            chanSize = ch.size();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(8192);
+            while (ch.read(buf) >= 0) {
+                out.write(buf.array(), 0, buf.position());
+                buf.clear();
+                if (out.size() > (1 << 20)) throw new SQLException("session settings: the " + kind + " " + p + " is larger than 1 MiB");
+            }
+            data = out.toByteArray();
+        } catch (IOException e) {
+            throw new SQLException("session settings: cannot read the " + kind + " " + p + ": " + e, e);
+        }
+        java.nio.file.attribute.BasicFileAttributes after = attrs(p, kind);
+        String diff = changed(before, after, chanSize, data.length);
+        if (diff != null)
+            throw new SQLException("session settings: refusing the " + kind + " " + p + ": it changed between the check and the read (" + diff + ")");
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(data)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            throw new SQLException("session settings: the " + kind + " " + p + " is not valid UTF-8", e);
+        }
+    }
+
+    /** Pure: null when the identity is the same, else what differs. */
+    static String changed(java.nio.file.attribute.BasicFileAttributes before, java.nio.file.attribute.BasicFileAttributes after,
+                          long channelSize, long bytesRead) {
+        if (!java.util.Objects.equals(before.fileKey(), after.fileKey())) return "file key " + before.fileKey() + " -> " + after.fileKey();
+        if (before.size() != after.size()) return "size " + before.size() + " -> " + after.size();
+        if (!before.lastModifiedTime().equals(after.lastModifiedTime())) return "modified time " + before.lastModifiedTime() + " -> " + after.lastModifiedTime();
+        if (channelSize != before.size() || bytesRead != before.size()) return "read " + bytesRead + " bytes of " + before.size();
+        return null;
     }
 
     /** [host:port/database], each part compared case-insensitively. */

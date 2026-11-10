@@ -45,6 +45,8 @@ public class SessionSettingsTest {
             fileErrors();
             siteCatalog();
             windowsChecks();
+            linksAndRaces();
+            plainCancelWarning();
             failedSetClosesSocket();
             noRoundTripWithoutSettings();
             queryTimeoutAndCancel();
@@ -378,6 +380,67 @@ public class SessionSettingsTest {
         check(SessionSettings.windowsIsCurrentUser("alice", "Alice", null), "user file owner without domain");
         check(!SessionSettings.windowsIsCurrentUser("OTHER\\alice", "alice", "HOST"), "same name, other domain refused");
         check(!SessionSettings.windowsIsCurrentUser("BUILTIN\\Administrators", "alice", "HOST"), "user file owned by Administrators refused");
+    }
+
+    // ---- links, reparse points and check-then-read --------------------------
+
+    static void linksAndRaces() throws Exception {
+        Path real = file("real.conf", "[default]\ntime_zone = UTC\n");
+        Path link = tmp.resolve("link.conf");
+        try {
+            Files.createSymbolicLink(link, real);
+        } catch (UnsupportedOperationException | IOException e) {
+            System.out.println("NOTE: symbolic links not available here: " + e);
+            return;
+        }
+        expectError("symlinked file", () -> resolve(map(SessionSettings.ENV_USER_FILE, link.toString()), null),
+            "user file " + link, "is a symbolic link");
+        Path dangling = tmp.resolve("dangling.conf");
+        Files.createSymbolicLink(dangling, tmp.resolve("absent.conf"));
+        expectError("dangling symlink is not 'missing'", () -> resolve(map(SessionSettings.ENV_USER_FILE, dangling.toString()), null),
+            "is a symbolic link");
+        Path realDir = Files.createDirectory(tmp.resolve("realdir"));
+        Path inDir = realDir.resolve("s.conf");
+        Files.write(inDir, "[default]\ntime_zone = UTC\n".getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(inDir, PosixFilePermissions.fromString("rw-------"));
+        Path linkDir = tmp.resolve("linkdir");
+        Files.createSymbolicLink(linkDir, realDir);
+        expectError("file in a symlinked directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, linkDir.resolve("s.conf").toString()), null),
+            "its directory", "is a symbolic link");
+        check(resolve(map(SessionSettings.ENV_USER_FILE, inDir.toString()), null).statements.size() == 1, "the same file by its real path is read");
+        Path dir = Files.createDirectory(tmp.resolve("adir.conf"));
+        expectError("a directory as the file", () -> resolve(map(SessionSettings.ENV_USER_FILE, dir.toString()), null), "not a regular file");
+        // Identity comparison (pure).
+        java.nio.file.attribute.BasicFileAttributes a = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes.class);
+        check(SessionSettings.changed(a, a, a.size(), a.size()) == null, "same attributes: no change");
+        java.nio.file.attribute.BasicFileAttributes other = Files.readAttributes(inDir, java.nio.file.attribute.BasicFileAttributes.class);
+        String d = SessionSettings.changed(a, other, a.size(), a.size());
+        check(d != null && d.contains("file key"), "a swapped file is refused: " + d);
+        check(String.valueOf(SessionSettings.changed(a, a, a.size() + 1, a.size())).contains("read"), "a channel size difference is refused");
+        Files.write(real, "[default]\ntime_zone = Europe/Warsaw\n".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.attribute.BasicFileAttributes grown = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes.class);
+        check(String.valueOf(SessionSettings.changed(a, grown, a.size(), a.size())).contains("size"), "a rewritten file is refused");
+    }
+
+    static void plainCancelWarning() throws Exception {
+        java.util.logging.Logger log = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+        List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        java.util.logging.Handler h = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord r) {
+                if (r.getLevel() == java.util.logging.Level.WARNING && r.getMessage().contains("plaintext")) seen.add(r.getMessage());
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        log.addHandler(h);
+        try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null)) {
+            check(!c.warnPlainCancelOnce(false), "no warning on a plaintext session");
+            check(c.warnPlainCancelOnce(true), "the first cancel on a TLS session warns");
+            check(!c.warnPlainCancelOnce(true) && !c.warnPlainCancelOnce(true), "later cancels do not warn again");
+            check(seen.size() == 1 && seen.get(0).contains("cancel key"), "exactly one WARNING record: " + seen);
+        } finally {
+            log.removeHandler(h);
+        }
     }
 
     // ---- site catalog --------------------------------------------------------

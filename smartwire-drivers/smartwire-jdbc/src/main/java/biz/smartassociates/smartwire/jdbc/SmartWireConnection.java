@@ -40,6 +40,7 @@ final class SmartWireConnection implements Connection {
      *  null. A cancel is sent only while it is set, under cancelLock. */
     private SmartWireStatement running;
     private final Object cancelLock = new Object();
+    private boolean plainCancelWarned;
 
     SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
         this(p, new SessionSettings.Sources());
@@ -96,6 +97,17 @@ final class SmartWireConnection implements Connection {
         }
     }
 
+    /** NPS does TLS only inside its own handshake, so the CancelRequest goes
+     *  in plaintext even on a TLS session (measured: a TLS-first cancel
+     *  socket hangs). Warn once per connection. Returns true when it warned. */
+    boolean warnPlainCancelOnce(boolean tls) {
+        if (!tls || plainCancelWarned) return false;
+        plainCancelWarned = true;
+        LOG.warning("smartwire: the cancel request of this TLS session goes in plaintext; an observer on the "
+            + "network learns the session's cancel key and can cancel its statements (no data is exposed)");
+        return true;
+    }
+
     int defaultQueryTimeout() { return defaultQueryTimeout; }
 
     /** Tests: the wire client (SHOW answers arrive as NOTICE text there). */
@@ -115,6 +127,7 @@ final class SmartWireConnection implements Connection {
     boolean cancelRunning(SmartWireStatement st) throws SQLException {
         synchronized (cancelLock) {
             if (st == null || running != st || isClosed()) return false;
+            warnPlainCancelOnce(wire.isTls());
             try {
                 wire.sendCancel();
             } catch (IOException e) {
