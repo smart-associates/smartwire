@@ -59,7 +59,13 @@ query_timeout = 600
 
 `[default]` applies to every connection. A section `[host:port/database]` applies when host, port and database are equal to the connection target, case-insensitive, and it wins over `[default]` in the same file.
 
-A missing file is not an error. A file that exists but cannot be read or parsed is an error at connect time, with the path and the line number. On POSIX, the driver refuses a machine file that is group-writable or world-writable, or that is not owned by root, with an error that gives the path and the reason. The user file must be owned by the current user and must not be group-writable or world-writable.
+A missing file is not an error. A file that exists but cannot be read or parsed is an error at connect time, with the path and the line number.
+
+The driver checks each file before it uses it. A refused file is an error that gives the path and the reason, and the driver never skips it:
+
+- **POSIX:** a machine file must be owned by root. A user file must be owned by the current user. Neither may be group-writable or world-writable.
+- **Windows:** a machine file and its folder must be owned by SYSTEM, Administrators or TrustedInstaller. No other account may have a write-type right on either: write, append, delete, delete child, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL. This matters because `C:\ProgramData` lets any user create files (measured: `BUILTIN\Users:(CI)(WD,AD)`). A user file must be owned by the current user.
+- **All systems:** the driver refuses the file, and its folder, if either is a symbolic link, a junction or another reparse point. It checks and reads the same open file, so nobody can swap the file between the check and the read.
 
 ## 5. Values
 
@@ -101,6 +107,8 @@ Each driver maps this to its own API:
 The session setting `query_timeout` gives the default. A per-statement value replaces it.
 
 A cancel must never reach another session. Send it only with the pid and key of this connection, and only while a statement of this connection runs.
+
+On a TLS session the cancel still goes in plaintext. NPS sets up TLS only inside its own handshake, and a cancel socket does not run that handshake (measured on 7.2 and 11.2: a TLS-first cancel socket hangs, and a plaintext cancel works with the connection still usable). An observer on the network then learns the cancel key of this session and can cancel its statements. The observer cannot read data. The driver logs a WARNING once per connection, on the first cancel of a TLS session.
 
 ## 8. Tests that each driver must have
 
