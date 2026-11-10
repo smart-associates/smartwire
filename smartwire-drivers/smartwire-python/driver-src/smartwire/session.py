@@ -144,14 +144,17 @@ def _stat_key(path):
 def _site_rows(path):
     """Reload only when the path, size, times, owner or mode change."""
     label = "named by " + ENV_CATALOG
-    key = _stat_key(path)
-    cached = _SITE_CACHE.get(path)
-    if key is not None and cached is not None and cached[0] == key:
-        return key, cached[1]
+    # s.9.9.1: the trust check runs on every connect; only the parse is
+    # cached.
     f = _open_checked(path, "site catalog", trust="machine")
     if f is None:
         raise SettingError("cannot read the session catalog %s %s: the file "
                            "does not exist" % (label, path))
+    key = _stat_key(path)
+    cached = _SITE_CACHE.get(path)
+    if key is not None and cached is not None and cached[0] == key:
+        f.close()
+        return key, cached[1]
     rows = _parse_catalog(f, label, path)
     _SITE_CACHE[path] = (key, rows)
     return key, rows
@@ -259,6 +262,10 @@ def to_literal(row, value, source):
             raise bad("%r is not true/false/on/off/1/0/yes/no" % (value,))
         return flag, ("TRUE" if flag else "FALSE")
 
+    if kind in ("int", "number") and len(text) > 64:
+        # s.9.9.2: refused before any parse.
+        raise bad("%d characters is too long for a number" % len(text))
+
     if kind == "int":
         if not _INT_RE.match(text):
             raise bad("%r is not a decimal integer" % (value,))
@@ -278,9 +285,7 @@ def to_literal(row, value, source):
         if not math.isfinite(number):
             raise bad("%r is not a finite number" % (value,))
         _check_range(row, number, bad)
-        if number == int(number) and abs(number) < 1e15:
-            return number, str(int(number))
-        return number, repr(number).lower()
+        return number, _number_literal(number)
 
     if kind == "enum":
         for allowed in row.get("allowed") or ():
@@ -321,6 +326,24 @@ def to_literal(row, value, source):
         return canonical, "'" + canonical + "'"
 
     raise bad("the catalog type %r is not supported by this driver" % (kind,))
+
+
+def _number_literal(number):
+    """s.9.9.5: integer digits when integral and below 1e15, else the
+    scientific form of the shortest round-trip digits (1e15, 1.5e20, 1e-7)."""
+    from decimal import Decimal
+    if number == int(number) and abs(number) < 1e15:
+        return str(int(number))
+    sign, digits, exp = Decimal(repr(number)).as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    exponent = exp + len(digits) - 1
+    mantissa = str(digits[0])
+    if len(digits) > 1:
+        mantissa += "." + "".join(str(d) for d in digits[1:])
+    return "%s%se%d" % ("-" if sign else "", mantissa, exponent)
 
 
 def _check_range(row, number, bad):

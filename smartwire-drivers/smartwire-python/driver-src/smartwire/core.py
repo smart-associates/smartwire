@@ -1951,11 +1951,11 @@ class Connection():
     def _cancel_run(self, cursor):
         # cursor None: any run of this connection; else only a run of that
         # cursor (s.9.6.4).
-        self._require_cancel_key("cancel()")
         with self._cancel_lock:
             if self._running is None or (
                     cursor is not None and self._running_cursor is not cursor):
-                return False
+                return False        # s.9.9.4: nothing runs, key or not
+            self._require_cancel_key("cancel()")
             ticket = self._cancel_ticket()
         return self._send_cancel(ticket)
 
@@ -1969,7 +1969,11 @@ class Connection():
         try:
             self._send_cancel(ticket)
         except Exception as exc:
-            # The statement then runs on: say so at WARNING (s.4 rules).
+            # s.9.9.3: the statement runs on, and a later error of it is
+            # not a timeout.
+            with self._cancel_lock:
+                if self._timed_out == seq:
+                    self._timed_out = None
             self.log.warning("query_timeout: the cancel was not sent, the "
                              "statement runs on: %s", exc)
 
