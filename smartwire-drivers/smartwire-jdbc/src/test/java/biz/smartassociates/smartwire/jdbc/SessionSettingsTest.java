@@ -53,6 +53,7 @@ public class SessionSettingsTest {
             cancelSendsOutsideTheLock();
             noticeCap();
             alignment95();
+            review99();
             windowsChecks();
             linksAndRaces();
             plainCancelWarning();
@@ -196,7 +197,7 @@ public class SessionSettingsTest {
         bad("query_timeout", "2147484", "above the maximum 2147483");
         // number (factrel_size_threshold min 1000, no max)
         check(ok("factrel_size_threshold", "1000").equals("1000"), "number at min");
-        check(ok("factrel_size_threshold", "1500.50").equals("1500.5"), "number decimal, invariant");
+        check(ok("factrel_size_threshold", "1500.50").equals("1.5005e3"), "non-integral number in e form: " + ok("factrel_size_threshold", "1500.50"));
         check(ok("factrel_size_threshold", "1e8").equals("100000000"), "number exponent, plain output");
         bad("factrel_size_threshold", "999.99", "below the minimum 1000");
         bad("factrel_size_threshold", "NaN", "finite decimal");
@@ -582,7 +583,10 @@ public class SessionSettingsTest {
                     while ((c = in.read()) > 0) q.write(c);
                     String sql = q.toString(StandardCharsets.UTF_8);
                     queries.add(sql);
-                    if (sql.equals("DELAY")) {
+                    if (sql.equals("FAILLATER")) {
+                        Thread.sleep(1500);
+                        msg(out, 'E', "ERROR:  something else went wrong");
+                    } else if (sql.equals("DELAY")) {
                         Thread.sleep(1300);
                         msg(out, 'C', "SET VARIABLE");
                     } else if (sql.equals("SLOW2")) {
@@ -680,8 +684,7 @@ public class SessionSettingsTest {
             "collide on the name 'timezone'");
         siteError("two site rows collide", site("co3.json", row("site_a", "set", "SET A TO {value}", "int", "null", "\"k\""),
             row("site_b", "set", "SET B TO {value}", "int", "null", "\"K\"")), "collide on the name 'k'");
-        siteError("a normalised spelling of a shipped name is not a replacement", site("co4.json",
-            row("Time-Zone", "set", "SET Y TO {value}", "int", "null", "")), "collide on the name 'time_zone'");
+        check(resolve(map(SessionSettings.ENV_CATALOG, site("co4.json", row("Time-Zone", "set", "SET Y TO {value}", "int", "null", "")).toString()), map("time_zone", "3")).statements.get(0).sql().equals("SET Y TO 3"), "9.9.6: a normalised spelling of a shipped name replaces it");
         siteError("huge rule_order", file("ro.json", "{\"settings\":[" + row("site_r", "set", "SET R TO {value}", "int", "null", "").replace("\"rule_order\":600", "\"rule_order\":1e999999999") + "]}"),
             "rule_order must be an integer");
     }
@@ -765,7 +768,7 @@ public class SessionSettingsTest {
                 int n = f.queries.size();
                 expectError("no K and a timeout", () -> s.executeQuery("SELECT 1"), SmartWireConnection.NO_CANCEL_KEY);
                 check(f.queries.size() == n, "the statement was not sent");
-                expectError("cancel() without K", s::cancel, SmartWireConnection.NO_CANCEL_KEY);
+                // 9.9.4: idle cancel() without K returns (see review99).
             }
         }
         try (FakeServer f = new FakeServer()) {
@@ -841,6 +844,72 @@ public class SessionSettingsTest {
             List<String> n = c.wire().lastNotices;
             check(n.size() == 100, "at most 100 notices kept: " + n.size());
             check(n.get(0).endsWith("n51") && n.get(99).endsWith("n150"), "the last 100 are kept: " + n.get(0) + " .. " + n.get(99));
+        }
+    }
+
+    static void review99() throws Exception {
+        // 9.9.5 number literal examples (pure; no catalog min applies).
+        String[][] lit = {{"1e15", "1e15"}, {"1.5e20", "1.5e20"}, {"1e-7", "1e-7"}, {"2.5e-10", "2.5e-10"},
+            {"999999999999999", "999999999999999"}, {"-42", "-42"}, {"0", "0"}, {"0.5", "5e-1"}, {"-1500.5", "-1.5005e3"},
+            {"123456789012345678", "1.2345678901234568e17"}};
+        for (String[] l : lit) {
+            String got = SessionSettings.numberLiteral(Double.parseDouble(l[0]));
+            check(got.equals(l[1]), "number literal " + l[0] + " -> " + l[1] + " (got " + got + ")");
+        }
+        // 9.9.2 long input
+        char[] c = new char[65]; Arrays.fill(c, '1');
+        bad("inlist_threshold", new String(c), "longer than 64 characters");
+        bad("factrel_size_threshold", new String(c), "longer than 64 characters");
+        check(ok("inlist_threshold", "0000000000000000000000000000000000000000000000000000000000000009").equals("9"), "64 characters is accepted");
+        // 9.9.6 a site row replaces a shipped row by the normalised name
+        Path rep = site("rep.json", row("Priority", "set", "ALTER SESSION SET PRIORITY TO {value}", "enum", "[\"LOW\"]", ""));
+        SessionSettings.Resolved r = resolve(map(SessionSettings.ENV_CATALOG, rep.toString()), map("priority", "low"));
+        check(r.statements.size() == 1 && r.statements.get(0).row.name.equals("Priority"), "site row 'Priority' replaced shipped 'priority'");
+        expectError("the replaced row has the site rules", () -> resolve(map(SessionSettings.ENV_CATALOG, rep.toString()), map("priority", "high")),
+            "expected one of [LOW]");
+        // 9.9.1 trust is re-checked on every connect, even with a cached parse
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) != null) {
+            Path t = site("retrust.json", row("site_rt", "set", "SET RT TO {value}", "int", "null", ""));
+            Files.setPosixFilePermissions(t, PosixFilePermissions.fromString("rw-r--r--"));
+            check(resolve(map(SessionSettings.ENV_CATALOG, t.toString()), map("site_rt", "1")).statements.size() == 1, "site catalog loads");
+            Files.setPosixFilePermissions(t, PosixFilePermissions.fromString("rw-rw-rw-"));
+            siteError("chmod 666 after a load", t, "world-writable");
+        }
+        // 9.9.4 cancel() with nothing running returns, even without a K
+        try (FakeServer f = new FakeServer()) {
+            f.sendKey = false;
+            try (SmartWireConnection cn = connect(f, Collections.emptyMap(), null); Statement s = cn.createStatement()) {
+                try { s.cancel(); check(true, "idle cancel() without K returns"); }
+                catch (SQLException e) { check(false, "idle cancel() without K threw: " + e); }
+            }
+        }
+        // 9.9.3 a failed timer cancel clears the fired flag
+        try (FakeServer f = new FakeServer(); SmartWireConnection cn = connect(f, Collections.emptyMap(), null);
+             Statement s = cn.createStatement()) {
+            SmartWireConnection.beforeCancelSendForTests = () -> { try { f.srv.close(); } catch (IOException e) { /* closed */ } };
+            java.util.logging.Logger log = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+            List<String> warn = Collections.synchronizedList(new ArrayList<>());
+            java.util.logging.Handler h = new java.util.logging.Handler() {
+                @Override public void publish(java.util.logging.LogRecord rec) {
+                    if (rec.getLevel() == java.util.logging.Level.WARNING) warn.add(rec.getMessage());
+                }
+                @Override public void flush() { }
+                @Override public void close() { }
+            };
+            log.addHandler(h);
+            try {
+                s.setQueryTimeout(1);
+                s.execute("FAILLATER");
+                check(false, "FAILLATER returned");
+            } catch (SQLTimeoutException e) {
+                check(false, "a later unrelated error was reported as a timeout: " + e);
+            } catch (SQLException e) {
+                check(e.getMessage().contains("something else went wrong"), "the later error is reported as itself: " + e.getMessage());
+            } finally {
+                SmartWireConnection.beforeCancelSendForTests = null;
+                log.removeHandler(h);
+            }
+            check(warn.stream().anyMatch(w -> w.contains("cancel failed") && w.contains("cause")), "WARNING with the cause: " + warn);
         }
     }
 

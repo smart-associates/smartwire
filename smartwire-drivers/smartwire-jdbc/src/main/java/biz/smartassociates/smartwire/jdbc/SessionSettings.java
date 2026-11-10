@@ -160,8 +160,8 @@ final class SessionSettings {
             if (!r.apply.equals("set") && !CLIENT_ROWS.contains(normalise(r.name)))
                 throw new SQLException("session setting '" + r.name + "': apply=client is not implemented by this driver");
         Map<String, Row> merged = new LinkedHashMap<>();
-        for (Row r : base.rows) merged.put(r.name, r);
-        for (Row r : siteRows) merged.put(r.name, r);   // 9.1.5: replace only by the same name
+        for (Row r : base.rows) merged.put(normalise(r.name), r);
+        for (Row r : siteRows) merged.put(normalise(r.name), r);   // 9.9.6: replace by the normalised name
         Catalog c = new Catalog(new ArrayList<>(merged.values()));
         synchronized (SessionSettings.class) { siteKey = key; siteCatalog = c; }
         return c;
@@ -300,6 +300,7 @@ final class SessionSettings {
                 }
             }
             case "int": {
+                if (v.length() > 64) throw new SQLException(bad + "longer than 64 characters");   // 9.9.2
                 if (!INT.matcher(v).matches()) throw new SQLException(bad + "expected a decimal integer");
                 long n;
                 try { n = Long.parseLong(v.startsWith("+") ? v.substring(1) : v); }
@@ -310,6 +311,7 @@ final class SessionSettings {
             case "number": {
                 // 9.3: a finite IEEE double; never BigDecimal on raw input (a
                 // huge exponent costs memory or throws a runtime exception).
+                if (v.length() > 64) throw new SQLException(bad + "longer than 64 characters");   // 9.9.2
                 if (!NUMBER.matcher(v).matches()) throw new SQLException(bad + "expected a finite decimal number");
                 double d;
                 try { d = Double.parseDouble(v); }
@@ -354,8 +356,11 @@ final class SessionSettings {
      *  round-trip form with a lower-case e. */
     static String numberLiteral(double d) {
         if (d == Math.rint(d) && Math.abs(d) < 1e15) return Long.toString((long) d);
-        String s = Double.toString(d).replace('E', 'e');
-        return s.replace(".0e", "e");
+        // 9.9.5: d.ddde<exp> from the round-trip digits of Double.toString.
+        BigDecimal bd = new BigDecimal(Double.toString(d)).stripTrailingZeros();
+        String digits = bd.unscaledValue().abs().toString();
+        int exp = digits.length() - 1 - bd.scale();
+        return (d < 0 ? "-" : "") + digits.charAt(0) + (digits.length() > 1 ? "." + digits.substring(1) : "") + "e" + exp;
     }
 
     private static void checkRange(BigDecimal n, Row r, String bad) throws SQLException {

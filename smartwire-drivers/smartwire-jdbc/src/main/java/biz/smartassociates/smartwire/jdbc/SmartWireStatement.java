@@ -63,9 +63,11 @@ class SmartWireStatement implements Statement {
                         // 9.6.2: only this run; a late timer does nothing.
                         fired.set(true);   // before the send: the error can arrive at once
                         if (!connection.cancelRun(run)) fired.set(false);
-                    } catch (SQLException e) {
+                    } catch (SQLException | RuntimeException e) {
+                        fired.set(false);   // 9.9.3: a later error is not a timeout
                         SmartWireConnection.LOG.warning("query timeout of " + timeout
-                            + " s expired but the cancel failed: " + e.getMessage());
+                            + " s expired but the cancel failed, the statement runs on: " + e.getMessage()
+                            + (e.getCause() != null ? " (cause: " + e.getCause() + ")" : ""));
                     }
                 }, timeout, java.util.concurrent.TimeUnit.SECONDS);
             }
