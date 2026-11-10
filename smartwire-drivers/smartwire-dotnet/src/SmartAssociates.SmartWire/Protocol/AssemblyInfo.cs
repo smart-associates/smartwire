@@ -4,3 +4,4 @@ using System.Runtime.CompilerServices;
 
 [assembly: InternalsVisibleTo("TlsPinTest")]
 [assembly: InternalsVisibleTo("AuthSecurityTest")]
+[assembly: InternalsVisibleTo("SessionSettingsTest")]
