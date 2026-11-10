@@ -335,8 +335,12 @@ internal static class Offline
             e = T.Err(() => R(env));
             T.Check(e.Contains("owner uid 1234 is not the current user"), "user file of another user refused: " + e);
             SessionSettings.StatOwner = _ => (0, Convert.ToUInt32("644", 8));
-            SessionSettings.CurrentUid = () => 0;
+            SessionSettings.CurrentUid = () => 1000;
+            T.Check(T.Err(() => R(env)) == "OK", "9.5 user file owned by root is accepted for a non-root user");
+            SessionSettings.StatOwner = _ => (1000, Convert.ToUInt32("644", 8));
             T.Check(T.Err(() => R(env)) == "OK", "user file owned by the current user is accepted");
+            SessionSettings.StatOwner = _ => (1001, Convert.ToUInt32("644", 8));
+            T.Check(T.Err(() => R(env)).Contains("owner uid 1001 is not the current user (1000) or root (0)"), "9.5 user file of uid 1001 refused for uid 1000");
         }
         finally
         {

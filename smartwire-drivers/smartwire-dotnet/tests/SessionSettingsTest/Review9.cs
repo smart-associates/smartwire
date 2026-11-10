@@ -93,6 +93,9 @@ internal static class Review9
         u = WriteFile("twice2.conf", "[default]\ntimezone = UTC\n[nz.example:5480/SALES]\ntime_zone = Europe/Paris\n");
         var r = R(NoFiles(("SMARTWIRE_SESSION_USER_FILE", u)));
         T.Check(Sql(r, "time_zone") == "SET TIME ZONE 'Europe/Paris'", "9.2 target section replaces [default] across alias, no error");
+        u = WriteFile("twosec.conf", "[nz.example:5480/SALES]\ntime_zone = UTC\n[default]\n[NZ.EXAMPLE:5480/sales]\ntime_zone = UTC\n");
+        e = T.Err(() => R(NoFiles(("SMARTWIRE_SESSION_USER_FILE", u))));
+        T.Check(e.Contains($"'{u}' line 4: a second section [NZ.EXAMPLE:5480/sales] for the same target as [nz.example:5480/SALES] at line 1"), "9.2 two sections for the target: path and both lines: " + e);
         e = T.Err(() => R(NoFiles(("SMARTWIRE_SESSION_TIME_ZONE", "UTC"), ("SMARTWIRE_SESSION_TIMEZONE", "UTC"))));
         T.Check(e.Contains("is given twice in the environment"), "9.2 environment twice: " + e);
         e = T.Err(() => R(NoFiles(), new() { ["session.timezone"] = "UTC", ["session.time_zone"] = "UTC" }));

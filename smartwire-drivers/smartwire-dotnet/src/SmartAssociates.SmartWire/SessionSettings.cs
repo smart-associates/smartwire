@@ -386,6 +386,7 @@ internal static class SessionSettings
         var dflt = new List<(string, string, string)>();
         var target = new List<(string, string, string)>();
         string targetLabel = "";
+        int targetLine = 0;
         List<(string, string, string)>? current = null;
         bool inSection = false;
         string label = "";
@@ -411,8 +412,8 @@ internal static class SessionSettings
                            && m.Groups["d"].Value.Equals(database, StringComparison.OrdinalIgnoreCase);
                 if (hit && targetLabel.Length > 0 && targetLabel != sec)
                     throw new SmartWireException(
-                        $"session settings: {kind} '{path}' line {ln}: a second section [{sec}] for the same target as [{targetLabel}]");
-                if (hit) targetLabel = sec;
+                        $"session settings: {kind} '{path}' line {ln}: a second section [{sec}] for the same target as [{targetLabel}] at line {targetLine}");
+                if (hit && targetLabel.Length == 0) { targetLabel = sec; targetLine = ln; }
                 current = hit ? target : null;
                 continue;
             }
@@ -605,10 +606,11 @@ internal static class SessionSettings
         if ((st.mode & 0x12) != 0) // S_IWGRP 020 | S_IWOTH 002
             throw new SmartWireException(
                 $"session settings: refused {kind} '{path}': it is group-writable or world-writable (mode {Convert.ToString(st.mode & 0xFFF, 8)})");
+        // 9.5: machine file root only; user file the current uid or root
         uint want = machine ? 0u : CurrentUid();
-        if (st.uid != want)
+        if (st.uid != want && (machine || st.uid != 0))
             throw new SmartWireException(
-                $"session settings: refused {kind} '{path}': owner uid {st.uid} is not {(machine ? "root (0)" : $"the current user ({want})")}");
+                $"session settings: refused {kind} '{path}': owner uid {st.uid} is not {(machine ? "root (0)" : $"the current user ({want}) or root (0)")}");
     }
 
     // ---- Windows owner and ACL (security review of #102) -------------------
