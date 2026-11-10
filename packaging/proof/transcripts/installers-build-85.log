@@ -1,4 +1,4 @@
-Installers, build 84 (SMARTWIRE_BUILD_NUMBER=84), 2026-11-10, version 0.2.6,
+Installers, build 85 (SMARTWIRE_BUILD_NUMBER=85), 2026-11-10, version 0.2.6,
 from branch session-settings-102. Hosts are not named here (see
 test_no_internal_identifiers_in_repo.py).
 
@@ -36,6 +36,10 @@ uninstall on each platform.
 Build 83 includes the build-82 deb change (#103): each deb has its own setup
 directory, /usr/local/share/<package>/setup.
 
-Build 84 replaces build 83: after the build-83 rebuild, a CI run under load found two
-query_timeout defects (an unrelated error reported as a timeout; one shared
-JDBC timer thread that a slow cancel blocked), fixed in all three drivers.
+Build 85 replaces builds 83 and 84. Build 84 carried the query_timeout fixes
+from a CI run under load, but its JDBC jar came from an incremental
+"mvn package" in a target/ with class files from local test runs, so the
+jar differed from a clean build of src/. build.py now deletes target/
+first. The jar is not byte-reproducible (#108), so it is built once, by the
+jdbc rpm step; the jdbc deb, msi and pkg use --skip-build and carry the same
+jar, which check_jdbc_jar.py matches to a clean build of src/.
