@@ -30,6 +30,14 @@ public final class WireConnection {
     Socket sock; InputStream in; OutputStream out;
     public String host, database, user;
     int hsVersion, protocol1, protocol2;
+    /** #102: target port and the BackendKeyData ('K') pid and secret key,
+     *  kept for the CancelRequest of docs/session-settings.md section 7. */
+    int port;
+    volatile int backendPid, backendKey;
+    volatile boolean haveBackendKey;
+    /** #102: the NOTICE bodies of the last query() call, in arrival order.
+     *  NPS answers SHOW with a NOTICE "X is Y". */
+    public final java.util.List<String> lastNotices = new java.util.ArrayList<>();
 
     // Kerberos connection properties (set by the JDBC Driver from URL/Properties
     // before connect() runs; both optional — default is the ambient ticket
@@ -449,7 +457,7 @@ public final class WireConnection {
     }
 
     public void connect(String host, int port, String db, String user, String pw, int securityLevel) throws Exception {
-        this.host=host; this.database=db; this.user=user;
+        this.host=host; this.database=db; this.user=user; this.port=port;
         sock=new Socket(host,port); sock.setTcpNoDelay(true);
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
 
@@ -541,7 +549,10 @@ public final class WireConnection {
             int r=readByte();
             if(r!='R'&&r!='N'&&r!='E') readN(8); // ignore 8
             if(r=='R'){ readN(4); }
-            else if(r=='K'){ readN(8); }
+            else if(r=='K'){ byte[] k=readN(8);   // #102: int32 pid, int32 key
+                backendPid=((k[0]&0xFF)<<24)|((k[1]&0xFF)<<16)|((k[2]&0xFF)<<8)|(k[3]&0xFF);
+                backendKey=((k[4]&0xFF)<<24)|((k[5]&0xFF)<<16)|((k[6]&0xFF)<<8)|(k[7]&0xFF);
+                haveBackendKey=true; }
             else if(r=='Z'){ break; }
             else if(r=='E'){ byte[] e=readN(500); throw new IOException("auth-resp 'E': "+new String(e,StandardCharsets.UTF_8).trim()); }
             else if(r=='N'){ /* notice */ }
@@ -560,6 +571,28 @@ public final class WireConnection {
         query("set DateStyle to 'ISO'"); // stable, unambiguous date parsing
     }
     public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
+
+    /** CancelRequest magic (docs/session-settings.md section 7). */
+    static final int CANCEL_REQUEST_CODE=80877102;
+
+    /** The 16-byte CancelRequest: int32 16, int32 80877102, int32 pid, int32 key. */
+    static byte[] cancelRequest(int pid, int key){
+        return cat(i32(16), i32(CANCEL_REQUEST_CODE), i32(pid), i32(key));
+    }
+
+    /** #102: send a CancelRequest for THIS session on a new socket to the same
+     *  host and port, then close it. The server sends no reply. The caller
+     *  must make sure a statement of this connection runs (the guard is in
+     *  SmartWireConnection). Without a 'K' message there is nothing to send. */
+    public void sendCancel() throws IOException {
+        if(!haveBackendKey) throw new IOException("cancel: the server sent no BackendKeyData ('K') in the handshake");
+        try(Socket c=new Socket()){
+            c.connect(new java.net.InetSocketAddress(host,port), 10000);
+            c.setTcpNoDelay(true);
+            OutputStream o=c.getOutputStream();
+            o.write(cancelRequest(backendPid, backendKey)); o.flush();
+        }
+    }
     public void close() throws IOException { if(sock!=null) sock.close(); }
 
     // ---- Query + result decoding (increment 1b) --------------------------
@@ -862,6 +895,7 @@ public final class WireConnection {
         out.write(msg); out.flush();
         Result res=null;
         lastUpdateCount=-1;
+        lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
         // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
@@ -924,7 +958,11 @@ public final class WireConnection {
                 drainToReady();
                 throw new IOException("query error: "+emsg);
             }
-            case 'N': case 'P': case 'L': {  // notice / portal name / log — informational, skip body
+            case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
+                lastNotices.add(new String(readN(readI32()),StandardCharsets.UTF_8).trim());
+                break;
+            }
+            case 'P': case 'L': {      // portal name / log — informational, skip body
                 readN(readI32());
                 break;
             }

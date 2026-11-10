@@ -2,6 +2,7 @@ package biz.smartassociates.smartwire.jdbc;
 
 import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
 
+import java.io.IOException;
 import java.sql.*;
 import java.util.Map;
 import java.util.Properties;
@@ -29,8 +30,27 @@ final class SmartWireConnection implements Connection {
     private boolean closed;
     private boolean autoCommit = true;
 
+    static final java.util.logging.Logger LOG =
+        java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+
+    /** #102: the default query timeout in seconds from the session setting
+     *  query_timeout (0 = no limit). A statement copies it at creation. */
+    private final int defaultQueryTimeout;
+    /** #102 section 7: the statement of THIS connection that runs now, or
+     *  null. A cancel is sent only while it is set, under cancelLock. */
+    private SmartWireStatement running;
+    private final Object cancelLock = new Object();
+
     SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
+        this(p, new SessionSettings.Sources());
+    }
+
+    SmartWireConnection(SmartWireDriver.Params p, SessionSettings.Sources sources) throws SQLException {
         this.database = p.database;
+        // #102: resolve and check every setting BEFORE the socket opens, so a
+        // configuration error costs no login.
+        SessionSettings.Resolved settings = SessionSettings.resolve(sources, p.session, p.host, p.port, p.database);
+        this.defaultQueryTimeout = settings.queryTimeoutSeconds;
         this.wire = new WireConnection();
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
@@ -48,6 +68,60 @@ final class SmartWireConnection implements Connection {
         } catch (Exception e) {
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
+        }
+        applySettings(settings);
+    }
+
+    /** #102 section 6: run the active set rows in rule_order, one statement
+     *  each. A failure closes the connection; a statement is never skipped.
+     *  No setting given: no round trip. */
+    private void applySettings(SessionSettings.Resolved settings) throws SQLException {
+        if (settings.queryTimeoutSource != null && LOG.isLoggable(java.util.logging.Level.FINE))
+            LOG.fine("session setting query_timeout = " + settings.queryTimeoutSeconds + " s (from "
+                + settings.queryTimeoutSource + "), applied by the driver");
+        for (SessionSettings.Applied a : settings.statements) {
+            String sql = a.sql();
+            try {
+                wire.query(sql);
+            } catch (IOException e) {
+                closed = true;
+                try { wire.close(); } catch (IOException ce) {
+                    LOG.warning("close after a failed session setting: " + ce);
+                }
+                throw new SQLException("session setting '" + a.row.name + "' (from " + a.source
+                    + ") failed, the connection is closed: " + e.getMessage(), e);
+            }
+            if (LOG.isLoggable(java.util.logging.Level.FINE))
+                LOG.fine("applied session setting " + a.row.name + " = " + a.value + " (from " + a.source + "): " + sql);
+        }
+    }
+
+    int defaultQueryTimeout() { return defaultQueryTimeout; }
+
+    /** Tests: the wire client (SHOW answers arrive as NOTICE text there). */
+    WireConnection wire() { return wire; }
+
+    /** Mark st as the running statement of this connection. */
+    void beginRun(SmartWireStatement st) {
+        synchronized (cancelLock) { running = st; }
+    }
+
+    void endRun(SmartWireStatement st) {
+        synchronized (cancelLock) { if (running == st) running = null; }
+    }
+
+    /** #102 section 7: send a CancelRequest with this connection's pid and key,
+     *  only while st runs. Returns false (nothing sent) when st does not run. */
+    boolean cancelRunning(SmartWireStatement st) throws SQLException {
+        synchronized (cancelLock) {
+            if (st == null || running != st || isClosed()) return false;
+            try {
+                wire.sendCancel();
+            } catch (IOException e) {
+                throw new SQLException("cancel failed: " + e.getMessage(), e);
+            }
+            LOG.fine("sent a cancel request for the running statement");
+            return true;
         }
     }
 

@@ -90,6 +90,10 @@ public class SmartWireDriver implements Driver {
         // A configured-but-wrong path must fail loudly, never silently fall
         // back, per the "fail loud on bad config" rule.
         public String winSsoHelperPath;
+        /** #102: the session.&lt;name&gt; keys of the URL and Properties, without
+         *  the prefix, in arrival order (Properties after the URL, so a
+         *  Properties key replaces a URL key). Checked at connect time. */
+        public final java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
     }
 
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
@@ -138,6 +142,12 @@ public class SmartWireDriver implements Driver {
     }
 
     private static void apply(Params p, String k, String v) {
+        if (k.startsWith(SessionSettings.PROPERTY_PREFIX)) {
+            // #102: like every other URL key, the value is taken as written (no
+            // percent-decoding); use Properties for a value with & or =.
+            p.session.put(k.substring(SessionSettings.PROPERTY_PREFIX.length()), v);
+            return;
+        }
         switch (k) {
             case "user": p.user = v; break;
             case "password": p.password = v; break;

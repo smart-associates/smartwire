@@ -1,0 +1,566 @@
+package biz.smartassociates.smartwire.jdbc;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+
+/**
+ * Offline checks for session settings (#102), one group per item of
+ * docs/session-settings.md section 8. No network except a local fake server
+ * on 127.0.0.1; no appliance, no credentials.
+ */
+public class SessionSettingsTest {
+
+    static int checks, failures;
+    static Path tmp;
+
+    public static void main(String[] args) throws Exception {
+        tmp = Files.createTempDirectory("sw-session-");
+        try {
+            catalogCopy();
+            names();
+            types();
+            unknownAndInactive();
+            quoting();
+            precedence();
+            fileErrors();
+            siteCatalog();
+            failedSetClosesSocket();
+            noRoundTripWithoutSettings();
+            queryTimeoutAndCancel();
+        } finally {
+            deleteTree(tmp);
+        }
+        System.out.println("SessionSettingsTest: " + checks + " checks, " + failures + " failures");
+        if (failures > 0) System.exit(1);
+    }
+
+    // ---- helpers ---------------------------------------------------------------
+
+    static void check(boolean ok, String what) {
+        checks++;
+        if (!ok) { failures++; System.out.println("FAIL: " + what); }
+    }
+
+    interface Body { void run() throws Exception; }
+
+    /** The body must throw SQLException whose message holds every part. */
+    static void expectError(String what, Body b, String... parts) {
+        try {
+            b.run();
+            check(false, what + ": no error");
+        } catch (Exception e) {
+            String m = String.valueOf(e.getMessage());
+            boolean ok = e instanceof SQLException;
+            for (String p : parts) ok &= m.contains(p);
+            check(ok, what + ": got " + e);
+        }
+    }
+
+    static SessionSettings.Sources sources(Map<String, String> env) {
+        SessionSettings.Sources s = new SessionSettings.Sources();
+        Map<String, String> e = new HashMap<>(env);
+        e.putIfAbsent(SessionSettings.ENV_MACHINE_FILE, "");
+        e.putIfAbsent(SessionSettings.ENV_USER_FILE, "");
+        s.env = e;
+        s.machineOwner = System.getProperty("user.name");   // tests do not run as root
+        s.userOwner = System.getProperty("user.name");
+        return s;
+    }
+
+    static Path file(String name, String text) throws IOException {
+        Path p = tmp.resolve(name);
+        Files.write(p, text.getBytes(StandardCharsets.UTF_8));
+        try { Files.setPosixFilePermissions(p, PosixFilePermissions.fromString("rw-------")); }
+        catch (UnsupportedOperationException ignore) { /* not POSIX */ }
+        return p;
+    }
+
+    static SessionSettings.Resolved resolve(Map<String, String> env, Map<String, String> conn) throws SQLException {
+        return SessionSettings.resolve(sources(env), conn, "nz1.example.com", 5480, "SALES");
+    }
+
+    static Map<String, String> map(String... kv) {
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
+    }
+
+    static SessionSettings.Applied find(SessionSettings.Resolved r, String name) {
+        for (SessionSettings.Applied a : r.statements) if (a.row.name.equals(name)) return a;
+        return null;
+    }
+
+    static SessionSettings.Row row(String name) throws SQLException {
+        return SessionSettings.loadCatalog(Collections.emptyMap()).lookup(name);
+    }
+
+    // ---- a catalog copy equal to the source --------------------------------
+
+    static void catalogCopy() throws Exception {
+        Path src = null;
+        for (Path d = Paths.get(System.getProperty("user.dir")).toAbsolutePath(); d != null; d = d.getParent()) {
+            Path c = d.resolve("smartwire-drivers").resolve("session-settings.json");
+            if (Files.exists(c)) { src = c; break; }
+            c = d.resolve("session-settings.json");
+            if (Files.exists(c) && d.getFileName() != null && d.getFileName().toString().equals("smartwire-drivers")) { src = c; break; }
+        }
+        check(src != null, "the source catalog smartwire-drivers/session-settings.json is found from " + System.getProperty("user.dir"));
+        if (src == null) return;
+        byte[] shipped;
+        try (InputStream in = SessionSettings.class.getResourceAsStream(SessionSettings.CATALOG_RESOURCE)) {
+            check(in != null, "the catalog resource is on the class path");
+            if (in == null) return;
+            shipped = in.readAllBytes();
+        }
+        check(Arrays.equals(shipped, Files.readAllBytes(src)),
+            "the shipped catalog copy is byte-equal to " + src + " (copy the source file over the resource)");
+        check(SessionSettings.loadCatalog(Collections.emptyMap()).rows.size() == 28, "the shipped catalog has 28 rows");
+    }
+
+    // ---- names -------------------------------------------------------------------
+
+    static void names() throws Exception {
+        check(SessionSettings.normalise("  Time-Zone ").equals("time_zone"), "normalise trims, lowers, maps '-'");
+        check(SessionSettings.normalise("client.application name").equals("client_application_name"), "normalise maps '.' and ' '");
+        check(row("TIMEZONE").name.equals("time_zone"), "an alias matches its row");
+        check(row("Application-Name").name.equals("client_application_name"), "an alias goes through the same normalise");
+        check(row("statement.timeout").name.equals("query_timeout"), "query_timeout alias");
+    }
+
+    // ---- every type: good values, bad values, limits -------------------------
+
+    static String ok(String name, String raw) throws SQLException {
+        return SessionSettings.checkValue(row(name), raw, "test");
+    }
+
+    static void bad(String name, String raw, String reason) {
+        expectError("bad " + name + "=" + raw, () -> ok(name, raw), "'" + name + "'", "(from test)", reason);
+    }
+
+    static void types() throws Exception {
+        // bool
+        for (String t : new String[]{"true", "ON", "1", "Yes"}) check(ok("enable_hashjoin", t).equals("TRUE"), "bool true: " + t);
+        for (String f : new String[]{"false", "Off", "0", "NO"}) check(ok("enable_hashjoin", f).equals("FALSE"), "bool false: " + f);
+        bad("enable_hashjoin", "maybe", "expected true/false");
+        bad("enable_hashjoin", "", "expected true/false");
+        // int with limits (inlist_threshold 2..2147483647, query_timeout 0..2147483)
+        check(ok("inlist_threshold", "2").equals("2"), "int at min");
+        check(ok("inlist_threshold", "2147483647").equals("2147483647"), "int at max");
+        check(ok("inlist_threshold", "+10").equals("10"), "int with sign");
+        bad("inlist_threshold", "1", "below the minimum 2");
+        bad("inlist_threshold", "2147483648", "above the maximum");
+        bad("inlist_threshold", "99999999999999999999999", "above the maximum");
+        bad("inlist_threshold", "3.5", "decimal integer");
+        bad("inlist_threshold", "1e3", "decimal integer");
+        bad("inlist_threshold", "5; DROP", "decimal integer");
+        check(ok("query_timeout", "0").equals("0"), "query_timeout 0");
+        bad("query_timeout", "-1", "below the minimum 0");
+        bad("query_timeout", "2147484", "above the maximum 2147483");
+        // number (factrel_size_threshold min 1000, no max)
+        check(ok("factrel_size_threshold", "1000").equals("1000"), "number at min");
+        check(ok("factrel_size_threshold", "1500.50").equals("1500.5"), "number decimal, invariant");
+        check(ok("factrel_size_threshold", "1e8").equals("100000000"), "number exponent, plain output");
+        bad("factrel_size_threshold", "999.99", "below the minimum 1000");
+        bad("factrel_size_threshold", "NaN", "finite decimal");
+        bad("factrel_size_threshold", "Infinity", "finite decimal");
+        bad("factrel_size_threshold", "1,5", "finite decimal");
+        // enum
+        check(ok("priority", "low").equals("LOW"), "enum is case-insensitive, upper case");
+        check(ok("priority", "Critical").equals("CRITICAL"), "enum allowed spelling");
+        bad("priority", "URGENT", "expected one of");
+        bad("priority", "LOW; DROP TABLE t", "expected one of");
+        // string (max_length 512, printable ASCII)
+        check(ok("client_application_name", "Finance ETL").equals("Finance ETL"), "string plain");
+        char[] max = new char[512]; Arrays.fill(max, 'a');
+        check(ok("client_application_name", new String(max)).length() == 512, "string at max_length");
+        bad("client_application_name", new String(max) + "a", "longer than 512");
+        bad("client_application_name", "tab\there", "printable ASCII");
+        bad("client_application_name", "café", "printable ASCII");
+        bad("client_application_name", "line\nbreak", "printable ASCII");
+        // timezone
+        check(ok("time_zone", "Europe/Warsaw").equals("Europe/Warsaw"), "timezone IANA name");
+        check(ok("time_zone", "europe/warsaw").equals("Europe/Warsaw"), "timezone is case-insensitive, canonical spelling");
+        check(ok("time_zone", "UTC").equals("UTC"), "timezone UTC is accepted");
+        bad("time_zone", "+05:30", "offset is not allowed");
+        bad("time_zone", "-02:00", "offset is not allowed");
+        bad("time_zone", "Mars/Olympus", "not an IANA time zone");
+        bad("time_zone", "", "offset is not allowed");
+    }
+
+    // ---- unknown name and inactive row -------------------------------------
+
+    static void unknownAndInactive() {
+        expectError("unknown name", () -> resolve(Collections.emptyMap(), map("no_such_thing", "1")),
+            "unknown session setting 'no_such_thing' (from connection property session.no_such_thing)");
+        expectError("inactive row", () -> resolve(Collections.emptyMap(), map("enable_hashagg", "on")),
+            "session setting 'enable_hashagg' is not enabled: ", "(from connection property session.enable_hashagg)");
+        expectError("needs-implementation row", () -> resolve(map("SMARTWIRE_SESSION_DATESTYLE", "ISO"), null),
+            "session setting 'DATESTYLE' is not enabled: ", "(from environment variable SMARTWIRE_SESSION_DATESTYLE)");
+        try {
+            String reason = row("enable_hashagg").reasonExcluded;
+            check(reason != null && !reason.isEmpty(), "the inactive row has a reason_excluded");
+            resolve(Collections.emptyMap(), map("enable_hashagg", "on"));
+        } catch (SQLException e) {
+            try { check(e.getMessage().contains(row("enable_hashagg").reasonExcluded), "the error carries reason_excluded"); }
+            catch (SQLException x) { check(false, x.toString()); }
+        }
+    }
+
+    // ---- quoting -------------------------------------------------------------
+
+    /** The statement with every '...' literal removed (with '' inside). */
+    static String outsideLiterals(String sql) {
+        return sql.replaceAll("'([^']|'')*'", "''");
+    }
+
+    static void quoting() throws Exception {
+        String evil = "x'; DROP TABLE t; --";
+        SessionSettings.Resolved r = resolve(Collections.emptyMap(), map("client_application_name", evil));
+        String sql = find(r, "client_application_name").sql();
+        check(sql.equals("SET CLIENT_APPLICATION_NAME TO 'x''; DROP TABLE t; --'"), "one literal, quote doubled: " + sql);
+        check(!outsideLiterals(sql).toUpperCase().contains("DROP"), "DROP is never outside the literal: " + sql);
+        check(outsideLiterals(sql).equals("SET CLIENT_APPLICATION_NAME TO ''"), "exactly one literal: " + outsideLiterals(sql));
+        // Every non-string type refuses the same text rather than quoting it.
+        for (String n : new String[]{"enable_hashjoin", "inlist_threshold", "factrel_size_threshold", "priority", "time_zone"})
+            expectError("injection in " + n, () -> resolve(Collections.emptyMap(), map(n, evil)), "invalid value", n);
+    }
+
+    // ---- sources and precedence ----------------------------------------------
+
+    static void precedence() throws Exception {
+        Path machine = file("machine.conf", String.join("\n",
+            "# machine file", "; also a comment", "[default]",
+            "client_application_name = machine", "client_user_id = machine", "client_workstation_name = machine",
+            "client_accounting_string = machine", "priority = normal",
+            "[NZ1.EXAMPLE.COM:5480/sales]", "inlist_threshold = 50",
+            "[other.example.com:5480/SALES]", "inlist_threshold = 60", ""));
+        Path user = file("user.conf", String.join("\n",
+            "[nz1.example.com:5480/SALES]", "client_user_id = user-target",
+            "[default]", "client_user_id = user-default", "client_workstation_name = user",
+            "client_accounting_string = user", "time_zone = Europe/Warsaw", ""));
+        Map<String, String> env = map(
+            SessionSettings.ENV_MACHINE_FILE, machine.toString(),
+            SessionSettings.ENV_USER_FILE, user.toString(),
+            "SMARTWIRE_SESSION_CLIENT_WORKSTATION_NAME", "env",
+            "SMARTWIRE_SESSION_client-accounting-string", "env",
+            "SMARTWIRE_SESSION_QUERY_TIMEOUT", "30");
+        SessionSettings.Resolved r = resolve(env, map("client.accounting.string", "conn"));
+        check(find(r, "client_application_name").value.equals("machine"), "machine file alone");
+        check(find(r, "client_application_name").source.equals("machine file " + machine + " line 4"), "source names file and line: " + find(r, "client_application_name").source);
+        check(find(r, "client_user_id").value.equals("user-target"), "user > machine, and target section wins over [default] in the same file");
+        check(find(r, "client_workstation_name").value.equals("env"), "environment > user");
+        check(find(r, "client_workstation_name").source.equals("environment variable SMARTWIRE_SESSION_CLIENT_WORKSTATION_NAME"), "env source");
+        check(find(r, "client_accounting_string").value.equals("conn"), "connection > environment");
+        check(find(r, "client_accounting_string").source.equals("connection property session.client.accounting.string"), "connection source");
+        check(find(r, "inlist_threshold").value.equals("50"), "target section matched case-insensitively; other host ignored");
+        check(find(r, "priority").value.equals("NORMAL"), "enum from file");
+        check(find(r, "time_zone").value.equals("Europe/Warsaw"), "timezone from user file");
+        check(r.queryTimeoutSeconds == 30 && r.queryTimeoutSource.startsWith("environment"), "query_timeout is a client row, from env");
+        check(find(r, "query_timeout") == null, "query_timeout is never sent as SQL");
+        // rule_order
+        List<Integer> orders = new ArrayList<>();
+        for (SessionSettings.Applied a : r.statements) orders.add(a.row.ruleOrder);
+        List<Integer> sorted = new ArrayList<>(orders); Collections.sort(sorted);
+        check(orders.equals(sorted) && orders.get(0) == 10, "statements in rule_order: " + orders);
+        // The URL form and Properties both feed session.* keys; Properties win.
+        Properties props = new Properties();
+        props.setProperty("session.priority", "high");
+        SmartWireDriver.Params p = SmartWireDriver.parse(
+            "jdbc:smartwire://h:5480/DB?session.priority=low&session.time_zone=UTC&user=u", props);
+        check("high".equals(p.session.get("priority")) && "UTC".equals(p.session.get("time_zone")) && "u".equals(p.user),
+            "URL and Properties session.* keys, Properties last: " + p.session);
+        // An empty file variable switches that file off.
+        SessionSettings.Resolved off = resolve(map(SessionSettings.ENV_MACHINE_FILE, "", SessionSettings.ENV_USER_FILE, ""), null);
+        check(off.isEmpty(), "both files off and nothing else: no settings");
+        // A missing file is not an error.
+        SessionSettings.Resolved missing = resolve(map(SessionSettings.ENV_USER_FILE, tmp.resolve("nope.conf").toString()), null);
+        check(missing.isEmpty(), "a missing file is not an error");
+    }
+
+    // ---- file errors and POSIX checks ----------------------------------------
+
+    static void fileErrors() throws Exception {
+        Path badLine = file("bad.conf", "[default]\n\ntime_zone Europe/Warsaw\n");
+        expectError("unparsable line", () -> resolve(map(SessionSettings.ENV_USER_FILE, badLine.toString()), null),
+            badLine.toString(), "line 3");
+        Path noSection = file("nosec.conf", "time_zone = UTC\n");
+        expectError("setting outside a section", () -> resolve(map(SessionSettings.ENV_USER_FILE, noSection.toString()), null),
+            noSection.toString(), "line 1", "section");
+        Path badSection = file("badsec.conf", "[whatever]\ntime_zone = UTC\n");
+        expectError("bad section", () -> resolve(map(SessionSettings.ENV_USER_FILE, badSection.toString()), null),
+            badSection.toString(), "line 1");
+        Path badValue = file("badval.conf", "[default]\ntime_zone = +05:30\n");
+        expectError("bad value in a file", () -> resolve(map(SessionSettings.ENV_USER_FILE, badValue.toString()), null),
+            "user file " + badValue + " line 2", "offset");
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) == null) {
+            System.out.println("NOTE: no POSIX attributes here; the permission checks are not run");
+            return;
+        }
+        Path gw = file("gw.conf", "[default]\ntime_zone = UTC\n");
+        Files.setPosixFilePermissions(gw, PosixFilePermissions.fromString("rw-rw----"));
+        expectError("group-writable machine file", () -> resolve(map(SessionSettings.ENV_MACHINE_FILE, gw.toString()), null),
+            "machine file " + gw, "group-writable or world-writable");
+        Path ww = file("ww.conf", "[default]\ntime_zone = UTC\n");
+        Files.setPosixFilePermissions(ww, PosixFilePermissions.fromString("rw-r--rw-"));
+        expectError("world-writable user file", () -> resolve(map(SessionSettings.ENV_USER_FILE, ww.toString()), null),
+            "user file " + ww, "world-writable");
+        Path good = file("good.conf", "[default]\ntime_zone = UTC\n");
+        SessionSettings.Sources s = sources(map(SessionSettings.ENV_MACHINE_FILE, good.toString()));
+        s.machineOwner = "root-but-not-me";
+        expectError("machine file not owned by root", () -> SessionSettings.resolve(s, null, "h", 5480, "D"),
+            "machine file " + good, "owned by '" + System.getProperty("user.name") + "', not by 'root-but-not-me'");
+        SessionSettings.Sources u = sources(map(SessionSettings.ENV_USER_FILE, good.toString()));
+        u.userOwner = "someone-else";
+        expectError("user file owned by another user", () -> SessionSettings.resolve(u, null, "h", 5480, "D"),
+            "user file " + good, "not by 'someone-else'");
+        // The default owners: machine file root, user file the current user.
+        SessionSettings.Sources d = new SessionSettings.Sources();
+        check("root".equals(d.machineOwner) && System.getProperty("user.name").equals(d.userOwner), "default owners");
+    }
+
+    // ---- site catalog --------------------------------------------------------
+
+    static void siteCatalog() throws Exception {
+        Path off = file("site-off.json", "{\"version\":1,\"settings\":[{\"rule_order\":10,\"name\":\"time_zone\",\"aliases\":[\"timezone\"],"
+            + "\"apply\":\"set\",\"sql_template\":\"SET TIME ZONE {value}\",\"show\":\"TIME ZONE\",\"type\":\"timezone\","
+            + "\"allowed\":null,\"min\":null,\"max\":null,\"max_length\":null,\"is_active\":false,\"status\":\"rejected\","
+            + "\"reason_excluded\":\"site policy: the zone comes from the server\"}]}");
+        expectError("a site row switches time_zone off", () -> resolve(map(SessionSettings.ENV_CATALOG, off.toString()), map("timezone", "UTC")),
+            "session setting 'timezone' is not enabled: site policy: the zone comes from the server");
+        check(resolve(Collections.emptyMap(), map("timezone", "UTC")).statements.size() == 1, "without the site file the row is on");
+
+        Path add = file("site-add.json", "{\"version\":1,\"settings\":[{\"rule_order\":500,\"name\":\"site_knob\",\"aliases\":[\"knob\"],"
+            + "\"apply\":\"set\",\"sql_template\":\"SET SITE_KNOB TO {value}\",\"show\":\"SITE_KNOB\",\"type\":\"int\","
+            + "\"allowed\":null,\"min\":1,\"max\":9,\"max_length\":null,\"is_active\":true,\"status\":\"enabled\",\"reason_excluded\":null}]}");
+        SessionSettings.Resolved r = resolve(map(SessionSettings.ENV_CATALOG, add.toString()), map("knob", "7", "priority", "low"));
+        check(find(r, "site_knob") != null && find(r, "site_knob").sql().equals("SET SITE_KNOB TO 7"), "a site row adds a setting");
+        check(r.statements.get(r.statements.size() - 1).row.name.equals("site_knob"), "a site row sorts by its rule_order");
+        expectError("site row limits", () -> resolve(map(SessionSettings.ENV_CATALOG, add.toString()), map("knob", "10")), "above the maximum 9");
+        expectError("without the site file the name is unknown", () -> resolve(Collections.emptyMap(), map("knob", "7")), "unknown session setting 'knob'");
+
+        expectError("missing site catalog", () -> resolve(map(SessionSettings.ENV_CATALOG, tmp.resolve("none.json").toString()), null),
+            "cannot read the site catalog", "none.json");
+        Path broken = file("broken.json", "{\"settings\": [ {\"name\": }");
+        expectError("malformed site catalog", () -> resolve(map(SessionSettings.ENV_CATALOG, broken.toString()), null),
+            "broken.json", "not valid JSON");
+    }
+
+    // ---- a fake NPS: handshake, BackendKeyData, simple queries, cancel -------
+
+    static final class FakeServer implements AutoCloseable {
+        static final int PID = 4242, KEY = 0x5EC12E7;
+        final ServerSocket srv = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+        final List<String> queries = Collections.synchronizedList(new ArrayList<>());
+        final List<byte[]> cancels = Collections.synchronizedList(new ArrayList<>());
+        final java.util.concurrent.CountDownLatch cancelled = new java.util.concurrent.CountDownLatch(1);
+        volatile Socket session;
+        /** Statements that fail with this server error. */
+        final Map<String, String> errors = new HashMap<>();
+
+        FakeServer() throws IOException {
+            Thread t = new Thread(() -> {
+                try {
+                    while (true) {
+                        Socket s = srv.accept();
+                        if (session == null) { session = s; Thread h = new Thread(() -> serve(s)); h.setDaemon(true); h.start(); }
+                        else readCancel(s);
+                    }
+                } catch (IOException closed) { /* done */ }
+            });
+            t.setDaemon(true);
+            t.start();
+        }
+
+        int port() { return srv.getLocalPort(); }
+
+        void readCancel(Socket s) {
+            try (Socket c = s) {
+                c.setSoTimeout(2000);
+                byte[] b = new DataInputStream(c.getInputStream()).readNBytes(16);
+                cancels.add(b);
+                cancelled.countDown();
+            } catch (IOException e) { cancels.add(new byte[0]); }
+        }
+
+        static void msg(OutputStream o, char type, String body) throws IOException {
+            byte[] b = body.getBytes(StandardCharsets.UTF_8);
+            o.write(type); o.write(new byte[4]);
+            o.write(new byte[]{(byte) (b.length >>> 24), (byte) (b.length >>> 16), (byte) (b.length >>> 8), (byte) b.length});
+            o.write(b);
+        }
+
+        void serve(Socket s) {
+            try {
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                OutputStream out = s.getOutputStream();
+                while (true) {   // handshake: 'N' to every frame until CLIENT_DONE
+                    int len = in.readInt();
+                    byte[] body = in.readNBytes(len - 4);
+                    int op = ((body[0] & 0xFF) << 8) | (body[1] & 0xFF);
+                    if (op == 1000) break;
+                    out.write('N'); out.flush();
+                }
+                out.write('R'); out.write(new byte[4]);                      // AUTH_OK
+                out.write('K'); out.write(new byte[8]);                      // marker + length
+                out.write(new byte[]{0, 0, (byte) (PID >>> 8), (byte) PID,
+                    (byte) (KEY >>> 24), (byte) (KEY >>> 16), (byte) (KEY >>> 8), (byte) KEY});
+                out.write('Z'); out.write(new byte[8]);
+                out.flush();
+                while (true) {
+                    int p = in.read();
+                    if (p < 0) return;
+                    in.readNBytes(4);
+                    java.io.ByteArrayOutputStream q = new java.io.ByteArrayOutputStream();
+                    int c;
+                    while ((c = in.read()) > 0) q.write(c);
+                    String sql = q.toString(StandardCharsets.UTF_8);
+                    queries.add(sql);
+                    if (sql.equals("SLOW")) {
+                        // Runs until a CancelRequest arrives (at most 20 s).
+                        if (cancelled.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                            msg(out, 'E', "ERROR:  Query was cancelled.");
+                        else msg(out, 'C', "SELECT");
+                    } else if (errors.containsKey(sql)) {
+                        msg(out, 'E', errors.get(sql));
+                    } else if (sql.startsWith("SELECT")) {
+                        out.write('T'); out.write(new byte[4]);
+                        byte[] t = {0, 1, 'x', 0, 0, 0, 0, 23, 0, 4, 0, 0, 0, 0, 0};
+                        out.write(new byte[]{0, 0, 0, (byte) t.length}); out.write(t);
+                        out.write('D'); out.write(new byte[4]);
+                        byte[] d = {(byte) 0x80, 0, 0, 0, 5, '1'};
+                        out.write(new byte[]{0, 0, 0, (byte) d.length}); out.write(d);
+                        msg(out, 'C', "SELECT");
+                    } else {
+                        msg(out, 'C', "SET VARIABLE");
+                    }
+                    out.write('Z'); out.write(new byte[8]);
+                    out.flush();
+                }
+            } catch (Exception e) { /* client closed */ }
+        }
+
+        /** True when the client closed the session socket (EOF within 2 s). */
+        boolean sessionClosedByClient() throws Exception {
+            Thread.sleep(100);
+            for (int i = 0; i < 20; i++) {
+                if (session != null && session.isClosed()) return true;
+                try {
+                    session.setSoTimeout(100);
+                    if (session.getInputStream().read() < 0) return true;
+                } catch (java.net.SocketTimeoutException e) { /* still open */ }
+                catch (IOException e) { return true; }
+            }
+            return false;
+        }
+
+        @Override public void close() throws IOException { srv.close(); if (session != null) session.close(); }
+    }
+
+    static SmartWireConnection connect(FakeServer f, Map<String, String> env, Properties props) throws SQLException {
+        SmartWireDriver.Params p = SmartWireDriver.parse("jdbc:smartwire://127.0.0.1:" + f.port() + "/SALES?user=u", props);
+        return new SmartWireConnection(p, sources(env));
+    }
+
+    static void failedSetClosesSocket() throws Exception {
+        try (FakeServer f = new FakeServer()) {
+            f.errors.put("ALTER SESSION SET PRIORITY TO CRITICAL", "ERROR:  ALTER SESSION: request exceeds maximum priority limit.");
+            Properties props = new Properties();
+            props.setProperty("session.time_zone", "UTC");
+            props.setProperty("session.priority", "critical");
+            props.setProperty("session.inlist_threshold", "9");
+            expectError("a failed SET fails the connection", () -> connect(f, Collections.emptyMap(), props),
+                "session setting 'priority'", "(from connection property session.priority)",
+                "request exceeds maximum priority limit", "the connection is closed");
+            check(f.queries.contains("SET TIME ZONE 'UTC'"), "the earlier setting ran first: " + f.queries);
+            check(!f.queries.contains("SET INLIST_THRESHOLD TO 9"), "nothing runs after the failed setting: " + f.queries);
+            check(f.sessionClosedByClient(), "the driver closed the socket after the failed SET");
+        }
+    }
+
+    static void noRoundTripWithoutSettings() throws Exception {
+        try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null)) {
+            check(f.queries.size() == 2, "no setting: only the two bootstrap statements: " + f.queries);
+            try (Statement s = c.createStatement()) {
+                check(s.getQueryTimeout() == 0, "default query timeout is 0 (no limit)");
+            }
+        }
+        try (FakeServer f = new FakeServer()) {
+            Properties props = new Properties();
+            props.setProperty("session.application_name", "x'; DROP TABLE t; --");
+            try (SmartWireConnection c = connect(f, Collections.emptyMap(), props)) {
+                check(f.queries.size() == 3, "one setting: one statement: " + f.queries);
+                for (String q : f.queries)
+                    check(!outsideLiterals(q).toUpperCase().contains("DROP"), "no DROP outside a literal on the wire: " + q);
+            }
+        }
+    }
+
+    static void queryTimeoutAndCancel() throws Exception {
+        try (FakeServer f = new FakeServer()) {
+            Properties props = new Properties();
+            props.setProperty("session.query_timeout", "1");
+            try (SmartWireConnection c = connect(f, Collections.emptyMap(), props); Statement s = c.createStatement()) {
+                check(s.getQueryTimeout() == 1, "session query_timeout is the statement default");
+                // Guard: cancel() with no statement running sends nothing.
+                s.cancel();
+                Thread.sleep(200);
+                check(f.cancels.isEmpty(), "idle cancel() sends no CancelRequest");
+                Statement other = c.createStatement();
+                long t0 = System.nanoTime();
+                try {
+                    s.executeQuery("SLOW");
+                    check(false, "SLOW returned; expected a timeout");
+                } catch (SQLTimeoutException e) {
+                    double sec = (System.nanoTime() - t0) / 1e9;
+                    check(e.getMessage().contains("query timeout of 1 s expired"), "timeout error text: " + e.getMessage());
+                    check(e.getMessage().contains("Query was cancelled."), "timeout error carries the server text");
+                    check(sec >= 0.9 && sec < 5, "timeout after about 1 s: " + sec);
+                    check("57014".equals(e.getSQLState()), "SQLState 57014");
+                }
+                check(f.cancels.size() == 1, "exactly one CancelRequest: " + f.cancels.size());
+                if (!f.cancels.isEmpty()) {
+                    java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(f.cancels.get(0));
+                    check(f.cancels.get(0).length == 16 && b.getInt() == 16 && b.getInt() == 80877102
+                        && b.getInt() == FakeServer.PID && b.getInt() == FakeServer.KEY,
+                        "CancelRequest = 16, 80877102, pid, key (big-endian)");
+                }
+                other.cancel();   // another statement of this connection does not run
+                try (ResultSet rs = s.executeQuery("SELECT 1")) {
+                    check(rs.next() && "1".equals(rs.getString(1)), "the connection is usable after the timeout");
+                }
+                Thread.sleep(200);
+                check(f.cancels.size() == 1, "cancel() of a statement that does not run sends nothing");
+                expectError("negative timeout", () -> s.setQueryTimeout(-1), "query timeout must be 0");
+                s.setQueryTimeout(0);
+                check(s.getQueryTimeout() == 0, "setQueryTimeout replaces the session default");
+            }
+        }
+    }
+
+    static void deleteTree(Path p) throws IOException {
+        if (!Files.exists(p)) return;
+        try (java.util.stream.Stream<Path> w = Files.walk(p)) {
+            w.sorted(java.util.Comparator.reverseOrder()).forEach(x -> { try { Files.delete(x); } catch (IOException e) { System.out.println("WARNING: " + e); } });
+        }
+    }
+}
