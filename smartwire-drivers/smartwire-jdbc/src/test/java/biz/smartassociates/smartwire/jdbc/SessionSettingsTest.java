@@ -44,6 +44,7 @@ public class SessionSettingsTest {
             precedence();
             fileErrors();
             siteCatalog();
+            windowsChecks();
             failedSetClosesSocket();
             noRoundTripWithoutSettings();
             queryTimeoutAndCancel();
@@ -336,6 +337,47 @@ public class SessionSettingsTest {
         // The default owners: machine file root, user file the current user.
         SessionSettings.Sources d = new SessionSettings.Sources();
         check("root".equals(d.machineOwner) && System.getProperty("user.name").equals(d.userOwner), "default owners");
+    }
+
+    // ---- Windows owner and ACL rules (pure functions; no Windows needed) -----
+
+    static java.nio.file.attribute.AclEntry ace(String who, java.nio.file.attribute.AclEntryType t,
+                                                java.nio.file.attribute.AclEntryPermission... perms) {
+        java.nio.file.attribute.UserPrincipal up = () -> who;
+        return java.nio.file.attribute.AclEntry.newBuilder().setType(t).setPrincipal(up)
+            .setPermissions(perms).build();
+    }
+
+    static void windowsChecks() {
+        java.nio.file.attribute.AclEntryType A = java.nio.file.attribute.AclEntryType.ALLOW,
+            D = java.nio.file.attribute.AclEntryType.DENY;
+        java.nio.file.attribute.AclEntryPermission R = java.nio.file.attribute.AclEntryPermission.READ_DATA;
+        List<java.nio.file.attribute.AclEntry> safe = Arrays.asList(
+            ace("NT AUTHORITY\\SYSTEM", A, java.nio.file.attribute.AclEntryPermission.values()),
+            ace("BUILTIN\\Administrators", A, java.nio.file.attribute.AclEntryPermission.values()),
+            ace("BUILTIN\\Users", A, R, java.nio.file.attribute.AclEntryPermission.READ_ATTRIBUTES),
+            ace("Everyone", D, java.nio.file.attribute.AclEntryPermission.WRITE_DATA));
+        for (String o : new String[]{"NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators", "NT SERVICE\\TrustedInstaller", "builtin\\administrators"})
+            check(SessionSettings.windowsMachineRefusal(o, safe) == null, "trusted owner with a read-only Users ACE: " + o);
+        String r = SessionSettings.windowsMachineRefusal("HOST\\alice", safe);
+        check(r != null && r.contains("owned by 'HOST\\alice'"), "non-admin owner refused: " + r);
+        for (java.nio.file.attribute.AclEntryPermission p : SessionSettings.WINDOWS_WRITE)
+            for (String who : new String[]{"BUILTIN\\Users", "NT AUTHORITY\\Authenticated Users", "Everyone", "CREATOR OWNER", "HOST\\alice"}) {
+                List<java.nio.file.attribute.AclEntry> acl = new ArrayList<>(safe);
+                acl.add(ace(who, A, R, p));
+                String why = SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", acl);
+                check(why != null && why.contains(who) && why.contains(p.name()), "Allow " + p + " to " + who + " refused: " + why);
+            }
+        // The measured ProgramData case: Users:(CI)(WD,AD) inherited by the directory.
+        List<java.nio.file.attribute.AclEntry> pd = new ArrayList<>(safe);
+        pd.add(java.nio.file.attribute.AclEntry.newBuilder().setType(A).setPrincipal(() -> "BUILTIN\\Users")
+            .setPermissions(java.nio.file.attribute.AclEntryPermission.WRITE_DATA, java.nio.file.attribute.AclEntryPermission.APPEND_DATA)
+            .setFlags(java.nio.file.attribute.AclEntryFlag.DIRECTORY_INHERIT).build());
+        check(SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", pd) != null, "inherited Users (WD,AD) on the directory refused");
+        check(SessionSettings.windowsIsCurrentUser("HOST\\alice", "alice", "HOST"), "user file owner DOMAIN\\user");
+        check(SessionSettings.windowsIsCurrentUser("alice", "Alice", null), "user file owner without domain");
+        check(!SessionSettings.windowsIsCurrentUser("OTHER\\alice", "alice", "HOST"), "same name, other domain refused");
+        check(!SessionSettings.windowsIsCurrentUser("BUILTIN\\Administrators", "alice", "HOST"), "user file owned by Administrators refused");
     }
 
     // ---- site catalog --------------------------------------------------------

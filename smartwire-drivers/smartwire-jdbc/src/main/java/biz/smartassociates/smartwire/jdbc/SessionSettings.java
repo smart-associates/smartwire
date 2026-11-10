@@ -387,7 +387,8 @@ final class SessionSettings {
                                  String host, int port, String database, Map<String, Applied> chosen)
             throws SQLException {
         if (p == null || !Files.exists(p)) return;   // missing: not an error
-        checkPosix(p, kind, owner);
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, owner);
+        else if (src.windows) checkWindows(p, kind, src.env);
         List<String> lines;
         try {
             lines = Files.readAllLines(p, StandardCharsets.UTF_8);
@@ -461,6 +462,81 @@ final class SessionSettings {
         if (owner == null || !owner.equals(actual))
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": it is owned by '" + actual + "', not by '" + owner + "'");
+    }
+
+    // ---- section 4.1 on Windows (security review of #102) ---------------------
+
+    /** Owners a Windows machine file and its directory may have. Java gives
+     *  names, not SIDs: these are the English names of S-1-5-18,
+     *  S-1-5-32-544 and the TrustedInstaller service SID. On a Windows with
+     *  other localised account names the file is refused (fail closed). */
+    static final Set<String> WINDOWS_TRUSTED = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    static {
+        WINDOWS_TRUSTED.addAll(java.util.Arrays.asList(
+            "NT AUTHORITY\\SYSTEM", "SYSTEM",
+            "BUILTIN\\Administrators", "Administrators",
+            "NT SERVICE\\TrustedInstaller", "TrustedInstaller"));
+    }
+
+    /** Rights that let a principal change the file or plant one in the
+     *  directory. Java maps GENERIC_WRITE/GENERIC_ALL to these specific bits
+     *  only after Windows expands them; see the limits in the report. */
+    static final Set<java.nio.file.attribute.AclEntryPermission> WINDOWS_WRITE = java.util.EnumSet.of(
+        java.nio.file.attribute.AclEntryPermission.WRITE_DATA,
+        java.nio.file.attribute.AclEntryPermission.APPEND_DATA,
+        java.nio.file.attribute.AclEntryPermission.DELETE,
+        java.nio.file.attribute.AclEntryPermission.DELETE_CHILD,
+        java.nio.file.attribute.AclEntryPermission.WRITE_ACL,
+        java.nio.file.attribute.AclEntryPermission.WRITE_OWNER);
+
+    static void checkWindows(Path p, String kind, Map<String, String> env) throws SQLException {
+        try {
+            if (kind.equals("machine file")) {
+                Path dir = p.toAbsolutePath().getParent();
+                for (Path x : dir == null ? java.util.Arrays.asList(p) : java.util.Arrays.asList(p, dir)) {
+                    java.nio.file.attribute.AclFileAttributeView v =
+                        Files.getFileAttributeView(x, java.nio.file.attribute.AclFileAttributeView.class);
+                    if (v == null) throw new SQLException("session settings: refusing the " + kind + " " + p
+                        + ": cannot read the owner and ACL of " + x);
+                    String why = windowsMachineRefusal(v.getOwner().getName(), v.getAcl());
+                    if (why != null) throw new SQLException("session settings: refusing the " + kind + " " + p
+                        + ": " + (x == p ? "the file" : "its directory " + x) + " " + why);
+                }
+            } else {
+                java.nio.file.attribute.FileOwnerAttributeView v =
+                    Files.getFileAttributeView(p, java.nio.file.attribute.FileOwnerAttributeView.class);
+                String owner = v == null ? "?" : v.getOwner().getName();
+                if (!windowsIsCurrentUser(owner, System.getProperty("user.name"), env.get("USERDOMAIN")))
+                    throw new SQLException("session settings: refusing the " + kind + " " + p
+                        + ": it is owned by '" + owner + "', not by the current user");
+            }
+        } catch (IOException e) {
+            throw new SQLException("session settings: cannot read the owner or ACL of the " + kind + " " + p + ": " + e, e);
+        }
+    }
+
+    /** Pure check: null when the owner and the ACL are safe, else the reason. */
+    static String windowsMachineRefusal(String owner, List<java.nio.file.attribute.AclEntry> acl) {
+        if (!WINDOWS_TRUSTED.contains(owner))
+            return "is owned by '" + owner + "', not by SYSTEM, Administrators or TrustedInstaller";
+        for (java.nio.file.attribute.AclEntry e : acl) {
+            if (e.type() != java.nio.file.attribute.AclEntryType.ALLOW) continue;
+            if (WINDOWS_TRUSTED.contains(e.principal().getName())) continue;
+            Set<java.nio.file.attribute.AclEntryPermission> w = java.util.EnumSet.noneOf(java.nio.file.attribute.AclEntryPermission.class);
+            w.addAll(e.permissions());
+            w.retainAll(WINDOWS_WRITE);
+            if (!w.isEmpty()) return "lets '" + e.principal().getName() + "' write it (" + w + ")";
+        }
+        return null;
+    }
+
+    /** DOMAIN-backslash-user or a bare user, against user.name (and USERDOMAIN when set). */
+    static boolean windowsIsCurrentUser(String owner, String user, String domain) {
+        if (owner == null || user == null) return false;
+        int bs = owner.indexOf('\\');
+        String name = bs < 0 ? owner : owner.substring(bs + 1);
+        if (!name.equalsIgnoreCase(user)) return false;
+        return bs < 0 || domain == null || domain.isEmpty() || owner.substring(0, bs).equalsIgnoreCase(domain);
     }
 
     // ---- minimal JSON reader (the jar has zero dependencies) -----------------
