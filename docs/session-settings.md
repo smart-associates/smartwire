@@ -120,3 +120,45 @@ On a TLS session the cancel still goes in plaintext. NPS sets up TLS only inside
 - A failed `SET` fails the connection and closes the socket.
 - A catalog copy equal to the source.
 - Live, on NPS 7.2 and 11.2: set each active row, `SHOW` it back, and check a timeout cancel. The live tests run only when the lab environment variables are set. They are never skipped silently in a release run.
+
+## 9. Rules added after the review (2026-11-10)
+
+These rules decide questions that the first version left open. All three drivers must follow them in the same way.
+
+### 9.1 The site catalog
+1. The file that `SMARTWIRE_SESSION_CATALOG` names gets the same trust checks as the machine file. On POSIX it must be owned by root and must not be group-writable or world-writable. On Windows it must be owned by SYSTEM, Administrators or TrustedInstaller, with no write right for any other account, on the file and its folder. On all systems a link or reparse point is refused. A refused site catalog is an error at connect time.
+2. A site row may only use `apply = set`. An `apply = client` row is accepted only when its `name` is a client setting that the driver implements; today that is only `query_timeout`. Any other client row is an error: `session setting '<name>': apply=client is not implemented by this driver`.
+3. A `sql_template` must contain `{value}` exactly once. It must start with `SET ` or `ALTER SESSION SET `, case-insensitive. It must not contain `;`, a quote, `--` or `/*`. A row that breaks this rule is an error when the catalog loads.
+4. Each `allowed` value of an `enum` row must match `^[A-Za-z0-9_]+$`. This applies to shipped and site rows. A row that breaks it is an error when the catalog loads.
+5. Two rows whose names or aliases collide after normalisation, in the merged catalog, are an error when the catalog loads. A site row replaces a shipped row only by the same `name`.
+
+### 9.2 Names given twice
+A setting given twice in one source is an error, whether by name or by alias: `session setting '<name>' is given twice in <source> (as '<a>' and '<b>')`. In a file, each section is its own source. The target section replaces `[default]` setting by setting, after normalisation, so `timezone` in `[default]` and `time_zone` in the target section is not an error, and the target section wins.
+
+### 9.3 Values
+- **number:** the input must match `^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`, and it must parse to a finite IEEE double. The driver refuses an infinite or NaN result and any parse failure with the normal value error, never with a runtime exception. The literal is the integer digits when the value is integral and its magnitude is below 1e15. Otherwise it is the shortest round-trip form with a lower-case `e`.
+- **int:** the input must match `^[+-]?[0-9]+$`, and it must fit in a 64-bit integer before the range check. An overflow is the normal value error.
+- **timezone:** the match against the client's zone list is case-insensitive, and the driver sends the canonical spelling. The driver refuses any name that matches `(?i)(^[+\-0-9])|((^|/)(gmt|utc|ut|uct)[+\-]?[0-9])|[+]`, because NPS falls back to UTC in silence for offsets. `UTC` and `Etc/UTC` are accepted.
+
+### 9.4 Defaults when a folder variable is missing
+If `HOME` (POSIX) or `APPDATA` (Windows) is missing or empty, there is no user file. If `ProgramData` is missing or empty on Windows, there is no machine file. The driver logs this at DEBUG level. The driver never uses a relative path.
+
+### 9.5 File trust, completed
+- A user file may also be owned by SYSTEM, Administrators or TrustedInstaller. A file that an administrator saves from an elevated editor is owned by Administrators (measured on Windows).
+- On Windows, the user file must give no write right to any account other than the current user, SYSTEM, Administrators and TrustedInstaller.
+- On POSIX, the driver compares the owner by numeric uid, never by user name.
+- The reparse-point check runs on the path before the open, and again on the open handle where the API allows it.
+- Folders above the parent folder are not checked. Java cannot read Windows SIDs or GENERIC_* bits that were not expanded. Its Windows check compares the English account names and fails closed on a localised system.
+
+### 9.6 query_timeout and cancel
+1. If the server sent no `K` (BackendKeyData) and the effective timeout is above 0, the statement fails before it is sent: `query_timeout is set but the server sent no cancel key, so the driver cannot enforce it`. `cancel()` fails the same way. A timeout is never left unenforced in silence.
+2. Every run of a statement gets a new run id. The timer of a run can cancel only that run. When a timer fires after its run has ended, it does nothing, even if the same statement or command already runs again.
+3. The driver takes the run id, pid and key under the cancel lock. It then opens the cancel socket and sends **outside** the lock, so a slow or unreachable host never blocks the end of the statement or the next execute. The cancel socket has a connect timeout of 5 s.
+4. `cancel()` cancels the current run of the statement, command or cursor that it is called on. If nothing of that object runs, it does nothing and returns.
+5. A cancel that is sent while statement N ends can still reach statement N+1. This is a limit of the NPS (and Postgres) cancel protocol, and the client cannot close it. The run-id check makes the window as small as possible.
+
+### 9.7 Notices
+A driver keeps at most the last 100 NOTICE messages of one statement. It drops older ones.
+
+### 9.8 Cost per connection
+The driver loads and checks the shipped catalog and the time zone list once per process. It reloads the site catalog only when its path, size or modification time changes.
