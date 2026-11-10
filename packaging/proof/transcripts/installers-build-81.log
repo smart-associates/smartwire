@@ -33,3 +33,19 @@ sha256sum -c: 18 of 18 OK.
 
 Not done for this build: live appliance and Kerberos checks; install and
 uninstall on each platform.
+
+Deb rebuild, build 82 (2026-11-10): an install test of all five .deb files
+together failed: smartwire-php and smartwire-rust ship the same
+setup-kerberos.sh and merge-krb5.py path as smartwire, and dpkg refuses to
+overwrite another package's file (smartwire-php depends on smartwire, so it
+could not be installed at all). Each deb now has its own setup directory,
+/usr/local/share/<package>/setup (deb_setup_dir in build.py; rpm and pkg keep
+the shared path, which they allow). The five debs were rebuilt at build 82;
+the dotnet deb with --skip-build and the build-81 .NET assembly, so every
+installer still ships the same pinned assembly. rpm, msi and pkg are
+unchanged at build 81.
+  Containers (Debian 12, UBI 9): all five debs install together, every
+  postinst calls its own setup-kerberos.sh, purge leaves no file; all five
+  rpms install together, removing one keeps the shared script for the others,
+  removing all leaves no file; dpkg --verify and rpm -V clean.
+  verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.

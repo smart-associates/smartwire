@@ -82,7 +82,7 @@ def test_changed_setup_kerberos_is_shipped_with_its_new_hash(tmp_path):
     # inspect() returns the shipped hash; verify_installers compares it with
     # git. The changed script must therefore not hash like the committed one.
     def change(tree):
-        (tree / "usr/local/share/smartwire/setup/setup-kerberos.sh").write_text("#!/bin/sh\necho MARKER\n")
+        (tree / "usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh").write_text("#!/bin/sh\necho MARKER\n")
     _problems, shipped = va.inspect(DRIVERS["jdbc"], "deb", _rebuild(tmp_path, change))
     got = {src: h for _dest, src, h in shipped}
     src = "smartwire-drivers/smartwire-jdbc/setup/setup-kerberos.sh"
@@ -94,7 +94,7 @@ def test_changed_setup_kerberos_fails_the_gate(tmp_path):
     import verify_installers as vi
 
     def change(tree):
-        (tree / "usr/local/share/smartwire/setup/setup-kerberos.sh").write_text("#!/bin/sh\necho MARKER\n")
+        (tree / "usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh").write_text("#!/bin/sh\necho MARKER\n")
     fixture = tmp_path / "installers"
     fixture.mkdir()
     name = os.path.basename(_committed_jdbc_deb())
@@ -106,7 +106,7 @@ def test_changed_setup_kerberos_fails_the_gate(tmp_path):
 @needs_dpkg
 def test_symlink_member_is_refused(tmp_path):
     def change(tree):
-        os.symlink("/etc/passwd", tree / "usr" / "local" / "share" / "smartwire" / "link")
+        os.symlink("/etc/passwd", tree / "usr" / "local" / "share" / "smartwire-jdbc" / "link")
     with pytest.raises(va.ManifestError, match="not a regular file or directory"):
         va.inspect(DRIVERS["jdbc"], "deb", _rebuild(tmp_path, change))
 
@@ -198,9 +198,9 @@ def test_setuid_rpm_file_is_reported(tmp_path):
 @needs_dpkg
 def test_setuid_deb_file_is_reported(tmp_path):
     def change(tree):
-        (tree / "usr/local/share/smartwire/setup/setup-kerberos.sh").chmod(0o4755)
+        (tree / "usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh").chmod(0o4755)
     problems, _ = va.inspect(DRIVERS["jdbc"], "deb", _rebuild(tmp_path, change))
-    assert "/usr/local/share/smartwire/setup/setup-kerberos.sh has setuid/setgid/sticky bits (mode 4755)" in problems
+    assert "/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh has setuid/setgid/sticky bits (mode 4755)" in problems
 
 
 @needs_dpkg
@@ -214,7 +214,7 @@ def test_wrong_owner_is_reported():
     # dpkg-deb --root-owner-group cannot produce a non-root owner as root, so
     # tamper the parsed listing of the committed package.
     actual = va._deb_actual_meta(_committed_jdbc_deb())
-    path = "/usr/local/share/smartwire/setup/setup-kerberos.sh"
+    path = "/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"
     mode, _u, _g = actual["data"][path]
     actual["data"][path] = (mode, "nobody", "nogroup")
     f = va.check_deb_meta(va._deb_expected_meta(DRIVERS["jdbc"], "deb"), actual)
