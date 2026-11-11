@@ -370,7 +370,7 @@ public sealed class WireProtocol : IDisposable
     /// 3 only TLS.
     /// </summary>
     public void Connect(string host, int port, string database, string user,
-                        string password, int securityLevel = 0,
+                        string? password, int securityLevel = 0,
                         string? krb5Username = null, string? krb5Password = null, string? krb5Domain = null,
                         string? sslVerify = null, string? sslRootCert = null)
     {
@@ -467,6 +467,10 @@ public sealed class WireProtocol : IDisposable
             throw new SmartWireException(
                 $"server requested password authentication (code {code}) although Kerberos was "
               + "requested; refusing to send the password");
+        // #119: the server asked for a password and the connection has none.
+        if ((code == AUTH_REQ_PASSWORD || code == AUTH_REQ_MD5 || code == AUTH_REQ_SHA256) && password is null)
+            throw new SmartWireException(
+                $"the server requires a password for user {user} (auth code {code}), and the connection has none; set Password in the connection string");
         switch (code)
         {
             case AUTH_REQ_OK:
@@ -479,13 +483,13 @@ public sealed class WireProtocol : IDisposable
                       + "requested; the server is not authenticated, refusing to continue");
                 break;
             case AUTH_REQ_PASSWORD:
-                Send(Str(password));
+                Send(Str(password!));
                 break;
             case AUTH_REQ_MD5:
             case AUTH_REQ_SHA256:
             {
                 var salt = ReadN(2);
-                var input = salt.Concat(Encoding.UTF8.GetBytes(password)).ToArray();
+                var input = salt.Concat(Encoding.UTF8.GetBytes(password!)).ToArray();
                 byte[] digest = code == AUTH_REQ_MD5 ? MD5.HashData(input) : SHA256.HashData(input);
                 Send(Str(Convert.ToBase64String(digest).TrimEnd('=')));
                 break;

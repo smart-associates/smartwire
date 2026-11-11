@@ -580,6 +580,10 @@ public final class WireConnection {
         }
         else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
         else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
+        else if((code==AUTH_REQ_PASSWORD || code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256) && pw==null)
+            // #119: the server asked for a password and the connection has none.
+            throw new IOException("the server requires a password for user "+user
+                +" (auth code "+code+"), and the connection has none; set the password property");
         else if(code==AUTH_REQ_PASSWORD){ send(str(pw)); }
         else if(code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256){
             byte[] salt=readN(2);
