@@ -98,11 +98,12 @@ for that generation specifically; see
 [`smartwire-drivers-program/PROTOCOL.md`](smartwire-drivers-program/PROTOCOL.md)
 and [`packaging/proof/transcripts/kerberos-nps11.log`](../packaging/proof/transcripts/kerberos-nps11.log)
 for the per-driver auth code taken and the client-type sweep on both
-generations. C, Rust and (from `smart.9`) Python announce CLIENT_TYPE=ODBC(2) and are offered legacy
-KRB5(2) on both generations — their GSS(7) code path exists but has still
-never been exercised on either generation. JDBC and .NET announce
-CLIENT_TYPE=3 and are the only two drivers whose GSS(7) path actually runs;
-both are proven end to end on 11.2 as well as 7.2. Arrow's convenience
+generations. C, Rust, Python and (from 0.2.7, #107) JDBC and .NET announce
+CLIENT_TYPE=ODBC(2) and are offered legacy KRB5(2) on both generations, with
+a verified AP-REP. Client type 3 gets GSS(7), which NPS 7.2 and 11.2 end
+without an AP-REP, so the server never proves its identity there. JDBC and
+.NET keep their GSS(7) path for a server that offers it, and rewrite
+`REMOTESOURCE 'jdbc'`/`'dotnet'` to `'odbc'`. Arrow's convenience
 `fetch_arrow()`/`fetch_arrow_async()` helpers do not expose a `kerberos`
 kwarg — only the lower-level `connect()` passthrough does, and that is what
 was tested.

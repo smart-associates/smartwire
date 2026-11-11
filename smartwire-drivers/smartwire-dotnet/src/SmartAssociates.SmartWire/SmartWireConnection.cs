@@ -111,6 +111,16 @@ public sealed class SmartWireConnection : DbConnection
                 _ when krb.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException($"connection string: Kerberos must be true or false, got '{krb}'"),
             };
+            // #107: REMOTESOURCE 'jdbc'/'dotnet' -> 'odbc' (default true), because
+            // the driver announces ODBC. false sends the SQL as written.
+            var rsr = p.GetValueOrDefault("remotesourcerewrite");
+            Wire.RemoteSourceRewrite = rsr switch
+            {
+                null or "" => true,
+                _ when rsr.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+                _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+                _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
+            };
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");

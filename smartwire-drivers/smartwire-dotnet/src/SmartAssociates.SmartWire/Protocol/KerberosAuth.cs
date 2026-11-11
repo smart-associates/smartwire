@@ -55,7 +55,11 @@ internal static class KerberosAuth
     /// the ambient/explicit credential, never asked of the caller — the
     /// brief's "never ask the user for it" rule).
     /// </summary>
-    internal static string BuildSpn(string host) => $"netezza@{host}";
+    /// On Windows, SSPI takes the target as an SPN, "netezza/&lt;fqdn&gt;"; the
+    /// "@" form is read as a user principal there and the request fails
+    /// (#107, measured on Windows with the logged-on domain user).
+    internal static string BuildSpn(string host) =>
+        OperatingSystem.IsWindows() ? $"netezza/{host}" : $"netezza@{host}";
 
     /// <summary>
     /// Run one AUTH_REQ_GSS(7) exchange end to end against the wire. This is

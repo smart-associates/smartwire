@@ -54,6 +54,9 @@ public final class WireConnection {
     // this is the fallback that still works on a Credential Guard machine,
     // where pure-Java Kerberos cannot authenticate at all).
     public String winSsoHelper, winSsoHelperPath;
+    /** #107: see RemoteSource. Default true; the connection property
+     *  remoteSourceRewrite=false turns it off. */
+    public boolean remoteSourceRewrite = true;
     /** The caller set kerberos=true: Kerberos is required, so a bare AUTH_OK
      *  with no completed mutual exchange is fatal (#42). */
     public boolean kerberos;
@@ -939,6 +942,7 @@ public final class WireConnection {
      */
     public Result query(String sql) throws IOException {
         if(!isOpen()) throw new IOException("connection is closed");   // (#29) a load error ends the session
+        if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
         msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;

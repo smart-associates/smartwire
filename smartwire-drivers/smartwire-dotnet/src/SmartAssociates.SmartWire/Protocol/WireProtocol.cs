@@ -818,6 +818,7 @@ public sealed class WireProtocol : IDisposable
     private NpsResult? QueryCore(string sql)
     {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+        if (RemoteSourceRewrite && AnnouncedClientType == 2) sql = RemoteSource.Rewrite(sql)!;   // #107
         var q = Encoding.UTF8.GetBytes(sql);
         var msg = new byte[q.Length + 6];
         msg[0] = (byte)'P';
@@ -1024,6 +1025,9 @@ public sealed class WireProtocol : IDisposable
     /// that rely on the ambient ticket cache and give no KerberosUsername.
     /// </summary>
     public bool RequireKerberos { get; set; }
+
+    /// <summary>#107: see RemoteSource. Default true.</summary>
+    public bool RemoteSourceRewrite { get; set; } = true;
 
     /// <summary>
     /// A containment refusal recorded mid-statement. It cannot be thrown where it

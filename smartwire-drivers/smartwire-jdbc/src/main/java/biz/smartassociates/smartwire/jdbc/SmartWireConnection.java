@@ -66,6 +66,7 @@ final class SmartWireConnection implements Connection {
         this.wire.localDataDir = p.localDataDir;
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
+        this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
         try {
