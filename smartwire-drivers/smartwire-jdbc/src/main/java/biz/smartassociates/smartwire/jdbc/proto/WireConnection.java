@@ -8,12 +8,12 @@ import java.util.Base64;
 
 /**
  * Live NPS connection: HSV2 handshake + auth (MD5/SHA256) to ReadyForQuery,
- * announcing as JDBC (client type 3, the universal client type). Implemented from the program's
+ * announcing as ODBC (client type 2, the universal client type; #107). Implemented from the program's
  * PROTOCOL.md, wire-verified against IBM's published nzgo driver; TESTED live against NPS 7.2.1.11 (CP_VERSION 3, MD5) and
  * NPS 11.2.1.10 (CP_VERSION 5, SHA256). Query decode (T/D/C) is the next
  * increment. Original prover doc:
  * Increment-1a: NPS handshake + auth (MD5/SHA256) in pure Java, to
- * ReadyForQuery. Announces as JDBC (client type 3). Wire behaviour verified against nzgo.
+ * ReadyForQuery. Wire behaviour verified against nzgo.
  * Usage: java NzConnectProbe host db user password
  */
 public final class WireConnection {
@@ -22,7 +22,13 @@ public final class WireConnection {
         HSV2_REMOTE_PID=6, HSV2_CLIENT_TYPE=8, HSV2_64BIT=17, HSV2_CLIENT_DONE=1000,
         HSV2_SSL_NEGOTIATE=11, HSV2_SSL_CONNECT=12;
     static final int CP_VERSION_5=5;
-    static final int CLIENT_TYPE_JDBC=3;
+    /** (#107) Announce ODBC (2), as every other SmartWire driver does. With
+     *  client type 3 (JDBC/.NET) a Kerberos user gets the GSS exchange (code
+     *  7), and NPS 7.2 and 11.2 end it with AUTH_OK and no AP-REP, so the
+     *  server never proves its identity. Any other type gets KRB5 sendauth
+     *  (code 2), whose AP-REP the driver verifies. Measured 2026-11-11:
+     *  REMOTESOURCE 'JDBC' still works in an ODBC session on 7.2 and 11.2. */
+    static final int ANNOUNCED_CLIENT_TYPE=Wire.CLIENT_TYPE_ODBC;
     static final int PG_PROTOCOL_3=3, PG_PROTOCOL_5=5;
     static final int AUTH_REQ_OK=0, AUTH_REQ_KRB5=2, AUTH_REQ_PASSWORD=3, AUTH_REQ_MD5=5, AUTH_REQ_SHA256=6,
         AUTH_REQ_GSS=7, AUTH_REQ_GSS_CONTINUE=8;
@@ -548,7 +554,7 @@ public final class WireConnection {
         send(cat(i16(HSV2_USER), str(user))); expectN("USER");
         send(cat(i16(HSV2_PROTOCOL), i16(protocol1), i16(protocol2))); expectN("PROTOCOL");
         send(cat(i16(HSV2_REMOTE_PID), i32((int)ProcessHandle.current().pid()))); expectN("REMOTE_PID");
-        send(cat(i16(HSV2_CLIENT_TYPE), i16(CLIENT_TYPE_JDBC))); expectN("CLIENT_TYPE");
+        send(cat(i16(HSV2_CLIENT_TYPE), i16(ANNOUNCED_CLIENT_TYPE))); expectN("CLIENT_TYPE");
         if(hsVersion==CP_VERSION_5){ send(cat(i16(HSV2_64BIT), i16(1))); expectN("64BIT_VARLENA"); }
         send(cat(i16(HSV2_CLIENT_DONE), str(""))); // no read after CLIENT_DONE
 

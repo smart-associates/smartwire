@@ -182,7 +182,7 @@ public class SmartWireDriver implements Driver {
     public Connection connect(String url, Properties info) throws SQLException {
         if (!acceptsURL(url)) return null; // per JDBC contract: not our URL
         Params p = parse(url, info);
-        // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_JDBC
+        // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_ODBC (#107)
         // (the universal client type), authenticate (MD5 on NPS 7.2 / SHA256 on NPS 11.2),
         // bootstrap the session to UTF-8, and return a live connection.
         // Validated against devnz (NPS 7.2, CP_VERSION 3) and devcp4d

@@ -10,8 +10,10 @@ package biz.smartassociates.smartwire.jdbc.proto;
  * the "blessed" client types and NPS treats us as a trusted client on EVERY
  * generation — external tables, the ANALYZE prepare, and result decoding all
  * work through one code path with no server-version detection, no literal
- * rewriting, no ANALYZE skip. This being a JDBC driver we announce
- * {@link #CLIENT_TYPE_JDBC} (type 3) and use {@code REMOTESOURCE 'jdbc'}.
+ * rewriting, no ANALYZE skip. Since #107 this driver announces
+ * {@link #CLIENT_TYPE_ODBC} (type 2): type 3 gets the Kerberos GSS exchange,
+ * which NPS ends without an AP-REP. {@code REMOTESOURCE 'jdbc'} still works
+ * in an ODBC session (measured on NPS 7.2 and 11.2).
  *
  * IMPORTANT: the client type is ONE integer in the handshake — it is NOT the
  * ODBC/JDBC product stack. It changes nothing on the wire: transport, packet
@@ -62,8 +64,8 @@ public final class Wire {
     // ---- Client types (from NPS server error messages, verified) ----
     public static final int CLIENT_TYPE_NPS     = 0;
     public static final int CLIENT_TYPE_NZSQL   = 1;
-    public static final int CLIENT_TYPE_ODBC    = 2;  // (equivalent blessed type)
-    public static final int CLIENT_TYPE_JDBC    = 3;  // <-- this driver announces THIS
+    public static final int CLIENT_TYPE_ODBC    = 2;  // <-- this driver announces THIS (#107)
+    public static final int CLIENT_TYPE_JDBC    = 3;  // gets Kerberos GSS (code 7), no AP-REP on NPS 7.2/11.2
     public static final int CLIENT_TYPE_GOLANG  = 12;
     public static final int CLIENT_TYPE_PYTHON  = 13;
     public static final int CLIENT_TYPE_CYCLOPS = 15;
