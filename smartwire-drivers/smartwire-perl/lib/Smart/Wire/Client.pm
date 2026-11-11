@@ -518,8 +518,10 @@ sub render_params {
 sub _literal {
     my $v = shift;
     return 'NULL' unless defined $v;
-    # numbers pass bare; everything else is quoted text
-    return " $v" if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?\z/;
+    # numbers pass bare; everything else is quoted text. (#113) ASCII
+    # [0-9] only: \d also matches Unicode digits (U+0661, U+FF11) in a
+    # utf8-flagged string, and those must stay quoted text.
+    return " $v" if $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered
