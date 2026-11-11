@@ -636,6 +636,42 @@ sub _ext_fd_real_path {
     return undef;
 }
 
+# (#109) Open $path component by component from a handle on the real
+# local_data_dir, through /proc/self/fd/<dirfd>/<component> with O_NOFOLLOW
+# (and O_DIRECTORY for the directories). A symlink anywhere below the root
+# fails with ELOOP, so the open can never create a file outside the root.
+# Returns (1, $fh) on success, (1, undef) with $! set on failure, and (0)
+# when the walk does not apply (no /proc, or the path is not a plain
+# descendant of the root).
+sub _ext_walk_open {
+    my ($self, $path, $flags) = @_;
+    return (0) unless -d '/proc/self/fd';
+    require Cwd;
+    my $root = Cwd::realpath($self->{local_data_dir});
+    return (0) unless defined $root;
+    (my $prefix = $root) =~ s{/+$}{};
+    $prefix .= '/';
+    return (0) unless index($path, $prefix) == 0;
+    my @comps = grep { length } split m{/}, substr($path, length $prefix);
+    return (0) if !@comps || grep { $_ eq '.' || $_ eq '..' } @comps;
+    my $nf  = $self->_ext_nofollow_flag;
+    my $dir = do { local $@; eval { Fcntl::O_DIRECTORY() } } // 0;
+    my $leaf = pop @comps;
+    sysopen(my $d, $root, O_RDONLY | $nf | $dir) or return (1, undef);
+    for my $c (@comps) {
+        my $ok = sysopen(my $n, '/proc/self/fd/' . fileno($d) . "/$c", O_RDONLY | $nf | $dir);
+        unless ($ok) { my $e = $!; close $d; $! = $e; return (1, undef) }
+        close $d;
+        $d = $n;
+        unless (-d $d) { close $d; require POSIX; $! = POSIX::ENOTDIR(); return (1, undef) }
+    }
+    my $ok = sysopen(my $fh, '/proc/self/fd/' . fileno($d) . "/$leaf", $flags, 0666);
+    my $e = $!;
+    close $d;
+    $! = $e;
+    return (1, $ok ? $fh : undef);
+}
+
 sub _open_ext_file {
     my ($self, $path, $write, $check_root) = @_;
     my $cfg = $self->{local_data_dir};
@@ -658,10 +694,16 @@ sub _open_ext_file {
             if @pre && -l _;
     }
     my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
-    unless (sysopen($fh, $path, $flags, 0666)) {
+    # (#109) Walk from a root descriptor where the platform allows it, so a
+    # parent directory swapped after the check cannot move the O_CREAT
+    # outside the root. Otherwise keep the name-based open.
+    my ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
+    $fh = $wfh if $walked;
+    unless ($walked ? defined $fh : sysopen($fh, $path, $flags, 0666)) {
+        # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.
         return (undef, "external-table path refused: '$path' is a symbolic link "
                      . "and local_data_dir forbids following links")
-            if $!{ELOOP};
+            if $!{ELOOP} || ($walked && $!{ENOTDIR});
         return (undef, "cannot open $path: $!");
     }
     my @st = stat($fh);

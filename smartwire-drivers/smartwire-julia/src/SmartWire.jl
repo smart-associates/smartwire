@@ -915,6 +915,40 @@ Where there is no O_NOFOLLOW (or on Windows) it does not open blindly: it lstats
 the final component and refuses a symlink, opens, and requires the opened handle
 to match the name by device and inode.
 """
+# #109: open `path` component by component from a descriptor on the real
+# local_data_dir, with openat(2) and O_NOFOLLOW for every component. A
+# symlink anywhere below the root fails with ELOOP, and an intermediate that
+# is not a directory fails with ENOTDIR, so the open can never create a file
+# outside the root. Returns (fd, errno), or `nothing` when the path is not a
+# plain descendant of the root (the caller then keeps the name-based open and
+# the post-open descriptor check).
+function ext_walk_openat(c::Connection, path::AbstractString, flags::Integer)
+    (Sys.iswindows() || ext_nofollow_flag() == 0) && return nothing
+    root = rstrip(realpath(c.local_data_dir), '/')
+    prefix = root * "/"
+    startswith(path, prefix) || return nothing
+    comps = filter(!isempty, split(path[length(prefix)+1:end], '/'))
+    (isempty(comps) || any(x -> x == "." || x == "..", comps)) && return nothing
+    nf = Cint(ext_nofollow_flag())
+    rdonly = Cint(Base.Filesystem.JL_O_RDONLY)
+    dfd = ccall(:open, Cint, (Cstring, Cint), isempty(root) ? "/" : root, rdonly | nf)
+    dfd < 0 && return (dfd, Libc.errno())
+    try
+        for comp in comps[1:end-1]
+            nfd = ccall(:openat, Cint, (Cint, Cstring, Cint), dfd, comp, rdonly | nf)
+            nfd < 0 && return (nfd, Libc.errno())
+            ccall(:close, Cint, (Cint,), dfd)
+            dfd = nfd
+            isdir(stat(Base.Filesystem.File(RawFD(dfd)))) || return (Cint(-1), Libc.ENOTDIR)
+        end
+        lfd = ccall(:openat, Cint, (Cint, Cstring, Cint, Cint), dfd, comps[end],
+                    Cint(flags) | nf, Cint(0o666))
+        return (lfd, lfd < 0 ? Libc.errno() : 0)
+    finally
+        ccall(:close, Cint, (Cint,), dfd)
+    end
+end
+
 function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool)
     if c.local_data_dir === nothing
         return open(path, write ? "a" : "r")
@@ -930,9 +964,13 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
     io = if nofollow != 0
         flags = (write ? (Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT |
                           Base.Filesystem.JL_O_APPEND) : Base.Filesystem.JL_O_RDONLY) | nofollow
-        fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
+        # #109: walk from a root descriptor, so a parent directory swapped for
+        # a symlink after the check cannot move the O_CREAT outside the root.
+        walked = ext_walk_openat(c, path, flags)
+        fd, errno = walked === nothing ?
+            (ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666)), Libc.errno()) :
+            walked
         if fd < 0
-            errno = Libc.errno()
             errno == Libc.ELOOP && throw(ExtPathRefused(link_msg))
             throw(SystemError("opening file \"$path\"", errno))
         end
