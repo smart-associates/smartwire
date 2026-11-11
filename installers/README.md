@@ -23,6 +23,7 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 > 18 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
 > (`packaging/proof/transcripts/installers-build-86.log`).
+> The 4 JDBC installers are build 87 (`installers-build-87.log`).
 > Install test: the rust pkg on the Mac (#112 check). Not done: an install
 > and uninstall test of every package on each platform.
 

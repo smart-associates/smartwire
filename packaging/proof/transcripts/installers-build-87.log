@@ -1,0 +1,16 @@
+Installers, build 87 (SMARTWIRE_BUILD_NUMBER=87), 2026-11-11, version 0.2.6,
+from branch audit6-107-115. JDBC packages only; the other 14 stay at build 86.
+
+Why: the PR CI run as a non-root user showed the #110 folder check firing
+before the file-owner check. The fix changes the JDBC jar
+(SHA-256 c7764ad8cdf68859...).
+
+rpm, deb: python3 build.py --driver jdbc --format <rpm|deb> --skip-build on
+Linux, exit 0. msi: .wxs from Linux, WiX 5.0.2 on the Windows host (zip
+SHA-256 matched on arrival), exit 0; download SHA-256 equal to the Windows
+one. pkg: on the Mac, --skip-build with the new jar (SHA-256 checked),
+exit 0; verify_artifact.py OK; download SHA-256 equal to the Mac one.
+
+publish.py --prune: 18 published; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 238 passed.
