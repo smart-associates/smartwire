@@ -13,7 +13,7 @@ if (string.IsNullOrEmpty(host))
     Environment.Exit(2);
 }
 string krbUser = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_KRB_USER") ?? "TEST";
-using var conn = new SmartWireConnection($"Host={host};Port=5480;Database=SYSTEM;Username={krbUser}");
+using var conn = new SmartWireConnection($"Host={host};Port=5480;Database=SYSTEM;Username={krbUser};Kerberos=true");  // #107: strict, the server must prove its identity
 conn.Open();
 using var cmd = conn.CreateCommand();
 cmd.CommandText = "SELECT CURRENT_USER";

@@ -2,6 +2,7 @@ Literal46.Run();
 Lexer80.Run();
 Tls39.Run();
 Kerberos42.Run();
+Sendauth107.Run();
 Malformed52.Run();
 Contain51.Run();
 

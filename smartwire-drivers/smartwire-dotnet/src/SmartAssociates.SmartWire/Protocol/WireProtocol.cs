@@ -43,12 +43,15 @@ public sealed class WireProtocol : IDisposable
         HSV2_CLIENT_DONE = 1000;
     private const ushort CP_VERSION_5 = 5;
 
-    // THE MASTER KEY (verified live NPS 7.2 + 11.2): announce as a "blessed"
-    // client type and the appliance treats us as trusted on EVERY generation
-    // — external tables, describes and decoding all work through one code
-    // path. IBM's own .NET provider rides on client type 3 (jdbc/dotnet
-    // family), so that is what we announce; REMOTESOURCE 'jdbc' in SQL.
-    private const ushort CLIENT_TYPE_DOTNET = 3;
+    // THE MASTER KEY (verified live NPS 7.2 + 11.2): announce a "blessed"
+    // client type and the appliance treats us as trusted on EVERY generation.
+    // (#107) Announce ODBC (2), as every other SmartWire driver does. With
+    // type 3 (JDBC/.NET) a Kerberos user gets the GSS exchange (code 7), and
+    // NPS 7.2 and 11.2 end it with AUTH_OK and no AP-REP, so the server never
+    // proves its identity. Any other type gets KRB5 sendauth (code 2), whose
+    // AP-REP the driver verifies. REMOTESOURCE 'JDBC' and 'ODBC' both work in
+    // an ODBC session (measured 2026-11-11 on 7.2 and 11.2).
+    internal const ushort AnnouncedClientType = 2;
 
     private const int AUTH_REQ_OK = 0, AUTH_REQ_KRB5 = 2, AUTH_REQ_PASSWORD = 3, AUTH_REQ_MD5 = 5,
         AUTH_REQ_SHA256 = 6, AUTH_REQ_GSS = 7, AUTH_REQ_GSS_CONTINUE = 8;
@@ -440,7 +443,7 @@ public sealed class WireProtocol : IDisposable
         ExpectN("PROTOCOL");
         Send(Cat(I16(HSV2_REMOTE_PID), I32(Environment.ProcessId)));
         ExpectN("REMOTE_PID");
-        Send(Cat(I16(HSV2_CLIENT_TYPE), I16(CLIENT_TYPE_DOTNET)));
+        Send(Cat(I16(HSV2_CLIENT_TYPE), I16(AnnouncedClientType)));
         ExpectN("CLIENT_TYPE");
         if (hsVersion == CP_VERSION_5)
         {
@@ -487,12 +490,9 @@ public sealed class WireProtocol : IDisposable
                 break;
             }
             case AUTH_REQ_KRB5:
-                // PROTOCOL.md §4's documented legacy sendauth path — not
-                // implementable on public .NET API (see KerberosAuth.cs
-                // doc comment on Krb5SendauthNotSupported). Every appliance
-                // we've tested negotiates AUTH_REQ_GSS(7) instead.
                 LastKerberosAuthCode = AUTH_REQ_KRB5;
-                throw KerberosAuth.Krb5SendauthNotSupported();
+                DoKrb5Auth();
+                break;
             case AUTH_REQ_GSS:
                 LastKerberosAuthCode = AUTH_REQ_GSS;
                 DoGssApiAuth();
@@ -553,6 +553,68 @@ public sealed class WireProtocol : IDisposable
 
         try { RunGssExchange(new KerberosAuth.NegotiateContext(neg)); }
         finally { neg.Dispose(); }
+    }
+
+    /// <summary>
+    /// AUTH_REQ_KRB5 (code 2): the legacy krb5_sendauth exchange (PROTOCOL.md
+    /// section 4), the one NPS offers to client type 2 (#107). Same wire steps
+    /// as the JDBC and C drivers:
+    ///   C->S  [int32 len]"KRB5_SENDAUTH_V1.0\0"  [int32 len]"netezza\0"
+    ///   S->C  one ack byte (0)
+    ///   C->S  [int32 len]&lt;bare AP-REQ&gt;
+    ///   S->C  int32 status, then [int32 len]&lt;bare AP-REP&gt;
+    /// The AP-REP is the only proof that the server holds the service key, so
+    /// the context must end authenticated and mutually authenticated (#42).
+    /// </summary>
+    private void DoKrb5Auth()
+    {
+        NegotiateAuthentication neg;
+        try { neg = KerberosAuth.BeginGssApi(Host, _krb5Opts); }
+        catch (Exception e) { throw KerberosAuth.TranslateFailure(e, Host); }
+        try { RunKrb5Sendauth(new KerberosAuth.NegotiateContext(neg)); }
+        finally { neg.Dispose(); }
+    }
+
+    private void WriteLenPrefixed(byte[] payload)
+    {
+        _s.Write(I32(payload.Length));
+        _s.Write(payload);
+    }
+
+    /// <summary>The sendauth exchange, split from the context build so a test
+    /// can drive it with a fake context.</summary>
+    internal void RunKrb5Sendauth(KerberosAuth.IGssContext neg)
+    {
+        // Build the AP-REQ before anything goes on the wire.
+        byte[]? init = neg.GetOutgoingBlob((byte[]?)null, out var status);
+        if (status != NegotiateAuthenticationStatusCode.ContinueNeeded
+            && status != NegotiateAuthenticationStatusCode.Completed)
+            throw KerberosAuth.TranslateStatusFailure(status, Host);
+        if (init is not { Length: > 0 })
+            throw new SmartWireException("Kerberos: the security context produced no AP-REQ");
+        byte[] apReq = KerberosAuth.StripGssWrapper(init);
+
+        WriteLenPrefixed(Str("KRB5_SENDAUTH_V1.0"));
+        WriteLenPrefixed(Str("netezza"));
+        _s.Flush();
+        byte ack = ReadByte();
+        if (ack != 0) throw new SmartWireException($"KRB5 sendauth: the server refused the version strings (ack byte {ack})");
+        WriteLenPrefixed(apReq);
+        _s.Flush();
+
+        ReadI32(); // status word ahead of the AP-REP (0 on success)
+        int n = ReadI32();
+        if (n <= 0 || n > (1 << 20)) throw new SmartWireException($"KRB5 sendauth: AP-REP length {n} is out of range");
+        byte[] apRep = ReadN(n);
+        neg.GetOutgoingBlob(KerberosAuth.WrapApRep(apRep), out status);
+        if (status != NegotiateAuthenticationStatusCode.Completed)
+            throw new SmartWireException(
+                $"Kerberos: AP-REP verification failed ({status}); the server is not authenticated, refusing to continue");
+        if (!neg.IsAuthenticated)
+            throw new SmartWireException("Kerberos: the security context is not complete after the AP-REP; server not authenticated");
+        if (!neg.IsMutuallyAuthenticated)
+            throw new SmartWireException("Kerberos: the context is not mutually authenticated; the server did not prove its identity");
+        _krbCompleted = true;
     }
 
     private const int MaxGssRounds = 8;
