@@ -54,13 +54,27 @@ for my $no_fd_path (0, 1) {
 }
 
 {
+    # Below a subdirectory: written through the /proc walk where it exists;
+    # refused (#122) where it does not, as on macOS.
     my ($self, $root) = tree();
     my $checked = $self->_checked_ext_path("$root/sub/ok.dat");
     my $fh = $self->_open_ext_write($checked, 'unload');
     print {$fh} "DATA\n"; close $fh;
-    my ($lfh, $why) = $self->_open_ext_file($checked, 0, 1);
-    check($lfh && scalar(<$lfh>) eq "DATA\n", 'inside root: write then load failed: ' . ($why // ''));
-    check(!defined $self->{ext_refused}, 'inside root: a refusal was recorded');
+    if (-d '/proc/self/fd') {
+        my ($lfh, $why) = $self->_open_ext_file($checked, 0, 1);
+        check($lfh && scalar(<$lfh>) eq "DATA\n", 'inside root: write then load failed: ' . ($why // ''));
+        check(!defined $self->{ext_refused}, 'inside root: a refusal was recorded');
+    } else {
+        check(!-e "$root/sub/ok.dat" && $self->{ext_refused}, 'no /proc: a subdirectory write was not refused (#122)');
+    }
+    # Directly in the root: always written.
+    ($self, $root) = tree();
+    $checked = $self->_checked_ext_path("$root/top.dat");
+    $fh = $self->_open_ext_write($checked, 'unload');
+    print {$fh} "TOP\n"; close $fh;
+    my ($tfh, $twhy) = $self->_open_ext_file($checked, 0, 1);
+    check($tfh && scalar(<$tfh>) eq "TOP\n", 'root: write then load failed: ' . ($twhy // ''));
+    check(!defined $self->{ext_refused}, 'root: a refusal was recorded');
 }
 
 # #122: with no descriptor walk (no /proc/self/fd, as on macOS), a write

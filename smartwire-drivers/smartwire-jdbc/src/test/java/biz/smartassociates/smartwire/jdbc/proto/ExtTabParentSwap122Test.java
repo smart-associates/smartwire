@@ -58,7 +58,9 @@ public class ExtTabParentSwap122Test {
         for (boolean inWindow : new boolean[] { false, true }) {
             String label = inWindow ? "swap after the walk opened the root" : "swap before the open";
             File f = (File) call(wc, "checkedExtTabFile", sub.resolve("unload.dat").toFile());
+            boolean[] swapped = { false };
             Runnable swap = () -> {
+                swapped[0] = true;
                 try {
                     Files.move(sub, root.resolve("sub.old"));
                     Files.createSymbolicLink(sub, out);
@@ -79,8 +81,12 @@ public class ExtTabParentSwap122Test {
                 WireConnection.extTestAfterRoot = null;
             }
             check(!Files.exists(out.resolve("unload.dat")), label + ": a file was created outside localDataDir");
-            Files.delete(sub);
-            Files.move(root.resolve("sub.old"), sub);
+            // Without a SecureDirectoryStream the refusal comes before the
+            // in-window hook, so no swap ran.
+            if (swapped[0]) {
+                Files.delete(sub);
+                Files.move(root.resolve("sub.old"), sub);
+            }
         }
 
         // control: a write directly in the root always works
