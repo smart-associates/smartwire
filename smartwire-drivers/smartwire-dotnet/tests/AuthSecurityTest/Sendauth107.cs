@@ -27,13 +27,14 @@ internal static class Sendauth107
     private sealed class Ctx : KerberosAuth.IGssContext
     {
         public byte[] Init = InitToken();
+        public NegotiateAuthenticationStatusCode First = NegotiateAuthenticationStatusCode.ContinueNeeded;
         public NegotiateAuthenticationStatusCode Second = NegotiateAuthenticationStatusCode.Completed;
         public bool Authenticated = true, Mutual = true;
         public byte[]? GotFromServer;
         private int _calls;
         public byte[]? GetOutgoingBlob(byte[]? incoming, out NegotiateAuthenticationStatusCode status)
         {
-            if (_calls++ == 0) { status = NegotiateAuthenticationStatusCode.ContinueNeeded; return Init; }
+            if (_calls++ == 0) { status = First; return Init; }
             GotFromServer = incoming;
             status = Second;
             return null;
@@ -122,6 +123,27 @@ internal static class Sendauth107
         var (r4, s4) = Run(new Ctx(), Server(ack: 1));
         T.Check(r4.Contains("ack byte 1"), "#107 a non-zero ack is refused: " + r4);
         T.Check(!Contains(s4.Written.ToArray(), ApReq), "#107 after a refused ack the AP-REQ is not sent");
+        var (r6, s6) = Run(new Ctx { First = NegotiateAuthenticationStatusCode.Completed }, Server());
+        T.Check(r6.Contains("completed before the AP-REP"), "#107 a context complete before the AP-REP is refused: " + r6);
+        T.Check(s6.Written.Length == 0, "#107 nothing is sent when the context completes early");
+
+        // The hook in QueryCore: rewrite by default, SQL as written with the opt-out.
+        const string sql = "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        foreach (var on in new[] { true, false })
+        {
+            var wp = new WireProtocol { RemoteSourceRewrite = on };
+            var st = new Script(Array.Empty<byte>());
+            wp.UseStream(st);
+            try { wp.Query(sql); } catch (Exception) { /* EOF after the send is expected */ }
+            var wire = System.Text.Encoding.UTF8.GetString(st.Written.ToArray());
+            var want = on ? "REMOTESOURCE 'odbc'" : "REMOTESOURCE 'jdbc'";
+            T.Check(wire.Contains(want), $"#107 Query with RemoteSourceRewrite={on} sends {want}");
+        }
+        string bad;
+        try { new SmartWireConnection("Host=h;RemoteSourceRewrite=maybe").Open(); bad = "opened"; }
+        catch (SmartWireException e) { bad = e.Message; }
+        T.Check(bad.Contains("RemoteSourceRewrite must be true or false"), "#107 a bad RemoteSourceRewrite value is refused: " + bad);
+
         var (r5, _) = Run(new Ctx { Init = InitToken(new byte[] { 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02 }) }, Server());
         T.Check(r5.StartsWith("Kerberos: cannot parse the GSS token"), "#107 a non-krb5 token is refused before the wire: " + r5);
     }

@@ -49,8 +49,9 @@ public sealed class WireProtocol : IDisposable
     // type 3 (JDBC/.NET) a Kerberos user gets the GSS exchange (code 7), and
     // NPS 7.2 and 11.2 end it with AUTH_OK and no AP-REP, so the server never
     // proves its identity. Any other type gets KRB5 sendauth (code 2), whose
-    // AP-REP the driver verifies. REMOTESOURCE 'JDBC' and 'ODBC' both work in
-    // an ODBC session (measured 2026-11-11 on 7.2 and 11.2).
+    // AP-REP the driver verifies. An ODBC session refuses REMOTESOURCE 'jdbc'
+    // (measured 2026-11-11 on 7.2 and 11.2), so QueryCore rewrites it (see
+    // RemoteSource).
     internal const ushort AnnouncedClientType = 2;
 
     private const int AUTH_REQ_OK = 0, AUTH_REQ_KRB5 = 2, AUTH_REQ_PASSWORD = 3, AUTH_REQ_MD5 = 5,
@@ -587,8 +588,11 @@ public sealed class WireProtocol : IDisposable
     {
         // Build the AP-REQ before anything goes on the wire.
         byte[]? init = neg.GetOutgoingBlob((byte[]?)null, out var status);
-        if (status != NegotiateAuthenticationStatusCode.ContinueNeeded
-            && status != NegotiateAuthenticationStatusCode.Completed)
+        // The context must still wait for the AP-REP: a context that says it
+        // is complete now could not prove that the AP-REP below was checked.
+        if (status == NegotiateAuthenticationStatusCode.Completed)
+            throw new SmartWireException("Kerberos: the security context completed before the AP-REP; refusing (mutual authentication is required)");
+        if (status != NegotiateAuthenticationStatusCode.ContinueNeeded)
             throw KerberosAuth.TranslateStatusFailure(status, Host);
         if (init is not { Length: > 0 })
             throw new SmartWireException("Kerberos: the security context produced no AP-REQ");

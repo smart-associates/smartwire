@@ -26,8 +26,9 @@ public final class WireConnection {
      *  client type 3 (JDBC/.NET) a Kerberos user gets the GSS exchange (code
      *  7), and NPS 7.2 and 11.2 end it with AUTH_OK and no AP-REP, so the
      *  server never proves its identity. Any other type gets KRB5 sendauth
-     *  (code 2), whose AP-REP the driver verifies. Measured 2026-11-11:
-     *  REMOTESOURCE 'JDBC' still works in an ODBC session on 7.2 and 11.2. */
+     *  (code 2), whose AP-REP the driver verifies. An ODBC session refuses
+     *  REMOTESOURCE 'jdbc' (measured 2026-11-11 on 7.2 and 11.2), so query()
+     *  rewrites it (see RemoteSource). */
     static final int ANNOUNCED_CLIENT_TYPE=Wire.CLIENT_TYPE_ODBC;
     static final int PG_PROTOCOL_3=3, PG_PROTOCOL_5=5;
     static final int AUTH_REQ_OK=0, AUTH_REQ_KRB5=2, AUTH_REQ_PASSWORD=3, AUTH_REQ_MD5=5, AUTH_REQ_SHA256=6,

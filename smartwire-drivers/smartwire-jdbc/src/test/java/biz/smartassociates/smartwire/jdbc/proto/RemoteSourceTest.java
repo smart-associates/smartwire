@@ -14,7 +14,7 @@ public class RemoteSourceTest {
         }
     }
 
-    public static void main(String[] a) {
+    public static void main(String[] a) throws Exception {
         String ext = "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE ";
         eq(ext + "'jdbc' DELIMITER '|') AS SELECT 1", ext + "'odbc' DELIMITER '|') AS SELECT 1");
         eq(ext + "'JDBC')", ext + "'odbc')");
@@ -53,6 +53,28 @@ public class RemoteSourceTest {
         eq("CREATE EXTERNAL TABLE 'a USING (REMOTESOURCE 'jdbc'", "CREATE EXTERNAL TABLE 'a USING (REMOTESOURCE 'jdbc'");
         // unterminated comment: no crash, no change
         eq("CREATE EXTERNAL /* REMOTESOURCE 'jdbc'", "CREATE EXTERNAL /* REMOTESOURCE 'jdbc'");
+        // The hook in query(): rewrite by default, SQL as written with the opt-out.
+        String sql = "CREATE EXTERNAL TABLE '/tmp/x' USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        for (boolean on : new boolean[]{true, false}) {
+            WireConnection wc = new WireConnection();
+            wc.sock = new java.net.Socket();                 // unconnected, not closed: isOpen() is true
+            java.io.ByteArrayOutputStream sent = new java.io.ByteArrayOutputStream();
+            wc.out = sent;
+            wc.in = new java.io.ByteArrayInputStream(new byte[0]);
+            wc.remoteSourceRewrite = on;
+            try { wc.query(sql); } catch (Exception expectedEof) { }
+            String wire = new String(sent.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            checks++;
+            String want = on ? "REMOTESOURCE 'odbc'" : "REMOTESOURCE 'jdbc'";
+            if (!wire.contains(want)) { failures++; System.err.println("FAIL: query() with remoteSourceRewrite=" + on + " did not send " + want); }
+        }
+        // The URL property reaches the parsed properties.
+        java.util.Properties none = new java.util.Properties();
+        checks++;
+        if (biz.smartassociates.smartwire.jdbc.SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?remoteSourceRewrite=false", none).remoteSourceRewrite
+                || !biz.smartassociates.smartwire.jdbc.SmartWireDriver.parse("jdbc:smartwire://h:5480/DB", none).remoteSourceRewrite) {
+            failures++; System.err.println("FAIL: remoteSourceRewrite URL property");
+        }
         checks++;
         if (RemoteSource.rewrite(null) != null) { failures++; System.err.println("FAIL: rewrite(null) is not null"); }
         if (failures > 0) { System.err.println("RemoteSourceTest: " + failures + " of " + checks + " failed"); System.exit(1); }

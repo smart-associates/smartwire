@@ -12,17 +12,18 @@ package biz.smartassociates.smartwire.jdbc.proto;
  * work through one code path with no server-version detection, no literal
  * rewriting, no ANALYZE skip. Since #107 this driver announces
  * {@link #CLIENT_TYPE_ODBC} (type 2): type 3 gets the Kerberos GSS exchange,
- * which NPS ends without an AP-REP. {@code REMOTESOURCE 'jdbc'} still works
- * in an ODBC session (measured on NPS 7.2 and 11.2).
+ * which NPS ends without an AP-REP. An ODBC session refuses
+ * {@code REMOTESOURCE 'jdbc'} (measured on NPS 7.2 and 11.2), so the driver
+ * rewrites that option value to 'odbc' (see RemoteSource).
  *
  * IMPORTANT: the client type is ONE integer in the handshake — it is NOT the
  * ODBC/JDBC product stack. It changes nothing on the wire: transport, packet
  * framing and dbos-tuple decoding are byte-identical whether we announce 2
  * (odbc), 3 (jdbc) or 12 (golang). There is NO performance or packet-overhead
  * difference — that overhead belongs to the actual ODBC driver manager, which
- * a pure-Java socket driver never touches. Types 2 and 3 are equally blessed;
- * we pick 3 for honest identity. Verified: type 3 + REMOTESOURCE 'jdbc' gives
- * full external-table unload/reload + ANALYZE prepare on NPS 7.2 AND 11.2.
+ * a pure-Java socket driver never touches. Types 2 and 3 are equally blessed
+ * for data; only type 2 gets a Kerberos exchange whose server is verified
+ * (#107). Each type needs its own REMOTESOURCE literal.
  */
 public final class Wire {
     private Wire() {}
