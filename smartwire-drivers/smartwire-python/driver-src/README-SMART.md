@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.19`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.20`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.19-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.20-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,10 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.20 (November 2026) — external-table name cap (#123)
+
+- A server-sent external-table file name or log directory of 65536 bytes or more is a malformed message: the connection closes and `InterfaceError` is raised. Before, the name was buffered without limit.
 
 ## smart.19 (November 2026) — session settings (#102)
 

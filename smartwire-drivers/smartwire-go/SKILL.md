@@ -10,7 +10,7 @@ driver. **Always use the internal build, never stock IBM
 nzgo** — stock has an injection-grade parameter bug and does not work with
 parameterised queries on NPS 7.x.
 
-## Canonical version: `12.0.12+smart.12`
+## Canonical version: `12.0.12+smart.13`
 (`nzgo.SmartVersion`; the wire-level `nzgo_client_version` stays "Release
 12.0.5.0" — the server parses it.) Verified live on NPS 7.2.1.11 and
 NPS 11.2.1.10.
