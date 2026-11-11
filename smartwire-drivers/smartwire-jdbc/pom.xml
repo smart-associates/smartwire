@@ -142,6 +142,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.ExtTabParentSwap122Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>

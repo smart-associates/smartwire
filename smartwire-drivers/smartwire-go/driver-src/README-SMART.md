@@ -270,6 +270,11 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
 
+## smart.13 (November 2026) — #122, #123
+
+- **#122:** with `localdatadir`, a write below a subdirectory opens through `os.Root` on macOS and the BSDs (Go 1.24 or later), so a swapped parent directory cannot create a file outside the root. On Windows, with an older Go, and on Linux without `/proc`, such a write is refused; a file directly in `localdatadir` always works.
+- **#123:** a server-sent external-table file name or log directory of 65536 bytes or more is a malformed message; before, the name was buffered without limit.
+
 ## smart.12 (November 2026) — #93, #98
 
 - **#93:** a NaN or infinite float parameter is refused before anything is sent; it used to render as a bare SQL word.

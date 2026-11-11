@@ -13,6 +13,30 @@ import (
 // the root, on a directory of the path (#98).
 var errDirSwapped = errors.New("a directory on the path is a symbolic link")
 
+// errSubdirNoWalk: a write below a subdirectory of the root on a platform
+// with no descriptor walk (#122).
+var errSubdirNoWalk = errors.New("a write below a subdirectory needs a descriptor walk")
+
+// isWriteFlag reports whether an open flag writes or creates.
+func isWriteFlag(flag int) bool {
+	return flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_APPEND) != 0
+}
+
+// belowSubdir reports whether path lies below a subdirectory of the
+// canonical root, that is, its directory is not the root itself (#122). An
+// unresolvable directory counts as below, so the caller refuses.
+func belowSubdir(root, path string) bool {
+	dir := filepath.Dir(path)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return true
+	}
+	if real, err = filepath.Abs(real); err != nil {
+		return true
+	}
+	return filepath.Clean(real) != filepath.Clean(root)
+}
+
 // pathInside reports whether real is root or lies below it.
 func pathInside(root, real string) bool {
 	real = filepath.Clean(real)
@@ -71,6 +95,9 @@ func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 	}
 	f, err := openBeneath(root, path, flag, 0644)
 	if err != nil {
+		if errors.Is(err, errSubdirNoWalk) {
+			return nil, fmt.Errorf("%w: the server asked for %q, which is below a subdirectory of localdatadir, and this platform has no safe descriptor walk for a write there; write the file directly in localdatadir (#122)", errExtTabRefused, path)
+		}
 		if errors.Is(err, errDirSwapped) {
 			return nil, fmt.Errorf("%w: the server asked for %q, and a directory on that path is a symbolic link or no longer lies inside localdatadir (#98)", errExtTabRefused, path)
 		}

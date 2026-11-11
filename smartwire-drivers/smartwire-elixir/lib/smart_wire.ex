@@ -1070,7 +1070,22 @@ defmodule SmartWire do
   defp open_ext_write(_conn, nil), do: elem(File.open(null_device(), [:append, :binary]), 1)
 
   defp open_ext_write(conn, target) do
-    case open_ext_file(conn, target, [:append, :binary], false) do
+    result =
+      if below_subdir?(conn, target) do
+        # (#122) Erlang has no openat or O_NOFOLLOW, so there is no safe
+        # descriptor walk: a write below a subdirectory would follow a
+        # directory swapped for a symlink and create the file outside the
+        # root. Refuse it; a file directly in the root stays allowed.
+        {:refused,
+         "external-table path refused: #{inspect(target)} is below a subdirectory of " <>
+           "local_data_dir, and this platform has no safe descriptor walk for a write there; " <>
+           "write the file directly in local_data_dir (#122)"}
+      else
+        # (#122) The containment check of the opened file also runs for a write.
+        open_ext_file(conn, target, [:append, :binary], true)
+      end
+
+    case result do
       {:ok, f} ->
         f
 
@@ -1081,6 +1096,19 @@ defmodule SmartWire do
 
       {:error, reason} ->
         raise Error, message: "cannot open #{target}: #{:file.format_error(reason)}"
+    end
+  end
+
+  # (#122) True when the real directory of target is not the real root. An
+  # unresolvable directory counts as below, so the caller refuses.
+  defp below_subdir?(%{local_data_dir: dir}, _target) when dir in [nil, ""], do: false
+
+  defp below_subdir?(%{local_data_dir: dir}, target) do
+    with {:ok, root} <- realpath(dir),
+         {:ok, parent} <- realpath(Path.dirname(target)) do
+      String.trim_trailing(parent, "/") != String.trim_trailing(root, "/")
+    else
+      _ -> true
     end
   end
 

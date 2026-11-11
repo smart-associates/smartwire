@@ -1126,6 +1126,16 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int SysOpen(string path, int flags, int mode);
 
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int SysOpenAt(int dirfd, string path, int flags, int mode);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int SysClose(int fd);
+
+    /// <summary>Tests: runs after the #122 walk opened the root, so a test can
+    /// swap a directory in the race window.</summary>
+    internal static Action? ExtTestAfterRoot;
+
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int SysStatx(int dirfd, string path, int flags, uint mask, byte[] buf);
 
@@ -1175,6 +1185,16 @@ public sealed class WireProtocol : IDisposable
         refused = null;
         if (!OperatingSystem.IsLinux())
         {
+            // (#122) No descriptor walk here: a write below a subdirectory of
+            // the root would open by name and follow a directory swapped for a
+            // symlink or junction. Refuse it; a file directly in the root and
+            // every load (checked below) stay allowed.
+            if (write && BelowSubdir(path))
+            {
+                refused = "the file is below a subdirectory of LocalDataDir, and this platform has no "
+                        + "safe descriptor walk for a write there; write the file directly in LocalDataDir (GH #122)";
+                return null;
+            }
             if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
             var fs = write ? new FileStream(path, FileMode.Append, FileAccess.Write) : File.OpenRead(path);
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
@@ -1182,10 +1202,11 @@ public sealed class WireProtocol : IDisposable
         }
 
         string real = "";
-        int fd = SysOpen(path, LinuxFlags(write), Convert.ToInt32("666", 8));
+        int fd = OpenBeneath(path, write, out refused, out int openErrno);
+        if (refused is not null) return null;
         if (fd < 0)
         {
-            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            int errno = openErrno;
             if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
             if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
             if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
@@ -1232,6 +1253,74 @@ public sealed class WireProtocol : IDisposable
         {
             handle.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>(#122) True when the directory of path is not the canonical root.</summary>
+    private bool BelowSubdir(string path)
+    {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        return dir is null || Path.TrimEndingDirectorySeparator(dir) != Path.TrimEndingDirectorySeparator(_extRoot);
+    }
+
+    /// <summary>
+    /// (#122) Linux: open path by a walk from a descriptor of the canonical
+    /// root. Each directory is opened relative to its parent with O_NOFOLLOW
+    /// and must be a directory; then the leaf is opened the same way. A
+    /// directory swapped for a symlink after the name check fails here,
+    /// before anything is created outside the root. Returns the descriptor,
+    /// or -1 with err set to the errno, or -1 with refused set.
+    /// </summary>
+    private int OpenBeneath(string path, bool write, out string? refused, out int err)
+    {
+        refused = null;
+        err = 0;
+        string full = Path.GetFullPath(path);
+        string dir = Path.GetDirectoryName(full) ?? "/";
+        string rel = Path.GetRelativePath(_extRoot, dir);
+        if (rel == ".." || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+        {
+            refused = $"\"{full}\" does not lie below LocalDataDir \"{_extRoot}\" (GH #122)";
+            return -1;
+        }
+        int dirFlags = LinuxFlags(false);   // O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+        int dfd = SysOpen(_extRoot, dirFlags, 0);
+        if (dfd < 0) { err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError(); return -1; }
+        try
+        {
+            ExtTestAfterRoot?.Invoke();
+            if (rel != ".")
+            {
+                foreach (string comp in rel.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int next = SysOpenAt(dfd, comp, dirFlags, 0);
+                    if (next < 0)
+                    {
+                        err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                        if (err == ELOOP || err == 20 /* ENOTDIR */)
+                            refused = $"a directory on the path \"{full}\" is a symbolic link or no longer lies inside LocalDataDir (GH #122)";
+                        return -1;
+                    }
+                    SysClose(dfd);
+                    dfd = next;
+                    var st = new byte[256];
+                    const int AT_EMPTY_PATH = 0x1000;
+                    const uint STATX_TYPE = 0x1;
+                    if (SysStatx(dfd, "", AT_EMPTY_PATH, STATX_TYPE, st) != 0
+                        || (BitConverter.ToUInt16(st, 28) & S_IFMT) != 0x4000 /* S_IFDIR */)
+                    {
+                        refused = $"a component of the path \"{full}\" is not a directory (GH #122)";
+                        return -1;
+                    }
+                }
+            }
+            int leaf = SysOpenAt(dfd, Path.GetFileName(full), LinuxFlags(write), Convert.ToInt32("666", 8));
+            if (leaf < 0) err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            return leaf;
+        }
+        finally
+        {
+            SysClose(dfd);
         }
     }
 

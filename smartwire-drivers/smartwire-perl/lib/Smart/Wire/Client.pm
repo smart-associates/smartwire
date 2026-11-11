@@ -672,6 +672,19 @@ sub _ext_walk_open {
     return (1, $ok ? $fh : undef);
 }
 
+# (#122) True when the real directory of $path is not the real root. An
+# unresolvable directory counts as below, so the caller refuses.
+sub _ext_below_subdir {
+    my ($self, $path) = @_;
+    require Cwd;
+    require File::Basename;
+    my $root = Cwd::realpath($self->{local_data_dir});
+    my $dir  = Cwd::realpath(File::Basename::dirname($path));
+    return 1 unless defined $root && defined $dir;
+    s{/+$}{} for $root, $dir;
+    return $dir ne $root;
+}
+
 sub _open_ext_file {
     my ($self, $path, $write, $check_root) = @_;
     my $cfg = $self->{local_data_dir};
@@ -699,6 +712,15 @@ sub _open_ext_file {
     # outside the root. Otherwise keep the name-based open.
     my ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
     $fh = $wfh if $walked;
+    # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
+    # subdirectory would be a name-based O_CREAT that follows a swapped
+    # directory and creates the file outside the root. Refuse it; a file
+    # directly in the root stays allowed.
+    if ($write && !$walked && $self->_ext_below_subdir($path)) {
+        return (undef, "external-table path refused: '$path' is below a subdirectory of "
+                     . "local_data_dir, and this platform has no safe descriptor walk for "
+                     . "a write there; write the file directly in local_data_dir");
+    }
     unless ($walked ? defined $fh : sysopen($fh, $path, $flags, 0666)) {
         # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.
         return (undef, "external-table path refused: '$path' is a symbolic link "

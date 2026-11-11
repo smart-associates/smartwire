@@ -1268,7 +1268,9 @@ public final class WireConnection {
         } else {
             throw new ExtRefusedException("external-table path refused: '"+p+"' is not a regular file or a FIFO (GH #51)");
         }
-        if(load){
+        // (#122) Also for a write: a directory swapped for a symlink after
+        // checkedExtTabFile shows here as a real path outside the root.
+        {
             java.nio.file.Path root=new java.io.File(localDataDir).toPath().toRealPath();
             java.nio.file.Path real=p.toRealPath();
             if(!real.startsWith(root))
@@ -1294,8 +1296,13 @@ public final class WireConnection {
         Object key=extFileKey(p);
         java.io.OutputStream o;
         try {
-            o=java.nio.file.Files.newOutputStream(p,java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
+            java.nio.file.Path dir=p.toAbsolutePath().getParent();
+            if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p);
+            else o=java.nio.file.Files.newOutputStream(p,java.nio.file.StandardOpenOption.CREATE,
                 java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
+        } catch(ExtRefusedException e){
+            throw e;
         } catch(IOException e){
             if(java.nio.file.Files.isSymbolicLink(p))
                 throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
@@ -1304,6 +1311,57 @@ public final class WireConnection {
         try { extCheckOpened(p,key,false); }
         catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
         return o;
+    }
+
+    /** Tests: runs after the walk opened the root, so a test can swap a
+     *  directory in the race window (#122). */
+    static Runnable extTestAfterRoot;
+
+    /**
+     * (#122) Open p, which lies below a subdirectory of the canonical root, by
+     * a walk from a directory stream of the root: each directory is opened
+     * relative to its parent without following links (SecureDirectoryStream,
+     * openat on Linux), then the leaf the same way. A directory swapped for a
+     * symlink after checkedExtTabFile fails here, before anything is created
+     * outside the root. Where the JDK gives no SecureDirectoryStream (macOS,
+     * Windows) the write is refused: a name-based open would follow the
+     * swapped directory.
+     */
+    private java.io.OutputStream openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
+        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
+        java.nio.file.Path rel;
+        try { rel=root.relativize(p.toAbsolutePath()); }
+        catch(IllegalArgumentException e){ rel=null; }
+        if(rel==null || rel.getNameCount()<2 || rel.startsWith(".."))
+            throw new ExtRefusedException("external-table path refused: '"+p+"' does not lie below localDataDir '"+root+"' (GH #122)");
+        java.nio.file.DirectoryStream<java.nio.file.Path> top=java.nio.file.Files.newDirectoryStream(root);
+        if(!(top instanceof java.nio.file.SecureDirectoryStream)){
+            top.close();
+            throw new ExtRefusedException("external-table path refused: '"+p+"' is below a subdirectory of "
+                +"localDataDir, and this platform has no safe descriptor walk for a write there; "
+                +"write the file directly in localDataDir (GH #122)");
+        }
+        @SuppressWarnings("unchecked")
+        java.nio.file.SecureDirectoryStream<java.nio.file.Path> d=(java.nio.file.SecureDirectoryStream<java.nio.file.Path>)top;
+        java.util.List<java.io.Closeable> open=new java.util.ArrayList<>();
+        open.add(d);
+        try {
+            if(extTestAfterRoot!=null) extTestAfterRoot.run();
+            for(int i=0;i<rel.getNameCount()-1;i++){
+                try { d=d.newDirectoryStream(rel.getName(i),nf); }
+                catch(IOException e){
+                    throw new ExtRefusedException("external-table path refused: a directory on the path '"+p
+                        +"' is a symbolic link or no longer lies inside localDataDir (GH #122): "+e.getMessage());
+                }
+                open.add(d);
+            }
+            java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>(java.util.Arrays.asList(
+                java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.APPEND,nf));
+            return java.nio.channels.Channels.newOutputStream(d.newByteChannel(rel.getFileName(),o));
+        } finally {
+            for(java.io.Closeable c:open) try{ c.close(); }catch(IOException ignore){}
+        }
     }
 
     /** (#51) Open for reading; unset localDataDir keeps the old open. */

@@ -912,6 +912,14 @@ module SmartWire
       end
     end
 
+    # (#122) True when the real directory of path is not the real root. An
+    # unresolvable directory counts as below, so the caller refuses.
+    def ext_below_subdir?(path)
+      File.realpath(File.dirname(path)) != File.realpath(@local_data_dir)
+    rescue SystemCallError
+      true
+    end
+
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
         return File.open(path, write ? 'ab' : 'rb')
@@ -936,6 +944,15 @@ module SmartWire
       flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
       f = begin
         walked = ext_walk_open(path, flags | nofollow)
+        # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
+        # subdirectory would be a name-based O_CREAT that follows a swapped
+        # directory and creates the file outside the root. Refuse it; a file
+        # directly in the root stays allowed.
+        if walked.nil? && write && ext_below_subdir?(path)
+          raise ExtPathRefused, "external-table path refused: #{path.inspect} is below a subdirectory " \
+                                'of local_data_dir, and this platform has no safe descriptor walk for a ' \
+                                'write there; write the file directly in local_data_dir'
+        end
         walked || File.open(path, flags | nofollow, 0o666)
       rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \

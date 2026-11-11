@@ -55,8 +55,13 @@ func linkCount(f *os.File, _ os.FileInfo) (uint64, bool) {
 var procGetFinalPathNameByHandleW = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFinalPathNameByHandleW")
 
 // openBeneath on Windows uses the reparse-point checks of openNoFollow; the
-// real path of the opened handle is then checked by fdRealPath (#98).
-func openBeneath(_ string, path string, flag int, perm os.FileMode) (*os.File, error) {
+// real path of the opened handle is then checked by fdRealPath (#98). A user
+// can create a junction without privilege, and there is no descriptor walk
+// here, so a write below a subdirectory of the root is refused (#122).
+func openBeneath(root, path string, flag int, perm os.FileMode) (*os.File, error) {
+	if isWriteFlag(flag) && belowSubdir(root, path) {
+		return nil, errSubdirNoWalk
+	}
 	return openNoFollow(path, flag, perm)
 }
 

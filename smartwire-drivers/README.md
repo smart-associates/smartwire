@@ -142,6 +142,27 @@ stronger guarantee, [`TLS-CERTIFICATES.md`](TLS-CERTIFICATES.md) covers generati
 a replacement safely, the full rotation procedure, and how to prove verification
 is actually happening rather than being silently ignored.
 
+**External-table files and `local_data_dir`.** The appliance names the client
+file for each external-table load, unload and log transfer. With
+`local_data_dir` (`localDataDir`, `LocalDataDir`) set, a driver refuses any such
+path outside that directory, and it opens the file so that a symbolic link or a
+swapped directory cannot move a write outside it. Writing below a
+**subdirectory** of `local_data_dir` needs a descriptor walk (`openat`). Where a
+platform has none, the driver refuses that write; a file directly in
+`local_data_dir` always works
+([#122](https://github.com/smart-associates/smartwire/issues/122)):
+
+| Driver | Write below a subdirectory of `local_data_dir` |
+|---|---|
+| C, PHP, Julia, Python, Python async | allowed on every platform (`openat` walk) |
+| Rust | allowed on Linux and macOS; refused on the BSDs and Windows |
+| Go | allowed on Linux, and on macOS and the BSDs with Go 1.24 or later; refused on Windows and with an older Go |
+| JDBC | allowed on Linux (SecureDirectoryStream); refused on macOS and Windows |
+| .NET | allowed on Linux; refused on macOS and Windows |
+| Perl, Ruby | allowed where `/proc/self/fd` exists (Linux); refused elsewhere |
+| Elixir | refused on every platform (Erlang has no `openat`) |
+| R | not contained against a swapped directory; accepted limit ([#51](https://github.com/smart-associates/smartwire/issues/51)) |
+
 ## Blog links (share format)
 
 ```

@@ -116,7 +116,28 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
     let open_at: &Path = match &_walk { Some((_, leaf)) => leaf.as_path(), None => p };
     #[cfg(not(target_os = "linux"))]
     let open_at: &Path = p;
-    let file = match oo.open(open_at) {
+    // (#122) Without a descriptor walk, a write below a subdirectory of the
+    // root would be an open by name that follows a swapped directory and
+    // creates the file outside the root. Refuse it; a file directly in the
+    // root stays allowed. macOS walks with openat instead.
+    #[cfg(target_os = "linux")]
+    let no_walk = _walk.is_none();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let no_walk = true;
+    #[cfg(not(target_os = "macos"))]
+    if !load && no_walk && below_subdir(path, root)? {
+        return Err(violation(format!(
+            "external-table path refused: {path:?} is below a subdirectory of local_data_dir, \
+             and this platform has no safe descriptor walk for a write there (GH #122); \
+             write the file directly in local_data_dir")));
+    }
+    #[cfg(target_os = "macos")]
+    let opened = darwin::open_beneath(path, root, load)?;
+    #[cfg(not(target_os = "macos"))]
+    let opened = oo.open(open_at);
+    #[cfg(target_os = "macos")]
+    let _ = (&oo, open_at);
+    let file = match opened {
         Ok(f) => f,
         Err(e) => {
             // ELOOP (or EMLINK on FreeBSD) from O_NOFOLLOW: a link appeared.
@@ -252,6 +273,8 @@ fn walk_beneath(path: &str, root: &str) -> Result<Option<(File, std::path::PathB
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     if !Path::new("/proc/self/fd").is_dir() { return Ok(None); }
+    #[cfg(test)]
+    if test_hook::NO_PROC.with(|n| n.get()) { return Ok(None); }
     let p = Path::new(path);
     let base = match p.file_name() { Some(b) => b, None => return Ok(None) };
     let parent = match p.parent() {
@@ -284,11 +307,87 @@ fn walk_beneath(path: &str, root: &str) -> Result<Option<(File, std::path::PathB
     Ok(Some((dir, leaf)))
 }
 
+/// (#122) True when `path` lies below a subdirectory of the canonical root
+/// (its canonical parent is not the root itself).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn below_subdir(path: &str, root: &str) -> Result<bool, OpenFail> {
+    let parent = match Path::new(path).parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
+    let real_dir = std::fs::canonicalize(&parent).map_err(OpenFail::Io)?;
+    Ok(real_dir != real_root)
+}
+
+/// (#122) macOS has no /proc/self/fd, so walk with openat(2) from a
+/// descriptor of the canonical root, O_NOFOLLOW on every component. The
+/// constants are the Darwin values from <sys/fcntl.h>; they are the same on
+/// x86_64 and arm64.
+#[cfg(target_os = "macos")]
+mod darwin {
+    use super::{violation, OpenFail};
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Path;
+
+    const O_RDONLY: i32 = 0x0000;
+    const O_WRONLY: i32 = 0x0001;
+    const O_APPEND: i32 = 0x0008;
+    const O_NOFOLLOW: i32 = 0x0100;
+    const O_CREAT: i32 = 0x0200;
+    const O_DIRECTORY: i32 = 0x0010_0000;
+    const O_CLOEXEC: i32 = 0x0100_0000;
+
+    extern "C" {
+        fn openat(fd: i32, path: *const std::os::raw::c_char, oflag: i32, ...) -> i32;
+    }
+
+    fn at(dir: &File, name: &std::ffi::OsStr, flags: i32) -> std::io::Result<File> {
+        let c = CString::new(name.as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: dir is a live descriptor, c is NUL-terminated, the mode is
+        // passed as the variadic third argument (used only with O_CREAT).
+        let fd = unsafe { openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o666 as std::os::raw::c_uint) };
+        if fd < 0 { return Err(std::io::Error::last_os_error()); }
+        // SAFETY: fd is a new descriptor that nothing else owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub fn open_beneath(path: &str, root: &str, load: bool) -> Result<std::io::Result<File>, OpenFail> {
+        let p = Path::new(path);
+        let base = match p.file_name() { Some(b) => b, None => return Ok(File::open(p)) };
+        let parent = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let swapped = || violation(format!(
+            "external-table path refused: a directory on the path {path:?} is a symbolic link \
+             or no longer lies inside local_data_dir (GH #122)"));
+        let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
+        let real_dir = std::fs::canonicalize(&parent).map_err(OpenFail::Io)?;
+        let rel = real_dir.strip_prefix(&real_root).map_err(|_| swapped())?.to_path_buf();
+        let mut dir = File::open(&real_root).map_err(OpenFail::Io)?;
+        #[cfg(test)]
+        super::test_hook::fire();
+        for comp in rel.components() {
+            dir = at(&dir, comp.as_os_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                .map_err(|_| swapped())?;
+        }
+        let leaf = if load { O_RDONLY | O_NOFOLLOW | O_CLOEXEC }
+                   else { O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC };
+        Ok(at(&dir, base, leaf))
+    }
+}
+
 /// Test-only hook: runs inside `walk_beneath` after the parent has been
 /// resolved, so a test can swap a directory in the race window.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) mod test_hook {
     use std::cell::RefCell;
     thread_local! { pub static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    // (#122) Linux tests: act as if /proc/self/fd were absent.
+    thread_local! { pub static NO_PROC: std::cell::Cell<bool> = std::cell::Cell::new(false); }
     pub fn fire() { HOOK.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
 }

@@ -16,14 +16,22 @@ import (
 // resolved. Tests set it to swap a directory in the race window (#98).
 var extTestAfterResolve func()
 
+// extTestNoProc makes tests act as if /proc/self/fd were absent (#122).
+var extTestNoProc bool
+
 // openBeneath opens path below the canonical root without following a
 // symbolic link on ANY component (#98). It opens a descriptor of the root and
 // walks down each directory with O_NOFOLLOW through /proc/self/fd, then opens
 // the final component the same way. A directory swapped for a symlink after
 // the containment check fails here, before the leaf is created. Without /proc
-// it falls back to openNoFollow; fdRealPath then still checks the result.
+// a write below a subdirectory is refused (#122); other opens fall back to
+// openNoFollow, and fdRealPath then still checks the result.
 func openBeneath(root, path string, flag int, perm os.FileMode) (*os.File, error) {
-	if fi, err := os.Stat("/proc/self/fd"); err != nil || !fi.IsDir() {
+	if fi, err := os.Stat("/proc/self/fd"); err != nil || !fi.IsDir() || extTestNoProc {
+		// (#122) No descriptor walk: refuse a write below a subdirectory.
+		if isWriteFlag(flag) && belowSubdir(root, path) {
+			return nil, errSubdirNoWalk
+		}
 		return openNoFollow(path, flag, perm)
 	}
 	dir, base := filepath.Split(path)
