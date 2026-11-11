@@ -375,6 +375,7 @@ public final class WireConnection {
      *  drive it with a fake context. AUTH_OK is accepted only after the
      *  context is complete AND mutually authenticated (#42). */
     void gssLoop(KerberosAuth.GssApiResult r) throws IOException {
+        authTrace("client initial token ("+(r.sspi!=null?"SSPI helper":"JGSS")+")", r.initToken);
         send(r.initToken);
         boolean serverSentToken=false;
         // Loop through AUTH_REQ_GSS_CONTINUE rounds until the server signals
@@ -386,6 +387,7 @@ public final class WireConnection {
             if(t=='E') throw new IOException("GSS auth: authentication failed: "+readErrorBody()+" (frame 'E')");
             if(t!='R') throw new IOException("GSS auth: expected 'R' continuation, got '"+(char)t+"'");
             int code=readI32();
+            authTrace("server auth code "+code, null);
             if(code==AUTH_REQ_OK){                // let the caller's normal post-auth loop pick up from here
                 if(serverSentToken){
                     // The server sent its AP-REP: it must verify (#42).
@@ -408,9 +410,44 @@ public final class WireConnection {
                 throw new IOException("GSS auth: unexpected code "+code+" (expected GSS_CONTINUE=8 or OK=0)");
             serverSentToken=true;
             byte[] serverToken=readAuthToken();
+            authTrace("server token", serverToken);
             byte[] next=KerberosAuth.continueGssApi(r, serverToken);
+            authTrace("client next token", next);
             if(next!=null && next.length>0) send(next);
         }
+    }
+
+    /** (#107) Opt-in diagnosis with -Dsmartwire.authTrace=true: prints the
+     *  framing of each GSS token (outer tag, mechanism OID, token id, inner
+     *  tag, AP-REQ ap-options) to stderr. It never prints the ticket or the
+     *  authenticator, which are the secret parts. */
+    static void authTrace(String what, byte[] t){
+        if(!Boolean.getBoolean("smartwire.authTrace")) return;
+        System.err.println("smartwire authTrace: "+what+(t==null?"":": "+tokenShape(t)));
+    }
+
+    static String tokenShape(byte[] t){
+        if(t==null) return "none";
+        if(t.length==0) return "empty";
+        StringBuilder b=new StringBuilder();
+        b.append(t.length).append(" bytes, outer tag 0x").append(String.format("%02x", t[0]&0xFF));
+        int i=1;
+        if(i<t.length){ int l=t[i]&0xFF; i+= (l&0x80)!=0 ? 1+(l&0x7F) : 1; }
+        if((t[0]&0xFF)==0x60 && i+1<t.length && t[i]==0x06){
+            int ol=t[i+1]&0xFF; StringBuilder oid=new StringBuilder();
+            for(int k=0;k<ol && i+2+k<t.length;k++) oid.append(String.format("%02x", t[i+2+k]&0xFF));
+            b.append(", mech OID ").append(oid);
+            i+=2+ol;
+            if(i+1<t.length){ b.append(", token id ").append(String.format("%02x%02x", t[i]&0xFF, t[i+1]&0xFF)); i+=2; }
+            if(i<t.length) b.append(", inner tag 0x").append(String.format("%02x", t[i]&0xFF));
+        }
+        // AP-REQ ap-options: the BIT STRING after [2] (a2 07 03 05 00).
+        for(int k=0;k+8<t.length && k<64;k++)
+            if((t[k]&0xFF)==0xa2 && t[k+1]==0x07 && t[k+2]==0x03 && t[k+3]==0x05 && t[k+4]==0x00){
+                b.append(String.format(", ap-options %02x%02x%02x%02x", t[k+5]&0xFF, t[k+6]&0xFF, t[k+7]&0xFF, t[k+8]&0xFF));
+                break;
+            }
+        return b.toString();
     }
 
     /** Write [int32 len][payload] where len counts only the payload bytes —
