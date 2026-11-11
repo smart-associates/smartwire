@@ -98,6 +98,37 @@ func (cn *conn) recvByte() byte {
 	return t
 }
 
+// maxExtName caps a server-sent external-table file name or log directory
+// (#123, as #95 and #115 do in the other drivers).
+const maxExtName = 65536
+
+// recvExtName reads a NUL-terminated external-table file name. A name of
+// maxExtName bytes or more marks the connection bad and raises a
+// protocolError, so a server cannot make the client buffer without bound.
+func (cn *conn) recvExtName() readBuf {
+	var name readBuf
+	for c := cn.recvByte(); c != 0; c = cn.recvByte() {
+		if len(name) >= maxExtName-1 {
+			cn.bad = true
+			malformed("external table file name of %d bytes or more", maxExtName)
+		}
+		name = append(name, c)
+	}
+	return name
+}
+
+// recvExtLen reads the length word of a length-prefixed external-table name
+// and refuses a value outside 0..maxExtName.
+func (cn *conn) recvExtLen() int {
+	b := cn.recvN(4)
+	n := b.int32()
+	if n < 0 || n > maxExtName {
+		cn.bad = true
+		malformed("external table name length %d outside 0..%d", n, maxExtName)
+	}
+	return n
+}
+
 type writeBuf struct {
 	buf []byte
 	pos int

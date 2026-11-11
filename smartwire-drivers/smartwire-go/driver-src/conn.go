@@ -1132,13 +1132,8 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			}
 			return res, commandTag, nil
 		case 'e':
-			length := cn.recvN(4)
-			logDir := cn.recvN(int(length.int32()))
-			char := cn.recvByte()
-			for char != 0 {
-				filename = append(filename, char)
-				char = cn.recvByte()
-			}
+			logDir := cn.recvN(cn.recvExtLen())
+			filename = append(filename, cn.recvExtName()...)
 			filename = append(filename, '\x00') /* null terminate it */
 			logType := cn.recvN(4)
 			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
@@ -1282,11 +1277,7 @@ func (cn *conn) xferTable() error {
 	var clientversion int = 1
 	var filename readBuf
 	var byteread int
-	char := cn.recvByte()
-	for char != 0 {
-		filename = append(filename, char)
-		char = cn.recvByte()
-	}
+	filename = append(filename, cn.recvExtName()...)
 	filename = append(filename, '\x00') /* null terminate it */
 	hostversion := cn.recvN(4)
 
@@ -1539,13 +1530,8 @@ func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
 			}
 			return res, nil
 		case 'e':
-			length := cn.recvN(4)
-			logDir := cn.recvN(int(length.int32()))
-			char := cn.recvByte()
-			for char != 0 {
-				filename = append(filename, char)
-				char = cn.recvByte()
-			}
+			logDir := cn.recvN(cn.recvExtLen())
+			filename = append(filename, cn.recvExtName()...)
 			filename = append(filename, '\x00') /* null terminate it */
 			logType := cn.recvN(4)
 			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
