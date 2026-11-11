@@ -398,6 +398,16 @@ def _build_pkg(driver, fmt, control, out_dir):
         with open(preinstall, "w", encoding="utf-8") as handle:
             handle.write(_preinstall_script(driver))
         os.chmod(preinstall, 0o755)
+    # (#112) Root runs the Kerberos setup from the pkg's own Scripts
+    # directory, which installer(8) extracts to a private root-owned place,
+    # never from the payload copy under /usr/local/share. Measured on macOS:
+    # installer(8) replaces payload files but keeps the owner of a
+    # pre-existing directory, so that directory's owner could swap the
+    # scripts between the payload copy and the postinstall.
+    for src, mode in ((_KERBEROS_SCRIPT_SRC, 0o755), (_MERGE_SCRIPT_SRC, 0o644)):
+        dst = os.path.join(scripts, os.path.basename(src))
+        shutil.copy2(os.path.join(_REPO_ROOT, src), dst)
+        os.chmod(dst, mode)
     postinstall = os.path.join(scripts, "postinstall")
     with open(postinstall, "w", encoding="utf-8") as handle:
         handle.write(_postinstall_script(driver, ship_dbeaver_registration))
@@ -518,7 +528,11 @@ def _postinstall_script(driver, ship_dbeaver_registration):
     whole package install over an optional convenience step.
     """
     lines = ["#!/bin/sh", "set -u", ""]
-    lines.append('"' + _KERBEROS_INSTALLED_PATH + '" --configure || true')
+    # (#112) The copy beside this postinstall, in installer(8)'s private
+    # Scripts directory. setup-kerberos.sh finds merge-krb5.py beside itself.
+    lines.append('SCRIPTS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)')
+    lines.append('"$SCRIPTS_DIR/' + os.path.basename(_KERBEROS_SCRIPT_SRC)
+                 + '" --configure || true')
     if ship_dbeaver_registration:
         lines.append("")
         lines.append(
