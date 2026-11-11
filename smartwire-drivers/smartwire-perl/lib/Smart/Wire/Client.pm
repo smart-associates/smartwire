@@ -758,11 +758,27 @@ sub _ext_unload_data {
     }
 }
 
+# (#115) Server-sent NUL-terminated external-table name, capped like the
+# Rust, C and JDBC drivers (#95). Past the cap the message is malformed:
+# close the connection, because the stream position is lost.
+use constant MAX_EXT_NAME => 65536;
+sub _read_ext_cname {
+    my $self = shift;
+    my $name = '';
+    while ((my $b = $self->_byte) ne "\0") {
+        $name .= $b;
+        next if length($name) < MAX_EXT_NAME;
+        eval { $self->disconnect };
+        Carp::croak("malformed server message: external table file name longer than "
+            . MAX_EXT_NAME . " bytes; the connection is closed");
+    }
+    return $name;
+}
+
 sub _ext_load_file {
     my $self = shift;
     $self->_read(4);        # fixed pad
-    my $name = '';
-    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    my $name = $self->_read_ext_cname;
     $self->_read(4);        # host version
     my $s = $self->{s};
     print {$s} pack('N', 1);    # client version = 1
@@ -830,8 +846,7 @@ sub _ext_receive_log_file {
     my $dir  = $self->_read($self->_i32);
     $dir =~ s/\0.*$//s;     # NUL counted in the length — strip
     $dir =~ s/^\s+|\s+$//g;
-    my $name = '';
-    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    my $name = $self->_read_ext_cname;
     my $type   = $self->_i32;
     my $suffix = $type == 1 ? '.nzlog' : $type == 2 ? '.nzbad'
                : $type == 3 ? '.nzstats' : '.log';

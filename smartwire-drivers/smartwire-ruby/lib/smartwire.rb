@@ -1021,12 +1021,24 @@ module SmartWire
       f.close
     end
 
-    def ext_load_file
-      read_n(4) # fixed pad
+    # (#115) Server-sent NUL-terminated external-table name, capped like the
+    # Rust, C and JDBC drivers (#95). Past the cap the message is malformed:
+    # close the connection, because the stream position is lost.
+    MAX_EXT_NAME = 65_536
+    def read_ext_cname
       name = +''
       while (b = read_byte) != "\0"
         name << b
+        next if name.bytesize < MAX_EXT_NAME
+        close
+        raise Error, "malformed server message: external table file name longer than #{MAX_EXT_NAME} bytes; the connection is closed"
       end
+      name
+    end
+
+    def ext_load_file
+      read_n(4) # fixed pad
+      name = read_ext_cname
       read_n(4) # host version
       @s.write([1].pack('N')) # client version = 1
       @s.flush
@@ -1106,10 +1118,7 @@ module SmartWire
 
     def ext_receive_log_file
       dir = read_n(read_i32).split("\0").first.to_s.strip # NUL counted in len
-      name = +''
-      while (b = read_byte) != "\0"
-        name << b
-      end
+      name = read_ext_cname
       suffix = { 1 => '.nzlog', 2 => '.nzbad', 3 => '.nzstats' }.fetch(read_i32, '.log')
       # A refusal must NOT return early: the log stream is already in flight and
       # abandoning it mid-message desyncs the connection. Drain to the terminator

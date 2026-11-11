@@ -1058,12 +1058,24 @@ function ext_unload_data(c::Connection, io)
     end
 end
 
-function ext_load_file(c::Connection)
-    read_n(c, 4)                       # fixed pad
+# (#115) Server-sent NUL-terminated external-table name, capped like the
+# Rust, C and JDBC drivers (#95). Past the cap the message is malformed:
+# close the connection, because the stream position is lost.
+function read_ext_cname(c::Connection)
     name = UInt8[]
     while (b = read_byte(c)) != 0x00
         push!(name, b)
+        if length(name) >= MAX_EXT_NAME
+            try close(c) catch end
+            throw(SmartWireError("malformed server message: external table file name longer than $MAX_EXT_NAME bytes; the connection is closed"))
+        end
     end
+    name
+end
+
+function ext_load_file(c::Connection)
+    read_n(c, 4)                       # fixed pad
+    name = read_ext_cname(c)
     read_n(c, 4)                       # host version
     raw_write(c, pack_i32(1))          # client version = 1
     read_n(c, 4)                       # format (unused)
@@ -1154,10 +1166,7 @@ end
 
 function ext_receive_log(c::Connection)
     dir = strip(split(String(read_ext_name(c)), '\0')[1])  # NUL counted
-    name = UInt8[]
-    while (b = read_byte(c)) != 0x00
-        push!(name, b)
-    end
+    name = read_ext_cname(c)
     t = read_i32(c)
     suffix = t == 1 ? ".nzlog" : t == 2 ? ".nzbad" : t == 3 ? ".nzstats" : ".log"
     # A refusal must NOT return early: the log stream is already in flight and
