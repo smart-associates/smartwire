@@ -40,4 +40,11 @@ subdirectory is refused, a write in the root works). Ruby could not run on
 the Mac (system Ruby 2.6 cannot parse the driver); its no-/proc path is
 tested on Linux with the walk forced off.
 
+Live on NPS 7.2 and 11.2 (admin, SYSTEM), local_data_dir set, from this
+branch: Python (driver-src) and JDBC (dist jar) unload to the root and to
+root/sub, and read each file back with a SELECT from the external table
+(2 rows each way). Elixir unloads to the root; the unload to root/sub is
+refused with the #122 message, no file is created, and the session stays
+usable.
+
 Not done: an install and uninstall test of every package on each platform.
