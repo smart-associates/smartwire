@@ -518,25 +518,29 @@ public class SessionSettingsTest {
         expectError("#110 a group-writable grandparent directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null),
             "the directory " + shared.toRealPath());
         // A symbolic link in a group-writable directory, to a private
-        // directory: the driver resolves the folder once and reads the
-        // canonical path, so a later change of the link cannot redirect the
-        // read. The file is accepted because its real chain is private.
+        // directory: the real chain passes, but a co-user could repoint the
+        // link, so the configured path is refused.
         Path priv = Files.createDirectory(tmp.resolve("priv110"));
         Path inner = Files.createDirectory(priv.resolve("x"));
         Path h = inner.resolve("s.conf");
         Files.copy(f, h);
         Files.setPosixFilePermissions(h, PosixFilePermissions.fromString("rw-------"));
+        check(resolve(map(SessionSettings.ENV_USER_FILE, h.toString()), null).statements.size() == 1,
+            "#110 the private file by its real path is read");
         Path hop = Files.createSymbolicLink(sub.resolve("hop"), priv);
-        Path viaHop = hop.resolve("x").resolve("s.conf");
+        expectError("#110 a link in a group-writable directory on the configured path",
+            () -> resolve(map(SessionSettings.ENV_USER_FILE, hop.resolve("x").resolve("s.conf").toString()), null),
+            "the directory " + shared);
+        // A link in a private directory: accepted, and the driver reads the
+        // canonical path.
+        Path safeHop = Files.createSymbolicLink(tmp.resolve("hop110"), priv);
+        Path viaHop = safeHop.resolve("x").resolve("s.conf");
         check(SessionSettings.canonical(null, viaHop, "user file", SessionSettings.processUid()).equals(h.toRealPath()),
-            "#110 the driver uses the canonical path of a file reached through a link");
+            "#110 the driver uses the canonical path of a file reached through a safe link");
         check(resolve(map(SessionSettings.ENV_USER_FILE, viaHop.toString()), null).statements.size() == 1,
-            "#110 a file reached through a link is read from its private real path");
-        // A '..' that the kernel resolves through the link: the canonical
-        // path is the real one, never a lexical normalisation.
-        Path dotdot = hop.resolve("x").resolve("..").resolve("x").resolve("s.conf");
-        check(SessionSettings.canonical(null, dotdot, "user file", SessionSettings.processUid()).equals(h.toRealPath()),
-            "#110 '..' after a link resolves as the kernel does");
+            "#110 a file reached through a safe link is read");
+        expectError("#110 '..' in the configured path",
+            () -> resolve(map(SessionSettings.ENV_USER_FILE, safeHop.toString() + "/x/../x/s.conf"), null), "'.' or '..'");
         Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwx------"));
     }
 

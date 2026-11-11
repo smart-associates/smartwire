@@ -693,9 +693,22 @@ final class SessionSettings {
      *  file that the read gets. Other systems: p unchanged. */
     static Path canonical(Sources src, Path p, String kind, long uid) throws SQLException {
         if (Files.getFileAttributeView(p, PosixFileAttributeView.class) == null) return p;
+        Path abs = p.toAbsolutePath();
+        // The configured path itself must also be safe, so a link on it
+        // cannot choose which file the driver reads: no "." or "..", and
+        // each lexical ancestor passes the folder rule without following
+        // links (a symbolic link must be owned by root or uid).
+        for (Path n : abs)
+            if (n.toString().equals(".") || n.toString().equals(".."))
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the path holds '.' or '..'");
+        for (Path x = abs.getParent(); x != null; x = x.getParent()) {
+            String why = posixDirRefusal(x, uid);
+            if (why != null)
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                    + x + " " + why + ", so another user could replace the file between the check and the read");
+        }
         Path real;
         try {
-            Path abs = p.toAbsolutePath();
             real = abs.getParent().toRealPath().resolve(abs.getFileName().toString());
         } catch (IOException | NullPointerException e) {
             throw new SQLException("session settings: refusing the " + kind + " " + p
@@ -720,6 +733,8 @@ final class SessionSettings {
         } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
             throw new SQLException("session settings: cannot read the owner and mode of the directory " + x + ": " + e, e);
         }
+        if ((mode & 0170000) == 0120000)   // a symbolic link: only its owner can change it
+            return owner == 0 || owner == uid ? null : "is a symbolic link owned by uid " + owner + ", not by root or uid " + uid;
         return posixDirVerdict(owner, mode, uid);
     }
 
