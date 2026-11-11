@@ -592,7 +592,8 @@ final class SessionSettings {
      *  refuse it when the file key, size or modification time differ from
      *  the values taken at the check, or the channel size differs. Java
      *  cannot read attributes from an open channel, so the "after" values
-     *  come from the path again (see the report for the limits). */
+     *  come from the path again. On POSIX, checkPosixDirs (#110) makes sure
+     *  that no lower-trust user can change a name in the path. */
     static String readChecked(Path p, String kind, java.nio.file.attribute.BasicFileAttributes before) throws SQLException {
         byte[] data;
         long chanSize;
@@ -653,7 +654,10 @@ final class SessionSettings {
     /** The owner and permission checks of 4.1, 9.1.1 and 9.5. uid is the
      *  POSIX owner the file must have. */
     static void trust(Sources src, Path p, String kind, long uid) throws SQLException {
-        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, uid);
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) {
+            checkPosix(p, kind, uid);
+            checkPosixDirs(p, kind, uid);
+        }
         else if (src.windows) checkWindows(p, kind, src.env);
         else throw new SQLException("session settings: refusing the " + kind + " " + p
             + ": this file system has neither POSIX nor Windows ACL attributes");
@@ -678,6 +682,48 @@ final class SessionSettings {
         if (actual != uid && !(kind.equals("user file") && actual == 0))
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": it is owned by uid " + actual + " (" + a.owner().getName() + "), not by uid " + uid);
+    }
+
+    /** (#110) POSIX: every directory from the file up to "/" must be owned
+     *  by root or by uid, and must not be group- or world-writable unless it
+     *  has the sticky bit. Java cannot read the attributes of an open
+     *  channel, so the check and the read both use the path. With this rule
+     *  no lower-trust user can rename or exchange any name in that path, so
+     *  the file that the check saw is the file that the read gets. */
+    static void checkPosixDirs(Path p, String kind, long uid) throws SQLException {
+        Path dir;
+        try {
+            dir = p.toAbsolutePath().getParent().toRealPath();
+        } catch (IOException | NullPointerException e) {
+            throw new SQLException("session settings: refusing the " + kind + " " + p
+                + ": cannot resolve its directory: " + e, e);
+        }
+        for (Path x = dir; x != null; x = x.getParent()) {
+            String why = posixDirRefusal(x, uid);
+            if (why != null)
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                    + x + " " + why + ", so another user could replace the file between the check and the read");
+        }
+    }
+
+    static String posixDirRefusal(Path x, long uid) throws SQLException {
+        long owner;
+        int mode;
+        try {
+            owner = ((Number) Files.getAttribute(x, "unix:uid", java.nio.file.LinkOption.NOFOLLOW_LINKS)).longValue();
+            mode = ((Number) Files.getAttribute(x, "unix:mode", java.nio.file.LinkOption.NOFOLLOW_LINKS)).intValue();
+        } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
+            throw new SQLException("session settings: cannot read the owner and mode of the directory " + x + ": " + e, e);
+        }
+        return posixDirVerdict(owner, mode, uid);
+    }
+
+    /** Pure: null when a directory with this owner and mode is safe. */
+    static String posixDirVerdict(long owner, int mode, long uid) {
+        if (owner != 0 && owner != uid) return "is owned by uid " + owner + ", not by root or uid " + uid;
+        boolean sticky = (mode & 01000) != 0;
+        if ((mode & 022) != 0 && !sticky) return "is group-writable or world-writable without the sticky bit";
+        return null;
     }
 
     /** The real uid of this process: the unix:uid of a file it creates. This
@@ -765,11 +811,21 @@ final class SessionSettings {
         if (!ownerOk)
             return "is owned by '" + owner + "', not by " + (user == null ? "" : "the current user, ")
                 + "SYSTEM, Administrators or TrustedInstaller";
+        // (#111) Java gives an empty list for a NULL DACL (every user may
+        // write) and for an empty DACL (nobody may). It cannot tell the two
+        // apart, so it refuses both (fail closed), as the Python driver does.
+        if (acl == null || acl.isEmpty())
+            return "has no ACL entries (a NULL DACL lets every user write it)";
         for (java.nio.file.attribute.AclEntry e : acl) {
             if (e.type() != java.nio.file.attribute.AclEntryType.ALLOW) continue;
             String who = e.principal().getName();
             if (WINDOWS_TRUSTED.contains(who)) continue;
             if (user != null && windowsIsCurrentUser(who, user, domain)) continue;
+            // (#111) Java decodes only the specific rights. An ALLOW entry
+            // with none of them holds only GENERIC_* bits (GENERIC_WRITE or
+            // GENERIC_ALL among them), which Java cannot see: refuse it.
+            if (e.permissions().isEmpty())
+                return "gives '" + who + "' an entry with only generic rights, which may include GENERIC_WRITE or GENERIC_ALL";
             Set<java.nio.file.attribute.AclEntryPermission> w = java.util.EnumSet.noneOf(java.nio.file.attribute.AclEntryPermission.class);
             w.addAll(e.permissions());
             w.retainAll(WINDOWS_WRITE);

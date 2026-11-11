@@ -416,6 +416,25 @@ public class SessionSettingsTest {
         check(ub != null && ub.contains("Everyone"), "user file writable by Everyone refused: " + ub);
         check(SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", userAcl) != null,
             "the same ACL is refused for a machine file (alice may write)");
+        // #111: a NULL DACL reaches Java as an empty list; refuse it.
+        String nd = SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", new ArrayList<>());
+        check(nd != null && nd.contains("NULL DACL"), "#111 empty ACL (NULL DACL) refused: " + nd);
+        check(SessionSettings.windowsRefusal("HOST\\alice", new ArrayList<>(), "alice", "HOST") != null,
+            "#111 user file with an empty ACL refused");
+        // #111: an ALLOW entry that decodes to no specific right holds only
+        // generic bits (GENERIC_ALL / GENERIC_WRITE); refuse it.
+        List<java.nio.file.attribute.AclEntry> gen = new ArrayList<>(safe);
+        gen.add(ace("BUILTIN\\Users", A));
+        String g = SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", gen);
+        check(g != null && g.contains("generic"), "#111 generic-only ALLOW to Users refused: " + g);
+        List<java.nio.file.attribute.AclEntry> genDeny = new ArrayList<>(safe);
+        genDeny.add(ace("BUILTIN\\Users", D));
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", genDeny) == null,
+            "#111 a generic-only DENY entry is not refused");
+        List<java.nio.file.attribute.AclEntry> genAdmin = new ArrayList<>(safe);
+        genAdmin.add(ace("BUILTIN\\Administrators", A));
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", genAdmin) == null,
+            "#111 a generic-only entry for a trusted account is not refused");
         check(SessionSettings.windowsIsCurrentUser("HOST\\alice", "alice", "HOST"), "user file owner DOMAIN\\user");
         check(SessionSettings.windowsIsCurrentUser("alice", "Alice", null), "user file owner without domain");
         check(!SessionSettings.windowsIsCurrentUser("OTHER\\alice", "alice", "HOST"), "same name, other domain refused");
@@ -460,6 +479,36 @@ public class SessionSettingsTest {
         Files.write(real, "[default]\ntime_zone = Europe/Warsaw\n".getBytes(StandardCharsets.UTF_8));
         java.nio.file.attribute.BasicFileAttributes grown = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes.class);
         check(String.valueOf(SessionSettings.changed(a, grown, a.size(), a.size())).contains("size"), "a rewritten file is refused");
+        posixDirs110();
+    }
+
+    /** #110: on POSIX every directory up to "/" must be owned by root or the
+     *  expected uid and not group- or world-writable without the sticky bit,
+     *  so no other user can exchange the file between the check and the read. */
+    static void posixDirs110() throws Exception {
+        check(SessionSettings.posixDirVerdict(0, 0755, 1000) == null, "#110 root-owned 0755 directory passes");
+        check(SessionSettings.posixDirVerdict(1000, 0700, 1000) == null, "#110 own 0700 directory passes");
+        check(SessionSettings.posixDirVerdict(0, 01777, 1000) == null, "#110 sticky 1777 (/tmp) passes");
+        check(SessionSettings.posixDirVerdict(0, 0775, 1000) != null, "#110 group-writable directory refused");
+        check(SessionSettings.posixDirVerdict(0, 0757, 0) != null, "#110 world-writable directory refused");
+        check(SessionSettings.posixDirVerdict(2000, 0755, 1000) != null, "#110 directory of another uid refused");
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) == null) return;
+        Path shared = Files.createDirectory(tmp.resolve("shared110"));
+        Path f = shared.resolve("s.conf");
+        Files.write(f, "[default]\ntime_zone = UTC\n".getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(f, PosixFilePermissions.fromString("rw-------"));
+        check(resolve(map(SessionSettings.ENV_USER_FILE, f.toString()), null).statements.size() == 1,
+            "#110 a file in a private directory is read");
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxrwxr-x"));
+        expectError("#110 a file in a group-writable directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, f.toString()), null),
+            "the directory " + shared.toRealPath(), "group-writable");
+        Path sub = Files.createDirectory(shared.resolve("sub"));
+        Path g = sub.resolve("s.conf");
+        Files.copy(f, g);
+        Files.setPosixFilePermissions(g, PosixFilePermissions.fromString("rw-------"));
+        expectError("#110 a group-writable grandparent directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null),
+            "the directory " + shared.toRealPath());
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwx------"));
     }
 
     static void plainCancelWarning() throws Exception {
