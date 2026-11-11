@@ -4,6 +4,7 @@ Tls39.Run();
 Kerberos42.Run();
 Sendauth107.Run();
 RemoteSource107.Run();
+Password119.Run();
 Malformed52.Run();
 Contain51.Run();
 

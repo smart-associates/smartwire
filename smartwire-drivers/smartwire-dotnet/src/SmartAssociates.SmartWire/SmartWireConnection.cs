@@ -133,7 +133,7 @@ public sealed class SmartWireConnection : DbConnection
                 database,
                 p.GetValueOrDefault("username") ?? p.GetValueOrDefault("user")
                     ?? throw new SmartWireException("connection string: Username is required"),
-                p.GetValueOrDefault("password") ?? "",
+                p.GetValueOrDefault("password"),   // #119: null when absent, refused if the server asks for one
                 int.Parse(p.GetValueOrDefault("securitylevel") ?? "0"),
                 p.GetValueOrDefault("kerberosusername"),
                 p.GetValueOrDefault("kerberospassword"),

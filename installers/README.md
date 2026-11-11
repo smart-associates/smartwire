@@ -12,8 +12,9 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-11): all 18 installers are current, build 89, version 0.2.7.**
-> Build 89 adds #107: the JDBC and .NET drivers announce client type ODBC,
+> **Rebuild status (2026-11-11): all 18 installers are current, build 90, version 0.2.7.**
+> Build 90 adds #119: JDBC and .NET give a clear error when the server asks
+> for a password and the connection has none. Build 89 added #107: the JDBC and .NET drivers announce client type ODBC,
 > so `kerberos=true` passes with a verified server (AP-REP) on NPS 7.2 and
 > 11.2, and they rewrite `REMOTESOURCE 'jdbc'`/`'dotnet'` to `'odbc'`. It
 > also carries the security audit run 6 fixes (#107 to #115) and #116. Built
@@ -21,7 +22,7 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 > (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 18 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-89.log`).
+> (`packaging/proof/transcripts/installers-build-90.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?

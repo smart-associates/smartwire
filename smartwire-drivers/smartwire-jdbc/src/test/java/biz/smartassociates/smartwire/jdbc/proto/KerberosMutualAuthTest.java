@@ -38,6 +38,7 @@ public class KerberosMutualAuthTest {
         testSspiMutual();
         testKerberosProperty();
         authTraceShape107();
+        nullPassword119();
         // #107: announce ODBC, so a Kerberos user gets sendauth (code 2),
         // whose AP-REP proves the server; type 3 gets GSS without one.
         check(WireConnection.ANNOUNCED_CLIENT_TYPE == 2, "#107 the driver announces client type 2 (ODBC)");
@@ -258,5 +259,22 @@ public class KerberosMutualAuthTest {
               && d.contains("inner tag 0x6e") && d.contains("ap-options 20000000"), "#107 token shape: " + d);
         check(WireConnection.tokenShape(new byte[0]).equals("empty"), "#107 empty token");
         check(WireConnection.tokenShape(new byte[]{0x6e}).contains("outer tag 0x6e"), "#107 bare one-byte token does not throw");
+    }
+
+    /** #119: a password auth code with no password is a clear error, and
+     *  nothing is sent after the server's request. */
+    static void nullPassword119() throws Exception {
+        for (int code : new int[]{3, 5, 6}) {
+            try (FakeNps f = new FakeNps(code, true)) {
+                WireConnection wc = new WireConnection();
+                String msg;
+                try { wc.connect("127.0.0.1", f.port(), "DB", "alice", null, 0); msg = ""; }
+                catch (Exception e) { msg = String.valueOf(e.getMessage()); }
+                finally { if (wc.sock != null) try { wc.sock.close(); } catch (IOException ignored) { } }
+                check(msg.contains("requires a password for user alice") && msg.contains("auth code " + code),
+                    "#119 code " + code + " with no password gives a clear error: " + msg);
+                check(f.captured().length == 0, "#119 code " + code + ": nothing is sent after the request");
+            }
+        }
     }
 }

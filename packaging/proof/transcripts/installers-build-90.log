@@ -1,0 +1,24 @@
+Installers, build 90 (SMARTWIRE_BUILD_NUMBER=90), 2026-11-11, version 0.2.7,
+from branch fix-119-null-password. Hosts are not named here.
+
+Why: #119. JDBC and .NET refuse a password auth code when the connection
+has no password. Payload changes: JDBC jar, .NET assembly. All 18 rebuilt
+to keep one build number.
+
+Linux (rpm, deb): all 10 exit 0; jdbc rpm and deb built the same jar
+(SHA-256 10ecdd0b6333c66f...) from a clean target/.
+Windows (msi): WiX 5.0.2, all 3 exit 0; zip SHA-256 matched on arrival;
+download SHA-256 equal to Get-FileHash.
+macOS (pkg): from a git archive of the branch head plus the Linux-built .NET
+assembly (tar SHA-256 checked); all 5 exit 0; verify_artifact.py 5 of 5 OK;
+download SHA-256 equal.
+
+Live on NPS 7.2 and 11.2, JDBC and .NET: no password gives "the server
+requires a password for user admin (auth code 5), and the connection has
+none"; the right password connects.
+
+publish.py --prune: 18 published; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 240 passed.
+
+Not done: an install and uninstall test of every package on each platform.
