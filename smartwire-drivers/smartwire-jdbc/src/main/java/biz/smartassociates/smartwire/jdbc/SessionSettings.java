@@ -147,6 +147,7 @@ final class SessionSettings {
                 + " (named by " + ENV_CATALOG + "): the file does not exist");
         // 9.1.1: the same trust checks as the machine file, on every connect.
         checkNotLink(p, kind);
+        p = canonical(src, p, kind, src.machineUid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, src.machineUid);
         String key = p.toAbsolutePath() + "|" + before.size() + "|" + before.lastModifiedTime();
@@ -514,6 +515,7 @@ final class SessionSettings {
             throws SQLException {
         if (p == null || !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;   // missing: not an error
         checkNotLink(p, kind);
+        p = canonical(src, p, kind, uid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, uid);
         List<String> lines = java.util.Arrays.asList(readChecked(p, kind, before).split("\\r?\\n", -1));
@@ -592,7 +594,7 @@ final class SessionSettings {
      *  refuse it when the file key, size or modification time differ from
      *  the values taken at the check, or the channel size differs. Java
      *  cannot read attributes from an open channel, so the "after" values
-     *  come from the path again. On POSIX, checkPosixDirs (#110) makes sure
+     *  come from the path again. On POSIX, canonical() (#110) makes sure
      *  that no lower-trust user can change a name in the path. */
     static String readChecked(Path p, String kind, java.nio.file.attribute.BasicFileAttributes before) throws SQLException {
         byte[] data;
@@ -654,10 +656,7 @@ final class SessionSettings {
     /** The owner and permission checks of 4.1, 9.1.1 and 9.5. uid is the
      *  POSIX owner the file must have. */
     static void trust(Sources src, Path p, String kind, long uid) throws SQLException {
-        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) {
-            checkPosix(p, kind, uid);
-            checkPosixDirs(p, kind, uid);
-        }
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, uid);
         else if (src.windows) checkWindows(p, kind, src.env);
         else throw new SQLException("session settings: refusing the " + kind + " " + p
             + ": this file system has neither POSIX nor Windows ACL attributes");
@@ -684,32 +683,32 @@ final class SessionSettings {
                 + ": it is owned by uid " + actual + " (" + a.owner().getName() + "), not by uid " + uid);
     }
 
-    /** (#110) POSIX: every directory from the file up to "/" must be owned
-     *  by root or by uid, and must not be group- or world-writable unless it
-     *  has the sticky bit. Java cannot read the attributes of an open
-     *  channel, so the check and the read both use the path. With this rule
-     *  no lower-trust user can rename or exchange any name in that path, so
-     *  the file that the check saw is the file that the read gets. */
-    static void checkPosixDirs(Path p, String kind, long uid) throws SQLException {
-        Path lexical = p.toAbsolutePath().normalize().getParent();
+    /** (#110) POSIX: the path that every later step uses. Java cannot read
+     *  the attributes of an open channel, so the check and the read both use
+     *  a path. The driver resolves the folder once to its canonical path (no
+     *  symbolic link, no "." or "..") and requires every folder of that path,
+     *  up to "/", to be owned by root or uid and not group- or world-writable
+     *  unless it has the sticky bit. Then no lower-trust user can rename or
+     *  exchange any name in the path, so the file that the check sees is the
+     *  file that the read gets. Other systems: p unchanged. */
+    static Path canonical(Sources src, Path p, String kind, long uid) throws SQLException {
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) == null) return p;
         Path real;
         try {
-            real = lexical.toRealPath();
+            Path abs = p.toAbsolutePath();
+            real = abs.getParent().toRealPath().resolve(abs.getFileName().toString());
         } catch (IOException | NullPointerException e) {
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": cannot resolve its directory: " + e, e);
         }
-        // The driver reads by the lexical path, so each lexical ancestor is
-        // checked without following links: a symbolic link there must be
-        // owned by root or uid (its container is the next ancestor). The
-        // real chain is checked too, for the directories the links lead to.
-        for (Path start : java.util.Arrays.asList(lexical, real))
-            for (Path x = start; x != null; x = x.getParent()) {
-                String why = posixDirRefusal(x, uid);
-                if (why != null)
-                    throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
-                        + x + " " + why + ", so another user could replace the file between the check and the read");
-            }
+        for (Path x = real.getParent(); x != null; x = x.getParent()) {
+            String why = posixDirRefusal(x, uid);
+            if (why != null)
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                    + x + " " + why + ", so another user could replace the file between the check and the read");
+        }
+        checkNotLink(real, kind);
+        return real;
     }
 
     static String posixDirRefusal(Path x, long uid) throws SQLException {
@@ -721,8 +720,6 @@ final class SessionSettings {
         } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
             throw new SQLException("session settings: cannot read the owner and mode of the directory " + x + ": " + e, e);
         }
-        if ((mode & 0170000) == 0120000)   // a symbolic link: only its owner can change it
-            return owner == 0 || owner == uid ? null : "is a symbolic link owned by uid " + owner + ", not by root or uid " + uid;
         return posixDirVerdict(owner, mode, uid);
     }
 
@@ -832,7 +829,12 @@ final class SessionSettings {
             // (#111) Java decodes only the specific rights. An ALLOW entry
             // with none of them holds only GENERIC_* bits (GENERIC_WRITE or
             // GENERIC_ALL among them), which Java cannot see: refuse it.
-            if (e.permissions().isEmpty())
+            // An inherit-only entry gives no right on this object. Measured
+            // on Windows: every new folder under C:\ProgramData inherits
+            // CREATOR OWNER (OI)(CI)(IO) GENERIC_ALL, which Java decodes to
+            // no rights; Windows stores an effective GENERIC_* entry expanded.
+            if (e.permissions().isEmpty()
+                    && !e.flags().contains(java.nio.file.attribute.AclEntryFlag.INHERIT_ONLY))
                 return "gives '" + who + "' an entry with only generic rights, which may include GENERIC_WRITE or GENERIC_ALL";
             Set<java.nio.file.attribute.AclEntryPermission> w = java.util.EnumSet.noneOf(java.nio.file.attribute.AclEntryPermission.class);
             w.addAll(e.permissions());

@@ -427,6 +427,15 @@ public class SessionSettingsTest {
         gen.add(ace("BUILTIN\\Users", A));
         String g = SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", gen);
         check(g != null && g.contains("generic"), "#111 generic-only ALLOW to Users refused: " + g);
+        // Measured: a new folder under C:\\ProgramData inherits CREATOR OWNER
+        // (OI)(CI)(IO) GENERIC_ALL, which Java decodes to no rights. It is
+        // inherit-only, so it gives no right on the folder: not refused.
+        List<java.nio.file.attribute.AclEntry> io = new ArrayList<>(safe);
+        io.add(java.nio.file.attribute.AclEntry.newBuilder().setType(A).setPrincipal(() -> "\\CREATOR OWNER")
+            .setFlags(java.nio.file.attribute.AclEntryFlag.FILE_INHERIT, java.nio.file.attribute.AclEntryFlag.DIRECTORY_INHERIT,
+                      java.nio.file.attribute.AclEntryFlag.INHERIT_ONLY).build());
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", io) == null,
+            "#111 inherit-only generic CREATOR OWNER entry (ProgramData default) is not refused");
         List<java.nio.file.attribute.AclEntry> genDeny = new ArrayList<>(safe);
         genDeny.add(ace("BUILTIN\\Users", D));
         check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", genDeny) == null,
@@ -508,20 +517,26 @@ public class SessionSettingsTest {
         Files.setPosixFilePermissions(g, PosixFilePermissions.fromString("rw-------"));
         expectError("#110 a group-writable grandparent directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null),
             "the directory " + shared.toRealPath());
-        // A symbolic link in the lexical path, in a group-writable directory,
-        // to a private directory: the real chain passes, the lexical chain
-        // is refused.
+        // A symbolic link in a group-writable directory, to a private
+        // directory: the driver resolves the folder once and reads the
+        // canonical path, so a later change of the link cannot redirect the
+        // read. The file is accepted because its real chain is private.
         Path priv = Files.createDirectory(tmp.resolve("priv110"));
         Path inner = Files.createDirectory(priv.resolve("x"));
         Path h = inner.resolve("s.conf");
         Files.copy(f, h);
         Files.setPosixFilePermissions(h, PosixFilePermissions.fromString("rw-------"));
-        check(resolve(map(SessionSettings.ENV_USER_FILE, h.toString()), null).statements.size() == 1,
-            "#110 the private file by its real path is read");
         Path hop = Files.createSymbolicLink(sub.resolve("hop"), priv);
-        expectError("#110 a link in a group-writable directory on the lexical path",
-            () -> resolve(map(SessionSettings.ENV_USER_FILE, hop.resolve("x").resolve("s.conf").toString()), null),
-            "the directory " + shared.toRealPath());
+        Path viaHop = hop.resolve("x").resolve("s.conf");
+        check(SessionSettings.canonical(null, viaHop, "user file", SessionSettings.processUid()).equals(h.toRealPath()),
+            "#110 the driver uses the canonical path of a file reached through a link");
+        check(resolve(map(SessionSettings.ENV_USER_FILE, viaHop.toString()), null).statements.size() == 1,
+            "#110 a file reached through a link is read from its private real path");
+        // A '..' that the kernel resolves through the link: the canonical
+        // path is the real one, never a lexical normalisation.
+        Path dotdot = hop.resolve("x").resolve("..").resolve("x").resolve("s.conf");
+        check(SessionSettings.canonical(null, dotdot, "user file", SessionSettings.processUid()).equals(h.toRealPath()),
+            "#110 '..' after a link resolves as the kernel does");
         Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwx------"));
     }
 
