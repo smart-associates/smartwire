@@ -1,0 +1,43 @@
+Installers, build 91 (SMARTWIRE_BUILD_NUMBER=91), 2026-11-11, version 0.2.7,
+from branch fix-122-123-exttab. Hosts are not named here.
+
+Why: #122 (external-table writes below a subdirectory of local_data_dir:
+descriptor walk or refusal) and #123 (name cap in Go and Python). Payload
+changes: JDBC jar, .NET assembly, Rust library. All 18 rebuilt to keep one
+build number.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet rust. All 10 exit 0. verify_artifact.py: 10 of 10 OK.
+The JDBC jar was rebuilt from an empty target/ and matches
+packaging/check_jdbc_jar.py (44 entries).
+
+Windows (msi): the 3 .wxs and 8 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as a zip over WinRM
+stdin; zip SHA-256 matched on arrival. WiX 5.0.2 with the Util and UI
+extensions 5.0.2 and -arch x64; all 3 exit 0. A first compile without
+-arch x64 gave x86 custom actions and verify_artifact.py refused all 3; those
+files were discarded. Downloaded .msi SHA-256 equal the Windows ones.
+verify_artifact.py: jdbc OK (2 files), dotnet OK (1), rust OK (1).
+
+macOS (pkg): from a git archive of the branch head plus the Linux-built .NET
+assembly (tar and assembly SHA-256 checked on arrival):
+  libnz, php, rust: python3 build.py --driver <d> --format pkg
+  jdbc, dotnet:     python3 build.py --driver <d> --format pkg --skip-build
+  All 5 exit 0. verify_artifact.py on the Mac: 5 of 5 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py).
+
+publish.py --prune: 18 published; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 240 passed.
+
+Driver tests for #122 run on macOS (arm64, no /proc/self/fd): Rust (41 lib
+tests, openat walk refuses a swapped parent), Go (cross-compiled test binary,
+os.Root walk refuses a swapped parent), Perl and JDBC (a write below a
+subdirectory is refused, a write in the root works). Ruby could not run on
+the Mac (system Ruby 2.6 cannot parse the driver); its no-/proc path is
+tested on Linux with the walk forced off.
+
+Not done: an install and uninstall test of every package on each platform.
