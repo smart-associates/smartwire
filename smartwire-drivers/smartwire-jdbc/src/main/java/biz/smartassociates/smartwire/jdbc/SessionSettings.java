@@ -147,6 +147,8 @@ final class SessionSettings {
                 + " (named by " + ENV_CATALOG + "): the file does not exist");
         // 9.1.1: the same trust checks as the machine file, on every connect.
         checkNotLink(p, kind);
+        // The file's own owner and mode first: the more specific reason wins.
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, src.machineUid);
         p = canonical(src, p, kind, src.machineUid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, src.machineUid);
@@ -515,6 +517,8 @@ final class SessionSettings {
             throws SQLException {
         if (p == null || !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;   // missing: not an error
         checkNotLink(p, kind);
+        // The file's own owner and mode first: the more specific reason wins.
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, uid);
         p = canonical(src, p, kind, uid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, uid);
