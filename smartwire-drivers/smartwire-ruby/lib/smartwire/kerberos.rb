@@ -54,12 +54,35 @@ module SmartWire
     @handle = nil
     @funcs = nil
 
+    # (#114, as #99 in C, Rust, Julia and Python) GSSAPI library candidates,
+    # in load order. On macOS dyld searches the current directory and fallback
+    # directories for a bare leaf name, so a planted file there would load
+    # into this process: macOS tries only absolute paths. glibc never
+    # searches the cwd, so Linux keeps the sonames after the absolute
+    # distribution paths.
+    MAC_CANDIDATES = [
+      '/System/Library/Frameworks/GSS.framework/GSS',
+      '/opt/homebrew/opt/krb5/lib/libgssapi_krb5.2.2.dylib',
+      '/usr/local/opt/krb5/lib/libgssapi_krb5.2.2.dylib'
+    ].freeze
+    LINUX_CANDIDATES = [
+      '/usr/lib64/libgssapi_krb5.so.2',                  # RHEL family
+      '/usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2',   # Debian family
+      '/usr/lib/aarch64-linux-gnu/libgssapi_krb5.so.2',
+      '/usr/lib/libgssapi_krb5.so.2',
+      'libgssapi_krb5.so.2', 'libgssapi_krb5.so', 'libgssapi.so.3'
+    ].freeze
+
+    def self.candidates(platform = RUBY_PLATFORM)
+      platform.include?('darwin') ? MAC_CANDIDATES : LINUX_CANDIDATES
+    end
+
     def self.load!
       return @funcs if @funcs
 
       tried = []
       handle = nil
-      %w[libgssapi_krb5.so.2 libgssapi_krb5.so libgssapi.so.3].each do |name|
+      candidates.each do |name|
         handle = begin
           Fiddle::Handle.new(name)
         rescue Fiddle::DLError => e

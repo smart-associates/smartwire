@@ -26,6 +26,10 @@
          resolves to a boolean by default; -DskipTests still overrides it, and
          it keeps `mvn -DskipTests verify` from running the checks anyway. -->
     <skipTests>false</skipTests>
+    <!-- (#108) Reproducible jar: a fixed time for every zip entry, so two
+         clean builds of the same source give the same bytes. Change it only
+         with a release; any fixed value gives a reproducible jar. -->
+    <project.build.outputTimestamp>2026-11-11T00:00:00Z</project.build.outputTimestamp>
   </properties>
 
   <!-- Zero runtime dependencies: JDBC is in the JDK. -->
@@ -43,15 +47,18 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
+        <!-- (#108) Pinned: 3.2+ honours outputTimestamp (2.4 does not), and a
+             pin gives CI and the build host the same plugin. 3.4.1 is in the
+             offline cache of the build host. -->
+        <version>3.4.1</version>
         <configuration>
           <archive>
             <manifest>
               <mainClass>biz.smartassociates.smartwire.jdbc.Cli</mainClass>
             </manifest>
             <!-- Stamps Implementation-Version from the POM version via an
-                 explicit manifest entry (the offline-cached maven-jar-plugin
-                 2.4 here predates the addDefaultImplementationEntries flag),
-                 so the version CLI flag reports the real build version. -->
+                 explicit manifest entry, so the version CLI flag reports the
+                 real build version. -->
             <manifestEntries>
               <Implementation-Version>${project.version}</Implementation-Version>
             </manifestEntries>
@@ -70,6 +77,18 @@
            that misleading report; run-offline-checks below actually runs the
            checks, and fails the build when one fails. ./run-tests.sh is the
            same suite plus the opt-in live E2E leg (its `&#45;&#45;live` flag). -->
+      <!-- (#108) Pinned to versions in the offline cache, so CI and the build
+           host compile and copy resources with the same plugins. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-resources-plugin</artifactId>
+        <version>3.3.1</version>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>

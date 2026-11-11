@@ -571,6 +571,10 @@ def _pkg_expected(driver):
     if jdbc:
         files[build._DBEAVER_INSTALLED_PATH] = (build._DBEAVER_SCRIPT_SRC, 0o755)
     scripts = {"postinstall": build._postinstall_script(driver, jdbc)}
+    # (#112) The Kerberos setup also travels in Scripts; root runs that copy.
+    for src in (build._KERBEROS_SCRIPT_SRC, build._MERGE_SCRIPT_SRC):
+        with open(os.path.join(build._REPO_ROOT, src), encoding="utf-8") as fh:
+            scripts[os.path.basename(src)] = fh.read()
     if driver.depends_resolved:
         scripts["preinstall"] = build._preinstall_script(driver)
     return name, files, scripts
@@ -641,7 +645,8 @@ def _pkg_inspect(driver, artifact):
                 % (sorted(pkg["components"]), want_comp)], []
     comp = pkg["components"][want_comp]
     failures += _pkg_distribution_problems(driver, pkg["distribution"], want_comp)
-    failures += _pkg_packageinfo_problems(comp["packageinfo"], name, driver.version, sorted(scripts))
+    failures += _pkg_packageinfo_problems(comp["packageinfo"], name, driver.version,
+                                          sorted(k for k in scripts if k in ("preinstall", "postinstall")))
     payload = comp["payload"]
     failures += _bom_problems(dict(comp["bom"]), payload)
     got_files = {"/" + rel: v for rel, v in payload.items() if v[3] is not None}

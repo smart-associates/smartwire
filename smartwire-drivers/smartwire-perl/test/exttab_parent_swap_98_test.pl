@@ -41,7 +41,8 @@ for my $no_fd_path (0, 1) {
     print {$fh} "SERVER-DATA\n";
     close $fh;
     my $leaked = "$outside/unload.dat";
-    check(!-e $leaked || -z $leaked, "$label: write: server data landed outside local_data_dir");
+    # #109: not even an empty file may appear outside the root.
+    check(!-e $leaked, "$label: write: a file was created outside local_data_dir");
     check($self->{ext_refused}, "$label: write: no refusal was recorded");
 
     ($self, $root, $outside) = tree();

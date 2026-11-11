@@ -518,8 +518,10 @@ sub render_params {
 sub _literal {
     my $v = shift;
     return 'NULL' unless defined $v;
-    # numbers pass bare; everything else is quoted text
-    return " $v" if $v =~ /^-?(?:\d+|\d*\.\d+)(?:[eE][+-]?\d+)?\z/;
+    # numbers pass bare; everything else is quoted text. (#113) ASCII
+    # [0-9] only: \d also matches Unicode digits (U+0661, U+FF11) in a
+    # utf8-flagged string, and those must stay quoted text.
+    return " $v" if $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered
@@ -634,6 +636,42 @@ sub _ext_fd_real_path {
     return undef;
 }
 
+# (#109) Open $path component by component from a handle on the real
+# local_data_dir, through /proc/self/fd/<dirfd>/<component> with O_NOFOLLOW
+# (and O_DIRECTORY for the directories). A symlink anywhere below the root
+# fails with ELOOP, so the open can never create a file outside the root.
+# Returns (1, $fh) on success, (1, undef) with $! set on failure, and (0)
+# when the walk does not apply (no /proc, or the path is not a plain
+# descendant of the root).
+sub _ext_walk_open {
+    my ($self, $path, $flags) = @_;
+    return (0) unless -d '/proc/self/fd';
+    require Cwd;
+    my $root = Cwd::realpath($self->{local_data_dir});
+    return (0) unless defined $root;
+    (my $prefix = $root) =~ s{/+$}{};
+    $prefix .= '/';
+    return (0) unless index($path, $prefix) == 0;
+    my @comps = grep { length } split m{/}, substr($path, length $prefix);
+    return (0) if !@comps || grep { $_ eq '.' || $_ eq '..' } @comps;
+    my $nf  = $self->_ext_nofollow_flag;
+    my $dir = do { local $@; eval { Fcntl::O_DIRECTORY() } } // 0;
+    my $leaf = pop @comps;
+    sysopen(my $d, $root, O_RDONLY | $nf | $dir) or return (1, undef);
+    for my $c (@comps) {
+        my $ok = sysopen(my $n, '/proc/self/fd/' . fileno($d) . "/$c", O_RDONLY | $nf | $dir);
+        unless ($ok) { my $e = $!; close $d; $! = $e; return (1, undef) }
+        close $d;
+        $d = $n;
+        unless (-d $d) { close $d; require POSIX; $! = POSIX::ENOTDIR(); return (1, undef) }
+    }
+    my $ok = sysopen(my $fh, '/proc/self/fd/' . fileno($d) . "/$leaf", $flags, 0666);
+    my $e = $!;
+    close $d;
+    $! = $e;
+    return (1, $ok ? $fh : undef);
+}
+
 sub _open_ext_file {
     my ($self, $path, $write, $check_root) = @_;
     my $cfg = $self->{local_data_dir};
@@ -656,10 +694,16 @@ sub _open_ext_file {
             if @pre && -l _;
     }
     my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
-    unless (sysopen($fh, $path, $flags, 0666)) {
+    # (#109) Walk from a root descriptor where the platform allows it, so a
+    # parent directory swapped after the check cannot move the O_CREAT
+    # outside the root. Otherwise keep the name-based open.
+    my ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
+    $fh = $wfh if $walked;
+    unless ($walked ? defined $fh : sysopen($fh, $path, $flags, 0666)) {
+        # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.
         return (undef, "external-table path refused: '$path' is a symbolic link "
                      . "and local_data_dir forbids following links")
-            if $!{ELOOP};
+            if $!{ELOOP} || ($walked && $!{ENOTDIR});
         return (undef, "cannot open $path: $!");
     }
     my @st = stat($fh);
@@ -758,11 +802,27 @@ sub _ext_unload_data {
     }
 }
 
+# (#115) Server-sent NUL-terminated external-table name, capped like the
+# Rust, C and JDBC drivers (#95). Past the cap the message is malformed:
+# close the connection, because the stream position is lost.
+use constant MAX_EXT_NAME => 65536;
+sub _read_ext_cname {
+    my $self = shift;
+    my $name = '';
+    while ((my $b = $self->_byte) ne "\0") {
+        $name .= $b;
+        next if length($name) < MAX_EXT_NAME;
+        eval { $self->disconnect };
+        Carp::croak("malformed server message: external table file name longer than "
+            . MAX_EXT_NAME . " bytes; the connection is closed");
+    }
+    return $name;
+}
+
 sub _ext_load_file {
     my $self = shift;
     $self->_read(4);        # fixed pad
-    my $name = '';
-    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    my $name = $self->_read_ext_cname;
     $self->_read(4);        # host version
     my $s = $self->{s};
     print {$s} pack('N', 1);    # client version = 1
@@ -830,8 +890,7 @@ sub _ext_receive_log_file {
     my $dir  = $self->_read($self->_i32);
     $dir =~ s/\0.*$//s;     # NUL counted in the length — strip
     $dir =~ s/^\s+|\s+$//g;
-    my $name = '';
-    while ((my $b = $self->_byte) ne "\0") { $name .= $b }
+    my $name = $self->_read_ext_cname;
     my $type   = $self->_i32;
     my $suffix = $type == 1 ? '.nzlog' : $type == 2 ? '.nzbad'
                : $type == 3 ? '.nzstats' : '.log';

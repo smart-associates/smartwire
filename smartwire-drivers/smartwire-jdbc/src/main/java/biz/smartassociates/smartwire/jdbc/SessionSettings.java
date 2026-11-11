@@ -147,6 +147,9 @@ final class SessionSettings {
                 + " (named by " + ENV_CATALOG + "): the file does not exist");
         // 9.1.1: the same trust checks as the machine file, on every connect.
         checkNotLink(p, kind);
+        // The file's own owner and mode first: the more specific reason wins.
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, src.machineUid);
+        p = canonical(src, p, kind, src.machineUid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, src.machineUid);
         String key = p.toAbsolutePath() + "|" + before.size() + "|" + before.lastModifiedTime();
@@ -514,6 +517,9 @@ final class SessionSettings {
             throws SQLException {
         if (p == null || !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;   // missing: not an error
         checkNotLink(p, kind);
+        // The file's own owner and mode first: the more specific reason wins.
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) != null) checkPosix(p, kind, uid);
+        p = canonical(src, p, kind, uid);
         java.nio.file.attribute.BasicFileAttributes before = attrs(p, kind);
         trust(src, p, kind, uid);
         List<String> lines = java.util.Arrays.asList(readChecked(p, kind, before).split("\\r?\\n", -1));
@@ -592,7 +598,8 @@ final class SessionSettings {
      *  refuse it when the file key, size or modification time differ from
      *  the values taken at the check, or the channel size differs. Java
      *  cannot read attributes from an open channel, so the "after" values
-     *  come from the path again (see the report for the limits). */
+     *  come from the path again. On POSIX, canonical() (#110) makes sure
+     *  that no lower-trust user can change a name in the path. */
     static String readChecked(Path p, String kind, java.nio.file.attribute.BasicFileAttributes before) throws SQLException {
         byte[] data;
         long chanSize;
@@ -680,6 +687,69 @@ final class SessionSettings {
                 + ": it is owned by uid " + actual + " (" + a.owner().getName() + "), not by uid " + uid);
     }
 
+    /** (#110) POSIX: the path that every later step uses. Java cannot read
+     *  the attributes of an open channel, so the check and the read both use
+     *  a path. The driver resolves the folder once to its canonical path (no
+     *  symbolic link, no "." or "..") and requires every folder of that path,
+     *  up to "/", to be owned by root or uid and not group- or world-writable
+     *  unless it has the sticky bit. Then no lower-trust user can rename or
+     *  exchange any name in the path, so the file that the check sees is the
+     *  file that the read gets. Other systems: p unchanged. */
+    static Path canonical(Sources src, Path p, String kind, long uid) throws SQLException {
+        if (Files.getFileAttributeView(p, PosixFileAttributeView.class) == null) return p;
+        Path abs = p.toAbsolutePath();
+        // The configured path itself must also be safe, so a link on it
+        // cannot choose which file the driver reads: no "." or "..", and
+        // each lexical ancestor passes the folder rule without following
+        // links (a symbolic link must be owned by root or uid).
+        for (Path n : abs)
+            if (n.toString().equals(".") || n.toString().equals(".."))
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the path holds '.' or '..'");
+        for (Path x = abs.getParent(); x != null; x = x.getParent()) {
+            String why = posixDirRefusal(x, uid);
+            if (why != null)
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                    + x + " " + why + ", so another user could replace the file between the check and the read");
+        }
+        Path real;
+        try {
+            real = abs.getParent().toRealPath().resolve(abs.getFileName().toString());
+        } catch (IOException | NullPointerException e) {
+            throw new SQLException("session settings: refusing the " + kind + " " + p
+                + ": cannot resolve its directory: " + e, e);
+        }
+        for (Path x = real.getParent(); x != null; x = x.getParent()) {
+            String why = posixDirRefusal(x, uid);
+            if (why != null)
+                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                    + x + " " + why + ", so another user could replace the file between the check and the read");
+        }
+        checkNotLink(real, kind);
+        return real;
+    }
+
+    static String posixDirRefusal(Path x, long uid) throws SQLException {
+        long owner;
+        int mode;
+        try {
+            owner = ((Number) Files.getAttribute(x, "unix:uid", java.nio.file.LinkOption.NOFOLLOW_LINKS)).longValue();
+            mode = ((Number) Files.getAttribute(x, "unix:mode", java.nio.file.LinkOption.NOFOLLOW_LINKS)).intValue();
+        } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
+            throw new SQLException("session settings: cannot read the owner and mode of the directory " + x + ": " + e, e);
+        }
+        if ((mode & 0170000) == 0120000)   // a symbolic link: only its owner can change it
+            return owner == 0 || owner == uid ? null : "is a symbolic link owned by uid " + owner + ", not by root or uid " + uid;
+        return posixDirVerdict(owner, mode, uid);
+    }
+
+    /** Pure: null when a directory with this owner and mode is safe. */
+    static String posixDirVerdict(long owner, int mode, long uid) {
+        if (owner != 0 && owner != uid) return "is owned by uid " + owner + ", not by root or uid " + uid;
+        boolean sticky = (mode & 01000) != 0;
+        if ((mode & 022) != 0 && !sticky) return "is group-writable or world-writable without the sticky bit";
+        return null;
+    }
+
     /** The real uid of this process: the unix:uid of a file it creates. This
      *  does not depend on -Duser.name. Cached once per process. */
     private static long processUid = -1;
@@ -765,11 +835,26 @@ final class SessionSettings {
         if (!ownerOk)
             return "is owned by '" + owner + "', not by " + (user == null ? "" : "the current user, ")
                 + "SYSTEM, Administrators or TrustedInstaller";
+        // (#111) Java gives an empty list for a NULL DACL (every user may
+        // write) and for an empty DACL (nobody may). It cannot tell the two
+        // apart, so it refuses both (fail closed), as the Python driver does.
+        if (acl == null || acl.isEmpty())
+            return "has no ACL entries (a NULL DACL lets every user write it)";
         for (java.nio.file.attribute.AclEntry e : acl) {
             if (e.type() != java.nio.file.attribute.AclEntryType.ALLOW) continue;
             String who = e.principal().getName();
             if (WINDOWS_TRUSTED.contains(who)) continue;
             if (user != null && windowsIsCurrentUser(who, user, domain)) continue;
+            // (#111) Java decodes only the specific rights. An ALLOW entry
+            // with none of them holds only GENERIC_* bits (GENERIC_WRITE or
+            // GENERIC_ALL among them), which Java cannot see: refuse it.
+            // An inherit-only entry gives no right on this object. Measured
+            // on Windows: every new folder under C:\ProgramData inherits
+            // CREATOR OWNER (OI)(CI)(IO) GENERIC_ALL, which Java decodes to
+            // no rights; Windows stores an effective GENERIC_* entry expanded.
+            if (e.permissions().isEmpty()
+                    && !e.flags().contains(java.nio.file.attribute.AclEntryFlag.INHERIT_ONLY))
+                return "gives '" + who + "' an entry with only generic rights, which may include GENERIC_WRITE or GENERIC_ALL";
             Set<java.nio.file.attribute.AclEntryPermission> w = java.util.EnumSet.noneOf(java.nio.file.attribute.AclEntryPermission.class);
             w.addAll(e.permissions());
             w.retainAll(WINDOWS_WRITE);

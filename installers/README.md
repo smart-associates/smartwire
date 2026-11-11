@@ -12,17 +12,20 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-05): all 18 installers are current, build 78, version 0.2.3.**
-> Rebuilt for security audit run 3 (#67 to #74): server-chosen lengths are
-> capped in JDBC, sync Python and Julia; the DBOS varying-field walk is
-> bounded in every driver; sync Python offers `ssl_verify=full` with a
-> hostname check. Built from branch `security-run3-67-74`: `.rpm`/`.deb` on
-> Linux; `.msi` with WiX 5.0.2 on the Windows host from payloads cross-built
-> on Linux; `.pkg` on the Mac. Every rpm, deb and msi passed the
-> whole-package gate (`verify_installers.py --strict`: 18 checked,
-> 0 failures, 0 unverified), and every pkg passed `verify_artifact.py` on the
-> Mac (`packaging/proof/transcripts/installers-build-78.log`).
-> Not repeated for this build: an install and uninstall test on each platform.
+> **Rebuild status (2026-11-11): all 18 installers are current, build 86, version 0.2.6.**
+> Rebuilt for security audit run 6 (#107 to #115). The JDBC jar is now
+> byte-reproducible (#108), and its session-settings trust checks are
+> stricter on POSIX (#110) and Windows (#111). Each macOS pkg runs its
+> Kerberos setup from the pkg's own Scripts directory (#112). Built from
+> branch `audit6-107-115`: `.rpm`/`.deb` on Linux; `.msi` with WiX 5.0.2 on
+> the Windows host from payloads cross-built on Linux; `.pkg` on the Mac.
+> The whole-package gate passed (`verify_installers.py --strict`:
+> 18 checked, 0 failures, 0 unverified), and every pkg passed
+> `verify_artifact.py` on the Mac
+> (`packaging/proof/transcripts/installers-build-86.log`).
+> The 4 JDBC installers are build 87 (`installers-build-87.log`).
+> Install test: the rust pkg on the Mac (#112 check). Not done: an install
+> and uninstall test of every package on each platform.
 
 ## Which package do I want?
 

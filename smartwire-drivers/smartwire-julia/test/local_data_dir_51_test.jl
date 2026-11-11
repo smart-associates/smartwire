@@ -207,16 +207,17 @@ if Sys.islinux() || Sys.isapple()
                 wr && (write(io, "LEAK"); flush(io))
                 close(io)
             end)
-        check(err isa SmartWire.ExtPathRefused && occursin("outside the configured local_data_dir", err.msg),
+        check(err isa SmartWire.ExtPathRefused && startswith(err.msg, "external-table path refused"),
               "#98 $label through a swapped parent must be refused: $err")
     end
     leaked = joinpath(outside, "x98.dat")
-    check(!isfile(leaked) || filesize(leaked) == 0, "#98 no server data may land outside the root")
+    # #109: not even an empty file may appear outside the root.
+    check(!ispath(leaked), "#109 the write open created a file outside the root")
     # The unload entry point: refusal recorded, payload sent to the null device.
     (err, c) = unload(root, joinpath(swapdir, "y98.dat"))
     check(c.ext_refused !== nothing, "#98 unload entry point through the swapped parent is refused: $(c.ext_refused)")
     y = joinpath(outside, "y98.dat")
-    check(!isfile(y) || filesize(y) == 0, "#98 unload: no payload outside the root")
+    check(!ispath(y), "#109 unload: a file was created outside the root")
     rm(swapdir)
     println("ok #98 swapped parent refused after the open (write and load)")
 end

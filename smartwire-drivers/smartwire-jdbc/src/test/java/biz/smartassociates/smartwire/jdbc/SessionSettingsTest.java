@@ -416,6 +416,34 @@ public class SessionSettingsTest {
         check(ub != null && ub.contains("Everyone"), "user file writable by Everyone refused: " + ub);
         check(SessionSettings.windowsMachineRefusal("NT AUTHORITY\\SYSTEM", userAcl) != null,
             "the same ACL is refused for a machine file (alice may write)");
+        // #111: a NULL DACL reaches Java as an empty list; refuse it.
+        String nd = SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", new ArrayList<>());
+        check(nd != null && nd.contains("NULL DACL"), "#111 empty ACL (NULL DACL) refused: " + nd);
+        check(SessionSettings.windowsRefusal("HOST\\alice", new ArrayList<>(), "alice", "HOST") != null,
+            "#111 user file with an empty ACL refused");
+        // #111: an ALLOW entry that decodes to no specific right holds only
+        // generic bits (GENERIC_ALL / GENERIC_WRITE); refuse it.
+        List<java.nio.file.attribute.AclEntry> gen = new ArrayList<>(safe);
+        gen.add(ace("BUILTIN\\Users", A));
+        String g = SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", gen);
+        check(g != null && g.contains("generic"), "#111 generic-only ALLOW to Users refused: " + g);
+        // Measured: a new folder under C:\\ProgramData inherits CREATOR OWNER
+        // (OI)(CI)(IO) GENERIC_ALL, which Java decodes to no rights. It is
+        // inherit-only, so it gives no right on the folder: not refused.
+        List<java.nio.file.attribute.AclEntry> io = new ArrayList<>(safe);
+        io.add(java.nio.file.attribute.AclEntry.newBuilder().setType(A).setPrincipal(() -> "\\CREATOR OWNER")
+            .setFlags(java.nio.file.attribute.AclEntryFlag.FILE_INHERIT, java.nio.file.attribute.AclEntryFlag.DIRECTORY_INHERIT,
+                      java.nio.file.attribute.AclEntryFlag.INHERIT_ONLY).build());
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", io) == null,
+            "#111 inherit-only generic CREATOR OWNER entry (ProgramData default) is not refused");
+        List<java.nio.file.attribute.AclEntry> genDeny = new ArrayList<>(safe);
+        genDeny.add(ace("BUILTIN\\Users", D));
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", genDeny) == null,
+            "#111 a generic-only DENY entry is not refused");
+        List<java.nio.file.attribute.AclEntry> genAdmin = new ArrayList<>(safe);
+        genAdmin.add(ace("BUILTIN\\Administrators", A));
+        check(SessionSettings.windowsMachineRefusal("BUILTIN\\Administrators", genAdmin) == null,
+            "#111 a generic-only entry for a trusted account is not refused");
         check(SessionSettings.windowsIsCurrentUser("HOST\\alice", "alice", "HOST"), "user file owner DOMAIN\\user");
         check(SessionSettings.windowsIsCurrentUser("alice", "Alice", null), "user file owner without domain");
         check(!SessionSettings.windowsIsCurrentUser("OTHER\\alice", "alice", "HOST"), "same name, other domain refused");
@@ -460,6 +488,60 @@ public class SessionSettingsTest {
         Files.write(real, "[default]\ntime_zone = Europe/Warsaw\n".getBytes(StandardCharsets.UTF_8));
         java.nio.file.attribute.BasicFileAttributes grown = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes.class);
         check(String.valueOf(SessionSettings.changed(a, grown, a.size(), a.size())).contains("size"), "a rewritten file is refused");
+        posixDirs110();
+    }
+
+    /** #110: on POSIX every directory up to "/" must be owned by root or the
+     *  expected uid and not group- or world-writable without the sticky bit,
+     *  so no other user can exchange the file between the check and the read. */
+    static void posixDirs110() throws Exception {
+        check(SessionSettings.posixDirVerdict(0, 0755, 1000) == null, "#110 root-owned 0755 directory passes");
+        check(SessionSettings.posixDirVerdict(1000, 0700, 1000) == null, "#110 own 0700 directory passes");
+        check(SessionSettings.posixDirVerdict(0, 01777, 1000) == null, "#110 sticky 1777 (/tmp) passes");
+        check(SessionSettings.posixDirVerdict(0, 0775, 1000) != null, "#110 group-writable directory refused");
+        check(SessionSettings.posixDirVerdict(0, 0757, 0) != null, "#110 world-writable directory refused");
+        check(SessionSettings.posixDirVerdict(2000, 0755, 1000) != null, "#110 directory of another uid refused");
+        if (Files.getFileAttributeView(tmp, java.nio.file.attribute.PosixFileAttributeView.class) == null) return;
+        Path shared = Files.createDirectory(tmp.resolve("shared110"));
+        Path f = shared.resolve("s.conf");
+        Files.write(f, "[default]\ntime_zone = UTC\n".getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(f, PosixFilePermissions.fromString("rw-------"));
+        check(resolve(map(SessionSettings.ENV_USER_FILE, f.toString()), null).statements.size() == 1,
+            "#110 a file in a private directory is read");
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwxrwxr-x"));
+        expectError("#110 a file in a group-writable directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, f.toString()), null),
+            "the directory " + shared.toRealPath(), "group-writable");
+        Path sub = Files.createDirectory(shared.resolve("sub"));
+        Path g = sub.resolve("s.conf");
+        Files.copy(f, g);
+        Files.setPosixFilePermissions(g, PosixFilePermissions.fromString("rw-------"));
+        expectError("#110 a group-writable grandparent directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null),
+            "the directory " + shared.toRealPath());
+        // A symbolic link in a group-writable directory, to a private
+        // directory: the real chain passes, but a co-user could repoint the
+        // link, so the configured path is refused.
+        Path priv = Files.createDirectory(tmp.resolve("priv110"));
+        Path inner = Files.createDirectory(priv.resolve("x"));
+        Path h = inner.resolve("s.conf");
+        Files.copy(f, h);
+        Files.setPosixFilePermissions(h, PosixFilePermissions.fromString("rw-------"));
+        check(resolve(map(SessionSettings.ENV_USER_FILE, h.toString()), null).statements.size() == 1,
+            "#110 the private file by its real path is read");
+        Path hop = Files.createSymbolicLink(sub.resolve("hop"), priv);
+        expectError("#110 a link in a group-writable directory on the configured path",
+            () -> resolve(map(SessionSettings.ENV_USER_FILE, hop.resolve("x").resolve("s.conf").toString()), null),
+            "the directory " + shared);
+        // A link in a private directory: accepted, and the driver reads the
+        // canonical path.
+        Path safeHop = Files.createSymbolicLink(tmp.resolve("hop110"), priv);
+        Path viaHop = safeHop.resolve("x").resolve("s.conf");
+        check(SessionSettings.canonical(null, viaHop, "user file", SessionSettings.processUid()).equals(h.toRealPath()),
+            "#110 the driver uses the canonical path of a file reached through a safe link");
+        check(resolve(map(SessionSettings.ENV_USER_FILE, viaHop.toString()), null).statements.size() == 1,
+            "#110 a file reached through a safe link is read");
+        expectError("#110 '..' in the configured path",
+            () -> resolve(map(SessionSettings.ENV_USER_FILE, safeHop.toString() + "/x/../x/s.conf"), null), "'.' or '..'");
+        Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwx------"));
     }
 
     static void plainCancelWarning() throws Exception {

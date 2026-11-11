@@ -37,6 +37,7 @@ public class KerberosMutualAuthTest {
         testSendauthApRep();
         testSspiMutual();
         testKerberosProperty();
+        authTraceShape107();
         System.out.println("[OK] KerberosMutualAuthTest: " + checks + " checks passed");
     }
 
@@ -243,5 +244,16 @@ public class KerberosMutualAuthTest {
         try { biz.smartassociates.smartwire.jdbc.SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=maybe", none); }
         catch (IllegalArgumentException e) { threw = true; }
         check(threw, "kerberos=maybe is refused");
+    }
+
+    /** #107: the opt-in trace describes the framing only. */
+    static void authTraceShape107() {
+        byte[] t = {0x60, 0x10, 0x06, 0x09, 0x2a, (byte)0x86, 0x48, (byte)0x86, (byte)0xf7, 0x12, 0x01, 0x02, 0x02,
+                    0x01, 0x00, 0x6e, 0x30, (byte)0xa2, 0x07, 0x03, 0x05, 0x00, 0x20, 0x00, 0x00, 0x00};
+        String d = WireConnection.tokenShape(t);
+        check(d.contains("outer tag 0x60") && d.contains("mech OID 2a864886f712010202") && d.contains("token id 0100")
+              && d.contains("inner tag 0x6e") && d.contains("ap-options 20000000"), "#107 token shape: " + d);
+        check(WireConnection.tokenShape(new byte[0]).equals("empty"), "#107 empty token");
+        check(WireConnection.tokenShape(new byte[]{0x6e}).contains("outer tag 0x6e"), "#107 bare one-byte token does not throw");
     }
 }

@@ -11,6 +11,13 @@ for my $v (sort keys %want) {
     my $got = Smart::Wire::Client::_literal($v);
     if ($got ne $want{$v}) { warn "FAILED _literal(" . quotemeta($v) . ") = $got\n"; $failures++ }
 }
+# (#113) Unicode decimal digits in a utf8-flagged string are text, not numbers.
+for my $v ("\x{0661}\x{0662}", "\x{FF11}", "\x{1D7CE}", "-\x{0661}.5") {
+    my $got = Smart::Wire::Client::_literal($v);
+    if ($got !~ /^'.*'\z/s) { warn "FAILED _literal(U+" . join(',', map { sprintf '%04X', ord } split //, $v) . ") is bare\n"; $failures++ }
+}
+my $r = Smart::Wire::Client::render_params('SELECT ?', "\x{0661}");
+if ($r ne "SELECT '\x{0661}'") { warn "FAILED render_params gave bare Unicode digit\n"; $failures++ }
 my $sql = '100-' . Smart::Wire::Client::_literal(-1);
 if (index($sql, '--') >= 0) { warn "FAILED '$sql' contains --\n"; $failures++ }
 exit 1 if $failures;
