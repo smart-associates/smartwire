@@ -424,7 +424,7 @@ if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then
 fi
 t=$(mktemp "$d/.$n.XXXXXX")
 if ! cat > "$t"; then rm -f -- "$t"; exit 1; fi
-chmod 0644 -- "$t"
+chmod 0644 "$t"   # (#116) BSD chmod reads "--" after the mode as a file name
 if [ -L "$d/$n" ] || [ -d "$d/$n" ] || { [ -e "$d/$n" ] && [ ! -O "$d/$n" ]; }; then
   rm -f -- "$t"
   echo "refusing $d/$n: a symlink, a directory, or not owned by $(id -un)" >&2; exit 1
