@@ -691,19 +691,25 @@ final class SessionSettings {
      *  no lower-trust user can rename or exchange any name in that path, so
      *  the file that the check saw is the file that the read gets. */
     static void checkPosixDirs(Path p, String kind, long uid) throws SQLException {
-        Path dir;
+        Path lexical = p.toAbsolutePath().normalize().getParent();
+        Path real;
         try {
-            dir = p.toAbsolutePath().getParent().toRealPath();
+            real = lexical.toRealPath();
         } catch (IOException | NullPointerException e) {
             throw new SQLException("session settings: refusing the " + kind + " " + p
                 + ": cannot resolve its directory: " + e, e);
         }
-        for (Path x = dir; x != null; x = x.getParent()) {
-            String why = posixDirRefusal(x, uid);
-            if (why != null)
-                throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
-                    + x + " " + why + ", so another user could replace the file between the check and the read");
-        }
+        // The driver reads by the lexical path, so each lexical ancestor is
+        // checked without following links: a symbolic link there must be
+        // owned by root or uid (its container is the next ancestor). The
+        // real chain is checked too, for the directories the links lead to.
+        for (Path start : java.util.Arrays.asList(lexical, real))
+            for (Path x = start; x != null; x = x.getParent()) {
+                String why = posixDirRefusal(x, uid);
+                if (why != null)
+                    throw new SQLException("session settings: refusing the " + kind + " " + p + ": the directory "
+                        + x + " " + why + ", so another user could replace the file between the check and the read");
+            }
     }
 
     static String posixDirRefusal(Path x, long uid) throws SQLException {
@@ -715,6 +721,8 @@ final class SessionSettings {
         } catch (IOException | UnsupportedOperationException | IllegalArgumentException e) {
             throw new SQLException("session settings: cannot read the owner and mode of the directory " + x + ": " + e, e);
         }
+        if ((mode & 0170000) == 0120000)   // a symbolic link: only its owner can change it
+            return owner == 0 || owner == uid ? null : "is a symbolic link owned by uid " + owner + ", not by root or uid " + uid;
         return posixDirVerdict(owner, mode, uid);
     }
 

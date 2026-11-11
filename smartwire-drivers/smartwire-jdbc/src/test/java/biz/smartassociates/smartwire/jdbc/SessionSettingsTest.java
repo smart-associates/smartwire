@@ -508,6 +508,20 @@ public class SessionSettingsTest {
         Files.setPosixFilePermissions(g, PosixFilePermissions.fromString("rw-------"));
         expectError("#110 a group-writable grandparent directory", () -> resolve(map(SessionSettings.ENV_USER_FILE, g.toString()), null),
             "the directory " + shared.toRealPath());
+        // A symbolic link in the lexical path, in a group-writable directory,
+        // to a private directory: the real chain passes, the lexical chain
+        // is refused.
+        Path priv = Files.createDirectory(tmp.resolve("priv110"));
+        Path inner = Files.createDirectory(priv.resolve("x"));
+        Path h = inner.resolve("s.conf");
+        Files.copy(f, h);
+        Files.setPosixFilePermissions(h, PosixFilePermissions.fromString("rw-------"));
+        check(resolve(map(SessionSettings.ENV_USER_FILE, h.toString()), null).statements.size() == 1,
+            "#110 the private file by its real path is read");
+        Path hop = Files.createSymbolicLink(sub.resolve("hop"), priv);
+        expectError("#110 a link in a group-writable directory on the lexical path",
+            () -> resolve(map(SessionSettings.ENV_USER_FILE, hop.resolve("x").resolve("s.conf").toString()), null),
+            "the directory " + shared.toRealPath());
         Files.setPosixFilePermissions(shared, PosixFilePermissions.fromString("rwx------"));
     }
 
