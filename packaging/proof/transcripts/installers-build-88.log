@@ -1,0 +1,27 @@
+Installers, build 88 (SMARTWIRE_BUILD_NUMBER=88), 2026-11-11, version 0.2.7,
+from branch fix-116-macos-chmod. Hosts are not named here.
+
+Why: 0.2.6 has gone to customers and audit run 6 changed driver behaviour,
+so all drivers go to 0.2.7 (owner decision). #116 changes setup-kerberos.sh,
+which every rpm, deb and pkg ships.
+
+Linux (rpm, deb): all 10 exit 0. The jdbc rpm and deb steps each built the
+jar from a clean target/; both gave SHA-256 bb03f735670811d4... (#108).
+Windows (msi): WiX 5.0.2, all 3 exit 0; zip SHA-256 matched on arrival;
+each download SHA-256 equal to the Windows Get-FileHash.
+macOS (pkg): from a git archive of the branch head plus the Linux-built .NET
+assembly (tar SHA-256 checked). All 5 exit 0; verify_artifact.py on the Mac:
+5 of 5 OK. Downloaded .pkg SHA-256 equal the Mac ones. Darwin pins from
+update_native_pins.py in a throwaway repo that tracks git ls-files.
+
+#116 install check (rust pkg, macOS 26): with a krb5.conf that lacked the
+realm, the postinstall merged it (backup written), logged no chmod error and
+no handoff warning, and wrote ~/Desktop/SmartWire-IT-Request/
+README-WHAT-WAS-CONFIGURED.md owned by the console user. The resulting
+krb5.conf is byte-equal to the earlier merge.
+
+publish.py --prune: 18 published, 0.2.6 files removed; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 240 passed.
+
+Not done: an install and uninstall test of every package on each platform.
