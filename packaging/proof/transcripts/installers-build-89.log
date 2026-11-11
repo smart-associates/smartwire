@@ -1,0 +1,29 @@
+Installers, build 89 (SMARTWIRE_BUILD_NUMBER=89), 2026-11-11, version 0.2.7,
+from branch fix-107-client-type-odbc. Hosts are not named here.
+
+Why: #107. JDBC and .NET announce client type 2 (ODBC) and rewrite
+REMOTESOURCE 'jdbc'/'dotnet' to 'odbc'; .NET implements KRB5 sendauth and
+uses the SPN form netezza/<host> on Windows. Payload changes: JDBC jar, .NET
+assembly. All 18 rebuilt to keep one build number.
+
+Linux (rpm, deb): all 10 exit 0. jdbc rpm and deb built the jar from a clean
+target/; both SHA-256 934b9c0e4ca0a7ce... (#108).
+Windows (msi): WiX 5.0.2, all 3 exit 0; zip SHA-256 matched on arrival;
+download SHA-256 equal to Get-FileHash.
+macOS (pkg): from a git archive of the branch head plus the Linux-built .NET
+assembly (tar SHA-256 checked); all 5 exit 0; verify_artifact.py 5 of 5 OK;
+download SHA-256 equal.
+
+Live checks with the build-89 jar and assembly (Linux, fresh ticket for the
+domain user): kerberos=true strict, JDBC and .NET, NPS 7.2 and 11.2: all
+CONNECTED, auth code 2. Earlier on the same branch: the same four cases from
+the Windows console logon (JDBC SSPI helper, .NET SSPI) all passed; JDBC
+live suite 21 passed; .NET LiveE2E, ExtTabContainE2E and session-settings
+live pass; with the rewrite off, NPS refuses REMOTESOURCE 'jdbc'.
+
+publish.py --prune: 18 published; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 240 passed.
+
+Not done: an install and uninstall test of every package on each platform;
+DBeaver on the Windows host.
