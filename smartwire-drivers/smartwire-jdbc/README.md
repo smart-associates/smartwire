@@ -41,6 +41,22 @@ URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
 | JDBC 4.0 auto-discovery | Yes |
 
+## Client type and REMOTESOURCE (#107)
+
+Since 0.2.7 the driver announces client type 2 (ODBC), as every other
+SmartWire driver does. With client type 3 (JDBC), NPS 7.2 and 11.2 run
+Kerberos as GSS (code 7) and end it without an AP-REP, so the server never
+proves its identity and `kerberos=true` cannot pass. With ODBC, NPS runs
+the KRB5 sendauth exchange (code 2), and the driver verifies the server's
+AP-REP. `kerberos=true` passes on both generations, from Linux (JGSS) and
+from Windows (`winSsoHelper=true`).
+
+An ODBC session refuses `REMOTESOURCE 'jdbc'`. The driver therefore rewrites
+the external-table option value `jdbc` or `dotnet` to `odbc` before it sends
+the SQL. It changes only that option value; text in string literals, quoted
+identifiers and comments stays as written. Set `remoteSourceRewrite=false`
+to send the SQL unchanged. The appliance shows the session as ODBC.
+
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a

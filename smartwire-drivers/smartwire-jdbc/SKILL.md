@@ -11,8 +11,10 @@ unlock — DBeaver, Trino, Spark, Flink, Spring Boot, any JVM/Scala tool —
 because today they force a manual `nzjdbc.jar` download from IBM.
 
 ## Design decisions (locked)
-- **Announce as JDBC (client type 3) — the universal client type (this is a JDBC driver).** One code path for
-  NPS 7 and NPS 11: external tables (`REMOTESOURCE 'jdbc'`), the ANALYZE
+- **Announce ODBC (client type 2) — the universal client type (#107).** Type 3 gets Kerberos GSS
+  without an AP-REP; ODBC gets sendauth with a verified AP-REP. The driver rewrites
+  `REMOTESOURCE 'jdbc'`/`'dotnet'` to `'odbc'` (`remoteSourceRewrite=false` turns it off). One code path for
+  NPS 7 and NPS 11: external tables, the ANALYZE
   prepare, and decoding all work with no version detection. See the program
   `PROTOCOL.md`.
 - **Reference:** independent implementation. Produces identical wire bytes

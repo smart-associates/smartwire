@@ -284,6 +284,14 @@ immediately after `AUTH_REQ_OK`, same as PASSWORD/MD5/SHA256).
   IBM default or a site-specific setting; do not assume it is safe to
   build an SPN loosely on the strength of it. *Confidence: low.*
 
+**Update 2026-11-11 (#107):** NPS 7.2 and 11.2 end the GSS (7) exchange with
+AUTH_OK and no AP-REP, for every client, so a client cannot verify the server
+there. KRB5 sendauth (2) returns an AP-REP, which the client verifies. JDBC
+and .NET therefore announce ODBC (2) since 0.2.7. An ODBC session refuses
+`REMOTESOURCE 'jdbc'` ("Remotesource option of external table was not
+defined to load/unload using a odbc/oledb client"; measured on 7.2 and 11.2),
+so those drivers rewrite the option value to `'odbc'`, as Python does.
+
 ### Auth code offered per announced client type
 
 Captured live 2026-07-28 against two appliance generations (NPS 7.2.1.11 and

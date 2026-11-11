@@ -5,13 +5,9 @@
 // Linux) / SSPI (Windows). This keeps the driver's "zero NuGet dependencies"
 // property intact: no third-party Kerberos library, no raw P/Invoke here.
 //
-// Mirrors the JDBC driver's KerberosAuth.java (commit 5706ff0) structurally,
-// but .NET's NegotiateAuthentication already speaks the standard GSS-API
-// wire format for its outgoing/incoming blobs — there is no JGSS-style
-// "InitialContextToken wrapper to strip" step here, because we never need
-// the bare (unwrapped) AP-REQ that the legacy KRB5_SENDAUTH path wants.
-// .NET has no public API to emit that bare form, so the KRB5(2) path below
-// is intentionally NOT implemented — see the comment on DoKrb5AuthUnsupported.
+// Mirrors the JDBC driver's KerberosAuth.java structurally. The GSS (7)
+// path sends NegotiateAuthentication's tokens as they are; the sendauth (2)
+// path strips and re-wraps the public GSS framing (#107, see below).
 using System.Net;
 using System.Net.Security;
 
@@ -59,7 +55,11 @@ internal static class KerberosAuth
     /// the ambient/explicit credential, never asked of the caller — the
     /// brief's "never ask the user for it" rule).
     /// </summary>
-    internal static string BuildSpn(string host) => $"netezza@{host}";
+    /// On Windows, SSPI takes the target as an SPN, "netezza/&lt;fqdn&gt;"; the
+    /// "@" form is read as a user principal there and the request fails
+    /// (#107, measured on Windows with the logged-on domain user).
+    internal static string BuildSpn(string host) =>
+        OperatingSystem.IsWindows() ? $"netezza/{host}" : $"netezza@{host}";
 
     /// <summary>
     /// Run one AUTH_REQ_GSS(7) exchange end to end against the wire. This is
@@ -101,35 +101,71 @@ internal static class KerberosAuth
         }
     }
 
-    /// <summary>
-    /// The legacy KRB5_SENDAUTH path (PROTOCOL.md §4, auth code 2) needs a
-    /// BARE Kerberos AP-REQ with no GSS-API envelope. .NET's
-    /// NegotiateAuthentication only ever emits standard GSS-API
-    /// InitialContextTokens (RFC 2743 §3.1) — there's no public API to ask
-    /// for the unwrapped mechanism token underneath (unlike Java's JGSS,
-    /// where the wrapper's ASN.1 framing is at least documented and strip-
-    /// able by hand). Reaching the bare AP-REQ from .NET would require
-    /// either a private/undocumented SSPI buffer type or a raw P/Invoke
-    /// Kerberos implementation (krb5_mk_req) — both ruled out by this
-    /// driver's zero-dependency, public-API-only mandate.
-    ///
-    /// This is moot in practice: the live appliance this driver was tested
-    /// against negotiates AUTH_REQ_GSS(7), never AUTH_REQ_KRB5(2) (same
-    /// empirical finding as the JDBC driver — see dotnet-kerberos-report.md
-    /// and jdbc-kerberos-report.md). If a future appliance/hba combination
-    /// really does send code 2, this throws a clear, actionable exception
-    /// rather than silently mis-building a token.
-    /// </summary>
-    internal static Exception Krb5SendauthNotSupported() =>
-        new SmartWireException(
-            "Kerberos: server requested the legacy AUTH_REQ_KRB5 (code 2) sendauth handshake, " +
-            "which requires a bare (unwrapped) AP-REQ token. The .NET driver's Kerberos support " +
-            "is built on System.Net.Security.NegotiateAuthentication, which only produces standard " +
-            "GSS-API tokens and cannot emit this legacy format without a native Kerberos library " +
-            "dependency this driver deliberately avoids. Every appliance tested against this driver " +
-            "negotiates the modern AUTH_REQ_GSS (code 7) path instead, which IS fully supported. " +
-            "If you are hitting this, please report the appliance/NPS version — it is an unverified " +
-            "code path.");
+    // ---- legacy KRB5 sendauth (auth code 2), #107 ---------------------------
+    // NegotiateAuthentication emits a standard GSS-API InitialContextToken
+    // (RFC 2743 3.1): 0x60 <len> 06 09 <krb5 OID> 01 00 <AP-REQ>. The bare
+    // AP-REQ that sendauth wants is the payload after that public framing, so
+    // no private API or native library is needed: strip the frame on the way
+    // out, and wrap the server's bare AP-REP (token id 02 00) on the way back.
+
+    private static readonly byte[] Krb5Oid = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02 };
+
+    /// <summary>The bare AP-REQ inside a krb5 InitialContextToken. Every length
+    /// is bounds-checked; anything but a krb5 AP-REQ token is refused.</summary>
+    internal static byte[] StripGssWrapper(byte[] t)
+    {
+        static SmartWireException Bad(string why) => new($"Kerberos: cannot parse the GSS token: {why}");
+        if (t.Length < 2 || t[0] != 0x60) throw Bad("it does not start with tag 0x60");
+        int pos = 1;
+        int outer = ReadDerLength(t, ref pos);
+        if (outer != t.Length - pos) throw Bad("the outer length does not match the token");
+        if (pos + 2 > t.Length || t[pos] != 0x06) throw Bad("no mechanism OID");
+        int oidLen = t[pos + 1];
+        pos += 2;
+        if (pos + oidLen > t.Length || !t.AsSpan(pos, oidLen).SequenceEqual(Krb5Oid))
+            throw Bad("the mechanism is not Kerberos v5");
+        pos += oidLen;
+        if (pos + 2 > t.Length || t[pos] != 0x01 || t[pos + 1] != 0x00) throw Bad("the token id is not AP-REQ (01 00)");
+        pos += 2;
+        if (pos >= t.Length || t[pos] != 0x6e) throw Bad("the payload is not an AP-REQ (tag 0x6e)");
+        return t[pos..];
+    }
+
+    /// <summary>Wrap a bare AP-REP (tag 0x6f) as a krb5 GSS token (id 02 00), so
+    /// NegotiateAuthentication can verify it.</summary>
+    internal static byte[] WrapApRep(byte[] apRep)
+    {
+        int inner = 2 + Krb5Oid.Length + 2 + apRep.Length;
+        var len = EncodeDerLength(inner);
+        var r = new byte[1 + len.Length + inner];
+        int p = 0;
+        r[p++] = 0x60;
+        len.CopyTo(r, p); p += len.Length;
+        r[p++] = 0x06; r[p++] = (byte)Krb5Oid.Length;
+        Krb5Oid.CopyTo(r, p); p += Krb5Oid.Length;
+        r[p++] = 0x02; r[p++] = 0x00;
+        apRep.CopyTo(r, p);
+        return r;
+    }
+
+    private static int ReadDerLength(byte[] t, ref int pos)
+    {
+        if (pos >= t.Length) throw new SmartWireException("Kerberos: cannot parse the GSS token: truncated length");
+        int first = t[pos++];
+        if ((first & 0x80) == 0) return first;
+        int n = first & 0x7f;
+        if (n == 0 || n > 3 || pos + n > t.Length)
+            throw new SmartWireException("Kerberos: cannot parse the GSS token: bad length");
+        int len = 0;
+        for (int i = 0; i < n; i++) len = (len << 8) | t[pos++];
+        return len;
+    }
+
+    private static byte[] EncodeDerLength(int len) =>
+        len < 0x80 ? new[] { (byte)len }
+        : len < 0x100 ? new[] { (byte)0x81, (byte)len }
+        : len < 0x10000 ? new[] { (byte)0x82, (byte)(len >> 8), (byte)len }
+        : new[] { (byte)0x83, (byte)(len >> 16), (byte)(len >> 8), (byte)len };
 
     /// <summary>
     /// Translate a NegotiateAuthenticationStatusCode failure (the path

@@ -11,8 +11,10 @@ reference; no ODBC layer, no native client libraries, runs on any UID in
 any container.
 
 ## Design decisions (locked)
-- **Announce client type 3 (jdbc/dotnet family) — the universal client type.** One code
-  path for NPS 7 and NPS 11; `REMOTESOURCE 'jdbc'` in external-table SQL.
+- **Announce ODBC (client type 2) — the universal client type (#107).** Type 3 gets Kerberos
+  GSS without an AP-REP; ODBC gets KRB5 sendauth (code 2), which this driver implements with a
+  verified AP-REP. `REMOTESOURCE 'jdbc'`/`'dotnet'` is rewritten to `'odbc'`
+  (`RemoteSourceRewrite=false` turns it off). One code path for NPS 7 and NPS 11.
 - **ADO.NET surface**: SmartWireConnection (DbConnection), SmartWireCommand
   (DbCommand, `@name` params via injection-safe client-side interpolation),
   SmartWireDataReader (DbDataReader, invariant-culture typed getters),

@@ -90,6 +90,9 @@ public class SmartWireDriver implements Driver {
         // A configured-but-wrong path must fail loudly, never silently fall
         // back, per the "fail loud on bad config" rule.
         public String winSsoHelperPath;
+        /** #107: rewrite REMOTESOURCE 'jdbc'/'dotnet' to 'odbc' (default true),
+         *  because the driver announces ODBC. false sends the SQL as written. */
+        public boolean remoteSourceRewrite = true;
         /** #102: the session.&lt;name&gt; keys of the URL and Properties, without
          *  the prefix, in arrival order (Properties after the URL, so a
          *  Properties key replaces a URL key). Checked at connect time. */
@@ -167,6 +170,11 @@ public class SmartWireDriver implements Driver {
                 if ("none".equals(p.sslVerify)) p.sslVerify = "ca";
                 break;
             case "krb5Principal": p.krb5Principal = v; break;
+            case "remoteSourceRewrite":
+                if ("true".equalsIgnoreCase(v)) p.remoteSourceRewrite = true;
+                else if ("false".equalsIgnoreCase(v)) p.remoteSourceRewrite = false;
+                else throw new IllegalArgumentException("remoteSourceRewrite must be true or false (got \"" + v + "\")");
+                break;
             case "kerberos":
                 if ("true".equalsIgnoreCase(v)) p.kerberos = true;
                 else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
@@ -182,7 +190,7 @@ public class SmartWireDriver implements Driver {
     public Connection connect(String url, Properties info) throws SQLException {
         if (!acceptsURL(url)) return null; // per JDBC contract: not our URL
         Params p = parse(url, info);
-        // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_JDBC
+        // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_ODBC (#107)
         // (the universal client type), authenticate (MD5 on NPS 7.2 / SHA256 on NPS 11.2),
         // bootstrap the session to UTF-8, and return a live connection.
         // Validated against devnz (NPS 7.2, CP_VERSION 3) and devcp4d

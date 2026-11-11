@@ -38,6 +38,9 @@ public class KerberosMutualAuthTest {
         testSspiMutual();
         testKerberosProperty();
         authTraceShape107();
+        // #107: announce ODBC, so a Kerberos user gets sendauth (code 2),
+        // whose AP-REP proves the server; type 3 gets GSS without one.
+        check(WireConnection.ANNOUNCED_CLIENT_TYPE == 2, "#107 the driver announces client type 2 (ODBC)");
         System.out.println("[OK] KerberosMutualAuthTest: " + checks + " checks passed");
     }
 
