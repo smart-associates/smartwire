@@ -69,15 +69,34 @@ end
 end
 
 with_tree do |c, root, _outside|
+  # Below a subdirectory: written through the /proc walk where it exists;
+  # refused (#122) where it does not, as on macOS.
   checked = c.send(:checked_ext_path, File.join(root, 'sub', 'ok.dat'))
   f = c.send(:open_ext_write, checked)
   f.write("DATA\n")
   f.close
-  check(File.binread(File.join(root, 'sub', 'ok.dat')) == "DATA\n", 'inside root: write failed')
-  f = c.send(:open_ext_file, checked, false, true)
-  check(f.read == "DATA\n", 'inside root: load failed')
+  if File.directory?('/proc/self/fd')
+    check(File.binread(File.join(root, 'sub', 'ok.dat')) == "DATA\n", 'inside root: write failed')
+    f = c.send(:open_ext_file, checked, false, true)
+    check(f.read == "DATA\n", 'inside root: load failed')
+    f.close
+    check(c.instance_variable_get(:@ext_refused).nil?, 'inside root: a refusal was recorded')
+  else
+    check(!File.exist?(File.join(root, 'sub', 'ok.dat')) && c.instance_variable_get(:@ext_refused),
+          'no /proc: a subdirectory write was not refused (#122)')
+  end
+end
+
+with_tree do |c, root, _outside|
+  # Directly in the root: always written.
+  checked = c.send(:checked_ext_path, File.join(root, 'top.dat'))
+  f = c.send(:open_ext_write, checked)
+  f.write("TOP\n")
   f.close
-  check(c.instance_variable_get(:@ext_refused).nil?, 'inside root: a refusal was recorded')
+  f = c.send(:open_ext_file, checked, false, true)
+  check(f.read == "TOP\n", 'root: write then load failed')
+  f.close
+  check(c.instance_variable_get(:@ext_refused).nil?, 'root: a refusal was recorded')
 end
 
 # (#122) With no descriptor walk (no /proc/self/fd, as on macOS), a write

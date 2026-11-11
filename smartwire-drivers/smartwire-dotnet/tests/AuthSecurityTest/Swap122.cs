@@ -37,8 +37,11 @@ internal static class Swap122
         string root = Path.Combine(baseDir, "root"), sub = Path.Combine(root, "sub"), outDir = Path.Combine(baseDir, "outside");
         Directory.CreateDirectory(sub); Directory.CreateDirectory(outDir);
         string leaked = Path.Combine(outDir, "unload.dat");
-        void Swap() { Directory.Move(sub, sub + ".old"); Directory.CreateSymbolicLink(sub, outDir); }
-        void Unswap() { Directory.Delete(sub); Directory.Move(sub + ".old", sub); }
+        bool swapped = false;
+        void Swap() { swapped = true; Directory.Move(sub, sub + ".old"); Directory.CreateSymbolicLink(sub, outDir); }
+        // Without a descriptor walk the refusal comes before the in-window
+        // hook, so no swap ran.
+        void Unswap() { if (!swapped) return; swapped = false; Directory.Delete(sub); Directory.Move(sub + ".old", sub); }
         try
         {
             // 1. swap inside the race window (after the walk opened the root)

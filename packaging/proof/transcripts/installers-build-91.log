@@ -34,11 +34,12 @@ verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
 Packaging tests: 240 passed.
 
 Driver tests for #122 run on macOS (arm64, no /proc/self/fd): Rust (41 lib
-tests, openat walk refuses a swapped parent), Go (cross-compiled test binary,
-os.Root walk refuses a swapped parent), Perl and JDBC (a write below a
-subdirectory is refused, a write in the root works). Ruby could not run on
-the Mac (system Ruby 2.6 cannot parse the driver); its no-/proc path is
-tested on Linux with the walk forced off.
+tests, openat walk refuses a swapped parent), Go (native, go1.26.5: os.Root
+walk refuses a swapped parent), .NET 8 AuthSecurityTest (159 checks, 0
+failures: a write below a subdirectory is refused), Ruby 3.3 and Perl (a
+write below a subdirectory is refused, a write in the root works), JDBC.
+The .NET hard-link checks of Contain51 are Linux-only, as #51 accepts: .NET
+cannot read a link count on macOS and Windows.
 
 Live on NPS 7.2 and 11.2 (admin, SYSTEM), local_data_dir set, from this
 branch: Python (driver-src) and JDBC (dist jar) unload to the root and to
