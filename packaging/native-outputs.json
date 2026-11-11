@@ -1,9 +1,9 @@
 {
-  "_note": "SHA-256 of the untracked build outputs inside the installers of build 85 (version 0.2.6). linux and portable: from the local build outputs on the Linux build host after build.py; the Windows host compiled the 3 msi from the same files (SHA-256 checked on arrival). darwin: Mac-native outputs from the .pkg files built on the Mac build host; the Mac printed the same SHA-256 for its local build outputs and for the .pkg files committed here. Regenerate at every installer rebuild on the build host: python3 packaging/update_native_pins.py (see RELEASE_CHECKLIST.md).",
+  "_note": "SHA-256 of the untracked build outputs inside the installers of build 86 (version 0.2.6). linux and portable: from the local build outputs on the Linux build host after build.py; the Windows host compiled the 3 msi from the same files (SHA-256 checked on arrival). darwin: Mac-native outputs from the .pkg files built on the Mac build host; the Mac printed the same SHA-256 for its local build outputs and for the .pkg files committed here. Regenerate at every installer rebuild on the build host: python3 packaging/update_native_pins.py (see RELEASE_CHECKLIST.md).",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "532f9f79ef512cf29e6edff6270401970b1b5453648ce7b04e3d3f3168df0cb6",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "1a843b1a7ace4236c8e71b3c5e0db27e3b85fc3b824fea02a9bf22b1f5e345f6",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "165161aaed1072e0b50312dc42855c513724c7bd5521d0d59472e2caa8aacf5a",
-    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "63993a5597a07bb454d52867a30ab3bd8dfbf52ed7336054e088d17ca011cf00"
+    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "5b15b73a9931aa0b4720b2bd45d9c5d351ae0526c471e04d53027fe593d49d77"
   },
   "linux": {
     "smartwire-drivers/smartwire-c/build/libsmartwire.a": "9ececc11095ccafd2ab79c8535e7328720d2b489ce9386a566be163eadd3fdea",
@@ -13,6 +13,6 @@
     "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll": "c2dd4c8361bdfe5b19cfafa17a59184320be46c28c60c9c0ddb95bf4f809fbd4"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "aa503e9f287942e8ce3c6ab6bbff0d9a502708c12cbd3a4caef4127145f3e72a"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "a6bdec0c5932d713c350c758cb79fbaab6f921c4e2d96308007836ca8aa09d5f"
   }
 }
