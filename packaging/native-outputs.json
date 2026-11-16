@@ -1,18 +1,18 @@
 {
-  "_note": "build 91 (#122, #123): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 92 (#129): linux and portable from the Linux build host; darwin from the Mac build host",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "a2695eb8c8ae7440e1124c028678c25ce666b3582af0f3059476dbee625c96f6",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "d0ea0d8e73e057c443f6e48c4a40681c7ac81f99600bd983d712c7ae70c89987",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "051abe3b7a1f0b2db006fc630980057960a658408dfb7de47d927644a45ea98d",
-    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "84a6abb1381fab6bb6ba1aede2282d67f8419f65d78b82e37f8c7f8a00d4f992"
+    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "1534da20096989c4038f9ccd73bdce341df3f427324d3ba39c853ce7a72c6acc"
   },
   "linux": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "a622ca0e2507765c56ee97f6100a9f7f81fd33607dec586c99dac55a1a6310d2",
-    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "5f4eb55cb302093a2261c5f803b8f7ea353e7e3c6b0c128be5b14df56f325001",
-    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "ce61d3a38ac9d1b688a68deacc84875dd91f1544a3b07ad0757d79816a2015db",
-    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so": "f6063c596b657709e87d6e75f7088c6435b19c4c26bd5faac0e57fa5f2bb1de6",
-    "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll": "eb2649c597d7f3b8391cdc787d9922e828bec8351009963fc57fcf20a3ae3c8e"
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "6c539a5d35e50746b7a4dc64024660d3b797643671823d6ec83ce99172d1ebed",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "df563b6db1d9245ddfb8f1f44f92e73da56c0e3991fdfca967eed277e85f18a4",
+    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "05a6dacd7731722d1a14eea391309d5b2c7b848eeab3fb383a8bb3515100e289",
+    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so": "09a907b400c321260e2e7934f870d489b702ac0440cd5e07ad863ac7ed2841cb",
+    "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll": "d96e651c36c82d78fd631164f1b470b3a729fe33038a50c20429731c2e6e4fb2"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "79c63499f6728b3c5aea0e072447470bd5ca8111bb90248060c4220a37e769e4"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "97470fa2697314955e9ad20593681e8a704f908e9316d58da5333b8a0b34e987"
   }
 }
