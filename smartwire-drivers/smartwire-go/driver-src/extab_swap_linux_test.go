@@ -88,3 +88,43 @@ func TestExtTabParentSwapRefused(t *testing.T) {
 		t.Fatalf("control: fdRealPath = %q %v, want %q", real, ok, target)
 	}
 }
+
+// #122: with no descriptor walk (no /proc/self/fd), a write below a
+// subdirectory is refused before any open, so a swapped parent cannot make a
+// file appear outside the root; a write directly in the root still works.
+func TestExtTabSubdirWriteRefusedWithoutWalk122(t *testing.T) {
+	base, _ := filepath.EvalSymlinks(t.TempDir())
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	sub := filepath.Join(root, "sub")
+	for _, d := range []string{root, outside, sub} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extTestNoProc = true
+	defer func() { extTestNoProc = false }()
+	cn := &conn{opts: values{"localdatadir": root}}
+	if err := os.Rename(sub, sub+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, sub); err != nil {
+		t.Fatal(err)
+	}
+	f, err := cn.openExtTab(filepath.Join(sub, "out.dat"), true)
+	if err == nil {
+		f.Close()
+		t.Fatal("subdir write without a walk not refused")
+	}
+	if !errors.Is(err, errExtTabRefused) {
+		t.Fatalf("err %v is not a policy refusal", err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "out.dat")); err == nil {
+		t.Fatal("a file was created outside the root")
+	}
+	f, err = cn.openExtTab(filepath.Join(root, "top.dat"), true)
+	if err != nil {
+		t.Fatalf("a write directly in the root must still work: %v", err)
+	}
+	f.Close()
+}

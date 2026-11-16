@@ -73,6 +73,7 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 # _kerberos.py and Connection._kerberos_sendauth/_kerberos_gss.
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
+_MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
 _MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
@@ -328,6 +329,24 @@ class Connection:
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
+
+    async def _malformed(self, msg: str):
+        """The stream is in an unknown state: close the connection and raise."""
+        try:
+            self._w.close()
+        except Exception:
+            pass
+        raise SmartWireError("malformed server message: " + msg + "; the connection is closed")
+
+    async def _read_ext_cname(self) -> bytearray:
+        """#123: a NUL-terminated external-table file name, capped at
+        _MAX_EXT_NAME bytes (as #95 and #115)."""
+        name = bytearray()
+        while (b := await self._read_byte()) != 0:
+            if len(name) >= _MAX_EXT_NAME - 1:
+                await self._malformed(f"external table file name of {_MAX_EXT_NAME} bytes or more")
+            name.append(b)
+        return name
 
     async def _read_i32(self) -> int:
         return struct.unpack(">i", await self._read_n(4))[0]
@@ -850,9 +869,7 @@ class Connection:
 
     async def _ext_load_file(self) -> None:
         await self._read_n(4)                     # fixed pad
-        name = bytearray()
-        while (b := await self._read_byte()) != 0:
-            name.append(b)
+        name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
         self._w.write(struct.pack(">i", 1))       # client version = 1
         await self._w.drain()
@@ -939,11 +956,12 @@ class Connection:
         await self._w.drain()
 
     async def _ext_receive_log(self) -> None:
-        raw = await self._read_n(await self._read_i32())
+        n = await self._read_i32()
+        if not 0 <= n <= _MAX_EXT_NAME:
+            await self._malformed(f"external table log directory length {n} outside 0..{_MAX_EXT_NAME}")
+        raw = await self._read_n(n)
         directory = raw.split(b"\0")[0].decode().strip()   # NUL counted in len
-        name = bytearray()
-        while (b := await self._read_byte()) != 0:
-            name.append(b)
+        name = await self._read_ext_cname()
         log_type = await self._read_i32()
         suffix = {1: ".nzlog", 2: ".nzbad", 3: ".nzstats"}.get(log_type, ".log")
         # A refusal must NOT return early: the log stream is already in flight

@@ -1647,7 +1647,7 @@ mod tests {
     /// (#98) The parent directory becomes a symlink to outside the root
     /// between the containment check and the open: no file may appear
     /// outside, for a write, and the load must be refused.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn ext_parent_swap_refused() {
         let t = Tree::new("swap98");
@@ -1673,7 +1673,7 @@ mod tests {
         let target = sub.join("out.dat");
         crate::extopen::test_hook::HOOK.with(|h| *h.borrow_mut() = Some(Box::new(swap.clone())));
         match crate::extopen::open_checked(&target.to_string_lossy(), false, &root) {
-            Err(OpenFail::Violation(why)) => assert!(why.contains("#98"), "{why}"),
+            Err(OpenFail::Violation(why)) => assert!(why.contains("#98") || why.contains("#122"), "{why}"),
             other => panic!("write after a parent swap must be refused: {:?}", other.map(|_| ())),
         }
         assert!(!outside_dir.join("out.dat").exists(), "a file was created outside the root");
@@ -1699,6 +1699,37 @@ mod tests {
         assert!(target.exists());
         let real = crate::extopen::fd_path_for_test(&f.unwrap()).unwrap();
         assert!(real.starts_with(&t.root), "{real:?}");
+    }
+
+    /// (#122) With no descriptor walk (no /proc/self/fd), a write below a
+    /// subdirectory is refused before any open, so no file can appear
+    /// outside the root; a write directly in the root still works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ext_subdir_write_refused_without_walk() {
+        let t = Tree::new("noproc122");
+        let outside_dir = t.root.parent().unwrap().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let sub = t.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let root = t.root.to_string_lossy().into_owned();
+        crate::extopen::test_hook::NO_PROC.with(|n| n.set(true));
+        let swap = {
+            let (sub, old, out) = (sub.clone(), t.root.join("sub.old"), outside_dir.clone());
+            move || {
+                std::fs::rename(&sub, &old).unwrap();
+                std::os::unix::fs::symlink(&out, &sub).unwrap();
+            }
+        };
+        swap();
+        match crate::extopen::open_checked(&sub.join("out.dat").to_string_lossy(), false, &root) {
+            Err(OpenFail::Violation(why)) => assert!(why.contains("#122"), "{why}"),
+            other => panic!("subdir write without a walk must be refused: {:?}", other.map(|_| ())),
+        }
+        assert!(!outside_dir.join("out.dat").exists(), "a file was created outside the root");
+        let f = crate::extopen::open_checked(&t.root.join("top.dat").to_string_lossy(), false, &root);
+        assert!(f.is_ok(), "a write directly in the root must still work");
+        crate::extopen::test_hook::NO_PROC.with(|n| n.set(false));
     }
 
     #[test]

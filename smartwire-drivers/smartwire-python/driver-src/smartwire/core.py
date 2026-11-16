@@ -1317,6 +1317,7 @@ CONN_CANCELLED = 4
 EXTAB_SOCK_DATA = 1  # block of records
 EXTAB_SOCK_ERROR = 2  # error message
 _MAX_EXT_BLOCK = 16 << 20  # #83: load block size 1..16 MiB, as async #71
+_MAX_EXT_NAME = 65536      # #123: external-table file name and log dir cap, as #95/#115
 EXTAB_SOCK_DONE = 3  # normal wrap-up
 EXTAB_SOCK_FLUSH = 4  # Flush the current buffer/data
 
@@ -2586,20 +2587,15 @@ class Connection():
             if response == b"e":
 
                 length = i_unpack(self._read(4))[0]
+                if not 1 <= length <= _MAX_EXT_NAME:
+                    self._malformed_dbos("external table log directory length "
+                                         "%d outside 1..%d" % (length, _MAX_EXT_NAME))
                 logDir = str(self._read(length - 1), self._client_encoding)
 
                 self._read(1)
                 #  ignore one byte as it is null character at
                 #  the end of the string
-                char = c_unpack(self._read(1))[0]
-                filenameBuf = bytearray(char)
-                while True:
-                    char = c_unpack(self._read(1))[0]
-                    if char == b'\x00':
-                        break
-                    filenameBuf.extend(char)
-
-                filename = str(filenameBuf, self._client_encoding)
+                filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType):
                     self.log.debug("Error in writing file received from BE")
@@ -2661,6 +2657,20 @@ class Connection():
 
         tupdesc.DateStyle = i_unpack(data, data_idx)[0]
         tupdesc.EuroDates = i_unpack(data, data_idx + 4)[0]
+
+    def _read_ext_cname(self):
+        """#123: read a NUL-terminated external-table file name. A name of
+        _MAX_EXT_NAME bytes or more closes the connection, so a server cannot
+        make the client buffer without bound (as #95 and #115)."""
+        name = bytearray()
+        while True:
+            b = self._read(1)
+            if b == b'\x00':
+                return bytes(name)
+            if len(name) >= _MAX_EXT_NAME - 1:
+                self._malformed_dbos("external table file name of %d bytes "
+                                     "or more" % _MAX_EXT_NAME)
+            name += b
 
     def _malformed_dbos(self, msg):
         """#72: a malformed DBOS descriptor or row leaves the stream in an
@@ -3237,15 +3247,7 @@ class Connection():
         self._read(4)
         clientversion = 1
 
-        char = c_unpack(self._read(1))[0]
-        filenameBuf = bytearray(char)
-        while True:
-            char = c_unpack(self._read(1))[0]
-            if char == b'\x00':
-                break
-            filenameBuf.extend(char)
-
-        filename = str(filenameBuf, self._client_encoding)
+        filename = str(self._read_ext_cname(), self._client_encoding)
 
         hostversion = i_unpack(self._read(4))[0]
 

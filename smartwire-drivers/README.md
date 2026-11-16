@@ -15,7 +15,7 @@ project name is used as the identity of anything shipped.
 
 | Deliverable | Directory | Origin | What it is | Live E2E |
 |---|---|---|---|---|
-| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.19) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.20) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
 | **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.4) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
 | **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.10) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
 | **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.8) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
@@ -141,6 +141,27 @@ broken appliance default can never stop you connecting. When you do want the
 stronger guarantee, [`TLS-CERTIFICATES.md`](TLS-CERTIFICATES.md) covers generating
 a replacement safely, the full rotation procedure, and how to prove verification
 is actually happening rather than being silently ignored.
+
+**External-table files and `local_data_dir`.** The appliance names the client
+file for each external-table load, unload and log transfer. With
+`local_data_dir` (`localDataDir`, `LocalDataDir`) set, a driver refuses any such
+path outside that directory, and it opens the file so that a symbolic link or a
+swapped directory cannot move a write outside it. Writing below a
+**subdirectory** of `local_data_dir` needs a descriptor walk (`openat`). Where a
+platform has none, the driver refuses that write; a file directly in
+`local_data_dir` always works
+([#122](https://github.com/smart-associates/smartwire/issues/122)):
+
+| Driver | Write below a subdirectory of `local_data_dir` |
+|---|---|
+| C, PHP, Julia, Python, Python async | allowed on every platform (`openat` walk) |
+| Rust | allowed on Linux and macOS; refused on the BSDs and Windows |
+| Go | allowed on Linux, and on macOS and the BSDs with Go 1.24 or later; refused on Windows and with an older Go |
+| JDBC | allowed on Linux (SecureDirectoryStream); refused on macOS and Windows |
+| .NET | allowed on Linux; refused on macOS and Windows |
+| Perl, Ruby | allowed where `/proc/self/fd` exists (Linux); refused elsewhere |
+| Elixir | refused on every platform (Erlang has no `openat`) |
+| R | not contained against a swapped directory; accepted limit ([#51](https://github.com/smart-associates/smartwire/issues/51)) |
 
 ## Blog links (share format)
 

@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.12`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.13`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -269,6 +269,11 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #39: with `sslmode=verify-ca`, `sslmode=verify-full` or `sslrootcert` set, a cleartext 'N' reply to the TLS request is fatal.
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
+
+## smart.13 (November 2026) — #122, #123
+
+- **#122:** with `localdatadir`, a write below a subdirectory opens through `os.Root` on macOS and the BSDs (Go 1.24 or later), so a swapped parent directory cannot create a file outside the root. On Windows, with an older Go, and on Linux without `/proc`, such a write is refused; a file directly in `localdatadir` always works.
+- **#123:** a server-sent external-table file name or log directory of 65536 bytes or more is a malformed message; before, the name was buffered without limit.
 
 ## smart.12 (November 2026) — #93, #98
 

@@ -69,15 +69,53 @@ end
 end
 
 with_tree do |c, root, _outside|
+  # Below a subdirectory: written through the /proc walk where it exists;
+  # refused (#122) where it does not, as on macOS.
   checked = c.send(:checked_ext_path, File.join(root, 'sub', 'ok.dat'))
   f = c.send(:open_ext_write, checked)
   f.write("DATA\n")
   f.close
-  check(File.binread(File.join(root, 'sub', 'ok.dat')) == "DATA\n", 'inside root: write failed')
-  f = c.send(:open_ext_file, checked, false, true)
-  check(f.read == "DATA\n", 'inside root: load failed')
+  if File.directory?('/proc/self/fd')
+    check(File.binread(File.join(root, 'sub', 'ok.dat')) == "DATA\n", 'inside root: write failed')
+    f = c.send(:open_ext_file, checked, false, true)
+    check(f.read == "DATA\n", 'inside root: load failed')
+    f.close
+    check(c.instance_variable_get(:@ext_refused).nil?, 'inside root: a refusal was recorded')
+  else
+    check(!File.exist?(File.join(root, 'sub', 'ok.dat')) && c.instance_variable_get(:@ext_refused),
+          'no /proc: a subdirectory write was not refused (#122)')
+  end
+end
+
+with_tree do |c, root, _outside|
+  # Directly in the root: always written.
+  checked = c.send(:checked_ext_path, File.join(root, 'top.dat'))
+  f = c.send(:open_ext_write, checked)
+  f.write("TOP\n")
   f.close
-  check(c.instance_variable_get(:@ext_refused).nil?, 'inside root: a refusal was recorded')
+  f = c.send(:open_ext_file, checked, false, true)
+  check(f.read == "TOP\n", 'root: write then load failed')
+  f.close
+  check(c.instance_variable_get(:@ext_refused).nil?, 'root: a refusal was recorded')
+end
+
+# (#122) With no descriptor walk (no /proc/self/fd, as on macOS), a write
+# below a subdirectory is refused before any open; a write directly in the
+# root still works.
+with_tree do |c, root, outside|
+  c.define_singleton_method(:ext_walk_open) { |_p, _f| nil }
+  checked = c.send(:checked_ext_path, File.join(root, 'sub', 'unload.dat'))
+  swap(root, outside)
+  begin
+    f = c.send(:open_ext_file, checked, true, false)
+    f.close
+    check(false, '#122 no-walk: subdir write not refused')
+  rescue SmartWire::Client::ExtPathRefused => e
+    check(e.message.include?('below a subdirectory'), "#122 no-walk: wrong refusal: #{e.message}")
+  end
+  check(!File.exist?(File.join(outside, 'unload.dat')), '#122 no-walk: a file was created outside local_data_dir')
+  f = c.send(:open_ext_file, File.join(root, 'top.dat'), true, false)
+  f.close
 end
 
 exit 1 if $failures > 0
