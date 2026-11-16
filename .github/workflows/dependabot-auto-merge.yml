@@ -26,9 +26,16 @@ name: Dependabot merge gate
 # "@dependabot rebase" from github-actions[bot], so a comment cannot do this.
 # Set-up per repo (docs/dependabot-merge-gate.md): secrets GATE_APP_CLIENT_ID
 # and GATE_APP_PRIVATE_KEY, variable GATE_BOT_LOGIN (the App's "<slug>[bot]").
+#
+# Other workflows (#130): a line of the path list can name the workflow that
+# tests its file (the CVE sweep tests the airbyte Dockerfile). The gate then
+# also needs a passed run of that workflow on the head commit, and it listens
+# to that workflow too, so whichever run finishes last triggers the merge.
+# Difference from the reference copy in smart-associates-infra: this block,
+# the "CVE sweep" trigger, and the "workflows" check in the step below.
 on:
   workflow_run:
-    workflows: ["ci"]
+    workflows: ["ci", "CVE sweep"]
     types: [completed]
 
 permissions:
@@ -126,6 +133,21 @@ jobs:
             | python3 -c 'import json,sys; print(json.dumps([l or None for l in sys.stdin.read().splitlines()]))' > "$RUNNER_TEMP/authors.json"
           verdict=$(python3 scripts/ci/dependabot_gate.py scope .github/dependabot-gate-paths.txt \
                       "$RUNNER_TEMP/files.json" "$RUNNER_TEMP/authors.json" "${GATE_BOT_LOGIN:-}")
+          if [ "$verdict" = "merge" ]; then
+            # A file that another workflow tests needs that workflow's newest
+            # run on this commit to be a success too (#130). If it has not
+            # finished, its completion runs this job again.
+            need=$(python3 scripts/ci/dependabot_gate.py workflows .github/dependabot-gate-paths.txt "$RUNNER_TEMP/files.json")
+            while IFS= read -r wf; do
+              [ -n "$wf" ] || continue
+              got=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+                      --jq "[.workflow_runs[] | select(.name == \"$wf\")][0] // empty | \"\(.status)/\(.conclusion)\"")
+              echo "$wf: ${got:-not run}"
+              if [ "$got" != "completed/success" ]; then
+                echo "$wf is ${got:-not run} on $SHA - not merging."; exit 0
+              fi
+            done <<< "$need"
+          fi
           if [ "$verdict" = "merge" ]; then
             # Classify Dependabot's own commit message: after an update the
             # head commit is the gate App's "Merge branch 'main'" commit.

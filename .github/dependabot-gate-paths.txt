@@ -2,17 +2,19 @@
 # (smart-associates-infra#148). A path is on this list only when the ci
 # workflow builds from it and runs the offline tests on the result.
 #
-# Format: one entry per line, "glob | CI commands", with the commands
-# separated by ';' (so a command must not contain ';'). Each command is text that must stay in
-# .github/workflows/ci.yml for the entry to be true;
+# Format: one entry per line, "glob | CI commands" or
+# "glob | CI commands | workflow name", with the commands separated by ';'
+# (so a command must not contain ';'). Each command is text that must stay in
+# the workflow for the entry to be true. The workflow defaults to ci
+# (.github/workflows/ci.yml). For any other workflow, the gate also waits for
+# a passed run of that workflow on the PR's head commit (#130);
 # scripts/ci/tests/test_dependabot_gate.py fails when one goes. '#' starts a
 # comment. Read by scripts/ci/dependabot_gate.py.
 #
 # Not on the list, so a person merges them:
 #   the Python driver manifests (setup.py, setup.cfg, pyproject.toml): CI
 #     installs no dependency from them, and the shipped wheels do not change;
-#   smartwire-php (composer): CI does not use it; smartwire-airbyte (docker):
-#     the CVE sweep builds and tests it, but this gate reads the ci workflow only;
+#   smartwire-php (composer): CI does not use it;
 #   the .NET E2E test projects: they need lab hardware and do not run in CI;
 #   .github/workflows/*: GITHUB_TOKEN cannot merge a workflow change.
 #
@@ -36,3 +38,8 @@ smartwire-drivers/smartwire-jdbc/pom.xml | mvn -B -q verify; ./run-tests.sh
 # ErrorFrameTest builds the driver project through its ProjectReference.
 smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj | dotnet run --project tests/ErrorFrameTest
 smartwire-drivers/smartwire-dotnet/tests/ErrorFrameTest/ErrorFrameTest.csproj | dotnet run --project tests/ErrorFrameTest
+
+# The CVE sweep builds the image from the pinned base, scans it, and runs the
+# smoke test with no network (#130). The smoke test covers spec and the
+# imports only, not a live read. A digest-only bump still goes to a person.
+smartwire-drivers/smartwire-airbyte/Dockerfile | docker build --pull; sweep/smartwire-airbyte:ci spec > spec.json; import smartwire_async, smartwire_airbyte | CVE sweep

@@ -7,11 +7,16 @@ the same. This copy adds ``scope``: every file the PR changes must be on the
 repo's list of files that CI tests (.github/dependabot-gate-paths.txt), and
 every commit on the PR must come from Dependabot.
 
-Usage (both print "merge" or "manual: <reason>" and exit 0; the workflow
-branches on the printed word):
+Usage (decide and scope print "merge" or "manual: <reason>" and exit 0; the
+workflow branches on the printed word):
 
     dependabot_gate.py decide BRANCH < commit-message
     dependabot_gate.py scope POLICY FILES_JSON AUTHORS_JSON [GATE_LOGIN]
+    dependabot_gate.py workflows POLICY FILES_JSON
+
+``workflows`` prints, one per line, the workflows other than ci that must
+also pass on the head commit for these files (#130). It prints nothing when
+ci alone tests them.
 
 FILES_JSON is the list of changed paths. AUTHORS_JSON is the list of commit
 author logins on the PR (null for a commit with no GitHub account).
@@ -114,25 +119,53 @@ def decide(message, branch=""):
     return "merge"
 
 
-def load_policy(text):
-    """[(glob, command)] from the policy file.
+CI_WORKFLOW = "ci"
 
-    One entry per line: "glob | CI command that tests it". '#' starts a
-    comment. fnmatch '*' also matches '/'. The command is the text that must
-    stay in the CI workflow for the glob to be true (the tests check it).
+
+def load_policy3(text):
+    """[(glob, command, workflow)] from the policy file.
+
+    One entry per line: "glob | commands" or "glob | commands | workflow".
+    '#' starts a comment. fnmatch '*' also matches '/'. The commands are
+    text that must stay in the workflow for the glob to be true (the tests
+    check it). The workflow is the `name:` of the workflow that tests the
+    glob; it defaults to ci. For any other workflow, the gate merges only
+    when that workflow also passed on the PR's head commit (#130).
     """
     out = []
     for line in text.splitlines():
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
-        glob, sep, command = (x.strip() for x in line.partition("|"))
-        out.append((glob, command if sep else ""))
+        parts = [x.strip() for x in line.split("|")]
+        glob = parts[0]
+        command = parts[1] if len(parts) > 1 else ""
+        workflow = parts[2] if len(parts) > 2 and parts[2] else CI_WORKFLOW
+        out.append((glob, command, workflow))
     return out
+
+
+def load_policy(text):
+    """[(glob, command)] from the policy file (see load_policy3)."""
+    return [(g, c) for g, c, _ in load_policy3(text)]
 
 
 def load_patterns(text):
     return [glob for glob, _ in load_policy(text)]
+
+
+def extra_workflows(policy, files):
+    """The workflows other than ci that must also pass for these files.
+
+    Each file counts against every entry whose glob matches it, so a file
+    that two entries cover needs both workflows. Sorted, no duplicates.
+    """
+    need = set()
+    for path in files:
+        for glob, _, workflow in policy:
+            if workflow != CI_WORKFLOW and fnmatch.fnmatchcase(path, glob):
+                need.add(workflow)
+    return sorted(need)
 
 
 def scope(patterns, files, authors, gate_login=None):
@@ -165,7 +198,14 @@ def main(argv):
         with open(argv[4]) as f:
             authors = json.load(f)
         return scope(patterns, files, authors, argv[5] if len(argv) == 6 else None)
-    return "manual: usage: dependabot_gate.py decide BRANCH | scope POLICY FILES_JSON AUTHORS_JSON [GATE_LOGIN]"
+    if len(argv) == 4 and argv[1] == "workflows":
+        with open(argv[2]) as f:
+            policy = load_policy3(f.read())
+        with open(argv[3]) as f:
+            files = json.load(f)
+        return "\n".join(extra_workflows(policy, files))
+    return ("manual: usage: dependabot_gate.py decide BRANCH | scope POLICY FILES_JSON AUTHORS_JSON [GATE_LOGIN]"
+            " | workflows POLICY FILES_JSON")
 
 
 if __name__ == "__main__":
