@@ -22,6 +22,7 @@ CI_NAME = "ci"
 CI_FILE = ROOT / ".github/workflows/ci.yml"
 COVERED = "smartwire-drivers/smartwire-jdbc/pom.xml"        # a path on the list
 UNCOVERED = "smartwire-drivers/smartwire-php/composer.json"    # a path CI does not test
+DOCKERFILE = "smartwire-drivers/smartwire-airbyte/Dockerfile"  # tested by the CVE sweep (#130)
 
 _spec = importlib.util.spec_from_file_location("dependabot_gate", ROOT / "scripts/ci/dependabot_gate.py")
 gate = importlib.util.module_from_spec(_spec)
@@ -90,12 +91,65 @@ def test_policy_file_lists_paths_that_exist():
 def test_each_listed_path_keeps_its_ci_command():
     """An entry is true only while CI runs the command that tests the path.
     If someone removes or renames that command, this test fails."""
-    ci = CI_FILE.read_text()
-    for glob, commands in gate.load_policy(POLICY.read_text()):
+    files = _workflow_files()
+    for glob, commands, workflow in gate.load_policy3(POLICY.read_text()):
+        assert workflow in files, "%s: no workflow is named %r" % (glob, workflow)
+        text = files[workflow].read_text()
         cmds = [c.strip() for c in commands.split(";") if c.strip()]
         assert cmds, "%s names no CI command" % glob
         for c in cmds:
-            assert c in ci, "%s: %s is no longer in %s" % (glob, c, CI_FILE.name)
+            assert c in text, "%s: %s is no longer in %s" % (glob, c, files[workflow].name)
+
+
+def _workflow_files():
+    """{workflow name: file} for every workflow in the repo."""
+    out = {}
+    for f in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        out[yaml.safe_load(f.read_text())["name"]] = f
+    return out
+
+
+def _policy_workflows():
+    return sorted({w for _, _, w in gate.load_policy3(POLICY.read_text())})
+
+
+def test_another_workflow_that_tests_a_path_runs_on_pull_requests_for_it():
+    """#130: a workflow named on the list must run on the Dependabot PR, or
+    the gate waits for a run that never comes."""
+    files = _workflow_files()
+    for glob, _, workflow in gate.load_policy3(POLICY.read_text()):
+        if workflow == CI_NAME:
+            continue
+        doc = yaml.safe_load(files[workflow].read_text())
+        pr = (doc.get("on") or doc.get(True))["pull_request"]
+        paths = (pr or {}).get("paths")
+        assert paths is None or any(gate.fnmatch.fnmatchcase(glob, p.replace("**", "*")) for p in paths), \
+            "%s does not run on a pull request that changes %s" % (workflow, glob)
+
+
+def test_the_dockerfile_needs_the_cve_sweep():
+    pol = gate.load_policy3(POLICY.read_text())
+    assert gate.extra_workflows(pol, [DOCKERFILE]) == ["CVE sweep"]
+    assert gate.extra_workflows(pol, [COVERED]) == []
+    assert gate.extra_workflows(pol, [COVERED, DOCKERFILE, DOCKERFILE]) == ["CVE sweep"]
+    assert gate.scope(_patterns(), [DOCKERFILE], ["dependabot[bot]"]) == "merge"
+
+
+def test_load_policy3_defaults_the_workflow_to_ci():
+    assert gate.load_policy3("a | x\nb | y | W\nc | z |\n") == [("a", "x", "ci"), ("b", "y", "W"), ("c", "z", "ci")]
+    assert gate.load_policy("b | y | W") == [("b", "y")]
+
+
+def test_cli_workflows(tmp_path):
+    f = tmp_path / "files.json"
+    f.write_text(json.dumps([DOCKERFILE]))
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/ci/dependabot_gate.py"), "workflows", str(POLICY), str(f)],
+                       capture_output=True, text=True, check=True)
+    assert r.stdout == "CVE sweep\n"
+    f.write_text(json.dumps([COVERED]))
+    r = subprocess.run([sys.executable, str(ROOT / "scripts/ci/dependabot_gate.py"), "workflows", str(POLICY), str(f)],
+                       capture_output=True, text=True, check=True)
+    assert r.stdout == "\n"
 
 
 def test_the_gate_listens_to_the_ci_workflow_by_its_real_name():
@@ -152,7 +206,8 @@ def _doc():
 def test_workflow_keeps_its_guards():
     doc = _doc()
     on = doc.get("on") or doc.get(True)
-    assert on["workflow_run"]["workflows"] == [CI_NAME]
+    assert sorted(on["workflow_run"]["workflows"]) == _policy_workflows(), \
+        "the gate must listen to ci and to every workflow the path list names (#130)"
     cond = doc["jobs"]["gate"]["if"]
     for needle in ("workflow_run.event == 'pull_request'", "workflow_run.conclusion == 'success'",
                    "actor.login == 'dependabot[bot]'", "head_repository.full_name == github.repository",
@@ -296,6 +351,32 @@ def test_gate_refuses_and_never_merges(tmp_path, state, reason):
     assert reason in out, out
     assert not _merged(calls), "the gate merged although %s" % reason
     assert not [c for c in calls if c[:2] == ["workflow", "run"]]
+
+
+SWEEP = "CVE sweep"
+
+
+def test_gate_merges_the_dockerfile_when_ci_and_the_sweep_passed(tmp_path):
+    out, calls = _run_gate(tmp_path, file_pages=[[DOCKERFILE]], runs=[_ci_run(), _ci_run(name=SWEEP)])
+    assert len(_merged(calls)) == 1, out
+
+
+@pytest.mark.parametrize("runs", [
+    [_ci_run()],                                                   # the sweep did not run
+    [_ci_run(), _ci_run("failure", name=SWEEP)],
+    [_ci_run(), _ci_run(None, name=SWEEP, status="in_progress")],
+    [_ci_run(), _ci_run("failure", name=SWEEP), _ci_run(name=SWEEP)],   # newest counts
+    [_ci_run(), _ci_run(name=SWEEP, event="push")],                # not a run on this PR
+])
+def test_gate_holds_the_dockerfile_until_the_sweep_passed(tmp_path, runs):
+    out, calls = _run_gate(tmp_path, file_pages=[[DOCKERFILE]], runs=runs)
+    assert "CVE sweep is" in out and "not merging" in out, out
+    assert not _merged(calls) and not [c for c in calls if c[:2] == ["pr", "comment"]], out
+
+
+def test_a_ci_only_file_does_not_wait_for_the_sweep(tmp_path):
+    out, calls = _run_gate(tmp_path, runs=[_ci_run(), _ci_run("failure", name=SWEEP)])
+    assert len(_merged(calls)) == 1, out
 
 
 GATE_LOGIN = "sa-dependabot-gate[bot]"

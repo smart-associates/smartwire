@@ -1,0 +1,40 @@
+Installers, build 92 (SMARTWIRE_BUILD_NUMBER=92), 2026-11-16, version 0.2.7,
+from branch fix-129-130. Hosts are not named here.
+
+Why: #129 (the Maven plugin updates of Dependabot PR #127: jar 3.5.1,
+compiler 3.16.0, resources 3.5.0). Payload change: the JDBC jar. Its class
+and resource entries are byte-identical to build 91; only the embedded
+pom.xml and MANIFEST.MF change (Created-By 3.5.1, new Java-Version: 11).
+All 18 rebuilt to keep one build number.
+
+Maven: the three plugin versions were fetched once into the offline cache of
+the Linux build host (mvn -U verify). Then a clean offline build of the jar;
+packaging/check_jdbc_jar.py matches the rebuild. mvn verify and
+run-tests.sh pass (13 passed, 0 failed, 11 skipped).
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet rust. All 10 exit 0. verify_artifact.py: 10 of 10 OK.
+The build changed no tracked file.
+
+Windows (msi): the 3 .wxs and 8 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as a zip over WinRM
+stdin; zip SHA-256 matched on arrival. WiX 5 with the Util and UI extensions
+and -arch x64; all 3 exit 0. Downloaded .msi SHA-256 equal the Windows ones.
+verify_artifact.py: jdbc, dotnet, rust OK.
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar and assembly
+SHA-256 checked on arrival; a git index built from the Linux file list.
+  libnz, php, rust: python3 build.py --driver <d> --format pkg
+  jdbc, dotnet:     python3 build.py --driver <d> --format pkg --skip-build
+  All 5 exit 0. verify_artifact.py on the Mac: 5 of 5 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py).
+
+publish.py --prune: 18 published; sha256sum -c: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests: 240 passed. Merge-gate tests (#130): 61 passed.
+
+Not done: an install and uninstall test of every package on each platform.
