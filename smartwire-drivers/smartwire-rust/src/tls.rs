@@ -102,6 +102,9 @@ unsafe fn session_info(ssl: *mut SSL) -> TlsInfo {
     TlsInfo { protocol: c_text(SSL_get_version(ssl)), cipher, forward_secret: kx_forward_secret(kx) }
 }
 
+const SSL_ERROR_WANT_READ: c_int = 2;
+const SSL_ERROR_WANT_WRITE: c_int = 3;
+const SSL_ERROR_ZERO_RETURN: c_int = 6;
 const SSL_VERIFY_NONE: c_int = 0;
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55; // SSL_set_tlsext_host_name macro
@@ -366,10 +369,16 @@ pub(crate) fn cipher_list(effective: &SslVerify) -> &'static str {
 impl Read for SslStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = unsafe { SSL_read(self.ssl, buf.as_mut_ptr() as *mut c_void, buf.len() as c_int) };
-        if n < 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "SSL_read failed"));
+        if n > 0 { return Ok(n as usize); }
+        match unsafe { SSL_get_error(self.ssl, n) } {
+            // (#188) The socket receive timeout ran out with no record:
+            // OpenSSL keeps its state, and the caller may retry the read.
+            SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE =>
+                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "SSL_read: timeout")),
+            SSL_ERROR_ZERO_RETURN => Ok(0),
+            _ if n == 0 => Ok(0),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::Other, "SSL_read failed")),
         }
-        Ok(n as usize)
     }
 }
 impl Write for SslStream {
