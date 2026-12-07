@@ -63,8 +63,14 @@ class FakeCursor:
 
     def execute(self, sql, args=None):
         c = self.c
-        if c.failed and not sql.strip().lower().startswith("rollback"):
-            raise core.TransactionAbortedError(core._ABORTED_TEXT)
+        if c.failed:
+            # The #146/#154 driver: COMMIT as SQL text acts as commit(),
+            # which rolls back and raises; only ROLLBACK passes.
+            keyword = core._first_keyword(sql)
+            if keyword == "COMMIT":
+                c.commit()
+            if keyword != "ROLLBACK":
+                raise core.TransactionAbortedError(core._ABORTED_TEXT)
         if not c.in_transaction and not c.autocommit:
             c._send("begin", auto=True)
         self._rows, self.description = c._send(sql), None
@@ -360,6 +366,25 @@ def test_pool_return_after_failed_transaction():
         assert c.exec_driver_sql("SELECT 42").scalar() == 42
     assert srv.committed == [], srv.committed
     print("ok   pool return after a failed transaction: rolled back, kept")
+
+
+def test_sql_commit_of_failed_transaction_rolls_back():
+    srv = FakeServer()
+    eng = _engine(srv)
+    with eng.connect() as c:
+        c.exec_driver_sql("INSERT INTO t VALUES (1)")
+        try:
+            c.exec_driver_sql("SELECT 1/0")
+        except sa_exc.ProgrammingError:
+            pass
+        try:
+            c.exec_driver_sql("COMMIT")
+        except sa_exc.DBAPIError as e:
+            assert isinstance(e.orig, core.TransactionRolledBackError), e.orig
+        else:
+            raise AssertionError("SQL COMMIT of a failed transaction passed")
+    assert srv.committed == [], srv.committed
+    print("ok   SQL-text COMMIT of a failed transaction rolls back, raises")
 
 
 def test_legacy_14_autocommit_and_begin():
