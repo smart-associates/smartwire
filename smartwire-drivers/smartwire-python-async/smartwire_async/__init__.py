@@ -74,7 +74,8 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
 _MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
-_MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
+_MAX_EXT_BLOCK = 16 << 20
+_MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 _T_DOUBLE, _T_INT, _T_FLOAT, _T_DATE, _T_NUMERIC = 2, 3, 4, 6, 7
@@ -112,11 +113,14 @@ class Result:
     lists of str (None = SQL NULL) rendered exactly as the appliance's text
     format. `update_count` is the affected-row count for DML (-1 if the
     command tag carried none). `command_tag` is the server's tag for the
-    statement, for example "INSERT 0 5" or "CREATE TABLE"."""
+    statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
+    the server notices of the statement (EXPLAIN plans, SHOW answers,
+    warnings), without the "NOTICE:" prefix, at most 100."""
     columns: List[Tuple[str, int]] = field(default_factory=list)
     rows: List[List[Optional[str]]] = field(default_factory=list)
     update_count: int = -1
     command_tag: str = ""
+    notices: List[str] = field(default_factory=list)
 
 
 class _Dbos:
@@ -261,6 +265,22 @@ class _Dbos:
         return self._varying(rec, p).decode("utf-8", "replace")
 
 
+def _notice_text(body: bytes) -> str:
+    """#156: a NoticeResponse body as text: no NUL, no "NOTICE:" prefix
+    (as smartwire-python)."""
+    text = body.split(b"\0")[0].decode("utf-8", "replace")
+    if text.startswith("NOTICE:"):
+        text = text[len("NOTICE:"):]
+    return text.strip()
+
+
+def _add_notices(keep: List[str], new: List[str]) -> None:
+    """Append, then drop the oldest so at most _MAX_NOTICES remain."""
+    keep.extend(new)
+    if len(keep) > _MAX_NOTICES:
+        del keep[:len(keep) - _MAX_NOTICES]
+
+
 def _trim_float(s: str) -> str:
     return s[:-2] if s.endswith(".0") else s
 
@@ -322,6 +342,9 @@ class Connection:
         # server ends the session, so _closed fails every later call at once.
         self._ext_load_error: Optional[str] = None
         self._closed = False
+        # #156: the notices of the last query()/query_all() call, at most 100
+        # (the oldest dropped), as cursor.notices in smartwire-python.
+        self.notices: List[str] = []
 
     # ---- transport (message envelope is BIG-endian) ------------------------
 
@@ -553,6 +576,7 @@ class Connection:
         # current Result and starts the next, so result sets never merge.
         results: List[Result] = []
         res = Result()
+        self.notices = []
         self._dbos = None            # descriptor is per-statement
         unload = None
         try:
@@ -571,6 +595,11 @@ class Connection:
                         raise SmartWireError(refused)
                     if res.columns or res.rows:    # rows with no 'C': keep them
                         results.append(res)
+                    elif res.notices:              # notices after the last 'C'
+                        if results:
+                            _add_notices(results[-1].notices, res.notices)
+                        else:                      # no statement result at all
+                            results.append(res)
                     return results
                 if ch == "I":
                     # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
@@ -628,7 +657,13 @@ class Connection:
                     emsg = (await self._read_body()).split(b"\0")[0]
                     await self._drain_to_ready()
                     raise SmartWireError(emsg.decode("utf-8", "replace").strip(), results=results)
-                elif ch in "NPL":      # notice / portal / log
+                elif ch == "N":
+                    # #156: NoticeResponse. EXPLAIN and SHOW give their answer
+                    # only as a notice; it must reach the caller.
+                    text = _notice_text(await self._read_body())
+                    _add_notices(res.notices, [text])
+                    _add_notices(self.notices, [text])
+                elif ch in "PL":       # portal / log
                     await self._read_body()
                 # ---- external-table data channel (REMOTESOURCE 'odbc') -----
                 elif ch == "u":
