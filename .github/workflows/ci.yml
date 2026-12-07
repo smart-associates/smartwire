@@ -328,6 +328,7 @@ jobs:
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
+      - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
@@ -335,6 +336,7 @@ jobs:
       - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: perl smartwire-perl/test/security_59_63_test.pl
       - run: perl smartwire-perl/test/exttab_parent_swap_98_test.pl
+      - run: perl smartwire-perl/test/cancel_drain_188_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -359,6 +361,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/cancel_drain_188_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tls_ctx_free_196_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
@@ -382,6 +388,8 @@ jobs:
       - run: elixir test/tls13_offer_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/tls12_rsa_server_134_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/cancel_drain_188_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir

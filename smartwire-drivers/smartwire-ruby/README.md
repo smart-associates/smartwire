@@ -37,6 +37,20 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 | Forward-secrecy check (`require_forward_secrecy:`, #134) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
+Cancel and timeout (#188): `c.cancel` (safe from another thread) asks the
+server to stop the running statement, which then fails with
+`Query was cancelled.`. A `Timeout.timeout`, `Interrupt` or `Thread#raise`
+during a statement does not close the socket, because NPS 7.2 restarts when
+a client closes mid-query. The driver sends the NPS cancel request on a new
+connection (in plaintext, as NPS requires; it carries only the session key),
+reads the answer to its end within 10 s, rolls back a transaction that a
+cancelled `BEGIN` or `COMMIT` left open, and then raises the original
+exception. Only if that fails does it close the connection. If the
+statement has not ended after 5 s, the driver sends the cancel request once
+more, because a first cancel can be lost. The cancel request goes to the
+connected peer address, not to a new DNS lookup. `c.close` while a statement
+runs in another thread cancels and drains that statement first.
+
 Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
 (`AES256-SHA256`). A recorded session of that kind can be decrypted later with
 the server's RSA key. The driver writes one warning per such connection to
