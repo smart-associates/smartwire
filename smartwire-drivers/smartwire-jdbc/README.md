@@ -57,11 +57,44 @@ the SQL. It changes only that option value; text in string literals, quoted
 identifiers and comments stays as written. Set `remoteSourceRewrite=false`
 to send the SQL unchanged. The appliance shows the session as ODBC.
 
+## Stored procedures
+
+`prepareCall` runs NZPLSQL procedures. The driver sends the JDBC call escape
+as NPS `CALL`:
+
+```java
+try (CallableStatement cs = conn.prepareCall("{? = call MYDB.ADMIN.ADD_DAYS(?, ?)}")) {
+    cs.registerOutParameter(1, Types.DATE);
+    cs.setDate(2, Date.valueOf("2026-12-07"));
+    cs.setInt(3, 30);
+    cs.execute();
+    Date due = cs.getDate(1);
+}
+```
+
+- In `{? = call ...}`, parameter 1 is the procedure's RETURN value and the
+  first argument is parameter 2. In `{call ...}`, the first argument is
+  parameter 1.
+- The server returns the RETURN value as a one-row result set, and
+  `getResultSet()` gives it. A `RETURNS REFTABLE(...)` procedure returns its
+  table rows there.
+- NPS procedures have no OUT or INOUT arguments. `registerOutParameter` on
+  any index other than the return value throws
+  `SQLFeatureNotSupportedException`. Named parameters throw too, because NPS
+  arguments are positional.
+- Arguments bind with the same literal rules as `PreparedStatement`.
+- SQL that is not a call escape, for example `EXEC p(?)`, goes to the server
+  as written.
+- `getProcedures` and `getProcedureColumns` read `_v_procedure` of the
+  database you name, or of every database for a null catalog. The arguments
+  have no names in NPS, so they are listed as `$1`, `$2`, ... (the NZPLSQL
+  names), after the `RETURN_VALUE` row.
+
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
 silent wrong answer. The current edges are scrollable cursors, updatable
-result sets, batch execution and stored-procedure calls.
+result sets and batch execution.
 
 ## One-click DBeaver setup
 

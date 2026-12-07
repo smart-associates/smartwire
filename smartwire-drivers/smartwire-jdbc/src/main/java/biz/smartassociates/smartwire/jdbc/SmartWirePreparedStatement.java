@@ -32,7 +32,7 @@ import java.sql.*;
  * untouched; an unterminated literal, identifier or block comment fails the
  * prepare with an {@link SQLException} (GH #80, see {@link #scanPlaceholders}).
  */
-final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
+class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private final String sql;
     private Object[] params;
@@ -103,7 +103,8 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     // ---- parameter setters -------------------------------------------------
 
-    private void set(int idx, Object v) throws SQLException {
+    /** Bind one value. {@link SmartWireCallableStatement} overrides it to shift past the return value (#137). */
+    void set(int idx, Object v) throws SQLException {
         if (idx < 1 || idx > params.length)
             throw new SQLException("Parameter index out of range: " + idx + " (have " + params.length + ")");
         params[idx - 1] = v;
@@ -190,11 +191,20 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public int executeUpdate() throws SQLException { return super.executeUpdate(render()); }
     @Override public boolean execute() throws SQLException { return super.execute(render()); }
 
+    /** Number of '?' placeholders in the SQL that is sent. */
+    final int placeholderCount() { return params.length; }
+
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
-        // Parameter type reflection is not implemented; expose the count so
-        // tools that only ask "how many params?" still work.
-        final int count = params.length;
+        return parameterMetaData(params.length, 0);
+    }
+
+    /**
+     * Parameter type reflection is not implemented; expose the count so
+     * tools that only ask "how many params?" still work. {@code outIndex}
+     * is the one OUT parameter (the #137 return value), or 0 for none.
+     */
+    static ParameterMetaData parameterMetaData(final int count, final int outIndex) {
         return new ParameterMetaData() {
             @Override public int getParameterCount() { return count; }
             @Override public int isNullable(int p) { return ParameterMetaData.parameterNullableUnknown; }
@@ -204,7 +214,7 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             @Override public int getParameterType(int p) { return Types.OTHER; }
             @Override public String getParameterTypeName(int p) { return "OTHER"; }
             @Override public String getParameterClassName(int p) { return "java.lang.Object"; }
-            @Override public int getParameterMode(int p) { return ParameterMetaData.parameterModeIn; }
+            @Override public int getParameterMode(int p) { return p == outIndex ? ParameterMetaData.parameterModeOut : ParameterMetaData.parameterModeIn; }
             @Override public <T> T unwrap(Class<T> iface) throws SQLException {
                 if (iface.isInstance(this)) return iface.cast(this);
                 throw new SQLException("Not a wrapper for " + iface);
