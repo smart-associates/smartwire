@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.9: `wheels/smartwire_pyida-1.2+smart.9-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 1.2+smart.10: `wheels/smartwire_pyida-1.2+smart.10-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
 | Python | 3.9 or later |
 
 ## Install
@@ -28,13 +28,13 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 
 ```bash
 pip install wheels/smartwire_python-1.17.6+smart.20-py3-none-any.whl \
-            wheels/smartwire_pyida-1.2+smart.9-py3-none-any.whl
+            wheels/smartwire_pyida-1.2+smart.10-py3-none-any.whl
 ```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.9-py3-none-any.whl[odbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.10-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.9-py3-none-any.whl[jdbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.10-py3-none-any.whl[jdbc]'` adds
 JayDeBeApi and JPype for a JDBC connection. Two jars work:
 
 ```python
@@ -88,6 +88,7 @@ Executable functions (see below), and the upstream documentation prose in
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 1.2+smart.10: `ida_query`, `ida_scalar_query` and `_prepare_and_execute` refuse empty, blank and comment-only SQL with `ValueError: no SQL statement` and send nothing, on every connection type; in manual-commit mode (`autocommit=False`) a failed statement no longer calls `reconnect()`, so the session and its open transaction stay; `rollback()` sends no `select 1` probe first, so it works in an aborted transaction (#159) | Empty SQL raised `TypeError: 'NoneType' object is not subscriptable`, and comment-only SQL returned None. After a failed statement, upstream reconnected when its `select 1` probe failed (with smartwire-python after #146, always in an aborted transaction): a new session then hid the lost transaction, and a later `commit()` read as a success. With a driver that raises in an aborted transaction (smartwire-python after #146), the probe in `rollback()` fails there, so neither `rollback()` nor `close()` could end the transaction |
 | 1.2+smart.9: the JDBC path connects: JPype 1.0 or later is accepted (the extra `jdbc` pins `Jpype1==1.8.1`, Dependabot #136); `jdbc:smartwire:` URLs use the smartwire JDBC jar; `uid` and `pwd` go to the driver as connection properties; every known driver jar on `CLASSPATH` or in the package folder goes on the JVM class path, so both jars work in one process; the JVM starts with `convertStrings=True`, so text values are Python `str`; on a JDBC connection in auto-commit mode, `commit()`, `rollback()`, `close()` and the commit after each write skip the driver call (IBM `nzjdbc3.jar` raises on it); start-up reads `identifier_case` with a `CAST` to `VARCHAR` (IBM `nzjdbc3.jar` cannot read that `CHAR` value from NPS 7.2); the "jar not found" help prints only when the driver class is missing (#139) | Upstream refused every JPype except 0.6.3, so with the pinned 1.7.1 every JDBC connection failed before it connected. Upstream also appended `;user=...;password=...` to the URL, so a `;` in a password added URL options. Upstream started the JVM with only the first matching jar, so a second JDBC URL type failed with "class not found". With JPype 1.x every text value was a `java.lang.String`, and `as_idadataframe` failed in numpy (found live) |
 | 1.2+smart.8: `tapply` and `tapply_class` quote every column name in the AE call (#94) | Before, a column name could change the SQL that the AE call runs |
 | 1.2+smart.7: a dict DSN passes every `smartwire.connect` option (`ssl`, `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `kerberos` and the rest) to the driver and refuses an unknown key (#89) | Before, pyida dropped these options, so a caller who asked for TLS verification or file containment got neither |

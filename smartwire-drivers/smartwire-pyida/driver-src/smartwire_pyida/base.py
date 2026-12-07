@@ -1789,7 +1789,12 @@ class IdaDataBase(object):
         All changes that are made in the database after the last commit, 
         including those in the child IdaDataFrames, are discarded.
         """
-        self._check_connection()  # Important
+        # Smart Associates (#159): no _check_connection() probe here. The
+        # probe sends "select 1". A driver that raises in an aborted
+        # transaction (smartwire-python after #146) makes the probe fail
+        # there, so the rollback that ends that transaction (and close())
+        # could not run. The driver's rollback() raises by itself on a broken
+        # connection.
         if not self._jdbc_autocommit_on():
             self._con.rollback()
         if os.getenv('VERBOSE') == 'True':

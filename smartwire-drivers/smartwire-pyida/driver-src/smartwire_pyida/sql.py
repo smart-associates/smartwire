@@ -11,11 +11,82 @@
 
 """ Utility functions """
 import decimal
+import logging
 import numpy as np
 import os
 
 import pandas as pd
 from pandas.io.sql import read_sql
+
+_log = logging.getLogger(__name__)
+
+
+def _has_sql_statement(query):
+    """
+    Smart Associates (#159): True if the text has more than white space,
+    ';' and comments ('-- ...' to the end of the line, '/* ... */', nested
+    as on NPS). The scan stops at the first other character, so a '--' in a
+    string literal after it does not matter.
+    """
+    i, n = 0, len(query)
+    while i < n:
+        c = query[i]
+        if c.isspace() or c == ';':
+            i += 1
+        elif query.startswith('--', i):
+            end = query.find('\n', i)
+            i = n if end < 0 else end + 1
+        elif query.startswith('/*', i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if query.startswith('/*', i):
+                    depth, i = depth + 1, i + 2
+                elif query.startswith('*/', i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            return True
+    return False
+
+
+def _check_sql_statement(query):
+    """
+    Smart Associates (#159): refuse SQL with no statement before it reaches
+    the server. NPS answers such text with no result description: upstream
+    then raised "TypeError: 'NoneType' object is not subscriptable" (empty
+    text) or returned None (comment-only text), and neither told the caller
+    that the SQL was empty.
+    """
+    if not isinstance(query, str):
+        raise TypeError("The SQL query must be a str, not %s." % type(query).__name__)
+    if not _has_sql_statement(query):
+        raise ValueError("no SQL statement: the query is empty, blank or "
+                         "contains only comments: %r" % query[:80])
+
+
+def _reconnect_after_error(idadb):
+    """
+    Reopen the session of a Netezza system after a failed statement, as
+    upstream did, but only in autocommit mode.
+
+    Smart Associates (#159): in manual-commit mode (autocommit=False) the
+    failed statement can leave an open transaction. A new session would
+    lose that transaction in silence, and a later commit() would read as a
+    success with nothing in it. So the session stays: the caller gets the
+    original error and must call rollback() (or reconnect() for a broken
+    connection).
+    """
+    if not idadb._is_netezza_system():
+        return
+    if not getattr(idadb, '_autocommit_setting', True):
+        _log.warning("smartwire_pyida: a statement failed in manual-commit "
+                     "mode; the session is kept, so that the open transaction "
+                     "is not lost in silence. Call rollback() before the next "
+                     "statement, or reconnect() if the connection is broken.")
+        return
+    idadb.reconnect()
+
 
 def _prepare_query(query_string, silent = False):
     """
@@ -41,6 +112,7 @@ def _prepare_and_execute(idaobject, query, autocommit = True, silent = False):
     """
     See IdaDataBase._prepare_and_execute
     """
+    _check_sql_statement(query)
     # Open a cursor
     cursor = idaobject._con.cursor()
 
@@ -51,8 +123,7 @@ def _prepare_and_execute(idaobject, query, autocommit = True, silent = False):
         if autocommit is True:
             idaobject._autocommit()
     except:
-        if idaobject._is_netezza_system():
-            idaobject.reconnect()
+        _reconnect_after_error(idaobject)
         raise
     else:
         return True
@@ -69,6 +140,7 @@ def ida_query(idadb, query, silent=False, first_row_only=False, autocommit = Fal
     _ida_query_ODBC(), or 
     _ida_query_JDBC()
     """
+    _check_sql_statement(query)
     if idadb._con_type == 'odbc':
         return _ida_query_ODBC_new(idadb, query, silent, first_row_only, autocommit)
     elif idadb._con_type == 'nzpy':
@@ -314,8 +386,7 @@ def _ida_query_JDBC(idadb, query, silent, first_row_only, autocommit):
             return result                       
             
     except:
-        if idadb._is_netezza_system():
-            idadb.reconnect()
+        _reconnect_after_error(idadb)
         raise
     finally:
         cursor.close()
@@ -324,6 +395,7 @@ def ida_scalar_query(idadb, query, silent = False, autocommit = False):
     """
     See IdaDataBase.ida_scalar_query
     """
+    _check_sql_statement(query)
     # Open a cursor
     cursor = idadb._con.cursor()
 
@@ -338,8 +410,7 @@ def ida_scalar_query(idadb, query, silent = False, autocommit = False):
         if result is None:
             result = np.nan
     except:
-        if idadb._is_netezza_system():
-            idadb.reconnect()
+        _reconnect_after_error(idadb)
         raise
     finally:
         cursor.close()
