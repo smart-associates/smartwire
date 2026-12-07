@@ -162,9 +162,54 @@ func TestRequireForwardSecrecyValue134(t *testing.T) {
 	if fc.written.Len() != 0 {
 		t.Fatalf("%d bytes sent before the option was checked", fc.written.Len())
 	}
-	// TLS off (the server answers 'N'): the option has no effect.
-	cn = &conn{c: newFeedConn([]byte("N")), opts: values{"require_forward_secrecy": "true"}}
-	if ok, err := cn.Conn_secure_session(); !ok || err != nil {
-		t.Fatalf("TLS off with require_forward_secrecy=true: ok=%v err=%v", ok, err)
+}
+
+// Amendment (review of PR #192): the option demands TLS. A server that
+// declines TLS ('N') must not lead to a cleartext login; without the option
+// the behaviour is unchanged.
+func TestRequireForwardSecrecyRefusesCleartext134(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, level := range []string{"", "0", "2"} {
+		fc := newFeedConn([]byte("N"))
+		cn := &conn{c: fc, opts: values{"require_forward_secrecy": "true", "securityLevel": level}}
+		ok, err := cn.Conn_secure_session()
+		if ok || err == nil || !strings.Contains(err.Error(), "require_forward_secrecy needs a TLS session") {
+			t.Fatalf("level %q, server declines TLS: ok=%v err=%v", level, ok, err)
+		}
+		// Only the 10-byte SSL_NEGOTIATE message left the client: no login byte.
+		if fc.written.Len() != 10 {
+			t.Fatalf("level %q: the client sent %d bytes, want only the 10-byte negotiation", level, fc.written.Len())
+		}
+		cn = &conn{c: newFeedConn([]byte("N")), opts: values{"securityLevel": level}}
+		if ok, err := cn.Conn_secure_session(); !ok || err != nil {
+			t.Fatalf("level %q without the option: ok=%v err=%v", level, ok, err)
+		}
 	}
+}
+
+// Amendment: securityLevel=1 never attempts TLS, so the option refuses the
+// connection before any network I/O.
+func TestRequireForwardSecrecyOnlyUnsecuredNoDial134(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	var dials int
+	d := pipeDialer{serve: func(c net.Conn) { c.Close() }}
+	counting := countDialer{d: d, n: &dials}
+	_, err := DialOpen(counting, "host=h port=5480 dbname=d user=u password=p securityLevel=1 require_forward_secrecy=true")
+	if err == nil || !strings.Contains(err.Error(), "require_forward_secrecy needs a TLS session") {
+		t.Fatalf("securityLevel=1 with the option: %v", err)
+	}
+	if dials != 0 {
+		t.Fatalf("%d dials; want none", dials)
+	}
+}
+
+type countDialer struct {
+	d pipeDialer
+	n *int
+}
+
+func (c countDialer) Dial(nw, a string) (net.Conn, error) { *c.n++; return c.d.Dial(nw, a) }
+func (c countDialer) DialTimeout(nw, a string, t time.Duration) (net.Conn, error) {
+	*c.n++
+	return c.d.DialTimeout(nw, a, t)
 }

@@ -13,8 +13,8 @@ import (
 // session and later gets the server's RSA key can decrypt it. NPS 7.2 offers
 // such suites. By default the driver connects and logs one WARNING per
 // connection. With the DSN key require_forward_secrecy=true it refuses the
-// session before any authentication message leaves the client. The key has
-// no effect when TLS is off.
+// session before any authentication message leaves the client. The key also
+// demands TLS: it refuses a cleartext session.
 
 // requireForwardSecrecy reads the DSN key require_forward_secrecy. An empty
 // value means false; a value that is not a boolean is an error.
@@ -28,6 +28,28 @@ func requireForwardSecrecy(o values) (bool, error) {
 		return false, fmterrorf("invalid value %q for require_forward_secrecy: use true or false", v)
 	}
 	return b, nil
+}
+
+// errForwardSecrecyNeedsTLS is the refusal of a cleartext session when
+// require_forward_secrecy=true (amendment after the review of PR #192:
+// cleartext is worse than a TLS session without forward secrecy).
+func errForwardSecrecyNeedsTLS() error {
+	return fmterrorf("require_forward_secrecy needs a TLS session, but the server declined TLS " +
+		"(or the security level allows cleartext); the connection was closed before authentication.")
+}
+
+// checkForwardSecrecyConfig runs before any network I/O. It rejects a bad
+// value of require_forward_secrecy, and refuses the option together with
+// securityLevel=1 (only unsecured), which never attempts TLS.
+func checkForwardSecrecyConfig(o values) error {
+	req, err := requireForwardSecrecy(o)
+	if err != nil || !req {
+		return err
+	}
+	if strings.TrimSpace(o["securityLevel"]) == "1" {
+		return errForwardSecrecyNeedsTLS()
+	}
+	return nil
 }
 
 // forwardSecret reports whether a TLS session is forward secret.

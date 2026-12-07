@@ -724,6 +724,13 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	}
 	cn.handlePgpass(o)
 
+	// #134: a bad require_forward_secrecy value, or the option with a
+	// security level that never attempts TLS, fails before any network I/O.
+	if err = checkForwardSecrecyConfig(o); err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
+	}
+
 	cn.c, err = dial(ctx, c.dialer, o)
 	if err != nil {
 		if cn.c != nil {
@@ -3735,6 +3742,11 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 							"certificate verification was requested (sslmode " +
 							"verify-ca or verify-full, or sslrootcert); refusing to " +
 							"continue in cleartext")
+				}
+				// #134 amendment: require_forward_secrecy demands TLS.
+				if req, _ := requireForwardSecrecy(cn.opts); req {
+					_ = cn.c.Close()
+					return false, errForwardSecrecyNeedsTLS()
 				}
 				if information == HSV2_SSL_NEGOTIATE {
 					elog.Infoln(chopPath(funName()), "Attempting Unsecured session")

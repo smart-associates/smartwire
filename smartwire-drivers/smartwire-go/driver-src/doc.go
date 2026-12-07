@@ -102,7 +102,8 @@ The following special connection parameters are supported:
   - require_forward_secrecy - true refuses a TLS 1.2 session with the RSA
     key exchange (no forward secrecy) before any authentication data is
     sent. The default (false) connects and logs one WARNING line at the
-    error level. It has no effect when TLS is off.
+    error level. true also demands TLS: a server that declines TLS, or
+    securityLevel=1, gives an error before any login data is sent.
 
 Valid values for sslmode are:
 
