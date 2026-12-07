@@ -235,6 +235,7 @@ public final class WireConnection {
         } catch (javax.net.ssl.SSLHandshakeException e) {
             belowTls12Floor(e);   // #179
             noCommonForwardSecretSuite(e);   // #134
+            staticRsaDisabled(e);   // #216
             // The default message ("PKIX path building failed") sends people
             // hunting the wrong thing on a self-signed appliance.
             throw new IOException("TLS certificate verification failed for "
@@ -305,7 +306,7 @@ public final class WireConnection {
             enableTls12Floor(ssl);   // #179
             offerOnlyForwardSecret(ssl);   // #134
             try { ssl.startHandshake(); }
-            catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); throw e; }
+            catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); staticRsaDisabled(e); throw e; }
             sock=ssl;
             in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
@@ -533,6 +534,33 @@ public final class WireConnection {
                 + " the connection was closed before authentication.");
         }
         ssl.setEnabledCipherSuites(keep.toArray(new String[0]));
+    }
+
+    /** #216: true when a jdk.tls.disabledAlgorithms value disables the static-RSA suites. */
+    public static boolean disablesStaticRsa(String disabledAlgorithms) {
+        if (disabledAlgorithms == null) return false;
+        for (String e : disabledAlgorithms.split(",")) {
+            String t = e.trim();
+            if (t.equals("TLS_RSA_*") || t.startsWith("TLS_RSA_WITH_")) return true;
+        }
+        return false;
+    }
+
+    /** #216: the server answered the ClientHello with handshake_failure (no
+     *  common cipher suite) and this JVM disables TLS_RSA_*. NPS 7.x offers only
+     *  static-RSA key exchange, so name the JVM setting and the fix. The driver
+     *  does not change jdk.tls.disabledAlgorithms: it applies to the whole JVM. */
+    private void staticRsaDisabled(javax.net.ssl.SSLHandshakeException e) throws IOException {
+        String m = e.getMessage();
+        if (m == null || !m.contains("handshake_failure")) return;
+        if (!disablesStaticRsa(java.security.Security.getProperty("jdk.tls.disabledAlgorithms"))) return;
+        closeQuietly();
+        throw new IOException("TLS handshake failed: the server accepts none of the cipher suites this JVM offers,"
+            + " and this JVM disables TLS_RSA_* (jdk.tls.disabledAlgorithms). NPS 7.x offers only static-RSA key"
+            + " exchange (TLS_RSA_*), so this JVM cannot connect to it over TLS. Fix: start the JVM with"
+            + " -Djava.security.properties=<file>, where the file sets jdk.tls.disabledAlgorithms to the JDK list"
+            + " without TLS_RSA_*, or connect to NPS 11.x (ECDHE). The connection was closed before"
+            + " authentication (" + m + ")", e);
     }
 
     /** #179: the driver offers only these protocols, whatever java.security enables. */
