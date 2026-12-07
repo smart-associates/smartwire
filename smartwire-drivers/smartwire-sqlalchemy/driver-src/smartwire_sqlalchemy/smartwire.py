@@ -4,7 +4,7 @@
 
 from . import processors
 from .base import NetezzaExecutionContext, NetezzaDialect, log
-from sqlalchemy import types as sqltypes, util
+from sqlalchemy import exc, types as sqltypes, util
 import decimal
 from .base import DATETIME
 
@@ -90,20 +90,55 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             return connection.connection
         return connection
 
+    # Transactions (#157). The smartwire driver (#146, #154) owns the
+    # transaction: with autocommit=False it sends BEGIN before the first
+    # statement of each transaction, and commit() / rollback() end it. The
+    # dialect only chooses the mode: AUTOCOMMIT sets autocommit=True, every
+    # other level sets autocommit=False. NPS runs every transaction as
+    # SERIALIZABLE, so the other level names are accepted and all give the
+    # same behaviour.
+    _isolation_levels = ("AUTOCOMMIT", "READ COMMITTED", "READ UNCOMMITTED",
+                         "REPEATABLE READ", "SERIALIZABLE")
+
+    def __init__(self, isolation_level=None, **kwargs):
+        # The base dialect dropped create_engine(isolation_level=...), so
+        # AUTOCOMMIT on the engine did nothing and uncommitted work was lost
+        # (#157). on_connect() applies it to every new connection.
+        super(NetezzaDialect_smartwire, self).__init__(**kwargs)
+        if isolation_level is not None:
+            self.isolation_level = isolation_level
+
+    def get_isolation_level_values(self, dbapi_connection):
+        return list(self._isolation_levels)
+
     def do_begin(self, connection):
-        connection = self._raw(connection)
-        connection.autocommit = False
+        # Send nothing and keep the mode. SQLAlchemy calls do_begin also in
+        # AUTOCOMMIT; setting autocommit=False here undid
+        # execution_options(isolation_level="AUTOCOMMIT"), and the pool
+        # return then rolled the work back (#157). The driver sends BEGIN
+        # itself before the first statement.
+        pass
 
     def set_isolation_level(self, connection, level):
-        level = level.replace("_", " ")
+        level = level.replace("_", " ").upper()
+        if level not in self._isolation_levels:
+            raise exc.ArgumentError(
+                "Invalid value '%s' for isolation_level. Valid isolation "
+                "levels for %s are %s"
+                % (level, self.name, ", ".join(self._isolation_levels)))
         # adjust for ConnectionFairy possibly being present
         connection = self._raw(connection)
+        # Never send "BEGIN" here: it opened a transaction on connect and on
+        # every pool return, and the next user of the pooled connection got
+        # it (#157). Setting autocommit=True commits an open transaction
+        # (the driver's rule, as JDBC setAutoCommit).
+        connection.autocommit = level == "AUTOCOMMIT"
 
-        if level == "AUTOCOMMIT":
-            connection.autocommit = True
-        else:
-            cursor = connection.cursor()
-            cursor.execute("BEGIN")
-            cursor.close
+    def get_isolation_level(self, connection):
+        # Read the connection, not the engine setting: SQLAlchemy restores
+        # this level when a connection returns to the pool.
+        if self._raw(connection).autocommit:
+            return "AUTOCOMMIT"
+        return "SERIALIZABLE"
 
 dialect = NetezzaDialect_smartwire
