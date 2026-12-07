@@ -379,9 +379,14 @@ throws SQLSTATE 40000, so lost work never reads as committed. NPS runs every
 transaction as SERIALIZABLE, whatever level you set (measured on 7.2 and
 11.2), and `getTransactionIsolation()` now says so.
 
+**Batches.** `addBatch` and `executeBatch` run each statement in order and
+return its update count. The first failure throws `BatchUpdateException`
+with the counts of the statements before it. In auto-commit mode each
+statement commits on its own; turn auto-commit off for all or nothing.
+
 **What it does not do yet.** Scrollable cursors, updatable result sets and
-batch execution. Each throws an exception that names the method, so you
-never get a silent wrong answer.
+the external-table fast path for large batches. Each missing method throws
+an exception that names it, so you never get a silent wrong answer.
 
 ## How we found them
 

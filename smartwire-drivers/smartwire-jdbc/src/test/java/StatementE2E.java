@@ -33,14 +33,15 @@ public class StatementE2E {
         for (String h : hosts.split(",")) {
             url = "jdbc:smartwire://" + h + ":5480/" + db + "?user=" + user + (krb ? "&kerberos=true" : "");
             try (Connection c = DriverManager.getConnection(url, props)) {
-                exec(c, "DROP TABLE SWJ_150", true);
+                exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true);
                 try {
                     emptySql(h, c);
                     multiResults(h, c);
                     warnings(h, c);
                     noUser(h, db);
+                    batches(h, c);
                 } finally {
-                    exec(c, "DROP TABLE SWJ_150", true);
+                    exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true);
                 }
             } catch (Exception e) {
                 fail(h, "connection or unexpected error: " + e);
@@ -189,6 +190,88 @@ public class StatementE2E {
             check(h, "#141 kerberos=true with no user connects as the principal's user", krbUser.equalsIgnoreCase(r.getString(1)), r.getString(1));
         } catch (SQLException e) {
             check(h, "#141 kerberos=true with no user connects", false, e.getSQLState() + " " + e.getMessage());
+        }
+    }
+
+    /** #138: Statement and PreparedStatement batches. */
+    static void batches(String h, Connection c) throws Exception {
+        exec(c, "CREATE TABLE SWJ_138 (a INTEGER NOT NULL, s VARCHAR(20), d DATE, n NUMERIC(10,2), t TIMESTAMP, b BOOLEAN)", false);
+        try (Statement s = c.createStatement()) {
+            check(h, "#138 empty batch gives int[0]", s.executeBatch().length == 0, "");
+            // A mixed batch: DDL, DML, and an UPDATE of 3 rows.
+            s.addBatch("CREATE TABLE SWJ_138D (a INTEGER)");
+            s.addBatch("INSERT INTO SWJ_138D VALUES (1)");
+            s.addBatch("INSERT INTO SWJ_138D VALUES (2)");
+            s.addBatch("INSERT INTO SWJ_138D VALUES (3)");
+            s.addBatch("DELETE FROM SWJ_138D WHERE a >= 2");
+            s.addBatch("DROP TABLE SWJ_138D");
+            int[] n = s.executeBatch();
+            check(h, "#138 mixed Statement batch counts [0, 1, 1, 1, 2, 0]", Arrays.equals(n, new int[]{0, 1, 1, 1, 2, 0}), Arrays.toString(n));
+            s.addBatch("SELECT 1");
+            try { s.executeBatch(); fail(h, "#138 SELECT in a batch: no exception"); }
+            catch (BatchUpdateException e) { check(h, "#138 SELECT in a batch throws BatchUpdateException", e.getMessage().contains("result set"), e.getMessage()); }
+        }
+        // PreparedStatement: 200 parameter sets with every bound type, NULLs and a quote.
+        long t0 = System.nanoTime();
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO SWJ_138 VALUES (?, ?, ?, ?, ?, ?)")) {
+            for (int i = 1; i <= 200; i++) {
+                ps.setInt(1, i);
+                if (i % 10 == 0) ps.setNull(2, Types.VARCHAR); else ps.setString(2, "O'Brien " + i);
+                ps.setDate(3, java.sql.Date.valueOf("2026-12-07"));
+                ps.setBigDecimal(4, new java.math.BigDecimal("-12.50"));
+                ps.setTimestamp(5, java.sql.Timestamp.valueOf("2026-12-07 10:11:12.5"));
+                ps.setBoolean(6, i % 2 == 0);
+                ps.addBatch();
+            }
+            int[] n = ps.executeBatch();
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            check(h, "#138 prepared batch: 200 counts of 1", n.length == 200 && Arrays.stream(n).allMatch(x -> x == 1), n.length + "");
+            System.out.println("[info] [" + h + "] #138 200-row prepared batch (client loop): " + ms + " ms");
+        }
+        try (Statement s = c.createStatement()) {
+            check(h, "#138 200 rows stored", one(s, "SELECT COUNT(*) FROM SWJ_138") == 200, "");
+            check(h, "#138 20 NULL strings", one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE s IS NULL") == 20, "");
+            try (ResultSet r = s.executeQuery("SELECT s, d, n, t, b FROM SWJ_138 WHERE a = 7")) {
+                r.next();
+                check(h, "#138 row 7 values round-trip",
+                    "O'Brien 7".equals(r.getString(1)) && "2026-12-07".equals(r.getString(2))
+                        && new java.math.BigDecimal("-12.50").compareTo(r.getBigDecimal(3)) == 0
+                        && r.getString(4).startsWith("2026-12-07 10:11:12.5") && !r.getBoolean(5),
+                    r.getString(1) + " " + r.getString(2) + " " + r.getString(3) + " " + r.getString(4) + " " + r.getString(5));
+            }
+        }
+        // A bad row in the middle (NOT NULL), auto-commit: [1], the first row is committed, the third never ran.
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO SWJ_138 (a) VALUES (?)")) {
+            ps.setInt(1, 2001); ps.addBatch();
+            ps.setNull(1, Types.INTEGER); ps.addBatch();
+            ps.setInt(1, 2003); ps.addBatch();
+            try { ps.executeBatch(); fail(h, "#138 bad row: no exception"); }
+            catch (BatchUpdateException e) {
+                check(h, "#138 bad row: counts [1] and the message names statement 2 of 3",
+                    Arrays.equals(e.getUpdateCounts(), new int[]{1}) && e.getMessage().contains("statement 2 of 3"), Arrays.toString(e.getUpdateCounts()) + " " + e.getMessage());
+            }
+        }
+        try (Statement s = c.createStatement()) {
+            check(h, "#138 bad row: row 1 committed, row 3 never ran",
+                one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a = 2001") == 1 && one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a = 2003") == 0, "");
+        }
+        // Manual commit: a failed batch rolls back as a whole; a good batch commits.
+        try (Connection t = DriverManager.getConnection(url, props)) {
+            t.setAutoCommit(false);
+            try (PreparedStatement ps = t.prepareStatement("INSERT INTO SWJ_138 (a) VALUES (?)")) {
+                ps.setInt(1, 3001); ps.addBatch();
+                ps.setNull(1, Types.INTEGER); ps.addBatch();
+                try { ps.executeBatch(); fail(h, "#138 tx bad batch: no exception"); } catch (BatchUpdateException e) { /* expected */ }
+                t.rollback();
+                ps.setInt(1, 3002); ps.addBatch();
+                ps.setInt(1, 3003); ps.addBatch();
+                check(h, "#138 tx good batch counts [1, 1]", Arrays.equals(ps.executeBatch(), new int[]{1, 1}), "");
+                t.commit();
+            }
+        }
+        try (Statement s = c.createStatement()) {
+            check(h, "#138 tx: the failed batch left nothing, the good one committed",
+                one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a = 3001") == 0 && one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a IN (3002, 3003)") == 2, "");
         }
     }
 

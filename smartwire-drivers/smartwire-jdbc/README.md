@@ -141,8 +141,9 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
-silent wrong answer. The current edges are scrollable cursors, updatable
-result sets and batch execution.
+silent wrong answer. The current edges are scrollable cursors and updatable
+result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
+time, so a large load is faster with an external table.
 
 ## One-click DBeaver setup
 
