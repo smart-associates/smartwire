@@ -90,6 +90,9 @@ class FakeNps:
     def flush(self):
         pass
 
+    def close(self):
+        pass
+
     def read(self, n):
         if self.dead:
             return b""  # the server closed the socket (DROP SESSION)
@@ -292,6 +295,50 @@ def test_create_engine_autocommit():
         st.sessions[0].sent
     print("ok   create_engine(isolation_level='AUTOCOMMIT'): no BEGIN, "
           "committed")
+
+
+def test_closed_session_is_a_disconnect():
+    """#186: the server closes the session (DROP SESSION). The error is a
+    disconnect: SQLAlchemy invalidates the connection, and the next
+    checkout gets a new one."""
+    st = Store()
+    eng = _engine(st)
+    with eng.connect() as c:
+        first = _raw(c)
+        c.exec_driver_sql("SELECT 1")
+        c.commit()
+    first.fake.dead = True
+    with eng.connect() as c:
+        try:
+            c.exec_driver_sql("SELECT 1")
+        except sa_exc.DBAPIError as e:
+            assert isinstance(e.orig, core.ConnectionClosedError), e.orig
+            assert e.connection_invalidated, "dead connection not invalidated"
+        else:
+            raise AssertionError("a closed session raised nothing")
+    with eng.connect() as c:
+        assert _raw(c) is not first, "the pool gave out the dead connection"
+        assert c.exec_driver_sql("SELECT 7").scalar() == 7
+    print("ok   #186: a closed session invalidates; the pool reconnects")
+
+
+def test_is_disconnect_classes():
+    d = _engine(Store()).dialect
+    yes = [core.ConnectionClosedError(),
+           core.ConnectionClosedError("server closed the connection "
+                                      "(wanted 1 bytes, got 0)"),
+           core.InterfaceError("communication error", OSError()),
+           core.InterfaceError("malformed server message: x")]
+    no = [core.TransactionAbortedError(core._ABORTED_TEXT),
+          core.TransactionRolledBackError("rolled back"),
+          core.ProgrammingError("Divide by 0"),
+          core.InterfaceError("Cursor closed"),
+          core.InterfaceError("parameter nan is not a finite number")]
+    for e in yes:
+        assert d.is_disconnect(e, None, None) is True, repr(e)
+    for e in no:
+        assert d.is_disconnect(e, None, None) is False, repr(e)
+    print("ok   #186: is_disconnect true for closed connections only")
 
 
 if __name__ == "__main__":

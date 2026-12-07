@@ -152,3 +152,11 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   are not disconnects: the pool keeps the connection.
 - Tests: `test/transactions_157_test.py` (offline) and
   `test/transactions_157_live.py` (NPS 7.2 and 11.2, SQLAlchemy 1.4 and 2.0).
+- #186: `is_disconnect` is True for the driver's `ConnectionClosedError` and
+  for the `InterfaceError` texts of a lost socket ("communication error",
+  "malformed server message", "connection closed"). SQLAlchemy then drops
+  the dead connection; before, the pool gave it out again. Failed
+  transactions and other `InterfaceError`s ("Cursor closed") are not
+  disconnects. Tests: `test/transactions_157_driver_test.py` (the real
+  driver on a scripted server) and the DROP SESSION check in
+  `test/transactions_157_live.py`.

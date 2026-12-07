@@ -248,6 +248,33 @@ def run_host(host):
               seen() == [40, 42], seen())
         clear()
 
+        # 9. #186: the server ends the pooled session (DROP SESSION from the
+        # observer). The next statement is a disconnect: SQLAlchemy drops the
+        # connection, and the next checkout gets a new session.
+        with eng.connect() as c:
+            dead = raw(c)
+            sid = c.exec_driver_sql("SELECT current_sid").scalar()
+            c.rollback()
+        with obs.connect() as c:
+            c.exec_driver_sql("DROP SESSION %d" % int(sid))
+        err = inval = None
+        with eng.connect() as c:
+            try:
+                c.exec_driver_sql("SELECT 1")
+            except sa_exc.DBAPIError as e:
+                err, inval = type(e.orig).__name__, e.connection_invalidated
+        check(host, "#186 dropped session: error is a disconnect",
+              err == "ConnectionClosedError" and inval,
+              "error=%s invalidated=%s" % (err, inval))
+        with eng.connect() as c:
+            r = raw(c)
+            v = c.exec_driver_sql("SELECT 43").scalar()
+            sid2 = c.exec_driver_sql("SELECT current_sid").scalar()
+            c.rollback()
+        check(host, "#186 dropped session: next checkout is a new session",
+              r is not dead and v == 43 and sid2 != sid,
+              "new=%s v=%s sid=%s->%s" % (r is not dead, v, sid, sid2))
+
         # 8. SQLAlchemy 1.4 legacy engine: library autocommit for DML.
         if not SA2:
             leg = engine(host, future=False, pool_size=1, max_overflow=0)

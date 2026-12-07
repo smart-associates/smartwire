@@ -134,6 +134,29 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         # (the driver's rule, as JDBC setAutoCommit).
         connection.autocommit = level == "AUTOCOMMIT"
 
+    # #186: the InterfaceError texts of the driver that mean "the socket is
+    # gone". Other InterfaceErrors ("Cursor closed", a bad parameter) leave
+    # the connection usable.
+    _disconnect_texts = ("connection is closed", "closed the connection",
+                         "communication error", "malformed server message",
+                         "connection closed")
+
+    def is_disconnect(self, e, connection, cursor):
+        # #186: without this, SQLAlchemy kept a dead connection in the pool
+        # and gave it out again. A failed transaction (TransactionAborted,
+        # TransactionRolledBack) is not a disconnect: rollback() ends it and
+        # the connection stays in the pool.
+        dbapi = self.loaded_dbapi if hasattr(self, "loaded_dbapi") \
+            else self.dbapi
+        core = getattr(dbapi, "core", None)
+        closed_cls = getattr(core, "ConnectionClosedError", None)
+        if closed_cls is not None and isinstance(e, closed_cls):
+            return True
+        if isinstance(e, dbapi.InterfaceError):
+            text = str(e).lower()
+            return any(t in text for t in self._disconnect_texts)
+        return False
+
     def get_isolation_level(self, connection):
         # Read the connection, not the engine setting: SQLAlchemy restores
         # this level when a connection returns to the pool.
