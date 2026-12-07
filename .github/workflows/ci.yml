@@ -325,6 +325,8 @@ jobs:
       - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: perl smartwire-perl/test/security_59_63_test.pl
       - run: perl smartwire-perl/test/exttab_parent_swap_98_test.pl
+      - run: sudo apt-get update -qq && sudo apt-get install -y libio-socket-ssl-perl
+      - run: perl smartwire-perl/test/tls_floor_179_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
