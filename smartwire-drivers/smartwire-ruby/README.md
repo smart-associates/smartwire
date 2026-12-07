@@ -36,6 +36,20 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 | TLS (`security_level:` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
+Cancel and timeout (#188): `c.cancel` (safe from another thread) asks the
+server to stop the running statement, which then fails with
+`Query was cancelled.`. A `Timeout.timeout`, `Interrupt` or `Thread#raise`
+during a statement does not close the socket, because NPS 7.2 restarts when
+a client closes mid-query. The driver sends the NPS cancel request on a new
+connection (in plaintext, as NPS requires; it carries only the session key),
+reads the answer to its end within 10 s, rolls back a transaction that a
+cancelled `BEGIN` or `COMMIT` left open, and then raises the original
+exception. Only if that fails does it close the connection. If the
+statement has not ended after 5 s, the driver sends the cancel request once
+more, because a first cancel can be lost. The cancel request goes to the
+connected peer address, not to a new DNS lookup. `c.close` while a statement
+runs in another thread cancels and drains that statement first.
+
 External tables (`REMOTESOURCE 'odbc'`):
 
 ```ruby
