@@ -328,6 +328,14 @@ final class SmartWireConnection implements Connection {
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
         statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
+        if (txFailed && isCommit(sql)) {
+            // A COMMIT of a failed transaction would answer "COMMIT" and roll
+            // back on the server. As SQL text it acts as commit() does: send
+            // ROLLBACK, close the transaction, throw 40000 (coordinator rule,
+            // the same in every SmartWire driver). The rest of the text is not sent.
+            txQuery("ROLLBACK");
+            throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
         if (txFailed && !isRollback(sql)) throw aborted();
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
@@ -445,7 +453,12 @@ final class SmartWireConnection implements Connection {
     }
 
     /** First keyword ROLLBACK, after blanks and comments: allowed in a failed transaction (ends it). */
-    static boolean isRollback(String sql) {
+    static boolean isRollback(String sql) { return firstKeyword(sql, "ROLLBACK"); }
+
+    /** First keyword COMMIT (also COMMIT WORK), after blanks and comments. */
+    static boolean isCommit(String sql) { return firstKeyword(sql, "COMMIT"); }
+
+    private static boolean firstKeyword(String sql, String kw) {
         if (sql == null) return false;
         int i = 0, n = sql.length();
         while (i < n) {
@@ -455,8 +468,9 @@ final class SmartWireConnection implements Connection {
             else if (sql.startsWith("/*", i)) { int e = sql.indexOf("*/", i + 2); if (e < 0) return false; i = e + 2; }
             else break;
         }
-        return sql.regionMatches(true, i, "ROLLBACK", 0, 8)
-            && (i + 8 == n || !Character.isLetterOrDigit(sql.charAt(i + 8)));
+        int k = kw.length();
+        return sql.regionMatches(true, i, kw, 0, k)
+            && (i + k == n || !(Character.isLetterOrDigit(sql.charAt(i + k)) || sql.charAt(i + k) == '_'));
     }
 
     private void txQuery(String sql) throws SQLException {
