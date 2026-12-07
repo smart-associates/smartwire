@@ -70,6 +70,23 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
 
 Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
 
+## Query timeout (#188)
+
+```php
+$nz->setQueryTimeout(30000);   // ms; 0 = none (default)
+$nz->query('CALL long_job()'); // after 30 s: SmartWireException
+// "query timed out after 30000 ms and was cancelled: ERROR:  Query was cancelled."
+$nz->query('SELECT 42');       // the connection stays usable
+```
+
+NPS 7.2 restarts the whole system when a client closes its socket while a
+query runs. So libsmartwire sends the NPS cancel request on a new socket,
+reads the rest of the answer (at most 10 s), and closes the connection only
+if that fails. A transaction that the cancelled call itself opened is rolled
+back; one that you opened earlier stays `TX_FAILED` until your ROLLBACK.
+There is no `cancel()` method: PHP runs one call at a time, so no PHP code can
+run while a query call waits.
+
 ## Multi-statement results, notices and transactions (#175)
 
 These methods need libsmartwire 0.2.8 or later (#153). An older library

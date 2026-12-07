@@ -43,7 +43,8 @@ defmodule SmartWire do
     defstruct columns: [], rows: [], update_count: -1
   end
 
-  defstruct [:transport, :sock, :host, :database, :user, :local_data_dir]
+  defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
+             :port, :peer, :backend, :state, timeout: 30_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -88,8 +89,17 @@ defmodule SmartWire do
   Open a connection. Options: `:host` (required), `:database` (required),
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
-  2 prefer TLS, 3 only TLS), `:local_data_dir` (default none),
+  2 prefer TLS, 3 only TLS), `:local_data_dir` (default none), `:timeout`
+  (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false).
+
+  Timeout and cancel (#188): when a statement runs longer than `:timeout`,
+  the driver does not close the socket (NPS 7.2 restarts when a client
+  closes mid-query). It sends the NPS cancel request on a new connection,
+  reads the answer to its end within 10 s, rolls back a transaction that a
+  cancelled `BEGIN` or `COMMIT` left open, and returns
+  `{:error, "timeout: ..."}`. Only if that fails does it close the
+  connection. `cancel/1` stops a running statement from another process.
 
   `:require_forward_secrecy` (#134): NPS 7.2 negotiates TLS 1.2 with RSA key
   exchange (`AES256-SHA256`), so a recorded session can be decrypted later with
@@ -137,9 +147,16 @@ defmodule SmartWire do
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true], 10_000) do
-      conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host,
+      # #188: the cancel request dials the connected peer address, not a new
+      # DNS lookup (no deadline; round-robin DNS can reach another server).
+      peer = case :inet.peername(sock) do {:ok, p} -> p; _ -> nil end
+
+      conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host, peer: peer,
                          database: database, user: user,
-                         local_data_dir: Keyword.get(opts, :local_data_dir)}
+                         local_data_dir: Keyword.get(opts, :local_data_dir),
+                         port: port, timeout: Keyword.get(opts, :timeout, 30_000),
+                         # running statement number, cancels in flight, statement counter
+                         state: :atomics.new(3, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts)}
       rescue
@@ -209,8 +226,47 @@ defmodule SmartWire do
     end
   end
 
-  @doc "Close the connection."
-  def close(%__MODULE__{transport: t, sock: sock}) do
+  @doc """
+  Close the connection. When a statement runs in another process (#188), close
+  first cancels it and waits until that process has drained the answer to 'Z'.
+  It sends the cancel request again at half of the drain deadline (10 s) and
+  closes under the statement only at the full deadline: a close under a
+  running query restarts an NPS 7.2 system.
+  """
+  def close(%__MODULE__{state: st} = conn) when st != nil do
+    if :atomics.get(st, 1) != 0 and !Process.get({__MODULE__, :in_query}) do
+      start = System.monotonic_time(:millisecond)
+      cancel(conn)
+      wait_other_statement(conn, start, false)
+    end
+
+    close_now(conn)
+  end
+
+  def close(conn), do: close_now(conn)
+
+  defp wait_other_statement(%{state: st} = conn, start, resent) do
+    el = System.monotonic_time(:millisecond) - start
+
+    cond do
+      :atomics.get(st, 1) == 0 ->
+        :ok
+
+      el >= drain_ms() ->
+        Logger.warning("smartwire: the statement in another process did not end within " <>
+                         "#{div(drain_ms(), 1000)} s after the cancel; closing the connection")
+
+      !resent and el >= div(drain_ms(), 2) ->
+        cancel(conn)
+        wait_other_statement(conn, start, true)
+
+      true ->
+        Process.sleep(20)
+        wait_other_statement(conn, start, resent)
+    end
+  end
+
+  defp close_now(%__MODULE__{transport: t, sock: sock}) do
     if t == :ssl, do: :ssl.close(sock), else: :gen_tcp.close(sock)
     :ok
   end
@@ -221,9 +277,152 @@ defmodule SmartWire do
   (the connection remains usable).
   """
   def query(conn, sql) do
-    {:ok, run_query(conn, sql)}
-  rescue
-    e in Error -> {:error, e.message}
+    begin_statement(conn)
+
+    try do
+      result = run_query(conn, sql)
+      if Process.get({__MODULE__, :cancelled}), do: after_cancel(conn, sql, nil), else: {:ok, result}
+    rescue
+      e in Error ->
+        cond do
+          !Process.get({__MODULE__, :cancelled}) ->
+            {:error, e.message}
+
+          Process.get({__MODULE__, :busy}) ->
+            # the drain did not reach 'Z': the stream is out of step
+            close_now(conn)
+            {:error, "timeout: the statement ran longer than #{conn.timeout} ms; after the " <>
+                       "cancel request: #{e.message}; the connection is closed"}
+
+          true ->
+            after_cancel(conn, sql, e.message)
+        end
+    after
+      end_statement(conn)
+    end
+  end
+
+  @doc """
+  Ask the server to stop the statement that runs on `conn` (#188). Call it from
+  another process. It sends the NPS CancelRequest (int32 16, int32 80877102,
+  backend pid, key) in plaintext on a new connection (NPS has no TLS on that
+  connection; the request carries only the session key) and reads that
+  connection until the server closes it, with ONE 5 s deadline for both. The
+  statement then fails with "Query was cancelled." (or "Current transaction
+  block is aborted ..." inside an NZPLSQL procedure). Returns `true` when the
+  server took the request. When no statement runs it sends nothing and
+  returns `false`; the end of each statement waits (at most 5 s) for cancel
+  requests in flight, so a cancel cannot reach the next statement.
+  """
+  def cancel(%__MODULE__{backend: {_, _}, state: st} = conn) when st != nil do
+    :atomics.add(st, 2, 1)
+
+    try do
+      if :atomics.get(st, 1) == 0, do: false, else: send_cancel(conn)
+    after
+      :atomics.sub(st, 2, 1)
+    end
+  end
+
+  def cancel(_conn), do: false
+
+  # ---- cancel and drain (#188) -------------------------------------------------
+
+  @cancel_ms 5_000
+
+  defp drain_ms, do: Application.get_env(:smart_wire, :cancel_drain_ms, 10_000)
+
+  defp begin_statement(%{state: st}) do
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy], do: Process.delete({__MODULE__, k})
+    Process.put({__MODULE__, :in_query}, true)
+    if st, do: :atomics.put(st, 1, :atomics.add_get(st, 3, 1))
+  end
+
+  defp end_statement(%{state: st}) do
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query],
+        do: Process.delete({__MODULE__, k})
+
+    if st do
+      :atomics.put(st, 1, 0)
+      wait_cancels(st, System.monotonic_time(:millisecond) + @cancel_ms)
+    end
+  end
+
+  defp wait_cancels(st, deadline) do
+    if :atomics.get(st, 2) > 0 and System.monotonic_time(:millisecond) < deadline do
+      Process.sleep(5)
+      wait_cancels(st, deadline)
+    end
+  end
+
+  # The cancelled statement has been read to 'Z' (result or server error).
+  # Roll back a transaction that the cancelled BEGIN or COMMIT left open,
+  # then report the timeout.
+  defp after_cancel(conn, sql, server_msg) do
+    rolled =
+      if rollback_needed?(sql, Process.get({__MODULE__, :tx_tag})) do
+        Process.delete({__MODULE__, :resend_at})
+        Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + @cancel_ms)
+
+        try do
+          run_query(conn, "ROLLBACK")
+          "; the driver rolled the transaction back"
+        rescue
+          e in Error ->
+            close_now(conn)
+            "; ROLLBACK failed (#{e.message}), the connection is closed"
+        end
+      else
+        ""
+      end
+
+    {:error,
+     "timeout: the statement ran longer than #{conn.timeout} ms and was cancelled" <>
+       if(server_msg, do: " (#{server_msg})", else: "") <> rolled}
+  end
+
+  defp rollback_needed?(sql, tag) do
+    tag == "BEGIN" or
+      (Regex.match?(~r/\A\s*COMMIT\b/i, sql) and tag not in ["COMMIT", "ROLLBACK"])
+  end
+
+  defp note_tx_tag(tag) do
+    t = tag |> String.trim() |> String.upcase()
+    if t in ["BEGIN", "COMMIT", "ROLLBACK"], do: Process.put({__MODULE__, :tx_tag}, t)
+  end
+
+  defp send_cancel(%{backend: {pid, key}} = conn) do
+    deadline = System.monotonic_time(:millisecond) + @cancel_ms
+    {addr, port} = conn.peer || {String.to_charlist(conn.host), conn.port}
+
+    case :gen_tcp.connect(addr, port, [:binary, active: false], @cancel_ms) do
+      {:ok, s} ->
+        :gen_tcp.send(s, <<16::signed-32, 80_877_102::signed-32, pid::signed-32, key::signed-32>>)
+        # Read to EOF: the server closes this connection after it has applied
+        # the cancel. Without this wait a late cancel can stop the NEXT statement.
+        ok = cancel_eof(s, deadline)
+        :gen_tcp.close(s)
+        unless ok, do: Logger.warning("smartwire: the server did not close the cancel connection within 5 s")
+        ok
+
+      {:error, why} ->
+        Logger.warning("smartwire: the cancel request failed: #{inspect(why)}")
+        false
+    end
+  end
+
+  defp cancel_eof(s, deadline) do
+    left = deadline - System.monotonic_time(:millisecond)
+
+    if left <= 0 do
+      false
+    else
+      case :gen_tcp.recv(s, 0, left) do
+        {:ok, _} -> cancel_eof(s, deadline)
+        {:error, :closed} -> true
+        {:error, _} -> false
+      end
+    end
   end
 
   @doc """
@@ -328,7 +527,7 @@ defmodule SmartWire do
 
     # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
     # base64 with trailing '=' stripped.
-    authenticate(conn, password)
+    conn = %{conn | backend: authenticate(conn, password)}
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
@@ -367,22 +566,25 @@ defmodule SmartWire do
         send_msg(conn, b64 <> <<0>>)
       true -> raise Error, message: "unsupported auth code #{code}"
     end
-    auth_response(conn)
+    auth_response(conn, nil)
   end
 
-  # Consume the auth response stream up to ReadyForQuery ('Z').
-  defp auth_response(conn) do
+  # Consume the auth response stream up to ReadyForQuery ('Z'). Returns the
+  # BackendKeyData {pid, key} of 'K', the key of the cancel request (#188).
+  defp auth_response(conn, backend) do
     r = read_byte(conn)
     unless r in [?R, ?N, ?E], do: read_n(conn, 8)
     case r do
-      ?R -> read_n(conn, 4); auth_response(conn)
-      ?K -> read_n(conn, 8); auth_response(conn)
-      ?Z -> :ok
+      ?R -> read_n(conn, 4); auth_response(conn, backend)
+      ?K ->
+        <<pid::signed-32, key::signed-32>> = read_n(conn, 8)
+        auth_response(conn, {pid, key})
+      ?Z -> backend
       ?E ->
         {:ok, e} = transport_recv(conn, 0)
         raise Error, message: "authentication failed: " <>
           (e |> :binary.split(<<0>>) |> hd() |> String.trim())
-      _ -> auth_response(conn)
+      _ -> auth_response(conn, backend)
     end
   end
 
@@ -682,6 +884,7 @@ defmodule SmartWire do
   defp run_query(conn, sql) do
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
+    Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
     recv_loop(conn, nil, nil, -1, nil)
   end
@@ -696,6 +899,7 @@ defmodule SmartWire do
       ?Z ->
         # ReadyForQuery: length (always 0) + empty body — statement done
         read_body(conn)
+        Process.delete({__MODULE__, :busy})
 
         # A containment refusal is raised only now: raising where it happened
         # would leave the connection out of phase for the next statement.
@@ -758,6 +962,7 @@ defmodule SmartWire do
       ?C ->
         # CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
         tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
+        note_tx_tag(tag)
         recv_loop(conn, res, dbos, parse_tag(tag, count), unload)
 
       ?E ->
@@ -804,9 +1009,13 @@ defmodule SmartWire do
     r = read_byte(conn)
     read_n(conn, 4)
     cond do
-      r == ?I -> drain_to_ready(conn)
+      # 'I' (EmptyQueryResponse) has an int32 length (1) and a NUL body,
+      # like every standard message (brief rule A)
+      r == ?I -> read_body(conn); drain_to_ready(conn)
       true ->
-        read_body(conn)
+        body = read_body(conn)
+        if r == ?C, do: note_tx_tag(body |> :binary.split(<<0>>) |> hd())
+        if r == ?Z, do: Process.delete({__MODULE__, :busy})
         if r == ?Z, do: :ok, else: drain_to_ready(conn)
     end
   end
@@ -1047,7 +1256,7 @@ defmodule SmartWire do
         Error -> ""
       end
 
-    close(conn)
+    close_now(conn)
     raise Error,
       message:
         "external table load failed: #{msg} (#{path}); the server ended the session" <>
@@ -1367,15 +1576,71 @@ defmodule SmartWire do
   defp check_send({:error, :closed}), do: raise(Error, message: "connection is closed")
   defp check_send({:error, why}), do: raise(Error, message: "send: #{inspect(why)}")
 
-  defp transport_recv(%{transport: :gen_tcp, sock: s}, n), do: :gen_tcp.recv(s, n, 30_000)
-  defp transport_recv(%{transport: :ssl, sock: s}, n), do: :ssl.recv(s, n, 30_000)
+  # The read timeout is conn.timeout, or the time left before the drain
+  # deadline after a cancel (#188).
+  defp recv_timeout(conn) do
+    case Process.get({__MODULE__, :deadline}) do
+      nil -> conn.timeout || 30_000
+      d -> max(min(d, Process.get({__MODULE__, :resend_at}) || d) - System.monotonic_time(:millisecond), 0)
+    end
+  end
+
+  defp transport_recv(%{transport: :gen_tcp, sock: s} = c, n), do: :gen_tcp.recv(s, n, recv_timeout(c))
+  defp transport_recv(%{transport: :ssl, sock: s} = c, n), do: :ssl.recv(s, n, recv_timeout(c))
 
   defp read_n(_conn, 0), do: <<>>
   defp read_n(conn, n) do
+    # #188: during a drain, check the absolute deadline (and the resend
+    # time) before every read, not only when a read times out.
+    case Process.get({__MODULE__, :deadline}) do
+      nil -> read_n_now(conn, n)
+      d ->
+        due = min(d, Process.get({__MODULE__, :resend_at}) || d)
+        if System.monotonic_time(:millisecond) >= due, do: on_timeout(conn, n), else: read_n_now(conn, n)
+    end
+  end
+
+  defp read_n_now(conn, n) do
     case transport_recv(conn, n) do
       {:ok, data} when byte_size(data) == n -> data
       {:ok, data} -> data <> read_n(conn, n - byte_size(data))
+      {:error, :timeout} -> on_timeout(conn, n)
       {:error, why} -> raise Error, message: "recv: #{inspect(why)}"
+    end
+  end
+
+  # #188: a read timed out. A recv that times out keeps the bytes it has
+  # received, so the stream position is known. While a statement runs: send
+  # the cancel request, then go on reading with ONE drain deadline. When the
+  # drain deadline passes: close, because the statement did not end.
+  defp on_timeout(conn, n) do
+    resend_at = Process.get({__MODULE__, :resend_at})
+
+    cond do
+      # At half the drain deadline, send the cancel once more: a first cancel
+      # can be lost (sent before the query started, or ignored).
+      resend_at != nil and System.monotonic_time(:millisecond) >= resend_at ->
+        Process.delete({__MODULE__, :resend_at})
+        send_cancel(conn)
+        read_n(conn, n)
+
+      Process.get({__MODULE__, :deadline}) != nil ->
+        close_now(conn)
+        raise Error,
+          message:
+            "the statement did not end within #{div(drain_ms(), 1000)} s after the cancel " <>
+              "request; the connection is closed"
+
+      Process.get({__MODULE__, :busy}) && conn.backend != nil ->
+        Process.put({__MODULE__, :cancelled}, true)
+        send_cancel(conn)
+        now = System.monotonic_time(:millisecond)
+        Process.put({__MODULE__, :deadline}, now + drain_ms())
+        Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+        read_n(conn, n)
+
+      true ->
+        raise Error, message: "recv: :timeout"
     end
   end
 

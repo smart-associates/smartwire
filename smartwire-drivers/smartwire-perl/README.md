@@ -42,6 +42,23 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
     'admin', 'secret', { RaiseError => 1, sw_local_data_dir => '/srv/nzdata' });
 ```
 
+Cancel and timeout (#188): `$sth->cancel` (DBI) and `$client->cancel` ask
+the server to stop the running statement, which then fails with
+`Query was cancelled.`. Call them from an alarm handler that does not die.
+The usual timeout, `local $SIG{ALRM} = sub { die "timeout\n" }; alarm N`,
+also works: a die during a statement does not close the socket, because
+NPS 7.2 restarts when a client closes mid-query. The driver sends the NPS
+cancel request on a new connection (in plaintext, as NPS requires; it
+carries only the session key), reads the answer to its end within 10 s,
+rolls back a transaction that a cancelled `BEGIN` or `COMMIT` left open,
+and then dies with the original error. Only if that fails does it close the
+connection. If the statement has not ended after 5 s, the driver sends the
+cancel request once more, because a first cancel can be lost. The cancel
+request goes to the connected peer address, not to a new DNS lookup. The
+driver has no other thread. `disconnect` from an alarm handler while a
+statement runs sends the cancel request, and the connection closes when the
+statement has ended.
+
 ## Direct client
 
 ```perl

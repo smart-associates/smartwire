@@ -18,6 +18,8 @@ use warnings;
 use File::Spec;          # devnull, for discarding a refused exttab stream
 use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_APPEND);
 use IO::Socket::INET;
+use IO::Select;
+use Time::HiRes  ();
 use Digest::MD5  ();
 use Digest::SHA  ();
 use MIME::Base64 ();
@@ -152,6 +154,9 @@ sub connect {
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
         ext_refused    => undef,
+        port           => $o{port} // 5480,
+        rbuf => '', rpos => 0,     # read buffer (#188)
+        busy => 0, running => 0,   # statement state (#188)
     }, $class;
 
     my $sock = IO::Socket::INET->new(
@@ -162,6 +167,9 @@ sub connect {
     $sock->sockopt(Socket::TCP_NODELAY(), 1);
     binmode $sock;
     $self->{s} = $sock;
+    # #188: the cancel request dials the connected peer address, not a new
+    # DNS lookup (no deadline; round-robin DNS can reach another server).
+    @$self{qw(peer_ip peer_port)} = ($sock->peerhost, $sock->peerport);
 
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     my $version = 6;
@@ -336,11 +344,13 @@ sub connect {
         my $r = $self->_byte;
         $self->_read(8) if $r !~ /[RNE]/;
         if    ($r eq 'R') { $self->_read(4) }
-        elsif ($r eq 'K') { $self->_read(8) }
+        elsif ($r eq 'K') {    # BackendKeyData: the key of the cancel request (#188)
+            @{$self}{qw(backend_pid backend_key)} = unpack('l> l>', $self->_read(8));
+        }
         elsif ($r eq 'Z') { last }
         elsif ($r eq 'E') {
-            my $e = '';
-            $self->{s}->sysread($e, 500);
+            my $e = $self->_buffered;
+            $self->{s}->sysread($e, 500, length $e) unless length $e;
             $e =~ s/\0.*$//s;
             Carp::croak("authentication failed: $e");
         }
@@ -353,7 +363,21 @@ sub connect {
     return $self;
 }
 
-sub disconnect { my $self = shift; close delete $self->{s} if $self->{s}; 1 }
+# disconnect while a statement runs (#188, F2 addendum 4): this driver has no
+# other thread, so this is a call from a signal handler (an alarm). Closing
+# under the running query restarts an NPS 7.2 system, so disconnect sends the
+# cancel request and query() closes the connection when the statement has
+# ended.
+sub disconnect {
+    my $self = shift;
+    if ($self->{running} && $self->{s}) {
+        $self->{close_pending} = 1;
+        $self->_send_cancel if defined $self->{backend_pid};
+        return 1;
+    }
+    close delete $self->{s} if $self->{s};
+    1;
+}
 sub last_update_count { $_[0]{last_update_count} }
 
 # ---- low-level reads/writes (message envelope is BIG-endian) ----------------
@@ -367,16 +391,74 @@ sub _send {
     $s->flush;
 }
 
+# Reads go through a buffer (#188). sysread appends to it in place, and the
+# driver moves the read position with single statements, so a die from a
+# signal handler (the usual alarm timeout) never loses a byte. 'resync' is
+# the buffer offset of the next message boundary, or undef where the stream
+# position is not known (an external-table exchange).
+sub _fill {
+    my ($self, $n) = @_;
+    $self->{rbuf} //= '';
+    $self->{rpos} //= 0;
+    while (length($self->{rbuf}) - $self->{rpos} < $n) {
+        if ($self->{rpos} > 65536) {    # compact, all in ONE list assignment
+            ($self->{rbuf}, $self->{rpos}, $self->{resync}) = (
+                substr($self->{rbuf}, $self->{rpos}), 0,
+                defined $self->{resync} ? $self->{resync} - $self->{rpos} : undef);
+        }
+        my $want = $n - (length($self->{rbuf}) - $self->{rpos});
+        my $fd = fileno $self->{s};
+        my $got = defined $fd && $fd >= 0
+            ? $self->{s}->sysread($self->{rbuf}, $want, length $self->{rbuf})
+            : read($self->{s}, $self->{rbuf}, $want, length $self->{rbuf});    # in-memory handle (tests)
+        next if !defined $got && $!{EINTR};    # a signal handler returned (cancel)
+        Carp::croak(length($self->{rbuf}) == $self->{rpos}
+            ? 'connection closed by server' : 'connection closed mid-message') unless $got;
+    }
+}
+sub _take {
+    my ($self, $n) = @_;
+    my $b = substr($self->{rbuf}, $self->{rpos}, $n);
+    $self->{rpos} += $n;
+    return $b;
+}
+sub _buffered {
+    my $self = shift;
+    return '' unless defined $self->{rbuf};
+    return $self->_take(length($self->{rbuf}) - $self->{rpos});
+}
 sub _read {
     my ($self, $n) = @_;
-    my $buf = '';
-    while (length($buf) < $n) {
-        my $r = $self->{s}->read($buf, $n - length($buf), length($buf));
-        Carp::croak('connection closed mid-message') unless $r;
-    }
-    return $buf;
+    return '' if $n <= 0;
+    $self->_fill($n);
+    return $self->_take($n);
 }
 sub _byte { my $self = shift; return $self->_read(1) }
+
+use constant STANDARD_TYPES => 'ZCTDXYNPLEIK';
+use constant MAX_MESSAGE    => 1 << 30;
+
+# #188: frame the next message. A standard message ([type][4-byte marker]
+# [int32 length][body]) is read whole into the buffer, and 'resync' moves to
+# its end, before any of it is parsed. Returns the type byte (consumed).
+sub _next_type {
+    my $self = shift;
+    $self->{resync} = $self->{rpos};      # at a boundary
+    $self->_fill(1);
+    my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+    if (index(STANDARD_TYPES, $t) >= 0) {
+        $self->_fill(9);
+        my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+        if ($len >= 0 && $len <= MAX_MESSAGE) {
+            $self->_fill(9 + $len);
+            $self->{resync} = $self->{rpos} + 9 + $len;
+        }
+    }
+    else {
+        $self->{resync} = undef;          # external table: position not known
+    }
+    return $self->_take(1);
+}
 sub _i32  { my $self = shift; return unpack('l>', $self->_read(4)) }
 sub _body { my $self = shift; return $self->_read($self->_i32) }
 
@@ -392,11 +474,55 @@ sub _expect_n {
 # Run a SQL statement. Row-returning statements give
 #   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ] }
 # (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
+#
+# Timeout and interrupt (#188): a die while a statement runs (the usual
+# `local $SIG{ALRM} = sub { die "timeout\n" }; alarm N` timeout) does not
+# close the socket, because NPS 7.2 restarts when a client closes mid-query.
+# The driver sends the cancel request, reads the answer to ReadyForQuery
+# within $DRAIN_SECONDS, rolls back a transaction that a cancelled BEGIN or
+# COMMIT left open, and then dies with the original error. It closes the
+# connection only if that fails, or if the stream position is not known (an
+# external-table exchange).
+our $DRAIN_SECONDS = 10;
+use constant { CANCEL_SECONDS => 5, CANCEL_REQUEST_CODE => 80877102 };
+
 sub query {
     my ($self, $sql) = @_;
+    Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
+    $self->{running} = ++$self->{stmt_seq};
+    $self->{close_pending} = 0;
+    my @res = eval { $self->_run_query($sql) };
+    my $err = $@;
+    my ($old_alarm, $t0, @noted) = (0, 0);
+    if ($err && $self->{busy} && $self->{s}) {
+        $t0 = Time::HiRes::time();
+        ($old_alarm, @noted) = $self->_recover($sql);
+    }
+    $self->{running} = 0;
+    if ($self->{close_pending}) {    # disconnect() during the statement
+        $self->{close_pending} = 0;
+        $self->_close_quietly;
+    }
+    # Give the caller back its pending alarm (less the drain time), and raise
+    # again each signal that arrived during the drain: the caller's handlers
+    # run now that the statement has ended.
+    if ($old_alarm) {
+        my $left = $old_alarm - (Time::HiRes::time() - $t0);
+        alarm($left >= 1 ? int($left + 0.5) : 1);
+    }
+    kill $_, $$ for @noted;
+    die $err if $err;
+    return $res[0];
+}
+
+sub _run_query {
+    my ($self, $sql) = @_;
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     my $s = $self->{s};
+    $self->{busy} = 1;
+    $self->{tx_tag} = undef;
+    $self->{resync} = undef;              # a partial write: position not known
     print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0" or Carp::croak("write: $!");
     $s->flush;
 
@@ -406,9 +532,10 @@ sub query {
     my $unload_fh;
 
     while (1) {
-        my $r = $self->_byte;
+        my $r = $self->_next_type;
         $self->_read(4);      # 4-byte marker follows every control byte
         if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
+            $self->{busy} = 0;
             # GH #5: the server is ready again, so the connection is back in sync
             # and a recorded containment refusal can now be surfaced.
             if (defined $self->{ext_refused}) {
@@ -465,6 +592,7 @@ sub query {
         elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
             my $tag = $self->_body;
             $tag =~ s/\0.*$//s;
+            $self->_note_tx_tag($tag);
             if    ($tag =~ /^INSERT \d+ (\d+)/)      { $self->{last_update_count} = $1 }
             elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $self->{last_update_count} = $1 }
         }
@@ -502,12 +630,172 @@ sub query {
 sub _drain_to_ready {
     my $self = shift;
     while (1) {
-        my $r = $self->_byte;
+        my $r = $self->_next_type;
         $self->_read(4);
         next if $r eq 'I';
         $self->_body;
-        return if $r eq 'Z';
+        if ($r eq 'Z') { $self->{busy} = 0; return }
     }
+}
+
+# ---- cancel and drain (#188) --------------------------------------------------
+
+# Ask the server to stop the statement that runs on this connection. Call it
+# from a signal handler (for example an alarm handler that does not die).
+# It sends the NPS CancelRequest (int32 16, int32 80877102, backend pid, key)
+# in plaintext on a new connection (NPS has no TLS on that connection; the
+# request carries only the session key), and reads that connection until
+# the server closes it, with ONE 5 s deadline for both. The statement then
+# fails with "Query was cancelled." (or "Current transaction block is
+# aborted ..." inside an NZPLSQL procedure). Returns 1 when the server took
+# the request. When no statement runs it sends nothing and returns 0.
+sub cancel {
+    my $self = shift;
+    return 0 unless $self->{running} && defined $self->{backend_pid};
+    return $self->_send_cancel;
+}
+
+sub _send_cancel {
+    my $self = shift;
+    my $deadline = Time::HiRes::time() + CANCEL_SECONDS;
+    my $c = IO::Socket::INET->new(PeerAddr => $self->{peer_ip} // $self->{host},
+                                  PeerPort => $self->{peer_port} // $self->{port},
+                                  Proto => 'tcp', Timeout => CANCEL_SECONDS);
+    unless ($c) { warn "smartwire: WARNING - the cancel request failed: $!\n"; return 0 }
+    my $ok = 0;
+    if (syswrite($c, pack('l> l> l> l>', 16, CANCEL_REQUEST_CODE,
+                          $self->{backend_pid}, $self->{backend_key})) == 16) {
+        # Read to EOF: the server closes this connection after it has applied
+        # the cancel. Without this wait a late cancel can stop the NEXT
+        # statement of this session.
+        my $sel = IO::Select->new($c);
+        while ((my $left = $deadline - Time::HiRes::time()) > 0) {
+            next unless $sel->can_read($left);
+            my $got = sysread($c, my $junk, 512);
+            next if !defined $got && $!{EINTR};
+            if (!$got) { $ok = 1; last }
+        }
+        warn "smartwire: WARNING - the server did not close the cancel connection within "
+           . CANCEL_SECONDS . " s\n" unless $ok;
+    }
+    close $c;
+    return $ok;
+}
+
+# A die while the statement ran: cancel, drain to 'Z' within ONE deadline,
+# roll back a transaction that a cancelled BEGIN or COMMIT left open, and
+# close only if that fails or the position is not known.
+# Returns the caller's pending alarm (seconds) and the signals that arrived
+# during the drain; query() restores the alarm and raises the signals again.
+sub _recover {
+    my ($self, $sql) = @_;
+    my @noted;    # a second interrupt waits until the drain has ended
+    local $SIG{ALRM} = sub { push @noted, 'ALRM' };
+    local $SIG{INT}  = sub { push @noted, 'INT' };
+    my $old_alarm = alarm 0;
+    $self->_recover_drain($sql);
+    return ($old_alarm, @noted);
+}
+
+sub _recover_drain {
+    my ($self, $sql) = @_;
+    if (!defined $self->{resync}) {
+        warn "smartwire: WARNING - interrupted where the stream position is not known; "
+           . "closing the connection\n";
+        $self->_close_quietly;
+        return;
+    }
+    $self->{rpos} = $self->{resync};      # skip the rest of a framed message
+    $self->_send_cancel if defined $self->{backend_pid};
+    # At half the deadline, send the cancel once more: a first cancel can be
+    # lost (sent before the query started, or ignored). Close only at the end.
+    my $start = Time::HiRes::time();
+    local $self->{resend_at} = defined $self->{backend_pid} ? $start + $DRAIN_SECONDS / 2 : undef;
+    my $ok = eval { $self->_drain_until($start + $DRAIN_SECONDS) };
+    $self->{resend_at} = undef;
+    if ($ok && $self->_rollback_needed($sql)) {
+        my $s = $self->{s};
+        $ok = (print {$s} "P\xff\xff\xff\xffROLLBACK\0") && $s->flush
+           && eval { $self->_drain_until(Time::HiRes::time() + CANCEL_SECONDS) };
+    }
+    return if $ok;
+    warn "smartwire: WARNING - the cancelled statement did not end within $DRAIN_SECONDS s; "
+       . "closing the connection\n";
+    $self->_close_quietly;
+}
+
+sub _note_tx_tag {
+    my ($self, $tag) = @_;
+    my $t = uc $tag; $t =~ s/^\s+|\s+$//g;
+    $self->{tx_tag} = $t if $t =~ /^(?:BEGIN|COMMIT|ROLLBACK)$/;
+}
+
+sub _rollback_needed {
+    my ($self, $sql) = @_;
+    my $tag = $self->{tx_tag} // '';
+    return 1 if $tag eq 'BEGIN';
+    return ($sql =~ /^\s*COMMIT\b/i && $tag ne 'COMMIT' && $tag ne 'ROLLBACK') ? 1 : 0;
+}
+
+# Read standard messages to 'Z' before $deadline. 1 at 'Z'; 0 at the
+# deadline, at EOF, or at a message whose framing is not standard.
+sub _drain_until {
+    my ($self, $deadline) = @_;
+    my $s = $self->{s};
+    my $was_blocking = $s->blocking;
+    $s->blocking(0);
+    my $ok = eval {
+        while (1) {
+            $self->_fill_until(1, $deadline) or return 0;
+            my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+            return 0 if index(STANDARD_TYPES, $t) < 0;
+            $self->_fill_until(9, $deadline) or return 0;
+            my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+            return 0 if $len < 0 || $len > MAX_MESSAGE;
+            $self->_fill_until(9 + $len, $deadline) or return 0;
+            $self->_take(9);
+            my $body = $self->_take($len);
+            if ($t eq 'C') { (my $tag = $body) =~ s/\0.*$//s; $self->_note_tx_tag($tag) }
+            if ($t eq 'Z') { $self->{busy} = 0; return 1 }
+        }
+    };
+    $s->blocking($was_blocking) if $self->{s};
+    return $ok;
+}
+
+sub _fill_until {
+    my ($self, $n, $deadline) = @_;
+    my $s = $self->{s};
+    my $sel = IO::Select->new($s);
+    while (length($self->{rbuf}) - $self->{rpos} < $n) {
+        if (defined $self->{resend_at} && Time::HiRes::time() >= $self->{resend_at}) {
+            $self->{resend_at} = undef;
+            $self->_send_cancel;
+        }
+        my $left = $deadline - Time::HiRes::time();
+        return 0 if $left <= 0;
+        if (defined $self->{resend_at}) {
+            my $r = $self->{resend_at} - Time::HiRes::time();
+            $left = $r if $r < $left;
+            $left = 0.001 if $left <= 0;
+        }
+        my $pending = $s->can('pending') ? $s->pending : 0;
+        next unless $pending || $sel->can_read($left);
+        my $got = $s->sysread($self->{rbuf}, 65536, length $self->{rbuf});
+        if (!defined $got) {
+            next if $!{EINTR} || $!{EAGAIN} || $!{EWOULDBLOCK};
+            return 0;
+        }
+        return 0 unless $got;
+    }
+    return 1;
+}
+
+sub _close_quietly {
+    my $self = shift;
+    my $s = delete $self->{s};
+    close $s if $s;
+    $self->{busy} = 0;
 }
 
 # DDL/DML helper: returns the affected-row count (0 when the tag has none).
