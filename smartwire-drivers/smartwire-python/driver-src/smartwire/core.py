@@ -1693,6 +1693,10 @@ class Connection():
 
             if unix_sock is None and host is not None:
                 self._usock.connect((host, port))
+                # #188: the cancel dials the address of this socket, not a
+                # new DNS lookup of the host name (unbounded, and
+                # round-robin DNS can reach another server).
+                self._cancel_target = tuple(self._usock.getpeername()[:2])
             elif unix_sock is not None:
                 self._usock.connect(unix_sock)
 
@@ -2130,7 +2134,6 @@ class Connection():
         with cv:
             if self._running != seq:
                 return
-            self._timed_out = seq
             ticket = self._cancel_ticket()
             self._cancel_inflight += 1
         try:
@@ -2138,11 +2141,13 @@ class Connection():
         except Exception as exc:
             # s.9.9.3: the statement runs on, and a later error of it is
             # not a timeout.
-            with cv:
-                if self._timed_out == seq:
-                    self._timed_out = None
             self.log.warning("query_timeout: the cancel was not sent, the "
                              "statement runs on: %s", exc)
+        else:
+            # #188: a timeout counts only after a successful send. The end
+            # of the statement waits for this send, so it sees the flag.
+            with cv:
+                self._timed_out = seq
         finally:
             self._cancel_done(cv)
 
@@ -2193,21 +2198,9 @@ class Connection():
                 s.settimeout(left())
                 s.connect(addr)
             else:
-                # socket.create_connection on a host name gives EACH address
-                # a full timeout. Dial one address at a time instead, so
-                # that all addresses share the one deadline.
-                err = None
-                for _af, _st, _pr, _cn, sa in socket.getaddrinfo(
-                        addr[0], addr[1], 0, socket.SOCK_STREAM):
-                    try:
-                        s = socket.create_connection(sa[:2], timeout=left())
-                        break
-                    except OSError as exc:
-                        err = exc
-                        if isinstance(exc, socket.timeout):
-                            break   # the deadline is used up
-                if s is None:
-                    raise err or socket.error("no address for %s" % (addr,))
+                # The target is the numeric peer address of the main
+                # socket: one address, no DNS lookup.
+                s = socket.create_connection(addr, timeout=left())
             s.sendall(packet)
             # #188 (as libpq): the server closes the cancel socket after it
             # has applied the cancel. Wait for that EOF, so that a late
@@ -2439,7 +2432,48 @@ class Connection():
         this raises ConnectionClosedError()
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+
+        #188: when a statement runs on another thread, close() first
+        cancels it and waits until it reached ReadyForQuery (at most
+        DRAIN_SECONDS; the cancel is sent once more at half of it). NPS 7.2
+        restarts when a socket closes under a running query.
         """
+        lock = self._wait_for_running_statement()
+        try:
+            self._close_now()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _wait_for_running_statement(self):
+        """Returns the busy lock, held, or None."""
+        cancel_lock = getattr(self, "_cancel_lock", None)
+        if cancel_lock is None or getattr(self, "_sock", None) is None:
+            return None
+        lock = self._exec_lock()
+        if lock.acquire(blocking=False):
+            return lock     # no statement runs on another thread
+        half = DRAIN_SECONDS / 2.0
+        for attempt in (1, 2):
+            with cancel_lock:
+                running = getattr(self, "_running", None) is not None
+            if running:
+                self.log.warning("close() while a statement runs on another "
+                                 "thread: the driver cancels it (attempt %d) "
+                                 "and waits for its end", attempt)
+                try:
+                    self._cancel_run(None)
+                except Exception as exc:
+                    self.log.warning("close(): the cancel was not sent: %s",
+                                     exc)
+            if lock.acquire(timeout=half):
+                return lock
+        self.log.warning("close(): the statement on another thread did not "
+                         "end in %s s: the socket is closed under it",
+                         DRAIN_SECONDS)
+        return None
+
+    def _close_now(self):
         try:
             # Byte1('X') - Identifies the message as a terminate message.
             # Int32(4) - Message length, including self.
@@ -2749,7 +2783,21 @@ class Connection():
                 if timed_out:
                     self._reopen_reader()
                 self._cancel_for_drain(exc)
-                drained = self._drain_to_z()
+                resend = None
+                if getattr(self, "_backend_key_data", None) is not None:
+                    # F2 addendum 4: a cancel can be lost (sent before the
+                    # backend started the query). If 'Z' has not come at
+                    # half the drain deadline, send it once more.
+                    resend = threading.Timer(DRAIN_SECONDS / 2.0,
+                                             self._resend_cancel, (exc,))
+                    resend.daemon = True
+                    resend.start()
+                try:
+                    drained = self._drain_to_z()
+                finally:
+                    if resend is not None:
+                        resend.cancel()
+                        resend.join()
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
                 why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
@@ -2765,6 +2813,12 @@ class Connection():
         self.in_transaction = False
         self._tx_failed = False
         return self._pending_interrupt
+
+    def _resend_cancel(self, exc):
+        self.log.warning("no ReadyForQuery at half the drain deadline (%s "
+                         "s): the cancel is sent once more",
+                         DRAIN_SECONDS / 2.0)
+        self._cancel_for_drain(exc)
 
     def _note_interrupt(self, ki, where):
         """#188: a second Ctrl-C during the recovery. A close now would

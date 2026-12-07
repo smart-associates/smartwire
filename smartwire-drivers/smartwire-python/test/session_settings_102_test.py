@@ -887,6 +887,19 @@ def test_96_no_key_fails_before_send():
     c.close()
 
 
+def test_188_cancel_dials_the_peer_address():
+    """F2 addendum 4: the cancel dials the address of the main socket, not
+    a new DNS lookup of the host name (unbounded; round-robin DNS can
+    reach another server)."""
+    srv = FakeServer()
+    with _env():
+        c = smartwire.connect(user="u", host="localhost", port=srv.port,
+                              database="d", password="p", securityLevel=0,
+                              logLevel=40)
+    assert c._cancel_target == ("127.0.0.1", srv.port), c._cancel_target
+    c.close()
+
+
 def test_96_send_outside_lock_with_5s_timeout():
     srv = FakeServer()
     with _env():

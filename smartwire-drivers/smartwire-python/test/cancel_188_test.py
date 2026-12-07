@@ -534,51 +534,94 @@ def test_rollback_after_interrupted_begin_has_one_deadline():
     print("ok   the ROLLBACK after an interrupted BEGIN: one deadline")
 
 
-def test_cancel_send_has_one_deadline():
-    """One deadline for the whole cancel dial: a host name with two
-    addresses that do not answer must not get a full
-    CANCEL_CONNECT_TIMEOUT for each (socket.create_connection does)."""
-    c = _connection(FakeNps())
-    c._cancel_target = ("nps.invalid", 5480)
-    c.CANCEL_CONNECT_TIMEOUT = 0.6
-    real_gai, real_socket = socket.getaddrinfo, socket.socket
+class LossyListener(CancelListener):
+    """Ignores the first CancelRequest (it is lost: for example the
+    backend had not started the query yet) and applies the next one."""
 
-    class BlackHole(object):
-        """A socket whose connect waits for its full timeout."""
-        def __init__(self, *args, **kw):
-            self.t = None
+    def _serve(self):
+        while True:
+            try:
+                s, _ = self.sock.accept()
+            except OSError:
+                return
+            data = b""
+            while len(data) < 16:
+                part = s.recv(16 - len(data))
+                if not part:
+                    break
+                data += part
+            self.packets.append(data)
+            self.received.set()
+            if len(self.packets) > 1:
+                self.pending = True
+                time.sleep(self.delay)
+                self.pending = False
+                self.applied.set()
+            s.close()
 
-        def settimeout(self, t):
-            self.t = t
 
-        def connect(self, sa):
-            time.sleep(self.t)
-            raise socket.timeout("timed out")
-
-        def close(self):
-            pass
-
-    def two_addresses(host, port, *args, **kw):
-        if host != "nps.invalid":
-            return real_gai(host, port, *args, **kw)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
-                 ("192.0.2.1", port)),
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "",
-                 ("192.0.2.2", port))]
-    socket.getaddrinfo, socket.socket = two_addresses, BlackHole
-    t0 = time.monotonic()
+def test_lost_cancel_is_sent_again_before_the_deadline():
+    """F2 addendum 4: the first cancel is lost. At half the drain deadline
+    the driver sends it once more; the query ends with the cancel error,
+    and the connection stays open."""
+    lst = LossyListener()
+    srv = SlowNps(lst)
+    c = _conn(srv, lst)
+    _interrupt_first_type_read(srv, KeyboardInterrupt())
+    saved = core.DRAIN_SECONDS
+    core.DRAIN_SECONDS = 2
     try:
         try:
-            c._send_cancel((PID, KEY, False))
-        except core.InterfaceError:
+            c.cursor().execute("CALL sw188_loop()")
+        except KeyboardInterrupt:
             pass
         else:
-            raise AssertionError("no address answered, but no error")
+            raise AssertionError("no KeyboardInterrupt")
     finally:
-        socket.getaddrinfo, socket.socket = real_gai, real_socket
-    took = time.monotonic() - t0
-    assert took < 0.9, "the dial took %.2f s, more than one deadline" % took
-    print("ok   the cancel dial of all addresses shares one deadline")
+        core.DRAIN_SECONDS = saved
+    assert lst.packets == [_packet(), _packet()], lst.packets
+    assert not srv.ran_out, "the query ran out: the second cancel was " \
+        "not sent"
+    assert c._sock is not None, "the drain deadline closed mid-query"
+    assert _select(c, 42) == [[42]]
+    lst.close()
+    print("ok   a lost cancel: sent again at half the deadline, no close")
+
+
+def test_close_from_second_thread_cancels_and_drains():
+    """F2 addendum 4: close() while a query runs on another thread must
+    cancel and drain first, never close the socket under the query."""
+    lst = CancelListener()
+    srv = SlowNps(lst)
+    c = _conn(srv, lst)
+    closed_while_running = []
+    c._usock.close.side_effect = \
+        lambda: closed_while_running.append(srv.running)
+    out = {}
+
+    def run():
+        try:
+            c.cursor().execute("CALL sw188_loop()")
+        except Exception as exc:
+            out["exc"] = exc
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    for _ in range(100):
+        if srv.running:
+            break
+        time.sleep(0.01)
+    assert srv.running, "the query did not start"
+    c.close()
+    t.join(10)
+    assert closed_while_running == [False], \
+        "close() closed the socket under a running query: %r" \
+        % (closed_while_running,)
+    assert lst.packets == [_packet()], lst.packets
+    assert not srv.ran_out
+    assert "cancelled" in str(out.get("exc")), out
+    assert c._sock is None
+    lst.close()
+    print("ok   close() during a query: cancel, drain, then close")
 
 
 if __name__ == "__main__":
