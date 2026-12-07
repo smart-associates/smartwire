@@ -413,11 +413,128 @@ func TestNoticesAreKept152(t *testing.T) {
 	if got := cn.Notices(); len(got) != maxNotices || got[0] != "NOTICE:  n5" || got[99] != "NOTICE:  n104" {
 		t.Fatalf("capped notices: %d, first %q", len(got), got[0])
 	}
-	if len(seen) != 107 {
-		t.Fatalf("handler saw %d notices, want 107", len(seen))
+	// The handler gets the notices that each statement keeps: 1 + 1 + 100.
+	if len(seen) != 102 {
+		t.Fatalf("handler saw %d notices, want 102", len(seen))
 	}
 	queryOne(t, cn, "SELECT 46")
 	if got := cn.Notices(); len(got) != 0 {
 		t.Fatalf("notices of the last statement leak into the next: %q", got)
+	}
+}
+
+// Rule F: notices are capped by bytes too; the oldest go first.
+func TestNoticesAreCappedByBytes152(t *testing.T) {
+	big := strings.Repeat("x", 600<<10)
+	cn, _ := scriptedConn(wireNotice("NOTICE:  a"+big), wireNotice("NOTICE:  b"+big), wireTagReady("EXPLAIN"))
+	if err := guarded(t, "explain", cn, func() error { _, err := cn.Exec("EXPLAIN x", nil); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if got := cn.Notices(); len(got) != 1 || !strings.HasPrefix(got[0], "NOTICE:  b") {
+		t.Fatalf("kept %d notices, want only the newest", len(got))
+	}
+}
+
+// Rule G: a notice handler that always panics changes nothing: the server
+// error is returned, the transaction is still failed, the next statement is
+// refused and Commit reports the rollback.
+func TestPanickingNoticeHandlerChangesNothing152(t *testing.T) {
+	cn, fc := scriptedConn(
+		wireNotice("NOTICE:  x\n"), wireTagReady("BEGIN"),
+		wireNotice("NOTICE:  y\n"), wireError("ERROR:  Divide by 0\n"), wireReady(),
+		wireNotice("NOTICE:  z\n"), wireTagReady("ROLLBACK"))
+	cn.noticeHandler = func(string) { panic("handler failure") }
+	var tx driver.Tx
+	if err := guarded(t, "begin", cn, func() (err error) { tx, err = cn.Begin(); return }); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	err := guarded(t, "1/0", cn, func() error { _, err := cn.Exec("SELECT 1/0", nil); return err })
+	if err == nil || !strings.Contains(err.Error(), "Divide by 0") {
+		t.Fatalf("SELECT 1/0: err = %v, want the server error", err)
+	}
+	sent := fc.written.Len()
+	wantCode(t, "next statement", guarded(t, "insert", cn, func() error { _, err := cn.Exec("INSERT INTO t VALUES (1)", nil); return err }), "25P02")
+	if fc.written.Len() != sent {
+		t.Fatal("a refused statement went to the server")
+	}
+	wantCode(t, "Commit", guarded(t, "commit", cn, tx.Commit), "40000")
+	if cn.isInTransaction() || cn.bad {
+		t.Fatalf("after Commit: in transaction=%v bad=%v", cn.isInTransaction(), cn.bad)
+	}
+}
+
+// Rule F: bad bytes in a row close the connection; the next query gets a
+// clear closed error and sends nothing.
+func TestBadRowBytesCloseTheConnection152(t *testing.T) {
+	bad := wireFrame('D', append([]byte{0x80}, be32(1<<20)...)) // value longer than the body
+	cn, fc := scriptedConn(wirePortal(), wireRowDesc("A"), bad, wireTag("SELECT"), wireReady(), wireSelect("A", "47"), wireReady())
+	err := guarded(t, "bad row", cn, func() error {
+		r, err := cn.Query("SELECT a", nil)
+		if err != nil {
+			return err
+		}
+		return r.Next(make([]driver.Value, 1))
+	})
+	wantProtocolError(t, "bad row", cn, err)
+	sent := fc.written.Len()
+	if _, err := cn.Query("SELECT 47", nil); err != driver.ErrBadConn {
+		t.Fatalf("next query: err = %v, want driver.ErrBadConn", err)
+	}
+	if fc.written.Len() != sent {
+		t.Fatal("a query went out on a closed connection")
+	}
+}
+
+// A value that does not decode is an error for that row; the frame was read
+// whole, so Close reads to 'Z' and the next query gets its own answer.
+func TestDecodeErrorKeepsTheStreamInStep152(t *testing.T) {
+	cn, _ := scriptedConn(wirePortal(), wireRowDesc("A"), wireDataRow("x1"), wireDataRow("2"), wireTag("SELECT"), wireReady(),
+		wireSelect("A", "48"), wireReady())
+	var nextErr, closeErr error
+	if err := guarded(t, "decode", cn, func() error {
+		r, err := cn.Query("SELECT a", nil)
+		if err != nil {
+			return err
+		}
+		nextErr = r.Next(make([]driver.Value, 1))
+		closeErr = r.Close()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if nextErr == nil || closeErr != nil || cn.bad {
+		t.Fatalf("decode error: next=%v close=%v bad=%v", nextErr, closeErr, cn.bad)
+	}
+	if got := queryOne(t, cn, "SELECT 48"); len(got) != 1 || got[0] != "48" {
+		t.Fatalf("next statement read %v, want [48]", got)
+	}
+}
+
+// Rule F: a cancel mid-row. database/sql closes the rows; the server ends
+// the cancelled query with 'E' and 'Z'. The next query gets its own answer,
+// not the rest of the cancelled one.
+func TestCancelMidRowsNextQueryGetsItsOwnAnswer152(t *testing.T) {
+	cn, _ := scriptedConn(
+		wirePortal(), wireRowDesc("A"), wireDataRow("1"), wireDataRow("2"),
+		wireError("ERROR:  Query was cancelled.\n"), wireReady(),
+		wireSelect("A", "49"), wireReady())
+	if err := guarded(t, "cancel", cn, func() error {
+		r, err := cn.Query("SELECT a FROM big", nil)
+		if err != nil {
+			return err
+		}
+		if err := r.Next(make([]driver.Value, 1)); err != nil {
+			return err
+		}
+		r.Close() // the cancel error is the answer of the cancelled query
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cn.bad {
+		t.Fatal("the connection is bad after a drained cancel")
+	}
+	if got := queryOne(t, cn, "SELECT 49"); len(got) != 1 || got[0] != "49" {
+		t.Fatalf("next statement read %v, want [49]", got)
 	}
 }

@@ -557,6 +557,7 @@ type conn struct {
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
 	notices       []string
+	noticeBytes   int
 	noticeHandler func(string)
 	// unloadFile is the client-side file of a running unload ('u' to 'U').
 	unloadFile *os.File

@@ -104,6 +104,14 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 		go func() {
 			select {
 			case <-done:
+				// GH #152, coordinator rule F: the statement is interrupted
+				// before its 'Z'. A past deadline makes the read in progress
+				// (or the drain in rows.Close) fail at once; finish then
+				// marks the connection bad, so it is closed and never reads
+				// the rest of this answer as the answer of the next query.
+				// The server cancel below cannot be relied on: the driver
+				// does not keep the cancel key of an NPS session.
+				_ = cn.c.SetDeadline(time.Now())
 				// At this point the function level context is canceled,
 				// so it must not be used for the additional network
 				// request to cancel the query.
@@ -119,6 +127,12 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 		return func() {
 			select {
 			case <-finished:
+				// The context ended while the statement ran: close the
+				// connection and forget its transaction state.
+				cn.bad = true
+				cn.respOpen = false
+				cn.txnStatus = txnStatusIdle
+				_ = cn.c.Close()
 			case finished <- struct{}{}:
 			}
 		}

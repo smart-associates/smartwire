@@ -12,11 +12,13 @@ package smartwire
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func live152Hosts(t *testing.T) []string {
@@ -126,6 +128,7 @@ func TestLive152(t *testing.T) {
 			t.Run("transactions on the pool", func(t *testing.T) { liveTxPool(t, host, db) })
 			t.Run("transactions on one pinned conn", func(t *testing.T) { liveTxPinned(t, host, db) })
 			t.Run("transaction as SQL text", func(t *testing.T) { liveTxText(t, host, db) })
+			t.Run("cancel mid-rows", func(t *testing.T) { liveCancel(t, db) })
 			conn, err := db.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -400,5 +403,67 @@ func liveNotices(t *testing.T, host string, conn *sql.Conn) {
 	}
 	if len(seen) != 1 || !strings.Contains(seen[0], "Output style is") {
 		t.Fatalf("handler saw %q", seen)
+	}
+}
+
+// Rule F: a context cancel while rows stream. The next query on the same
+// connection must get its own answer or a clear closed error, never the
+// rest of the cancelled answer; the pool then gives a working connection.
+func liveCancel(t *testing.T, db *sql.DB) {
+	ctx := context.Background()
+	db.ExecContext(ctx, "DROP TABLE SWG_152_C IF EXISTS")
+	if _, err := db.ExecContext(ctx, "CREATE TABLE SWG_152_C (a INTEGER) DISTRIBUTE ON (a)"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.ExecContext(ctx, "DROP TABLE SWG_152_C"); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	}()
+	db.ExecContext(ctx, "INSERT INTO SWG_152_C VALUES (1)")
+	for i := 0; i < 10; i++ {
+		if _, err := db.ExecContext(ctx, "INSERT INTO SWG_152_C SELECT a + (SELECT MAX(a) FROM SWG_152_C) FROM SWG_152_C"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for round := 0; round < 3; round++ {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		rows, err := conn.QueryContext(cctx, "SELECT x.a FROM SWG_152_C x, SWG_152_C y")
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if !rows.Next() {
+			cancel()
+			t.Fatalf("no first row: %v", rows.Err())
+		}
+		cancel()
+		start := time.Now()
+		for rows.Next() {
+		}
+		rows.Close()
+		if d := time.Since(start); d > 15*time.Second {
+			t.Fatalf("the cancel took %v", d)
+		}
+		want := 900 + round
+		var got int
+		err = conn.QueryRowContext(ctx, fmt.Sprintf("SELECT %d", want)).Scan(&got)
+		if err == nil && got != want {
+			t.Fatalf("after the cancel: SELECT %d read %d (the cancelled answer)", want, got)
+		}
+		if err != nil && !errors.Is(err, driver.ErrBadConn) {
+			t.Fatalf("after the cancel: err = %v, want driver.ErrBadConn or the answer", err)
+		}
+		conn.Close()
+		if got := queryInt(t, db, fmt.Sprintf("SELECT %d", want)); got != want {
+			t.Fatalf("pool after the cancel: read %d", got)
+		}
+	}
+	if got := queryInt(t, db, "SELECT COUNT(*) FROM SWG_152_C"); got != 1024 {
+		t.Fatalf("COUNT(*) = %d, want 1024", got)
 	}
 }

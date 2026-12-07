@@ -28,6 +28,11 @@ import (
 // arrive, the oldest go first.
 const maxNotices = 100
 
+// maxNoticeBytes caps the total text of the notices that one statement keeps
+// (GH #152, coordinator rule F): a large EXPLAIN or GROOM output must not grow
+// the client without bound. The oldest notices go first.
+const maxNoticeBytes = 1 << 20
+
 // NoticeReader gives the server notices (NoticeResponse messages) of the last
 // statement on a connection: EXPLAIN plans, SHOW answers, GROOM progress,
 // "already a transaction in progress", and so on. Each text is the server
@@ -53,12 +58,36 @@ func (cn *conn) Notices() []string {
 func (cn *conn) addNotice(text string) {
 	text = strings.TrimRight(text, "\r\n\t ")
 	elog.Infoln("notice:", text)
-	if len(cn.notices) >= maxNotices {
-		cn.notices = append(cn.notices[:0], cn.notices[1:]...)
+	if len(text) > maxNoticeBytes {
+		text = text[:maxNoticeBytes]
 	}
 	cn.notices = append(cn.notices, text)
-	if h := cn.noticeHandler; h != nil {
-		h(text)
+	cn.noticeBytes += len(text)
+	for len(cn.notices) > maxNotices || cn.noticeBytes > maxNoticeBytes {
+		cn.noticeBytes -= len(cn.notices[0])
+		cn.notices = cn.notices[1:]
+	}
+}
+
+// dispatchNotices gives the notices of the statement to the handler. It runs
+// only after the response is read to its 'Z' and the transaction state is
+// updated, so a handler that panics or blocks cannot change what the driver
+// knows or returns (coordinator rule G). A panic in the handler is logged and
+// does not reach the caller.
+func (cn *conn) dispatchNotices() {
+	h := cn.noticeHandler
+	if h == nil {
+		return
+	}
+	for _, text := range cn.Notices() {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					elog.Fatalf(chopPath(funName()), "the notice handler panicked: %v", r)
+				}
+			}()
+			h(text)
+		}()
 	}
 }
 
@@ -123,6 +152,10 @@ func firstKeyword(q string) string {
 // turns COMMIT into ROLLBACK: then send is "ROLLBACK" and after is the error
 // to return when the rollback is done.
 func (cn *conn) startStatement(query string) (send string, after error, err error) {
+	// The notices belong to this call, also when the driver refuses it
+	// before the send.
+	cn.notices = nil
+	cn.noticeBytes = 0
 	if cn.respOpen {
 		if derr := cn.drainResponse(); derr != nil {
 			elog.Infoln("an unread earlier response ended with:", derr)
@@ -132,7 +165,6 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 		}
 	}
 	cn.respGen++
-	cn.notices = nil
 	cn.respErr = nil
 	cn.respAbort = false
 	if cn.txnStatus == txnStatusInFailedTransaction {
@@ -245,6 +277,7 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 			if err == nil && cn.respAbort {
 				err = errTxAborted()
 			}
+			cn.dispatchNotices()
 			return typ, nil, "", err
 		case 'N':
 			b := cn.recvBody()
