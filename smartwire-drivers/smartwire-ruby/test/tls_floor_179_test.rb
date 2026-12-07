@@ -96,4 +96,45 @@ check(res[:version] == 'TLSv1.2' && res[:after_tls].to_s.bytesize.positive?,
       "TLS 1.2 AES256-SHA256 (NPS 7.2): must connect, got #{res.inspect} #{err.inspect}")
 puts 'ok #179 TLS 1.2 with the static-RSA suite AES256-SHA256 still connects'
 
+# Non-TLS bytes after 'S' (a plaintext 'E' frame, a proxy, the wrong port):
+# OpenSSL says "wrong version number" or "record layer failure". This is not
+# a TLS version problem, so the error must not name enable_tls_v12.
+def run_plaintext_answer
+  server = TCPServer.new('127.0.0.1', 0)
+  t = Thread.new do
+    c = server.accept
+    2.times { read_frame(c); c.write('N') }
+    read_frame(c); c.write('S')
+    read_frame(c)
+    c.write("EFATAL:  not a TLS server\0" * 4)
+    sleep 1
+    c.close
+  end
+  err = nil
+  old = $stderr
+  $stderr = StringIO.new
+  begin
+    Timeout.timeout(15) do
+      SmartWire::Client.connect(host: '127.0.0.1', port: server.addr[1], database: 'D',
+                                user: 'u', password: 'p', security_level: 2)
+    end
+  rescue StandardError => e
+    err = e
+  ensure
+    $stderr = old
+  end
+  t.join(5)
+  err
+ensure
+  server&.close
+end
+
+err = run_plaintext_answer
+NON_TLS = 'the server answered with non-TLS bytes after accepting TLS; check the host and port'
+check(!err.nil? && !err.message.include?('enable_tls_v12'),
+      "non-TLS answer: the error must not name enable_tls_v12, got #{err.inspect}")
+check(!err.nil? && err.message.include?(NON_TLS),
+      "non-TLS answer: the error must say to check the host and port, got #{err.inspect}")
+puts 'ok #179 non-TLS bytes after S: no enable_tls_v12 text, the error names host and port'
+
 exit($failures.zero? ? 0 : 1)

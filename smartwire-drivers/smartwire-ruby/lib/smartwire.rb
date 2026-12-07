@@ -846,7 +846,12 @@ module SmartWire
     TLS_CIPHERS = 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:AES128-SHA256:' \
                   'AES256-SHA:AES128-SHA@SECLEVEL=1'
     TLS_FLOOR_FIX = 'set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart'
-    TLS_VERSION_FAILURE = /protocol version|unsupported protocol|wrong version number|version too low|no protocols available/i
+    # Only a real version refusal names the fix. "wrong version number" and
+    # "record layer failure" mean the server sent non-TLS bytes after 'S' (a
+    # plaintext 'E' frame, a proxy, the wrong port), not an old TLS version.
+    TLS_VERSION_FAILURE = /protocol version|unsupported protocol|version too low|no protocols available/i
+    TLS_NOT_TLS = /wrong version number|record layer failure|packet length too long|http request/i
+    TLS_NOT_TLS_TEXT = 'the server answered with non-TLS bytes after accepting TLS; check the host and port'
 
     def upgrade_tls
       mode = (@ssl_verify || 'none').to_s.strip.downcase
@@ -897,6 +902,7 @@ module SmartWire
       begin
         ssl.connect
       rescue OpenSSL::SSL::SSLError => e
+        raise Error, "TLS handshake failed: #{TLS_NOT_TLS_TEXT} (#{e.message})." if e.message.match?(TLS_NOT_TLS)
         if e.message.match?(TLS_VERSION_FAILURE)
           raise Error, "TLS handshake failed: the server offers no TLS 1.2 or later (#{e.message}). " \
                        "This driver needs TLS 1.2: on the appliance, #{TLS_FLOOR_FIX}."
