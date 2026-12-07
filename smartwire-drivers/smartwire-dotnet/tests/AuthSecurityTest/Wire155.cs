@@ -68,6 +68,14 @@ internal static class Wire155
                     if (c < 0) return;
                     string sql = Encoding.UTF8.GetString(q.ToArray());
                     lock (Sql) Sql.Add(sql);
+                    if (sql == "DROPCONN")
+                    {
+                        // a reply cut off in the middle, then the socket closes
+                        ns.Write(new byte[] { (byte)'T', 0xFF, 0xFF });
+                        ns.Flush();
+                        return;
+                    }
+                    if (sql == "SLOW") Thread.Sleep(1500);
                     ns.Write(Answer(sql));
                     ns.Flush();
                 }
@@ -90,6 +98,16 @@ internal static class Wire155
                 if (st.Length == 0 || st.StartsWith("--")) continue;
                 string u = st.ToUpperInvariant();
                 if (u == "EMPTYQ") { o.Add(EmptyQuery); continue; }
+                if (u == "SLOW") { o.Add(RowDesc("S", 23)); o.Add(Row("1")); o.Add(Tag("SELECT")); continue; }
+                if (u == "BADROW") { o.Add(Row("1")); o.Add(Tag("SELECT")); continue; } // 'D' before 'T'
+                if (u == "BADUTF8") { o.Add(RowDesc("B", 25)); o.Add(Frame('D', Cat(new byte[] { 0x80 }, BE(6), new byte[] { 0xC3, 0x28 }))); o.Add(Tag("SELECT")); continue; }
+                if (u == "BIGNOTICE")
+                {
+                    for (int i = 0; i < 40; i++) o.Add(Notice($"NOTICE:  {i} " + new string('x', 64 * 1024)));
+                    o.Add(Tag("SET VARIABLE"));
+                    continue;
+                }
+                if (u == "SELECT VERSION()") { o.Add(RowDesc("VERSION", 25)); o.Add(Row("Release 11.2.0.0 [Build 1]")); o.Add(Tag("SELECT")); continue; }
                 if (u == "ABORTED")
                 {
                     o.Add(Notice("NOTICE:  current transaction is aborted, queries ignored until end of transaction block"));
@@ -125,6 +143,7 @@ internal static class Wire155
                 {
                     if (_inTx) _failed = true;
                     o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Divide by 0\n\0")));
+                    o.Add(Notice("NOTICE:  after the error"));
                     break; // NPS skips the rest of the text
                 }
                 else if (u.StartsWith("INSERT INTO T VALUES ("))
@@ -243,6 +262,108 @@ internal static class Wire155
         SqlTextTransactions();
         Notices();
         MultiStatement();
+        Review169();
+    }
+
+    // ---- PR #169 review: rules F and G -----------------------------------
+    static void Review169()
+    {
+        // G: an InfoMessage handler that always throws changes nothing.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            int calls = 0;
+            c.InfoMessage += (_, _) => { calls++; throw new InvalidOperationException("handler boom"); };
+            var tx = c.BeginTransaction();
+            T.Check(NonQuery(c, "INSERT INTO T VALUES (7)") == "1", "G: insert 7");
+            string e = NonQuery(c, "EXPLAIN SELECT 1; SELECT 1/0");
+            T.Check(e.Contains("Divide by 0"), $"G: the server error stays the thrown error: {e}");
+            T.Check(calls > 0, "G: the handler ran");
+            string i8 = NonQuery(c, "INSERT INTO T VALUES (8)");
+            T.Check(i8.StartsWith("[25P02]"), $"G: next statement gives 25P02: {i8}");
+            string cm = Err(tx.Commit);
+            T.Check(cm.StartsWith("[40000]"), $"G: Commit gives 40000: {cm}");
+            T.Check(!f.Table.Contains(7), "G: nothing committed");
+            T.Check(NonQuery(c, "BEGIN; EXPLAIN SELECT 1").StartsWith("IOE") == false && c.InTransaction, "G: 'BEGIN; EXPLAIN' leaves the transaction open");
+            NonQuery(c, "SELECT 1/0");
+            string sc = NonQuery(c, "COMMIT");
+            T.Check(sc.StartsWith("[40000]"), $"G: COMMIT SQL after the error gives 40000: {sc}");
+            T.Check(Scalar(c, "SELECT 5") == "5", "G: the connection works");
+        }
+        // The flag "was it sent" is reset before a refusal before the send.
+        {
+            using var f = new Nps();
+            var c = Open(f);
+            var tx = c.BeginTransaction();
+            c.Close();
+            string e = NonQuery(c, "INSERT INTO T VALUES (1)");
+            T.Check(e.Contains("closed"), $"LastSent: a statement after Close fails: {e}");
+            T.Check(!c.InTransaction, "LastSent: the BEGIN tags of the old query are not replayed");
+            T.Check(Err(tx.Commit).StartsWith("[40000]"), "LastSent: Commit after Close gives 40000");
+        }
+        // F: a connection lost in the middle of a reply is closed, and the
+        // transaction flags are cleared.
+        {
+            using var f = new Nps();
+            var c = Open(f);
+            var tx = c.BeginTransaction();
+            string e = Time(() => NonQuery(c, "DROPCONN"));
+            T.Check(e.Contains("closed") && !e.StartsWith("BAD"), $"F: a cut reply is a SmartWireException that says closed: {e}");
+            T.Check(c.State == ConnectionState.Closed && !c.InTransaction, $"F: the connection is closed and not in a transaction: {c.State} {c.InTransaction}");
+            string cm = Err(tx.Commit);
+            T.Check(cm.StartsWith("[40000]"), $"F: Commit after the lost connection gives 40000: {cm}");
+            string d = Err(tx.Dispose);
+            T.Check(d == "OK", $"F: Dispose does not throw: {d}");
+            string b = Err(() => c.BeginTransaction());
+            T.Check(!b.Contains("already in progress"), $"F: no stale 'already in progress': {b}");
+        }
+        // F: a parser or decode error in the middle of a reply.
+        foreach (var bad in new[] { "BADROW", "BADUTF8" })
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            string e = Time(() => NonQuery(c, bad));
+            // BADROW is a parser error. Invalid UTF-8 decodes with U+FFFD, as
+            // before; either way the stream must stay in step.
+            T.Check(bad == "BADUTF8" ? !e.StartsWith("BAD") : e != "0" && !e.StartsWith("BAD"), $"F: {bad}: {e}");
+            string next = Time(() => Scalar(c, "SELECT 42"));
+            T.Check(next == "42" || next.Contains("closed"), $"F: after {bad} the next query gives its own answer or 'closed': {next}");
+        }
+        // F: a second call while one runs fails fast; nothing interleaves.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            var t1 = Task.Run(() => Scalar(c, "SLOW"));
+            Thread.Sleep(300);
+            string second = Time(() => Scalar(c, "SELECT 9"));
+            T.Check(second.Contains("busy"), $"F: a concurrent call fails with busy: {second}");
+            T.Check(t1.Wait(10000) && t1.Result == "1", $"F: the running call gets its own answer: {(t1.IsCompleted ? t1.Result : "hang")}");
+            T.Check(Scalar(c, "SELECT 10") == "10", "F: the next call gets its own answer");
+        }
+        // ServerVersion in a failed transaction.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            NonQuery(c, "SELECT 1/0");
+            string v = "";
+            string e = Err(() => v = c.ServerVersion);
+            T.Check(e == "OK" && v.Contains("11.2"), $"ServerVersion in a failed transaction: {e} {v}");
+            tx.Rollback();
+        }
+        // Notices: a byte cap, and the notices after an 'E' are kept.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "BIGNOTICE";
+            cmd.ExecuteNonQuery();
+            long bytes = cmd.Notices.Sum(n => (long)n.Length);
+            T.Check(bytes <= 1024 * 1024 && cmd.Notices.Count > 0 && cmd.Notices[^1].Contains("39 "), $"notices: at most 1 MiB, newest kept: {bytes} bytes, {cmd.Notices.Count}");
+            cmd.CommandText = "SELECT 1/0";
+            Err(() => cmd.ExecuteNonQuery());
+            T.Check(cmd.Notices.Any(n => n.Contains("after the error")), $"notices: a notice after 'E' is kept: {string.Join("|", cmd.Notices)}");
+        }
     }
 
     // ---- A ---------------------------------------------------------------

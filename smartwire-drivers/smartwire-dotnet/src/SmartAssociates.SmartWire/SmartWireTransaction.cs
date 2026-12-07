@@ -80,8 +80,10 @@ public sealed class SmartWireTransaction : DbTransaction
             // ADO.NET: a transaction disposed without Commit rolls back.
             // Dispose must not throw, so a failure goes to stderr.
             try { Rollback(); }
-            catch (Exception e) when (e is SmartWireException or InvalidOperationException)
+            catch (Exception e)
             {
+                // #155: any type (an I/O error too); Dispose often runs while
+                // another exception unwinds, and must not hide it.
                 string w = $"smartwire: WARNING - the rollback of a disposed transaction failed: {e.Message}";
                 Console.Error.WriteLine(w);
                 SessionSettings.Debug?.Invoke(w);

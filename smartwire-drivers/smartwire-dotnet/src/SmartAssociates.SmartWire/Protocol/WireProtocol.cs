@@ -726,13 +726,44 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     public NpsResult? Query(string sql)
     {
-        // (#29) a load error ends the session and closes the connection
-        if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-        lock (_runLock) { _runId++; _running = true; }
-        LastSent = false;
-        try { return QueryCore(sql); }
-        finally { lock (_runLock) _running = false; }
+        // #155 rule F: one statement at a time. A second caller fails before
+        // its write, so two replies never interleave on the stream.
+        if (!Monitor.TryEnter(_ioLock)) throw new SmartWireException(BusyError);
+        try
+        {
+            // #155 rule G: reset before any refusal, so a refusal never
+            // replays the tags of the statement before it.
+            LastSent = false;
+            // (#29) a load error ends the session and closes the connection
+            if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
+            lock (_runLock) { _runId++; _running = true; }
+            _inStep = false;
+            try { return QueryCore(sql); }
+            catch (Exception e) when (LastSent && !_inStep)
+            {
+                // #155 rule F: the reply was not read to its 'Z', so the next
+                // statement would read the rest of this one. Close.
+                Dispose();
+                if (e is SmartWireException && e.Message.Contains("connection is closed", StringComparison.Ordinal)) throw;
+                throw new SmartWireException(
+                    $"{e.Message}; the connection is closed, because the reply was not read to its end", e);
+            }
+            finally { lock (_runLock) _running = false; }
+        }
+        finally { Monitor.Exit(_ioLock); }
     }
+
+    private readonly object _ioLock = new();
+    /// <summary>Held for one send-and-read; the connection holds it around
+    /// its transaction tracking too.</summary>
+    internal object IoLock => _ioLock;
+    internal const string BusyError =
+        "connection busy: another statement runs on this connection; use one connection per thread";
+    /// <summary>The last query's reply was read (or drained) to its 'Z'.</summary>
+    private bool _inStep = true;
+
+    /// <summary>True after Dispose (or a close on an out-of-step reply).</summary>
+    internal bool IsClosed => _tcp is null && !_streamOnly;
 
     // ---- #102: cancel ---------------------------------------------------------
 
@@ -850,6 +881,24 @@ public sealed class WireProtocol : IDisposable
     /// change, so the transaction state must not change either.</summary>
     internal bool LastSent { get; private set; }
     internal const int MaxNotices = 100;
+    /// <summary>#155: at most this many characters of notices per statement.</summary>
+    internal const int MaxNoticeChars = 1024 * 1024;
+    private long _noticeChars;
+
+    /// <summary>9.7 and #155: keep the newest notices of one statement, at
+    /// most MaxNotices and MaxNoticeChars; drop the oldest.</summary>
+    private void AddNotice(byte[] body)
+    {
+        string n = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
+        if (n.Length > MaxNoticeChars) n = n[^MaxNoticeChars..];
+        LastNotices.Add(n);
+        _noticeChars += n.Length;
+        while (LastNotices.Count > MaxNotices || _noticeChars > MaxNoticeChars)
+        {
+            _noticeChars -= LastNotices[0].Length;
+            LastNotices.RemoveAt(0);
+        }
+    }
 
     private NpsResult? QueryCore(string sql)
     {
@@ -860,14 +909,16 @@ public sealed class WireProtocol : IDisposable
         msg[0] = (byte)'P';
         msg[1] = msg[2] = msg[3] = msg[4] = 0xFF;
         q.CopyTo(msg, 5);
+        // Set before the write: a part of a failed write can reach the server.
+        LastSent = true;
         _s.Write(msg);
         _s.Flush();
-        LastSent = true;
 
         NpsResult? res = null;      // the result set of the current statement
         NpsResult? lastSet = null;  // the return value: the last result set
         LastUpdateCount = -1;
         LastNotices.Clear();
+        _noticeChars = 0;
         LastResults.Clear();
         LastTags.Clear();
         SawAbortState = false;
@@ -885,6 +936,7 @@ public sealed class WireProtocol : IDisposable
                         ReadN(ReadI32());
                         // A result set with no 'C' tag still belongs to the caller.
                         if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
+                        _inStep = true;
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
                         // be surfaced as this statement's failure.
@@ -984,9 +1036,7 @@ public sealed class WireProtocol : IDisposable
                         throw new SmartWireException(emsg);
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)
-                        // 9.7: keep only the last MaxNotices of one statement
-                        if (LastNotices.Count >= MaxNotices) LastNotices.RemoveAt(0);
-                        LastNotices.Add(Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim());
+                        AddNotice(ReadN(ReadI32()));
                         break;
                     case 'P': case 'L': // portal / log
                         ReadN(ReadI32());
@@ -1042,8 +1092,9 @@ public sealed class WireProtocol : IDisposable
             byte r = ReadByte();
             ReadN(4);
             // Every message here has a length, 'I' too (#155, measured).
-            ReadN(ReadI32());
-            if (r == 'Z') return;
+            var body = ReadN(ReadI32());
+            if (r == 'N') AddNotice(body); // #155: keep a notice after the error
+            if (r == 'Z') { _inStep = true; return; }
         }
     }
 
@@ -1654,6 +1705,7 @@ public sealed class WireProtocol : IDisposable
         try { _s.Dispose(); } catch { /* closing */ }
         _tcp?.Dispose();
         _tcp = null;
+        _streamOnly = false; // a test stream is closed too
     }
 
     // ---- helpers -------------------------------------------------------------

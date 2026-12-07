@@ -95,15 +95,19 @@ public sealed class SmartWireConnection : DbConnection
 
     public override string Database => Wire.Database;
     public override string DataSource => Wire.Host;
+    /// <summary>The server's version() text, read once at Open (#155: so it
+    /// works also in a failed transaction).</summary>
     public override string ServerVersion
     {
         get
         {
-            var r = Tracked("SELECT version()", Wire.Query)
-                ?? throw new SmartWireException("version() returned nothing");
-            return r.Rows[0][0] ?? "";
+            if (_serverVersion is not null) return _serverVersion;
+            var r = Tracked("SELECT version()", Wire.Query);
+            if (r is not { Rows.Count: > 0 }) throw new SmartWireException("version() returned nothing");
+            return _serverVersion = r.Rows[0][0] ?? "";
         }
     }
+    private string? _serverVersion;
     // (#29) the server can end the session (a load error), so ask the wire too
     public override ConnectionState State => _state == ConnectionState.Open && !Wire.IsOpen ? ConnectionState.Closed : _state;
 
@@ -155,6 +159,10 @@ public sealed class SmartWireConnection : DbConnection
             Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
             ApplySession(session);
             _state = ConnectionState.Open;
+            // #155: read once here, so ServerVersion works in a failed transaction.
+            // A reply with no row leaves it null; ServerVersion then asks again.
+            var v = Tracked("SELECT version()", Wire.Query);
+            _serverVersion = v is { Rows.Count: > 0 } ? v.Rows[0][0] ?? "" : null;
         }
         catch (Exception e) when (e is not SmartWireException)
         {
@@ -203,9 +211,7 @@ public sealed class SmartWireConnection : DbConnection
         Wire.Dispose();
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
-        _apiTx?.Ended("CLOSED");
-        _apiTx = null;
-        _inTx = _txFailed = false;
+        WireClosed();
     }
 
     protected override void Dispose(bool disposing)
@@ -281,42 +287,61 @@ public sealed class SmartWireConnection : DbConnection
     /// </summary>
     internal T Tracked<T>(string sql, Func<string, T> send)
     {
-        _notices = Array.Empty<string>();
-        if (_txFailed)
-        {
-            string kw = FirstKeyword(sql);
-            if (kw == "COMMIT")
-            {
-                // A COMMIT of a failed transaction rolls back on the server.
-                // Say so: send ROLLBACK and fail, so nothing reads as committed.
-                Tracked("ROLLBACK", Wire.Query);
-                throw new SmartWireException(
-                    "the transaction was rolled back, not committed: a statement in it failed", "40000");
-            }
-            if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
-        }
-        T r;
+        // #155 rule F: one statement at a time, refused before any state change.
+        if (!Monitor.TryEnter(Wire.IoLock)) throw new SmartWireException(WireProtocol.BusyError);
         try
         {
-            r = send(sql);
-        }
-        catch (SmartWireException) when (Wire.LastSent)
-        {
+            _notices = Array.Empty<string>();
+            if (_txFailed)
+            {
+                string kw = FirstKeyword(sql);
+                if (kw == "COMMIT")
+                {
+                    // A COMMIT of a failed transaction rolls back on the server.
+                    // Say so: send ROLLBACK and fail, so nothing reads as committed.
+                    Tracked("ROLLBACK", Wire.Query);
+                    throw new SmartWireException(
+                        "the transaction was rolled back, not committed: a statement in it failed", "40000");
+                }
+                if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
+            }
+            T r;
+            try
+            {
+                r = send(sql);
+            }
+            catch (Exception) when (Wire.LastSent)
+            {
+                // #155 rule G: the state first, then the user's handler.
+                if (Wire.IsClosed) WireClosed();
+                else
+                {
+                    // "BEGIN; bad" ends with the BEGIN applied, and then failed.
+                    if (_inTx) _txFailed = true;
+                    Track();
+                    if (_inTx) _txFailed = true;
+                }
+                PublishNotices();
+                throw;
+            }
+            bool ignored = Track();
+            if (ignored) { _inTx = true; _txFailed = true; }
             PublishNotices();
-            // "BEGIN; bad" ends with the BEGIN applied, and then failed.
-            if (_inTx) _txFailed = true;
-            Track();
-            if (_inTx) _txFailed = true;
-            throw;
+            if (ignored)
+                throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
+            return r;
         }
-        PublishNotices();
-        if (Track())
-        {
-            _inTx = true;
-            _txFailed = true;
-            throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
-        }
-        return r;
+        finally { Monitor.Exit(Wire.IoLock); }
+    }
+
+    /// <summary>The wire closed the session (rule F, or the server ended
+    /// it): the server rolled back any open transaction.</summary>
+    private void WireClosed()
+    {
+        _apiTx?.Ended("CLOSED");
+        _apiTx = null;
+        _inTx = _txFailed = false;
+        _state = ConnectionState.Closed;
     }
 
     /// <summary>Follow the command tags of the last query text in order;
@@ -341,10 +366,20 @@ public sealed class SmartWireConnection : DbConnection
         return Wire.SawAbortState;
     }
 
+    /// <summary>Raise InfoMessage. #155 rule G: it runs after the state
+    /// update, and an exception from the user's handler is logged, never
+    /// thrown, so it cannot hide the server error or skip the state.</summary>
     private void PublishNotices()
     {
         _notices = Wire.LastNotices.ToArray();
-        if (_notices.Count > 0) InfoMessage?.Invoke(this, new SmartWireNoticeEventArgs(_notices));
+        if (_notices.Count == 0 || InfoMessage is null) return;
+        try { InfoMessage(this, new SmartWireNoticeEventArgs(_notices)); }
+        catch (Exception e)
+        {
+            string w = $"smartwire: WARNING - an InfoMessage handler threw {e.GetType().Name}: {e.Message}";
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
     }
 
     /// <summary>The first keyword after blanks and comments, upper case.</summary>
@@ -407,14 +442,14 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", Wire.Query);
         }
-        catch (SmartWireException e)
+        catch (Exception e)
         {
             // The outcome is not known: end the transaction, so the next
             // statement starts clean, and never report a commit.
-            if (_inTx)
+            if (_inTx && !Wire.IsClosed)
             {
                 try { Tracked("ROLLBACK", Wire.Query); }
-                catch (SmartWireException re)
+                catch (Exception re)
                 {
                     string w = $"smartwire: WARNING - ROLLBACK after a failed COMMIT failed: {re.Message}";
                     Console.Error.WriteLine(w);

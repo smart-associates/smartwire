@@ -95,11 +95,56 @@ sealed class Live
             NonQuery(c, "DROP TABLE SWN_155_TX IF EXISTS");
             Check(NonQuery(c, "CREATE TABLE SWN_155_TX (a INTEGER) DISTRIBUTE ON (a)") == "0", "create SWN_155_TX");
         }
+        Console.WriteLine($"[{_host}] section EmptySql");
         EmptySql();
+        Console.WriteLine($"[{_host}] section ApiTransactions");
         ApiTransactions();
+        Console.WriteLine($"[{_host}] section SqlTextTransactions");
         SqlTextTransactions();
+        Console.WriteLine($"[{_host}] section Notices");
         Notices();
+        Console.WriteLine($"[{_host}] section MultiStatement");
         MultiStatement();
+        Console.WriteLine($"[{_host}] section Review169");
+        Review169();
+    }
+
+    // ---- PR #169 review: rules F and G -------------------------------------
+    void Review169()
+    {
+        using var c = Open();
+        NonQuery(c, "DELETE FROM SWN_155_TX");
+        // G: an InfoMessage handler that always throws changes nothing.
+        c.InfoMessage += (_, _) => throw new InvalidOperationException("handler boom");
+        var tx = c.BeginTransaction();
+        NonQuery(c, "INSERT INTO SWN_155_TX VALUES (7)");
+        string e = NonQuery(c, "EXPLAIN SELECT 1; SELECT 1/0");
+        Check(!e.Contains("handler boom") && e != "0", $"G: the server error stays the thrown error: {e}");
+        string i8 = NonQuery(c, "INSERT INTO SWN_155_TX VALUES (8)");
+        Check(i8.StartsWith("[25P02]"), $"G: next statement gives 25P02: {i8}");
+        // ServerVersion works in a failed transaction (read at Open).
+        string v = "";
+        string ve = Err(() => v = c.ServerVersion);
+        Check(ve == "OK" && v.Contains("Release"), $"ServerVersion in a failed transaction: {ve} {v}");
+        Check(Err(tx.Commit).StartsWith("[40000]"), "G: Commit gives 40000");
+        Check(Committed() == "", $"G: nothing committed: {Committed()}");
+        Check(NonQuery(c, "BEGIN; EXPLAIN SELECT 1") == "0" && c.InTransaction, "G: 'BEGIN; EXPLAIN' keeps the transaction open");
+        NonQuery(c, "SELECT 1/0");
+        Check(NonQuery(c, "COMMIT").StartsWith("[40000]"), "G: COMMIT SQL after the error gives 40000");
+        // F: a second call while one runs fails fast; nothing interleaves.
+        using var c2 = Open();
+        // Threads race on one connection. Each call must give its own answer
+        // or fail at once with "busy"; never the answer of another call.
+        int busy = 0, wrong = 0;
+        Parallel.For(0, 40, i =>
+        {
+            string r = Scalar(c2, $"SELECT {100 + i}");
+            if (r.Contains("busy")) Interlocked.Increment(ref busy);
+            else if (r != (100 + i).ToString()) { Interlocked.Increment(ref wrong); Console.WriteLine($"[{_host}] wrong answer for {100 + i}: {r}"); }
+        });
+        Check(wrong == 0, $"F: concurrent calls never get another call's answer ({busy} busy, {wrong} wrong)");
+        Console.WriteLine($"[{_host}] concurrent calls: {busy} of 40 refused as busy, {wrong} wrong");
+        Check(Scalar(c2, "SELECT 10") == "10", "F: the next call gets its own answer");
     }
 
     public void Cleanup()

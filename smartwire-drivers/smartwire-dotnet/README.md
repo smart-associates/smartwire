@@ -63,6 +63,31 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   `ExecuteNonQuery` and `RecordsAffected` add up the INSERT, UPDATE and
   DELETE counts of all statements. An error in any statement throws.
 - An empty or blank `CommandText` throws, and nothing goes to the server.
+- `cmd.Transaction` is not checked, as in Npgsql. NPS has one session per
+  connection, so every command on a connection runs in that connection's
+  open transaction, set or not.
+- An `InfoMessage` handler runs after the driver has read the whole reply
+  and updated the transaction state. An exception from the handler goes to
+  stderr as a WARNING; it never replaces the server error.
+- One connection runs one statement at a time. A second call from another
+  thread fails at once with "connection busy". If a reply cannot be read to
+  its end (a lost socket, a malformed message), the driver closes the
+  connection, and the server rolls back an open transaction.
+- `ServerVersion` is read once at `Open`, so it also works in a failed
+  transaction. `Open` therefore runs `SELECT version()`.
+- Notices: at most 100 and at most 1 MiB of text per statement; the oldest
+  go first. A notice that comes after an error is kept.
+
+### Release notes: behaviour changes in #155
+
+- `ExecuteScalar` of a multi-statement text returns the value from the
+  FIRST result set. Before, it returned the value from the last one.
+- An error in statement k of a multi-statement text throws. The result sets
+  of statements 1 to k-1 are not returned. This is deliberate: a failed
+  text must never read as a partial success.
+- `ExecuteReader` of a statement with no result set (INSERT, EXPLAIN, SHOW)
+  returns a reader with `FieldCount` 0. Before, it threw "statement
+  returned no result set".
 
 ## Client type and REMOTESOURCE (#107)
 

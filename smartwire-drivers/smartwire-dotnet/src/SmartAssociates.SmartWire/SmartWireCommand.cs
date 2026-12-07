@@ -128,8 +128,8 @@ public sealed class SmartWireCommand : DbCommand
         Notices = Array.Empty<string>();
         try
         {
-            conn.Tracked(sql, RunTimed);
-            return new List<Protocol.NpsStatementResult>(wire.LastResults);
+            // Copy the results while the connection lock is held.
+            return conn.Tracked(sql, s => { RunTimed(s); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
         }
         finally
         {
