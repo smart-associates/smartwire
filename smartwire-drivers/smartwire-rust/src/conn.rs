@@ -314,6 +314,14 @@ pub struct ConnectOpts {
     pub require_forward_secrecy: bool,
 }
 
+/// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
+/// database, user and password. Build options with
+/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
+/// field added in a later release does not break your code.
+impl Default for ConnectOpts {
+    fn default() -> Self { ConnectOpts::new("", "", "", "") }
+}
+
 impl ConnectOpts {
     pub fn new(host: &str, database: &str, user: &str, password: &str) -> Self {
         ConnectOpts {
@@ -3515,6 +3523,18 @@ mod tests {
         let e = Connection::connect(&o).err().expect("refused");
         assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
         assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
+    /// so a new field does not break them; the defaults equal new().
+    #[test]
+    fn connect_opts_default_matches_new() {
+        let o = ConnectOpts { host: "h".into(), database: "d".into(), user: "u".into(),
+                              password: "p".into(), ..Default::default() };
+        let n = ConnectOpts::new("h", "d", "u", "p");
+        assert_eq!(format!("{o:?}"), format!("{n:?}"));
+        assert_eq!((o.port, o.security_level, o.ssl_verify.as_str(), o.require_forward_secrecy),
+                   (5480, 0, "none", false));
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
