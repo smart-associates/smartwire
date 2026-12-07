@@ -1591,8 +1591,11 @@ def _warn_unverified_tls_once() -> None:
 # #179: OpenSSL reasons for a protocol-version failure. An NPS 7.x rack with
 # only "ssl = true" offers SSLv3/TLS 1.0 and fails with one of these.
 _TLS_VERSION_REASONS = {"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
-                        "NO_PROTOCOLS_AVAILABLE", "WRONG_SSL_VERSION", "VERSION_TOO_LOW",
-                        "WRONG_VERSION_NUMBER"}
+                        "NO_PROTOCOLS_AVAILABLE"}
+# Not a version refusal: the bytes after 'S' were not TLS at all (a
+# plaintext error frame, a proxy, a wrong port).
+_TLS_NOT_TLS_REASONS = {"WRONG_VERSION_NUMBER", "WRONG_SSL_VERSION", "RECORD_LAYER_FAILURE",
+                        "PACKET_LENGTH_TOO_LONG", "HTTP_REQUEST", "UNKNOWN_PROTOCOL"}
 
 
 def _forward_secret(protocol: str, cipher: str) -> bool:
@@ -1799,7 +1802,16 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                 raise SmartWireError(
                     f"TLS handshake failed: the server offers no TLS 1.2 or newer ({e});"
                     " set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart") from e
+            if reason in _TLS_NOT_TLS_REASONS:
+                raise SmartWireError(
+                    f"TLS handshake failed: the server answered with non-TLS bytes after"
+                    f" accepting TLS ({e}); check the host and port") from e
             raise SmartWireError(f"TLS handshake failed: {e}") from e
+        except BaseException:
+            # #179 review: a reset, an EOF or a cancel in the handshake must
+            # close the transport too.
+            c._abandon()
+            raise
         # Python 3.9 has no StreamWriter.start_tls(); repointing the
         # transports is the documented recipe for stream-level STARTTLS.
         writer._transport = new_transport          # noqa: SLF001

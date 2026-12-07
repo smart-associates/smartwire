@@ -15,8 +15,10 @@ import os
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
@@ -121,6 +123,34 @@ async def attempt(ctx, **kw):
     return srv, err
 
 
+class NonTlsServer(threading.Thread):
+    """Answers 'S', then plaintext bytes (an 'E' frame) instead of TLS."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+
+    def run(self):
+        c, _ = self.sock.accept()
+        try:
+            for answer in (b"N", b"N", b"S"):
+                n = struct.unpack(">i", FakeNpsTls._exact(c, 4))[0]
+                FakeNpsTls._exact(c, n - 4)
+                c.sendall(answer)
+            n = struct.unpack(">i", FakeNpsTls._exact(c, 4))[0]   # SSL_CONNECT
+            FakeNpsTls._exact(c, n - 4)
+            c.recv(65536)                                          # the ClientHello
+            c.sendall(b"EFATAL:  this is not a TLS server\n\0" + b"\0" * 64)
+        except OSError:
+            pass
+        finally:
+            c.close()
+            self.sock.close()
+
+
 async def main():
     ctx = smartwire_async._build_ssl_context("none", None)
     names = [c["name"] for c in ctx.get_ciphers()]
@@ -150,6 +180,31 @@ async def main():
             check(srv.tls_info is None and b"DUMMYUSER" not in srv.after_tls,
                   f"{name}: no session, nothing of the login sent")
             print(f"ok   {name}-only server refused: {err}")
+
+    # A non-TLS answer after 'S' is not a protocol-version refusal.
+    srv = NonTlsServer()
+    srv.start()
+    err = None
+    try:
+        await asyncio.wait_for(smartwire_async.connect(
+            host="127.0.0.1", port=srv.port, database="db", user="DUMMYUSER",
+            password="pw", security_level=3), 10)
+    except Exception as e:
+        err = e
+    check(isinstance(err, SmartWireError) and "enable_tls_v12" not in str(err)
+          and "non-TLS" in str(err), f"non-TLS reply: no enable_tls_v12 advice: {err!r}")
+    print(f"ok   non-TLS reply after 'S': {err}")
+
+    # The host's OpenSSL policy can hide a missing floor (RHEL sets
+    # MinProtocol TLSv1.2). Run the test once more with an empty OpenSSL
+    # configuration, so it fires on any host.
+    if not os.environ.get("SW_FLOOR_MINIMAL_CONF"):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "openssl.cnf")
+            open(conf, "w").close()
+            env = dict(os.environ, OPENSSL_CONF=conf, SW_FLOOR_MINIMAL_CONF="1")
+            rc = subprocess.run([sys.executable, os.path.abspath(__file__)], env=env).returncode
+            check(rc == 0, "the floor test also passes under an empty OpenSSL configuration")
 
     print(f"[OK] tls_floor_179_test: {checks} checks passed")
 
