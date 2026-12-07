@@ -166,6 +166,9 @@ build/krb_e2e: test/krb_e2e.c build/libsmartwire.a
 # are actually ENFORCED (GH #3, GH #5). Needs SMARTWIRE_TEST_HOSTS and the
 # appliance certificates on disk, so it is opt-in like krb_e2e above rather
 # than part of either default target: `make build/verify_e2e`.
+build/tls_policy_e2e: test/tls_policy_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/tls_policy_e2e.c build/libsmartwire.a $(LDLIBS)
+
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
