@@ -86,7 +86,7 @@ class SmartWireStatement implements Statement {
                     }
                 }), timeout, java.util.concurrent.TimeUnit.SECONDS);
             }
-            return wire.query(sql);
+            return connection.statementQuery(sql);   // #140: BEGIN first in manual-commit mode
         } catch (IOException e) {
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is

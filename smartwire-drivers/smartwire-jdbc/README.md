@@ -99,6 +99,45 @@ try (CallableStatement cs = conn.prepareCall("{? = call MYDB.ADMIN.ADD_DAYS(?, ?
   `withProcedureName(...)` alone, Spring treats the `RETURN_VALUE` row as an
   OUT argument, and the driver refuses it.
 
+## Transactions
+
+Auto-commit is the default: every statement commits on its own. With
+`setAutoCommit(false)`, statements run in one transaction until `commit()`
+or `rollback()`:
+
+```java
+conn.setAutoCommit(false);
+try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?, ?)")) {
+    ps.setInt(1, 1); ps.setString(2, "a"); ps.executeUpdate();
+    ps.setInt(1, 2); ps.setString(2, "b"); ps.executeUpdate();
+    conn.commit();
+} catch (SQLException e) {
+    conn.rollback();
+    throw e;
+}
+```
+
+- The driver sends BEGIN before the first statement of a transaction, not at
+  `setAutoCommit(false)`.
+- DDL and external-table loads are part of the transaction and roll back too.
+- After a statement fails inside a transaction, NPS ignores every later
+  statement and turns COMMIT into a rollback. The driver therefore throws
+  SQLSTATE 25P02 for every later statement, and `commit()` rolls back and
+  throws SQLSTATE 40000. Call `rollback()` to start again.
+- `commit()` and `rollback()` in auto-commit mode throw SQLSTATE 25000,
+  unless SQL text opened a transaction with BEGIN.
+- The driver follows BEGIN, COMMIT and ROLLBACK that you send as SQL text.
+  A COMMIT or ROLLBACK inside a multi-statement text ends the transaction:
+  in manual-commit mode, the statements after it in the same text run in
+  auto-commit, and `rollback()` cannot undo them. The driver logs a warning.
+- `setAutoCommit(true)` commits an open transaction.
+- Closing the connection with an open transaction rolls it back.
+- NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
+  accepts the lower levels and runs them as SERIALIZABLE, as JDBC allows.
+  `getTransactionIsolation()` returns `TRANSACTION_SERIALIZABLE`.
+- NPS refuses some statements inside a transaction, for example
+  `GROOM TABLE` and `GENERATE STATISTICS`. Run them in auto-commit mode.
+
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
