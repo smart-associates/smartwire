@@ -99,10 +99,13 @@ def main():
             for level in (3, 2):
                 srv, warn, err = attempt(sha1, securityLevel=level)
                 check(isinstance(err, core.InterfaceError)
-                      and "no shared cipher" in str(err),
+                      and "no shared cipher or other handshake parameter"
+                      in str(err),
                       "level %d, no shared cipher: %r" % (level, err))
                 check(srv.after == b"", "level %d: bytes after the failed "
                       "handshake: %r" % (level, srv.after))
+                check(srv.eof is True, "level %d: the TCP session is "
+                      "closed after the failed handshake" % level)
             print("ok   no shared cipher: a clear error, nothing sent after "
                   "(levels 3 and 2): %s" % err)
 
@@ -115,9 +118,51 @@ def main():
                   "no shared protocol: %r" % (err,))
             check(srv.after == b"", "bytes after the failed handshake: %r"
                   % (srv.after,))
+            check(srv.eof is True, "the TCP session is closed after the "
+                  "failed handshake")
             print("ok   no shared protocol version: a clear error: %s" % err)
+
+            # ssl={'ciphers': ...} overrides the driver's list.
+            srv, warn, err = attempt(rsa, securityLevel=3, ssl={
+                "ciphers": "ECDHE-RSA-AES256-GCM-SHA384"})
+            check(isinstance(err, core.InterfaceError)
+                  and "no shared cipher" in str(err),
+                  "the override is used (no RSA suite left): %r" % (err,))
+            srv, warn, err = attempt(rsa, securityLevel=3,
+                                     ssl={"ciphers": "AES256-SHA256"})
+            check(srv.tls_info == ("TLSv1.2", "AES256-SHA256")
+                  and b"DUMMYUSER" in srv.after,
+                  "override AES256-SHA256 connects: %r" % (err,))
+            print("ok   ssl={'ciphers': ...} overrides the cipher list")
+
+            # A bad cipher string is an error, never a cleartext fallback
+            # (level 2 could fall back before).
+            srv, warn, err = attempt(ecdhe, securityLevel=2,
+                                     ssl={"ciphers": "NO-SUCH-CIPHER"})
+            check(isinstance(err, core.InterfaceError)
+                  and "ciphers" in str(err) and srv.after == b""
+                  and srv.eof is True,
+                  "bad cipher string at level 2: %r after=%r eof=%r"
+                  % (err, srv.after, srv.eof))
+            print("ok   a bad cipher string raises, no cleartext fallback: "
+                  "%s" % err)
     finally:
         ssl.create_default_context = _orig
+
+    # The list excludes what the stock list excludes.
+    from smartwire import handshake
+    for name, ctx in (("stock", _stock_default()),
+                      ("system", ssl.create_default_context())):
+        ctx.set_ciphers(handshake.TLS_CIPHERS)
+        names = [c["name"] for c in ctx.get_ciphers()
+                 if not c["name"].startswith("TLS_")]
+        bad = [n for n in names if n.endswith("-SHA") or "DSS" in n
+               or "CCM" in n]
+        check(bad == [], "%s: SHA1-MAC, DSS or CCM suites: %s" % (name, bad))
+        check("AES256-SHA256" in names, "%s: AES256-SHA256 is in the list"
+              % name)
+    print("ok   the cipher list has no SHA1-MAC, DSS or CCM suite, and has "
+          "AES256-SHA256")
     print("[OK] tls_ciphers_202_test: %d checks passed" % fs.checks)
 
 

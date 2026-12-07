@@ -134,13 +134,17 @@ CLEARTEXT_REFUSAL = (
 
 # #202: the client cipher list. Forward-secret suites first, then the
 # static-RSA AES suites that NPS 7.2 needs. No 3DES, RC4, MD5 or
-# unauthenticated suites.
+# unauthenticated suites, and (as the stock CPython list) no SHA-1 MAC,
+# DSS or AES-CCM suites. ssl={'ciphers': '...'} replaces this list, for
+# example ciphers='PROFILE=SYSTEM' for the system crypto policy (RHEL,
+# FIPS) where OpenSSL supports it.
 TLS_CIPHERS = ("ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:ECDHE+AES:DHE+AES:"
                "AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:"
-               "AES128-SHA256:!aNULL:!eNULL:!MD5:!3DES:!RC4")
+               "AES128-SHA256:!aNULL:!eNULL:!MD5:!3DES:!RC4:!SHA1:!aDSS:"
+               "!AESCCM")
 
-_NO_CIPHER = ("NO_SHARED_CIPHER", "SSLV3_ALERT_HANDSHAKE_FAILURE",
-              "NO_CIPHERS_AVAILABLE", "NO_SUITABLE_SIGNATURE_ALGORITHM")
+_NO_CIPHER = ("NO_SHARED_CIPHER", "NO_CIPHERS_AVAILABLE",
+              "NO_SUITABLE_SIGNATURE_ALGORITHM")
 _NO_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
                 "WRONG_VERSION_NUMBER", "NO_PROTOCOLS_AVAILABLE",
                 "VERSION_TOO_LOW", "VERSION_TOO_HIGH")
@@ -155,6 +159,10 @@ def tls_failure_cause(err):
         return "the server certificate failed verification"
     if reason in _NO_CIPHER:
         return "no shared cipher with the server"
+    if reason == "SSLV3_ALERT_HANDSHAKE_FAILURE":
+        # The server's alert does not say which parameter failed.
+        return ("no shared cipher or other handshake parameter with the "
+                "server")
     if reason in _NO_PROTOCOL:
         return "no shared TLS protocol version with the server"
     return "TLS error " + (reason or type(err).__name__)
@@ -465,10 +473,7 @@ class Handshake():
                     # #202: name the cause. Before, this read only "Error in
                     # handshake". The handshake has started, so there is no
                     # fallback to cleartext at any securityLevel.
-                    try:
-                        self._usock.close()
-                    except OSError:
-                        pass
+                    self.close_hard()
                     raise core.InterfaceError(
                         "TLS handshake failed: %s (%s); the connection was "
                         "closed before authentication"
@@ -498,14 +503,9 @@ class Handshake():
                         # #202: stock CPython 3.10+ sets a default cipher
                         # list with no static-RSA key exchange, and NPS 7.2
                         # offers only static RSA (AES256-SHA256): no TLS to
-                        # 7.2 at all. Set the list here, so it does not
-                        # depend on how Python was built. Forward-secret
-                        # suites come first; the static-RSA AES suites are
-                        # for NPS 7.2 (#134 warns about them, and
-                        # require_forward_secrecy refuses them). TLS 1.3
-                        # suites, the protocol floor and the security level
-                        # are not changed.
-                        ssl_context.set_ciphers(TLS_CIPHERS)
+                        # 7.2 at all. The list is set below, outside this
+                        # try, so a bad list can never fall back to
+                        # cleartext.
                         # check_hostname must be set before verify_mode.
                         ssl_context.check_hostname = (verify_mode == 'full')
                         if verify_mode == 'none':
@@ -551,6 +551,22 @@ class Handshake():
                         self.log.warning("Problem establishing "
                                          "secured session")
                         return False
+
+                    # #202: the driver's own cipher list, so that it does
+                    # not depend on how Python was built. Forward-secret
+                    # suites first; the static-RSA AES suites are for NPS
+                    # 7.2 (#134 warns about them, require_forward_secrecy
+                    # refuses them). TLS 1.3 suites, the protocol floor and
+                    # the security level are not changed.
+                    ciphers = self.ssl_params.get('ciphers') or TLS_CIPHERS
+                    try:
+                        ssl_context.set_ciphers(ciphers)
+                    except ssl.SSLError as cipher_err:
+                        self.close_hard()
+                        raise core.InterfaceError(
+                            "the TLS cipher list is invalid (ssl ciphers=%r: "
+                            "%s); the connection was closed before "
+                            "authentication" % (ciphers, cipher_err))
 
                 if beresp == b'N':
                     # The answer byte arrives in CLEARTEXT, before any TLS

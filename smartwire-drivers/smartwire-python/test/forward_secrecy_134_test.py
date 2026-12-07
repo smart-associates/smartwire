@@ -82,6 +82,7 @@ class FakeNpsTls(threading.Thread):
         self.after = b""
         self.eof = False          # the client closed the TCP session
         self.level = None         # the securityLevel the client asked for
+        self.tls_error = None     # the server side of a failed handshake
         self.tls_info = None
         self.error = None
 
@@ -139,7 +140,18 @@ class FakeNpsTls(threading.Thread):
                 self.eof = True           # the client closed before TLS
                 c.close()
                 return
-            t = self.ctx.wrap_socket(c, server_side=True)
+            t = self.ctx.wrap_socket(c, server_side=True,
+                                     do_handshake_on_connect=False)
+            try:
+                t.do_handshake()
+            except ssl.SSLError as e:
+                # A failed handshake: is the TCP session closed by the
+                # client? Read the plain socket under the TLS object.
+                self.tls_error = e
+                raw = socket.socket(fileno=t.detach())
+                self._record(raw)
+                raw.close()
+                return
             self.tls_info = (t.version(), t.cipher()[0])
             try:
                 t.sendall(b"N")           # the last answer, inside TLS

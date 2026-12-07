@@ -75,9 +75,18 @@ DHE suites first, then the static-RSA AES suites that NPS 7.2 needs
 `AES128-SHA256`). Before, the list came from the Python build, and stock
 CPython 3.10+ (python.org, Ubuntu, Windows, macOS) has no static-RSA suite,
 so TLS to NPS 7.2 failed with "Error in handshake". TLS 1.3 suites, the
-protocol floor and the security level do not change. A handshake that
-fails now names the cause (no shared cipher, no shared protocol version,
-certificate verification) and never falls back to cleartext.
+protocol floor and the security level do not change. Like the stock
+CPython list, the driver's list has no SHA-1 MAC, DSS or AES-CCM suite. A
+handshake that fails now names the cause (no shared cipher, no shared
+protocol version, certificate verification) and never falls back to
+cleartext.
+
+The driver's list replaces the cipher list of the system crypto policy
+(for example on RHEL, or in FIPS mode). To use another list, pass
+`ssl={'ciphers': '<OpenSSL cipher string>'}`. To restore the system
+policy, pass `ssl={'ciphers': 'PROFILE=SYSTEM'}` where the system OpenSSL
+supports it. An invalid string raises `InterfaceError` before any login
+byte.
 
 ## Kerberos authentication
 
