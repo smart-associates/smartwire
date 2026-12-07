@@ -22,6 +22,14 @@ smartwire_value` — UTF-8, NULL = SQL NULL) → `smartwire_result_free` / `smar
 `smartwire_update_count`, `smartwire_error`. DDL/DML return an EMPTY result (0 cols),
 NULL return = error (connection stays usable after server errors — the
 library drains to ReadyForQuery).
+(#153) `smartwire_query_multi` + `smartwire_next_result` return one result per
+statement (`smartwire_query` returns the last row-returning result, and the last non-negative count); `smartwire_result_tag`,
+`smartwire_result_update_count`; `smartwire_notice_count` / `smartwire_notice` /
+`smartwire_set_notice_callback` for EXPLAIN, SHOW and other notices;
+`smartwire_transaction_status`. Empty SQL is refused; after an error inside
+BEGIN every statement but ROLLBACK is refused (25P02) and COMMIT becomes
+ROLLBACK plus an error (40000). EmptyQueryResponse 'I' carries a length (1)
+like every other frame on NPS 7.2 and 11.2.
 
 ## Design decisions (locked)
 - **Announce as ODBC (client type 2) — the universal client type.** One code path for
@@ -44,6 +52,7 @@ library drains to ReadyForQuery).
 make                       # build/libsmartwire.so + build/libsmartwire.a
 make check                 # offline checks: error-frame decode, exported version
 make test                  # check + live E2E + TLS against both lab generations
+make build/protocol_sync_e2e # opt-in (#153): SMARTWIRE_TEST_HOSTS/_USER/_PASSWORD/_DB
 make build/verify_e2e      # opt-in: proves ssl_verify + exttab containment are enforced
                            #   SMARTWIRE_TEST_HOSTS="a,b" ./build/verify_e2e
 make build/krb_e2e         # opt-in: needs a kinit'd ticket and a Kerberos-mapped user

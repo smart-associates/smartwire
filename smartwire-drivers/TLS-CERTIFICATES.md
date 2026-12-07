@@ -297,6 +297,32 @@ the appliance declines TLS, the security level is below 3 and no verification is
 requested. A failed handshake gives the real OpenSSL reason rather than a bare
 "handshake failed".
 
+**JDBC to NPS 7.x needs a JVM that allows static-RSA key exchange.** NPS 7.x
+offers only `TLS_RSA_*` cipher suites (no ECDHE or DHE). Upstream JDK builds,
+such as Temurin, list `TLS_RSA_*` in `jdk.tls.disabledAlgorithms`, so the TLS
+handshake fails with `handshake_failure`. RHEL OpenJDK uses the system crypto
+policy, which allows static RSA, so it connects. NPS 11.x negotiates ECDHE and
+works with every JVM. The setting applies to the whole JVM, so the driver does
+not change it. When the handshake fails for this reason, the driver error names
+the fix. To allow static RSA in one JVM:
+
+1. Print the JVM list: `java -XshowSettings:security:properties -version`.
+2. Copy the `jdk.tls.disabledAlgorithms` value without the `TLS_RSA_*` entry into a file, for example `allow-static-rsa.security`:
+
+   ```
+   jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
+       MD5withRSA, DH keySize < 1024, EC keySize < 224, 3DES_EDE_CBC, anon, \
+       NULL, ECDH, rsa_pkcs1_sha1 usage HandshakeSignature, \
+       ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature
+   ```
+
+3. Start the JVM with `-Djava.security.properties=/path/to/allow-static-rsa.security`.
+
+Use one `=`: the file then overrides only that property. Two `==` replace the
+whole `java.security` file. The example list is from Temurin 17; copy the list
+from your own JVM. Static RSA has no forward secrecy (see #134), so prefer
+NPS 11.x where you can.
+
 **Verification stays opt-in in the drivers, permanently.** Appliances in the
 field have the broken default. Turning verification on by default would break
 every working TLS connection the moment someone upgraded a driver, which is the

@@ -106,12 +106,15 @@ public class SmartWirePreparedStatementLiteralTest {
         check(e.equals("INSERT INTO t VALUES ('a', NULL)"), "ordinary SQL: " + e);
         check(new SmartWirePreparedStatement(null, null, "SELECT 1 -- ?").getParameterMetaData()
                 .getParameterCount() == 0, "'?' in a comment is not counted");
-        for (String bad : new String[] {"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* n */ ?", "SELECT /* /* ? */ ? */ ?"}) {
+        // #185: block comments nest, as on the server; the '?' inside a nested comment is not a placeholder.
+        String f = r("SELECT /* /* ? */ ? */ ?", "x");
+        check(f.equals("SELECT /* /* ? */ ? */ 'x'"), "nested block comment: " + f);
+        for (String bad : new String[] {"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* n */ ?"}) {
             try {
                 new SmartWirePreparedStatement(null, null, bad);
                 check(false, "unterminated construct must fail: " + bad);
             } catch (SQLException ex) {
-                check(ex.getMessage().startsWith("unterminated") || ex.getMessage().startsWith("nested"), "refusal message: " + ex.getMessage());
+                check(ex.getMessage().startsWith("unterminated"), "refusal message: " + ex.getMessage());
             }
         }
     }

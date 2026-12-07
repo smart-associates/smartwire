@@ -92,8 +92,43 @@ sub _warn_unverified_tls_once {
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
 
+# #134: true when a TLS session with this protocol and OpenSSL cipher name
+# has forward secrecy. TLS 1.3 always has it. Below TLS 1.3 only an ephemeral
+# (EC)DHE key exchange has it; RSA key exchange (for example AES256-SHA256,
+# which NPS 7.2 negotiates) and plain PSK do not.
+sub forward_secret {
+    my ($protocol, $cipher) = @_;
+    return 1 if ($protocol // '') eq 'TLSv1.3';
+    return (($cipher // '') =~ /^(?:ECDHE|DHE|EDH)-/) ? 1 : 0;
+}
+
+# require_forward_secrecy accepts 1/0, true/false, yes/no, on/off (any case)
+# and undef (= false). Any other value is refused, so a misspelt value never
+# drops the protection in silence.
+sub _bool_option {
+    my ($name, $v) = @_;
+    return 0 unless defined $v;
+    (my $t = lc $v) =~ s/^\s+|\s+$//g;
+    return 1 if $t =~ /^(?:1|true|yes|on)$/;
+    return 0 if $t =~ /^(?:0|false|no|off|)$/;
+    Carp::croak("$name must be 1/0, true/false, yes/no or on/off (got '$v')");
+}
+
+use constant FS_NEEDS_TLS =>
+    'require_forward_secrecy needs a TLS session, but the server declined TLS '
+  . '(or the security level allows cleartext); the connection was closed before '
+  . 'authentication.';
+
 sub connect {
     my ($class, %o) = @_;
+    my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
+    my $lvl = $o{security_level} // 0;
+    if ($require_fs) {
+        # #134: the option needs TLS. Level 1 (only unsecured) never asks for
+        # it: refuse before any I/O. Level 0 asks for TLS like level 2.
+        Carp::croak(FS_NEEDS_TLS) if $lvl == 1;
+        $lvl = 2 if $lvl == 0;
+    }
     my $self = bless {
         host     => $o{host},
         database => $o{database},
@@ -141,7 +176,6 @@ sub connect {
 
     # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
     # upgrade the socket in place); 'N' = proceed in the clear.
-    my $lvl = $o{security_level} // 0;
     $self->_send(pack('nN', HSV2_SSL_NEGOTIATE, $lvl));
     my $sec = $self->_byte;
     if ($sec eq 'S') {
@@ -207,8 +241,31 @@ sub connect {
               . "subjectAltName and is long expired, so neither ca nor full can pass against "
               . "one until it is rotated.");
         }
+        # #134: read the negotiated protocol and cipher before the first
+        # HSV2 user frame, so a refusal sends no user name, password or
+        # Kerberos token. get_sslversion gives 'TLSv1_2'; show 'TLSv1.2'.
+        (my $proto = $self->{s}->get_sslversion // '') =~ tr/_/./;
+        my $cipher = $self->{s}->get_cipher // '';
+        unless (forward_secret($proto, $cipher)) {
+            if ($require_fs) {
+                $self->{s}->close(SSL_fast_shutdown => 1);
+                delete $self->{s};
+                Carp::croak("TLS session has no forward secrecy (protocol $proto, cipher $cipher); "
+                  . "require_forward_secrecy refuses it, so the connection was closed before "
+                  . "authentication.");
+            }
+            warn "smartwire: WARNING - TLS session without forward secrecy ($proto $cipher): "
+               . "a recorded session can be decrypted later with the server's RSA key; "
+               . "set require_forward_secrecy to refuse such sessions\n";
+        }
     }
     elsif ($sec eq 'N') {
+        if ($require_fs) {    # (#134) cleartext has no forward secrecy
+            my $s = delete $self->{s};
+            shutdown($s, 2);
+            close $s;
+            Carp::croak(FS_NEEDS_TLS);
+        }
         # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
         # 'N' and strip the TLS the caller demanded. Level 3 = "only secured".
         Carp::croak("server (or an on-path attacker) refused TLS ('N') but "

@@ -16,7 +16,8 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
 
     private final WireConnection.Result result;
 
-    SmartWireResultSetMetaData(WireConnection.Result result) { this.result = result; }
+    /** Review M4: keeps only the column names and types, never the rows. */
+    SmartWireResultSetMetaData(WireConnection.Result result) { this.result = new WireConnection.Result(result.colNames, result.oids); }
 
     int oid(int column) { return result.oids[column - 1]; }
 
