@@ -1213,13 +1213,14 @@ impl Connection {
         let timer = self.timer.clone();
         if let Some(t) = &timer { t.borrow_mut().start(self.query_timeout); }
         let mut result = self.run_untracked(sql);
-        let (timed_out, cancel_error) = match &timer {
+        let (timed_out, cancel_sent, cancel_error) = match &timer {
             Some(t) => t.borrow_mut().finish(),
-            None => (false, None),
+            None => (false, false, None),
         };
         // end() waits for a cancel in flight, so it cannot hit the next call.
         let handle_hit = self.run_state.end(call);
-        let cancelled = timed_out || handle_hit;
+        // Only a cancel request that was really sent counts.
+        let cancelled = cancel_sent || handle_hit;
         if timed_out {
             if let Err(e) = &result {
                 let how = match &cancel_error {
@@ -4003,6 +4004,111 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < std::time::Duration::from_millis(700), "{:?}", start.elapsed());
         keep.join().unwrap();
+    }
+
+    /// Accept one cancel request within `wait`; `None` when none came.
+    fn accept_cancel_within(l: &std::net::TcpListener, wait: std::time::Duration)
+                            -> Option<(std::net::TcpStream, [i32; 4])> {
+        l.set_nonblocking(true).unwrap();
+        let end = std::time::Instant::now() + wait;
+        loop {
+            match l.accept() {
+                Ok((cs, _)) => {
+                    use std::io::Read;
+                    cs.set_nonblocking(false).unwrap();
+                    let mut cs = cs;
+                    let mut req = [0u8; 16];
+                    cs.read_exact(&mut req).unwrap();
+                    let f = |i: usize| i32::from_be_bytes(req[i..i + 4].try_into().unwrap());
+                    return Some((cs, [f(0), f(4), f(8), f(12)]));
+                }
+                Err(_) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// (F2 addendum 4) A LOST cancel: the server ignores the first cancel
+    /// request, and the query runs on. At about half the drain deadline the
+    /// driver sends the cancel once more; the server obeys it. The call ends
+    /// with the cancel error, and the connection stays open: no close under
+    /// a running query.
+    #[test]
+    fn lost_cancel_is_sent_again_before_the_drain_deadline() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let wait = std::time::Duration::from_secs(3);
+            let (cs1, req1) = accept_cancel_within(&l, wait).expect("the first cancel");
+            drop(cs1);                                        // ignored: the query runs on
+            let t1 = std::time::Instant::now();
+            let second = accept_cancel_within(&l, wait);
+            let gap = t1.elapsed();
+            let Some((cs2, req2)) = second else { return (None, gap, req1, None) };
+            drop(cs2);                                        // obeyed
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            (Some(p2), gap, req1, Some(req2))
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("CALL SWR_SPIN()").expect_err("the call ends with the cancel error");
+        assert!(!c.closed, "a lost cancel must not close the connection mid-query: {}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let (p2, gap, req1, req2) = h.join().unwrap();
+        assert_eq!(p2.as_deref(), Some("SELECT 42"));
+        assert_eq!((req1, req2), (CANCEL_REQ, Some(CANCEL_REQ)), "same pid and key");
+        assert!(gap >= std::time::Duration::from_millis(300) && gap < std::time::Duration::from_millis(900),
+                "the second cancel comes at about half the 1 s drain deadline: {gap:?}");
+    }
+
+    /// (F2 addendum 4) Only a cancel that was really sent counts: a
+    /// CancelHandle whose request fails does not mark the call cancelled,
+    /// so the driver does not roll back a transaction on its own.
+    #[test]
+    fn failed_handle_cancel_does_not_count() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap() };
+        let mut c = fake_timed(cli, dead);                    // nothing listens there
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            rx.recv().unwrap();                               // the cancel attempt ended
+            srv.write_all(&failed_answer("ERROR:  boom")).unwrap();
+            srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+            let mut b = [0u8; 1];
+            use std::io::Read;
+            matches!(srv.read(&mut b), Ok(n) if n > 0)        // did a ROLLBACK arrive?
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let r = handle.cancel();
+            tx.send(()).unwrap();
+            r
+        });
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        assert!(canceller.join().unwrap().is_err(), "the cancel request failed");
+        assert!(!e.0.contains("rolled back"), "{}", e.0);
+        assert!(c.in_transaction() && c.transaction_failed(), "the caller keeps the failed transaction");
+        assert!(!h.join().unwrap(), "no ROLLBACK may be sent for a cancel that was not sent");
+    }
+
+    /// (F2 addendum 4) A close or drop of the connection cannot happen while
+    /// a query runs on another thread: a call holds `&mut Connection`, and
+    /// the connection is not `Send`. This fails to compile if `Connection`
+    /// becomes `Send`; that change must add cancel-and-drain on close first.
+    #[test]
+    fn connection_is_not_send() {
+        trait AmbiguousIfSend<A> { fn check() {} }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        <Connection as AmbiguousIfSend<_>>::check();
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.
