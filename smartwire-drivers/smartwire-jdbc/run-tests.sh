@@ -64,8 +64,16 @@ LIVE_TESTS=(
   "TlsVerifyTest:SMARTWIRE_TEST_CERT_DIR"
   "JarTest:SMARTWIRE_TEST_HOSTS"
   "KrbE2E:SMARTWIRE_TEST_KRB_HOST"
-  # #102: session settings applied, SHOWn back, timeout cancel (see the class doc).
+  # #102: session settings applied, SHOWn back, the timeout default (the cancel itself: CancelDrainE2E).
   "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
+  # #149 #150 #151 #141 #138: empty SQL, multiple results, warnings, no user, batches.
+  "StatementE2E:SMARTWIRE_TEST_HOSTS"
+  # #188: timeout and cancel() send the cancel request and drain; light NZPLSQL loop, never a cross join.
+  "CancelDrainE2E:SMARTWIRE_TEST_HOSTS"
+  # #134: forward-secrecy WARNING, and requireForwardSecrecy refusal (NPS 7.2) or connect (NPS 11.2).
+  "biz.smartassociates.smartwire.jdbc.ForwardSecrecyE2E:SMARTWIRE_TEST_HOSTS"
+  # #216: TLS connect and SELECT 1; refusal names the fix when the JVM disables TLS_RSA_* (NPS 7.x).
+  "biz.smartassociates.smartwire.jdbc.StaticRsaE2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

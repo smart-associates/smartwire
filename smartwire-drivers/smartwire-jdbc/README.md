@@ -29,6 +29,11 @@ try (PreparedStatement ps = c.prepareStatement(
 
 URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
 
+Every `?` parameter must be set before `execute`, `executeQuery`,
+`executeUpdate` or `addBatch`. An unset parameter throws SQLSTATE 07001 and
+the driver sends nothing; use `setNull` for NULL. `clearParameters()` unsets
+all parameters.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -41,6 +46,47 @@ URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
 | JDBC 4.0 auto-discovery | Yes |
 
+## TLS forward secrecy (#134)
+
+NPS 7.2 negotiates TLS 1.2 with RSA key exchange (`TLS_RSA_WITH_AES_256_CBC_SHA256`).
+That session has no forward secrecy: anyone who records it and later gets the
+server's RSA key can decrypt it. NPS 11.2 negotiates ECDHE, which is forward
+secret.
+
+- By default the driver connects and logs one WARNING per connection that has
+  no forward secrecy. The WARNING names the protocol and the cipher.
+- `requireForwardSecrecy=true` refuses such a session after the TLS handshake
+  and before the user name, password or Kerberos token is sent. It also
+  refuses a cleartext session: a server that declines TLS fails the connect.
+  With `securityLevel=0` (the default) the driver then asks for TLS, as with
+  `securityLevel=2`. `securityLevel=1` (only unsecured) fails before any
+  network I/O.
+- The database name goes to the server before TLS starts, in every mode.
+  That is how the NPS handshake works.
+
+## TLS 1.2 floor (#179)
+
+The driver offers only TLS 1.3 and TLS 1.2, even when the JVM's
+`java.security` re-enables TLS 1.0 or 1.1. A server that speaks only
+TLS 1.0 or 1.1 fails the connect before any login byte. The error names the
+fix: set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart.
+
+## JVM requirement for NPS 7.x over TLS (#216)
+
+NPS 7.x offers only static-RSA key exchange (`TLS_RSA_*`). Upstream JDK
+builds, such as Temurin, disable `TLS_RSA_*` in `jdk.tls.disabledAlgorithms`,
+so a TLS connection to NPS 7.x fails. RHEL OpenJDK follows the system crypto
+policy, which allows it. NPS 11.x uses ECDHE and works with every JVM.
+
+- The driver does not change `jdk.tls.disabledAlgorithms`: it applies to the
+  whole JVM.
+- When the handshake fails and the JVM disables `TLS_RSA_*`, the error names
+  this cause and the fix. No login byte is sent, and there is no cleartext
+  fallback.
+- Fix: start the JVM with `-Djava.security.properties=<file>`. The file sets
+  `jdk.tls.disabledAlgorithms` to the JVM's list without `TLS_RSA_*`.
+  `smartwire-drivers/TLS-CERTIFICATES.md` section 5 gives the steps.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
@@ -51,17 +97,106 @@ the KRB5 sendauth exchange (code 2), and the driver verifies the server's
 AP-REP. `kerberos=true` passes on both generations, from Linux (JGSS) and
 from Windows (`winSsoHelper=true`).
 
+With Kerberos and no `user`, the driver takes the user from the Kerberos
+principal, the part before `@` (#141). The principal comes from
+`krb5Principal`, else from the ticket cache or keytab. With the Windows
+SSPI helper (`winSsoHelper=true` or `winSsoHelperPath`) and no Java ticket,
+the user is the Windows logon name (`user.name`). Without Kerberos, a
+connection with no user fails with SQLSTATE 28000 before any network I/O.
+
 An ODBC session refuses `REMOTESOURCE 'jdbc'`. The driver therefore rewrites
 the external-table option value `jdbc` or `dotnet` to `odbc` before it sends
 the SQL. It changes only that option value; text in string literals, quoted
 identifiers and comments stays as written. Set `remoteSourceRewrite=false`
 to send the SQL unchanged. The appliance shows the session as ODBC.
 
+## Stored procedures
+
+`prepareCall` runs NZPLSQL procedures. The driver sends the JDBC call escape
+as NPS `CALL`:
+
+```java
+try (CallableStatement cs = conn.prepareCall("{? = call MYDB.ADMIN.ADD_DAYS(?, ?)}")) {
+    cs.registerOutParameter(1, Types.DATE);
+    cs.setDate(2, Date.valueOf("2026-12-07"));
+    cs.setInt(3, 30);
+    cs.execute();
+    Date due = cs.getDate(1);
+}
+```
+
+- In `{? = call ...}`, parameter 1 is the procedure's RETURN value and the
+  first argument is parameter 2. In `{call ...}`, the first argument is
+  parameter 1.
+- The server returns the RETURN value as a one-row result set, and
+  `getResultSet()` gives it. A `RETURNS REFTABLE(...)` procedure returns its
+  table rows there.
+- NPS procedures have no OUT or INOUT arguments. `registerOutParameter` on
+  any index other than the return value throws
+  `SQLFeatureNotSupportedException`. Named parameters throw too, because NPS
+  arguments are positional.
+- Arguments bind with the same literal rules as `PreparedStatement`.
+- SQL that is not a call escape, for example `EXEC p(?)`, goes to the server
+  as written.
+- `getProcedures` and `getProcedureColumns` read `_v_procedure` of the
+  database you name, or of every database for a null catalog. The arguments
+  have no names in NPS, so they are listed as `$1`, `$2`, ... (the NZPLSQL
+  names), after the `RETURN_VALUE` row.
+- `{? = call ...}` needs a scalar RETURN value. On a `RETURNS REFTABLE(...)`
+  procedure it throws SQLSTATE 21000 after the procedure ran; use
+  `{call ...}` and read `getResultSet()`.
+- A null catalog in `getProcedures` reads `_v_procedure` of every database
+  you can see, one query each. Pass the database name to read only that one.
+- Spring `SimpleJdbcCall`: use `withFunctionName(...)` or
+  `withReturnValue()`, and `withCatalogName(...)`. With
+  `withProcedureName(...)` alone, Spring treats the `RETURN_VALUE` row as an
+  OUT argument, and the driver refuses it.
+
+## Transactions
+
+Auto-commit is the default: every statement commits on its own. With
+`setAutoCommit(false)`, statements run in one transaction until `commit()`
+or `rollback()`:
+
+```java
+conn.setAutoCommit(false);
+try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?, ?)")) {
+    ps.setInt(1, 1); ps.setString(2, "a"); ps.executeUpdate();
+    ps.setInt(1, 2); ps.setString(2, "b"); ps.executeUpdate();
+    conn.commit();
+} catch (SQLException e) {
+    conn.rollback();
+    throw e;
+}
+```
+
+- The driver sends BEGIN before the first statement of a transaction, not at
+  `setAutoCommit(false)`.
+- DDL and external-table loads are part of the transaction and roll back too.
+- After a statement fails inside a transaction, NPS ignores every later
+  statement and turns COMMIT into a rollback. The driver therefore throws
+  SQLSTATE 25P02 for every later statement, and `commit()` rolls back and
+  throws SQLSTATE 40000. Call `rollback()` to start again.
+- `commit()` and `rollback()` in auto-commit mode throw SQLSTATE 25000,
+  unless SQL text opened a transaction with BEGIN.
+- The driver follows BEGIN, COMMIT and ROLLBACK that you send as SQL text.
+  A COMMIT or ROLLBACK inside a multi-statement text ends the transaction:
+  in manual-commit mode, the statements after it in the same text run in
+  auto-commit, and `rollback()` cannot undo them. The driver logs a warning.
+- `setAutoCommit(true)` commits an open transaction.
+- Closing the connection with an open transaction rolls it back.
+- NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
+  accepts the lower levels and runs them as SERIALIZABLE, as JDBC allows.
+  `getTransactionIsolation()` returns `TRANSACTION_SERIALIZABLE`.
+- NPS refuses some statements inside a transaction, for example
+  `GROOM TABLE` and `GENERATE STATISTICS`. Run them in auto-commit mode.
+
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
-silent wrong answer. The current edges are scrollable cursors, updatable
-result sets, batch execution and stored-procedure calls.
+silent wrong answer. The current edges are scrollable cursors and updatable
+result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
+time, so a large load is faster with an external table.
 
 ## One-click DBeaver setup
 

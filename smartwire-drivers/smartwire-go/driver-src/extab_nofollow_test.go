@@ -35,7 +35,8 @@ func unloadScript(name string, payload []byte) []byte {
 	s.Write(payload)
 	s.Write(be32(EXTAB_SOCK_DONE))
 	s.WriteByte('Z')
-	s.Write(make([]byte, 4))
+	s.Write(make([]byte, 4)) // marker
+	s.Write(make([]byte, 4)) // length 0 (#152: NPS sends it; the reader reads it)
 	return s.Bytes()
 }
 
