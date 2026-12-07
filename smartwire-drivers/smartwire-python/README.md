@@ -80,6 +80,24 @@ cur.nextset()       # None          no more sets
   `nextset()` does not change it.
 - Empty or blank SQL raises `ProgrammingError` and sends nothing (#187).
 
+## TLS forward secrecy (#134)
+
+NPS 7.2 negotiates TLS 1.2 with RSA key exchange (`AES256-SHA256`). Such a
+session has no forward secrecy: anyone who records it and later gets the
+server's RSA private key can decrypt it. NPS 11.2 negotiates ECDHE.
+
+- By default the driver connects and logs one WARNING per connection on the
+  `smartwire` logger. The WARNING names the protocol and the cipher.
+- `require_forward_secrecy=True` refuses such a session. The driver closes
+  the socket after the TLS handshake and before it sends the user name, the
+  password or a Kerberos token, and raises `InterfaceError`.
+- The option demands TLS. When the server declines TLS, the driver refuses
+  the cleartext session before any login byte. With `securityLevel=1`
+  ("only unsecured") it refuses at once, before any network I/O. At the
+  default `securityLevel=0` the option asks for TLS, as level 2 does. On
+  every refusal the driver closes the TCP session at once. The strings `true` and `false` are accepted (`None` means not set), so the option
+  also works in a SQLAlchemy URL query and in a smartwire-pyida dsn dict.
+
 ## Kerberos authentication
 
 ```python
