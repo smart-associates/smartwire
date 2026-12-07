@@ -96,7 +96,14 @@ def _latin9(b: bytes) -> str:
 
 
 class SmartWireError(Exception):
-    """The server's error text (or a clear client-side message), verbatim."""
+    """The server's error text (or a clear client-side message), verbatim.
+
+    `results` holds the results of the statements that completed before
+    the error, in order (#156: multi-statement SQL, see query_all)."""
+
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None):
+        super().__init__(message)
+        self.results: List[Result] = results if results is not None else []
 
 
 @dataclass
@@ -104,10 +111,12 @@ class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
     lists of str (None = SQL NULL) rendered exactly as the appliance's text
     format. `update_count` is the affected-row count for DML (-1 if the
-    command tag carried none)."""
+    command tag carried none). `command_tag` is the server's tag for the
+    statement, for example "INSERT 0 5" or "CREATE TABLE"."""
     columns: List[Tuple[str, int]] = field(default_factory=list)
     rows: List[List[Optional[str]]] = field(default_factory=list)
     update_count: int = -1
+    command_tag: str = ""
 
 
 class _Dbos:
@@ -496,9 +505,26 @@ class Connection:
     # ---- public API ---------------------------------------------------------
 
     async def query(self, sql: str) -> Result:
-        """Run a SQL statement. Row-returning statements fill columns/rows;
+        """Run ONE SQL statement. Row-returning statements fill columns/rows;
         DDL/DML set update_count. Raises SmartWireError on server error (the
-        connection remains usable — the driver drains to ready)."""
+        connection remains usable — the driver drains to ready).
+
+        #156: SQL text with more than one statement raises SmartWireError
+        (the server has run all of them; e.results holds every result).
+        Use query_all() for multi-statement SQL."""
+        results = await self.query_all(sql)
+        if len(results) > 1:
+            raise SmartWireError(
+                f"the SQL text has {len(results)} statements and the server ran all of them;"
+                " query() returns one result: use query_all() for multi-statement SQL",
+                results=results)
+        return results[0] if results else Result()
+
+    async def query_all(self, sql: str) -> List[Result]:
+        """Run SQL text with one or more statements. Returns one Result per
+        statement, in order (#156). Comment-only SQL returns []. On a server
+        error in statement k, SmartWireError.results holds the results of
+        the statements before k; the server does not run the rest."""
         if self._closed:                                   # (#29)
             raise SmartWireError("connection closed")
         # #156: empty or blank SQL is refused here and never sent. Nothing
@@ -517,11 +543,15 @@ class Connection:
             self._w.close()
             raise SmartWireError(why) from None
 
-    async def _query_inner(self, sql: str) -> Result:
+    async def _query_inner(self, sql: str) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
+        # #156: multi-statement SQL sends T/D/C for each statement before one
+        # 'Z'. A CommandComplete 'C' ends one statement: it closes the
+        # current Result and starts the next, so result sets never merge.
+        results: List[Result] = []
         res = Result()
         self._dbos = None            # descriptor is per-statement
         unload = None
@@ -539,7 +569,9 @@ class Connection:
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
-                    return res
+                    if res.columns or res.rows:    # rows with no 'C': keep them
+                        results.append(res)
+                    return results
                 if ch == "I":
                     # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
                     # length field (1, body NUL), and a 'Z' always follows.
@@ -581,17 +613,21 @@ class Connection:
                         raise SmartWireError("'Y' before 'X'")
                     res.rows.append(self._dbos.decode(body, len(res.columns)))
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
-                    tag = (await self._read_body()).split(b"\0")[0].split()
-                    if len(tag) >= 3 and tag[0] == b"INSERT":
+                    res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
+                    tag = res.command_tag.split()
+                    if len(tag) >= 3 and tag[0] == "INSERT":
                         res.update_count = int(tag[2])
-                    elif len(tag) >= 2 and tag[0] in (b"UPDATE", b"DELETE"):
+                    elif len(tag) >= 2 and tag[0] in ("UPDATE", "DELETE"):
                         res.update_count = int(tag[1])
+                    results.append(res)        # #156: this statement is complete
+                    res = Result()
+                    self._dbos = None
                 elif ch == "E":
                     # Server error. Drain to ReadyForQuery BEFORE raising, or
                     # the connection desyncs one message per statement.
                     emsg = (await self._read_body()).split(b"\0")[0]
                     await self._drain_to_ready()
-                    raise SmartWireError(emsg.decode("utf-8", "replace").strip())
+                    raise SmartWireError(emsg.decode("utf-8", "replace").strip(), results=results)
                 elif ch in "NPL":      # notice / portal / log
                     await self._read_body()
                 # ---- external-table data channel (REMOTESOURCE 'odbc') -----
