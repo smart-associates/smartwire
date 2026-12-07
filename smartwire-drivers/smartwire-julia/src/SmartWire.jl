@@ -325,8 +325,10 @@ with RSA key exchange (`AES256-SHA256`), so a recorded session can be
 decrypted later with the server's RSA key. With `false` the driver connects
 and logs one `@warn` per such connection. With `true` the driver closes the
 socket before any authentication byte and throws a `SmartWireError` that
-names the protocol and cipher. The option needs TLS (`security_level` 2 or
-3); a cleartext session ignores it.
+names the protocol and cipher. The option also needs a TLS session: with it,
+`security_level` 0 asks for TLS as level 2 does, level 1 throws before any
+network I/O, and a server that declines TLS is refused before any
+authentication byte.
 
 `kerberos=true`: authenticate from the caller's Kerberos ticket cache
 (kinit) instead of a password — `password` is ignored in this mode. An
@@ -338,12 +340,21 @@ Kerberos-mapped on this appliance). Kerberos is a RUNTIME capability only
 (dlopen against the system libgssapi_krb5.so.2) — it is never required to
 install or use this driver for password auth.
 """
+const FS_NEEDS_TLS = "require_forward_secrecy needs a TLS session, but the server declined TLS " *
+    "(or the security level allows cleartext); the connection was closed before authentication."
+
 function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false)
+    if require_forward_secrecy
+        # #134: the option needs TLS. Level 1 (only unsecured) never asks for
+        # it: refuse before any I/O. Level 0 asks for TLS like level 2.
+        security_level == 1 && throw(SmartWireError(FS_NEEDS_TLS))
+        security_level == 0 && (security_level = 2)
+    end
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
 
@@ -373,6 +384,10 @@ function connect(; host::String, database::String, user::String,
     # upgrade the socket in place); 'N' = proceed in the clear.
     send_msg(c, vcat(pack_i16(HSV2_SSL_NEGOTIATE), pack_i32(security_level)))
     sec = read_byte(c)
+    if sec == UInt8('N') && require_forward_secrecy
+        Base.close(sock)    # (#134) cleartext has no forward secrecy
+        throw(SmartWireError(FS_NEEDS_TLS))
+    end
     # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to 'N'
     # and strip the TLS the caller demanded. Level 3 = "only secured
     # session" -- fail closed rather than proceed in the clear.

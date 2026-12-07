@@ -297,7 +297,9 @@ appliance can name any client file.
 so a recorded session can be decrypted later with the server's RSA key. With
 0 the driver connects and warns once per connection. With 1 the driver
 closes such a session before authentication and the connect fails. The key
-needs TLS (security_level 2 or 3); a cleartext session ignores it.
+also needs a TLS session. With it, security_level 0 asks for TLS as level 2
+does, level 1 is refused before any network I/O, and a server that declines
+TLS is refused before any authentication byte.
 
 =back
 

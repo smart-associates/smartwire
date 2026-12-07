@@ -195,8 +195,10 @@ module SmartWire
     # session without forward secrecy (TLS 1.2 with RSA key exchange, which
     # NPS 7.2 negotiates) and writes ONE warning per connection to $stderr.
     # true closes such a session before any authentication byte is sent and
-    # raises SmartWire::Error. The option needs TLS: it has no effect on a
-    # cleartext session (security_level 0/1 answered with 'N').
+    # raises SmartWire::Error. The option also needs a TLS session: with it,
+    # security_level 0 (prefer unsecured) asks for TLS as level 2 does, level
+    # 1 (only unsecured) is refused before any network I/O, and a server that
+    # declines TLS ('N') is refused before any authentication byte.
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
                      local_data_dir: nil, require_forward_secrecy: false)
@@ -367,6 +369,13 @@ module SmartWire
       @database = database
       @user = user
       @last_update_count = -1
+      if @require_forward_secrecy
+        # #134: the option needs TLS. Level 1 never asks for it: refuse before
+        # any I/O. Level 0 asks for TLS like level 2 (prefer secured).
+        raise Error, FS_NEEDS_TLS if security_level == 1
+
+        security_level = 2 if security_level.zero?
+      end
       @s = TCPSocket.new(host, port)
       @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
 
@@ -397,6 +406,15 @@ module SmartWire
         # 'N' and strip the encryption. Level 3 = "only secured session".
         # Certificate verification requested (ssl_verify ca/full or
         # ssl_root_cert) is also a TLS requirement (#63), as in C/Rust/Go.
+        if @require_forward_secrecy # (#134) cleartext has no forward secrecy
+          begin
+            @s.close
+          rescue IOError, SystemCallError
+            nil
+          end
+          @s = nil
+          raise Error, FS_NEEDS_TLS
+        end
         if security_level >= 3
           raise Error, "server (or an on-path attacker) refused TLS ('N') " \
                        'but security_level 3 requires a secured session; ' \
@@ -567,6 +585,10 @@ module SmartWire
     # kind can be decrypted later by anyone who gets the server's RSA key.
     # The check runs after the TLS handshake and before the first HSV2_USER
     # frame, so a refusal sends no user name, password or Kerberos token.
+    FS_NEEDS_TLS = 'require_forward_secrecy needs a TLS session, but the server declined TLS ' \
+                   '(or the security level allows cleartext); the connection was closed before ' \
+                   'authentication.'
+
     def check_forward_secrecy(ssl)
       protocol = ssl.ssl_version.to_s
       cipher = ssl.cipher&.first.to_s

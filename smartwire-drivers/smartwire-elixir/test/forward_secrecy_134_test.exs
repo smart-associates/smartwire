@@ -54,8 +54,25 @@ recv_frame = fn s ->
   op
 end
 
-# Returns {connect result, [log lines], server result}.
+# Reads until EOF or until the client sent its next frame (>= 4 bytes).
+# Returns {bytes, eof?}.
+read_after = fn s ->
+  Enum.reduce_while(1..100, <<>>, fn _, acc ->
+    case :gen_tcp.recv(s, 0, 5_000) do
+      {:ok, d} when byte_size(acc <> d) >= 4 -> {:halt, {acc <> d, false}}
+      {:ok, d} -> {:cont, acc <> d}
+      {:error, :closed} -> {:halt, {acc, true}}
+      {:error, _} -> {:halt, {acc, false}}
+    end
+  end)
+end
+
+# Returns {connect result, [log lines], server result}. Option _decline: true
+# makes the fake answer 'N' (no TLS) at every level; without it the fake
+# answers 'S' only at level 2 or 3, like an appliance that allows both. A
+# declined session gives the server result {:declined, level, bytes, eof?}.
 run = fn ciphers, extra ->
+  {decline, extra} = Keyword.pop(extra, :_decline, false)
   {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
   {:ok, port} = :inet.port(lsock)
   parent = self()
@@ -63,10 +80,20 @@ run = fn ciphers, extra ->
     Keyword.take(server_config, [:cert, :key, :cacerts]) ++ [versions: [:"tlsv1.2"], ciphers: ciphers]
 
   spawn(fn ->
-    {:ok, s} = :gen_tcp.accept(lsock, 10_000)
+    case :gen_tcp.accept(lsock, 3_000) do
+      {:error, :timeout} -> send(parent, {:server, :no_connection})
+      {:ok, s} ->
     1 = recv_frame.(s); :ok = :gen_tcp.send(s, "N")
     2 = recv_frame.(s); :ok = :gen_tcp.send(s, "N")
-    11 = recv_frame.(s); :ok = :gen_tcp.send(s, "S")
+    {:ok, <<n::32>>} = :gen_tcp.recv(s, 4, 10_000)
+    {:ok, <<11::16, lvl::32, _::binary>>} = :gen_tcp.recv(s, n - 4, 10_000)
+    if decline or lvl < 2 do
+      :ok = :gen_tcp.send(s, "N")
+      {bytes, eof} = read_after.(s)
+      :gen_tcp.close(s)
+      send(parent, {:server, {:declined, lvl, byte_size(bytes), eof}})
+    else
+    :ok = :gen_tcp.send(s, "S")
     12 = recv_frame.(s)
     result =
       case :ssl.handshake(s, server_opts, 10_000) do
@@ -86,10 +113,12 @@ run = fn ciphers, extra ->
           {:failed, other}
       end
     send(parent, {:server, result})
+    end
+    end
   end)
 
-  res = SmartWire.connect([host: "127.0.0.1", port: port, database: "D", user: "u",
-                           password: "p", security_level: 2] ++ extra)
+  res = SmartWire.connect(Keyword.merge([host: "127.0.0.1", port: port, database: "D", user: "u",
+                                         password: "p", security_level: 2], extra))
   srv = receive do {:server, r} -> r after 20_000 -> :no_server_result end
   :gen_tcp.close(lsock)
   :timer.sleep(100)
@@ -148,3 +177,25 @@ end
 check.(match?({:raised, m} when is_binary(m), bad) and String.contains?(elem(bad, 1), "require_forward_secrecy"),
        "a non-boolean option must be refused, got #{inspect(bad)}")
 IO.puts("ok #134 forward_secret? rule and option validation")
+
+# 5. Cleartext (amendments 1 and 2): the option needs a TLS session.
+clear = "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
+          "(or the security level allows cleartext); the connection was closed before authentication."
+for level <- [0, 2] do
+  {res, _logs, srv} = run.(ecdhe_suites, _decline: true, security_level: level, require_forward_secrecy: true)
+  check.(res == {:error, clear}, "cleartext level #{level}: refusal expected, got #{inspect(res)}")
+  check.(match?({:declined, 2, 0, true}, srv),
+         "cleartext level #{level}: level 2 asked, EOF before any login byte expected, got #{inspect(srv)}")
+  IO.puts("ok #134 cleartext level #{level} + require_forward_secrecy: refused, EOF before any login byte")
+end
+{res, _logs, srv} = run.(ecdhe_suites, security_level: 1, require_forward_secrecy: true)
+check.(res == {:error, clear}, "level 1: refusal expected, got #{inspect(res)}")
+check.(srv == :no_connection, "level 1: the refusal must come before any network I/O, got #{inspect(srv)}")
+IO.puts("ok #134 level 1 (only unsecured) + require_forward_secrecy: refused before any I/O")
+{_res, _logs, srv} = run.(ecdhe_suites, _decline: true, security_level: 0)
+check.(match?({:declined, 0, n, _} when n >= 4, srv), "cleartext without the option: unchanged, got #{inspect(srv)}")
+IO.puts("ok #134 cleartext without the option: unchanged")
+{res, _logs, srv} = run.(ecdhe_suites, security_level: 0, require_forward_secrecy: true)
+check.(match?({:ok, "ECDHE-RSA-AES256-GCM-SHA384", n} when n > 0, srv),
+       "level 0 + option, TLS offered: must connect over TLS, got #{inspect(srv)} #{inspect(res)}")
+IO.puts("ok #134 level 0 + require_forward_secrecy, TLS offered: connects over TLS")

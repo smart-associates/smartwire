@@ -96,8 +96,10 @@ defmodule SmartWire do
   the server's RSA key. With `false` the driver connects and logs one
   `Logger.warning` per such connection. With `true` the driver closes the
   socket before any authentication byte and returns `{:error, message}` that
-  names the protocol and cipher. The option needs TLS (`:security_level` 2 or
-  3); a cleartext session ignores it. A non-boolean value raises
+  names the protocol and cipher. The option also needs a TLS session: with it,
+  `:security_level` 0 asks for TLS as level 2 does, level 1 returns
+  `{:error, message}` before any network I/O, and a server that declines TLS
+  is refused before any authentication byte. A non-boolean value raises
   `ArgumentError`.
 
   `:local_data_dir` confines the client files an external-table statement may
@@ -108,6 +110,9 @@ defmodule SmartWire do
   nothing is read or written, and the statement fails with `{:error, message}`
   once the server is ready again. The directory must exist.
   """
+  @fs_needs_tls "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
+                  "(or the security level allows cleartext); the connection was closed before authentication."
+
   def connect(opts) do
     host = Keyword.fetch!(opts, :host)
     port = Keyword.get(opts, :port, 5480)
@@ -116,13 +121,20 @@ defmodule SmartWire do
     password = Keyword.fetch!(opts, :password)
     level = Keyword.get(opts, :security_level, 0)
 
-    unless is_boolean(Keyword.get(opts, :require_forward_secrecy, false)) do
+    require_fs = Keyword.get(opts, :require_forward_secrecy, false)
+
+    unless is_boolean(require_fs) do
       raise ArgumentError,
             "require_forward_secrecy must be true or false, got " <>
               inspect(Keyword.get(opts, :require_forward_secrecy))
     end
 
-    with {:ok, sock} <-
+    # #134: the option needs TLS. Level 1 (only unsecured) never asks for it:
+    # refuse before any I/O. Level 0 asks for TLS like level 2.
+    level = if require_fs and level == 0, do: 2, else: level
+
+    with :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true], 10_000) do
       conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host,
@@ -264,6 +276,10 @@ defmodule SmartWire do
     conn =
       case read_byte(conn) do
         ?N ->
+          # (#134) cleartext has no forward secrecy; connect/1 closes the socket
+          if Keyword.get(tls_opts, :require_forward_secrecy, false),
+            do: raise(Error, message: @fs_needs_tls)
+
           # The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
           # to 'N' and strip the TLS the caller demanded. Level 3 = "only
           # secured session" -- fail closed rather than proceed in the clear.

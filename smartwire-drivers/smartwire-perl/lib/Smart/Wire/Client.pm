@@ -114,9 +114,21 @@ sub _bool_option {
     Carp::croak("$name must be 1/0, true/false, yes/no or on/off (got '$v')");
 }
 
+use constant FS_NEEDS_TLS =>
+    'require_forward_secrecy needs a TLS session, but the server declined TLS '
+  . '(or the security level allows cleartext); the connection was closed before '
+  . 'authentication.';
+
 sub connect {
     my ($class, %o) = @_;
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
+    my $lvl = $o{security_level} // 0;
+    if ($require_fs) {
+        # #134: the option needs TLS. Level 1 (only unsecured) never asks for
+        # it: refuse before any I/O. Level 0 asks for TLS like level 2.
+        Carp::croak(FS_NEEDS_TLS) if $lvl == 1;
+        $lvl = 2 if $lvl == 0;
+    }
     my $self = bless {
         host     => $o{host},
         database => $o{database},
@@ -164,7 +176,6 @@ sub connect {
 
     # 3. secure session: 'S' = server will do TLS (send SSL_CONNECT then
     # upgrade the socket in place); 'N' = proceed in the clear.
-    my $lvl = $o{security_level} // 0;
     $self->_send(pack('nN', HSV2_SSL_NEGOTIATE, $lvl));
     my $sec = $self->_byte;
     if ($sec eq 'S') {
@@ -249,6 +260,12 @@ sub connect {
         }
     }
     elsif ($sec eq 'N') {
+        if ($require_fs) {    # (#134) cleartext has no forward secrecy
+            my $s = delete $self->{s};
+            shutdown($s, 2);
+            close $s;
+            Carp::croak(FS_NEEDS_TLS);
+        }
         # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
         # 'N' and strip the TLS the caller demanded. Level 3 = "only secured".
         Carp::croak("server (or an on-path attacker) refused TLS ('N') but "

@@ -11,7 +11,10 @@ the first 4 bytes, EOF or 5 s).
 Output on stdout, one line each:
   PORT <n>                      when it listens
   RESULT <cipher> <bytes>       after the connection, or
-  RESULT ERROR <text>           if the TLS handshake failed
+  RESULT ERROR <text>           if the TLS handshake failed, or
+  RESULT DECLINED <level>       if the client asked for level 0 or 1: like an
+                                appliance that allows both, the fake answers
+                                'S' only at level 2 or 3
 
 The certificate is a throwaway self-signed RSA 2048 key made with the openssl
 command line tool in a temporary directory. Nothing is written elsewhere.
@@ -41,7 +44,7 @@ def read_frame(sock):
     if not 6 <= n <= 4096:
         raise ValueError(f"bad frame length {n}")
     body = read_exact(sock, n - 4)
-    return struct.unpack(">H", body[:2])[0]
+    return struct.unpack(">H", body[:2])[0], body
 
 
 def main():
@@ -70,9 +73,17 @@ def main():
         conn, _ = ls.accept()
         conn.settimeout(10)
         try:
-            for answer in (b"N", b"N", b"S"):
+            for answer in (b"N", b"N"):
                 read_frame(conn)
                 conn.sendall(answer)
+            _, body = read_frame(conn)  # SSL_NEGOTIATE
+            (level,) = struct.unpack(">I", body[2:6])
+            if level < 2:
+                conn.sendall(b"N")
+                print(f"RESULT DECLINED {level}", flush=True)
+                conn.close()
+                return 0
+            conn.sendall(b"S")
             read_frame(conn)  # SSL_CONNECT
             tls = ctx.wrap_socket(conn, server_side=True)
         except (OSError, EOFError, ValueError) as e:

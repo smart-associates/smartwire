@@ -31,8 +31,10 @@ Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
 the server's RSA key. The driver gives one `warn` per such connection. Set
 `require_forward_secrecy=1` to refuse the session: the driver closes the
 socket before any authentication byte and the connect fails with the protocol
-and cipher. The key needs TLS (`security_level` 2 or 3); a cleartext session
-ignores it. `Smart::Wire::Client->connect` takes the same option.
+and cipher. The key also needs a TLS session. With it, `security_level` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
+`Smart::Wire::Client->connect` takes the same option.
 
 ```perl
 my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'

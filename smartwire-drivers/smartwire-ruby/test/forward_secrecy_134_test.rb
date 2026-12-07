@@ -47,7 +47,16 @@ def run_session(cipher, **opts)
   t = Thread.new do
     c = server.accept
     [1, 2].each { |op| result[:bad] = op unless read_frame(c) == op; c.write('N') }
-    read_frame(c); c.write('S') # SSL_NEGOTIATE
+    # SSL_NEGOTIATE: like an appliance that allows both, answer 'S' only when
+    # the client prefers or requires TLS (level 2 or 3).
+    n = c.read(4).unpack1('N')
+    result[:level] = c.read(n - 4)[2, 4].unpack1('N')
+    if result[:level] < 2
+      c.write('N')
+      result[:after_tls] = ''
+      next
+    end
+    c.write('S')
     read_frame(c)               # SSL_CONNECT
     ctx = OpenSSL::SSL::SSLContext.new
     ctx.cert = CERT
@@ -79,7 +88,7 @@ def run_session(cipher, **opts)
   begin
     Timeout.timeout(15) do
       SmartWire::Client.connect(host: '127.0.0.1', port: server.addr[1], database: 'D',
-                                user: 'u', password: 'p', security_level: 2, **opts)
+                                user: 'u', password: 'p', **{ security_level: 2 }.merge(opts))
     end
   rescue StandardError => e
     err = e
@@ -126,5 +135,79 @@ check(SmartWire.forward_secret?('TLSv1.3', 'TLS_AES_256_GCM_SHA384'), 'TLS 1.3 i
 check(SmartWire.forward_secret?('TLSv1.2', 'DHE-RSA-AES256-GCM-SHA384'), 'DHE is forward secret')
 check(!SmartWire.forward_secret?('TLSv1.2', 'AES128-GCM-SHA256'), 'RSA kx is not forward secret')
 puts 'ok #134 forward_secret? rule'
+
+# 5. Cleartext (amendments 1 and 2): the option needs a TLS session. A fake
+# server answers 'N' (no TLS) to SSL_NEGOTIATE and records the level asked.
+# Returns [error, server result hash].
+def decline_session(**opts)
+  server = TCPServer.new('127.0.0.1', 0)
+  result = { conn: false }
+  t = Thread.new do
+    c = server.accept
+    result[:conn] = true
+    [1, 2].each { read_frame(c); c.write('N') }
+    n = c.read(4).unpack1('N')
+    body = c.read(n - 4)
+    result[:level] = body[2, 4].unpack1('N')
+    c.write('N')
+    # Read to EOF: a refusal must close the socket and send no login byte.
+    # Read until EOF, or until the client sent its next frame (>= 4 bytes).
+    got = +''.b
+    result[:after] = begin
+      Timeout.timeout(5) do
+        loop do
+          got << c.readpartial(4096)
+          break got if got.bytesize >= 4
+        end
+      end
+    rescue EOFError, IOError, SystemCallError
+      got
+    rescue Timeout::Error
+      :no_eof
+    end
+    c.close
+  end
+  err = nil
+  old = $stderr
+  $stderr = StringIO.new
+  begin
+    Timeout.timeout(10) do
+      SmartWire::Client.connect(host: '127.0.0.1', port: server.addr[1], database: 'D',
+                                user: 'u', password: 'p', **opts)
+    end
+  rescue StandardError => e
+    err = e
+  ensure
+    $stderr = old
+  end
+  t.join(result[:conn] ? 8 : 1)
+  t.kill
+  [err, result]
+ensure
+  server&.close
+end
+
+CLEAR = 'require_forward_secrecy needs a TLS session, but the server declined TLS ' \
+        '(or the security level allows cleartext); the connection was closed before authentication.'
+[0, 2].each do |level|
+  err, res = decline_session(security_level: level, require_forward_secrecy: true)
+  check(err.is_a?(SmartWire::Error) && err.message == CLEAR, "cleartext level #{level}: refusal expected, got #{err.inspect}")
+  check(res[:after] == '', "cleartext level #{level}: no login byte and EOF expected, got #{res[:after].inspect}")
+  check(res[:level] == 2, "cleartext level #{level}: the option must ask for TLS (level 2), asked #{res[:level].inspect}")
+  puts "ok #134 cleartext level #{level} + require_forward_secrecy: refused, EOF before any login byte"
+end
+err, res = decline_session(security_level: 1, require_forward_secrecy: true)
+check(err.is_a?(SmartWire::Error) && err.message == CLEAR, "level 1: refusal expected, got #{err.inspect}")
+check(!res[:conn], 'level 1: the refusal must come before any network I/O')
+puts 'ok #134 level 1 (only unsecured) + require_forward_secrecy: refused before any I/O'
+err, res = decline_session(security_level: 0)
+check(res[:after].is_a?(String) && res[:after].bytesize.positive? && res[:level].zero?,
+      "cleartext without the option: unchanged (level 0, login goes on), got #{res.inspect} #{err.inspect}")
+puts 'ok #134 cleartext without the option: unchanged'
+# A server that offers TLS: the default level plus the option connects over TLS.
+err, log, res = run_session('ECDHE-RSA-AES256-GCM-SHA384', security_level: 0, require_forward_secrecy: true)
+check(res[:cipher] == 'ECDHE-RSA-AES256-GCM-SHA384' && res[:after_tls].to_s.bytesize.positive?,
+      "level 0 + option, TLS offered: must connect over TLS, got #{res.inspect} #{err.inspect}")
+puts 'ok #134 level 0 + require_forward_secrecy, TLS offered: connects over TLS'
 
 exit($failures.zero? ? 0 : 1)
