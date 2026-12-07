@@ -7,6 +7,11 @@ wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+Requirements: Elixir 1.14 or later and Erlang/OTP 23 or later. Elixir 1.14
+needs OTP 23. The TLS client offers TLS 1.3 (#134), which OTP supports from
+OTP 22. We test on OTP 26 (CI and the live tests). We did not test OTP 27
+or OTP 28.
+
 ## Quick start
 
 ```elixir

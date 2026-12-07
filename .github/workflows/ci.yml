@@ -59,6 +59,7 @@ jobs:
           python test/kerberos_load_99_test.py
           python test/exttab_parent_swap_98_test.py
           python test/exttab_name_cap_123_test.py
+          python test/query_protocol_156_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -355,6 +356,10 @@ jobs:
       - run: elixir test/exttab_parent_swap_122_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/ssl_strip_63_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/tls13_offer_134_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/tls12_rsa_server_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R

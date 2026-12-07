@@ -1,0 +1,427 @@
+package smartwire
+
+// The response reader of a simple query (GH #152).
+//
+// NPS frames every message of a query response the same way: the type byte, a
+// 4-byte marker (the command number), an int32 length and the body. This is
+// true for ReadyForQuery 'Z' (length 0) and EmptyQueryResponse 'I' (length 1,
+// a NUL body) too; the bytes were captured live from NPS 7.2 and NPS 11.2. The
+// external-table messages ('l', 'u', 'U', 'e', 'x') are the only exception;
+// their handlers read their own layout.
+//
+// Before #152 each caller read a different part of the frame and left the
+// rest on the socket, and the next statement threw away "up to 100 bytes"
+// before it sent its query. That hid the desync for the common paths only:
+// comment-only SQL panicked, Exec of a SELECT killed the connection, and the
+// tags and notices that tell the driver about a failed transaction were lost.
+// Now one reader walks every frame exactly, and the driver reads each
+// response to its 'Z' before the next statement goes out.
+
+import (
+	"database/sql/driver"
+	"errors"
+	"os"
+	"strings"
+)
+
+// maxNotices is the number of notices that one statement keeps. When more
+// arrive, the oldest go first.
+const maxNotices = 100
+
+// maxNoticeBytes caps the total text of the notices that one statement keeps
+// (GH #152, coordinator rule F): a large EXPLAIN or GROOM output must not grow
+// the client without bound. The oldest notices go first.
+const maxNoticeBytes = 1 << 20
+
+// NoticeReader gives the server notices (NoticeResponse messages) of the last
+// statement on a connection: EXPLAIN plans, SHOW answers, GROOM progress,
+// "already a transaction in progress", and so on. Each text is the server
+// text without the trailing newline, for example
+// "NOTICE:  Output style is ISO, substyle is US". The driver keeps at most 100
+// notices per statement. Use it through database/sql with sql.Conn.Raw:
+//
+//	err := conn.Raw(func(dc any) error {
+//		notices = dc.(smartwire.NoticeReader).Notices()
+//		return nil
+//	})
+//
+// For a callback on each notice, see Connector.SetNoticeHandler.
+type NoticeReader interface {
+	Notices() []string
+}
+
+// Notices returns a copy of the notices of the last statement.
+func (cn *conn) Notices() []string {
+	return append([]string(nil), cn.notices...)
+}
+
+func (cn *conn) addNotice(text string) {
+	text = strings.TrimRight(text, "\r\n\t ")
+	elog.Infoln("notice:", text)
+	if len(text) > maxNoticeBytes {
+		text = text[:maxNoticeBytes]
+	}
+	cn.notices = append(cn.notices, text)
+	cn.noticeBytes += len(text)
+	for len(cn.notices) > maxNotices || cn.noticeBytes > maxNoticeBytes {
+		cn.noticeBytes -= len(cn.notices[0])
+		cn.notices = cn.notices[1:]
+	}
+}
+
+// dispatchNotices gives the notices of the statement to the handler. It runs
+// only after the response is read to its 'Z' and the transaction state is
+// updated, so a handler that panics or blocks cannot change what the driver
+// knows or returns (coordinator rule G). A panic in the handler is logged and
+// does not reach the caller.
+func (cn *conn) dispatchNotices() {
+	h := cn.noticeHandler
+	if h == nil {
+		return
+	}
+	for _, text := range cn.Notices() {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					elog.Fatalf(chopPath(funName()), "the notice handler panicked: %v", r)
+				}
+			}()
+			h(text)
+		}()
+	}
+}
+
+// errTxAborted is the error for a statement in a failed transaction. NPS
+// does not refuse such a statement: it ignores it and answers with the tag
+// "*ABORT STATE*" and no error, so the driver refuses it itself and sends
+// nothing.
+func errTxAborted() error {
+	return &Error{Severity: "ERROR", Code: "25P02",
+		Message: "the transaction is aborted because an earlier statement failed; roll back"}
+}
+
+// errTxRolledBack is the error for COMMIT of a failed transaction. NPS
+// answers such a COMMIT with the tag "COMMIT" but rolls back, so the driver
+// sends ROLLBACK and reports that nothing was committed.
+func errTxRolledBack() error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed"}
+}
+
+// errTxRolledBackRest is errTxRolledBack for COMMIT followed by more SQL
+// in one text: the driver sends only ROLLBACK.
+func errTxRolledBackRest() error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed, and the SQL after COMMIT was not run"}
+}
+
+// errConnBusy is the error for a statement on a connection whose rows are
+// still open.
+var errConnBusy = errors.New("pq: connection busy: close the open rows first")
+
+// Is makes errors.Is(err, ErrInFailedTransaction) true for the two errors of
+// a failed transaction (SQLSTATE 25P02 and 40000).
+func (err *Error) Is(target error) bool {
+	return target == ErrInFailedTransaction && (err.Code == "25P02" || err.Code == "40000")
+}
+
+// firstKeyword returns the first SQL word of q in upper case. It skips white
+// space, semicolons and comments.
+func firstKeyword(q string) string {
+	w, _ := nextWord(q, 0)
+	return w
+}
+
+// skipSpace returns the index of the first character at or after i that is
+// not white space, a semicolon or part of a comment. An unterminated
+// comment runs to the end of q.
+func skipSpace(q string, i int) int {
+	for i < len(q) {
+		switch c := q[i]; {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ';':
+			i++
+		case strings.HasPrefix(q[i:], "--"):
+			j := strings.IndexByte(q[i:], '\n')
+			if j < 0 {
+				return len(q)
+			}
+			i += j + 1
+		case strings.HasPrefix(q[i:], "/*"):
+			j := strings.Index(q[i+2:], "*/")
+			if j < 0 {
+				return len(q)
+			}
+			i += j + 4
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// nextWord returns the SQL word at or after i in upper case, and the index
+// after it.
+func nextWord(q string, i int) (string, int) {
+	i = skipSpace(q, i)
+	j := i
+	for j < len(q) && (q[j] == '_' || q[j] >= 'a' && q[j] <= 'z' || q[j] >= 'A' && q[j] <= 'Z') {
+		j++
+	}
+	return strings.ToUpper(q[i:j]), j
+}
+
+// hasMoreSQLAfterCommit reports whether q has SQL after its first statement
+// "COMMIT [WORK | TRANSACTION]".
+func hasMoreSQLAfterCommit(q string) bool {
+	_, i := nextWord(q, 0)
+	if w, j := nextWord(q, i); w == "WORK" || w == "TRANSACTION" {
+		i = j
+	}
+	return skipSpace(q, i) < len(q)
+}
+
+// startStatement makes the connection ready for a new statement. It reads
+// the rest of an earlier response that the caller did not read (rows that
+// were not closed), so that the new statement starts on a frame boundary.
+// In a failed transaction it refuses every statement except ROLLBACK, and it
+// turns COMMIT into ROLLBACK: then send is "ROLLBACK" and after is the error
+// to return when the rollback is done.
+func (cn *conn) startStatement(query string) (send string, after error, err error) {
+	// GH #152 review: a statement while rows of this connection are open
+	// fails before anything is sent. Draining would cut the open rows
+	// without a sign, and they stay readable this way. The busy refusal
+	// leaves the notices of the open rows alone.
+	if cn.respOpen && cn.openRows != nil && cn.openRows.gen == cn.respGen {
+		return "", nil, errConnBusy
+	}
+	cn.openRows = nil
+	// The notices belong to this call, also when the driver refuses it
+	// before the send.
+	cn.notices = nil
+	cn.noticeBytes = 0
+	if cn.respOpen {
+		// Only a response that no rows own can be open here (an internal
+		// statement that stopped early). Its error is lost to the caller,
+		// so it goes to the log at the error level (the logger has no
+		// warning level).
+		if derr := cn.drainResponse(); derr != nil {
+			elog.Fatalf(chopPath(funName()), "an unread earlier response ended with: %v", derr)
+		}
+		if cn.bad {
+			return "", nil, driver.ErrBadConn
+		}
+	}
+	cn.respGen++
+	cn.respErr = nil
+	cn.respAbort = false
+	if cn.txnStatus == txnStatusInFailedTransaction {
+		switch firstKeyword(query) {
+		case "ROLLBACK":
+		case "COMMIT":
+			if hasMoreSQLAfterCommit(query) {
+				return "ROLLBACK", errTxRolledBackRest(), nil
+			}
+			return "ROLLBACK", errTxRolledBack(), nil
+		default:
+			return "", nil, errTxAborted()
+		}
+	}
+	return query, nil, nil
+}
+
+// sendQuery sends a simple query ('P' message) and opens its response.
+func (cn *conn) sendQuery(query string) error {
+	// Smart Associates fork: adapt REMOTESOURCE 'golang' to what this NPS
+	// generation accepts ('odbc' on NPS < 11) so external tables work on 7.x.
+	query = cn.adaptRemoteSource(query)
+	elog.Infoln("Processing query:", query)
+
+	buffer := &writeBuf{
+		buf: []byte{'P', '\xFF', '\xFF', '\xFF', '\xFF'},
+		pos: 1,
+	}
+	if cn.commandNumber != -1 {
+		cn.commandNumber++
+		buffer = &writeBuf{
+			buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},
+			pos: 1,
+		}
+		if cn.commandNumber > 100000 {
+			cn.commandNumber = 1
+		}
+	}
+	buffer.string(query)
+	elog.Debugln(chopPath(funName()), "Buffer sent to nps: ", buffer.buf)
+	if _, err := cn.c.Write(buffer.buf); err != nil {
+		cn.bad = true
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return err
+	}
+	cn.respOpen = true
+	return nil
+}
+
+// recvBody reads the int32 length and the body of a framed message.
+func (cn *conn) recvBody() readBuf {
+	l := cn.recvN(4)
+	return cn.recvN(l.int32())
+}
+
+// applyCommandTag keeps the transaction state from the command tags, because
+// the NPS ReadyForQuery has no transaction status byte.
+func (cn *conn) applyCommandTag(tag string) {
+	if tag == "*ABORT STATE*" {
+		cn.respAbort = true
+		cn.txnStatus = txnStatusInFailedTransaction
+		return
+	}
+	head := tag
+	if i := strings.IndexByte(tag, ' '); i >= 0 {
+		head = tag[:i]
+	}
+	switch strings.ToUpper(head) {
+	case "BEGIN":
+		cn.txnStatus = txnStatusIdleInTransaction
+	case "COMMIT", "ROLLBACK":
+		cn.txnStatus = txnStatusIdle
+	}
+}
+
+// nextRespMsg reads the messages of the open response up to the next one
+// that the caller must see: 'T', 'D', 'X', 'Y' (with the body), 'C' (with the
+// tag), 'I' or 'Z'. It keeps notices, applies command tags to the transaction
+// state and runs the external-table data channel. An 'E' does not end the
+// read: the server still sends 'Z', so the reader keeps the first error and
+// returns it with the 'Z'. A failed external-table transfer marks the
+// connection bad and returns at once.
+func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
+	for {
+		typ = cn.recvByte()
+		cn.recvN(4) // the marker: the command number
+		elog.Debugf(chopPath(funName()), "Backend response  %c \n", typ)
+		switch typ {
+		case 'T', 'D', 'X', 'Y':
+			return typ, cn.recvBody(), "", nil
+		case 'I':
+			cn.recvBody()
+			return typ, nil, "", nil
+		case 'C':
+			b := cn.recvBody()
+			tag = b.string()
+			cn.applyCommandTag(tag)
+			return typ, nil, tag, nil
+		case 'Z':
+			cn.recvBody()
+			cn.respOpen = false
+			err = cn.respErr
+			cn.respErr = nil
+			// GH #5: the server is ready again, so the connection is back in
+			// sync and a recorded containment refusal can now be surfaced as
+			// this statement's failure.
+			if why := cn.extRefused; why != "" {
+				cn.extRefused = ""
+				if err == nil {
+					err = fmterrorf("%s", why)
+				}
+			}
+			if err == nil && cn.respAbort {
+				err = errTxAborted()
+			}
+			cn.dispatchNotices()
+			return typ, nil, "", err
+		case 'N':
+			b := cn.recvBody()
+			cn.addNotice(b.string())
+		case 'P', 'L': // portal name, log: no use to the caller
+			cn.recvBody()
+		case 'E':
+			b := cn.recvBody()
+			msg := b.string()
+			elog.Infoln(funName(), msg)
+			if cn.isInTransaction() {
+				cn.txnStatus = txnStatusInFailedTransaction
+			}
+			if cn.respErr == nil {
+				cn.respErr = errors.New(msg)
+			}
+		case 'l':
+			if err := cn.xferTable(); err != nil {
+				cn.bad = true
+				return 0, nil, "", err
+			}
+		case 'x': /* handle Ext Tbl parser abort */
+			cn.recvN(4)
+			// The layout of what follows is not known, so the connection
+			// cannot be brought back in step: close it.
+			cn.bad = true
+			return 0, nil, "", errors.New("Error operation cancel")
+		case 'e':
+			logDir := cn.recvN(cn.recvExtLen())
+			var filename readBuf
+			filename = append(filename, cn.recvExtName()...)
+			filename = append(filename, '\x00') /* null terminate it */
+			logType := cn.recvN(4)
+			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
+				elog.Debugln(chopPath(funName()), "Error in writing file received from BE")
+			}
+		case 'u': /* unload - initialize application protocol */
+			if err := cn.unloadInit(); err != nil {
+				cn.bad = true
+				return 0, nil, "", err
+			}
+		case 'U': /* handle unload data */
+			fh := cn.unloadFile
+			cn.unloadFile = nil
+			if err := cn.receiveAndWriteDatatoExternal("", fh); err != nil {
+				cn.bad = true
+				return 0, nil, "", err
+			}
+		default:
+			cn.bad = true
+			return 0, nil, "", fmterrorf("unexpected message type %q in a query response", typ)
+		}
+	}
+}
+
+// unloadInit answers the server's 'u' message: it opens the client-side file
+// that the unload writes and acknowledges it.
+func (cn *conn) unloadInit() error {
+	// in ODBC, the first 10 bytes are utilized to populate clientVersion, formatType and bufSize
+	// these are not needed in go lang, hence ignoring 10 bytes
+	cn.recvN(10)
+	/* Next 16 bytes are Reserved Bytes for future extension*/
+	cn.recvN(16)
+	/* Get the filename (specified in dataobject)*/
+	fileSpecSize := cn.recvN(4)
+	fname := cn.recvN(fileSpecSize.int32())
+	fname = append(fname, '\x00') /* null terminate it */
+	// Refused: keep speaking the protocol -- ack and stream as usual -- but
+	// send the bytes to the null device so nothing lands outside the
+	// allowlist and no temp litter is left. The statement fails at 'Z'.
+	unloadTarget := cn.checkedExtTabPath(fname.string())
+	if unloadTarget == "" {
+		unloadTarget = os.DevNull
+	}
+	// #51: no-follow, link count 1.
+	fh, err := cn.openExtTabSink(unloadTarget)
+	if err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return err
+	}
+	elog.Debugln(chopPath(funName()), "Successfully opened file: ", fh.Name())
+	cn.unloadFile = fh
+	_, err = cn.c.Write([]byte{'\x00', '\x00', '\x00', '\x00'})
+	return err
+}
+
+// drainResponse reads the open response to its 'Z' and returns its error.
+func (cn *conn) drainResponse() (err error) {
+	defer cn.errRecover(&err)
+	for cn.respOpen && !cn.bad {
+		typ, _, _, e := cn.nextRespMsg()
+		if e != nil || typ == 'Z' {
+			return e
+		}
+	}
+	return nil
+}
