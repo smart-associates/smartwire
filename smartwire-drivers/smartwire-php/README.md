@@ -70,6 +70,67 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
 
 Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
 
+## Multi-statement results, notices and transactions (#175)
+
+These methods need libsmartwire 0.2.8 or later (#153). An older library
+fails at the first connect with an FFI error that names the missing
+function.
+
+`queryMulti()` returns one `SmartWireResult` per statement, in order. Each
+result has `getRows()`, `getColumns()`, `getTag()` (for example `"INSERT 0 5"`;
+null for comment-only SQL) and `getUpdateCount()` (-1 when the tag has no
+count). When statement k fails, NPS runs no later statement. The
+`SmartWireException` then holds the results of statements 1 to k-1 in
+`getResults()`:
+
+```php
+foreach ($nz->queryMulti('SELECT 1 AS a; SELECT 2 AS b') as $r) {
+    var_dump($r->getTag(), $r->getRows());
+}
+```
+
+`notices()` returns the notices of the last query call, oldest first. NPS
+sends EXPLAIN plans, SHOW answers, GROOM progress and warnings such as
+"already a transaction in progress" as notices, not as rows. The driver
+keeps the newest 100 notices of a call, at most 1 MiB. `setNoticeHandler(fn)`
+calls `fn(string $notice)` for each notice, after the call has read the whole
+answer and updated the transaction state. The driver logs an exception from
+the handler at WARNING with `error_log()` and drops it. A handler exception
+never replaces the server error.
+
+`transactionStatus()` returns `SmartWire::TX_IDLE`, `TX_ACTIVE` (after
+`BEGIN`) or `TX_FAILED` (a statement failed in the open transaction). NPS
+ignores every statement in a failed transaction but answers it with a success
+tag, so the driver does not send it:
+
+- Any statement except `ROLLBACK` throws a `SmartWireException` with
+  `getSqlState() === '25P02'`.
+- `COMMIT` sends `ROLLBACK` in its place and throws with
+  `getSqlState() === '40000'`. The transaction is then closed (`TX_IDLE`).
+
+`getSqlState()` is null for other errors: NPS sends no SQLSTATE in its error
+messages.
+
+Behaviour changes that came with libsmartwire 0.2.8 (#153):
+
+- `query()` of a multi-statement text returns the rows of the LAST statement
+  that returns rows (a SELECT, also with 0 rows). If no statement returns
+  rows, it returns the result of the last statement. `updateCount()` is the
+  last non-negative row count of any statement: `INSERT ... (1 row); SELECT
+  ...` gives the SELECT rows and `updateCount() === 1`. This is the old
+  behaviour for every text that worked before. The change: two
+  row-returning statements (`SELECT 1; SELECT 2`) failed before with "row
+  descriptor 'T' after 1 row(s)" and left the connection out of step. Now
+  `query()` returns the rows of the last SELECT only. Use `queryMulti()` to
+  get every result.
+- `query('')` and SQL of only white space throw. Nothing is sent.
+- A statement in a failed transaction, and `COMMIT` of a failed
+  transaction, throw (see above). Before, they returned success.
+
+Offline test: `php -d ffi.enable=1 test/multi_result_test.php`. Live test:
+`test/multi_result_e2e.php` with `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`,
+`SMARTWIRE_TEST_PASSWORD` and `SMARTWIRE_TEST_DB`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
 | Capability | Status |

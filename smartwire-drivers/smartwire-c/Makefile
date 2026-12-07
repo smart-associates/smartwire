@@ -135,6 +135,13 @@ build/param_lexer_test: test/param_lexer_test.c src/smartwire.c include/smartwir
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/param_lexer_test.c -ldl
 
+# (#153) Unity build with a forked fake server that answers by SQL text with
+# frames captured live from NPS 7.2 and 11.2: empty SQL, multi-statement SQL,
+# failed transactions and notices. No network.
+build/protocol_sync_test: test/protocol_sync_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/protocol_sync_test.c -ldl
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -154,6 +161,12 @@ build/krb_e2e: test/krb_e2e.c build/libsmartwire.a
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#153) Live proof on the lab appliances: empty SQL, multi-statement SQL,
+# failed transactions and notices. Opt-in: needs SMARTWIRE_TEST_HOSTS, _USER,
+# _PASSWORD and _DB. `make build/protocol_sync_e2e`.
+build/protocol_sync_e2e: test/protocol_sync_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/protocol_sync_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # `check` = everything that runs on a bare build host: no appliance, no
 # network, no credentials. Kept separate from `test` because `test` opens
 # real connections and so cannot pass anywhere the lab is unreachable --
@@ -163,11 +176,12 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 # GH #12 in smartwire-jdbc: a suite that cannot run is not coverage.
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
-       build/param_lexer_test build/ext_guard_test
+       build/param_lexer_test build/ext_guard_test build/protocol_sync_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
-	./build/param_lexer_test && ./build/ext_guard_test
+	./build/param_lexer_test && ./build/ext_guard_test && \
+	./build/protocol_sync_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

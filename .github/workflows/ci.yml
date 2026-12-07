@@ -67,6 +67,8 @@ jobs:
         run: |
           pip install scramp looseversion
           python test/closed_connection_test.py
+          python test/transactions_146_test.py
+          python test/nextset_154_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
           python test/local_data_dir_test.py
@@ -97,7 +99,7 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/nextset_173_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -197,6 +199,8 @@ jobs:
           assert "+smart" in smartwire.__version__
           print("dialect smartwire:// ->", d.__name__, "| driver", smartwire.__version__)
           EOF
+          python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -258,13 +262,16 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: {distribution: temurin, java-version: "17", cache: maven}
       - run: mvn -B -q verify
-      - name: on failure, rerun the session-settings checks with their output
+      - name: on failure, rerun the session-settings, forward-secrecy and TLS floor checks with their output
         # mvn -q hides the output of the offline checks that antrun runs, so a
         # failed check shows only "Java returned: 1". This prints each FAIL line.
         if: failure()
         run: |
           mvn -B -q -DskipTests test-compile
-          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.SessionSettingsTest
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.SessionSettingsTest || true
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.proto.ForwardSecrecy134Test || true
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.proto.TlsFloor179Test || true
+          java -version
       - run: ./run-tests.sh
       - name: committed dist jar matches a clean rebuild of src (#58)
         run: python3 ../../packaging/check_jdbc_jar.py
@@ -303,6 +310,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/SessionSettingsTest
         working-directory: smartwire-drivers/smartwire-dotnet
+      - run: dotnet run --project tests/TlsPinTest
+        working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:
     name: ruby / perl / php offline suites
@@ -319,6 +328,7 @@ jobs:
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
+      - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -328,9 +338,12 @@ jobs:
       - run: perl smartwire-perl/test/cancel_drain_188_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
+      - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#175) multi-statement results, notices, transaction status, SQLSTATE
+      - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites
@@ -348,6 +361,10 @@ jobs:
       - run: julia --project=. test/cancel_drain_188_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_ctx_free_196_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/forward_secrecy_134_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
@@ -370,6 +387,8 @@ jobs:
       - run: elixir test/tls12_rsa_server_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/cancel_drain_188_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R

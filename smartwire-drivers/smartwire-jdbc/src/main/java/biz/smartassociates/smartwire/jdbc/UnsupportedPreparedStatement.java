@@ -38,7 +38,6 @@ abstract class UnsupportedPreparedStatement extends SmartWireStatement implement
     @Override public void setObject(int p1, java.lang.Object p2, int p3) throws java.sql.SQLException { throw unsupported("setObject"); }
     @Override public void setObject(int p1, java.lang.Object p2) throws java.sql.SQLException { throw unsupported("setObject"); }
     @Override public boolean execute() throws java.sql.SQLException { throw unsupported("execute"); }
-    @Override public void addBatch() throws java.sql.SQLException { throw unsupported("addBatch"); }
     @Override public void setCharacterStream(int p1, java.io.Reader p2, int p3) throws java.sql.SQLException { throw unsupported("setCharacterStream"); }
     @Override public void setRef(int p1, java.sql.Ref p2) throws java.sql.SQLException { throw unsupported("setRef"); }
     @Override public void setBlob(int p1, java.sql.Blob p2) throws java.sql.SQLException { throw unsupported("setBlob"); }

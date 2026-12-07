@@ -50,6 +50,20 @@ thread, so a `Timer` can cancel a TLS statement. TLS uses the system libssl
 and POSIX calls (`dup`, `fcntl`), so TLS works on Linux and macOS only, not on
 Windows.
 
+TLS floor (#179): the driver offers TLS 1.2 and later only, at OpenSSL
+security level 1. Both NPS 7.2 and NPS 11.2 refuse TLS 1.0 and 1.1. A stock
+NPS 7.x certificate (RSA 1024, MD5 signature) still connects with
+`ssl_verify="none"`.
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver logs one `@warn` per such connection. Pass
+`require_forward_secrecy=true` to refuse the session: the driver closes the
+socket before any authentication byte and throws `SmartWireError` with the
+protocol and cipher. The option also needs a TLS session. With it, `security_level` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

@@ -22,9 +22,19 @@ my $n = $dbh->do('UPDATE customers SET active = false WHERE id = 42');
 ```
 
 The DSN also accepts `ssl_verify` (`none` default, `ca`, `full`),
-`ssl_root_cert` and `local_data_dir`. These keys and `security_level` can
-also come from the connect attributes with the `sw_` prefix. An unknown DSN
-key fails the connect.
+`ssl_root_cert`, `local_data_dir` and `require_forward_secrecy`. These keys
+and `security_level` can also come from the connect attributes with the `sw_`
+prefix. An unknown DSN key fails the connect.
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver gives one `warn` per such connection. Set
+`require_forward_secrecy=1` to refuse the session: the driver closes the
+socket before any authentication byte and the connect fails with the protocol
+and cipher. The key also needs a TLS session. With it, `security_level` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
+`Smart::Wire::Client->connect` takes the same option.
 
 ```perl
 my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'

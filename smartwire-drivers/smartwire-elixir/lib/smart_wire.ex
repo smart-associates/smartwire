@@ -90,7 +90,8 @@ defmodule SmartWire do
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
   2 prefer TLS, 3 only TLS), `:local_data_dir` (default none), `:timeout`
-  (milliseconds a read may wait, default 30_000).
+  (milliseconds a read may wait, default 30_000),
+  `:require_forward_secrecy` (default false).
 
   Timeout and cancel (#188): when a statement runs longer than `:timeout`,
   the driver does not close the socket (NPS 7.2 restarts when a client
@@ -100,6 +101,17 @@ defmodule SmartWire do
   `{:error, "timeout: ..."}`. Only if that fails does it close the
   connection. `cancel/1` stops a running statement from another process.
 
+  `:require_forward_secrecy` (#134): NPS 7.2 negotiates TLS 1.2 with RSA key
+  exchange (`AES256-SHA256`), so a recorded session can be decrypted later with
+  the server's RSA key. With `false` the driver connects and logs one
+  `Logger.warning` per such connection. With `true` the driver closes the
+  socket before any authentication byte and returns `{:error, message}` that
+  names the protocol and cipher. The option also needs a TLS session: with it,
+  `:security_level` 0 asks for TLS as level 2 does, level 1 returns
+  `{:error, message}` before any network I/O, and a server that declines TLS
+  is refused before any authentication byte. A non-boolean value raises
+  `ArgumentError`.
+
   `:local_data_dir` confines the client files an external-table statement may
   read, write or log to: the server names each file, so with no directory set a
   spoofed appliance can name any file this process can reach. When set, every
@@ -108,6 +120,9 @@ defmodule SmartWire do
   nothing is read or written, and the statement fails with `{:error, message}`
   once the server is ready again. The directory must exist.
   """
+  @fs_needs_tls "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
+                  "(or the security level allows cleartext); the connection was closed before authentication."
+
   def connect(opts) do
     host = Keyword.fetch!(opts, :host)
     port = Keyword.get(opts, :port, 5480)
@@ -116,7 +131,20 @@ defmodule SmartWire do
     password = Keyword.fetch!(opts, :password)
     level = Keyword.get(opts, :security_level, 0)
 
-    with {:ok, sock} <-
+    require_fs = Keyword.get(opts, :require_forward_secrecy, false)
+
+    unless is_boolean(require_fs) do
+      raise ArgumentError,
+            "require_forward_secrecy must be true or false, got " <>
+              inspect(Keyword.get(opts, :require_forward_secrecy))
+    end
+
+    # #134: the option needs TLS. Level 1 (only unsecured) never asks for it:
+    # refuse before any I/O. Level 0 asks for TLS like level 2.
+    level = if require_fs and level == 0, do: 2, else: level
+
+    with :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true], 10_000) do
       # #188: the cancel request dials the connected peer address, not a new
@@ -447,6 +475,10 @@ defmodule SmartWire do
     conn =
       case read_byte(conn) do
         ?N ->
+          # (#134) cleartext has no forward secrecy; connect/1 closes the socket
+          if Keyword.get(tls_opts, :require_forward_secrecy, false),
+            do: raise(Error, message: @fs_needs_tls)
+
           # The answer byte is CLEARTEXT: an on-path attacker can flip 'S'
           # to 'N' and strip the TLS the caller demanded. Level 3 = "only
           # secured session" -- fail closed rather than proceed in the clear.
@@ -615,6 +647,7 @@ defmodule SmartWire do
 
     case :ssl.connect(tcp, opts, 10_000) do
       {:ok, ssl} ->
+        check_forward_secrecy(ssl, Keyword.get(connect_opts, :require_forward_secrecy, false))
         %{conn | transport: :ssl, sock: ssl}
 
       {:error, why} when mode == "none" ->
@@ -632,6 +665,67 @@ defmodule SmartWire do
               "without verifying, which is what an untouched appliance supports."
     end
   end
+
+  @doc """
+  True when a TLS session with this protocol and key exchange has forward
+  secrecy (#134). TLS 1.3 always has it. Below TLS 1.3 only an ephemeral
+  (EC)DHE key exchange has it; RSA key exchange (NPS 7.2: `AES256-SHA256`) and
+  plain PSK do not.
+  """
+  def forward_secret?(:"tlsv1.3", _key_exchange), do: true
+
+  def forward_secret?(_protocol, key_exchange),
+    do: key_exchange in [:ecdhe_rsa, :ecdhe_ecdsa, :dhe_rsa, :dhe_dss, :ecdhe_psk, :dhe_psk]
+
+  # #134: runs after the TLS handshake and before the first HSV2 user frame,
+  # so a refusal sends no user name, password or Kerberos token.
+  defp check_forward_secrecy(ssl, required) do
+    {protocol, suite} =
+      case :ssl.connection_information(ssl, [:protocol, :selected_cipher_suite]) do
+        {:ok, info} -> {info[:protocol], info[:selected_cipher_suite]}
+        {:error, why} ->
+          :ssl.close(ssl)
+          raise Error, message: "TLS session information unavailable: #{inspect(why)}"
+      end
+
+    kx = if is_map(suite), do: Map.get(suite, :key_exchange), else: nil
+
+    unless forward_secret?(protocol, kx) do
+      desc = "#{tls_protocol_name(protocol)} #{suite_name(suite)}"
+
+      if required do
+        :ssl.close(ssl)
+
+        raise Error,
+          message:
+            "TLS session has no forward secrecy (protocol #{tls_protocol_name(protocol)}, " <>
+              "cipher #{suite_name(suite)}); require_forward_secrecy refuses it, so the " <>
+              "connection was closed before authentication."
+      end
+
+      Logger.warning(
+        "smartwire: TLS session without forward secrecy (#{desc}): a recorded session " <>
+          "can be decrypted later with the server's RSA key; set require_forward_secrecy " <>
+          "to refuse such sessions"
+      )
+    end
+
+    :ok
+  end
+
+  defp tls_protocol_name(:"tlsv1.3"), do: "TLSv1.3"
+  defp tls_protocol_name(:"tlsv1.2"), do: "TLSv1.2"
+  defp tls_protocol_name(:"tlsv1.1"), do: "TLSv1.1"
+  defp tls_protocol_name(:tlsv1), do: "TLSv1"
+  defp tls_protocol_name(other), do: to_string(other)
+
+  defp suite_name(suite) when is_map(suite) do
+    to_string(:ssl.suite_to_openssl_str(suite))
+  rescue
+    _ -> inspect(suite)
+  end
+
+  defp suite_name(suite), do: inspect(suite)
 
   # Verification options for "ca"/"full".
   #

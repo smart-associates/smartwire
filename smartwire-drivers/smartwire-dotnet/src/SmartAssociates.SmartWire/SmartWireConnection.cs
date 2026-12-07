@@ -136,6 +136,16 @@ public sealed class SmartWireConnection : DbConnection
                 _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
             };
+            // #134: refuse a TLS session without forward secrecy, and refuse
+            // a cleartext session too (the key demands TLS).
+            var rfs = p.GetValueOrDefault("requireforwardsecrecy");
+            Wire.RequireForwardSecrecy = rfs switch
+            {
+                null or "" => false,
+                _ when rfs.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+                _ when rfs.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+                _ => throw new SmartWireException($"connection string: RequireForwardSecrecy must be true or false, got '{rfs}'"),
+            };
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
@@ -217,7 +227,9 @@ public sealed class SmartWireConnection : DbConnection
 
     public override void Close()
     {
-        Wire.Dispose();
+        // F2 addendum 4: a statement on another thread is cancelled and
+        // drained first; the socket is never closed under it at once.
+        Wire.CloseAfterDrain();
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
         WireClosed();
@@ -334,6 +346,7 @@ public sealed class SmartWireConnection : DbConnection
                     if (_inTx) _txFailed = true;
                 }
                 PublishNotices();
+                RollbackAfterCancel(sql);
                 throw;
             }
             bool ignored = Track();
@@ -344,6 +357,37 @@ public sealed class SmartWireConnection : DbConnection
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
+    }
+
+    /// <summary>F2 addendum 2: the ROLLBACK after a cancelled BEGIN or
+    /// COMMIT must end within this time (then it is cancelled, drained and,
+    /// at worst, the connection is closed). Settable for tests.</summary>
+    internal static TimeSpan CancelRollbackDeadline = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// F2 addendum 2: a cancel that lands during BEGIN or COMMIT leaves the
+    /// server transaction state unknown (a cancelled BEGIN can be applied, a
+    /// cancelled COMMIT leaves the transaction open). Roll back, with a
+    /// deadline, so the connection is in autocommit again.
+    /// </summary>
+    private void RollbackAfterCancel(string sql)
+    {
+        // PR #194 review: a pending Close ends the session, and the server
+        // rolls back then; a ROLLBACK here would only delay the close.
+        if (!Wire.LastCancelled || Wire.IsClosed || Wire.ClosePending) return;
+        string kw = FirstKeyword(sql);
+        bool begin = kw is "BEGIN" or "START";
+        if (!begin && !(kw is "COMMIT" or "END" && _inTx)) return;
+        string w = $"smartwire: WARNING - a cancel landed during {kw}; the driver sends ROLLBACK, so no transaction stays open";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
+        try { Tracked("ROLLBACK", s => Wire.QueryWithDeadline(s, CancelRollbackDeadline)); }
+        catch (Exception e)
+        {
+            string w2 = $"smartwire: WARNING - the ROLLBACK after the cancelled {kw} failed: {e.Message}";
+            Console.Error.WriteLine(w2);
+            SessionSettings.Debug?.Invoke(w2);
+        }
     }
 
     /// <summary>The wire closed the session (rule F, or the server ended

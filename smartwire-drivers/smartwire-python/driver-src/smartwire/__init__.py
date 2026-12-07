@@ -10,6 +10,7 @@ from smartwire.core import (ArrayContentNotHomogenousError,
                        IntegrityError, InterfaceError, InternalError,
                        Interval, LogOptions, NotSupportedError,
                        OperationalError, PGEnum, QueryTimeoutError, PGJson, PGJsonb,
+                       TransactionAbortedError, TransactionRolledBackError,
                        PGText, PGTsvector, PGVarchar, ProgrammingError,
                        Time, TimeFromTicks, Timestamp, TimestampFromTicks,
                        Warning)
