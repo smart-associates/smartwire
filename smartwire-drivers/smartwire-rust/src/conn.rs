@@ -305,9 +305,22 @@ pub struct ConnectOpts {
     /// exchange, as NPS 7.2 negotiates). The driver closes the socket after
     /// the TLS handshake, BEFORE any authentication message, and the error
     /// names the protocol and the cipher. Default false: such a session
-    /// connects with one warning on stderr. Needs TLS (`security_level` 2 or
-    /// 3 and the `tls` feature); without a TLS session it has no effect.
+    /// connects with one warning on stderr.
+    ///
+    /// The option demands TLS: a cleartext session is worse than a TLS
+    /// session without forward secrecy. When the server declines TLS, the
+    /// driver refuses before any login byte. With `security_level` 1 (never
+    /// TLS) it refuses before any network I/O. Use `security_level` 2 or 3
+    /// and the `tls` feature.
     pub require_forward_secrecy: bool,
+}
+
+/// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
+/// database, user and password. Build options with
+/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
+/// field added in a later release does not break your code.
+impl Default for ConnectOpts {
+    fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
 
 impl ConnectOpts {
@@ -444,6 +457,10 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#134) require_forward_secrecy and a session that would be cleartext.
+const FS_NEEDS_TLS: &str = "require_forward_secrecy needs a TLS session, but the server declined TLS \
+    (or the security level allows cleartext); the connection was closed before authentication.";
+
 /// (#158) The tag NPS gives a statement that it ignored in an aborted transaction.
 const ABORT_STATE: &str = "*ABORT STATE*";
 /// (#158) The error for a statement refused in an aborted transaction.
@@ -784,6 +801,10 @@ impl Connection {
     /// HSV2 handshake (announcing ODBC, the master key) → authentication →
     /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
     pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        // (#134) security_level 1 never attempts TLS: refuse at once.
+        if opts.require_forward_secrecy && opts.security_level == 1 {
+            return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
+        }
         let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
             .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
         tcp.set_nodelay(true).ok();
@@ -832,6 +853,11 @@ impl Connection {
         c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &opts.security_level.to_be_bytes()[..]].concat())?;
         match c.read_byte()? {
             b'N' => {
+                // (#134) The caller asked for forward secrecy, and cleartext
+                // has none: refuse before the USER message.
+                if opts.require_forward_secrecy {
+                    return Err(Error(FS_NEEDS_TLS.into()));
+                }
                 // The answer arrives in CLEARTEXT, before any TLS exists: an
                 // on-path attacker can flip 'S' to 'N' and strip the
                 // encryption the caller demanded. Level 3 means "only secured
@@ -3794,6 +3820,52 @@ mod tests {
         let c = Connection::connect(&opts_for(port)).expect("connect");
         let t = c.cancel_target.expect("BackendKeyData kept");
         assert_eq!((t.pid, t.key, t.addr.port()), (1234, 987654, port));
+    }
+
+    // ---- (#134 amendment) require_forward_secrecy demands TLS ----------------
+
+    /// The server declines TLS ('N'): with the option, the connect fails and
+    /// no login byte (USER and later) reaches the server. Without it, the
+    /// client goes on in cleartext as before.
+    #[test]
+    fn require_forward_secrecy_refuses_a_cleartext_session() {
+        for level in [0, 2] {
+            let (port, h) = serve_ssl_answer();
+            let mut o = opts_for(port);
+            o.security_level = level;
+            o.require_forward_secrecy = true;
+            let e = Connection::connect(&o).err().expect("cleartext must be refused");
+            assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{level}: {}", e.0);
+            assert!(h.join().unwrap().is_empty(), "{level}: no login byte may reach the server");
+        }
+        let (port, h) = serve_ssl_answer();
+        let _ = Connection::connect(&opts_for(port));
+        assert!(!h.join().unwrap().is_empty(), "without the option the client carries on");
+    }
+
+    /// security_level 1 never attempts TLS: refuse before any network I/O.
+    #[test]
+    fn require_forward_secrecy_with_level_1_refuses_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut o = opts_for(l.local_addr().unwrap().port());
+        o.security_level = 1;
+        o.require_forward_secrecy = true;
+        let e = Connection::connect(&o).err().expect("refused");
+        assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
+        assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
+    /// so a new field does not break them; the defaults equal new().
+    #[test]
+    fn connect_opts_default_matches_new() {
+        let o = ConnectOpts { host: "h".into(), database: "d".into(), user: "u".into(),
+                              password: "p".into(), ..Default::default() };
+        let n = ConnectOpts::new("h", "d", "u", "p");
+        assert_eq!(format!("{o:?}"), format!("{n:?}"));
+        assert_eq!((o.port, o.security_level, o.ssl_verify.as_str(), o.require_forward_secrecy),
+                   (5480, 0, "none", false));
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.

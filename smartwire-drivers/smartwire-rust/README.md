@@ -155,7 +155,9 @@ After the TLS handshake the driver reads the negotiated protocol and cipher.
 - Set `opts.require_forward_secrecy = true` to refuse such a session. The
   driver closes the socket after the TLS handshake, before any
   authentication message. The error names the protocol and the cipher.
-  The option needs TLS; without a TLS session it has no effect.
+  The option demands TLS. When the server declines TLS, the driver refuses
+  before any login byte. With `security_level` 1 (never TLS) it refuses
+  before any network I/O.
 
 ## Why not ODBC?
 
