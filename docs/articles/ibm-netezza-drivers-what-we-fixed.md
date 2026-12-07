@@ -13,9 +13,6 @@ the SQLAlchemy dialect; and **nzpyida**, the Python interface to in-database
 analytics (INZA). They are the only Netezza drivers that IBM publishes as
 source. IBM's JDBC driver, `nzjdbc.jar`, is a closed binary behind a support
 login, so there was nothing to fork: we wrote our own, and section 5 covers it.
-The rest of the SmartWire programme (.NET, C, Rust, PHP, Ruby, Perl, Julia, R,
-Elixir and the async Python driver) is also our own code, and this article
-leaves it out.
 
 We forked the four IBM projects because we needed them to work on both Netezza
 generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
@@ -312,8 +309,7 @@ SHA-256, with no configuration flag.
 **Windows single sign-on, including under Credential Guard.** On a
 domain-joined Windows machine with Defender Credential Guard, every Java
 Kerberos client fails. The Kerberos session key stays inside the enclave, and
-Java's GSS implementation needs that key to build its token. IBM's JDBC driver
-has the same limit. The usual workaround, the `allowtgtsessionkey` registry
+Java's GSS implementation needs that key to build its token. The usual workaround, the `allowtgtsessionkey` registry
 value, changes nothing under Credential Guard, and we watched it change
 nothing. Our driver falls back to a 100 KB helper written in C that calls the
 Windows SSPI. The LSA builds the token inside the enclave, and only opaque
@@ -340,7 +336,7 @@ domain membership. On Windows they ask the domain-controller locator for a
 KDC and check that it answers on TCP port 88 before they write it down. They
 merge only missing keys into a file that already exists.
 
-**The same features as the rest of the programme.** Prepared statements with
+**Features.** Prepared statements with
 injection-safe binding. External tables in both directions, with `.nzlog` and
 `.nzbad` retrieval. TLS at `securityLevel` 2 and 3, including the old
 self-signed appliance certificates. `DatabaseMetaData` browsing, and LATIN9
