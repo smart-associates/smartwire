@@ -136,8 +136,8 @@ public sealed class SmartWireConnection : DbConnection
                 _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
             };
-            // #134: refuse a TLS session without forward secrecy (needs TLS;
-            // ignored when the session is not TLS).
+            // #134: refuse a TLS session without forward secrecy, and refuse
+            // a cleartext session too (the key demands TLS).
             var rfs = p.GetValueOrDefault("requireforwardsecrecy");
             Wire.RequireForwardSecrecy = rfs switch
             {

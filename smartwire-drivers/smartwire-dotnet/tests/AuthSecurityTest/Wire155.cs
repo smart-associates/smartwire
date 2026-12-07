@@ -29,6 +29,10 @@ internal static class Wire155
         private bool _inTx, _failed;
         public int Port => ((IPEndPoint)_l.LocalEndpoint).Port;
         public bool VersionError, UnloadThenError;
+        /// <summary>#134: the handshake opcodes the fake received, in order
+        /// (1 begin, 2 database, 11 TLS negotiation, 3 USER, ...).</summary>
+        public readonly List<int> HsOps = new();
+        public bool Accepted;
         /// <summary>F2 addendum 2: when 0 or more, the fake accepts cancel
         /// sockets and applies each cancel this many ms after it arrives, to
         /// the statement that runs THEN (none: the cancel is dropped), and
@@ -76,12 +80,14 @@ internal static class Wire155
             try
             {
                 using var s = _l.AcceptSocket();
+                lock (HsOps) Accepted = true;
                 using var ns = new NetworkStream(s, true);
                 while (true)
                 {
                     var hdr = Read(ns, 4);
                     int len = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
                     var body = Read(ns, len - 4);
+                    lock (HsOps) HsOps.Add((body[0] << 8) | body[1]);
                     if (((body[0] << 8) | body[1]) == 1000) break;
                     ns.WriteByte((byte)'N');
                 }

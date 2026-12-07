@@ -330,6 +330,12 @@ public sealed class WireProtocol : IDisposable
     /// authentication byte. Set before <see cref="Connect"/>.</summary>
     public bool RequireForwardSecrecy { get; set; }
 
+    /// <summary>#134 amendment: the error when RequireForwardSecrecy meets a
+    /// cleartext session (the same text in every SmartWire driver).</summary>
+    internal const string NoTlsForForwardSecrecy =
+        "require_forward_secrecy needs a TLS session, but the server declined TLS (or the security level allows cleartext); "
+      + "the connection was closed before authentication.";
+
     internal static string TlsProtocolName(System.Security.Authentication.SslProtocols p) => p switch
     {
 #pragma warning disable SYSLIB0039 // names only, nothing is enabled here
@@ -494,6 +500,11 @@ public sealed class WireProtocol : IDisposable
         Host = host; Database = database; User = user; Port = port;
         HasBackendKey = false;
         _cancelTlsWarned = false;
+        // #134 amendment: RequireForwardSecrecy demands TLS. SecurityLevel 1
+        // (only unsecured) never tries TLS, so fail before any network I/O.
+        if (RequireForwardSecrecy && securityLevel == 1)
+            throw new SmartWireException(NoTlsForForwardSecrecy
+                + " SecurityLevel=1 (only unsecured) never tries TLS; use SecurityLevel=2 or 3.");
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
         _tcp.NoDelay = true;
@@ -540,6 +551,14 @@ public sealed class WireProtocol : IDisposable
                 "server (or an on-path attacker) refused TLS ('N') but "
               + "TLS is required (securityLevel=3, SslVerify=ca/full or "
               + "SslRootCert is set); refusing to continue in cleartext");
+        // #134 amendment: cleartext is worse than a TLS session without
+        // forward secrecy. Close before the USER frame (no login byte).
+        if (sec == 'N' && RequireForwardSecrecy)
+        {
+            Dispose();
+            throw new SmartWireException(NoTlsForForwardSecrecy
+                + $" RequireForwardSecrecy=true, SecurityLevel={securityLevel}; use SecurityLevel=3 to demand TLS.");
+        }
         if (sec == 'S')
         {
             Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));

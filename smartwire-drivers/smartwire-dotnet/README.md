@@ -58,9 +58,14 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   server's RSA key can decrypt it. The driver writes one WARNING per such
   connection (stderr and `DebugLog`). Set `RequireForwardSecrecy=true` to
   refuse such a session: the driver closes the socket after the TLS
-  handshake and sends no user name, password or Kerberos token. The key
-  needs TLS (`SecurityLevel` 2 or 3); without TLS it has no effect.
+  handshake and sends no user name, password or Kerberos token.
   NPS 11.2 (ECDHE) passes.
+- `RequireForwardSecrecy=true` demands TLS. If the server declines TLS,
+  the driver closes the socket before the USER frame and fails with
+  "require_forward_secrecy needs a TLS session, but the server declined
+  TLS (or the security level allows cleartext); the connection was closed
+  before authentication.". With `SecurityLevel=1` (only unsecured) the
+  driver fails at once, with no network I/O. Use `SecurityLevel=3`.
 - Cancel and query timeout: the driver sends the NPS cancel request and
   reads the reply to its end, so the connection stays usable. If the
   server does not end the statement within 10 s, the driver closes the

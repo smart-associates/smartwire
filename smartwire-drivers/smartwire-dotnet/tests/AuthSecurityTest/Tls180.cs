@@ -171,18 +171,46 @@ internal static class Tls180
     }
 
     /// <summary>#134: RequireForwardSecrecy is ignored when TLS is off.</summary>
+    /// <summary>#134 amendment: RequireForwardSecrecy=true demands TLS. A
+    /// server that declines TLS ('N') gets no login byte, and a security
+    /// level that never tries TLS fails before any network I/O.</summary>
     public static void NoTls()
     {
-        using var f = new Wire155.Nps();
-        string e;
-        try
+        static string OpenErr(Wire155.Nps f, string extra)
         {
-            using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p;RequireForwardSecrecy=true");
-            c.Open();
-            e = "OK";
+            try
+            {
+                using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p{extra}");
+                c.Open();
+                return "OK";
+            }
+            catch (Exception x) { return x.Message; }
         }
-        catch (Exception x) { e = x.Message; }
-        T.Check(e == "OK", $"#134 RequireForwardSecrecy=true without TLS connects (the option needs TLS): {e}");
+        const string Want = "require_forward_secrecy needs a TLS session, but the server declined TLS (or the security level allows cleartext); the connection was closed before authentication.";
+        foreach (var level in new[] { "", ";SecurityLevel=0", ";SecurityLevel=2" })
+        {
+            using var f = new Wire155.Nps();
+            string e = OpenErr(f, level + ";RequireForwardSecrecy=true");
+            List<int> ops;
+            lock (f.HsOps) ops = new List<int>(f.HsOps);
+            T.Check(e.Contains(Want), $"#134 RequireForwardSecrecy=true{level}: a server that declines TLS is refused: {e}");
+            T.Check(!ops.Contains(3) && ops.LastOrDefault() == 11, $"#134 RequireForwardSecrecy=true{level}: no login byte reaches the server: [{string.Join(",", ops)}]");
+        }
+        {
+            using var f = new Wire155.Nps();
+            string e = OpenErr(f, ";SecurityLevel=1;RequireForwardSecrecy=true");
+            Thread.Sleep(200);
+            bool accepted;
+            lock (f.HsOps) accepted = f.Accepted;
+            T.Check(e.Contains("require_forward_secrecy needs a TLS session") && e.Contains("SecurityLevel=1"), $"#134 RequireForwardSecrecy=true with SecurityLevel=1 (only unsecured) fails: {e}");
+            T.Check(!accepted, "#134 SecurityLevel=1 with RequireForwardSecrecy=true: no network I/O");
+        }
+        {
+            // Without the option, a server that declines TLS still connects.
+            using var f = new Wire155.Nps();
+            string e = OpenErr(f, "");
+            T.Check(e == "OK", $"#134 without RequireForwardSecrecy, cleartext is unchanged: {e}");
+        }
     }
 
     private static void C(bool ok, string what) => Console.WriteLine($"CHECK {(ok ? 1 : 0)} {what.Replace('\n', ' ')}");
