@@ -99,6 +99,13 @@ The following special connection parameters are supported:
   - logLevel - Log Level[Info/Debug/Fatal/Off]
   - logPath - Path to write log files
   - additionalLogPath - Additional log file can be mentioned here or stdout
+  - require_forward_secrecy - true refuses a TLS 1.2 session with the RSA
+    key exchange (no forward secrecy) before any authentication data is
+    sent. The default (false) connects and writes one WARNING line to
+    SecurityWarnings (stderr by default; SetOutput(io.Discard) silences
+    it). true also demands TLS: securityLevel 0 (the default) then asks
+    for TLS like level 2, and a server that declines TLS, or
+    securityLevel=1, gives an error before any login data is sent.
 
 Valid values for sslmode are:
 
