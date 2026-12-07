@@ -2761,13 +2761,48 @@ static int tls_require_peer_cert(smartwire_conn *c)
     return 0;
 }
 
+/* (#134) 1 when the session key exchange is forward secret, else 0.
+ * TLS 1.3 has only (EC)DHE key exchanges (OpenSSL reports NID_kx_any).
+ * In TLS 1.2 a static RSA key exchange (NID_kx_rsa, for example
+ * AES256-SHA256, which NPS 7.2 picks) and the PSK/SRP exchanges keep no
+ * ephemeral key: whoever gets the server's long-term key can decrypt a
+ * recorded session. So only the ephemeral exchanges count as forward secret. */
+static int tls_session_forward_secret(SSL *ssl)
+{
+    if (SSL_version(ssl) >= TLS1_3_VERSION) return 1;
+    const SSL_CIPHER *ci = SSL_get_current_cipher(ssl);
+    if (!ci) return 0;
+    switch (SSL_CIPHER_get_kx_nid(ci)) {
+    case NID_kx_ecdhe: case NID_kx_dhe:
+    case NID_kx_ecdhe_psk: case NID_kx_dhe_psk:
+    case NID_kx_any:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* (#134) Emitted once per CONNECTION, unlike the unverified-TLS warning:
+ * each session is a separate recording risk, and the owner decision is one
+ * warning per connection. stderr is the channel the library already uses for
+ * its other TLS warning; the program can read the same fact from
+ * smartwire_tls_forward_secret(). No secret is written. */
+static void warn_no_forward_secrecy(SSL *ssl)
+{
+    fprintf(stderr, "smartwire: WARNING - TLS session without forward secrecy "
+            "(%s %s): a recorded session can be decrypted later with the "
+            "server's RSA key; set require_forward_secrecy "
+            "(SMARTWIRE_REQUIRE_FORWARD_SECRECY) to refuse such sessions\n",
+            SSL_get_version(ssl), SSL_get_cipher_name(ssl));
+}
+
 #endif /* !SMARTWIRE_NO_TLS */
 
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
                     const char *user, const char *password, int use_krb5,
                     int security_level, const char *ssl_verify,
                     const char *ssl_root_cert, const char *local_data_dir,
-                    char *errbuf, size_t errlen)
+                    unsigned int flags, char *errbuf, size_t errlen)
 {
 #define FAIL(...) do { \
         snprintf(errbuf, errlen, __VA_ARGS__); \
@@ -2783,6 +2818,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
      * below. Keeping the parameters means one signature for both variants. */
     (void)ssl_verify;
     (void)ssl_root_cert;
+    (void)flags;   /* no TLS session can exist, so no TLS policy applies */
 #endif
 
     /* resolve + connect */
@@ -2985,6 +3021,19 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * peer certificate that verified. */
         if (verify_mode != TLS_VERIFY_NONE && tls_require_peer_cert(c))
             FAIL("%s", c->err);
+        /* (#134) Forward secrecy, checked HERE: after the handshake and
+         * before step 4 sends the user name and step 5 the password or the
+         * Kerberos token. A refusal closes the socket with nothing sent. */
+        if (!tls_session_forward_secret(c->ssl)) {
+            if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY)
+                FAIL("TLS session without forward secrecy (%s %s) refused "
+                     "because require_forward_secrecy is set: the server "
+                     "chose a static RSA key exchange, so a recorded session "
+                     "could be decrypted later with the server's RSA key. "
+                     "No authentication message was sent.",
+                     SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl));
+            warn_no_forward_secrecy(c->ssl);
+        }
 #endif
     } else if (sec == 'N') {
         /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
@@ -3133,14 +3182,29 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
     /* Password auth stays the default and the zero-configuration path: nothing
      * Kerberos-related is loaded or attempted for this entry point. */
     return nz_connect(host, port, database, user, password, 0,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
 {
+    return smartwire_connect_opts_flags(o, 0, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
+                    unsigned int flags, char *errbuf, size_t errlen)
+{
     if (!o) {
         snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        return NULL;
+    }
+    /* An unknown bit is a protection this library does not have: fail
+     * instead of connecting without it. */
+    if (flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY) {
+        snprintf(errbuf, errlen, "smartwire_connect_opts_flags: unknown flag "
+                 "bits 0x%x (this library knows 0x%x)",
+                 flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY,
+                 SMARTWIRE_REQUIRE_FORWARD_SECRECY);
         return NULL;
     }
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
@@ -3148,7 +3212,7 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
     return nz_connect(o->host, o->port, o->database, o->user,
                       o->kerberos ? NULL : o->password, o->kerberos,
                       o->security_level, o->ssl_verify, o->ssl_root_cert,
-                      o->local_data_dir, errbuf, errlen);
+                      o->local_data_dir, flags, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
@@ -3159,7 +3223,7 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
      * an IP address or short name yields "Server not found in Kerberos
      * database" from the KDC, which krb_fail explains. */
     return nz_connect(host, port, database, user, NULL, 1,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 void smartwire_close(smartwire_conn *c)
@@ -3213,6 +3277,36 @@ char *smartwire_tls_peer_cert_pem(smartwire_conn *c)
     if (bio) BIO_free(bio);
     X509_free(cert);
     return out;
+#endif
+}
+
+const char *smartwire_tls_protocol(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_version(c->ssl) : NULL;
+#endif
+}
+
+const char *smartwire_tls_cipher(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_cipher_name(c->ssl) : NULL;
+#endif
+}
+
+int smartwire_tls_forward_secret(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return -1;
+#else
+    return c && c->ssl ? tls_session_forward_secret(c->ssl) : -1;
 #endif
 }
 

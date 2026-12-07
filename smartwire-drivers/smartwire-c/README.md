@@ -58,6 +58,39 @@ smartwire_close(c);
 | UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
 
+## TLS forward secrecy (#134)
+
+NPS 7.2 picks TLS 1.2 `AES256-SHA256`: a static RSA key exchange. Anyone who
+records such a session and later gets the appliance's RSA private key can
+decrypt it. NPS 11.2 picks `ECDHE-RSA-AES256-GCM-SHA384`, which is forward
+secret.
+
+```c
+smartwire_opts o; memset(&o, 0, sizeof o);
+o.host = "nps.example.com"; o.database = "DB"; o.user = "U"; o.password = pw;
+o.security_level = 3;                               /* TLS only */
+smartwire_conn *c = smartwire_connect_opts_flags(&o,
+        SMARTWIRE_REQUIRE_FORWARD_SECRECY, err, sizeof err);
+/* NPS 7.2: c == NULL, err = "TLS session without forward secrecy
+   (TLSv1.2 AES256-SHA256) refused because require_forward_secrecy is set ..." */
+if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
+              smartwire_tls_cipher(c), smartwire_tls_forward_secret(c));
+```
+
+- Default: the library connects, and writes ONE warning per connection to
+  stderr: `smartwire: WARNING - TLS session without forward secrecy
+  (TLSv1.2 AES256-SHA256): ...`. stderr is the channel of the library's other
+  TLS warning. A program reads the same fact from
+  `smartwire_tls_forward_secret()` (1 yes, 0 no, -1 no TLS).
+- `SMARTWIRE_REQUIRE_FORWARD_SECRECY` (flag of `smartwire_connect_opts_flags`):
+  the library closes a non-forward-secret session after the TLS handshake,
+  BEFORE it sends the user name, the password or a Kerberos token. The flag
+  needs TLS. On a cleartext session it has no effect, so use it with
+  `security_level` 3 or `ssl_verify`.
+- The flag is a new function, not a new `smartwire_opts` field: the caller
+  allocates that struct, so a new field would break programs that were built
+  against an older header. An unknown flag bit fails the connect.
+
 ## Multi-statement SQL, transactions and notices (#153)
 
 ```c
