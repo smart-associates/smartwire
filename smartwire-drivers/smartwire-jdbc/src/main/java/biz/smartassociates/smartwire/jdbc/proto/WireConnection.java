@@ -228,10 +228,12 @@ public final class WireConnection {
             params.setEndpointIdentificationAlgorithm("HTTPS");
             ssl.setSSLParameters(params);
         }
+        enableTls12Floor(ssl);   // #179
         offerOnlyForwardSecret(ssl);   // #134
         try {
             ssl.startHandshake();
         } catch (javax.net.ssl.SSLHandshakeException e) {
+            belowTls12Floor(e);   // #179
             noCommonForwardSecretSuite(e);   // #134
             // The default message ("PKIX path building failed") sends people
             // hunting the wrong thing on a self-signed appliance.
@@ -300,9 +302,10 @@ public final class WireConnection {
             javax.net.ssl.SSLSocket ssl=(javax.net.ssl.SSLSocket)
                 ctx.getSocketFactory().createSocket(sock,host,sock.getPort(),true);
             ssl.setUseClientMode(true);
+            enableTls12Floor(ssl);   // #179
             offerOnlyForwardSecret(ssl);   // #134
             try { ssl.startHandshake(); }
-            catch (javax.net.ssl.SSLHandshakeException e) { noCommonForwardSecretSuite(e); throw e; }
+            catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); throw e; }
             sock=ssl;
             in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
@@ -530,6 +533,36 @@ public final class WireConnection {
                 + " the connection was closed before authentication.");
         }
         ssl.setEnabledCipherSuites(keep.toArray(new String[0]));
+    }
+
+    /** #179: the driver offers only these protocols, whatever java.security enables. */
+    static final String[] TLS_FLOOR = {"TLSv1.3", "TLSv1.2"};
+
+    /** #179 (owner decision: keep the TLS 1.2 floor): a customer java.security
+     *  can re-enable TLS 1.0 and 1.1; the driver never offers them. */
+    private void enableTls12Floor(javax.net.ssl.SSLSocket ssl) throws IOException {
+        java.util.List<String> supported = java.util.Arrays.asList(ssl.getSupportedProtocols());
+        java.util.List<String> keep = new java.util.ArrayList<>();
+        for (String p : TLS_FLOOR) if (supported.contains(p)) keep.add(p);
+        if (keep.isEmpty()) {
+            closeQuietly();
+            throw new IOException("this JVM supports neither TLS 1.3 nor TLS 1.2; the driver refuses TLS 1.0 and 1.1 (#179)"
+                + " and closed the connection before authentication.");
+        }
+        ssl.setEnabledProtocols(keep.toArray(new String[0]));
+    }
+
+    /** #179: a server that speaks only TLS 1.0 or 1.1 fails the handshake with a
+     *  protocol-version error; name the server-side fix, and close before authentication. */
+    private void belowTls12Floor(javax.net.ssl.SSLHandshakeException e) throws IOException {
+        String m = e.getMessage();
+        if (m == null) return;
+        String l = m.toLowerCase(java.util.Locale.ROOT);
+        if (!(l.contains("protocol_version") || l.contains("protocol version") || l.contains("no appropriate protocol"))) return;
+        closeQuietly();
+        throw new IOException("TLS handshake failed: the server offers only TLS 1.0 or 1.1, and the driver refuses"
+            + " TLS 1.0 and 1.1 (#179). Fix on the server: set enable_tls_v12 = true in postgresql.conf (NPS 7.x)"
+            + " and restart. The connection was closed before authentication (" + m + ")", e);
     }
 
     /** #134: a server with no forward-secret suite answers the restricted offer

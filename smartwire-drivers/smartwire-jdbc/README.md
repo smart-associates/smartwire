@@ -64,6 +64,13 @@ secret.
 - The database name goes to the server before TLS starts, in every mode.
   That is how the NPS handshake works.
 
+## TLS 1.2 floor (#179)
+
+The driver offers only TLS 1.3 and TLS 1.2, even when the JVM's
+`java.security` re-enables TLS 1.0 or 1.1. A server that speaks only
+TLS 1.0 or 1.1 fails the connect before any login byte. The error names the
+fix: set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
