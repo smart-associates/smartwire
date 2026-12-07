@@ -66,6 +66,18 @@ server's RSA private key can decrypt it. NPS 11.2 negotiates ECDHE.
   `securityLevel` 3 (or 2) with the option. The strings `true` and `false` are accepted, so the option
   also works in a SQLAlchemy URL query and in a smartwire-pyida dsn dict.
 
+## TLS cipher list (#202)
+
+The driver sets its own TLS 1.2 cipher list: the forward-secret ECDHE and
+DHE suites first, then the static-RSA AES suites that NPS 7.2 needs
+(`AES256-GCM-SHA384`, `AES128-GCM-SHA256`, `AES256-SHA256`,
+`AES128-SHA256`). Before, the list came from the Python build, and stock
+CPython 3.10+ (python.org, Ubuntu, Windows, macOS) has no static-RSA suite,
+so TLS to NPS 7.2 failed with "Error in handshake". TLS 1.3 suites, the
+protocol floor and the security level do not change. A handshake that
+fails now names the cause (no shared cipher, no shared protocol version,
+certificate verification) and never falls back to cleartext.
+
 ## Kerberos authentication
 
 ```python

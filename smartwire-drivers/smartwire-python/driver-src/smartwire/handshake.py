@@ -129,6 +129,34 @@ CLEARTEXT_REFUSAL = (
     "closed before authentication.")
 
 
+# #202: the client cipher list. Forward-secret suites first, then the
+# static-RSA AES suites that NPS 7.2 needs. No 3DES, RC4, MD5 or
+# unauthenticated suites.
+TLS_CIPHERS = ("ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:ECDHE+AES:DHE+AES:"
+               "AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:"
+               "AES128-SHA256:!aNULL:!eNULL:!MD5:!3DES:!RC4")
+
+_NO_CIPHER = ("NO_SHARED_CIPHER", "SSLV3_ALERT_HANDSHAKE_FAILURE",
+              "NO_CIPHERS_AVAILABLE", "NO_SUITABLE_SIGNATURE_ALGORITHM")
+_NO_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
+                "WRONG_VERSION_NUMBER", "NO_PROTOCOLS_AVAILABLE",
+                "VERSION_TOO_LOW", "VERSION_TOO_HIGH")
+
+
+def tls_failure_cause(err):
+    """#202: the cause of a failed TLS handshake, in words."""
+    import ssl
+    reason = (getattr(err, "reason", None) or "").upper()
+    if (isinstance(err, ssl.SSLCertVerificationError)
+            or "CERTIFICATE_VERIFY_FAILED" in reason):
+        return "the server certificate failed verification"
+    if reason in _NO_CIPHER:
+        return "no shared cipher with the server"
+    if reason in _NO_PROTOCOL:
+        return "no shared TLS protocol version with the server"
+    return "TLS error " + (reason or type(err).__name__)
+
+
 def forward_secret(protocol, cipher):
     """#134: True when the TLS session has forward secrecy. TLS 1.3 always
     has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
@@ -419,10 +447,18 @@ class Handshake():
                         self._usock.makefile(mode="rwb"))
                     secured = True
                     self.log.info("Secured Connect Success")
-                except ssl.SSLError:
-                    self.log.warning("Problem establishing "
-                                     "secured session")
-                    return False
+                except ssl.SSLError as tls_err:
+                    # #202: name the cause. Before, this read only "Error in
+                    # handshake". The handshake has started, so there is no
+                    # fallback to cleartext at any securityLevel.
+                    try:
+                        self._usock.close()
+                    except OSError:
+                        pass
+                    raise core.InterfaceError(
+                        "TLS handshake failed: %s (%s); the connection was "
+                        "closed before authentication"
+                        % (tls_failure_cause(tls_err), tls_err)) from tls_err
                 self._check_forward_secrecy()
 
             if information != 0:
@@ -445,6 +481,17 @@ class Handshake():
                         verify_mode = self._ssl_verify_mode()
                         ssl_context = ssl.create_default_context(
                             cafile=ca_certs)
+                        # #202: stock CPython 3.10+ sets a default cipher
+                        # list with no static-RSA key exchange, and NPS 7.2
+                        # offers only static RSA (AES256-SHA256): no TLS to
+                        # 7.2 at all. Set the list here, so it does not
+                        # depend on how Python was built. Forward-secret
+                        # suites come first; the static-RSA AES suites are
+                        # for NPS 7.2 (#134 warns about them, and
+                        # require_forward_secrecy refuses them). TLS 1.3
+                        # suites, the protocol floor and the security level
+                        # are not changed.
+                        ssl_context.set_ciphers(TLS_CIPHERS)
                         # check_hostname must be set before verify_mode.
                         ssl_context.check_hostname = (verify_mode == 'full')
                         if verify_mode == 'none':

@@ -361,7 +361,8 @@ def test_level_3_accepts_the_answer_after_tls():
         makefile=lambda mode: tls_file, version=lambda: "TLSv1.3",
         cipher=lambda: ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256))
     ctx = types.SimpleNamespace(check_hostname=True, verify_mode=None,
-                                wrap_socket=lambda sock: tls_sock)
+                                wrap_socket=lambda sock: tls_sock,
+                                set_ciphers=lambda ciphers: None)  # #202
     hs = _secure_handshake(b"S")
     real = ssl.create_default_context
     ssl.create_default_context = lambda cafile=None: ctx

@@ -147,25 +147,7 @@ class Capture(logging.Handler):
         self.records.append(record.getMessage())
 
 
-CLIENT_OFFERS_RSA = "AES256-SHA256" in [
-    c["name"] for c in ssl.create_default_context().get_ciphers()]
-_default_context = ssl.create_default_context
-
-
-def _context_with_rsa(*args, **kwargs):
-    """Stock Python 3.10+ builds (not a distribution build that follows
-    the system crypto policy) drop RSA key exchange from the default
-    client cipher list. Such a client cannot negotiate AES256-SHA256 at
-    all, so the test adds it back to reach the check after the
-    handshake. The driver itself does not change the cipher list."""
-    ctx = _default_context(*args, **kwargs)
-    ctx.set_ciphers("DEFAULT:AES256-SHA256:@SECLEVEL=0")
-    return ctx
-
-
 def attempt(ctx, level=3, **kw):
-    if not CLIENT_OFFERS_RSA:
-        ssl.create_default_context = _context_with_rsa
     srv = FakeNpsTls(ctx)
     srv.start()
     cap = Capture()
@@ -180,7 +162,6 @@ def attempt(ctx, level=3, **kw):
         err = e
     finally:
         root.removeHandler(cap)
-        ssl.create_default_context = _default_context
     srv.join(10)
     check(srv.error is None, "fake server: %r" % (srv.error,))
     fs = [m for m in cap.records if "forward secrecy" in m]
@@ -188,8 +169,6 @@ def attempt(ctx, level=3, **kw):
 
 
 def main():
-    print("client default cipher list offers AES256-SHA256: %s"
-          % CLIENT_OFFERS_RSA)
     with tempfile.TemporaryDirectory() as d:
         crt, key = make_cert(d)
         rsa, ecdhe, tls13 = (server_ctx(crt, key, m)
