@@ -63,7 +63,9 @@ final class SmartWireConnection implements Connection {
     /** #188: the run that a cancel was sent for (0 = none), the run whose
      *  drain deadline closed the session, and when that cancel started. */
     private long cancelledRun, abortedRun, cancelStartNanos;
-    private java.util.concurrent.ScheduledFuture<?> drainTimer;
+    private java.util.concurrent.ScheduledFuture<?> drainTimer, resendTimer;
+    /** #188: the thread of the current run (close() from it does not wait). */
+    private Thread runThread;
     /** #188: the SQL of the last send, to know what a cancel hit. */
     private String lastSent;
     /** #188 (F2): the cancel plus the drain to 'Z' end within this time from
@@ -275,18 +277,20 @@ final class SmartWireConnection implements Connection {
 
     /** Mark st as the running statement; returns the new run id (9.6.2). */
     long beginRun(SmartWireStatement st) {
-        synchronized (cancelLock) { running = st; runId = ++runSeq; return runId; }
+        synchronized (cancelLock) { running = st; runThread = Thread.currentThread(); runId = ++runSeq; return runId; }
     }
 
-    /** End run id. The drain deadline of the run is cancelled under the
-     *  cancel lock, so it can never close the session after this. */
+    /** End run id. The drain timers of the run are cancelled under the
+     *  cancel lock; a timer task that already started checks the run id. */
     void endRun(long id) {
         synchronized (cancelLock) {
-            if (runId == id) { running = null; runId = 0; }
+            if (runId == id) { running = null; runThread = null; runId = 0; }
             if (cancelledRun == id) {
                 cancelledRun = 0;
                 if (drainTimer != null) { drainTimer.cancel(false); drainTimer = null; }
+                if (resendTimer != null) { resendTimer.cancel(false); resendTimer = null; }
             }
+            cancelLock.notifyAll();   // close() waits for the end of a run
         }
     }
 
@@ -311,7 +315,7 @@ final class SmartWireConnection implements Connection {
         }
     }
 
-    /** #188: true when a cancel was sent for run id. */
+    /** #188: true when a cancel request for run id was really sent (EOF read). */
     boolean wasCancelled(long id) {
         synchronized (cancelLock) { return id != 0 && cancelledRun == id; }
     }
@@ -324,45 +328,77 @@ final class SmartWireConnection implements Connection {
     /** 9.6.2: cancel run id only, never a later run. */
     boolean cancelRun(long id) throws SQLException {
         synchronized (cancelLock) {
-            if (id == 0 || runId != id || isClosed()) return false;
-            startCancel(id);
+            if (id == 0 || runId != id || closed || !sender.open()) return false;
+            cancelsInFlight++;
         }
-        return send();
+        return send(id);
     }
 
     /** 9.6.4: cancel the current run of st; nothing when st does not run. */
     boolean cancelRunning(SmartWireStatement st) throws SQLException {
+        long id;
         synchronized (cancelLock) {
-            if (st == null || running != st || isClosed()) return false;   // 9.9.4: nothing runs
+            if (st == null || running != st || closed || !sender.open()) return false;   // 9.9.4: nothing runs
             if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
-            startCancel(runId);
+            id = runId;
+            cancelsInFlight++;
         }
-        return send();
+        return send(id);
     }
 
-    /** Under cancelLock: count the send, and arm the drain deadline once per run. */
-    private void startCancel(long id) {
-        cancelsInFlight++;
-        if (cancelledRun == id) return;
+    /**
+     * Under cancelLock, after a cancel request of run id was really sent
+     * (F2 addendum 4: a failed send arms nothing, and the statement runs
+     * on). The first one starts the drain deadline: at half of it, if the
+     * query still waits for 'Z', the request goes once more (a cancel can
+     * be lost); at the full deadline the session is closed.
+     */
+    private void noteSent(long id) {
+        if (runId != id || cancelledRun == id) return;
         cancelledRun = id;
         cancelStartNanos = System.nanoTime();
-        drainTimer = SmartWireStatement.schedule(() -> drainExpired(id), drainDeadlineMs);
+        resendTimer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> resendCancel(id)), drainDeadlineMs / 2);
+        drainTimer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> drainExpired(id)), drainDeadlineMs);
+    }
+
+    /** #188 (F2 addendum 4): the first cancel can be lost; send it once more. */
+    private void resendCancel(long id) {
+        synchronized (cancelLock) {
+            if (runId != id || cancelledRun != id || wire == null || !wire.isBusy()) return;
+            cancelsInFlight++;
+        }
+        LOG.warning("the cancelled statement has not ended after " + drainDeadlineMs / 2
+            + " ms; the driver sends the cancel request once more");
+        try { send(id); }
+        catch (SQLException | RuntimeException e) { LOG.warning("the second cancel request failed: " + e.getMessage()); }
     }
 
     /**
      * #188 (F2): the cancel and the drain did not end run id in time. Close
      * the session only while its query still waits for 'Z': a run that has
-     * read its 'Z' keeps a healthy socket. NPS 7.2 restarts when a client
-     * closes mid-query, so this is the last step, never the first.
+     * read its 'Z' keeps a healthy socket. Runs on a cancel thread, and the
+     * close is outside the cancel lock (review L6: an SSL close can block).
      */
     private void drainExpired(long id) {
         synchronized (cancelLock) {
-            if (runId != id || cancelledRun != id || wire == null || !wire.abortIfBusy()) return;
-            abortedRun = id;
+            if (runId != id || cancelledRun != id || wire == null) return;
+            abortedRun = id;   // before the close: the run reads it after its read fails
+        }
+        Runnable hook = beforeDrainCloseForTests;
+        if (hook != null) hook.run();
+        if (!wire.abortIfBusy()) {
+            synchronized (cancelLock) { if (abortedRun == id) abortedRun = 0; }
+            return;
         }
         LOG.warning("the cancelled statement did not end within " + drainDeadlineMs
             + " ms after the cancel request; the driver closed the connection");
     }
+
+    /** Tests: runs on the drain thread just before the drain close. */
+    static volatile Runnable beforeDrainCloseForTests;
+
+    /** Tests: true when the calling thread holds the cancel lock. */
+    boolean holdsCancelLockForTests() { return Thread.holdsLock(cancelLock); }
 
     /** True when the drain deadline of the cancel of the current run has passed. */
     private boolean pastDrainDeadline() {
@@ -371,34 +407,41 @@ final class SmartWireConnection implements Connection {
         }
     }
 
-    /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. */
-    private boolean send() throws SQLException {
+    /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. The caller counted it in cancelsInFlight. */
+    private boolean send(long id) throws SQLException {
+        boolean sent = false;
         try {
             warnPlainCancelOnce(wire.isTls());
             Runnable hook = beforeCancelSendForTests;
             if (hook != null) hook.run();
             wire.sendCancel();
+            sent = true;
         } catch (IOException e) {
             throw new SQLException("cancel failed: " + e.getMessage(), e);
         } finally {
-            synchronized (cancelLock) { cancelsInFlight--; cancelLock.notifyAll(); }
+            synchronized (cancelLock) {
+                if (sent) noteSent(id);
+                cancelsInFlight--;
+                cancelLock.notifyAll();
+            }
         }
         LOG.fine("sent a cancel request for the running statement");
         return true;
     }
 
     /**
-     * #188: a cancel that hits BEGIN, COMMIT or ROLLBACK leaves the
-     * transaction state of the server unknown. Send ROLLBACK (after the
-     * cancel socket closed, within the drain deadline), so that no
-     * transaction is open, and return a note for the error. Empty when the
-     * cancel hit another statement: then the #140 tags are exact.
+     * #188: a cancel that hits a transaction-control statement leaves the
+     * transaction state of the server unknown: the #140 tags of that
+     * statement never arrived. Send ROLLBACK (after the cancel socket
+     * closed, within the drain deadline), so that no transaction is open,
+     * and return a note for the error. Empty when the cancelled text has no
+     * transaction-control statement: then the #140 state (inTx, txFailed) is exact, and a failed manual
+     * transaction still gives 25P02 and 40000 (review L7).
      */
     String settleAfterCancel() {
         String q = lastSent;
-        String kw = null;
-        for (String k : new String[]{"BEGIN", "COMMIT", "ROLLBACK", "END", "ABORT", "START"})
-            if (firstKeyword(q, k)) { kw = k; break; }
+        // The driver's own BEGIN is the SQL "BEGIN", so the same rule covers it.
+        String kw = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControl(q);
         if (kw == null || !sender.open()) return "";
         awaitCancels();
         String unknown = "COMMIT".equals(kw) || "END".equals(kw) ? "; whether the COMMIT took effect is not known" : "";
@@ -417,6 +460,39 @@ final class SmartWireConnection implements Connection {
         }
         inTx = false; txFailed = false;
         return "; the cancel hit " + kw + ", so the driver sent ROLLBACK and no transaction is open" + unknown;
+    }
+
+    /**
+     * #188 (F2 addendum 4): close() and abort() while a statement of this
+     * connection runs on another thread. Closing the socket under a running
+     * query restarts NPS 7.2, so cancel it, wait for its end within the
+     * cancel and drain deadlines, and only then close.
+     */
+    private void cancelRunBeforeClose() {
+        SmartWireStatement st;
+        long id;
+        synchronized (cancelLock) {
+            st = running; id = runId;
+            if (id == 0 || runThread == Thread.currentThread()) return;
+        }
+        try {
+            if (wire.hasBackendKey()) cancelRunning(st);
+        } catch (SQLException | RuntimeException e) {
+            LOG.warning("close(): the cancel of the running statement failed: " + e.getMessage());
+        }
+        long until = System.nanoTime() + (WireConnection.cancelDeadlineMs + drainDeadlineMs) * 1_000_000L;
+        synchronized (cancelLock) {
+            while (runId == id) {
+                long left = (until - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    LOG.warning("close(): the running statement did not end within the cancel and drain deadlines;"
+                        + " the driver closes the connection");
+                    return;
+                }
+                try { cancelLock.wait(left); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
+        }
     }
 
     /** A human-readable reason for a connect failure, never the string "null".
@@ -462,6 +538,7 @@ final class SmartWireConnection implements Connection {
     @Override
     public void close() throws SQLException {
         if (closed) return;
+        if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
         if (wire == null) return;   // test connection (#140)
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
@@ -782,7 +859,15 @@ final class SmartWireConnection implements Connection {
     @Override public Properties getClientInfo() { return new Properties(); }
     @Override public int getNetworkTimeout() { return 0; }
     @Override public void setNetworkTimeout(Executor executor, int milliseconds) { }
-    @Override public void abort(Executor executor) throws SQLException { close(); }
+    /** #188: JDBC abort() returns at once; the close (cancel, drain, close) runs on the executor. */
+    @Override public void abort(Executor executor) throws SQLException {
+        if (executor == null) throw new SQLException("abort: the executor is null", "HY000");
+        if (closed) return;
+        executor.execute(() -> {
+            try { close(); }
+            catch (SQLException | RuntimeException e) { LOG.warning("abort(): the close failed: " + e.getMessage()); }
+        });
+    }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {
         if (iface.isInstance(this)) return iface.cast(this);
