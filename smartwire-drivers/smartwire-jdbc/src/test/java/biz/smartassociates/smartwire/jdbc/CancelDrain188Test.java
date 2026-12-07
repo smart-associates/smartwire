@@ -260,7 +260,9 @@ public class CancelDrain188Test {
         final CountDownLatch quickEndStarted = new CountDownLatch(1);
         final CountDownLatch cancelAccepted = new CountDownLatch(1);
         final Object lock = new Object();
-        volatile boolean running, cancelFlag, blockText, workCancelled, clientClosed;
+        volatile boolean running, cancelFlag, blockText, workCancelled, clientClosed, closedWhileRunning;
+        /** Review #208: the server ignores this many cancel requests (a lost cancel). */
+        volatile int ignoreCancels;
         volatile long applyDelayMs, answerDelayMs, holdCancelSocketMs, cancelClosedAt;
         volatile Socket session;
 
@@ -294,7 +296,10 @@ public class CancelDrain188Test {
                 cancels.add(b);
                 cancelAccepted.countDown();
                 if (applyDelayMs > 0) Thread.sleep(applyDelayMs);
-                synchronized (lock) { if (running) { cancelFlag = true; lock.notifyAll(); } }
+                synchronized (lock) {
+                    if (ignoreCancels > 0) ignoreCancels--;
+                    else if (running) { cancelFlag = true; lock.notifyAll(); }
+                }
                 if (holdCancelSocketMs > 0) Thread.sleep(holdCancelSocketMs);
                 cancelClosedAt = System.nanoTime();   // before the close: the client sees EOF after it
             } catch (Exception e) { cancels.add(new byte[0]); }
@@ -367,6 +372,9 @@ public class CancelDrain188Test {
                         } else if (sql.equals("WORK")) {
                             if (awaitCancel(1500)) { workCancelled = true; cancelled(out); }
                             else msg(out, 'C', "SET VARIABLE");
+                        } else if (sql.startsWith("WAIT")) {   // ends by itself after n ms unless cancelled
+                            if (awaitCancel(Long.parseLong(sql.substring(4)))) cancelled(out);
+                            else msg(out, 'C', "SET VARIABLE");
                         } else if (sql.equals("TRICKLE")) {
                             for (int i = 0; ; i++) { msg(out, 'N', "NOTICE:  still running " + i); out.flush(); Thread.sleep(300); }
                         } else if (sql.startsWith("SELECT ")) {
@@ -382,6 +390,9 @@ public class CancelDrain188Test {
                         } else {
                             msg(out, 'C', sql);   // BEGIN, COMMIT, ROLLBACK, ...
                         }
+                    } catch (IOException e) {
+                        closedWhileRunning = true;   // the client closed the socket under a running query
+                        throw e;
                     } finally {
                         synchronized (lock) { running = false; }
                     }

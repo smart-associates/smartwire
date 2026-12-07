@@ -124,6 +124,21 @@ public class CancelDrainE2E {
             catch (SQLTimeoutException e) { check(h, "session query_timeout: a timeout", "57014".equals(e.getSQLState()), e.getSQLState()); }
             check(h, "session query_timeout: SELECT 46 returns 46", one(s, "SELECT 46") == 46, "");
         }
+        // 5. close() while a statement runs on another thread: cancel, drain, then close (F2 addendum 4).
+        try (Connection t = DriverManager.getConnection(url, props)) {
+            Statement s = t.createStatement();
+            SQLException[] err = new SQLException[1];
+            Thread run = new Thread(() -> { try { s.execute(SPIN); } catch (SQLException e) { err[0] = e; } });
+            run.start();
+            Thread.sleep(1000);
+            long t0 = System.nanoTime();
+            t.close();
+            double sec = (System.nanoTime() - t0) / 1e9;
+            run.join(15000);
+            check(h, "close() during a CALL: the running statement ends with the cancel error",
+                err[0] != null && "57014".equals(err[0].getSQLState()), String.valueOf(err[0]));
+            check(h, "close() during a CALL: returns within a few seconds", sec < 4, String.valueOf(sec));
+        }
         try (Statement s = other.createStatement()) {
             check(h, "tx: the cancelled transaction committed nothing", one(s, "SELECT COUNT(*) FROM SWJ_188_T") == 0, "");
             // A restart of the system would have ended this second session too.

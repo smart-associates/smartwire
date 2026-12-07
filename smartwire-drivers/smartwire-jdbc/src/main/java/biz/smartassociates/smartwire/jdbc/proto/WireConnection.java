@@ -47,6 +47,10 @@ public final class WireConnection {
      *  waits for its 'Z', never a healthy one that has read it. */
     private final Object abortLock = new Object();
     private boolean reading;
+    /** #188 (F2 addendum 4): the connected peer of the session socket. The
+     *  cancel dials it, never a new DNS lookup of the host name. */
+    private volatile java.net.InetAddress peerAddr;
+    private volatile int peerPort;
     /** #188 (F2 addendum 3): ONE deadline for the cancel dial, write and EOF read. */
     public static volatile int cancelDeadlineMs = 5000;
     /** #102: the NOTICE bodies of the last query() call, in arrival order.
@@ -571,6 +575,7 @@ public final class WireConnection {
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
         sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
 
         // 1. version negotiation
@@ -721,8 +726,11 @@ public final class WireConnection {
         // can still hit the NEXT statement of this session.
         final int total=cancelDeadlineMs;
         final long deadline=System.nanoTime()+total*1_000_000L;
+        java.net.InetAddress peer=peerAddr;
+        if(peer==null) throw new IOException("cancel: the session has no connected peer address");
         try(Socket c=new Socket()){
-            c.connect(new java.net.InetSocketAddress(host,port), total);   // 9.6.3
+            // #188 (F2 addendum 4): the connected peer, not a new lookup of the host name.
+            c.connect(new java.net.InetSocketAddress(peer,peerPort), total);   // 9.6.3
             c.setTcpNoDelay(true);
             OutputStream o=c.getOutputStream();
             o.write(cancelRequest(backendPid, backendKey)); o.flush();
@@ -753,6 +761,9 @@ public final class WireConnection {
     }
 
     private void setReading(boolean v){ synchronized(abortLock){ reading=v; } }
+
+    /** #188: true while a query waits for its 'Z'. */
+    public boolean isBusy(){ synchronized(abortLock){ return reading; } }
     public void close() throws IOException { if(sock!=null) sock.close(); }
 
     // ---- Query + result decoding (increment 1b) --------------------------

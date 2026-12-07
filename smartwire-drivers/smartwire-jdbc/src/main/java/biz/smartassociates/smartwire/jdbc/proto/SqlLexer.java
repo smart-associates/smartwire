@@ -18,6 +18,57 @@ public final class SqlLexer {
      * The index after the block comment that opens at {@code i} (the
      * {@code /*} is at {@code i}), with nesting; -1 when it is not closed.
      */
+    private static final String[] TX = {"BEGIN", "COMMIT", "ROLLBACK", "END", "ABORT", "START"};
+
+    /**
+     * #188: the first transaction-control keyword (BEGIN, COMMIT, ROLLBACK,
+     * END, ABORT, START) that starts a statement of the SQL text, or null.
+     * Statements split at a top-level ';' outside quotes and comments. A
+     * procedure body (BEGIN_PROC) has ';' of its own, so only its first
+     * statement counts.
+     */
+    public static String txControl(String sql) {
+        if (sql == null) return null;
+        boolean proc = sql.toUpperCase(java.util.Locale.ROOT).contains("BEGIN_PROC");
+        int n = sql.length(), i = 0;
+        boolean start = true;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) { i++; continue; }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int e = sql.indexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int e = skipBlockComment(sql, i);
+                if (e < 0) return null;
+                i = e;
+                continue;
+            }
+            if (start) {
+                for (String k : TX) {
+                    int m = k.length();
+                    if (sql.regionMatches(true, i, k, 0, m)
+                            && (i + m == n || !(Character.isLetterOrDigit(sql.charAt(i + m)) || sql.charAt(i + m) == '_')))
+                        return k;
+                }
+                if (proc) return null;
+                start = false;
+            }
+            if (c == '\'' || c == '"') {
+                int j = i + 1;
+                while (j < n) {
+                    if (sql.charAt(j) == c) { if (j + 1 < n && sql.charAt(j + 1) == c) { j += 2; continue; } break; }
+                    j++;
+                }
+                i = j + 1;
+            } else if (c == ';') { start = true; i++; }
+            else i++;
+        }
+        return null;
+    }
+
     public static int skipBlockComment(String s, int i) {
         int n = s.length(), depth = 0;
         while (i < n) {
