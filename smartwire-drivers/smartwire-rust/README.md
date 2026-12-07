@@ -38,6 +38,35 @@ let rows = conn.query_params(
 let n = conn.execute("UPDATE customers SET active = false WHERE id = 42")?;
 ```
 
+## Transactions, notices and multi-statement SQL (#158)
+
+```rust
+// Transactions: the guard rolls back when it is dropped without commit().
+let mut tx = conn.transaction()?;
+tx.execute("INSERT INTO t VALUES (1)")?;
+tx.commit()?;
+// Or: conn.begin()?; ...; conn.commit()?; / conn.rollback()?;
+
+// EXPLAIN and SHOW answer with notices.
+conn.query("EXPLAIN SELECT 1")?;
+for n in conn.notices() { println!("{n}"); }
+
+// Every result of multi-statement SQL, in order.
+for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
+    println!("{} {} {:?}", r.tag, r.update_count, r.rows.map(|x| x.rows.len()));
+}
+```
+
+- After an error inside a transaction, NPS ignores every later statement and
+  turns COMMIT into a rollback. The driver follows the state from the command
+  tags. It refuses every statement except ROLLBACK with SQLSTATE `25P02` and
+  sends nothing. A COMMIT (the API or SQL text) of a failed transaction sends
+  ROLLBACK and fails with `40000`. Read the code with `Error::sqlstate()`.
+- `query()` returns one result set. For SQL that gives more than one, it
+  fails and names `query_all()`. After an error in statement k,
+  `take_partial_results()` gives the results of the statements before it.
+- Empty or blank SQL fails on the client and sends nothing.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

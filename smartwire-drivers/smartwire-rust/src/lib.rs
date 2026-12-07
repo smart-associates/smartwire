@@ -62,4 +62,4 @@ mod latin9;
 #[cfg(feature = "tls")]
 mod tls;
 
-pub use conn::{Column, ConnectOpts, Connection, Error, Result, Rows, StatementResult, Value, MAX_NOTICES};
+pub use conn::{Column, ConnectOpts, Connection, Error, Result, Rows, StatementResult, Transaction, Value, MAX_NOTICES};

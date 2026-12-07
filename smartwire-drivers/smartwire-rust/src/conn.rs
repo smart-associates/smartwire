@@ -91,6 +91,17 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// (#158) The SQLSTATE of a driver error that has one, for example
+    /// `"25P02"` (statement refused in an aborted transaction) or `"40000"`
+    /// (COMMIT of a failed transaction rolled back). The message starts with
+    /// the code in brackets: `"[25P02] ..."`. Server errors give `None`.
+    pub fn sqlstate(&self) -> Option<&str> {
+        let s = self.0.strip_prefix('[')?;
+        let code = s.get(..5)?;
+        (s[5..].starts_with("] ") && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+    }
+}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self { Error(format!("io: {e}")) }
 }
@@ -132,6 +143,47 @@ pub struct StatementResult {
     /// The affected-row count from the tag (INSERT, UPDATE, DELETE); -1 when
     /// the tag has no count.
     pub update_count: i64,
+}
+
+/// (#158) An open transaction, from [`Connection::transaction`]. It
+/// dereferences to the [`Connection`], so run statements through it. Drop
+/// without [`Transaction::commit`] rolls back. If that ROLLBACK fails, the
+/// drop closes the connection, so no later statement runs in a transaction
+/// of unknown state; every later call then fails with "connection closed".
+pub struct Transaction<'a> {
+    conn: &'a mut Connection,
+    done: bool,
+}
+
+impl Transaction<'_> {
+    /// Commit; see [`Connection::commit`] for the failed-transaction case.
+    pub fn commit(mut self) -> Result<()> {
+        self.done = true;
+        self.conn.commit()
+    }
+    /// Roll back.
+    pub fn rollback(mut self) -> Result<()> {
+        self.done = true;
+        self.conn.rollback()
+    }
+}
+
+impl std::ops::Deref for Transaction<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection { self.conn }
+}
+impl std::ops::DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Connection { self.conn }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.done || !self.conn.in_tx || self.conn.closed { return; }
+        if self.conn.rollback().is_err() {
+            self.conn.closed = true;
+            self.conn.s = Box::new(ClosedStream);
+        }
+    }
 }
 
 /// A parameter value for [`Connection::query_params`]. Rendering to a SQL
@@ -314,6 +366,18 @@ pub struct Connection {
     /// (#158) The statement results of the running (or the last failed)
     /// query; see [`Connection::take_partial_results`].
     results: Vec<StatementResult>,
+    /// (#158) A transaction is open on the server. NPS sends no transaction
+    /// status in ReadyForQuery, so the driver follows the command tags:
+    /// BEGIN opens, COMMIT and ROLLBACK close.
+    in_tx: bool,
+    /// (#158) A statement failed inside the open transaction. The server
+    /// now ignores every statement (tag *ABORT STATE*) and turns COMMIT
+    /// into a rollback, so the driver refuses all but ROLLBACK.
+    tx_failed: bool,
+    /// (#158) The last BEGIN/COMMIT/ROLLBACK tag of the running query.
+    last_tx_tag: Option<&'static str>,
+    /// (#158) The running query got the tag *ABORT STATE*.
+    saw_abort_state: bool,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -340,6 +404,29 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#158) The tag NPS gives a statement that it ignored in an aborted transaction.
+const ABORT_STATE: &str = "*ABORT STATE*";
+/// (#158) The error for a statement refused in an aborted transaction.
+const TX_ABORTED: &str = "[25P02] the transaction is aborted because an earlier statement failed; roll back";
+
+/// (#158) True when the first keyword of `sql`, after blanks and comments,
+/// is `kw` (ASCII, any case).
+fn first_keyword_is(sql: &str, kw: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; }
+        else if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+        } else if b[i..].starts_with(b"/*") {
+            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+        } else { break; }
+    }
+    let end = i + kw.len();
+    end <= b.len() && b[i..end].eq_ignore_ascii_case(kw.as_bytes())
+        && b.get(end).map_or(true, |c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+}
+
 /// (#158) At most this many notices are kept per statement; older ones drop.
 /// GROOM and long EXPLAIN plans can send many, and memory must stay bounded.
 pub const MAX_NOTICES: usize = 100;
@@ -666,6 +753,7 @@ impl Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -899,7 +987,125 @@ impl Connection {
         std::mem::take(&mut self.results)
     }
 
+    // ---- transactions (#158) ------------------------------------------------
+    //
+    // Measured on NPS 7.2 and 11.2: after an error inside a transaction the
+    // server answers every later statement with the tag *ABORT STATE* and
+    // no error, and answers COMMIT with "COMMIT" but rolls back. Its
+    // ReadyForQuery has no transaction-status byte. So the driver keeps the
+    // state itself, from the command tags, for the API below AND for
+    // BEGIN/COMMIT/ROLLBACK in SQL text.
+
+    /// Open a transaction (sends BEGIN). Errors: `25001` when one is
+    /// already open, `25P02` when the open one failed (roll it back first).
+    pub fn begin(&mut self) -> Result<()> {
+        if self.tx_failed { return Err(Error(TX_ABORTED.into())); }
+        if self.in_tx {
+            return Err(Error("[25001] begin: a transaction is already open; nothing was sent".into()));
+        }
+        self.run("BEGIN")?;
+        if !self.in_tx {
+            return Err(Error("[25000] begin: the server did not answer BEGIN; no transaction is open".into()));
+        }
+        Ok(())
+    }
+
+    /// Commit the open transaction. When a statement in it failed, the
+    /// driver sends ROLLBACK and returns `40000`: nothing is committed.
+    /// Without an open transaction it returns `25000` and sends nothing.
+    pub fn commit(&mut self) -> Result<()> {
+        if !self.in_tx {
+            return Err(Error("[25000] commit: no transaction is open; nothing was sent".into()));
+        }
+        if self.tx_failed { return Err(self.roll_back_failed_tx()); }
+        match self.run("COMMIT") {
+            Err(e) => {
+                // The state is unknown: end it, so the next statement starts clean.
+                if self.in_tx {
+                    if let Err(re) = self.run("ROLLBACK") {
+                        return Err(Error(format!("[40000] COMMIT failed: {e}; the ROLLBACK after it failed too: {re}")));
+                    }
+                }
+                Err(Error(format!("[40000] COMMIT failed, the transaction is rolled back: {e}")))
+            }
+            Ok(_) if self.in_tx => Err(Error(
+                "[40000] COMMIT did not end the transaction: the server sent no COMMIT tag".into())),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Roll back the open transaction (sends ROLLBACK). Without an open
+    /// transaction this does nothing and sends nothing.
+    pub fn rollback(&mut self) -> Result<()> {
+        if !self.in_tx { return Ok(()); }
+        self.run("ROLLBACK")?;
+        if self.in_tx {
+            return Err(Error("[25000] ROLLBACK did not end the transaction: the server sent no ROLLBACK tag".into()));
+        }
+        Ok(())
+    }
+
+    /// True while a transaction is open on the server (from the API or from
+    /// BEGIN in SQL text).
+    pub fn in_transaction(&self) -> bool { self.in_tx }
+
+    /// True when a statement failed inside the open transaction. Every
+    /// statement except ROLLBACK then fails with `25P02` and is not sent.
+    pub fn transaction_failed(&self) -> bool { self.tx_failed }
+
+    /// Open a transaction and return a guard. Run statements through the
+    /// guard (it dereferences to the connection), then call
+    /// [`Transaction::commit`]. A guard dropped without commit or rollback
+    /// rolls back.
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.begin()?;
+        Ok(Transaction { conn: self, done: false })
+    }
+
+    /// (#158) Run `sql` and follow the transaction state from its tags.
     fn run(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
+            self.results.clear();
+            self.notices.clear();
+            if first_keyword_is(sql, "COMMIT") {
+                return Err(self.roll_back_failed_tx());
+            }
+            // Do not send it: the server would ignore it and answer with
+            // no error, so any answer would read as success.
+            return Err(Error(TX_ABORTED.into()));
+        }
+        let result = self.run_untracked(sql);
+        if self.closed { return result; }   // the server rolls back an open transaction
+        // An error inside a transaction aborts it. Check before AND after
+        // the tags: "COMMIT; <bad>" ends the transaction before the error,
+        // "BEGIN; <bad>" opens one before the error.
+        if result.is_err() && self.in_tx { self.tx_failed = true; }
+        match self.last_tx_tag.take() {
+            Some("BEGIN") => { self.in_tx = true; self.tx_failed = false; }
+            Some(_) => { self.in_tx = false; self.tx_failed = false; }
+            None => {}
+        }
+        if result.is_err() && self.in_tx { self.tx_failed = true; }
+        if std::mem::take(&mut self.saw_abort_state) && result.is_ok() {
+            if self.in_tx { self.tx_failed = true; }
+            self.results.clear();
+            return Err(Error(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
+        }
+        result
+    }
+
+    /// COMMIT of a failed transaction: send ROLLBACK, because the server
+    /// would answer COMMIT with "COMMIT" and roll back in silence. The
+    /// returned error says that nothing was committed.
+    fn roll_back_failed_tx(&mut self) -> Error {
+        match self.run("ROLLBACK") {
+            Ok(_) => Error("[40000] the transaction was rolled back, not committed: a statement in it failed".into()),
+            Err(e) => Error(format!(
+                "[40000] the transaction was not committed (a statement in it failed), and the ROLLBACK failed: {e}")),
+        }
+    }
+
+    fn run_untracked(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
         self.results.clear();
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
         self.notices.clear();   // (#158) notices belong to one statement
@@ -949,6 +1155,8 @@ impl Connection {
 
         // The result set of the statement being read ('T' seen, 'C' not yet).
         let mut rows: Option<Rows> = None;
+        self.last_tx_tag = None;
+        self.saw_abort_state = false;
         self.last_update_count = -1;
         self.dbos = None; // descriptor is per-statement
         let mut unload_file: Option<std::fs::File> = None;
@@ -1094,6 +1302,13 @@ impl Connection {
 
     fn parse_command_tag(&mut self, tag: &str) {
         let parts: Vec<&str> = tag.trim_matches('\0').split_whitespace().collect();
+        // (#158) BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags.
+        match parts.first().map(|h| h.to_ascii_uppercase()).as_deref() {
+            Some("BEGIN") => self.last_tx_tag = Some("BEGIN"),
+            Some("COMMIT") => self.last_tx_tag = Some("COMMIT"),
+            Some("ROLLBACK") => self.last_tx_tag = Some("ROLLBACK"),
+            _ => if tag.trim_matches('\0').trim() == ABORT_STATE { self.saw_abort_state = true; },
+        }
         self.last_update_count = match parts.as_slice() {
             ["INSERT", _oid, n, ..] => n.parse().unwrap_or(-1),
             ["UPDATE", n, ..] | ["DELETE", n, ..] => n.parse().unwrap_or(-1),
@@ -1856,6 +2071,7 @@ mod tests {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
         }
     }
 
@@ -2627,6 +2843,163 @@ mod tests {
         assert_eq!(part[1].update_count, 1);
         assert!(c.take_partial_results().is_empty(), "taken once");
         assert_eq!(first_value(c.query("SELECT 5")), "5");
+    }
+
+    // ---- (#158 B) transactions ---------------------------------------------
+
+    fn answer(tags: &[&str]) -> Vec<u8> {
+        let mut f = Vec::new();
+        for t in tags { f.extend(tag(t)); }
+        f.extend(ready());
+        f
+    }
+    fn failed_answer(msg: &str) -> Vec<u8> {
+        let mut f = error(msg);
+        f.extend(ready());
+        f
+    }
+
+    /// After an error in a transaction NPS ignores every statement (tag
+    /// *ABORT STATE*, no error) and answers COMMIT with "COMMIT" but rolls
+    /// back. The driver must refuse the statements (25P02, not sent) and
+    /// turn COMMIT into ROLLBACK plus an error (40000).
+    #[test]
+    fn statements_after_a_transaction_error_are_refused() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(answer(&["ROLLBACK"]));      // the answer to the ROLLBACK the driver sends
+        input.extend(select_answer("6"));
+        let (server, mut c) = scripted(&input);
+        c.execute("BEGIN").unwrap();
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(c.query("SELECT 1/0").is_err());
+        for sql in ["SELECT 5", "INSERT INTO t VALUES (2)", " /* c */ select 7"] {
+            let e = c.query(sql).expect_err("a statement in an aborted transaction must fail");
+            assert!(e.0.starts_with("[25P02]"), "{sql}: {}", e.0);
+        }
+        let e = c.execute("COMMIT").expect_err("COMMIT of a failed transaction must fail");
+        assert!(e.0.starts_with("[40000]"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 6")), "6", "the rollback ended the failed state");
+        assert_eq!(sent_queries(server, c),
+                   ["BEGIN", "INSERT INTO t VALUES (1)", "SELECT 1/0", "ROLLBACK", "SELECT 6"]);
+    }
+
+    /// A statement that comes back with the *ABORT STATE* tag was ignored
+    /// by the server: it must be an error, never Ok.
+    #[test]
+    fn abort_state_tag_is_an_error() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["*ABORT STATE*"]));
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        c.execute("BEGIN").unwrap();
+        let e = c.query("SELECT 5").expect_err("*ABORT STATE* must not read as success");
+        assert!(e.0.starts_with("[25P02]"), "{}", e.0);
+        c.execute("ROLLBACK").expect("ROLLBACK is allowed in a failed transaction");
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+    }
+
+    /// "BEGIN; <bad>" in one call: BEGIN applied, then the error. The
+    /// transaction is open AND failed.
+    #[test]
+    fn begin_then_error_in_one_call_leaves_a_failed_transaction() {
+        let mut input = tag("BEGIN");
+        input.extend(failed_answer("ERROR:  bad"));
+        let (server, mut c) = scripted(&input);
+        assert!(c.query("BEGIN; SELECT bad").is_err());
+        assert!(c.query("SELECT 1").unwrap_err().0.starts_with("[25P02]"));
+        assert_eq!(sent_queries(server, c), ["BEGIN; SELECT bad"]);
+    }
+
+    /// begin/commit/rollback are real and repeatable on one connection: the
+    /// second and third transaction after a commit are real too (#146).
+    #[test]
+    fn transaction_api_is_repeatable() {
+        let mut input = Vec::new();
+        for end in ["COMMIT", "ROLLBACK", "COMMIT"] {
+            input.extend(answer(&["BEGIN"]));
+            input.extend(answer(&["INSERT 0 1"]));
+            input.extend(answer(&[end]));
+        }
+        let (server, mut c) = scripted(&input);
+        for (i, end) in ["COMMIT", "ROLLBACK", "COMMIT"].iter().enumerate() {
+            assert!(!c.in_transaction());
+            c.begin().unwrap();
+            assert!(c.in_transaction(), "transaction {i}");
+            assert_eq!(c.execute("INSERT INTO t VALUES (1)").unwrap(), 1);
+            if *end == "COMMIT" { c.commit().unwrap() } else { c.rollback().unwrap() }
+            assert!(!c.in_transaction() && !c.transaction_failed());
+        }
+        // commit with no open transaction is an error; rollback is a no-op
+        assert_eq!(c.commit().unwrap_err().sqlstate(), Some("25000"));
+        c.rollback().unwrap();
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES (1)", "COMMIT",
+            "BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK",
+            "BEGIN", "INSERT INTO t VALUES (1)", "COMMIT"]);
+    }
+
+    /// commit() of a failed transaction sends ROLLBACK and returns 40000.
+    #[test]
+    fn commit_of_a_failed_transaction_rolls_back() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        assert!(c.query("SELECT 1/0").is_err());
+        assert!(c.transaction_failed());
+        assert_eq!(c.query("SELECT 5").unwrap_err().sqlstate(), Some("25P02"));
+        assert_eq!(c.begin().unwrap_err().sqlstate(), Some("25P02"));
+        assert_eq!(c.commit().unwrap_err().sqlstate(), Some("40000"));
+        assert!(!c.in_transaction() && !c.transaction_failed());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "SELECT 1/0", "ROLLBACK"]);
+    }
+
+    /// A nested begin() is refused and sends nothing.
+    #[test]
+    fn nested_begin_is_refused() {
+        let (server, mut c) = scripted(&answer(&["BEGIN"]));
+        c.begin().unwrap();
+        assert_eq!(c.begin().unwrap_err().sqlstate(), Some("25001"));
+        assert!(c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN"]);
+    }
+
+    /// The Transaction guard rolls back when it is dropped without commit,
+    /// and commit() through the guard commits.
+    #[test]
+    fn transaction_guard_rolls_back_on_drop() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(answer(&["BEGIN"]));
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        {
+            let mut tx = c.transaction().unwrap();
+            tx.execute("INSERT INTO t VALUES (1)").unwrap();
+            // dropped here: no commit
+        }
+        assert!(!c.in_transaction());
+        let mut tx = c.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (2)").unwrap();
+        tx.commit().unwrap();
+        assert!(!c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK",
+            "BEGIN", "INSERT INTO t VALUES (2)", "COMMIT"]);
+    }
+
+    #[test]
+    fn first_keyword_detection() {
+        for (sql, kw, want) in [("ROLLBACK", "ROLLBACK", true), ("  rollback work", "ROLLBACK", true),
+            ("-- x\n/* y */ Rollback;", "ROLLBACK", true), ("ROLLBACKX", "ROLLBACK", false),
+            ("/* open", "ROLLBACK", false), ("SELECT 1; ROLLBACK", "ROLLBACK", false),
+            ("commit", "COMMIT", true), ("COMMIT_X", "COMMIT", false), ("", "COMMIT", false)] {
+            assert_eq!(first_keyword_is(sql, kw), want, "{sql:?}");
+        }
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
