@@ -75,8 +75,18 @@ class SmartWireStatement implements Statement {
     static final String QUERY_CANCELLED = "Query was cancelled";
 
     /** Run one statement with the timeout and cancel guard of section 7. */
+    /** #150: the results of the last run, read under the query lock. */
+    private java.util.List<WireConnection.Step> runSteps;
+
+    /** Rule F: a second thread on the same connection waits here until the
+     *  first has read its whole answer and its results. */
     private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
         requireText(sql);
+        synchronized (connection.queryLock) { return run0(sql, failPrefix); }
+    }
+
+    private WireConnection.Result run0(String sql, String failPrefix) throws SQLException {
+        runSteps = null;
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
         connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
@@ -108,6 +118,7 @@ class SmartWireStatement implements Statement {
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
+            runSteps = connection.lastSteps();
             // #150 (security review): the wire layer stores at most MAX_STEPS
             // results. The statements past it ran on the server (the server
             // did not fail, so the transaction state is not touched), but
@@ -128,6 +139,10 @@ class SmartWireStatement implements Statement {
                     + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
+            // Rule F: the wire layer closed the session (its read position was unknown).
+            if (connection.isClosed())
+                throw new SQLNonTransientConnectionException(failPrefix + e.getMessage()
+                    + "; the connection is closed", "08006", e);
             throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);
@@ -181,7 +196,7 @@ class SmartWireStatement implements Statement {
         checkOpen();
         clearResults();
         WireConnection.Result r = run(sql, "Query failed: ");
-        java.util.List<WireConnection.Step> steps = connection.lastSteps();
+        java.util.List<WireConnection.Step> steps = runSteps;
         if (steps != null) {
             // #150: the first row set; the results after it stay for getMoreResults().
             while (!steps.isEmpty() && steps.get(0).rows == null) steps.remove(0);
@@ -206,7 +221,7 @@ class SmartWireStatement implements Statement {
         clearResults();
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
-            java.util.List<WireConnection.Step> steps = connection.lastSteps();
+            java.util.List<WireConnection.Step> steps = runSteps;
             if (steps != null && !steps.isEmpty()) {
                 // #150: the first result now, the others through getMoreResults().
                 WireConnection.Step first = steps.remove(0);

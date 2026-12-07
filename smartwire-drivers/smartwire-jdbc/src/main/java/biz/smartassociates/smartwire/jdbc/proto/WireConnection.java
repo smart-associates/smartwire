@@ -640,6 +640,8 @@ public final class WireConnection {
 
     /** 9.7: at most this many NOTICE messages per statement; older ones drop. */
     static final int MAX_NOTICES=100;
+    /** Rule F (#151): at most this many bytes of NOTICE text per statement. */
+    public static final int MAX_NOTICE_BYTES=1<<20;
 
     public boolean isTls(){ return sock instanceof javax.net.ssl.SSLSocket; }
 
@@ -984,14 +986,18 @@ public final class WireConnection {
      * their own layouts and interactive sub-protocols — see the handlers
      * below, with wire behaviour verified against IBM's published nzgo driver.
      */
-    public Result query(String sql) throws IOException {
+    public synchronized Result query(String sql) throws IOException {
+        // Rule F: synchronized, so two threads on one session never mix a
+        // send with the read of another query. A cancel uses its own socket
+        // and close() takes no lock, so neither waits for a running query.
         if(!isOpen()) throw new IOException("connection is closed");   // (#29) a load error ends the session
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
         msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;
         System.arraycopy(qb,0,msg,5,qb.length); msg[msg.length-1]=0;
-        out.write(msg); out.flush();
+        try { out.write(msg); out.flush(); }
+        catch (IOException e) { closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
         Result res=null;
         Result cur=null;           // #150: the row set of the statement that runs now
         // #150 (security review): maxRows counts the rows stored for the WHOLE
@@ -1010,6 +1016,11 @@ public final class WireConnection {
         // Unload target file: opened when the server announces it ('u'),
         // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
         java.io.OutputStream unloadFile=null;
+        // Rule F: true once the answer is read up to its 'Z' (or an 'E' was
+        // drained to 'Z'). An IOException before that leaves the read
+        // position unknown, so the socket is closed and every later call
+        // fails at once, never with the answer of another query.
+        boolean synced=false;
         try {
         while(true){
             int r=readByte();
@@ -1017,6 +1028,7 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                synced=true;
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
                 return res;
@@ -1082,11 +1094,11 @@ public final class WireConnection {
                 // the whole session desyncs (found live: a failed DROP TABLE
                 // made every subsequent query return the wrong response).
                 drainToReady();
+                synced=true;
                 throw new IOException("query error: "+emsg);
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
-                lastNotices.add(new String(readN(readI32()),StandardCharsets.UTF_8).trim());
-                if(lastNotices.size()>MAX_NOTICES) lastNotices.remove(0);
+                addNotice(readNotice(readI32()));
                 break;
             }
             case 'P': case 'L': {      // portal name / log — informational, skip body
@@ -1138,10 +1150,40 @@ public final class WireConnection {
                 throw new IOException("unexpected message type 0x"+Integer.toHexString(r)+" in query response");
             }
         }
+        } catch (IOException e) {
+            if(!synced) closeQuietly();
+            throw e;
         } finally {
             // Never leak the unload file handle on an error path.
             if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
         }
+    }
+
+    private void closeQuietly(){
+        try { if(sock!=null) sock.close(); } catch (IOException ignore) { }
+    }
+
+    /** Rule F (#151): read a NOTICE body of n bytes; keep at most
+     *  MAX_NOTICE_BYTES of it and skip the rest, so a huge notice costs no
+     *  memory. A cut text says so. */
+    private String readNotice(int n) throws IOException {
+        if(n<0 || n>MAX_MESSAGE_BYTES) throw malformed("notice length "+n+" out of range 0.."+MAX_MESSAGE_BYTES);
+        String marker=" [notice cut by the driver: "+n+" bytes]";
+        if(n<=MAX_NOTICE_BYTES) return new String(readN(n),StandardCharsets.UTF_8).trim();
+        int keep=MAX_NOTICE_BYTES-marker.length()-8;
+        String head=new String(readN(keep),StandardCharsets.UTF_8);
+        int rest=n-keep;
+        while(rest>0) rest-=readN(Math.min(rest, 1<<20)).length;
+        return head+marker;
+    }
+
+    /** Keep at most MAX_NOTICES notices and MAX_NOTICE_BYTES characters; the oldest drop. */
+    private int noticeChars;
+    private void addNotice(String n){
+        if(lastNotices.isEmpty()) noticeChars=0;   // query() cleared the list
+        lastNotices.add(n); noticeChars+=n.length();
+        while(lastNotices.size()>1 && (lastNotices.size()>MAX_NOTICES || noticeChars>MAX_NOTICE_BYTES))
+            noticeChars-=lastNotices.remove(0).length();
     }
 
     /** After an error, consume the rest of the response stream up to

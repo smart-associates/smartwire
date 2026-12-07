@@ -75,12 +75,43 @@ final class FakeWire {
         return this;
     }
 
+    /** The number of server bytes scripted so far (a gate offset for {@link #gate}). */
+    int size() { return server.size(); }
+
+    private int gateAt = -1;
+    private java.util.concurrent.CountDownLatch gateReached, gateOpen;
+
+    /** The reader blocks before server byte {@code at}: reached counts down, then it waits for open. */
+    FakeWire gate(int at, java.util.concurrent.CountDownLatch reached, java.util.concurrent.CountDownLatch open) {
+        gateAt = at; gateReached = reached; gateOpen = open;
+        return this;
+    }
+
     /** The wire over the script so far. Call it after the whole script is written. */
     WireConnection wire() throws Exception {
         WireConnection w = new WireConnection();
         set(w, "sock", new Socket());   // unconnected: isOpen() is true, no I/O
-        set(w, "out", sent);
-        set(w, "in", new ByteArrayInputStream(server.toByteArray()));
+        set(w, "out", new OutputStream() {   // the client bytes, readable while a reader blocks
+            @Override public void write(int b) { synchronized (sent) { sent.write(b); } }
+            @Override public void write(byte[] b, int o, int l) { synchronized (sent) { sent.write(b, o, l); } }
+        });
+        final byte[] all = server.toByteArray();
+        set(w, "in", new InputStream() {
+            int pos;
+            @Override public int read() throws IOException {
+                if (pos == gateAt) {
+                    gateAt = -1;
+                    gateReached.countDown();
+                    try { gateOpen.await(); } catch (InterruptedException e) { throw new IOException(e); }
+                }
+                return pos < all.length ? all[pos++] & 0xFF : -1;
+            }
+            @Override public int read(byte[] b, int o, int l) throws IOException {
+                if (l == 0) return 0;
+                int c = read(); if (c < 0) return -1;
+                b[o] = (byte) c; return 1;
+            }
+        });
         return wire = w;
     }
 
@@ -91,7 +122,8 @@ final class FakeWire {
 
     /** The SQL texts the client sent, in order. */
     List<String> queries() {
-        byte[] b = sent.toByteArray();
+        byte[] b;
+        synchronized (sent) { b = sent.toByteArray(); }
         List<String> out = new ArrayList<>();
         int i = 0;
         while (i < b.length) {

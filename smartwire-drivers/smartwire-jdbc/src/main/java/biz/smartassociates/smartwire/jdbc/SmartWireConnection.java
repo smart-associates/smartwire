@@ -75,6 +75,8 @@ final class SmartWireConnection implements Connection {
         default int updateCount() { return -1; }
         /** #150: the results of the last query, one per statement, or null (a test sender has none). */
         default java.util.List<WireConnection.Step> steps() { return null; }
+        /** Rule F: false once the wire layer closed the session. */
+        default boolean open() { return true; }
         /** #150: the results of the last query past WireConnection.MAX_STEPS (not stored). */
         default int droppedSteps() { return 0; }
         /** #151: the NOTICE texts of the last query, in arrival order. */
@@ -109,6 +111,7 @@ final class SmartWireConnection implements Connection {
             @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
             @Override public java.util.List<String> notices() { return w.lastNotices; }
             @Override public int droppedSteps() { return w.lastDroppedSteps; }
+            @Override public boolean open() { return w.isOpen(); }
         };
     }
 
@@ -298,7 +301,7 @@ final class SmartWireConnection implements Connection {
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
-    @Override public boolean isClosed() { return closed || (wire != null && !wire.isOpen()); }  // (#29) the server can end the session
+    @Override public boolean isClosed() { return closed || !sender.open(); }  // (#29) the server can end the session
 
     @Override
     public boolean isValid(int timeout) {
@@ -308,7 +311,9 @@ final class SmartWireConnection implements Connection {
         // transaction is still a live connection: the server answers
         // SELECT 1 there with *ABORT STATE*, which proves the socket.
         if (txFailed) {
-            try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+            synchronized (queryLock) {
+                try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+            }
         }
         try {
             WireConnection.Result r = metaQuery("SELECT 1");
@@ -360,6 +365,7 @@ final class SmartWireConnection implements Connection {
     private java.util.List<String> statementNotices = java.util.Collections.emptyList();
     /** The notices of connection-level calls since the last clearWarnings(). */
     private final java.util.ArrayDeque<String> connectionNotices = new java.util.ArrayDeque<>();
+    private long connectionNoticeChars;
 
     /** #151: the notices of the last statementQuery. */
     java.util.List<String> statementNotices() { return statementNotices; }
@@ -371,7 +377,11 @@ final class SmartWireConnection implements Connection {
         } finally {
             for (String n : sender.notices()) {
                 connectionNotices.addLast(n);
-                if (connectionNotices.size() > MAX_WARNINGS) connectionNotices.removeFirst();
+                connectionNoticeChars += n.length();
+                // Rule F: capped by count and by size, as the wire layer caps one query.
+                while (connectionNotices.size() > 1 && (connectionNotices.size() > MAX_WARNINGS
+                        || connectionNoticeChars > WireConnection.MAX_NOTICE_BYTES))
+                    connectionNoticeChars -= connectionNotices.removeFirst().length();
             }
         }
     }
@@ -413,7 +423,16 @@ final class SmartWireConnection implements Connection {
         return s == null ? null : new java.util.ArrayList<>(s);
     }
 
+    /** Rule F: one query of this connection at a time, with the state it
+     *  reads after the send (tags, results, notices). A cancel and close()
+     *  never take it. */
+    final Object queryLock = new Object();
+
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
+        synchronized (queryLock) { return tracked0(sql); }
+    }
+
+    private WireConnection.Result tracked0(String sql) throws IOException, SQLException {
         WireConnection.Result r;
         try {
             r = sender.send(sql);
@@ -421,6 +440,8 @@ final class SmartWireConnection implements Connection {
             if (inTx) txFailed = true;
             track();   // "BEGIN; bad" ends with the BEGIN applied
             if (inTx) txFailed = true;
+            // Rule F: a closed session has no transaction (the server rolls it back).
+            if (!sender.open()) { inTx = false; txFailed = false; }
             throw e;
         }
         if (track()) {
@@ -559,7 +580,7 @@ final class SmartWireConnection implements Connection {
         return new SmartWireDatabaseMetaData(this, wire);
     }
     @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
-    @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
     @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setHoldability(int h) { }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }
