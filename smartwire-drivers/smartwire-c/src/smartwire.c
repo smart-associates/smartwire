@@ -152,9 +152,6 @@ struct smartwire_conn {
      * callback that calls back into this connection is refused, so it cannot
      * read or change the state of the call that is still running. */
     int busy;
-    /* (#153 review) smartwire_close() called from a notice callback: the
-     * free waits until the running call has returned its value. */
-    int close_pending;
     int notices_dropped;       /* notices of the last call that were not kept */
 };
 #define SW_MAX_NOTICES 100
@@ -1513,12 +1510,19 @@ static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, con
  * statement k the results of statements 1..k-1 stay in c->results, and the
  * stream is read to ReadyForQuery, so the connection stays in step.
  */
-static int sw_run(smartwire_conn *c, const char *sql)
+static int sw_run_ex(smartwire_conn *c, const char *sql, int internal);
+
+static int sw_run(smartwire_conn *c, const char *sql) { return sw_run_ex(c, sql, 0); }
+
+/* internal = 1: a ROLLBACK the library sends for the caller's COMMIT. Its
+ * notices are ADDED to those of the caller's call, not put in their place
+ * (#153 review: a failed COMMIT lost its own notices). */
+static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
 {
     c->err[0] = 0;
     c->update_count = -1;
     results_clear(c);
-    notices_clear(c);
+    if (!internal) notices_clear(c);
     if (c->closed) { nz_set_err(c, "connection closed"); return -1; }   /* (#29) */
 
     /* (#153) NPS answers an empty or blank string with EmptyQueryResponse.
@@ -1535,7 +1539,7 @@ static int sw_run(smartwire_conn *c, const char *sql)
      * that reports a failure: nothing may read as committed. */
     if (c->tx_failed && !sw_first_keyword_is(sql, "ROLLBACK")) {
         if (sw_first_keyword_is(sql, "COMMIT")) {
-            int rc = sw_run(c, "ROLLBACK");
+            int rc = sw_run_ex(c, "ROLLBACK", 1);
             results_clear(c);
             if (rc) {
                 char why[512];
@@ -1608,7 +1612,7 @@ static int sw_run(smartwire_conn *c, const char *sql)
             if (have_err && c->in_tx && !c->closed && sw_first_keyword_is(sql, "COMMIT")) {
                 char why[512];
                 snprintf(why, sizeof why, "%s", c->err);
-                int rbrc = sw_run(c, "ROLLBACK");
+                int rbrc = sw_run_ex(c, "ROLLBACK", 1);
                 results_clear(c);
                 nz_set_err(c, "%s; the transaction is rolled back%s", why,
                            rbrc ? " (the ROLLBACK failed; connection closed)" : "");
@@ -1930,20 +1934,10 @@ static int sw_exec(smartwire_conn *c, const char *sql)
     c->busy = 1;
     int rc = sw_run(c, sql);
     if (c->notice_fn)
-        for (int i = 0; i < c->nnotices && !c->close_pending; i++)
+        for (int i = 0; i < c->nnotices && c->fd >= 0; i++)   /* stop after a close */
             c->notice_fn(c->notice_arg, c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
     c->busy = 0;
     return rc;
-}
-
-static void sw_free_conn(smartwire_conn *c);
-
-/* (#153 review) End of a public call. If a notice callback called
- * smartwire_close(), free the connection now that the call is complete. The
- * caller must not use c after this. */
-static void sw_end_call(smartwire_conn *c)
-{
-    if (c->close_pending) sw_free_conn(c);
 }
 
 /* The result a caller gets when the SQL ran but produced no statement result
@@ -1997,7 +1991,6 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
         r = sw_pick_for_query(c);
         results_clear(c);
     }
-    sw_end_call(c);
     return r;
 }
 
@@ -2025,7 +2018,6 @@ smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
             r = sw_take(c, 0);
         }
     }
-    sw_end_call(c);
     return r;
 }
 
@@ -3173,14 +3165,20 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
 void smartwire_close(smartwire_conn *c)
 {
     if (!c) return;
-    /* (#153 review) From a notice callback: the running call still uses c.
-     * Free it when that call returns (see sw_end_call). */
-    if (c->busy) { c->close_pending = 1; return; }
-    sw_free_conn(c);
-}
-
-static void sw_free_conn(smartwire_conn *c)
-{
+    /* (#153 review) From a notice callback the running call still uses c,
+     * and the caller still holds it. So close the socket and mark the
+     * connection closed, but do NOT free: smartwire_error() stays readable
+     * and every later call fails with "connection closed". The callbacks run
+     * after the read to 'Z', so no query is in flight on the socket. The
+     * caller's own smartwire_close() frees the handle. */
+    if (c->busy) {
+        if (c->fd >= 0) close(c->fd);
+        c->fd = -1;
+        c->closed = 1;
+        c->in_tx = 0;                  /* the server rolls back an open one */
+        c->tx_failed = 0;
+        return;
+    }
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);

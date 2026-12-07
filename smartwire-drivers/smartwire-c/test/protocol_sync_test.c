@@ -160,6 +160,10 @@ static void build_script(void)
         fr_s(f, 'C', "SELECT"); fr_Z(f);
     /* review finding 5: the server answers COMMIT itself with an error */
     f = answer("COMMIT WORK"); fr_s(f, 'E', "ERROR:  commit failed\n"); fr_Z(f);
+    /* round 2: the failed COMMIT's own notice must survive the ROLLBACK */
+    f = answer("COMMIT -- n");
+        fr_s(f, 'N', "NOTICE:  commit notice\n");
+        fr_s(f, 'E', "ERROR:  commit failed\n"); fr_Z(f);
     /* review finding 6: a leading ';' before ROLLBACK */
     f = answer("; ROLLBACK"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
     f = answer("NOTICE FLOOD");
@@ -543,22 +547,41 @@ static void new_api_cases(void)
           smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R5_failed_commit_idle [%s]",
           smartwire_error(C));
     CHECK(q_value("SELECT 42", "42"), "R5_then_in_step");
+    smartwire_result_free(smartwire_query(C, "BEGIN"));
+    r = smartwire_query(C, "COMMIT -- n");
+    CHECK(!r && smartwire_notice_count(C) == 1 &&
+          strcmp(smartwire_notice(C, 0), "NOTICE:  commit notice\n") == 0 &&
+          smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE,
+          "R5_failed_commit_keeps_its_notices [%d]", smartwire_notice_count(C));
 
     stop();
     CHECK(sent("COMMIT WORK") && strstr(sentlog, "COMMIT WORK\nROLLBACK\n"),
           "R5_rollback_sent_after_failed_commit");
     CHECK(sent("; ROLLBACK"), "R6_semicolon_rollback_sent");
 
-    /* review finding 3: smartwire_close() from a notice callback. The close
-     * waits until the running call ends; the call still returns its result.
-     * Run this file under ASan to prove there is no use after free. */
+    /* review finding 3, round 2: smartwire_close() from a notice callback
+     * closes the socket but does NOT free the handle. The running call
+     * returns its value, smartwire_error() stays readable, later calls fail
+     * with "connection closed", and the caller's own smartwire_close() (in
+     * stop()) frees it. Run this file under ASan: no use after free, no leak. */
     start();
     smartwire_set_notice_callback(C, closing_cb, NULL);
     r = smartwire_query(C, "EXPLAIN SELECT 1");
-    C = NULL;                                  /* closed by the callback */
     CHECK(r && smartwire_result_tag(r) && strcmp(smartwire_result_tag(r), "EXPLAIN") == 0 &&
-          closing_calls == 1, "R3_close_in_callback_deferred");
+          closing_calls == 1 && smartwire_error(C)[0] == 0, "R3_close_in_callback_keeps_handle");
     smartwire_result_free(r);
+    r = smartwire_query(C, "SELECT 42");
+    CHECK(!r && strcmp(smartwire_error(C), "connection closed") == 0 &&
+          smartwire_notice_count(C) == 0, "R3_later_call_connection_closed");
+    stop();                                    /* the caller's close frees it */
+    /* the same when the running call fails: its reason stays readable */
+    start();
+    closing_calls = 0;
+    smartwire_set_notice_callback(C, closing_cb, NULL);
+    r = smartwire_query(C, "BEGIN; NOTICE THEN ERROR");
+    CHECK(!r && closing_calls == 1 && strstr(smartwire_error(C), "Divide by 0") &&
+          smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R3_failed_call_reason_readable [%s]",
+          smartwire_error(C));
     stop();
 
     /* last: before the fix these calls dereference NULL and crash */
