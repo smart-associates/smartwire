@@ -76,6 +76,8 @@ public class SmartWireDriver implements Driver {
         /** #42: kerberos=true requires Kerberos. The driver then refuses a
          *  bare AUTH_OK that has no completed mutual-auth exchange. */
         public boolean kerberos;
+        /** #134: refuse a TLS session without forward secrecy, and cleartext. */
+        public boolean requireForwardSecrecy;
         // Controls the optional Windows SSPI helper (proto.SspiHelperClient),
         // tried only after existing Java credentials (ticket cache/keytab)
         // come up empty, and only on Windows. Three states, not a boolean:
@@ -179,6 +181,11 @@ public class SmartWireDriver implements Driver {
                 if ("true".equalsIgnoreCase(v)) p.kerberos = true;
                 else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
                 else throw new IllegalArgumentException("kerberos must be true or false (got \"" + v + "\")");
+                break;
+            case "requireForwardSecrecy":
+                if ("true".equalsIgnoreCase(v)) p.requireForwardSecrecy = true;
+                else if ("false".equalsIgnoreCase(v)) p.requireForwardSecrecy = false;
+                else throw new IllegalArgumentException("requireForwardSecrecy must be true or false (got \"" + v + "\")");
                 break;
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;

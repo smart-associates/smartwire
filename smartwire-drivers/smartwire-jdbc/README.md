@@ -46,6 +46,24 @@ all parameters.
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
 | JDBC 4.0 auto-discovery | Yes |
 
+## TLS forward secrecy (#134)
+
+NPS 7.2 negotiates TLS 1.2 with RSA key exchange (`TLS_RSA_WITH_AES_256_CBC_SHA256`).
+That session has no forward secrecy: anyone who records it and later gets the
+server's RSA key can decrypt it. NPS 11.2 negotiates ECDHE, which is forward
+secret.
+
+- By default the driver connects and logs one WARNING per connection that has
+  no forward secrecy. The WARNING names the protocol and the cipher.
+- `requireForwardSecrecy=true` refuses such a session after the TLS handshake
+  and before the user name, password or Kerberos token is sent. It also
+  refuses a cleartext session: a server that declines TLS fails the connect.
+  With `securityLevel=0` (the default) the driver then asks for TLS, as with
+  `securityLevel=2`. `securityLevel=1` (only unsecured) fails before any
+  network I/O.
+- The database name goes to the server before TLS starts, in every mode.
+  That is how the NPS handshake works.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
