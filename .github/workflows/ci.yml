@@ -326,6 +326,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#175) multi-statement results, notices, transaction status, SQLSTATE
+      - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites

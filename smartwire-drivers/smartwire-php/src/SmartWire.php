@@ -28,8 +28,62 @@
 
 namespace SmartAssociates\SmartWire;
 
-/** Thrown on any connection or query failure — carries smartwire's message. */
-class SmartWireException extends \RuntimeException {}
+/**
+ * Thrown on any connection or query failure — carries smartwire's message.
+ * (#175) getSqlState() gives the SQLSTATE when smartwire names one: '25P02'
+ * for a statement in a failed transaction, '40000' for a COMMIT that the
+ * library turned into a ROLLBACK. It is null for other errors: NPS sends no
+ * SQLSTATE in its error messages. getResults() gives the results of the
+ * statements before the failed one of a queryMulti() call.
+ */
+class SmartWireException extends \RuntimeException
+{
+    private ?string $sqlState;
+    /** @var list<SmartWireResult> */
+    private array $results;
+
+    public function __construct(string $message = '', ?string $sqlState = null,
+                                array $results = [], ?\Throwable $previous = null)
+    {
+        parent::__construct($message, 0, $previous);
+        $this->sqlState = $sqlState;
+        $this->results = $results;
+    }
+
+    public function getSqlState(): ?string { return $this->sqlState; }
+
+    /** @return list<SmartWireResult> */
+    public function getResults(): array { return $this->results; }
+}
+
+/** (#175) The result of one statement of a queryMulti() call. */
+final class SmartWireResult
+{
+    private array $rows;
+    private array $columns;
+    private ?string $tag;
+    private int $updateCount;
+
+    public function __construct(array $rows, array $columns, ?string $tag, int $updateCount)
+    {
+        $this->rows = $rows;
+        $this->columns = $columns;
+        $this->tag = $tag;
+        $this->updateCount = $updateCount;
+    }
+
+    /** @return list<array<string,?string>> rows keyed by column name, as query() gives them */
+    public function getRows(): array { return $this->rows; }
+
+    /** @return list<string> the column names in order; [] for DDL/DML */
+    public function getColumns(): array { return $this->columns; }
+
+    /** The command tag ("SELECT", "INSERT 0 5", "EXPLAIN"), or null for comment-only SQL. */
+    public function getTag(): ?string { return $this->tag; }
+
+    /** The affected-row count of this statement, or -1 when its tag carries none. */
+    public function getUpdateCount(): int { return $this->updateCount; }
+}
 
 /**
  * One NPS connection. Backed by an opaque smartwire handle; one in-flight
@@ -41,8 +95,19 @@ final class SmartWire
        reads this to prove which SmartWire.php actually landed on disk. */
     public const VERSION = '0.1.0';
 
+    /** (#175) Transaction states, as smartwire_transaction_status() gives them. */
+    public const TX_IDLE = 0;     // no transaction open
+    public const TX_ACTIVE = 1;   // a BEGIN is open
+    public const TX_FAILED = 2;   // a statement failed in it; only ROLLBACK is sent
+
     /** The FFI\CData smartwire_conn* handle. */
     private $conn;
+
+    /** @var list<string> (#175) the notices of the last query call */
+    private array $notices = [];
+
+    /** @var callable|null (#175) called once per notice after each query call */
+    private $noticeHandler = null;
 
     /** Shared FFI binding to smartwire (created once per process). */
     private static ?\FFI $ffi = null;
@@ -81,6 +146,13 @@ final class SmartWire
         int smartwire_col_oid(const smartwire_result *r, int col);
         const char *smartwire_value(const smartwire_result *r, int row, int col);
         void smartwire_result_free(smartwire_result *r);
+        smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql);
+        smartwire_result *smartwire_next_result(smartwire_conn *c);
+        const char *smartwire_result_tag(const smartwire_result *r);
+        long long smartwire_result_update_count(const smartwire_result *r);
+        int smartwire_transaction_status(const smartwire_conn *c);
+        int smartwire_notice_count(const smartwire_conn *c);
+        const char *smartwire_notice(const smartwire_conn *c, int i);
         C;
 
     private function __construct($conn) { $this->conn = $conn; }
@@ -266,7 +338,85 @@ final class SmartWire
      */
     public function query(string $sql): array
     {
-        return $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql);
+        $this->notices = [];
+        return $this->afterCall(
+            fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
+    }
+
+    /**
+     * (#175) Run a SQL text that may hold several statements and return one
+     * SmartWireResult per statement, in order ("SELECT 1; SELECT 2" gives
+     * two). query() of the same text gives only the rows of the last one.
+     * @return list<SmartWireResult>
+     * @throws SmartWireException when a statement fails. NPS runs no
+     *         statement after the failed one. getResults() on the exception
+     *         gives the results of the statements before it.
+     */
+    public function queryMulti(string $sql): array
+    {
+        $this->notices = [];
+        return $this->afterCall(function () use ($sql): array {
+            $ffi = self::$ffi;
+            $results = [];
+            // Read to the NULL, then check the error: smartwire hands out
+            // the results of statements 1..k-1 before the error of statement k.
+            $r = $ffi->smartwire_query_multi($this->conn, $sql);
+            while (!self::isNullPtr($r)) {
+                $results[] = $this->toResult($r);
+                $r = $ffi->smartwire_next_result($this->conn);
+            }
+            $err = self::cstr($ffi->smartwire_error($this->conn));
+            if ($err !== null && $err !== '') {
+                throw self::failure($err, $sql, $results);
+            }
+            if ($results === []) {
+                // smartwire always gives at least one result on success.
+                throw new SmartWireException("smartwire returned no result (sql: $sql)");
+            }
+            return $results;
+        });
+    }
+
+    /**
+     * (#175) The notices of the last query call, oldest first: EXPLAIN plans,
+     * SHOW answers, GROOM progress, "already a transaction in progress" and
+     * so on, as the server text ("NOTICE:  ...\n"). smartwire keeps the newest
+     * 100 notices of a call, at most 1 MiB. Every query call clears them, also
+     * a call that is refused before anything is sent.
+     * @return list<string>
+     */
+    public function notices(): array
+    {
+        return $this->notices;
+    }
+
+    /**
+     * (#175) Call $handler(string $notice) once for each notice, after every
+     * query call. The handler runs after smartwire has read the whole answer
+     * and updated the transaction state, and before the call returns or
+     * throws. An exception from the handler is logged at WARNING (error_log)
+     * and dropped: it never replaces the server error or changes the state.
+     * null removes the handler.
+     */
+    public function setNoticeHandler(?callable $handler): void
+    {
+        $this->noticeHandler = $handler;
+    }
+
+    /**
+     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
+     * no transaction status, so smartwire keeps it from the command tags and
+     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
+     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
+     * A closed connection is TX_IDLE (the server rolls back an open
+     * transaction when the session ends).
+     */
+    public function transactionStatus(): int
+    {
+        if ($this->conn === null) {
+            return self::TX_IDLE;
+        }
+        return (int) self::$ffi->smartwire_transaction_status($this->conn);
     }
 
     /**
@@ -277,6 +427,9 @@ final class SmartWire
     public function queryParams(string $sql, array $params): array
     {
         $ffi = self::$ffi;
+        // (#175) Clear the notices of the previous call first, also when this
+        // call is refused below before anything is sent.
+        $this->notices = [];
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
@@ -318,8 +471,8 @@ final class SmartWire
             }
         }
         try {
-            $res = $ffi->smartwire_query_params($this->conn, $sql, $n, $arr);
-            return $this->collect($res, $sql);
+            return $this->afterCall(
+                fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
         }
@@ -349,14 +502,19 @@ final class SmartWire
     /** Turn a smartwire smartwire_result* into PHP rows and free it; throw on NULL. */
     private function collect($res, string $sql): array
     {
-        $ffi = self::$ffi;
         // A failed statement returns a NULL smartwire_result*, which PHP FFI may
         // surface as either PHP null or a CData NULL pointer — treat both as
         // the error signal and read smartwire's message.
-        if ($res === null || \FFI::isNull($res)) {
-            throw new SmartWireException(self::cstr($ffi->smartwire_error($this->conn))
-                . " (sql: $sql)");
+        if (self::isNullPtr($res)) {
+            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
         }
+        return $this->toResult($res)->getRows();
+    }
+
+    /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
+    private function toResult($res): SmartWireResult
+    {
+        $ffi = self::$ffi;
         try {
             $ncols = $ffi->smartwire_ncols($res);
             $nrows = $ffi->smartwire_nrows($res);
@@ -375,10 +533,72 @@ final class SmartWire
                 }
                 $rows[] = $row;
             }
-            return $rows;
+            return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
+                                       (int) $ffi->smartwire_result_update_count($res));
         } finally {
             $ffi->smartwire_result_free($res);
         }
+    }
+
+    /**
+     * (#175) Run one query call, then take its notices and give them to the
+     * notice handler. The finally block runs after the C call has returned,
+     * so smartwire has read to ReadyForQuery and set the transaction state
+     * before any user code runs. The handler is PHP code called from PHP,
+     * never an FFI callback: a PHP exception thrown out of an FFI callback is
+     * a fatal error, which would leave the C connection marked busy.
+     */
+    private function afterCall(callable $call)
+    {
+        try {
+            return $call();
+        } finally {
+            $this->takeNotices();
+        }
+    }
+
+    private function takeNotices(): void
+    {
+        $notices = [];
+        if ($this->conn !== null) {
+            $ffi = self::$ffi;
+            $n = (int) $ffi->smartwire_notice_count($this->conn);
+            for ($i = 0; $i < $n; $i++) {
+                $t = self::cstr($ffi->smartwire_notice($this->conn, $i));
+                if ($t !== null) {
+                    $notices[] = $t;
+                }
+            }
+        }
+        $this->notices = $notices;
+        $handler = $this->noticeHandler;
+        if ($handler === null) {
+            return;
+        }
+        foreach ($notices as $t) {
+            try {
+                $handler($t);
+            } catch (\Throwable $e) {
+                // A user handler never replaces the server error and never
+                // skips the state update. error_log, not trigger_error: a
+                // framework error handler can turn a PHP warning into an
+                // exception, which would escape from here.
+                error_log('SmartWire WARNING: the notice handler threw '
+                          . get_class($e) . ': ' . $e->getMessage());
+            }
+        }
+    }
+
+    /** (#175) A SmartWireException with the SQLSTATE that smartwire names in the text. */
+    private static function failure(string $err, string $sql, array $results): SmartWireException
+    {
+        $state = preg_match('/SQLSTATE ([0-9A-Z]{5})/', $err, $m) ? $m[1] : null;
+        return new SmartWireException("$err (sql: $sql)", $state, $results);
+    }
+
+    private static function isNullPtr($p): bool
+    {
+        return $p === null || \FFI::isNull($p);
     }
 
     /**
