@@ -17,10 +17,10 @@ public class Getters160Test {
     public static void main(String[] args) throws Exception {
         // columns: 1 text, 2 int4, 3 int8 big, 4 numeric, 5 timestamp, 6 date, 7 time with zone, 8 bc date, 9 null
         WireConnection.Result r = new WireConnection.Result(
-            new String[]{"T", "I", "B", "N", "TS", "D", "TZ", "BC", "NUL"},
-            new int[]{1043, 23, 20, 1700, 1184, 1082, 1266, 1082, 23});
+            new String[]{"T", "I", "B", "N", "TS", "D", "TZ", "BC", "NUL", "HUGE", "TINY"},
+            new int[]{1043, 23, 20, 1700, 1184, 1082, 1266, 1082, 23, 1700, 1700});
         r.rows.add(new String[]{"DEFINITION_SCHEMA", "12912664", "9223372036854775807", "-7.90",
-            "2026-12-07 10:11:12.345", "2026-12-07", "10:11:12+01", "0001-01-01 BC", null});
+            "2026-12-07 10:11:12.345", "2026-12-07", "10:11:12+01", "0001-01-01 BC", null, "1e999999999", "-1e-999999999"});
         SmartWireResultSet rs = new SmartWireResultSet(null, r);
         rs.next();
 
@@ -36,6 +36,12 @@ public class Getters160Test {
         // numeric to whole numbers truncates toward zero (as pgjdbc)
         expect("getInt -7.90", rs.getInt(4), -7);
         expect("getBigDecimal -7.90", rs.getBigDecimal(4), new BigDecimal("-7.90"));
+        // exponent bombs: answered at once, no 10^999999999 (security review)
+        long t0 = System.nanoTime();
+        state("getLong 1e999999999", "22003", () -> rs.getLong(10));
+        state("getInt -1e999999999 range", "22003", () -> rs.getInt(10));
+        expect("getInt -1e-999999999 is 0", rs.getInt(11), 0);
+        expect("exponent values take under 1 s", (System.nanoTime() - t0) < 1_000_000_000L, true);
         // dates and times: 22007 for what does not parse; JDBC conversions that make sense work
         state("getDate on text", "22007", () -> rs.getDate(1));
         state("getDate on int", "22007", () -> rs.getDate(2));

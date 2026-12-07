@@ -103,6 +103,13 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         try { long n = Long.parseLong(t); if (n >= min && n <= max) return n; }
         catch (NumberFormatException e) { /* not a plain long: try a decimal below */ }
         BigDecimal b = decimal(c, t, type);
+        // compareTo first: it compares exponents, so "1e999999999" costs nothing.
+        // Rescale only a value in range with |b| >= 1: its scale is then smaller
+        // than its digit count, so setScale cannot compute a huge power of 10.
+        if (b.compareTo(BigDecimal.valueOf(min).subtract(BigDecimal.ONE)) <= 0
+            || b.compareTo(BigDecimal.valueOf(max).add(BigDecimal.ONE)) >= 0)
+            throw outOfRange(c, type, t);
+        if (b.abs().compareTo(BigDecimal.ONE) < 0) return 0;
         BigDecimal w = b.setScale(0, java.math.RoundingMode.DOWN);
         if (w.compareTo(BigDecimal.valueOf(min)) < 0 || w.compareTo(BigDecimal.valueOf(max)) > 0)
             throw outOfRange(c, type, t);
