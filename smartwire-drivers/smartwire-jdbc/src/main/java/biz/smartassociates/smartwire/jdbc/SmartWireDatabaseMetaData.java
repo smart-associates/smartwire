@@ -20,6 +20,13 @@ import java.sql.Types;
  * <p>Identity mapping: JDBC "catalog" = Netezza DATABASE, JDBC "schema" =
  * Netezza SCHEMA (ADMIN by default). Unquoted identifiers fold to upper case
  * on NPS, so patterns are matched case-insensitively via UPPER().
+ *
+ * <p>#142: the catalog argument selects the database whose catalog views are
+ * read ({@code "DB".._v_table}, live-checked on 7.2 and 11.2). Before, every
+ * call read the connected database, so a tool showed the connected
+ * database's schemas and tables under every other database. A null catalog
+ * means every database: the {@code _xdb} view when the user may read it,
+ * else the same query on each database of {@code _v_database}.
  */
 final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
@@ -130,6 +137,65 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         }
     }
 
+    /**
+     * #142: the catalog view {@code view} of database {@code catalog}: the
+     * plain view for the connected database (or a null/empty catalog), else
+     * {@code "CATALOG"..view} with the name quoted as stored.
+     */
+    static String catalogView(String catalog, String connectedDb, String view) {
+        if (catalog == null || catalog.isEmpty() || catalog.equalsIgnoreCase(connectedDb)) return view;
+        return "\"" + catalog.replace("\"", "\"\"") + "\".." + view;
+    }
+
+    private String view(String catalog, String view) {
+        return catalogView(catalog, wire.database, view);
+    }
+
+    /** Placeholder for the FROM view in a catalog query. */
+    static final String FROM = "{FROM}";
+
+    /**
+     * #142: run a catalog query for one database, or for all when catalog is
+     * null. All databases: first {@code view_xdb} (one query; an ordinary user
+     * gets "Permission denied" on most _xdb views, live 7.2 and 11.2), then the
+     * same query on {@code "DB"..view} for every database the user can see.
+     * Both paths return the same rows; duplicate rows (the SYSTEM built-in
+     * views that every database shows) are removed.
+     */
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql) throws IOException {
+        if (catalog != null) return wire.query(sql.replace(FROM, view(catalog, view)));
+        try {
+            return wire.query(sql.replace(FROM, view + "_xdb"));
+        } catch (IOException e) {
+            String m = String.valueOf(e.getMessage());
+            java.util.logging.Level lvl = m.contains("Permission denied")
+                ? java.util.logging.Level.FINE : java.util.logging.Level.WARNING;
+            SmartWireConnection.LOG.log(lvl, "DatabaseMetaData: " + view + "_xdb not readable ("
+                + m + "); reading " + view + " of each database");
+        }
+        WireConnection.Result all = null;
+        java.util.Set<java.util.List<String>> seen = new java.util.HashSet<>();
+        for (String[] db : wire.query("SELECT database FROM _v_database ORDER BY database").rows) {
+            WireConnection.Result r = wire.query(sql.replace(FROM, catalogView(db[0], wire.database, view)));
+            if (all == null) all = new WireConnection.Result(r.colNames, r.oids);
+            for (String[] row : r.rows) if (seen.add(java.util.Arrays.asList(row))) all.rows.add(row);
+        }
+        return all != null ? all : wire.query(sql.replace(FROM, view));
+    }
+
+    /** {@link #mapped} over {@link #catalogQuery}. */
+    private ResultSet mappedCatalog(String catalog, String view, String sql, String[] outCols,
+                                    java.util.function.Function<String[], String[]> mapper) throws SQLException {
+        try {
+            WireConnection.Result in = catalogQuery(catalog, view, sql);
+            java.util.List<String[]> rows = new java.util.ArrayList<>();
+            for (String[] r : in.rows) rows.add(mapper.apply(r));
+            return local(outCols, rows);
+        } catch (IOException e) {
+            throw new SQLException("catalog query failed: " + e.getMessage(), e);
+        }
+    }
+
     /** SQL literal for a LIKE pattern (JDBC % patterns pass through). */
     private static String like(String col, String pattern) {
         if (pattern == null || pattern.isEmpty() || pattern.equals("%")) return "";
@@ -147,9 +213,10 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     @Override
     public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
-        return mapped("SELECT schema FROM _v_schema WHERE 1=1" + like("schema", schemaPattern) + " ORDER BY schema",
+        return mappedCatalog(catalog, "_v_schema", "SELECT database, schema FROM " + FROM + " WHERE 1=1"
+            + like("schema", schemaPattern) + " ORDER BY database, schema",
             new String[]{"TABLE_SCHEM", "TABLE_CATALOG"},
-            r -> new String[]{r[0], wire.database});
+            r -> new String[]{r[1], r[0]});
     }
 
     @Override
@@ -174,15 +241,15 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         try {
             if (wantTables) {
-                WireConnection.Result r = wire.query(
-                    "SELECT database, schema, tablename FROM _v_table WHERE objtype='TABLE'"
+                WireConnection.Result r = catalogQuery(catalog, "_v_table",
+                    "SELECT database, schema, tablename FROM " + FROM + " WHERE objtype='TABLE'"
                     + like("schema", schemaPattern) + like("tablename", tableNamePattern)
                     + " ORDER BY tablename");
                 for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "TABLE", null});
             }
             if (wantViews) {
-                WireConnection.Result r = wire.query(
-                    "SELECT database, schema, viewname FROM _v_view WHERE 1=1"
+                WireConnection.Result r = catalogQuery(catalog, "_v_view",
+                    "SELECT database, schema, viewname FROM " + FROM + " WHERE 1=1"
                     + like("schema", schemaPattern) + like("viewname", tableNamePattern)
                     + " ORDER BY viewname");
                 for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", null});
@@ -201,9 +268,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "COLUMN_DEF","SQL_DATA_TYPE","SQL_DATETIME_SUB","CHAR_OCTET_LENGTH","ORDINAL_POSITION",
             "IS_NULLABLE","SCOPE_CATALOG","SCOPE_SCHEMA","SCOPE_TABLE","SOURCE_DATA_TYPE",
             "IS_AUTOINCREMENT","IS_GENERATEDCOLUMN"};
-        return mapped(
+        return mappedCatalog(catalog, "_v_relation_column",
             "SELECT name, attname, format_type, attnum, attnotnull, schema, database"
-            + " FROM _v_relation_column WHERE 1=1"
+            + " FROM " + FROM + " WHERE 1=1"
             + like("schema", schemaPattern) + like("name", tableNamePattern) + like("attname", columnNamePattern)
             + " ORDER BY name, attnum",
             cols,
@@ -260,12 +327,13 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         // Netezza PKs are informational (not enforced) but tools still show
         // them. contype 'p' = primary key in _v_relation_keydata.
         String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","KEY_SEQ","PK_NAME"};
-        return mapped(
-            "SELECT relation, attname, conseq, constraintname FROM _v_relation_keydata"
+        return mappedCatalog(catalog, "_v_relation_keydata",
+            "SELECT relation, attname, conseq, constraintname, database, schema FROM " + FROM
             + " WHERE contype='p'" + (table != null ? " AND UPPER(relation)=UPPER('" + table.replace("'","''") + "')" : "")
+            + (schema != null ? " AND UPPER(schema)=UPPER('" + schema.replace("'","''") + "')" : "")
             + " ORDER BY conseq",
             cols,
-            r -> new String[]{ null, schema, r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
+            r -> new String[]{ r[4], r[5], r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
     }
 
     // Referential metadata NPS doesn't enforce: return honest empties so
