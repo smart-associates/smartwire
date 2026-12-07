@@ -27,7 +27,7 @@ We work with one coordinator session and background agents. The method is in the
 
 ## The lab
 
-- NPS 7.2: `dev3majnz.mts24.org` (10.102.0.73). NPS 11.2: `dev3majcp4d.mts24.org` (10.102.0.74). Port 5480. Test database: `SWTEST`.
+- NPS 7.2 and NPS 11.2: the host names are `NPS72_HOST` and `NPS112_HOST` in the local file `/root/.smf-trial-hosts` (mode 0600, never tracked). Port 5480. Test database: `SWTEST`. Never write a lab host name, address, realm or principal in a tracked file, an issue or a PR: the packaging gate `test_no_internal_identifiers_in_repo.py` fails, and the names are internal. In tests, read them from `SMARTWIRE_TEST_HOSTS`.
 - Kerberos: user `adam`, ticket cache `FILE:/tmp/krb5cc_smartwire`. Run Kerberos tools with `env -u LD_LIBRARY_PATH`.
 - Password login: user `SWPW`, password `NPS_SWPW_PASS` in `/root/.smf-trial-hosts` (mode 0600). Never print, log or commit it.
 - Create test objects only in `SWTEST`, named after the issue, and drop them at the end. Never scan a large system table.
@@ -46,3 +46,5 @@ Authentication (Kerberos, GSS, passwords), TLS and certificates, SQL built from 
 ## Style
 
 Write replies, issues, PRs, commit messages and comments in ASD-STE100 (see the team rules). Commit author is the human owner; add no AI co-author trailer.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
