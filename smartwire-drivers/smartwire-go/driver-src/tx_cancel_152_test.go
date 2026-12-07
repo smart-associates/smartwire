@@ -23,6 +23,9 @@ func (refuseDialer) DialTimeout(string, string, time.Duration) (net.Conn, error)
 // closed error, never the rest of this answer.
 func TestContextCancelMidRowsClosesTheConnection152(t *testing.T) {
 	elog.Initialize("OFF", "", "")
+	saved := cancelDrainTimeout
+	cancelDrainTimeout = 100 * time.Millisecond // rule F2: bounded drain, then close
+	defer func() { cancelDrainTimeout = saved }()
 	cli, srv := net.Pipe()
 	defer srv.Close()
 	go func() {

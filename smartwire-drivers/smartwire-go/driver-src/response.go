@@ -108,6 +108,17 @@ func errTxRolledBack() error {
 		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed"}
 }
 
+// errTxRolledBackRest is errTxRolledBack for COMMIT followed by more SQL
+// in one text: the driver sends only ROLLBACK.
+func errTxRolledBackRest() error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed, and the SQL after COMMIT was not run"}
+}
+
+// errConnBusy is the error for a statement on a connection whose rows are
+// still open.
+var errConnBusy = errors.New("pq: connection busy: close the open rows first")
+
 // Is makes errors.Is(err, ErrInFailedTransaction) true for the two errors of
 // a failed transaction (SQLSTATE 25P02 and 40000).
 func (err *Error) Is(target error) bool {
@@ -117,7 +128,14 @@ func (err *Error) Is(target error) bool {
 // firstKeyword returns the first SQL word of q in upper case. It skips white
 // space, semicolons and comments.
 func firstKeyword(q string) string {
-	i := 0
+	w, _ := nextWord(q, 0)
+	return w
+}
+
+// skipSpace returns the index of the first character at or after i that is
+// not white space, a semicolon or part of a comment. An unterminated
+// comment runs to the end of q.
+func skipSpace(q string, i int) int {
 	for i < len(q) {
 		switch c := q[i]; {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ';':
@@ -125,24 +143,41 @@ func firstKeyword(q string) string {
 		case strings.HasPrefix(q[i:], "--"):
 			j := strings.IndexByte(q[i:], '\n')
 			if j < 0 {
-				return ""
+				return len(q)
 			}
 			i += j + 1
 		case strings.HasPrefix(q[i:], "/*"):
 			j := strings.Index(q[i+2:], "*/")
 			if j < 0 {
-				return ""
+				return len(q)
 			}
 			i += j + 4
 		default:
-			j := i
-			for j < len(q) && (q[j] == '_' || q[j] >= 'a' && q[j] <= 'z' || q[j] >= 'A' && q[j] <= 'Z') {
-				j++
-			}
-			return strings.ToUpper(q[i:j])
+			return i
 		}
 	}
-	return ""
+	return i
+}
+
+// nextWord returns the SQL word at or after i in upper case, and the index
+// after it.
+func nextWord(q string, i int) (string, int) {
+	i = skipSpace(q, i)
+	j := i
+	for j < len(q) && (q[j] == '_' || q[j] >= 'a' && q[j] <= 'z' || q[j] >= 'A' && q[j] <= 'Z') {
+		j++
+	}
+	return strings.ToUpper(q[i:j]), j
+}
+
+// hasMoreSQLAfterCommit reports whether q has SQL after its first statement
+// "COMMIT [WORK | TRANSACTION]".
+func hasMoreSQLAfterCommit(q string) bool {
+	_, i := nextWord(q, 0)
+	if w, j := nextWord(q, i); w == "WORK" || w == "TRANSACTION" {
+		i = j
+	}
+	return skipSpace(q, i) < len(q)
 }
 
 // startStatement makes the connection ready for a new statement. It reads
@@ -152,13 +187,25 @@ func firstKeyword(q string) string {
 // turns COMMIT into ROLLBACK: then send is "ROLLBACK" and after is the error
 // to return when the rollback is done.
 func (cn *conn) startStatement(query string) (send string, after error, err error) {
+	// GH #152 review: a statement while rows of this connection are open
+	// fails before anything is sent. Draining would cut the open rows
+	// without a sign, and they stay readable this way. The busy refusal
+	// leaves the notices of the open rows alone.
+	if cn.respOpen && cn.openRows != nil && cn.openRows.gen == cn.respGen {
+		return "", nil, errConnBusy
+	}
+	cn.openRows = nil
 	// The notices belong to this call, also when the driver refuses it
 	// before the send.
 	cn.notices = nil
 	cn.noticeBytes = 0
 	if cn.respOpen {
+		// Only a response that no rows own can be open here (an internal
+		// statement that stopped early). Its error is lost to the caller,
+		// so it goes to the log at the error level (the logger has no
+		// warning level).
 		if derr := cn.drainResponse(); derr != nil {
-			elog.Infoln("an unread earlier response ended with:", derr)
+			elog.Fatalf(chopPath(funName()), "an unread earlier response ended with: %v", derr)
 		}
 		if cn.bad {
 			return "", nil, driver.ErrBadConn
@@ -171,6 +218,9 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 		switch firstKeyword(query) {
 		case "ROLLBACK":
 		case "COMMIT":
+			if hasMoreSQLAfterCommit(query) {
+				return "ROLLBACK", errTxRolledBackRest(), nil
+			}
 			return "ROLLBACK", errTxRolledBack(), nil
 		default:
 			return "", nil, errTxAborted()

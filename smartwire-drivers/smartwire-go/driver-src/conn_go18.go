@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -18,6 +19,7 @@ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.Na
 	}
 	finish := cn.watchCancel(ctx)
 	r, err := cn.query(query, list)
+	err = withCtxErr(ctx, err)
 	if err == nil && r == nil {
 		// GH #152: never hand database/sql a nil Rows (it panicked here).
 		err = fmterrorf("no result for the query")
@@ -29,6 +31,7 @@ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.Na
 		return nil, err
 	}
 	r.finish = finish
+	r.ctx = ctx
 	return r, nil
 }
 
@@ -43,7 +46,8 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.Nam
 		defer finish()
 	}
 
-	return cn.Exec(query, list)
+	res, err := cn.Exec(query, list)
+	return res, withCtxErr(ctx, err)
 }
 
 // Implement the "ConnBeginTx" interface
@@ -98,20 +102,40 @@ func (cn *conn) Ping(ctx context.Context) error {
 	return nil
 }
 
+// cancelDrainTimeout is the time that an interrupted statement may take to
+// read its answer to 'Z' before the connection is closed (rule F2).
+var cancelDrainTimeout = 10 * time.Second
+
+// withCtxErr makes an error of a statement whose context ended wrap the
+// context error too, so that errors.Is(err, context.Canceled) and
+// errors.Is(err, context.DeadlineExceeded) are true (GH #152 review).
+func withCtxErr(ctx context.Context, err error) error {
+	if err == nil || err == io.EOF || ctx == nil {
+		return err
+	}
+	cerr := ctx.Err()
+	if cerr == nil || errors.Is(err, cerr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", cerr, err)
+}
+
 func (cn *conn) watchCancel(ctx context.Context) func() {
 	if done := ctx.Done(); done != nil {
 		finished := make(chan struct{})
 		go func() {
 			select {
 			case <-done:
-				// GH #152, coordinator rule F: the statement is interrupted
-				// before its 'Z'. A past deadline makes the read in progress
-				// (or the drain in rows.Close) fail at once; finish then
-				// marks the connection bad, so it is closed and never reads
-				// the rest of this answer as the answer of the next query.
-				// The server cancel below cannot be relied on: the driver
-				// does not keep the cancel key of an NPS session.
-				_ = cn.c.SetDeadline(time.Now())
+				// GH #152, coordinator rules F and F2: the statement is
+				// interrupted. The read in progress (or the drain in
+				// rows.Close) may run to 'Z' for cancelDrainTimeout at most:
+				// NPS 7.2 restarts when a client closes its socket while a
+				// query runs. If the answer is not read to 'Z' by then, the
+				// read fails and finish closes the connection, so the rest
+				// of this answer is never read as the answer of the next
+				// query. The server cancel below does not reach NPS yet:
+				// the driver does not keep the cancel key (#182, #188).
+				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
 				// At this point the function level context is canceled,
 				// so it must not be used for the additional network
 				// request to cancel the query.
@@ -127,12 +151,18 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 		return func() {
 			select {
 			case <-finished:
-				// The context ended while the statement ran: close the
-				// connection and forget its transaction state.
-				cn.bad = true
-				cn.respOpen = false
-				cn.txnStatus = txnStatusIdle
-				_ = cn.c.Close()
+				// The context ended while the statement ran. If its answer
+				// was read to 'Z', the connection is in step: remove the
+				// deadline. Otherwise close the connection and forget its
+				// transaction state.
+				if cn.bad || cn.respOpen {
+					cn.bad = true
+					cn.respOpen = false
+					cn.txnStatus = txnStatusIdle
+					_ = cn.c.Close()
+				} else {
+					_ = cn.c.SetDeadline(time.Time{})
+				}
 			case finished <- struct{}{}:
 			}
 		}

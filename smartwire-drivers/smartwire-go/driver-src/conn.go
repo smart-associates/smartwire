@@ -556,6 +556,8 @@ type conn struct {
 	respAbort bool
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
+	// openRows: the rows that own the open response (GH #152 review).
+	openRows      *rows
 	notices       []string
 	noticeBytes   int
 	noticeHandler func(string)
@@ -936,7 +938,12 @@ func (cn *conn) begin(mode string) (_ driver.Tx, err error) {
 	}
 	defer cn.errRecover(&err)
 
-	err = cn.checkIsInTransaction(false)
+	// GH #152 review: a Begin while the connection is already in a
+	// transaction (BEGIN as SQL text) is an error, not a Tx on a connection
+	// that checkIsInTransaction marked bad.
+	if err := cn.checkIsInTransaction(false); err != nil {
+		return nil, err
+	}
 	_, commandTag, err := cn.simpleExec("BEGIN")
 	if err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
@@ -955,8 +962,13 @@ func (cn *conn) begin(mode string) (_ driver.Tx, err error) {
 	return cn, nil
 }
 
+// closeTxn runs the watchCancel finish of the transaction once. GH #152
+// review: Commit of a failed transaction ran it twice (Commit and the
+// Rollback inside it), and the second call blocked forever.
 func (cn *conn) closeTxn() {
-	if finish := cn.txnFinish; finish != nil {
+	finish := cn.txnFinish
+	cn.txnFinish = nil
+	if finish != nil {
 		finish()
 	}
 }
@@ -968,7 +980,9 @@ func (cn *conn) Commit() (err error) {
 	}
 	defer cn.errRecover(&err)
 
-	err = cn.checkIsInTransaction(true)
+	if err := cn.checkIsInTransaction(true); err != nil {
+		return err
+	}
 	// We don't want the client to think that everything is okay if it tries
 	// to commit a failed transaction.  However, no matter what we return,
 	// database/sql will release this connection back into the free connection
@@ -976,7 +990,7 @@ func (cn *conn) Commit() (err error) {
 	// would get the same behaviour if you issued a COMMIT in a failed
 	// transaction, so it's also the least surprising thing to do here.
 	if cn.txnStatus == txnStatusInFailedTransaction {
-		if err := cn.Rollback(); err != nil {
+		if err := cn.rollback(); err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
 		}
@@ -1008,12 +1022,21 @@ func (cn *conn) Commit() (err error) {
 
 func (cn *conn) Rollback() (err error) {
 	defer cn.closeTxn()
+	return cn.rollback()
+}
+
+// rollback sends ROLLBACK. Commit of a failed transaction uses it too, so
+// that the watchCancel finish runs only in the deferred closeTxn of the API
+// call.
+func (cn *conn) rollback() (err error) {
 	if cn.bad {
 		return driver.ErrBadConn
 	}
 	defer cn.errRecover(&err)
 
-	err = cn.checkIsInTransaction(true)
+	if err := cn.checkIsInTransaction(true); err != nil {
+		return err
+	}
 	_, commandTag, err := cn.simpleExec("ROLLBACK")
 	if err != nil {
 		if cn.isInTransaction() {
@@ -1088,14 +1111,14 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 			cn.bad = true
 			elog.Infof(chopPath(funName()), "Error while retrieving status, closing unload file: %q", err)
 			// Close the file
-			if err := file.Close(); err != nil {
-				return elog.Fatalf(chopPath(funName()), "Unable to close the file: %q", err)
-			}
-			cn.Sock_clear_socket()
+			// GH #152 review: the stream position is unknown, so the
+			// connection is closed; nothing is thrown away to "resync".
+			file.Close()
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
 		}
-		switch status.int32() {
+		code := status.int32()
+		switch code {
 
 		case EXTAB_SOCK_DATA:
 			// get number of bytes in block
@@ -1134,12 +1157,11 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 			return elog.Fatalf(chopPath(funName()), "unload - ErrorMsg: %q, ErrorObj: %q", errorMsg, errorObject)
 
 		default:
-
-			if err := file.Close(); err != nil {
-				return elog.Fatalf(chopPath(funName()), "Unable to close the file: %q", err)
-			}
-			cn.Sock_clear_socket()
-			return nil
+			// GH #152 review: an unknown block status is a protocol error.
+			// The unload did not finish, so it is never a success.
+			file.Close()
+			cn.bad = true
+			return elog.Fatalf(chopPath(funName()), "unload: unknown data block status %d", code)
 		}
 	}
 	return nil
@@ -1353,6 +1375,7 @@ func (cn *conn) simpleQuery(query string) (res *rows, err error) {
 		switch typ {
 		case 'T':
 			res.rowsHeader = parsePortalRowDescribe(&body)
+			cn.openRows = res
 			return res, nil
 		case 'C':
 			r, t, perr := cn.parseComplete(tag)
@@ -2178,6 +2201,7 @@ func (cn *conn) Conn_send_query() error {
 	}
 	noofcols := make([]driver.Value, len(rows.Columns()))
 	rows.NextForCatalogueQuery(noofcols)
+	rows.Close() // GH #152 review: the next statement refuses open rows
 
 	client_info = fmt.Sprintf("SET CLIENT_VERSION = '%s'", smartwire_client_version)
 	rows, err = cn.simpleQuery(client_info)
@@ -2191,6 +2215,7 @@ func (cn *conn) Conn_send_query() error {
 	}
 	noofcols = make([]driver.Value, len(rows.Columns()))
 	rows.NextForCatalogueQuery(noofcols)
+	rows.Close() // GH #152 review: the next statement refuses open rows
 
 	rows, err = cn.simpleQuery("select feature from _v_odbc_feature where spec_level = '3.5'")
 	if err != nil {
@@ -2198,6 +2223,7 @@ func (cn *conn) Conn_send_query() error {
 	}
 	noofcols = make([]driver.Value, len(rows.Columns()))
 	rows.NextForCatalogueQuery(noofcols)
+	rows.Close() // GH #152 review: the next statement refuses open rows
 
 	rows, err = cn.simpleQuery("select identifier_case, current_catalog, current_user")
 	if err != nil {
@@ -2205,6 +2231,7 @@ func (cn *conn) Conn_send_query() error {
 	}
 	noofcols = make([]driver.Value, len(rows.Columns()))
 	rows.NextForCatalogueQuery(noofcols)
+	rows.Close() // GH #152 review: the next statement refuses open rows
 
 	// Smart Associates fork: capture the NPS major version HERE, at startup,
 	// while still in the bootstrap sequence. Probing lazily later (from inside
@@ -2310,14 +2337,20 @@ func (res *rows) stale() bool {
 // it reads ahead to the next row description (then HasNextResultSet is
 // true) or to the end of the response. A server error in any statement of
 // the query is returned, also after the rows of earlier statements (GH #152).
-func (res *rows) Next(dest []driver.Value) (err error) {
+func (res *rows) Next(dest []driver.Value) error {
+	return withCtxErr(res.ctx, res.next1(dest))
+}
+
+func (res *rows) next1(dest []driver.Value) (err error) {
 	if res.done || res.setDone {
 		return io.EOF
 	}
 	cn := res.cn
 	if res.stale() {
+		// The response ended without these rows: they were drained or the
+		// connection was closed. Never a clean end of rows.
 		res.done = true
-		return io.EOF
+		return errRowsDiscarded
 	}
 	if cn.bad {
 		return driver.ErrBadConn
@@ -3298,11 +3331,6 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 		cur_field++
 	}
 
-}
-
-func (cn *conn) Sock_clear_socket() {
-	p := make([]byte, 100)
-	cn.c.Read(p)
 }
 
 // Conn_processAuthResponse reads the server messages after the password
@@ -4329,9 +4357,14 @@ type rowsHeader struct {
 	colFmts  []format
 }
 
+// errRowsDiscarded is the error of rows whose response was read by
+// something else (GH #152 review: before, it was a clean io.EOF).
+var errRowsDiscarded = errors.New("pq: the rows were discarded before they were read to the end")
+
 type rows struct {
 	cn     *conn
 	finish func()
+	ctx    context.Context // QueryContext: errors wrap its error
 	rowsHeader
 	// done: the response is read to its 'Z', or the rows are stale.
 	// setDone: the current result set ended; next holds the row
@@ -4365,7 +4398,7 @@ func (rs *rows) Close() (err error) {
 	if rs.cn.bad {
 		return driver.ErrBadConn
 	}
-	return rs.cn.drainResponse()
+	return withCtxErr(rs.ctx, rs.cn.drainResponse())
 }
 
 func (rs *rows) Columns() []string {
