@@ -381,7 +381,9 @@ internal static class Offline
         using (var c = new SmartWireConnection(Cs(f)))
         {
             c.Open();
-            T.Check(f.SqlSeen().Count == 2, "no setting: only the two bootstrap statements: " + string.Join(" | ", f.SqlSeen()));
+            // #155: Open also reads version() once (ServerVersion cache).
+            T.Check(f.SqlSeen().SequenceEqual(new[] { "set nz_encoding to 'utf8'", "set DateStyle to 'ISO'", "SELECT version()" }),
+                "no setting: only the two bootstrap statements and version(): " + string.Join(" | ", f.SqlSeen()));
         }
 
         // applied in rule_order after login, with a debug line each
@@ -393,7 +395,7 @@ internal static class Offline
             Environment.SetEnvironmentVariable("SMARTWIRE_SESSION_CLIENT_USER_ID", "envuser");
             c.Open();
             Environment.SetEnvironmentVariable("SMARTWIRE_SESSION_CLIENT_USER_ID", null);
-            var got = f.SqlSeen().Skip(2).ToList();
+            var got = f.SqlSeen().Skip(2).Where(x => x != "SELECT version()").ToList();
             var want = new[] { "SET TIME ZONE 'Europe/Warsaw'", "SET CLIENT_USER_ID TO 'envuser'", "ALTER SESSION SET PRIORITY TO LOW", "SET SERIALIZABLE TO TRUE" };
             T.Check(got.SequenceEqual(want), "applied in rule_order: " + string.Join(" | ", got));
             T.Check(log.Count == 4 && log[1].Contains("environment variable SMARTWIRE_SESSION_CLIENT_USER_ID"), "debug log has source: " + string.Join(" | ", log));
