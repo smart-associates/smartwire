@@ -26,6 +26,7 @@
 module SmartWire
 
 using Sockets
+using FileWatching: poll_fd
 using SHA: sha256
 using Base64: base64encode
 
@@ -108,6 +109,30 @@ mutable struct Connection
     # (#29) Set when the server ended the session after a failed external-table
     # load. Every later call then fails at once with a closed-connection error.
     closed::Bool
+    # ---- #188: cancel and drain, never close mid-query ----------------------
+    # NPS 7.2 restarts the whole system when a client closes a socket under a
+    # running query. The CancelRequest dials the connected peer address (not a
+    # new DNS lookup) with the pid and key from BackendKeyData 'K'.
+    peer::Union{Tuple{IPAddr,UInt16},Nothing}
+    has_key::Bool
+    backend_pid::Int32
+    backend_key::Int32
+    cancel_lock::ReentrantLock
+    running::Int          # number of the running statement; 0 when idle
+    seq::Int
+    inflight::Int         # cancel sends that have not finished their EOF read
+    query_task::Union{Task,Nothing}
+    at_boundary::Bool     # true only while the driver waits for a message type byte
+    draining::Bool
+    noted_interrupt::Bool # a second interrupt arrived during the drain
+    tx_tag::Union{String,Nothing}
+    deadline::Float64     # absolute drain deadline for TLS waits; 0 = none
+    tls_fd::Cint          # dup of the socket fd, polled while TLS waits (-1 = none)
+
+    Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
+        new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
+            nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
+            false, false, false, nothing, 0.0, Cint(-1))
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -117,10 +142,56 @@ function raw_write(c::Connection, data::Vector{UInt8})
     if c.tls == C_NULL
         write(c.sock, data); flush(c.sock)
     else
-        # all post-upgrade I/O goes through OpenSSL on the raw fd
-        n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
-                                      length(data)::Cint)::Cint
-        n == length(data) || throw(SmartWireError("SSL_write failed"))
+        # all post-upgrade I/O goes through OpenSSL on the raw fd. The fd is
+        # non-blocking (#188), so a wait yields to other tasks: a Timer can
+        # call cancel(c) while a TLS query runs.
+        while true
+            n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
+                                          length(data)::Cint)::Cint
+            n == length(data) && return
+            err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, n::Cint)::Cint
+            err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
+                throw(SmartWireError("SSL_write failed"))
+            tls_wait(c, err == SSL_ERROR_WANT_READ)
+        end
+    end
+end
+
+const SSL_ERROR_WANT_READ = Cint(2)
+const SSL_ERROR_WANT_WRITE = Cint(3)
+const UNBUFFERED_LIMIT = 65536   # a TCPSocket read up to this size waits, then copies
+
+# Waits until the TLS fd is readable (or writable). It yields to other tasks.
+# During a drain (#188) it obeys the drain deadline, and an interrupt is noted
+# and the wait goes on: the drain must finish before the interrupt is raised.
+function tls_wait(c::Connection, readable::Bool)
+    c.tls_fd < 0 && throw(SmartWireError("TLS socket is closed"))
+    while true
+        timeout = c.deadline > 0 ? c.deadline - time() : -1.0
+        c.deadline > 0 && timeout <= 0 &&
+            throw(SmartWireError("the drain deadline passed while waiting for the server"))
+        ev = try
+            poll_fd(RawFD(c.tls_fd), timeout; readable=readable, writable=!readable)
+        catch e
+            (e isa InterruptException && c.draining) || rethrow()
+            c.noted_interrupt = true
+            continue
+        end
+        ev.timedout || return
+    end
+end
+
+# A TCPSocket read of at most UNBUFFERED_LIMIT bytes waits for all of them and
+# only then takes them, so an interrupt during the wait loses no byte. During
+# a drain the interrupt is noted and the read goes on.
+function sock_read(c::Connection, n::Integer)
+    while true
+        try
+            return read(c.sock, n)
+        catch e
+            (e isa InterruptException && c.draining) || rethrow()
+            c.noted_interrupt = true
+        end
     end
 end
 
@@ -135,8 +206,13 @@ function read_n(c::Connection, n::Integer)::Vector{UInt8}
     (n < 0 || n > MAX_MESSAGE_BYTES) && throw(SmartWireError("malformed server message: length $n out of range"))
     n == 0 && return UInt8[]
     if c.tls == C_NULL
-        buf = read(c.sock, n)
-        length(buf) == n || throw(SmartWireError("connection closed mid-message"))
+        n <= UNBUFFERED_LIMIT && return check_len(sock_read(c, n), n)
+        buf = Vector{UInt8}(undef, n); got = 0
+        while got < n
+            k = min(n - got, UNBUFFERED_LIMIT)
+            copyto!(buf, got + 1, check_len(sock_read(c, k), k), 1, k)
+            got += k
+        end
         return buf
     end
     buf = Vector{UInt8}(undef, min(n, READ_CHUNK)); got = 0
@@ -145,11 +221,20 @@ function read_n(c::Connection, n::Integer)::Vector{UInt8}
         r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid},
                                      (pointer(buf) + got)::Ptr{UInt8},
                                      (length(buf) - got)::Cint)::Cint
-        r > 0 || throw(SmartWireError("SSL_read failed"))
-        got += r
+        if r > 0
+            got += r
+            continue
+        end
+        err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, r::Cint)::Cint
+        err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
+            throw(SmartWireError("SSL_read failed"))
+        tls_wait(c, err == SSL_ERROR_WANT_READ)
     end
     buf
 end
+
+check_len(buf, n) = length(buf) == n ? buf :
+    throw(SmartWireError("connection closed mid-message"))
 
 read_byte(c::Connection) = read_n(c, 1)[1]
 read_i32(c::Connection) = ntoh(reinterpret(Int32, read_n(c, 4))[1])
@@ -337,6 +422,7 @@ function connect(; host::String, database::String, user::String,
                  local_data_dir::Union{String,Nothing}=nothing)
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
+    c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
 
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     version = 6
@@ -453,7 +539,12 @@ function connect(; host::String, database::String, user::String,
         r = read_byte(c)
         r in (UInt8('R'), UInt8('N'), UInt8('E')) || read_n(c, 8)
         if r == UInt8('R'); read_n(c, 4)
-        elseif r == UInt8('K'); read_n(c, 8)
+        elseif r == UInt8('K')
+            # BackendKeyData: pid and key for the CancelRequest (#188)
+            k = read_n(c, 8)
+            c.backend_pid = ntoh(reinterpret(Int32, k[1:4])[1])
+            c.backend_key = ntoh(reinterpret(Int32, k[5:8])[1])
+            c.has_key = true
         elseif r == UInt8('Z'); break
         elseif r == UInt8('E')
             # One partial read, NOT read_n(64): the error body is unframed
@@ -473,11 +564,43 @@ function connect(; host::String, database::String, user::String,
     c
 end
 
+"""
+Close the connection. When a statement runs in another task (#188), close
+first cancels it and waits until that task has drained the answer to 'Z'. It
+sends the CancelRequest again at half of `DRAIN_SECONDS[]` and closes under
+the statement only at the full deadline: a close under a running query
+restarts an NPS 7.2 system.
+"""
 function close(c::Connection)
+    t = c.query_task
+    if c.running != 0 && t !== nothing && t !== current_task() && !c.closed
+        limit = DRAIN_SECONDS[]
+        t0 = time()
+        cancel(c)
+        resent = false
+        while c.running != 0 && time() - t0 < limit
+            if !resent && time() - t0 >= limit / 2
+                resent = true
+                cancel(c)
+            end
+            sleep(0.02)
+        end
+        c.running != 0 && @warn "smartwire: the statement in another task did not end " *
+            "within $(limit) s after the cancel; closing the connection"
+    end
+    close_now(c)
+end
+
+function close_now(c::Connection)
+    c.closed = true
     if c.tls != C_NULL
         @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
         @ccall "libssl".SSL_CTX_free(c.tls_ctx::Ptr{Cvoid})::Cvoid
         c.tls = C_NULL
+    end
+    if c.tls_fd >= 0
+        ccall(:close, Cint, (Cint,), c.tls_fd)
+        c.tls_fd = Cint(-1)
     end
     Base.close(c.sock)
 end
@@ -596,6 +719,12 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
         end
         throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
     end
+    # #188: from now on the fd is non-blocking, and a TLS wait polls a dup of
+    # it, so a wait yields to other tasks and obeys the drain deadline.
+    dupfd = ccall(:dup, Cint, (Cint,), fd)
+    dupfd >= 0 || throw(SmartWireError("cannot duplicate the socket fd for TLS"))
+    ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags | Cint(O_NONBLOCK))
+    c.tls_fd = dupfd
     c.tls = ssl
     c.tls_ctx = ctx
 end
@@ -608,9 +737,24 @@ Run a SQL statement → `Result`. Row-returning statements fill `columns`/
 throw `SmartWireError` (the connection remains usable).
 """
 function query(c::Connection, sql::String)::Result
-    # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
-    raw_write(c, vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF],
-                      Vector{UInt8}(sql), [0x00]))
+    lock(c.cancel_lock) do
+        c.seq += 1
+        c.running = c.seq
+        c.query_task = current_task()
+    end
+    try
+        return run_query(c, sql)
+    finally
+        end_statement(c)
+    end
+end
+
+# ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(sql), [0x00])
+
+function run_query(c::Connection, sql::String)::Result
+    c.tx_tag = nothing
+    raw_write(c, query_msg(sql))
 
     columns = Tuple{String,Int32}[]
     rows = Vector{Union{String,Missing}}[]
@@ -620,7 +764,9 @@ function query(c::Connection, sql::String)::Result
 
     try
         while true
+            c.at_boundary = true
             r = Char(read_byte(c))
+            c.at_boundary = false
             read_n(c, 4)    # 4-byte marker follows every control byte
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
                 # GH #5: the server is ready again, so the connection is back in
@@ -668,6 +814,7 @@ function query(c::Connection, sql::String)::Result
                 push!(rows, dbos_decode(dbos, body, length(columns)))
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
                 tag = split(String(read_body(c)), '\0')[1]
+                note_tx_tag!(c, tag)
                 parts = split(strip(tag))
                 if length(parts) >= 3 && parts[1] == "INSERT"
                     count = something(tryparse(Int, parts[3]), count)
@@ -700,8 +847,164 @@ function query(c::Connection, sql::String)::Result
                 throw(SmartWireError("unexpected message type $(repr(r))"))
             end
         end
+    catch e
+        # #188: an interrupt (Ctrl-C, or an InterruptException scheduled by a
+        # timer) while the driver waits for the next message: cancel and
+        # drain, then raise the interrupt. Anywhere else the read position is
+        # unknown, so the only safe end is a close.
+        if e isa InterruptException && !c.closed
+            if c.at_boundary
+                c.at_boundary = false
+                recover!(c, sql)
+            else
+                @warn "smartwire: interrupted in the middle of a server message; closing the connection"
+                close_now(c)
+            end
+        end
+        throw(e)
     finally
+        c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
+    end
+end
+
+# ---- cancel and drain (#188) ----------------------------------------------------
+
+const CANCEL_REQUEST_CODE = 80877102
+const CANCEL_SECONDS = 5.0
+"Drain deadline after a cancel, in seconds (a test hook; default 10)."
+const DRAIN_SECONDS = Ref(10.0)
+
+"""
+    SmartWire.cancel(c) -> Bool
+
+Ask the server to stop the statement that runs on `c` in another task (for
+example from a `Timer`). It sends the NPS CancelRequest on a new connection
+to the connected peer address and waits (at most 5 s) until the server closes
+that connection. It returns `false` and sends nothing when no statement runs.
+The running `query` then fails with the server error ("Query was cancelled."),
+and the connection stays usable.
+"""
+function cancel(c::Connection)::Bool
+    go = lock(c.cancel_lock) do
+        if c.running == 0 || c.closed || c.peer === nothing || !c.has_key
+            false
+        else
+            c.inflight += 1
+            true
+        end
+    end
+    go || return false
+    try
+        return send_cancel(c)
+    finally
+        lock(c.cancel_lock) do
+            c.inflight -= 1
+        end
+    end
+end
+
+# The 16-byte CancelRequest in plaintext on a new socket. ONE 5 s deadline
+# covers the dial and the read to EOF: the server closes the socket after it
+# applied the cancel, so a late cancel cannot hit the next statement.
+function send_cancel(c::Connection)::Bool
+    peer = c.peer
+    s = TCPSocket()
+    expired = Ref(false)
+    timer = Timer(_ -> (expired[] = true; Base.close(s)), CANCEL_SECONDS)
+    sent = false
+    try
+        Sockets.connect(s, peer[1], peer[2])
+        write(s, vcat(pack_i32(16), pack_i32(CANCEL_REQUEST_CODE),
+                      pack_i32(c.backend_pid), pack_i32(c.backend_key)))
+        flush(s)
+        sent = true
+        read(s)          # to EOF
+        expired[] && @warn "smartwire: the cancel connection did not close within $(CANCEL_SECONDS) s"
+    catch e
+        @warn "smartwire: the CancelRequest failed" exception = e
+    finally
+        Base.close(timer)
+        Base.close(s)
+    end
+    sent
+end
+
+function end_statement(c::Connection)
+    lock(c.cancel_lock) do
+        c.running = 0
+        c.query_task = nothing
+    end
+    # A cancel sent from another task must finish its EOF read before the
+    # next statement starts, or it can stop that statement.
+    t = time() + CANCEL_SECONDS
+    while c.inflight > 0 && time() < t
+        sleep(0.005)
+    end
+end
+
+function note_tx_tag!(c::Connection, tag)
+    w = split(strip(String(tag)))
+    !isempty(w) && w[1] in ("BEGIN", "COMMIT", "ROLLBACK") && (c.tx_tag = String(w[1]))
+end
+
+# A transaction is open after the drain when the cancel hit BEGIN after it
+# completed, or a COMMIT that did not complete.
+rollback_needed(c::Connection, sql::String) =
+    c.tx_tag == "BEGIN" ||
+    (startswith(uppercase(lstrip(sql)), "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
+
+function recover!(c::Connection, sql::String)
+    c.draining = true
+    c.noted_interrupt = false
+    try
+        # A second Ctrl-C waits until the drain is over: Julia raises it then.
+        disable_sigint() do
+            cancel(c)
+            ok = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
+            if ok && rollback_needed(c, sql)
+                ok = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
+            end
+            ok || close_now(c)
+        end
+        c.noted_interrupt &&
+            @warn "smartwire: a second interrupt arrived during the drain; it was held until the drain ended"
+    finally
+        c.draining = false
+    end
+end
+
+const STANDARD_TYPES = "ZCTDXYNPLEIK"
+
+# Reads to 'Z' within ONE absolute deadline. At half the deadline it sends the
+# CancelRequest once more (a first cancel can be lost); only the full deadline
+# closes. Returns false on the deadline or on a protocol error.
+function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Bool=false)::Bool
+    c.deadline = time() + secs
+    expired = Ref(false)
+    # plaintext reads end when the socket closes; TLS waits obey c.deadline
+    timer = Timer(_ -> (expired[] = true; c.tls == C_NULL && Base.close(c.sock)), secs)
+    half = resend ? Timer(_ -> (@async cancel(c)), secs / 2) : nothing
+    try
+        rollback && raw_write(c, query_msg("ROLLBACK"))
+        while true
+            r = Char(read_byte(c))
+            occursin(r, STANDARD_TYPES) ||
+                throw(SmartWireError("unexpected message type $(repr(r)) while draining"))
+            read_n(c, 4)
+            r == 'I' && continue
+            body = read_body(c)
+            r == 'C' && note_tx_tag!(c, split(String(body), '\0')[1])
+            r == 'Z' && return true
+        end
+    catch e
+        why = expired[] || c.deadline <= time() ? "did not end within $(secs) s" : "failed ($(sprint(showerror, e)))"
+        @warn "smartwire: the cancelled statement $why; closing the connection"
+        return false
+    finally
+        Base.close(timer)
+        half === nothing || Base.close(half)
+        c.deadline = 0.0
     end
 end
 

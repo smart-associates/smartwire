@@ -29,6 +29,23 @@ n = SmartWire.execute(conn, "UPDATE customers SET active = false")  # row count
 SmartWire.close(conn)
 ```
 
+Cancel and interrupt (#188): the driver has no read timeout of its own. To
+limit a statement, call `SmartWire.cancel(conn)` from another task, for
+example `Timer(_ -> SmartWire.cancel(conn), 30)`. It sends the NPS cancel
+request on a new connection to the connected peer address (in plaintext, as
+NPS requires; it carries only the session key) and waits at most 5 s until
+the server closes that connection. When no statement runs, it sends nothing
+and returns `false`. The statement then fails with the server error and the
+connection stays usable. An interrupt (Ctrl-C) while the driver waits for
+the server does not close the socket, because NPS 7.2 restarts when a client
+closes mid-query. The driver sends the cancel request, drains the answer to
+its end within 10 s (it sends the cancel again after 5 s), rolls back a
+transaction that a cancelled `BEGIN` or `COMMIT` left open, and then raises
+the `InterruptException`. A second Ctrl-C waits until the drain ends. Only if
+the drain fails does the driver close the connection. `SmartWire.close(conn)`
+while a statement runs in another task cancels and drains it first. TLS I/O
+waits without a block of the thread, so a `Timer` can cancel a TLS statement.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
