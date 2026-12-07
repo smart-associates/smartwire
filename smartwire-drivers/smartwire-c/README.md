@@ -68,6 +68,10 @@ verified key below 1024 bits and the anonymous (aNULL) suites, also with
 `ssl_verify="none"`. An appliance that offers only TLS 1.0/1.1 now fails the
 connect with "TLS handshake failed": set `enable_tls_v12 = true` in its
 `postgresql.conf` (see `../TLS-CERTIFICATES.md`, section 5).
+A server that accepts TLS ('S') and then sends non-TLS bytes (a cleartext
+error, a proxy, the wrong port) fails with "the server answered with non-TLS
+bytes after accepting TLS; check the host and port". That error does not name
+`enable_tls_v12`, because a server setting does not fix it.
 
 ## TLS forward secrecy (#134)
 
@@ -103,6 +107,37 @@ if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
 - The flag is a new function, not a new `smartwire_opts` field: the caller
   allocates that struct, so a new field would break programs that were built
   against an older header. An unknown flag bit fails the connect.
+
+## Timeout and cancel (#188)
+
+```c
+smartwire_set_query_timeout(c, 30000);          /* ms; 0 = none (default) */
+smartwire_result *r = smartwire_query(c, "CALL long_job()");
+/* after 30 s: r == NULL, smartwire_error(c) = "query timed out after 30000 ms
+   and was cancelled: ERROR:  Query was cancelled." -- c stays usable */
+
+/* from ANOTHER thread, while the query thread waits: */
+smartwire_cancel(c, err, sizeof err);           /* 0 sent, 1 nothing runs, -1 error */
+```
+
+NPS 7.2 aborts the backend and restarts the whole system when a client closes
+its socket while a query runs. So on a timeout or a cancel the library never
+closes the socket first:
+
+1. It sends the NPS CancelRequest (the key from the login) on a new socket,
+   and waits at most 5 s until the server closes that socket. Only then can
+   a later statement go out, so a late cancel never stops the next statement.
+2. It reads the rest of the answer to ReadyForQuery within one deadline of
+   10 s and drops it.
+3. It closes the connection only if step 1 or 2 fails.
+
+The server answers "Query was cancelled." or, inside an NZPLSQL procedure,
+"Current transaction block is aborted. Must issue ROLLBACK to continue.".
+If the cancelled call itself opened a transaction (`BEGIN; CALL ...`), the
+library rolls it back. A transaction that the caller opened earlier stays
+failed until the caller sends ROLLBACK. `smartwire_cancel` takes no lock and
+does not touch the connection's socket. The cancel key goes in plaintext,
+also on a TLS session: NPS has no TLS cancel.
 
 ## Multi-statement SQL, transactions and notices (#153)
 

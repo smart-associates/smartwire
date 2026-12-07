@@ -78,7 +78,7 @@ decrypt it. NPS 11.2 picks `ECDHE-RSA-AES256-GCM-SHA384`, which is forward
 secret.
 
 ```php
-$nz = SmartWire::connect($host, 'SWTEST', $user, $password, securityLevel: 3,
+$nz = SmartWire::connect($host, 'DB', $user, $password, securityLevel: 3,
                          requireForwardSecrecy: true);
 // NPS 7.2: SmartWireException "TLS session has no forward secrecy (protocol
 // TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..."
@@ -100,6 +100,23 @@ print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forwar
   which has `smartwire_connect_opts_flags` (#134). With an older library,
   every connect throws a `SmartWireException` that names the library path,
   its version and the missing function.
+
+## Query timeout (#188)
+
+```php
+$nz->setQueryTimeout(30000);   // ms; 0 = none (default)
+$nz->query('CALL long_job()'); // after 30 s: SmartWireException
+// "query timed out after 30000 ms and was cancelled: ERROR:  Query was cancelled."
+$nz->query('SELECT 42');       // the connection stays usable
+```
+
+NPS 7.2 restarts the whole system when a client closes its socket while a
+query runs. So libsmartwire sends the NPS cancel request on a new socket,
+reads the rest of the answer (at most 10 s), and closes the connection only
+if that fails. A transaction that the cancelled call itself opened is rolled
+back; one that you opened earlier stays `TX_FAILED` until your ROLLBACK.
+There is no `cancel()` method: PHP runs one call at a time, so no PHP code can
+run while a query call waits.
 
 ## Multi-statement results, notices and transactions (#175)
 

@@ -62,6 +62,22 @@ func checkForwardSecrecyConfig(o values) error {
 	return nil
 }
 
+// tlsVersionHint names the fix for a TLS protocol-version failure (#179).
+// The driver keeps a TLS 1.2 floor (ssl.go sets MinVersion; no option takes
+// a user tls.Config). An NPS 7.x rack with only ssl = true offers only
+// SSLv3/TLS 1.0.
+func tlsVersionHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "protocol version") || strings.Contains(s, "unsupported versions") {
+		return ". The server offers no TLS 1.2 or newer, and the driver refuses older " +
+			"versions: set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+	}
+	return ""
+}
+
 // forwardSecret reports whether a TLS session is forward secret.
 func forwardSecret(st tls.ConnectionState) bool {
 	if st.Version >= tls.VersionTLS13 {
@@ -79,7 +95,7 @@ func (cn *conn) checkForwardSecrecy() error {
 		return nil
 	}
 	if err := tc.Handshake(); err != nil {
-		return fmterrorf("TLS handshake failed: %v", err)
+		return fmterrorf("TLS handshake failed: %v%s", err, tlsVersionHint(err))
 	}
 	st := tc.ConnectionState()
 	if forwardSecret(st) {

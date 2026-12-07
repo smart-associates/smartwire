@@ -62,12 +62,17 @@ jobs:
           python test/query_protocol_156_test.py
           python test/cancel_drain_188_test.py
           python test/forward_secrecy_134_test.py
+          python test/tls_floor_179_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
           pip install scramp looseversion
           python test/closed_connection_test.py
           python test/transactions_146_test.py
+          python test/cancel_188_test.py
+          python test/forward_secrecy_134_test.py
+          python test/tls_ciphers_202_test.py
+          python test/tls_floor_179_test.py
           python test/nextset_154_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
@@ -99,7 +104,7 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/nextset_173_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -327,6 +332,8 @@ jobs:
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
+      - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
+      - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
@@ -334,6 +341,9 @@ jobs:
       - run: perl smartwire-perl/test/local_data_dir_51_test.pl
       - run: perl smartwire-perl/test/security_59_63_test.pl
       - run: perl smartwire-perl/test/exttab_parent_swap_98_test.pl
+      - run: sudo apt-get update -qq && sudo apt-get install -y libio-socket-ssl-perl
+      - run: perl smartwire-perl/test/tls_floor_179_test.pl
+      - run: perl smartwire-perl/test/cancel_drain_188_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -344,6 +354,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
       # (#134, #179) forward-secrecy warning and refusal, TLS 1.2 floor
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
+      # (#188) query timeout: cancel request and drain, not a socket close
+      - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites
@@ -357,6 +369,10 @@ jobs:
       - run: julia --project=. test/local_data_dir_51_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/cancel_drain_188_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tls_ctx_free_196_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -381,6 +397,10 @@ jobs:
       - run: elixir test/tls13_offer_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/tls12_rsa_server_134_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/tls_floor_179_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/cancel_drain_188_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir

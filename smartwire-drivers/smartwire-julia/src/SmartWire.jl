@@ -26,6 +26,7 @@
 module SmartWire
 
 using Sockets
+using FileWatching: poll_fd
 using SHA: sha256
 using Base64: base64encode
 
@@ -108,6 +109,36 @@ mutable struct Connection
     # (#29) Set when the server ended the session after a failed external-table
     # load. Every later call then fails at once with a closed-connection error.
     closed::Bool
+    # ---- #188: cancel and drain, never close mid-query ----------------------
+    # NPS 7.2 restarts the whole system when a client closes a socket under a
+    # running query. The CancelRequest dials the connected peer address (not a
+    # new DNS lookup) with the pid and key from BackendKeyData 'K'.
+    peer::Union{Tuple{IPAddr,UInt16},Nothing}
+    has_key::Bool
+    backend_pid::Int32
+    backend_key::Int32
+    cancel_lock::ReentrantLock
+    running::Int          # number of the running statement; 0 when idle
+    seq::Int
+    inflight::Int         # cancel sends that have not finished their EOF read
+    query_task::Union{Task,Nothing}
+    at_boundary::Bool     # true only while the driver waits for a message type byte
+    draining::Bool
+    noted_interrupt::Bool # a second interrupt arrived during the drain
+    tx_tag::Union{String,Nothing}
+    deadline::Float64     # absolute drain deadline for TLS waits; 0 = none
+    tls_fd::Cint          # dup of the socket fd, polled while TLS waits (-1 = none)
+    close_requested::Bool # close() from another task gave up waiting: the query task closes
+    # Read buffer (#188): each standard message is read whole into it before
+    # it is parsed, so an interrupt always leaves the stream at a message
+    # boundary. rbuf[rpos:end] holds the bytes not yet taken.
+    rbuf::Vector{UInt8}
+    rpos::Int
+
+    Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
+        new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
+            nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
+            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -117,11 +148,108 @@ function raw_write(c::Connection, data::Vector{UInt8})
     if c.tls == C_NULL
         write(c.sock, data); flush(c.sock)
     else
-        # all post-upgrade I/O goes through OpenSSL on the raw fd
-        n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
-                                      length(data)::Cint)::Cint
-        n == length(data) || throw(SmartWireError("SSL_write failed"))
+        # all post-upgrade I/O goes through OpenSSL on the raw fd. The fd is
+        # non-blocking (#188), so a wait yields to other tasks: a Timer can
+        # call cancel(c) while a TLS query runs.
+        while true
+            c.tls == C_NULL && throw(SmartWireError("connection is closed"))
+            n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
+                                          length(data)::Cint)::Cint
+            n == length(data) && return
+            err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, n::Cint)::Cint
+            err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
+                throw(SmartWireError("SSL_write failed"))
+            tls_wait(c, err == SSL_ERROR_WANT_READ)
+        end
     end
+end
+
+const SSL_ERROR_WANT_READ = Cint(2)
+const SSL_ERROR_WANT_WRITE = Cint(3)
+
+# Waits until the TLS fd is readable (or writable). It yields to other tasks.
+# During a drain (#188) it obeys the drain deadline, and an interrupt is noted
+# and the wait goes on: the drain must finish before the interrupt is raised.
+function tls_wait(c::Connection, readable::Bool)
+    c.tls_fd < 0 && throw(SmartWireError("TLS socket is closed"))
+    while true
+        timeout = c.deadline > 0 ? c.deadline - time() : -1.0
+        c.deadline > 0 && timeout <= 0 &&
+            throw(SmartWireError("the drain deadline passed while waiting for the server"))
+        ev = try
+            poll_fd(RawFD(c.tls_fd), timeout; readable=readable, writable=!readable)
+        catch e
+            (e isa InterruptException && c.draining && !c.close_requested) || rethrow()
+            c.noted_interrupt = true
+            continue
+        end
+        # the connection can be closed while this task waited
+        (c.closed || c.tls == C_NULL || c.tls_fd < 0) && throw(SmartWireError("connection is closed"))
+        ev.timedout || return
+    end
+end
+
+# Reads at least 1 and at most k bytes. The wait (eof) takes no byte, so an
+# interrupt during it loses nothing. During a drain the interrupt is noted and
+# the read goes on (unless close() asked the task to stop).
+function sock_read_some(c::Connection, k::Integer)
+    while true
+        try
+            eof(c.sock) && throw(SmartWireError("connection closed mid-message"))
+            return read(c.sock, min(k, bytesavailable(c.sock)))
+        catch e
+            (e isa InterruptException && c.draining && !c.close_requested) || rethrow()
+            c.noted_interrupt = true
+        end
+    end
+end
+
+function tls_read_some(c::Connection, k::Integer)
+    buf = Vector{UInt8}(undef, k)
+    while true
+        c.tls == C_NULL && throw(SmartWireError("connection is closed"))
+        r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid}, buf::Ptr{UInt8}, k::Cint)::Cint
+        r > 0 && return resize!(buf, r)
+        err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, r::Cint)::Cint
+        err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
+            throw(SmartWireError("SSL_read failed"))
+        tls_wait(c, err == SSL_ERROR_WANT_READ)
+    end
+end
+
+buffered(c::Connection) = length(c.rbuf) - c.rpos + 1
+
+# Make at least n bytes available in the read buffer. Each read appends at
+# once, so an interrupt between reads keeps every byte read so far.
+function fill_buf!(c::Connection, n::Integer)
+    while buffered(c) < n
+        k = min(n - buffered(c), READ_CHUNK)
+        append!(c.rbuf, c.tls == C_NULL ? sock_read_some(c, k) : tls_read_some(c, k))
+    end
+end
+
+function take_buf!(c::Connection, n::Integer)
+    v = c.rbuf[c.rpos:c.rpos+n-1]
+    c.rpos += n
+    if c.rpos > length(c.rbuf)
+        empty!(c.rbuf); c.rpos = 1
+    elseif c.rpos > READ_CHUNK
+        c.rbuf = c.rbuf[c.rpos:end]; c.rpos = 1
+    end
+    v
+end
+
+const STANDARD_TYPES = "ZCTDXYNPLEIK"
+
+# #188: read the next message whole into the buffer (type, marker, length,
+# body) before any of it is taken. Other message types (external tables)
+# have other framing and are not read ahead.
+function prefetch_message!(c::Connection)
+    fill_buf!(c, 1)
+    occursin(Char(c.rbuf[c.rpos]), STANDARD_TYPES) || return
+    fill_buf!(c, 9)
+    len = ntoh(reinterpret(Int32, c.rbuf[c.rpos+5:c.rpos+8])[1])
+    0 <= len <= MAX_MESSAGE_BYTES && fill_buf!(c, 9 + len)
 end
 
 # #68: a server length is bounded (as .NET MaxMessageBytes), and the TLS path
@@ -134,21 +262,8 @@ const MAX_EXT_NAME = 65536
 function read_n(c::Connection, n::Integer)::Vector{UInt8}
     (n < 0 || n > MAX_MESSAGE_BYTES) && throw(SmartWireError("malformed server message: length $n out of range"))
     n == 0 && return UInt8[]
-    if c.tls == C_NULL
-        buf = read(c.sock, n)
-        length(buf) == n || throw(SmartWireError("connection closed mid-message"))
-        return buf
-    end
-    buf = Vector{UInt8}(undef, min(n, READ_CHUNK)); got = 0
-    while got < n
-        got == length(buf) && resize!(buf, min(n, 2 * length(buf)))
-        r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid},
-                                     (pointer(buf) + got)::Ptr{UInt8},
-                                     (length(buf) - got)::Cint)::Cint
-        r > 0 || throw(SmartWireError("SSL_read failed"))
-        got += r
-    end
-    buf
+    fill_buf!(c, n)
+    take_buf!(c, n)
 end
 
 read_byte(c::Connection) = read_n(c, 1)[1]
@@ -357,6 +472,19 @@ function connect(; host::String, database::String, user::String,
     end
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
+    c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
+    try
+        connect_session!(c, user, password, security_level, kerberos, ssl_verify,
+                         ssl_root_cert, database, require_forward_secrecy)
+    catch
+        close_now(c)    # every refusal and error closes the socket (and TLS state)
+        rethrow()
+    end
+    c
+end
+
+function connect_session!(c::Connection, user, password, security_level, kerberos,
+                          ssl_verify, ssl_root_cert, database, require_forward_secrecy)
 
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     version = 6
@@ -385,7 +513,7 @@ function connect(; host::String, database::String, user::String,
     send_msg(c, vcat(pack_i16(HSV2_SSL_NEGOTIATE), pack_i32(security_level)))
     sec = read_byte(c)
     if sec == UInt8('N') && require_forward_secrecy
-        Base.close(sock)    # (#134) cleartext has no forward secrecy
+        # (#134) cleartext has no forward secrecy; connect() closes the socket.
         throw(SmartWireError(FS_NEEDS_TLS))
     end
     # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to 'N'
@@ -478,7 +606,12 @@ function connect(; host::String, database::String, user::String,
         r = read_byte(c)
         r in (UInt8('R'), UInt8('N'), UInt8('E')) || read_n(c, 8)
         if r == UInt8('R'); read_n(c, 4)
-        elseif r == UInt8('K'); read_n(c, 8)
+        elseif r == UInt8('K')
+            # BackendKeyData: pid and key for the CancelRequest (#188)
+            k = read_n(c, 8)
+            c.backend_pid = ntoh(reinterpret(Int32, k[1:4])[1])
+            c.backend_key = ntoh(reinterpret(Int32, k[5:8])[1])
+            c.has_key = true
         elseif r == UInt8('Z'); break
         elseif r == UInt8('E')
             # One partial read, NOT read_n(64): the error body is unframed
@@ -486,7 +619,8 @@ function connect(; host::String, database::String, user::String,
             # failed ("connection closed mid-message", losing the server's
             # reason) or blocked. Same approach as the C port's single
             # short read.
-            e = String(readavailable(c.sock))
+            buffered(c) == 0 && fill_buf!(c, 1)
+            e = String(take_buf!(c, buffered(c)))
             throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
         end
     end
@@ -498,11 +632,58 @@ function connect(; host::String, database::String, user::String,
     c
 end
 
+"""
+Close the connection. When a statement runs in another task (#188), close
+first cancels it and waits until that task has drained the answer to 'Z'. It
+sends the CancelRequest again at half of `DRAIN_SECONDS[]` and closes under
+the statement only at the full deadline: a close under a running query
+restarts an NPS 7.2 system.
+"""
 function close(c::Connection)
+    t = c.query_task
+    if c.running != 0 && t !== nothing && t !== current_task() && !c.closed
+        limit = DRAIN_SECONDS[]
+        t0 = time()
+        cancel(c)
+        resent = false
+        while c.running != 0 && time() - t0 < limit
+            if !resent && time() - t0 >= limit / 2
+                resent = true
+                cancel(c)
+            end
+            sleep(0.02)
+        end
+        if c.running != 0
+            @warn "smartwire: the statement in another task did not end " *
+                "within $(limit) s after the cancel; closing the connection"
+            # Never free the socket under a task that waits on it: that task
+            # closes the connection itself when it gets this interrupt.
+            c.close_requested = true
+            try
+                istaskdone(t) || schedule(t, InterruptException(); error=true)
+            catch e
+                @warn "smartwire: could not interrupt the query task" exception = e
+            end
+            t1 = time()
+            while c.running != 0 && time() - t1 < CANCEL_SECONDS
+                sleep(0.02)
+            end
+        end
+    end
+    close_now(c)
+end
+
+function close_now(c::Connection)
+    c.closed = true
+    empty!(c.rbuf); c.rpos = 1
     if c.tls != C_NULL
         @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
         @ccall "libssl".SSL_CTX_free(c.tls_ctx::Ptr{Cvoid})::Cvoid
         c.tls = C_NULL
+    end
+    if c.tls_fd >= 0
+        ccall(:close, Cint, (Cint,), c.tls_fd)
+        c.tls_fd = Cint(-1)
     end
     Base.close(c.sock)
 end
@@ -546,8 +727,13 @@ const SSL_CTRL_SET_MIN_PROTO_VERSION = Cint(123)
 const TLS_SECURITY_LEVEL = Cint(1)
 
 const TLS_FLOOR_FIX = "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+# Only a real version refusal names the fix. "wrong version number" and
+# "record layer failure" mean the server sent non-TLS bytes after 'S' (a
+# plaintext 'E' frame, a proxy, the wrong port), not an old TLS version.
 const TLS_VERSION_FAILURE =
-    r"protocol version|unsupported protocol|wrong version number|version too low|no protocols available"i
+    r"protocol version|unsupported protocol|version too low|no protocols available"i
+const TLS_NOT_TLS = r"wrong version number|record layer failure|packet length too long|http request"i
+const TLS_NOT_TLS_TEXT = "the server answered with non-TLS bytes after accepting TLS; check the host and port"
 
 # Drain the OpenSSL error queue of this thread into one string.
 function openssl_error_text()
@@ -566,8 +752,8 @@ function configure_tls_ctx!(ctx::Ptr{Cvoid})
     @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, TLS_SECURITY_LEVEL::Cint)::Cvoid
     ok = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_SET_MIN_PROTO_VERSION::Cint,
                                       TLS1_2_VERSION::Clong, C_NULL::Ptr{Cvoid})::Clong
+    # The caller owns ctx and frees it when this throws (#196).
     if ok != 1
-        @ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
         throw(SmartWireError("cannot set the TLS 1.2 minimum (SSL_CTX_ctrl $ok)"))
     end
     return ctx
@@ -587,87 +773,106 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
     ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
     ctx != C_NULL || throw(SmartWireError("SSL_CTX_new failed"))
-    configure_tls_ctx!(ctx)
+    # #196: every error after SSL_CTX_new frees what this call created and
+    # gives the socket back its non-blocking mode, then rethrows.
+    ssl = C_NULL
+    try
+        # #179: TLS 1.2 floor and security level 1.
+        configure_tls_ctx!(ctx)
 
-    mode = lowercase(strip(ssl_verify))
-    # Naming a certificate to trust and then not verifying against it is never
-    # what anyone means, so a root cert on its own implies "ca".
-    if mode == "none" && ssl_root_cert !== nothing
-        mode = "ca"
-    end
-    mode in ("none", "ca", "full") || throw(SmartWireError(
-        "ssl_verify must be none, ca or full (got \"$ssl_verify\"). Use \"ca\" with " *
-        "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " *
-        "the hostname and cannot pass against a stock appliance certificate."))
-
-    if mode == "none"
-        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 0::Cint, C_NULL::Ptr{Cvoid})::Cvoid
-        warn_unverified_tls_once()
-    else
-        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 1::Cint, C_NULL::Ptr{Cvoid})::Cvoid
-        if ssl_root_cert !== nothing
-            ok = @ccall "libssl".SSL_CTX_load_verify_locations(
-                ctx::Ptr{Cvoid}, ssl_root_cert::Cstring, C_NULL::Ptr{Cvoid})::Cint
-            ok == 1 || throw(SmartWireError(
-                "ssl_root_cert=\"$ssl_root_cert\" could not be loaded as a PEM " *
-                "certificate (check the path is readable and holds a PEM-encoded " *
-                "X.509 certificate)"))
-            # Treat the pinned certificate as a trust ANCHOR in its own right.
-            # Appliance certificates are not necessarily self-signed (one measured
-            # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
-            # without this the chain cannot be built to anything trusted.
-            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-            if param != C_NULL
-                @ccall "libssl".X509_VERIFY_PARAM_set_flags(
-                    param::Ptr{Cvoid}, X509_V_FLAG_PARTIAL_CHAIN::Culong)::Cint
-            end
-        else
-            @ccall "libssl".SSL_CTX_set_default_verify_paths(ctx::Ptr{Cvoid})::Cint
+        mode = lowercase(strip(ssl_verify))
+        # Naming a certificate to trust and then not verifying against it is never
+        # what anyone means, so a root cert on its own implies "ca".
+        if mode == "none" && ssl_root_cert !== nothing
+            mode = "ca"
         end
-        if mode == "full"
-            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-            if param != C_NULL
-                # An IP must be matched against the iPAddress SAN, a DIFFERENT
-                # call: set1_host only ever compares DNS names.
-                ipok = @ccall "libssl".X509_VERIFY_PARAM_set1_ip_asc(
-                    param::Ptr{Cvoid}, c.host::Cstring)::Cint
-                if ipok != 1
-                    @ccall "libssl".X509_VERIFY_PARAM_set1_host(
-                        param::Ptr{Cvoid}, c.host::Cstring, 0::Csize_t)::Cint
+        mode in ("none", "ca", "full") || throw(SmartWireError(
+            "ssl_verify must be none, ca or full (got \"$ssl_verify\"). Use \"ca\" with " *
+            "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " *
+            "the hostname and cannot pass against a stock appliance certificate."))
+
+        if mode == "none"
+            @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 0::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+            warn_unverified_tls_once()
+        else
+            @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 1::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+            if ssl_root_cert !== nothing
+                ok = @ccall "libssl".SSL_CTX_load_verify_locations(
+                    ctx::Ptr{Cvoid}, ssl_root_cert::Cstring, C_NULL::Ptr{Cvoid})::Cint
+                ok == 1 || throw(SmartWireError(
+                    "ssl_root_cert=\"$ssl_root_cert\" could not be loaded as a PEM " *
+                    "certificate (check the path is readable and holds a PEM-encoded " *
+                    "X.509 certificate)"))
+                # Treat the pinned certificate as a trust ANCHOR in its own right.
+                # Appliance certificates are not necessarily self-signed (one measured
+                # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
+                # without this the chain cannot be built to anything trusted.
+                param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+                if param != C_NULL
+                    @ccall "libssl".X509_VERIFY_PARAM_set_flags(
+                        param::Ptr{Cvoid}, X509_V_FLAG_PARTIAL_CHAIN::Culong)::Cint
+                end
+            else
+                @ccall "libssl".SSL_CTX_set_default_verify_paths(ctx::Ptr{Cvoid})::Cint
+            end
+            if mode == "full"
+                param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+                if param != C_NULL
+                    # An IP must be matched against the iPAddress SAN, a DIFFERENT
+                    # call: set1_host only ever compares DNS names.
+                    ipok = @ccall "libssl".X509_VERIFY_PARAM_set1_ip_asc(
+                        param::Ptr{Cvoid}, c.host::Cstring)::Cint
+                    if ipok != 1
+                        @ccall "libssl".X509_VERIFY_PARAM_set1_host(
+                            param::Ptr{Cvoid}, c.host::Cstring, 0::Csize_t)::Cint
+                    end
                 end
             end
         end
-    end
 
-    ssl = @ccall "libssl".SSL_new(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-    ssl != C_NULL || throw(SmartWireError("SSL_new failed"))
-    @ccall "libssl".SSL_set_fd(ssl::Ptr{Cvoid}, fd::Cint)::Cint
-    rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
-    if rc != 1
-        err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
-        reason = openssl_error_text()
-        if occursin(TLS_VERSION_FAILURE, reason)
-            throw(SmartWireError(
-                "TLS handshake failed: the server offers no TLS 1.2 or later ($reason). " *
-                "This driver needs TLS 1.2: on the appliance, $TLS_FLOOR_FIX."))
+        ssl = @ccall "libssl".SSL_new(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+        ssl != C_NULL || throw(SmartWireError("SSL_new failed"))
+        @ccall "libssl".SSL_set_fd(ssl::Ptr{Cvoid}, fd::Cint)::Cint
+        rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
+        if rc != 1
+            err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
+            reason = openssl_error_text()
+            occursin(TLS_NOT_TLS, reason) &&
+                throw(SmartWireError("TLS handshake failed: $TLS_NOT_TLS_TEXT ($reason)."))
+            if occursin(TLS_VERSION_FAILURE, reason)
+                throw(SmartWireError(
+                    "TLS handshake failed: the server offers no TLS 1.2 or later ($reason). " *
+                    "This driver needs TLS 1.2: on the appliance, $TLS_FLOOR_FIX."))
+            end
+            if mode != "none"
+                vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
+                reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
+                reason = reasonp == C_NULL ? "" : unsafe_string(reasonp)
+                throw(SmartWireError(
+                    "TLS certificate verification failed for $(c.host) (ssl_verify=$mode): " *
+                    "$reason. Appliances ship certificates that no system trust store " *
+                    "contains — pass ssl_root_cert pointing at the appliance certificate " *
+                    "(copy it from <data-dir>/security/server-cert.pem). A stock appliance " *
+                    "certificate has no subjectAltName and is long expired, so neither ca " *
+                    "nor full can pass against one until it is rotated."))
+            end
+            throw(SmartWireError("TLS handshake failed (SSL_get_error $err" *
+                                 (isempty(reason) ? ")" : ": $reason)")))
         end
-        if mode != "none"
-            vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
-            reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
-            reason = reasonp == C_NULL ? "" : unsafe_string(reasonp)
-            throw(SmartWireError(
-                "TLS certificate verification failed for $(c.host) (ssl_verify=$mode): " *
-                "$reason. Appliances ship certificates that no system trust store " *
-                "contains — pass ssl_root_cert pointing at the appliance certificate " *
-                "(copy it from <data-dir>/security/server-cert.pem). A stock appliance " *
-                "certificate has no subjectAltName and is long expired, so neither ca " *
-                "nor full can pass against one until it is rotated."))
-        end
-        throw(SmartWireError("TLS handshake failed (SSL_get_error $err" *
-                             (isempty(reason) ? ")" : ": $reason)")))
+        # #188: from now on the fd is non-blocking, and a TLS wait polls a dup of
+        # it, so a wait yields to other tasks and obeys the drain deadline.
+        dupfd = ccall(:dup, Cint, (Cint,), fd)
+        dupfd >= 0 || throw(SmartWireError("cannot duplicate the socket fd for TLS"))
+        ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags | Cint(O_NONBLOCK))
+        c.tls_fd = dupfd
+        c.tls = ssl
+        c.tls_ctx = ctx
+    catch
+        ssl != C_NULL && @ccall "libssl".SSL_free(ssl::Ptr{Cvoid})::Cvoid
+        @ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
+        ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags)
+        rethrow()
     end
-    c.tls = ssl
-    c.tls_ctx = ctx
 end
 
 # #134: OpenSSL key-exchange NIDs (obj_mac.h). TLS 1.3 suites report
@@ -724,9 +929,31 @@ Run a SQL statement → `Result`. Row-returning statements fill `columns`/
 throw `SmartWireError` (the connection remains usable).
 """
 function query(c::Connection, sql::String)::Result
-    # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
-    raw_write(c, vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF],
-                      Vector{UInt8}(sql), [0x00]))
+    lock(c.cancel_lock) do
+        c.seq += 1
+        c.running = c.seq
+        c.query_task = current_task()
+    end
+    try
+        return run_query(c, sql)
+    finally
+        end_statement(c)
+    end
+end
+
+# ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(sql), [0x00])
+
+function run_query(c::Connection, sql::String)::Result
+    c.tx_tag = nothing
+    try
+        raw_write(c, query_msg(sql))
+    catch
+        # A partial send leaves part of the SQL on the wire. No statement runs
+        # yet, so the close is safe.
+        close_now(c)
+        rethrow()
+    end
 
     columns = Tuple{String,Int32}[]
     rows = Vector{Union{String,Missing}}[]
@@ -736,6 +963,9 @@ function query(c::Connection, sql::String)::Result
 
     try
         while true
+            c.at_boundary = true
+            prefetch_message!(c)
+            c.at_boundary = false
             r = Char(read_byte(c))
             read_n(c, 4)    # 4-byte marker follows every control byte
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
@@ -784,6 +1014,7 @@ function query(c::Connection, sql::String)::Result
                 push!(rows, dbos_decode(dbos, body, length(columns)))
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
                 tag = split(String(read_body(c)), '\0')[1]
+                note_tx_tag!(c, tag)
                 parts = split(strip(tag))
                 if length(parts) >= 3 && parts[1] == "INSERT"
                     count = something(tryparse(Int, parts[3]), count)
@@ -816,8 +1047,167 @@ function query(c::Connection, sql::String)::Result
                 throw(SmartWireError("unexpected message type $(repr(r))"))
             end
         end
+    catch e
+        # #188: an interrupt (Ctrl-C, or an InterruptException scheduled by a
+        # timer) while the driver waits for the next message: cancel and
+        # drain, then raise the interrupt. Anywhere else the read position is
+        # unknown, so the only safe end is a close.
+        if e isa InterruptException && !c.closed
+            if c.close_requested
+                close_now(c)     # close() from another task gave up waiting
+            elseif c.at_boundary
+                c.at_boundary = false
+                recover!(c, sql)
+            else
+                @warn "smartwire: interrupted in the middle of a server message; closing the connection"
+                close_now(c)
+            end
+        end
+        throw(e)
     finally
+        c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
+    end
+end
+
+# ---- cancel and drain (#188) ----------------------------------------------------
+
+const CANCEL_REQUEST_CODE = 80877102
+const CANCEL_SECONDS = 5.0
+"Drain deadline after a cancel, in seconds (a test hook; default 10)."
+const DRAIN_SECONDS = Ref(10.0)
+
+"""
+    SmartWire.cancel(c) -> Bool
+
+Ask the server to stop the statement that runs on `c` in another task (for
+example from a `Timer`). It sends the NPS CancelRequest on a new connection
+to the connected peer address and waits (at most 5 s) until the server closes
+that connection. It returns `false` and sends nothing when no statement runs.
+The running `query` then fails with the server error ("Query was cancelled."),
+and the connection stays usable.
+"""
+function cancel(c::Connection)::Bool
+    go = lock(c.cancel_lock) do
+        if c.running == 0 || c.closed || c.peer === nothing || !c.has_key
+            false
+        else
+            c.inflight += 1
+            true
+        end
+    end
+    go || return false
+    try
+        return send_cancel(c)
+    finally
+        lock(c.cancel_lock) do
+            c.inflight -= 1
+        end
+    end
+end
+
+# The 16-byte CancelRequest in plaintext on a new socket. ONE 5 s deadline
+# covers the dial and the read to EOF: the server closes the socket after it
+# applied the cancel, so a late cancel cannot hit the next statement.
+function send_cancel(c::Connection)::Bool
+    peer = c.peer
+    s = TCPSocket()
+    expired = Ref(false)
+    timer = Timer(_ -> (expired[] = true; Base.close(s)), CANCEL_SECONDS)
+    sent = false
+    try
+        Sockets.connect(s, peer[1], peer[2])
+        write(s, vcat(pack_i32(16), pack_i32(CANCEL_REQUEST_CODE),
+                      pack_i32(c.backend_pid), pack_i32(c.backend_key)))
+        flush(s)
+        sent = true
+        read(s)          # to EOF
+        expired[] && @warn "smartwire: the cancel connection did not close within $(CANCEL_SECONDS) s"
+    catch e
+        @warn "smartwire: the CancelRequest failed" exception = e
+    finally
+        Base.close(timer)
+        Base.close(s)
+    end
+    sent
+end
+
+function end_statement(c::Connection)
+    lock(c.cancel_lock) do
+        c.running = 0
+        c.query_task = nothing
+    end
+    # A cancel sent from another task must finish its EOF read before the
+    # next statement starts, or it can stop that statement.
+    t = time() + CANCEL_SECONDS
+    while c.inflight > 0 && time() < t
+        sleep(0.005)
+    end
+end
+
+function note_tx_tag!(c::Connection, tag)
+    w = split(strip(String(tag)))
+    !isempty(w) && w[1] in ("BEGIN", "COMMIT", "ROLLBACK") && (c.tx_tag = String(w[1]))
+end
+
+# A transaction is open after the drain when the cancel hit BEGIN after it
+# completed, or a COMMIT that did not complete.
+rollback_needed(c::Connection, sql::String) =
+    c.tx_tag == "BEGIN" ||
+    (startswith(uppercase(lstrip(sql)), "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
+
+function recover!(c::Connection, sql::String)
+    c.draining = true
+    c.noted_interrupt = false
+    try
+        # A second Ctrl-C waits until the drain is over: Julia raises it then.
+        disable_sigint() do
+            cancel(c)
+            why = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
+            if why === nothing && rollback_needed(c, sql)
+                why = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
+            end
+            if why !== nothing
+                close_now(c)     # close first, at the deadline; then log
+                @warn "smartwire: the cancelled statement $why; the connection is closed"
+            end
+        end
+        c.noted_interrupt &&
+            @warn "smartwire: a second interrupt arrived during the drain; it was held until the drain ended"
+    finally
+        c.draining = false
+    end
+end
+
+# Reads to 'Z' within ONE absolute deadline. At half the deadline it sends the
+# CancelRequest once more (a first cancel can be lost); only the full deadline
+# closes. Returns nothing at 'Z', or the reason on the deadline or on a
+# protocol error.
+function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Bool=false)
+    c.deadline = time() + secs
+    expired = Ref(false)
+    # plaintext reads end when the socket closes; TLS waits obey c.deadline
+    timer = Timer(_ -> (expired[] = true; c.tls == C_NULL && Base.close(c.sock)), secs)
+    half = resend ? Timer(_ -> (@async cancel(c)), secs / 2) : nothing
+    try
+        rollback && raw_write(c, query_msg("ROLLBACK"))
+        while true
+            r = Char(read_byte(c))
+            occursin(r, STANDARD_TYPES) ||
+                throw(SmartWireError("unexpected message type $(repr(r)) while draining"))
+            read_n(c, 4)
+            # every standard message, 'I' too (length 1, NUL body), has a length
+            body = read_body(c)
+            r == 'C' && note_tx_tag!(c, split(String(body), '\0')[1])
+            r == 'Z' && return nothing
+        end
+    catch e
+        return expired[] || c.deadline <= time() ? "did not end within $(secs) s" :
+            "failed ($(sprint(showerror, e)))"
+    finally
+        Base.close(timer)
+        half === nothing || Base.close(half)
+        c.deadline = 0.0
     end
 end
 

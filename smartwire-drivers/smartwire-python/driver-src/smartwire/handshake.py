@@ -3,12 +3,14 @@
 # under the Apache License 2.0 (see LICENSE).
 
 import base64
+import logging
 import ssl
 from getpass import getuser
 from hashlib import md5
 from hashlib import sha256
 from os import environ, getpid, path
 from platform import system
+import socket
 from socket import gethostname
 from sys import argv
 from warnings import warn
@@ -106,9 +108,149 @@ def _announced_client_type(env=None):
 ANNOUNCED_CLIENT_TYPE = _announced_client_type()
 
 
-class Handshake():
+def parse_bool_option(name, value):
+    """A boolean connect option: a bool, or the strings true/false, 1/0,
+    yes/no, on/off (a URL query gives strings). Anything else raises."""
+    if value is None:
+        return False  # not set
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off", ""):
+            return False
+    raise core.ProgrammingError(
+        "%s must be true or false (got %r)" % (name, value))
 
-    def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False):
+
+CLEARTEXT_REFUSAL = (
+    "require_forward_secrecy needs a TLS session, but the server declined "
+    "TLS (or the security level allows cleartext); the connection was "
+    "closed before authentication.")
+
+
+# #202: the client cipher list. Forward-secret suites first, then the
+# static-RSA AES suites that NPS 7.2 needs. No 3DES, RC4, MD5 or
+# unauthenticated suites, and (as the stock CPython list) no SHA-1 MAC,
+# DSS or AES-CCM suites. ssl={'ciphers': '...'} replaces this list, for
+# example ciphers='PROFILE=SYSTEM' for the system crypto policy (RHEL,
+# FIPS) where OpenSSL supports it.
+TLS_CIPHERS = ("ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:ECDHE+AES:DHE+AES:"
+               "AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:"
+               "AES128-SHA256:!aNULL:!eNULL:!MD5:!3DES:!RC4:!SHA1:!aDSS:"
+               "!AESCCM")
+
+_NO_CIPHER = ("NO_SHARED_CIPHER", "NO_CIPHERS_AVAILABLE",
+              "NO_SUITABLE_SIGNATURE_ALGORITHM")
+# #179: a real protocol-version refusal. The server (alert) or the client
+# (ServerHello below the TLS 1.2 minimum) refused the version.
+_OLD_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
+                 "NO_PROTOCOLS_AVAILABLE", "VERSION_TOO_LOW")
+# #205 review: OpenSSL reports WRONG_VERSION_NUMBER when the first bytes
+# after 'S' are not a TLS record at all (a plaintext error frame, a proxy,
+# the wrong port). enable_tls_v12 does not fix that.
+_NOT_TLS = ("WRONG_VERSION_NUMBER", "PACKET_LENGTH_TOO_LONG",
+            "HTTP_REQUEST", "RECORD_LAYER_FAILURE", "UNKNOWN_PROTOCOL",
+            "RECORD_LENGTH_MISMATCH", "WRONG_SSL_VERSION")
+# The same signals as text, for an OpenSSL error without a reason code.
+_NOT_TLS_TEXT = ("wrong version number", "record layer failure",
+                 "packet length too long", "unknown protocol",
+                 "http request", "wrong ssl version")
+
+
+# #179 (owner decision): every driver refuses TLS 1.0 and TLS 1.1. Python
+# 3.9 sets no minimum of its own (only a system crypto policy does), so the
+# driver sets it. An NPS 7.x rack with only "ssl = true" offers TLS 1.0.
+TLS_MIN_VERSION = ssl.TLSVersion.TLSv1_2
+TLS_VERSION_HINT = (
+    "no shared TLS protocol version with the server (the driver needs TLS "
+    "1.2 or later): set enable_tls_v12 = true in postgresql.conf (NPS 7.x) "
+    "and restart; the file is in $NZ_DATA_DIR")
+
+
+def tls_floor(ssl_context):
+    """#179: raise the context minimum to TLS 1.2; never lower it."""
+    current = ssl_context.minimum_version
+    if (current == ssl.TLSVersion.MINIMUM_SUPPORTED
+            or int(current) < int(TLS_MIN_VERSION)):
+        ssl_context.minimum_version = TLS_MIN_VERSION
+
+
+def tls_failure_cause(err, peer_bytes=b""):
+    """#202: the cause of a failed TLS handshake, in words. peer_bytes are
+    server bytes that OpenSSL did not read, for a non-TLS answer."""
+    reason = (getattr(err, "reason", None) or "").upper()
+    if (isinstance(err, ssl.SSLCertVerificationError)
+            or "CERTIFICATE_VERIFY_FAILED" in reason):
+        return "the server certificate failed verification"
+    if reason in _NO_CIPHER:
+        return "no shared cipher with the server"
+    if reason == "SSLV3_ALERT_HANDSHAKE_FAILURE":
+        # The server's alert does not say which parameter failed.
+        return ("no shared cipher or other handshake parameter with the "
+                "server")
+    if reason in _OLD_PROTOCOL:
+        return TLS_VERSION_HINT
+    # The OpenSSL of the Ubuntu CI runner gives no reason code for a
+    # non-TLS answer, only the text "[SSL] record layer failure".
+    text_l = str(err).lower()
+    if reason in _NOT_TLS or (not reason and any(
+            t in text_l for t in _NOT_TLS_TEXT)):
+        text = ("the server answered with non-TLS bytes (wrong port, a "
+                "proxy, or a plaintext error message)")
+        if peer_bytes:
+            # OpenSSL has read the start (at least the 5-byte record
+            # header); these are the bytes it did not read.
+            text += "; the unread server bytes: %r" % peer_bytes
+        return text
+    if reason == "VERSION_TOO_HIGH":
+        return "no shared TLS protocol version with the server"
+    return "TLS error " + (reason or type(err).__name__)
+
+
+def _dup_or_none(sock):
+    """A second descriptor for sock, or None (a test double has none)."""
+    try:
+        return sock.dup()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _unread_bytes(peek, limit=80):
+    """Server bytes that OpenSSL did not read, for an error message only.
+    A short wait: the server sent them before the handshake failed."""
+    if peek is None:
+        return b""
+    try:
+        peek.settimeout(0.2)
+        return peek.recv(limit, socket.MSG_PEEK)
+    except (OSError, ValueError) as e:
+        logging.getLogger(__name__).debug("no server bytes to show: %s", e)
+        return b""
+
+
+def forward_secret(protocol, cipher):
+    """#134: True when the TLS session has forward secrecy. TLS 1.3 always
+    has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
+    has it: OpenSSL names ECDHE-*, DHE-* and the old EDH-*. Another name
+    (for example AES256-SHA256, which NPS 7.2 negotiates) is static RSA
+    key transport."""
+    if protocol == "TLSv1.3":
+        return True
+    return (cipher or "").upper().startswith(("ECDHE-", "DHE-", "EDH-"))
+
+
+class Handshake():
+    # #134: off unless the caller asks (also for a Handshake made without
+    # __init__, as some tests do).
+    _require_forward_secrecy = False
+
+    def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False,
+                 require_forward_secrecy=False):
         #  The server's own reason for a refused connection, for the caller.
         self.server_error = ""
         self._hsVersion = None
@@ -121,6 +263,7 @@ class Handshake():
         # explicitly opted in (see conn_authenticate).
         self._krb_host = host
         self._krb_requested = kerberos
+        self._require_forward_secrecy = require_forward_secrecy
         self.ssl_params = ssl
         self.log = log
 
@@ -318,6 +461,41 @@ class Handshake():
                        self._protocol1, self._protocol2)
         return True
 
+    def close_hard(self):
+        """Close the TCP session now (#134 review). A makefile() object keeps
+        the descriptor open after socket.close(), so the session stayed open
+        until garbage collection. shutdown() ends it at once."""
+        try:
+            self._usock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        for obj in (self._sock, self._usock):
+            try:
+                obj.close()
+            except Exception:  # closing only; the caller raises the cause
+                pass
+
+    def _check_forward_secrecy(self):
+        """#134: run after the TLS handshake and before any login byte. A
+        session without forward secrecy can be decrypted later by anyone
+        who gets the server's RSA key. Warn once for this connection, or
+        refuse when require_forward_secrecy is set."""
+        protocol = self._usock.version()
+        cipher = (self._usock.cipher() or (None,))[0]
+        if forward_secret(protocol, cipher):
+            return
+        if self._require_forward_secrecy:
+            self.close_hard()
+            raise core.InterfaceError(
+                "TLS session has no forward secrecy (protocol %s, cipher %s);"
+                " require_forward_secrecy refuses it, so the connection was "
+                "closed before authentication." % (protocol, cipher))
+        self.log.warning(
+            "TLS session without forward secrecy (%s %s): a recorded session "
+            "can be decrypted later with the server's RSA key; set "
+            "require_forward_secrecy to refuse such sessions",
+            protocol, cipher)
+
     def conn_secure_session(self, securityLevel):
         information = HSV2_SSL_NEGOTIATE
         currSecLevel = securityLevel
@@ -344,6 +522,10 @@ class Handshake():
             self._sock.flush()
 
             if information == HSV2_SSL_CONNECT:
+                # #205 review: a second descriptor for the TCP session, so
+                # that a failed handshake can show the server's non-TLS
+                # bytes. wrap_socket closes its own descriptor on failure.
+                peek = _dup_or_none(self._usock)
                 try:
                     # #74: in full mode bind the verified chain to the host
                     # the caller dialled; before, no name was ever checked.
@@ -356,10 +538,21 @@ class Handshake():
                         self._usock.makefile(mode="rwb"))
                     secured = True
                     self.log.info("Secured Connect Success")
-                except ssl.SSLError:
-                    self.log.warning("Problem establishing "
-                                     "secured session")
-                    return False
+                except ssl.SSLError as tls_err:
+                    # #202: name the cause. Before, this read only "Error in
+                    # handshake". The handshake has started, so there is no
+                    # fallback to cleartext at any securityLevel.
+                    peer_bytes = _unread_bytes(peek)
+                    self.close_hard()
+                    raise core.InterfaceError(
+                        "TLS handshake failed: %s (%s); the connection was "
+                        "closed before authentication"
+                        % (tls_failure_cause(tls_err, peer_bytes), tls_err)
+                    ) from tls_err
+                finally:
+                    if peek is not None:
+                        peek.close()
+                self._check_forward_secrecy()
 
             if information != 0:
                 beresp = self._sock.read(1)
@@ -381,6 +574,12 @@ class Handshake():
                         verify_mode = self._ssl_verify_mode()
                         ssl_context = ssl.create_default_context(
                             cafile=ca_certs)
+                        # #202: stock CPython 3.10+ sets a default cipher
+                        # list with no static-RSA key exchange, and NPS 7.2
+                        # offers only static RSA (AES256-SHA256): no TLS to
+                        # 7.2 at all. The list is set below, outside this
+                        # try, so a bad list can never fall back to
+                        # cleartext.
                         # check_hostname must be set before verify_mode.
                         ssl_context.check_hostname = (verify_mode == 'full')
                         if verify_mode == 'none':
@@ -408,6 +607,14 @@ class Handshake():
                                 "TLS setup failed (%s) and the connection is "
                                 "configured for verification/securityLevel 3; "
                                 "refusing to continue in cleartext" % ssl_err)
+                        if self._require_forward_secrecy:
+                            # #134: no cleartext fallback with the option.
+                            self.close_hard()
+                            raise core.InterfaceError(
+                                "TLS setup failed (%s); require_forward_"
+                                "secrecy refuses a cleartext fallback, so the "
+                                "connection was closed before authentication."
+                                % ssl_err)
                         if currSecLevel == 2:
                             self.log.debug("Problem establishing "
                                            "secured session")
@@ -418,6 +625,25 @@ class Handshake():
                         self.log.warning("Problem establishing "
                                          "secured session")
                         return False
+
+                    # #202: the driver's own cipher list, so that it does
+                    # not depend on how Python was built. Forward-secret
+                    # suites first; the static-RSA AES suites are for NPS
+                    # 7.2 (#134 warns about them, require_forward_secrecy
+                    # refuses them). TLS 1.3 suites and the security level are
+                    # not changed; #179 sets the protocol floor below.
+                    ciphers = self.ssl_params.get('ciphers') or TLS_CIPHERS
+                    try:
+                        ssl_context.set_ciphers(ciphers)
+                    except ssl.SSLError as cipher_err:
+                        self.close_hard()
+                        raise core.InterfaceError(
+                            "the TLS cipher list is invalid (ssl ciphers=%r: "
+                            "%s); the connection was closed before "
+                            "authentication" % (ciphers, cipher_err))
+                    # #179: the protocol floor, after the cipher list, so a
+                    # ciphers override can never lower it.
+                    tls_floor(ssl_context)
 
                 if beresp == b'N':
                     # The answer byte arrives in CLEARTEXT, before any TLS
@@ -445,6 +671,11 @@ class Handshake():
                             "('N') but ca_certs/ssl_verify requests a "
                             "verified TLS session; refusing to continue in "
                             "cleartext")
+                    # #134 amendment: the option demands TLS. Cleartext is
+                    # worse than a TLS session without forward secrecy.
+                    if self._require_forward_secrecy and not secured:
+                        self.close_hard()
+                        raise core.InterfaceError(CLEARTEXT_REFUSAL)
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")
                     information = 0

@@ -356,9 +356,14 @@ def test_level_3_accepts_the_answer_after_tls():
     # 7.2 and 11.2 answer this way). Before the fix this raised.
     import ssl
     tls_file = _AnswerFile(b"N")
-    tls_sock = types.SimpleNamespace(makefile=lambda mode: tls_file)
+    # #134: the driver reads the protocol and cipher after the handshake.
+    tls_sock = types.SimpleNamespace(
+        makefile=lambda mode: tls_file, version=lambda: "TLSv1.3",
+        cipher=lambda: ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256))
     ctx = types.SimpleNamespace(check_hostname=True, verify_mode=None,
-                                wrap_socket=lambda sock: tls_sock)
+                                wrap_socket=lambda sock: tls_sock,
+                                set_ciphers=lambda ciphers: None,  # #202
+                                minimum_version=ssl.TLSVersion.TLSv1)
     hs = _secure_handshake(b"S")
     real = ssl.create_default_context
     ssl.create_default_context = lambda cafile=None: ctx
@@ -368,6 +373,7 @@ def test_level_3_accepts_the_answer_after_tls():
         ssl.create_default_context = real
     assert hs._usock is tls_sock
     assert hs._sock._raw is tls_file
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2  # #179 floor
     print("ok   level 3 accepts 'N' after the TLS upgrade")
 
 

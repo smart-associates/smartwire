@@ -33,6 +33,12 @@ typedef struct {
     const char *cert_pem;    /* if set, the server certificate is written here */
 } fake_cfg;
 
+/* (#179 review) If set: after 'S' the fake server sends these cleartext bytes
+ * instead of a TLS handshake (a server that accepts TLS and then answers with
+ * non-TLS bytes). A global, not a fake_cfg field, so the positional fake_cfg
+ * initialisers of the tests stay complete. */
+static const char *fake_raw_after_s;
+
 typedef struct {
     pid_t pid;
     int port;
@@ -132,6 +138,15 @@ static void fk_child(int lfd)
         }
         if (op == 12) break;                          /* SSL_CONNECT: no reply */
         if (write(fd, "N", 1) != 1) _exit(3);
+    }
+    if (fk_cfg.tls && fake_raw_after_s) {
+        if (write(fd, fake_raw_after_s, strlen(fake_raw_after_s)) < 0) _exit(3);
+        /* count what the client sends after the bytes, until it closes */
+        unsigned char b[256];
+        ssize_t r;
+        while ((r = read(fd, b, sizeof b)) > 0) fk_bytes += r;
+        fk_eof = r == 0;
+        fk_report_and_exit(0);
     }
     if (fk_cfg.tls) {
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());

@@ -6,7 +6,8 @@ It serves ONE connection. It answers the NPS pre-TLS handshake (CLIENT_BEGIN
 that offers TLS 1.2 only, with only the OpenSSL cipher given in --cipher (for
 example AES256-SHA256 for RSA key exchange, or ECDHE-RSA-AES256-GCM-SHA384).
 --tls 1.0 or --tls 1.1 offers only that version instead, at OpenSSL security
-level 0 (#179: a rack without enable_tls_v12).
+level 0 (#179: a rack without enable_tls_v12). --tls plain answers the
+ClientHello with plaintext 'E' bytes, as a proxy or the wrong port does.
 After the handshake it counts the application bytes the client sends (until
 the first 4 bytes, EOF or 5 s).
 
@@ -52,10 +53,10 @@ def read_frame(sock):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cipher", required=True)
-    ap.add_argument("--tls", default="1.2", choices=["1.0", "1.1", "1.2"])
+    ap.add_argument("--tls", default="1.2", choices=["1.0", "1.1", "1.2", "plain"])
     args = ap.parse_args()
     version = {"1.0": ssl.TLSVersion.TLSv1, "1.1": ssl.TLSVersion.TLSv1_1,
-               "1.2": ssl.TLSVersion.TLSv1_2}[args.tls]
+               "1.2": ssl.TLSVersion.TLSv1_2, "plain": ssl.TLSVersion.TLSv1_2}[args.tls]
     seclevel = "1" if args.tls == "1.2" else "0"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +92,11 @@ def main():
                 return 0
             conn.sendall(b"S")
             read_frame(conn)  # SSL_CONNECT
+            if args.tls == "plain":
+                conn.sendall(b"EFATAL:  not a TLS server\0" * 4)
+                print("RESULT ERROR plain answer sent", flush=True)
+                conn.close()
+                return 0
             tls = ctx.wrap_socket(conn, server_side=True)
         except (OSError, EOFError, ValueError, ssl.SSLError) as e:
             print(f"RESULT ERROR {type(e).__name__}: {e}", flush=True)

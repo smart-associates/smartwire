@@ -67,6 +67,21 @@ int main(void)
           "TLS 1.1-only server refused, nothing sent (connected=%d bytes=%ld err=[%.160s])",
           r.connected, r.rep.bytes, r.err);
 
+    /* 1b. (#179 review) a server that answers 'S' and then sends non-TLS
+     * bytes (here an NPS error frame in cleartext; also a proxy or the wrong
+     * port) is not an old TLS version: OpenSSL reports "wrong version number"
+     * or "record layer failure". The error must say so, and must NOT send the
+     * caller to enable_tls_v12. The text must fit the 256-byte err. (The
+     * server does count bytes here: the client's TLS ClientHello.) */
+    fake_raw_after_s = "EFATAL:  no pg_hba.conf entry for host\n";
+    r = run((fake_cfg){ 1, TLS1_2_VERSION, TLS1_2_VERSION, NULL, 2048, NULL, NULL }, NULL);
+    fake_raw_after_s = NULL;
+    CHECK(!r.connected && strstr(r.err, "TLS handshake failed") &&
+          strstr(r.err, "non-TLS bytes after accepting TLS; check the host and port") &&
+          !strstr(r.err, "enable_tls_v12"),
+          "non-TLS bytes after 'S': named as such, no enable_tls_v12 text "
+          "(connected=%d err=[%.200s])", r.connected, r.err);
+
     /* 2. security level 1: a verified certificate with an RSA key below 1024
      * bits is refused, even when it is pinned. (With ssl_verify "none" the
      * certificate is not checked at all, at any level.) */
