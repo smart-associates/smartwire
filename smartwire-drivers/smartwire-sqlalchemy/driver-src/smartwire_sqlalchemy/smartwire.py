@@ -215,6 +215,19 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         except OSError as e:
             self._wrap_lost_socket(e, dbapi_connection)
             raise
+        except Exception as e:
+            # #186: when the link breaks during COMMIT, the driver raises
+            # TransactionRolledBackError and closes the connection. That is
+            # true (the server ends the session and rolls back), but it is
+            # not a disconnect, so the pool kept the dead connection. Raise
+            # ConnectionClosedError when the driver closed the connection.
+            closed = getattr(getattr(self._dbapi_module(), "core", None),
+                             "ConnectionClosedError", None)
+            if (closed is not None and not isinstance(e, closed)
+                    and getattr(dbapi_connection, "_sock", True) is None):
+                raise closed("connection lost during COMMIT; the server "
+                             "rolls back the transaction: %s" % (e,)) from e
+            raise
 
     def do_rollback(self, dbapi_connection):
         try:
