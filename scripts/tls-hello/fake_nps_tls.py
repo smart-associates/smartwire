@@ -29,10 +29,17 @@ The script prints ``LISTENING <port>`` when it accepts connections.
 """
 import argparse
 import json
+import os
 import socket
 import struct
 import sys
 import threading
+
+# Limits, so a bad or hostile client cannot exhaust memory, threads or disk.
+MAX_FRAME = 64 * 1024            # one NPS handshake frame
+MAX_HELLO = 64 * 1024            # one ClientHello, over all its records
+DEFAULT_MAX_THREADS = 16         # connections handled at the same time
+DEFAULT_MAX_OUT_BYTES = 10 * 1024 * 1024   # size cap of the --out file
 
 CLIENT_BEGIN = 1
 DB = 2
@@ -371,6 +378,8 @@ def read_client_hello(sock):
                              % header[0])
         length = struct.unpack(">H", header[3:5])[0]
         handshake += _recv_exact(sock, length)
+        if len(handshake) > MAX_HELLO:
+            raise ValueError("ClientHello larger than %d bytes" % MAX_HELLO)
         if len(handshake) >= 4:
             need = 4 + int.from_bytes(handshake[1:4], "big")
             if len(handshake) >= need:
@@ -385,6 +394,8 @@ def serve_one(conn, label):
     try:
         while True:
             length = struct.unpack(">i", _recv_exact(conn, 4))[0]
+            if not 6 <= length <= MAX_FRAME:
+                raise ValueError("NPS frame length %d out of range" % length)
             payload = _recv_exact(conn, length - 4)
             opcode = struct.unpack(">h", payload[:2])[0]
             ops.append(OPCODE_NAMES.get(opcode, str(opcode)))
@@ -411,6 +422,23 @@ def serve_one(conn, label):
     return result
 
 
+def append_capped(path, line, max_bytes):
+    """Append ``line`` to ``path`` unless the file would pass ``max_bytes``.
+
+    Returns True when the line was written, False when the cap refused it.
+    """
+    data = (line + "\n").encode()
+    try:
+        size = os.path.getsize(path)
+    except FileNotFoundError:
+        size = 0
+    if size + len(data) > max_bytes:
+        return False
+    with open(path, "ab") as fh:
+        fh.write(data)
+    return True
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", default="127.0.0.1")
@@ -419,6 +447,12 @@ def main(argv=None):
     ap.add_argument("--label", default="", help="label for the JSON lines")
     ap.add_argument("--once", action="store_true",
                     help="stop after the first connection")
+    ap.add_argument("--max-threads", type=int, default=DEFAULT_MAX_THREADS,
+                    help="connections handled at the same time; more are "
+                         "refused (default %(default)s)")
+    ap.add_argument("--max-out-bytes", type=int,
+                    default=DEFAULT_MAX_OUT_BYTES,
+                    help="size cap of the --out file (default %(default)s)")
     args = ap.parse_args(argv)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -427,18 +461,29 @@ def main(argv=None):
     srv.listen(8)
     print("LISTENING %d" % srv.getsockname()[1], flush=True)
     lock = threading.Lock()
+    slots = threading.BoundedSemaphore(args.max_threads)
 
     def handle(conn):
-        result = serve_one(conn, args.label)
+        try:
+            result = serve_one(conn, args.label)
+        finally:
+            slots.release()
         line = json.dumps(result, sort_keys=True)
         with lock:
             print(line, flush=True)
-            if args.out:
-                with open(args.out, "a") as fh:
-                    fh.write(line + "\n")
+            if args.out and not append_capped(args.out, line,
+                                              args.max_out_bytes):
+                print("WARNING: %s reached --max-out-bytes %d; result not "
+                      "written" % (args.out, args.max_out_bytes),
+                      file=sys.stderr, flush=True)
 
     while True:
         conn, _ = srv.accept()
+        if not slots.acquire(blocking=False):
+            print("WARNING: %d connections already open; connection refused"
+                  % args.max_threads, file=sys.stderr, flush=True)
+            conn.close()
+            continue
         if args.once:
             handle(conn)
             return 0

@@ -99,3 +99,32 @@ def test_static_rsa_suites_are_reported_as_not_forward_secret():
 def test_parser_rejects_a_record_that_is_not_a_client_hello():
     with pytest.raises(ValueError):
         fake.parse_client_hello(b"\x02\x00\x00\x00")
+
+
+def test_out_file_cap_refuses_a_line_that_would_pass_the_cap(tmp_path):
+    out = str(tmp_path / "hello.jsonl")
+    assert fake.append_capped(out, "x" * 10, 30) is True     # 11 bytes
+    assert fake.append_capped(out, "y" * 10, 30) is True     # 22 bytes
+    assert fake.append_capped(out, "z" * 10, 30) is False    # would be 33
+    with open(out) as fh:
+        assert fh.read() == "x" * 10 + "\n" + "y" * 10 + "\n"
+
+
+def test_oversized_nps_frame_is_an_error_not_a_huge_read():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    out = {}
+
+    def accept():
+        conn, _ = srv.accept()
+        out["result"] = fake.serve_one(conn, "test")
+
+    thread = threading.Thread(target=accept)
+    thread.start()
+    cli = socket.create_connection(srv.getsockname(), timeout=10)
+    cli.sendall(struct.pack(">i", fake.MAX_FRAME + 1))
+    thread.join(10)
+    cli.close()
+    srv.close()
+    assert "out of range" in out["result"]["error"]
