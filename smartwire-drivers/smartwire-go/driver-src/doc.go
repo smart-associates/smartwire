@@ -99,6 +99,10 @@ The following special connection parameters are supported:
   - logLevel - Log Level[Info/Debug/Fatal/Off]
   - logPath - Path to write log files
   - additionalLogPath - Additional log file can be mentioned here or stdout
+  - require_forward_secrecy - true refuses a TLS 1.2 session with the RSA
+    key exchange (no forward secrecy) before any authentication data is
+    sent. The default (false) connects and logs one WARNING line at the
+    error level. It has no effect when TLS is off.
 
 Valid values for sslmode are:
 

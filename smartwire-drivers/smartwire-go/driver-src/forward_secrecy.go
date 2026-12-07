@@ -1,0 +1,67 @@
+package smartwire
+
+import (
+	"crypto/tls"
+	"strconv"
+	"strings"
+)
+
+// #134 phase 2: forward secrecy of the TLS session.
+//
+// TLS 1.3 is always forward secret. A TLS 1.2 session whose cipher suite uses
+// the RSA key exchange (IANA names TLS_RSA_*) is not: whoever records the
+// session and later gets the server's RSA key can decrypt it. NPS 7.2 offers
+// such suites. By default the driver connects and logs one WARNING per
+// connection. With the DSN key require_forward_secrecy=true it refuses the
+// session before any authentication message leaves the client. The key has
+// no effect when TLS is off.
+
+// requireForwardSecrecy reads the DSN key require_forward_secrecy. An empty
+// value means false; a value that is not a boolean is an error.
+func requireForwardSecrecy(o values) (bool, error) {
+	v := strings.TrimSpace(o["require_forward_secrecy"])
+	if v == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmterrorf("invalid value %q for require_forward_secrecy: use true or false", v)
+	}
+	return b, nil
+}
+
+// forwardSecret reports whether a TLS session is forward secret.
+func forwardSecret(st tls.ConnectionState) bool {
+	if st.Version >= tls.VersionTLS13 {
+		return true
+	}
+	return !strings.HasPrefix(tls.CipherSuiteName(st.CipherSuite), "TLS_RSA_")
+}
+
+// checkForwardSecrecy completes the TLS handshake on cn.c, then warns about
+// or refuses a session without forward secrecy. It does nothing when cn.c is
+// not a TLS connection.
+func (cn *conn) checkForwardSecrecy() error {
+	tc, ok := cn.c.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+	if err := tc.Handshake(); err != nil {
+		return fmterrorf("TLS handshake failed: %v", err)
+	}
+	st := tc.ConnectionState()
+	if forwardSecret(st) {
+		return nil
+	}
+	proto, cipher := tls.VersionName(st.Version), tls.CipherSuiteName(st.CipherSuite)
+	if req, _ := requireForwardSecrecy(cn.opts); req {
+		return fmterrorf("TLS session without forward secrecy (%s %s) refused: "+
+			"require_forward_secrecy=true; no authentication data was sent", proto, cipher)
+	}
+	// The logger has no warning level; error level is the closest level that
+	// the default configuration writes.
+	elog.Fatalf(chopPath(funName()), "WARNING: TLS session without forward secrecy (%s %s): "+
+		"a recorded session can be decrypted later with the server's RSA key; "+
+		"set require_forward_secrecy to refuse such sessions", proto, cipher)
+	return nil
+}

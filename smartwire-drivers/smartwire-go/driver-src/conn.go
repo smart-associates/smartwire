@@ -3599,6 +3599,9 @@ All other cases of client and server combination will be taken care of.
 No fall back options for preferred cases.
 */
 func (cn *conn) Conn_secure_session() (bool, error) {
+	if _, err := requireForwardSecrecy(cn.opts); err != nil {
+		return false, err
+	}
 
 	var upgrade func(conn net.Conn) (net.Conn, error)
 	var err error
@@ -3663,6 +3666,13 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 						"encrypt without verifying", uerr)
 			}
 			cn.c = upgraded
+			// #134: read the negotiated protocol and cipher before any
+			// authentication message, and refuse or warn on a session with
+			// no forward secrecy.
+			if err := cn.checkForwardSecrecy(); err != nil {
+				_ = cn.c.Close()
+				return false, err
+			}
 			elog.Debugf(chopPath(funName()), "Secured Connect Success")
 			information = 0 //if upgrade success come out of the loop
 		}
