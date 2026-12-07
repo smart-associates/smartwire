@@ -154,7 +154,12 @@ _OLD_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
 # after 'S' are not a TLS record at all (a plaintext error frame, a proxy,
 # the wrong port). enable_tls_v12 does not fix that.
 _NOT_TLS = ("WRONG_VERSION_NUMBER", "PACKET_LENGTH_TOO_LONG",
-            "HTTP_REQUEST", "RECORD_LAYER_FAILURE")
+            "HTTP_REQUEST", "RECORD_LAYER_FAILURE", "UNKNOWN_PROTOCOL",
+            "RECORD_LENGTH_MISMATCH", "WRONG_SSL_VERSION")
+# The same signals as text, for an OpenSSL error without a reason code.
+_NOT_TLS_TEXT = ("wrong version number", "record layer failure",
+                 "packet length too long", "unknown protocol",
+                 "http request", "wrong ssl version")
 
 
 # #179 (owner decision): every driver refuses TLS 1.0 and TLS 1.1. Python
@@ -190,13 +195,17 @@ def tls_failure_cause(err, peer_bytes=b""):
                 "server")
     if reason in _OLD_PROTOCOL:
         return TLS_VERSION_HINT
-    if reason in _NOT_TLS:
+    # The OpenSSL of the Ubuntu CI runner gives no reason code for a
+    # non-TLS answer, only the text "[SSL] record layer failure".
+    text_l = str(err).lower()
+    if reason in _NOT_TLS or (not reason and any(
+            t in text_l for t in _NOT_TLS_TEXT)):
         text = ("the server answered with non-TLS bytes (wrong port, a "
                 "proxy, or a plaintext error message)")
         if peer_bytes:
-            # OpenSSL has read the first record header (5 bytes).
-            text += ("; the server bytes after the first 5: %r"
-                     % peer_bytes)
+            # OpenSSL has read the start (at least the 5-byte record
+            # header); these are the bytes it did not read.
+            text += "; the unread server bytes: %r" % peer_bytes
         return text
     if reason == "VERSION_TOO_HIGH":
         return "no shared TLS protocol version with the server"

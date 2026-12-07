@@ -81,7 +81,7 @@ handshake that fails now names the cause (no shared cipher, no shared
 protocol version, certificate verification, or a non-TLS answer from the
 server) and never falls back to cleartext. A non-TLS answer (the wrong
 port, a proxy, or a plaintext error message) shows the server bytes that
-follow the first 5.
+OpenSSL did not read, when there are some.
 
 The driver's list replaces the cipher list of the system crypto policy
 (for example on RHEL, or in FIPS mode). To use another list, pass

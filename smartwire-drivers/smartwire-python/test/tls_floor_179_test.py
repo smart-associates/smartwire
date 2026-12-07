@@ -157,13 +157,31 @@ def check_non_tls():
               and "non-TLS bytes" in text,
               "non-TLS server, level %d: no enable_tls_v12 advice: %r"
               % (level, err))
-        check("pg_hba.conf" in text, "non-TLS server, level %d: the error "
-              "shows the server's bytes: %r" % (level, err))
+        # How many bytes OpenSSL reads before it fails depends on its
+        # version, so the unread bytes are shown when there are some.
+        if "unread server bytes" in text:
+            check("pg_hba.conf" in text, "non-TLS server, level %d: the "
+                  "shown bytes are the server's: %r" % (level, err))
         check(b"DUMMYUSER" not in srv.after and srv.eof is True,
               "non-TLS server, level %d: no login byte, closed: %r eof=%r"
               % (level, srv.after, srv.eof))
-    print("ok   non-TLS bytes after 'S': no enable_tls_v12 advice, the "
-          "bytes are shown: %s" % err)
+    print("ok   non-TLS bytes after 'S': no enable_tls_v12 advice, no "
+          "login byte, closed: %s" % err)
+
+    # The OpenSSL of the Ubuntu CI runner gives no reason code for the
+    # same answer, only the text (seen in CI run 47914831621).
+    from smartwire import handshake
+    bare = ssl.SSLError(1, "[SSL] record layer failure (_ssl.c:1018)")
+    cause = handshake.tls_failure_cause(bare, b"L:  no pg_hba.conf entry")
+    check("non-TLS bytes" in cause and "enable_tls_v12" not in cause
+          and "pg_hba.conf" in cause,
+          "no reason code, 'record layer failure': %r" % cause)
+    old = ssl.SSLError(1, "[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert")
+    old.reason = "TLSV1_ALERT_PROTOCOL_VERSION"
+    check("enable_tls_v12" in handshake.tls_failure_cause(old),
+          "a protocol-version alert keeps the enable_tls_v12 advice")
+    print("ok   'record layer failure' without a reason code is a non-TLS "
+          "answer")
 
 
 def main():
