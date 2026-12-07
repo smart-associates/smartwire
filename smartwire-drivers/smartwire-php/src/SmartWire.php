@@ -224,7 +224,7 @@ final class SmartWire
     private static function connectOpts(array $o, ?string $libPath, string $fallback): self
     {
         if (self::$ffi === null) {
-            self::$ffi = \FFI::cdef(self::CDEF, $libPath ?? self::libraryPath());
+            self::$ffi = self::load($libPath ?? self::libraryPath());
         }
         $ffi = self::$ffi;
         $opts = $ffi->new('smartwire_opts');     // zeroed: every unset field = old behaviour
@@ -324,6 +324,39 @@ final class SmartWire
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
         ], $libPath, 'kerberos connect failed');
+    }
+
+    /** Oldest libsmartwire that has every function in CDEF. */
+    public const MIN_LIBRARY_VERSION = '0.2.8';
+
+    /**
+     * Bind CDEF to the library. FFI::cdef resolves EVERY function at once,
+     * so an older libsmartwire (for example without
+     * smartwire_connect_opts_flags, #134) fails every connect with a bare
+     * "Failed resolving C function". Turn that into an error that names the
+     * library, the missing function and the minimum version.
+     */
+    private static function load(string $path): \FFI
+    {
+        try {
+            return \FFI::cdef(self::CDEF, $path);
+        } catch (\FFI\Exception $e) {
+            if (!preg_match("/Failed resolving C function '([^']+)'/", $e->getMessage(), $m)) {
+                throw $e;
+            }
+            $found = 'an unknown version';
+            try {
+                $v = \FFI::cdef('const char *smartwire_libversion(void);', $path)->smartwire_libversion();
+                $found = 'version ' . (self::cstr($v) ?? '?');
+            } catch (\FFI\Exception $e2) {
+                // older than smartwire_libversion itself: keep "an unknown version"
+            }
+            throw new SmartWireException(sprintf(
+                'libsmartwire at %s (%s) is too old: it has no %s(). smartwire-php needs '
+                . 'libsmartwire %s or later; install the matching libnz package, or set '
+                . 'SMARTWIRE_LIB or $libPath to a newer library.',
+                $path, $found, $m[1], self::MIN_LIBRARY_VERSION), null, [], $e);
+        }
     }
 
     /* Resolve smartwire from where the libnz PACKAGE installs it, per platform.

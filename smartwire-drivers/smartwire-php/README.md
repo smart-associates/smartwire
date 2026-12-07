@@ -80,8 +80,8 @@ secret.
 ```php
 $nz = SmartWire::connect($host, 'SWTEST', $user, $password, securityLevel: 3,
                          requireForwardSecrecy: true);
-// NPS 7.2: SmartWireException "TLS session without forward secrecy
-// (TLSv1.2 AES256-SHA256) refused because require_forward_secrecy is set ..."
+// NPS 7.2: SmartWireException "TLS session has no forward secrecy (protocol
+// TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..."
 print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forward_secret' => true]
 ```
 
@@ -94,7 +94,10 @@ print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forwar
   it has no effect, so use it with `securityLevel: 3` or `sslVerify`.
 - libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
   (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
-- These calls need libsmartwire with `smartwire_connect_opts_flags` (#134).
+- These calls need libsmartwire 0.2.8 or later (`SmartWire::MIN_LIBRARY_VERSION`),
+  which has `smartwire_connect_opts_flags` (#134). With an older library,
+  every connect throws a `SmartWireException` that names the library path,
+  its version and the missing function.
 
 ## Multi-statement results, notices and transactions (#175)
 

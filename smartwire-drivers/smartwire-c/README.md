@@ -24,7 +24,7 @@ cc -DSMARTWIRE_NO_TLS -O2 -fPIC -shared -o libsmartwire.so src/smartwire.c -Iinc
 ```c
 #include "smartwire.h"
 
-char err[256];
+char err[512];
 smartwire_conn *c = smartwire_connect("nps-host", 5480, "DEVELOPMENT", "admin",
                         "secret", 0, err, sizeof err);
 if (!c) { fprintf(stderr, "%s\n", err); return 1; }
@@ -82,8 +82,8 @@ o.host = "nps.example.com"; o.database = "DB"; o.user = "U"; o.password = pw;
 o.security_level = 3;                               /* TLS only */
 smartwire_conn *c = smartwire_connect_opts_flags(&o,
         SMARTWIRE_REQUIRE_FORWARD_SECRECY, err, sizeof err);
-/* NPS 7.2: c == NULL, err = "TLS session without forward secrecy
-   (TLSv1.2 AES256-SHA256) refused because require_forward_secrecy is set ..." */
+/* NPS 7.2: c == NULL, err = "TLS session has no forward secrecy (protocol
+   TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..." */
 if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
               smartwire_tls_cipher(c), smartwire_tls_forward_secret(c));
 ```

@@ -21,7 +21,7 @@ static int failures;
 
 static const char *PIN = "build/tls_floor_pin.pem";
 
-typedef struct { int connected; char err[512]; char protocol[32]; fake_report rep; } run_result;
+typedef struct { int connected; char err[256]; char protocol[32]; fake_report rep; } run_result;
 
 static run_result run(fake_cfg cfg, const char *verify)
 {
@@ -53,13 +53,17 @@ int main(void)
      * fake server works under a crypto policy that bans SHA-1 signatures */
     const char *ALL0 = "AES256-SHA:@SECLEVEL=0";
 
-    /* 1. TLS 1.0 and 1.1 servers are refused, and get no authentication */
+    /* 1. TLS 1.0 and 1.1 servers are refused, and get no authentication.
+     * The 256-byte err (the size in older examples) must still hold the
+     * server-side fix (enable_tls_v12). */
     r = run((fake_cfg){ 1, TLS1_VERSION, TLS1_VERSION, ALL0, 2048, NULL, NULL }, NULL);
-    CHECK(!r.connected && strstr(r.err, "TLS handshake failed") && r.rep.bytes == 0,
+    CHECK(!r.connected && strstr(r.err, "TLS handshake failed") &&
+          strstr(r.err, "enable_tls_v12") && r.rep.bytes == 0,
           "TLS 1.0-only server refused, nothing sent (connected=%d bytes=%ld err=[%.160s])",
           r.connected, r.rep.bytes, r.err);
     r = run((fake_cfg){ 1, TLS1_1_VERSION, TLS1_1_VERSION, ALL0, 2048, NULL, NULL }, NULL);
-    CHECK(!r.connected && strstr(r.err, "TLS handshake failed") && r.rep.bytes == 0,
+    CHECK(!r.connected && strstr(r.err, "TLS handshake failed") &&
+          strstr(r.err, "enable_tls_v12") && r.rep.bytes == 0,
           "TLS 1.1-only server refused, nothing sent (connected=%d bytes=%ld err=[%.160s])",
           r.connected, r.rep.bytes, r.err);
 

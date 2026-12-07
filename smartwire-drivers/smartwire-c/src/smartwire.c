@@ -3005,13 +3005,27 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 unsigned long ec = ERR_peek_last_error();
                 char ebuf[256] = "";
                 if (ec) ERR_error_string_n(ec, ebuf, sizeof ebuf);
-                FAIL("TLS handshake failed with %s%s%s. This library needs TLS "
-                     "1.2 or later and OpenSSL security level 1 (#179). If this "
-                     "reports an unsupported protocol, the appliance offers only "
-                     "TLS 1.0/1.1: set enable_tls_v12 = true in its "
-                     "postgresql.conf (see TLS-CERTIFICATES.md). If it reports a "
-                     "key or DH size, the appliance key is below 1024 bits.",
-                     host, ec ? ": " : "", ebuf);
+                /* (#179) The fix comes FIRST and the text stays short, so a
+                 * caller's 256-byte errbuf still holds it. A protocol-version
+                 * failure (by reason code, or by text for a reason this
+                 * OpenSSL names differently) means the server offers nothing
+                 * from TLS 1.2 up. */
+                int reason = ec ? ERR_GET_REASON(ec) : 0;
+                int proto_err = reason == SSL_R_UNSUPPORTED_PROTOCOL
+                    || reason == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION
+                    || reason == SSL_R_WRONG_SSL_VERSION
+                    || reason == SSL_R_WRONG_VERSION_NUMBER
+                    || reason == SSL_R_NO_PROTOCOLS_AVAILABLE
+                    || reason == SSL_R_VERSION_TOO_LOW
+                    || strstr(ebuf, "unsupported protocol")
+                    || strstr(ebuf, "protocol version");
+                if (proto_err)
+                    FAIL("TLS handshake failed: the server offers no TLS 1.2 "
+                         "(NPS 7.x: set enable_tls_v12 = true in postgresql.conf "
+                         "and restart; see TLS-CERTIFICATES.md). OpenSSL: %s",
+                         ebuf);
+                FAIL("TLS handshake failed with %s. OpenSSL: %s",
+                     host, ec ? ebuf : "(no detail)");
             }
         }
         /* (#40) Defence in depth behind the cipher list: with verification
@@ -3024,11 +3038,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * Kerberos token. A refusal closes the socket with nothing sent. */
         if (!tls_session_forward_secret(c->ssl)) {
             if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY)
-                FAIL("TLS session without forward secrecy (%s %s) refused "
-                     "because require_forward_secrecy is set: the server "
-                     "chose a static RSA key exchange, so a recorded session "
-                     "could be decrypted later with the server's RSA key. "
-                     "No authentication message was sent.",
+                FAIL("TLS session has no forward secrecy (protocol %s, cipher "
+                     "%s); require_forward_secrecy refuses it. No authentication "
+                     "message was sent.",
                      SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl));
             warn_no_forward_secrecy(c->ssl);
         }

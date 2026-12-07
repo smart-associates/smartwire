@@ -19,7 +19,7 @@
  * text format (CHAR/VARCHAR arrive as LATIN9 on the wire and are
  * transcoded); a NULL pointer represents SQL NULL.
  *
- *   char err[256];
+ *   char err[512];
  *   smartwire_conn *c = smartwire_connect("nps-host", 5480, "DEVELOPMENT", "admin",
  *                           "secret", 0, err, sizeof err);
  *   if (!c) { fprintf(stderr, "%s\n", err); return 1; }

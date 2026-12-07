@@ -213,8 +213,36 @@ try {
 
     /* 5. (#179) a TLS 1.0-only server is refused, and gets nothing */
     $r = run($pem, STREAM_CRYPTO_METHOD_TLSv1_0_SERVER, 'AES256-SHA:@SECLEVEL=0', 2, false);
-    check(!$r['connected'] && str_contains((string) $r['error'], 'TLS handshake failed') && $r['bytes'] <= 0,
+    check(!$r['connected'] && str_contains((string) $r['error'], 'TLS handshake failed')
+          && str_contains((string) $r['error'], 'enable_tls_v12') && $r['bytes'] <= 0,
           'TLS 1.0-only server refused (' . $r['error'] . ')');
+
+    /* 6. (#134 review) an older libsmartwire gives a clear error, not a bare
+     * FFI "Failed resolving C function". A stub library stands in for it: it
+     * has smartwire_libversion() and nothing else. The main process has not
+     * loaded the binding yet (every connect above ran in a child). */
+    $stubDir = sys_get_temp_dir() . '/swp134_stub_' . getmypid();
+    @mkdir($stubDir, 0700);
+    file_put_contents("$stubDir/stub.c", 'const char *smartwire_libversion(void) { return "0.2.7"; }' . "\n");
+    exec('cc -shared -fPIC -o ' . escapeshellarg("$stubDir/libold.so") . ' '
+         . escapeshellarg("$stubDir/stub.c") . ' 2>&1', $ccOut, $ccRc);
+    check($ccRc === 0, 'build the old-library stub (' . implode(' ', $ccOut) . ')');
+    if ($ccRc === 0) {
+        $msg = '';
+        try {
+            SmartWire::connect('127.0.0.1', 'DB', 'u', 'p', 1, 0, "$stubDir/libold.so");
+        } catch (SmartWireException $e) {
+            $msg = $e->getMessage();
+        } catch (Throwable $e) {
+            $msg = get_class($e) . ': ' . $e->getMessage();
+        }
+        check(str_contains($msg, 'is too old') && str_contains($msg, 'version 0.2.7')
+              && str_contains($msg, SmartWire::MIN_LIBRARY_VERSION . ' or later'),
+              "old library: clear SmartWireException ($msg)");
+    }
+    @unlink("$stubDir/libold.so");
+    @unlink("$stubDir/stub.c");
+    @rmdir($stubDir);
 } finally {
     @unlink($pem);
 }
