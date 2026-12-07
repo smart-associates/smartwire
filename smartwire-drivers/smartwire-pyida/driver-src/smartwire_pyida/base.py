@@ -29,6 +29,7 @@ An IdaDataBase instance represents a reference to a remote Netezza Warehouse dat
 maintaining attributes and methods for administration of the database.
 """
 import os
+import re
 #from os import path
 import sys
 import math
@@ -78,6 +79,16 @@ def _find_jdbc_jars(classpath, package_folder):
         for jar in _JDBC_DRIVER_JARS:
             add(os.path.join(folder, jar))
     return found
+
+
+def _is_missing_driver_class(exc):
+    """True when a JDBC connect failed because the driver class is not on the
+    class path: JayDeBeApi's "Class <name> is not found" or Java's
+    ClassNotFoundException. Not for a server message that says "not found",
+    such as Kerberos "Server not found in Kerberos database" (#139, live)."""
+    text = str(exc)
+    return 'ClassNotFoundException' in text or bool(
+        re.search(r'\bClass [\w.$]+ is not found', text))
 
 
 def _major_version(version):
@@ -531,8 +542,12 @@ class IdaDataBase(object):
                 if verbose: print("Looking for JDBC driver jars in CLASSPATH (%s) and in %s." % (classpath, here))
                 jars = _find_jdbc_jars(classpath, here)
                 if verbose: print("JDBC class path: %s" % (jars or "(none found)"))
+                # convertStrings=True: JPype 1.x returns java.lang.String
+                # otherwise, and numpy/pandas then fail on the values (found
+                # live, #139: the upload's table cache raised ValueError).
                 jpype.startJVM(jpype.getDefaultJVMPath(),
-                               '-Djava.class.path=%s' % os.pathsep.join(jars))
+                               '-Djava.class.path=%s' % os.pathsep.join(jars),
+                               convertStrings=True)
 
 
             if jdbc_url.startswith('jdbc:smartwire:'):
@@ -564,7 +579,7 @@ class IdaDataBase(object):
             except  Exception as e:
                 # Smart Associates (#139): upstream printed the "jar not
                 # found" help on every error, also on a refused login.
-                if 'not found' in str(e) or 'ClassNotFound' in str(e):
+                if _is_missing_driver_class(e):
                     print(driver_not_found)
                 raise IdaDataBaseError(e)
              

@@ -193,3 +193,39 @@ def test_missing_class_prints_jar_help(jdbc, capsys, monkeypatch):
     with pytest.raises(IdaDataBaseError):
         base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
     assert "nzjdbc3.jar" in capsys.readouterr().out
+
+
+def test_jvm_starts_with_string_conversion(jdbc, monkeypatch):
+    # JPype 1.x defaults to convertStrings=False, so every text value came
+    # back as java.lang.String and the upload failed in numpy (live, #139).
+    started = []
+    jdbc.jpype.isJVMStarted = lambda: False
+    jdbc.jpype.getDefaultJVMPath = lambda: "/jvm"
+    jdbc.jpype.startJVM = lambda *a, **k: started.append((a, k))
+    base.IdaDataBase(dsn="jdbc:smartwire://h:5480/SYSTEM", uid="u", pwd="p")
+    assert len(started) == 1
+    assert started[0][1].get("convertStrings") is True
+
+
+def test_kerberos_not_found_message_does_not_print_jar_help(jdbc, capsys, monkeypatch):
+    # Live (#139): the IBM jar's Kerberos error says "Server not found in
+    # Kerberos database"; that is not a missing jar.
+    import jaydebeapi
+
+    def krb(*a, **k):
+        raise RuntimeError("GSSException: Server not found in Kerberos database (7)")
+    monkeypatch.setattr(jaydebeapi, "connect", krb)
+    with pytest.raises(IdaDataBaseError):
+        base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
+    assert "HELP" not in capsys.readouterr().out
+
+
+def test_class_not_found_exception_prints_jar_help(jdbc, capsys, monkeypatch):
+    import jaydebeapi
+
+    def missing(*a, **k):
+        raise RuntimeError("java.lang.ClassNotFoundException: org.netezza.Driver")
+    monkeypatch.setattr(jaydebeapi, "connect", missing)
+    with pytest.raises(IdaDataBaseError):
+        base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
+    assert "nzjdbc3.jar" in capsys.readouterr().out
