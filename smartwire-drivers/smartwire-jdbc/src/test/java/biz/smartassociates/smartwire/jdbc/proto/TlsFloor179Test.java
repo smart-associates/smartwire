@@ -12,9 +12,7 @@ public class TlsFloor179Test {
     static int checks;
 
     public static void main(String[] args) throws Exception {
-        String d = java.security.Security.getProperty("jdk.tls.disabledAlgorithms");
-        java.security.Security.setProperty("jdk.tls.disabledAlgorithms",
-            d.replaceAll("\\bTLSv1\\.1\\s*,\\s*", "").replaceAll("\\bTLSv1\\s*,\\s*", ""));
+        ForwardSecrecy134Test.allowInThisJvm("TLSv1", "TLSv1.1");
         ForwardSecrecy134Test.serverCtx = ForwardSecrecy134Test.serverContext();
         String cbc = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA";
 

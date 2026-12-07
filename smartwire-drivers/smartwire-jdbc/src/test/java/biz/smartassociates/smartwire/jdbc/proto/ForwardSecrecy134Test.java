@@ -23,7 +23,29 @@ public class ForwardSecrecy134Test {
     static javax.net.ssl.SSLContext serverCtx;
     static final List<String> warnings = Collections.synchronizedList(new ArrayList<>());
 
+    /**
+     * Remove entries from jdk.tls.disabledAlgorithms in this test JVM, keep
+     * every other entry. Call it before any TLS class loads. Upstream JDKs
+     * (Temurin) disable TLS_RSA_*; RHEL OpenJDK replaces the list with the
+     * crypto policy, which does not. The fake servers that act as NPS 7.2
+     * need TLS_RSA, so the test sets the list itself on every JDK.
+     */
+    static void allowInThisJvm(String... allow) {
+        String d = java.security.Security.getProperty("jdk.tls.disabledAlgorithms");
+        if (d == null) return;
+        Set<String> drop = new HashSet<>(Arrays.asList(allow));
+        StringBuilder keep = new StringBuilder();
+        for (String e : d.split(",")) {
+            String t = e.trim();
+            if (t.isEmpty() || drop.contains(t)) continue;
+            if (keep.length() > 0) keep.append(", ");
+            keep.append(t);
+        }
+        java.security.Security.setProperty("jdk.tls.disabledAlgorithms", keep.toString());
+    }
+
     public static void main(String[] args) throws Exception {
+        allowInThisJvm("TLS_RSA_*");
         serverCtx = serverContext();
         java.util.logging.Logger log = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
         log.addHandler(new java.util.logging.Handler() {
