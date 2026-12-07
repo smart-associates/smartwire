@@ -479,9 +479,16 @@ module SmartWire
 
     # Upgrade the socket to TLS in place. Verification is controlled by
     # ssl_verify/ssl_root_cert (GH #3) and is OFF by default — see .connect.
-    # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present (modern
-    # OpenSSL defaults reject them outright); that governs PARAMETER STRENGTH,
-    # not whether the certificate is checked.
+    # #179: TLS 1.2 is the floor and the OpenSSL security level is 1, never 0.
+    # The static-RSA AES suites stay in the list: NPS 7.2 negotiates
+    # AES256-SHA256. A rack that offers only TLS 1.0 is refused with the fix.
+    # The security level governs PARAMETER STRENGTH, not whether the
+    # certificate is checked.
+    TLS_CIPHERS = 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:AES128-SHA256:' \
+                  'AES256-SHA:AES128-SHA@SECLEVEL=1'
+    TLS_FLOOR_FIX = 'set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart'
+    TLS_VERSION_FAILURE = /protocol version|unsupported protocol|wrong version number|version too low|no protocols available/i
+
     def upgrade_tls
       mode = (@ssl_verify || 'none').to_s.strip.downcase
       # Naming a certificate to trust and then not verifying against it is never
@@ -495,7 +502,8 @@ module SmartWire
       end
 
       ctx = OpenSSL::SSL::SSLContext.new
-      ctx.ciphers = 'DEFAULT@SECLEVEL=0'
+      ctx.min_version = OpenSSL::SSL::TLS1_2_VERSION
+      ctx.ciphers = TLS_CIPHERS
       if mode == 'none'
         ctx.verify_mode = OpenSSL::SSL::VERIFY_NONE
         warn_unverified_tls_once
@@ -530,6 +538,10 @@ module SmartWire
       begin
         ssl.connect
       rescue OpenSSL::SSL::SSLError => e
+        if e.message.match?(TLS_VERSION_FAILURE)
+          raise Error, "TLS handshake failed: the server offers no TLS 1.2 or later (#{e.message}). " \
+                       "This driver needs TLS 1.2: on the appliance, #{TLS_FLOOR_FIX}."
+        end
         raise e if mode == 'none'
 
         raise Error, "TLS certificate verification failed for #{@host} " \
