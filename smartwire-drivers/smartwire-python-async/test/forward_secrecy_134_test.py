@@ -68,6 +68,8 @@ class FakeNpsTls(threading.Thread):
         self.after_tls = b""
         self.tls_info = None
         self.error = None
+        self.level = None       # the security level the client asked for
+        self.eof = False        # the client closed its socket
 
     def frame(self, c):
         n = struct.unpack(">i", self._exact(c, 4))[0]
@@ -90,7 +92,24 @@ class FakeNpsTls(threading.Thread):
             c.sendall(b"N")
             self.frame(c)            # DB
             c.sendall(b"N")
-            self.frame(c)            # SSL_NEGOTIATE
+            self.level = struct.unpack(">hi", self.frame(c))[1]   # SSL_NEGOTIATE
+            if self.level < 2:
+                # Like NPS: a client that prefers or demands cleartext gets 'N'.
+                c.sendall(b"N")
+                c.settimeout(2)
+                try:
+                    while True:
+                        x = c.recv(4096)
+                        if not x:
+                            self.eof = True
+                            break
+                        self.after_tls += x
+                        if b"DUMMYUSER" in self.after_tls:
+                            break
+                except OSError:
+                    pass
+                c.close()
+                return
             c.sendall(b"S")
             self.frame(c)            # SSL_CONNECT
             t = self.ctx.wrap_socket(c, server_side=True)
@@ -100,12 +119,14 @@ class FakeNpsTls(threading.Thread):
                 while True:
                     x = t.recv(4096)
                     if not x:
+                        self.eof = True
                         break
                     self.after_tls += x
                     if b"DUMMYUSER" in self.after_tls:
                         break    # the client went on to the login
             except (socket.timeout, ssl.SSLError, OSError):
-                pass
+                # An unwrap error at the close also means the client closed.
+                self.eof = self.eof or b"DUMMYUSER" not in self.after_tls
             t.close()
         except Exception as e:   # reported by the test
             self.error = e
@@ -123,7 +144,7 @@ class Capture(logging.Handler):
         self.records.append(record.getMessage())
 
 
-async def attempt(ctx, **kw):
+async def attempt(ctx, level=3, **kw):
     srv = FakeNpsTls(ctx)
     srv.start()
     cap = Capture()
@@ -133,7 +154,7 @@ async def attempt(ctx, **kw):
     try:
         await asyncio.wait_for(smartwire_async.connect(
             host="127.0.0.1", port=srv.port, database="db", user="DUMMYUSER",
-            password="pw", security_level=3, **kw), 10)
+            password="pw", security_level=level, **kw), 10)
     except Exception as e:      # the fake server stops after TLS: a later error is expected
         err = e
     finally:
@@ -149,6 +170,7 @@ async def cleartext_attempt(level, **kw):
     records what the client sends."""
     seen = []
     conns = []
+    eof = []
 
     async def server(r, w):
         conns.append(1)
@@ -156,6 +178,7 @@ async def cleartext_attempt(level, **kw):
             for _ in range(5):          # BEGIN, DB, SSL_NEGOTIATE, then USER ...
                 data = await asyncio.wait_for(r.read(4096), 2)
                 if not data:
+                    eof.append(1)
                     break
                 seen.append(data)
                 w.write(b"N")
@@ -177,19 +200,20 @@ async def cleartext_attempt(level, **kw):
     await asyncio.sleep(0.1)
     srv.close()
     await srv.wait_closed()
-    return err, any(b"DUMMYUSER" in d for d in seen), len(conns)
+    return err, any(b"DUMMYUSER" in d for d in seen), len(conns), bool(eof)
 
 
 async def test_cleartext():
     # Amendment of 2026-12-07: the option demands TLS.
     for level in (0, 2):
-        err, sent_user, _ = await cleartext_attempt(level, require_forward_secrecy=True)
+        err, sent_user, _, eof = await cleartext_attempt(level, require_forward_secrecy=True)
+        check(eof, f"level {level}: the refusal closed the real socket (EOF at the server)")
         check(isinstance(err, SmartWireError) and "require_forward_secrecy needs a TLS session" in str(err),
               f"level {level}, server declines TLS: refused: {err!r}")
         check(not sent_user, f"level {level}: no login byte in cleartext")
-        err, sent_user, _ = await cleartext_attempt(level)
+        err, sent_user, _, _ = await cleartext_attempt(level)
         check(sent_user, f"level {level} without the option: unchanged, goes on to USER ({err!r})")
-    err, sent_user, nconn = await cleartext_attempt(1, require_forward_secrecy=True)
+    err, sent_user, nconn, _ = await cleartext_attempt(1, require_forward_secrecy=True)
     check(isinstance(err, SmartWireError) and "require_forward_secrecy needs a TLS session" in str(err),
           f"level 1 (never TLS): refused: {err!r}")
     check(nconn == 0, "level 1: refused before any network I/O")
@@ -213,7 +237,21 @@ async def main():
         check(isinstance(err, SmartWireError) and "forward secrecy" in str(err)
               and "AES256-SHA256" in str(err), f"refused with a clear error: {err!r}")
         check(srv.after_tls == b"", f"no byte after TLS, so no USER or password: {srv.after_tls!r}")
+        check(srv.eof, "the refusal closed the real socket (EOF at the server)")
         print("ok   require_forward_secrecy=True: refused before any auth byte")
+
+        # Amendment 2: at the default level 0 ("prefer unsecured") the option
+        # asks for TLS, so a server that offers TLS is used, not refused.
+        srv, fs, err = await attempt(ecdhe, level=0, require_forward_secrecy=True)
+        check(srv.level == 2, f"level 0 with the option asks for TLS: sent level {srv.level}")
+        check(srv.tls_info is not None and b"DUMMYUSER" in srv.after_tls,
+              f"level 0 with the option connects over TLS: {srv.tls_info} {err!r}")
+        srv, fs, err = await attempt(ecdhe, level=0)
+        check(srv.level == 0 and srv.tls_info is None, "level 0 without the option is unchanged")
+        srv, fs, err = await attempt(rsa, level=0, require_forward_secrecy=True)
+        check(isinstance(err, SmartWireError) and "forward secrecy" in str(err) and srv.eof
+              and srv.after_tls == b"", f"level 0, RSA key exchange: refused, socket closed: {err!r}")
+        print("ok   level 0 with the option: asks for TLS; connects with ECDHE, refuses RSA")
 
         for name, ctx in (("ECDHE TLS 1.2", ecdhe), ("TLS 1.3", tls13)):
             for kw in ({}, {"require_forward_secrecy": True}):
