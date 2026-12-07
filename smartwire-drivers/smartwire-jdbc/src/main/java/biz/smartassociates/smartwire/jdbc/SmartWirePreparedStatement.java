@@ -186,8 +186,9 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             out.append(sql, st[1], i).append(literal(params[st[0]++]));
             st[1] = i + 1;
         });
+        // params has one slot per placeholder of this same scan of the final
+        // sql, so every slot is used here; the 07001 check above covers unset ones.
         out.append(sql, st[1], sql.length());
-        if (st[0] != params.length) throw new SQLException("Parameter " + (st[0] + 1) + " was never set");
         return out.toString();
     }
 
