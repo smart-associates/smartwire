@@ -959,6 +959,10 @@ public sealed class WireProtocol : IDisposable
             // F2 addendum 2: Query() does not return until this cancel is
             // applied, so a late cancel cannot hit the next statement.
             _cancelsInFlight++;
+            // Set before the send: the server error can arrive, and an
+            // exception filter (first pass, before Query's finally) can read
+            // the flag, before the send returns.
+            _cancelSent = true;
         }
         try
         {
@@ -974,11 +978,12 @@ public sealed class WireProtocol : IDisposable
                 SessionSettings.Debug?.Invoke(w);
             }
             try { CancelSender(host, port, packet); }
-            catch (Exception e) when (e is not SmartWireException)
+            catch (Exception e)
             {
+                lock (_runLock) if (runId == _runId) _cancelSent = false;
+                if (e is SmartWireException) throw;
                 throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
             }
-            lock (_runLock) if (runId == _runId) _cancelSent = true;
             StartDrainWatchdog(runId);
             return true;
         }
