@@ -332,6 +332,7 @@ class Connection:
 
     async def _malformed(self, msg: str):
         """The stream is in an unknown state: close the connection and raise."""
+        self._closed = True    # #156: later calls fail at once, never read stale data
         try:
             self._w.close()
         except Exception:
@@ -500,6 +501,10 @@ class Connection:
         connection remains usable — the driver drains to ready)."""
         if self._closed:                                   # (#29)
             raise SmartWireError("connection closed")
+        # #156: empty or blank SQL is refused here and never sent. Nothing
+        # can run, and the caller almost always has a bug upstream.
+        if not sql or not sql.strip():
+            raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
         try:
             return await self._query_inner(sql)
         except Exception:
@@ -535,8 +540,13 @@ class Connection:
                         self._ext_refused = None
                         raise SmartWireError(refused)
                     return res
-                if ch == "I":          # EmptyQueryResponse: no length field
-                    return res
+                if ch == "I":
+                    # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
+                    # length field (1, body NUL), and a 'Z' always follows.
+                    # Returning here left the body and the 'Z' in the stream,
+                    # so every later query read the answer of the one before.
+                    await self._read_body()
+                    continue
                 if ch == "T":          # row descriptor
                     body = await self._read_body()
                     n = struct.unpack(">h", body[:2])[0]
@@ -600,7 +610,10 @@ class Connection:
                 elif ch == "e":
                     await self._ext_receive_log()
                 else:
-                    raise SmartWireError(f"unexpected message type 0x{r:02x}")
+                    # #156: the stream position is unknown after an unknown
+                    # message. Close the connection: never read the next
+                    # statement's answer as this one's.
+                    await self._malformed(f"unexpected message type 0x{r:02x}")
         finally:
             if unload is not None:
                 unload.close()         # never leak the handle on an error path
@@ -631,8 +644,8 @@ class Connection:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
-            if r == ord("I"):
-                continue
+            # #156: 'I' (EmptyQueryResponse) has a length field too, as every
+            # message except the external-table channel; read its body.
             await self._read_body()
             if r == ord("Z"):
                 return
