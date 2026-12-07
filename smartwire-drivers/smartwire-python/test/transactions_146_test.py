@@ -995,6 +995,71 @@ def test_notices_reset_when_refused_before_send():
     print("ok   notices are reset when a call is refused before the send")
 
 
+def _dead(srv):
+    """The server ended the session: every read gets EOF."""
+    def on_read(s, n):
+        raise core.ConnectionClosedError()
+    srv.on_read = on_read
+
+
+def _expect_closed_everywhere(c, what):
+    assert c._sock is None, what + ": _sock is still set"
+    assert not c.in_transaction and not c._tx_failed, what
+    for name, fn in (("execute", lambda: c.cursor().execute("SELECT 1")),
+                     ("commit", c.commit), ("rollback", c.rollback)):
+        try:
+            fn()
+        except core.TransactionAbortedError as exc:
+            raise AssertionError("%s: %s() reports a dead link as an "
+                                 "aborted transaction: %s" % (what, name, exc))
+        except core.ConnectionClosedError:
+            pass
+        else:
+            raise AssertionError("%s: %s() did not raise" % (what, name))
+
+
+def test_session_ended_after_send_closes():
+    """The server ends the session (DROP SESSION) while a transaction is
+    open: the next statement reads EOF after its send."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    real_write = c._write
+
+    def write_then_dead(buf):
+        real_write(buf)
+        _dead(srv)
+    c._write = write_then_dead
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (2)")
+    except core.ConnectionClosedError:
+        pass
+    else:
+        raise AssertionError("no ConnectionClosedError")
+    _expect_closed_everywhere(c, "EOF after the send")
+    print("ok   session ended (EOF after the send): closed, flags clear")
+
+
+def test_session_ended_before_send_closes():
+    """EOF at the read of the previous answer's last word (before the
+    send): the connection is closed too."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    n = len(srv.sent)
+    _dead(srv)
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (2)")
+    except core.ConnectionClosedError:
+        pass
+    else:
+        raise AssertionError("no ConnectionClosedError")
+    # The fake raises at the first read, which is before the send.
+    assert len(srv.sent) == n, srv.sent[n:]
+    _expect_closed_everywhere(c, "EOF before the send")
+    print("ok   session ended (EOF before the send): closed, flags clear")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
