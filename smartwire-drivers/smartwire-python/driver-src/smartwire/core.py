@@ -1019,6 +1019,13 @@ class Cursor():
             self.stream = stream
             self.clear()
 
+            # #187: empty or blank SQL is refused here and nothing is sent.
+            # NPS answers it with EmptyQueryResponse, which gave a fake
+            # empty row. Comment-only SQL still goes to the server.
+            if operation is None or (isinstance(operation, (str, bytes))
+                                     and not operation.strip()):
+                raise ProgrammingError("the SQL text is empty")
+
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
             # REMOTESOURCE version probe can run. COMMIT as SQL text acts
@@ -2948,9 +2955,10 @@ class Connection():
                 # false empty notice.
                 length = i_unpack(self._read(4))[0]
                 self._read(length)
+                # #187: no row either. Before, an empty row [] was added,
+                # and fetchone() returned [] with description None.
                 self.log.debug("Response received from backend: "
                                "EmptyQueryResponse")
-                cursor._cached_rows.append([])
 
     def Res_get_dbos_column_descriptions(self, data, tupdesc):
 

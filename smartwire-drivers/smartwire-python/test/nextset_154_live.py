@@ -160,12 +160,20 @@ def run(host):
         ok = (len(n1) == 1 and "already a transaction in progress" in n1[0]
               and list(cur.notices) == n1 and not c.in_transaction)
         check(host, "nested BEGIN notice kept across nextset()", ok, n1)
-        for sql in ("", "   ", "-- comment"):
+        for sql in ("", "   "):
             cur = c.cursor()
-            err = raises(lambda: cur.execute(sql), Exception)
-            check(host, "%r: no false notice" % sql,
-                  err is None and list(cur.notices) == [],
-                  (err, list(cur.notices)))
+            err = raises(lambda: cur.execute(sql), core.ProgrammingError)
+            check(host, "#187 %r: ProgrammingError on the client" % sql,
+                  isinstance(err, core.ProgrammingError)
+                  and list(cur.notices) == [], (err, list(cur.notices)))
+        cur = c.cursor()
+        err = raises(lambda: cur.execute("-- comment"), Exception)
+        fake = raises(cur.fetchone, core.ProgrammingError)
+        check(host, "#187 comment-only: no notice, no fake row",
+              err is None and list(cur.notices) == []
+              and cur.description is None
+              and isinstance(fake, core.ProgrammingError),
+              (err, list(cur.notices), fake))
         check(host, "after empty SQL: SELECT 42 then 43 in step",
               rows(ex(c, "SELECT 42")) == [[42]]
               and rows(ex(c, "SELECT 43")) == [[43]])

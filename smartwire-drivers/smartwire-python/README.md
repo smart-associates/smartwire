@@ -78,6 +78,7 @@ cur.nextset()       # None          no more sets
   The failed statement gives no set.
 - `cursor.notices` holds the notices of ALL statements of the `execute()`.
   `nextset()` does not change it.
+- Empty or blank SQL raises `ProgrammingError` and sends nothing (#187).
 
 ## Kerberos authentication
 

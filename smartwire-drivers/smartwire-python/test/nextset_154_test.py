@@ -353,18 +353,51 @@ def test_notices_cover_the_whole_execute():
           "keeps them")
 
 
-def test_empty_sql_gives_no_notice():
+def test_empty_sql_refused_on_the_client():
+    """#187: empty or blank SQL raises ProgrammingError and sends
+    nothing (before: a fake empty row and a false empty notice)."""
+    for autocommit in (True, False):
+        srv = FakeNps()
+        c = _connection(srv, autocommit=autocommit)
+        cur = c.cursor()
+        cur.execute("SELECT 1; BEGIN; BEGIN; ROLLBACK")  # leaves a notice
+        sent = len(srv.sent)
+        for sql in ("", "   ", "\n\t ", b"", b"  ", None):
+            try:
+                cur.execute(sql)
+            except core.ProgrammingError:
+                pass
+            else:
+                raise AssertionError("%r did not raise" % (sql,))
+            assert len(srv.sent) == sent, "sent %r" % srv.sent[sent:]
+            assert list(cur.notices) == [], "notices of the last call kept"
+            assert cur.description is None
+        assert not c.in_transaction, "BEGIN for empty SQL"
+        cur.execute("SELECT 42")
+        assert _rows(cur) == [[42]]
+    print("ok   #187 empty or blank SQL: ProgrammingError, nothing sent")
+
+
+def test_comment_only_sql_gives_no_fake_row():
+    """#187: comment-only SQL goes to the server (EmptyQueryResponse) and
+    gives no row and no notice."""
     c = _connection(FakeNps())
     cur = c.cursor()
-    for sql in ("", "   "):
-        cur.execute(sql)
-        assert list(cur.notices) == [], (sql, list(cur.notices))
-        assert cur.nextset() is None
+    cur.execute("-- only a comment")
+    assert list(cur.notices) == [], list(cur.notices)
+    assert cur.description is None
+    try:
+        row = cur.fetchone()
+    except core.ProgrammingError:
+        pass
+    else:
+        raise AssertionError("fetchone() gave %r" % (row,))
+    assert cur.nextset() is None
     cur.execute("SELECT 42")
     assert _rows(cur) == [[42]]
     cur.execute("SELECT 43")
     assert _rows(cur) == [[43]]
-    print("ok   empty SQL: no false notice; the next statements in step")
+    print("ok   #187 comment-only SQL: no fake row, no notice, in step")
 
 
 def test_param_single_select():
