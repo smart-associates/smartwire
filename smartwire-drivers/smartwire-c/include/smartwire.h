@@ -185,8 +185,10 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  * session right after the TLS handshake, BEFORE it sends the user name, the
  * password or a Kerberos token, and the connect fails with an error that
  * names the protocol and the cipher. TLS 1.3 and TLS 1.2 ECDHE/DHE sessions
- * are forward secret. The flag needs TLS: on a cleartext session it has no
- * effect (use security_level 3 or ssl_verify to require TLS).
+ * are forward secret. The flag also demands TLS, because cleartext is worse:
+ * at security_level 0 ("prefer unsecured") it ASKS for TLS like level 2;
+ * when the server declines TLS, the connect fails before the USER message;
+ * security_level 1 (never TLS) fails before any network I/O.
  *
  * Without the flag, a non-forward-secret session connects and the library
  * writes ONE warning per connection to stderr (the same channel as the

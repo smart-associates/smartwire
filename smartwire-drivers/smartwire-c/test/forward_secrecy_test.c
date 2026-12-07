@@ -118,12 +118,43 @@ int main(void)
     r = run(&TLS13, 3, SMARTWIRE_REQUIRE_FORWARD_SECRECY);
     CHECK(r.c != NULL, "require_forward_secrecy accepts tls1.3 (err=[%s])", r.err);
 
-    /* 4. without TLS the flag is ignored, and the getters say "no TLS" */
-    r = run(&NO_TLS, 0, SMARTWIRE_REQUIRE_FORWARD_SECRECY);
-    CHECK(r.c != NULL && r.warnings == 0, "flag ignored on a cleartext session (err=[%s])", r.err);
+    /* 4. (amendment) the flag demands TLS: a server that declines TLS is
+     * refused before any login byte; without the flag nothing changes */
+    for (int lvl = 0; lvl <= 2; lvl += 2) {
+        r = run(&NO_TLS, lvl, SMARTWIRE_REQUIRE_FORWARD_SECRECY);
+        CHECK(r.c == NULL && strstr(r.err, "require_forward_secrecy needs a TLS session"),
+              "security_level %d, server declines TLS: refused [%s]", lvl, r.err);
+        CHECK(r.rep.bytes == 0 && r.rep.eof == 1,
+              "security_level %d: no login byte reached the server, and it saw EOF "
+              "(bytes %ld eof %d)", lvl, r.rep.bytes, r.rep.eof);
+        CHECK(r.rep.level == 2, "security_level %d + flag asks for TLS: level %d sent",
+              lvl, r.rep.level);
+    }
+    /* (amendment 2) level 0 + flag asks for TLS, so a TLS server connects */
+    r = run(&ECDHE, 0, SMARTWIRE_REQUIRE_FORWARD_SECRECY);
+    CHECK(r.c != NULL && r.fs == 1 && r.rep.level == 2,
+          "security_level 0 + flag: asks for TLS (level %d) and connects over %s (err=[%s])",
+          r.rep.level, r.protocol, r.err);
+    /* the refusal of a non-forward-secret session also closes the socket */
+    r = run(&RSA_KX, 3, SMARTWIRE_REQUIRE_FORWARD_SECRECY);
+    CHECK(r.c == NULL && r.rep.eof == 1, "rsa_kx refusal: the server saw EOF (eof %d)", r.rep.eof);
+    r = run(&NO_TLS, 0, 0);
+    CHECK(r.c != NULL && r.warnings == 0 && r.rep.bytes > 0 && r.rep.level == 0,
+          "without the flag a cleartext session connects as before (err=[%s])", r.err);
     CHECK(strcmp(r.protocol, "(null)") == 0 && strcmp(r.cipher, "(null)") == 0 && r.fs == -1,
           "cleartext: protocol and cipher NULL, forward_secret -1 (%s %s %d)",
           r.protocol, r.cipher, r.fs);
+    {   /* security_level 1 never asks for TLS: refused before any network I/O */
+        smartwire_opts o; memset(&o, 0, sizeof o);
+        o.host = "127.0.0.1"; o.port = 1; o.database = "DB"; o.user = "u"; o.password = "p";
+        o.security_level = 1;
+        char err[512] = "";
+        smartwire_conn *c = smartwire_connect_opts_flags(&o, SMARTWIRE_REQUIRE_FORWARD_SECRECY,
+                                                         err, sizeof err);
+        CHECK(c == NULL && strstr(err, "require_forward_secrecy needs a TLS session") &&
+              !strstr(err, "Connection refused"), "security_level 1: refused before any I/O [%s]", err);
+        smartwire_close(c);
+    }
 
     /* 5. an unknown flag bit is refused, before any network I/O */
     {

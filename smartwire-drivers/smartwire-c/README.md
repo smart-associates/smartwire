@@ -96,8 +96,10 @@ if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
 - `SMARTWIRE_REQUIRE_FORWARD_SECRECY` (flag of `smartwire_connect_opts_flags`):
   the library closes a non-forward-secret session after the TLS handshake,
   BEFORE it sends the user name, the password or a Kerberos token. The flag
-  needs TLS. On a cleartext session it has no effect, so use it with
-  `security_level` 3 or `ssl_verify`.
+  also demands TLS. At `security_level` 0 ("prefer unsecured") it asks for
+  TLS like level 2. When the server declines TLS, the connect fails before
+  any login byte ("require_forward_secrecy needs a TLS session, ..."), and
+  `security_level` 1 fails before any network I/O.
 - The flag is a new function, not a new `smartwire_opts` field: the caller
   allocates that struct, so a new field would break programs that were built
   against an older header. An unknown flag bit fails the connect.

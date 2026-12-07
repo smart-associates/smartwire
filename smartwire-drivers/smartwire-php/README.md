@@ -90,8 +90,10 @@ print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forwar
   the same fact (`forward_secret`), or `null` on a cleartext connection.
 - `requireForwardSecrecy: true`: libsmartwire closes a non-forward-secret
   session after the TLS handshake, BEFORE it sends the user name, the
-  password or a Kerberos token. The option needs TLS. On a cleartext session
-  it has no effect, so use it with `securityLevel: 3` or `sslVerify`.
+  password or a Kerberos token. The option also demands TLS. At
+  `securityLevel: 0` it asks for TLS like level 2. When the server declines
+  TLS, connect() throws before any login byte, and `securityLevel: 1` throws
+  before any network I/O.
 - libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
   (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
 - These calls need libsmartwire 0.2.8 or later (`SmartWire::MIN_LIBRARY_VERSION`),

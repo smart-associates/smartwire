@@ -2812,13 +2812,29 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     smartwire_conn *c = NULL;
     int fd = -1;
     if (port <= 0) port = 5480;
+    /* (#134 amendment) The flag demands TLS: cleartext is worse than a
+     * non-forward-secret TLS session. security_level 1 never asks for TLS,
+     * so refuse it before any network I/O. */
+#define SW_FS_NEEDS_TLS "require_forward_secrecy needs a TLS session, but the " \
+        "server declined TLS (or the security level allows cleartext); the " \
+        "connection was closed before authentication."
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 1) {
+        snprintf(errbuf, errlen, "%s (security_level 1 never asks for TLS; "
+                 "use security_level 3)", SW_FS_NEEDS_TLS);
+        return NULL;
+    }
+    /* (#134 amendment 2) At "prefer unsecured" the server would answer 'N'
+     * even when it offers TLS, and the flag would refuse a server that can
+     * do TLS. So ask for TLS like "prefer secured" (2). */
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 0)
+        security_level = 2;
 #ifdef SMARTWIRE_NO_TLS
     /* Accepted and ignored in the zero-dependency build: there is no TLS path
      * to verify, and the server-requires-TLS case already fails explicitly
      * below. Keeping the parameters means one signature for both variants. */
     (void)ssl_verify;
     (void)ssl_root_cert;
-    (void)flags;   /* no TLS session can exist, so no TLS policy applies */
+    (void)flags;   /* the cleartext checks of the flag below apply in both builds */
 #endif
 
     /* resolve + connect */
@@ -3061,6 +3077,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
                  "requires a secured session; refusing to continue in "
                  "cleartext", why);
+        /* (#134 amendment) the same for require_forward_secrecy, before
+         * the USER message */
+        if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) FAIL("%s", SW_FS_NEEDS_TLS);
     } else {
         FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
     }

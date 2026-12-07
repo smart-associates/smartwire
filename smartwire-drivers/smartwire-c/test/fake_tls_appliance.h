@@ -41,7 +41,9 @@ typedef struct {
     X509 *cert;
 } fake_srv;
 
-typedef struct { int handshake_ok; long bytes; } fake_report;
+/* eof: the client closed the socket (read gave 0), not an error or a hang.
+ * level: the security level the client asked for in SSL_NEGOTIATE. */
+typedef struct { int handshake_ok; long bytes; int eof; int level; } fake_report;
 
 static fake_cfg fk_cfg;
 static fake_srv *fk_srv;
@@ -63,18 +65,32 @@ static int fk_fd;
 static long fk_bytes;
 static int fk_hs_ok;
 static int fk_report_w;
+static int fk_eof;
+static int fk_level = -1;
 
 static void fk_report_and_exit(int code)
 {
-    dprintf(fk_report_w, "hs=%d bytes=%ld\n", fk_hs_ok, fk_bytes);
+    dprintf(fk_report_w, "hs=%d bytes=%ld eof=%d lvl=%d\n", fk_hs_ok, fk_bytes, fk_eof, fk_level);
     _exit(code);
 }
 
 static void fk_in(void *buf, size_t n)
 {
     while (n) {
+        errno = 0;
         int r = fk_ssl ? SSL_read(fk_ssl, buf, (int)n) : (int)read(fk_fd, buf, n);
-        if (r <= 0) fk_report_and_exit(0);          /* the client closed */
+        if (r <= 0) {                                /* the client closed */
+            if (!fk_ssl) fk_eof = r == 0;
+            else {
+                int e = SSL_get_error(fk_ssl, r);
+                /* a TCP close without close_notify is EOF as well:
+                 * OpenSSL 3 calls it "unexpected eof while reading" */
+                unsigned long q = ERR_peek_last_error();
+                fk_eof = e == SSL_ERROR_ZERO_RETURN || (e == SSL_ERROR_SYSCALL && errno == 0) ||
+                         (e == SSL_ERROR_SSL && ERR_GET_REASON(q) == SSL_R_UNEXPECTED_EOF_WHILE_READING);
+            }
+            fk_report_and_exit(0);
+        }
         fk_bytes += r;
         buf = (char *)buf + r; n -= (size_t)r;
     }
@@ -108,6 +124,8 @@ static void fk_child(int lfd)
         if (fk_read_full(fd, p, total - 4)) _exit(3);
         unsigned op = (p[0] << 8) | p[1];
         if (op == 11) {                               /* SSL_NEGOTIATE */
+            if (total >= 10)
+                fk_level = (int)(((uint32_t)p[2] << 24) | (p[3] << 16) | (p[4] << 8) | p[5]);
             if (write(fd, fk_cfg.tls ? "S" : "N", 1) != 1) _exit(3);
             if (!fk_cfg.tls) break;
             continue;
@@ -208,12 +226,12 @@ static void fake_start(fake_srv *s, const fake_cfg *cfg)
 /* Call after smartwire_close(): waits for the child and reads its report. */
 static fake_report fake_finish(fake_srv *s)
 {
-    fake_report r = { -1, -1 };
+    fake_report r = { -1, -1, -1, -1 };
     char buf[128] = "";
     ssize_t n = read(s->report_fd, buf, sizeof buf - 1);
     if (n > 0) {
         buf[n] = 0;
-        sscanf(buf, "hs=%d bytes=%ld", &r.handshake_ok, &r.bytes);
+        sscanf(buf, "hs=%d bytes=%ld eof=%d lvl=%d", &r.handshake_ok, &r.bytes, &r.eof, &r.level);
     }
     close(s->report_fd);
     int st;

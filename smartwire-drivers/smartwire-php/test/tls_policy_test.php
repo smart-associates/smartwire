@@ -136,7 +136,8 @@ function fake_server($srv, string $pem, int $crypto, string $ciphers, string $re
             fwrite($s, fr_z());
         }
     } catch (RuntimeException $e) {
-        file_put_contents($report, "hs=$hs bytes=$bytes");
+        $eof = $e->getMessage() === 'client closed' ? 1 : 0;
+        file_put_contents($report, "hs=$hs bytes=$bytes eof=$eof");
         exit(0);
     }
 }
@@ -166,9 +167,10 @@ function run(string $pem, int $crypto, string $ciphers, int $level, bool $requir
     $r = json_decode($stdout, true) ?? ['connected' => false, 'error' => "client crashed: $stdout"];
     $r['stderr'] = $stderr;
     $r['warnings'] = substr_count($stderr, 'TLS session without forward secrecy');
-    preg_match('/hs=(\d) bytes=(\d+)/', (string) @file_get_contents($report), $m);
+    preg_match('/hs=(\d) bytes=(\d+) eof=(\d)/', (string) @file_get_contents($report), $m);
     $r['hs'] = (int) ($m[1] ?? -1);
     $r['bytes'] = (int) ($m[2] ?? -1);
+    $r['eof'] = (int) ($m[3] ?? -1);
     @unlink($report);
     return $r;
 }
@@ -204,12 +206,22 @@ try {
     check($r['hs'] === 1 && $r['bytes'] === 0,
           "no byte after the handshake: no user name, no password (hs={$r['hs']} bytes={$r['bytes']})");
 
-    /* 4. requireForwardSecrecy accepts ECDHE; it is ignored without TLS */
+    /* 4. requireForwardSecrecy accepts ECDHE, and it demands TLS (amendments
+     * 1 and 2): at level 0 it asks for TLS; a server that declines TLS is
+     * refused before any login byte, and the socket is closed (EOF) */
     $r = run($pem, $TLS12, $ECDHE, 3, true);
     check($r['connected'], 'requireForwardSecrecy accepts ecdhe (' . ($r['error'] ?? '') . ')');
+    $r = run($pem, $TLS12, $ECDHE, 0, true);
+    check($r['connected'] && ($r['tls']['forward_secret'] ?? null) === true,
+          'securityLevel 0 + requireForwardSecrecy asks for TLS and connects (' . ($r['error'] ?? '') . ')');
     $r = run($pem, 0, '', 0, true);
+    check(!$r['connected'] && str_contains((string) $r['error'], 'require_forward_secrecy needs a TLS session')
+          && $r['bytes'] === 0 && $r['eof'] === 1,
+          "server declines TLS: refused, no login byte, EOF at the server (bytes={$r['bytes']} eof={$r['eof']}) "
+          . $r['error']);
+    $r = run($pem, 0, '', 0, false);
     check($r['connected'] && $r['tls'] === null && $r['warnings'] === 0,
-          'cleartext: the flag is ignored and tlsInfo() is null (' . ($r['error'] ?? '') . ')');
+          'cleartext without the option: connects as before, tlsInfo() is null (' . ($r['error'] ?? '') . ')');
 
     /* 5. (#179) a TLS 1.0-only server is refused, and gets nothing */
     $r = run($pem, STREAM_CRYPTO_METHOD_TLSv1_0_SERVER, 'AES256-SHA:@SECLEVEL=0', 2, false);

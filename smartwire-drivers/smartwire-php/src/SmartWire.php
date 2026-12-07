@@ -190,9 +190,11 @@ final class SmartWire
      *        RSA key exchange: a recorded session can be decrypted later with
      *        the server's RSA key. When true, smartwire closes such a session
      *        before it sends the user name or the password, and connect()
-     *        throws an error that names the protocol and the cipher. It needs
-     *        TLS: on a cleartext session it has no effect, so use it with
-     *        $securityLevel 3 or $sslVerify. When false (default), smartwire
+     *        throws an error that names the protocol and the cipher. It also
+     *        demands TLS: at $securityLevel 0 it asks for TLS like level 2;
+     *        when the server declines TLS, connect() throws before any login
+     *        byte; $securityLevel 1 throws before any network I/O. When false
+     *        (default), smartwire
      *        connects and writes one WARNING per connection to stderr;
      *        tlsInfo() gives the same fact.
      */
