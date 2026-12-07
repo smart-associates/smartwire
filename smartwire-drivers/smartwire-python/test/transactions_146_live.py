@@ -316,6 +316,35 @@ def run(host):
             import shutil
             shutil.rmtree(root, ignore_errors=True)
             shutil.rmtree(outside, ignore_errors=True)
+
+        # 16. The server ends an idle session with an open transaction
+        # (DROP SESSION from the observer): every later call raises
+        # ConnectionClosedError, never TransactionAbortedError.
+        c = _connect(host)
+        c.autocommit = False
+        ex(c, "INSERT INTO %s VALUES (70)" % T)
+        sid = ex(c, "SELECT CURRENT_SID").fetchone()[0]
+        ex(obs, "DROP SESSION %d" % int(sid))
+        for what, fn in (("next statement", lambda: ex(c, "INSERT INTO %s VALUES (71)" % T)),
+                         ("statement after that", lambda: ex(c, "SELECT 1")),
+                         ("commit()", c.commit), ("rollback()", c.rollback)):
+            try:
+                fn()
+            except core.TransactionAbortedError as exc:
+                check(host, "dropped session: %s raises a connection error" % what,
+                      False, "TransactionAbortedError: %s" % exc)
+            except (core.InterfaceError, OSError) as exc:
+                check(host, "dropped session: %s raises a connection error" % what,
+                      what == "next statement" or isinstance(exc, core.ConnectionClosedError),
+                      "%s: %s" % (type(exc).__name__, exc))
+            else:
+                check(host, "dropped session: %s raises a connection error" % what,
+                      False, "no exception")
+        check(host, "dropped session: flags clear",
+              not c.in_transaction and not c._tx_failed)
+        check(host, "dropped session: nothing committed",
+              70 not in rows(obs) and 71 not in rows(obs), rows(obs))
+        c = None
     finally:
         if c is not None:
             try:

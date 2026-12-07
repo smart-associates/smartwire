@@ -2675,6 +2675,14 @@ class Connection():
         except BaseException as exc:
             if self._sent and not self._at_z:
                 self._recover_stream(exc)
+            elif (self._sock is not None
+                  and isinstance(exc, (ConnectionClosedError, OSError))):
+                # EOF or a socket error outside an answer (for example the
+                # server ended the session): the link is dead. Close it, so
+                # that every later call raises ConnectionClosedError.
+                self.log.warning("connection lost (%r): the connection is "
+                                 "closed", exc)
+                self._close_quietly()
             if self._sock is None:
                 # Closed: the server ends the session and rolls back.
                 self.in_transaction = False
@@ -2737,10 +2745,26 @@ class Connection():
             old_timeout = sock.gettimeout()
         except Exception:
             old_timeout = None
+        # Rule F2: ONE absolute deadline for the whole drain. A socket
+        # timeout bounds only the wait for the next byte, so a server that
+        # trickles bytes could hold the drain without end. At the deadline
+        # a watchdog shuts the socket down: the blocked read gets EOF, the
+        # drain fails, and the caller closes the connection.
+        expired = threading.Event()
+
+        def _expire():
+            expired.set()
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                pass
+        watchdog = threading.Timer(DRAIN_SECONDS, _expire)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             while True:
                 left = deadline - _monotonic()
-                if left <= 0:
+                if left <= 0 or expired.is_set():
                     return False
                 try:
                     sock.settimeout(left)
@@ -2751,6 +2775,8 @@ class Connection():
                 self._pos_known = False
                 self._read(4)
                 if code in (READY_FOR_QUERY, b"L"):
+                    if expired.is_set():
+                        return False  # the socket is already shut down
                     self._at_z = True
                     self._pos_known = True
                     return True
@@ -2768,6 +2794,7 @@ class Connection():
                     continue
                 return False
         finally:
+            watchdog.cancel()
             try:
                 sock.settimeout(old_timeout)
             except Exception:

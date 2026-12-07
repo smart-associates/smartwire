@@ -17,8 +17,22 @@ import (
 // See https://golang.org/pkg/database/sql/driver/#Connector.
 // See https://golang.org/pkg/database/sql/#OpenDB.
 type Connector struct {
-	opts   values
-	dialer Dialer
+	opts          values
+	dialer        Dialer
+	noticeHandler func(notice string)
+}
+
+// SetNoticeHandler sets a function that the driver calls for each server
+// notice (NoticeResponse) on the connections that this Connector opens later,
+// for example EXPLAIN plans and SHOW answers. The driver calls it when the
+// statement's response is fully read, once for each notice that the statement
+// keeps (at most 100, in order). It runs on the goroutine that runs the
+// statement, so it must not block and must not use the connection. A panic
+// in it is logged and ignored. The text is the server text without the
+// trailing newline.
+// See also NoticeReader for the notices of the last statement (GH #152).
+func (c *Connector) SetNoticeHandler(h func(notice string)) {
+	c.noticeHandler = h
 }
 
 // Connect returns a connection to the database using the fixed configuration
