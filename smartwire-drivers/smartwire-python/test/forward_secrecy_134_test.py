@@ -111,10 +111,10 @@ class FakeNpsTls(threading.Thread):
                 self.after += x
         except socket.timeout:
             pass                          # still open: no EOF
-        except (ssl.SSLEOFError, ConnectionResetError):
-            self.eof = True
+        except (ssl.SSLEOFError, ConnectionError):
+            self.eof = True               # reset, broken pipe, aborted
         except ssl.SSLError as e:
-            self.eof = "EOF" in str(e).upper()
+            self.eof = self.eof or "EOF" in str(e).upper()
         except OSError:
             pass
 
@@ -155,8 +155,10 @@ class FakeNpsTls(threading.Thread):
             self.tls_info = (t.version(), t.cipher()[0])
             try:
                 t.sendall(b"N")           # the last answer, inside TLS
+            except (ssl.SSLEOFError, ConnectionError):
+                self.eof = True           # the client refused and closed
             except OSError:
-                pass                      # the client refused and closed
+                pass
             self._record(t)
             t.close()
         except Exception as e:            # reported by the test
