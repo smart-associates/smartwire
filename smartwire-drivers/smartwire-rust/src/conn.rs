@@ -120,6 +120,20 @@ impl Rows {
     }
 }
 
+/// (#158) The result of ONE statement of the SQL text that
+/// [`Connection::query_all`] ran, in statement order.
+#[derive(Debug, Default)]
+pub struct StatementResult {
+    /// The result set, for a row-returning statement; `None` otherwise.
+    pub rows: Option<Rows>,
+    /// The command tag, for example `"INSERT 0 5"`, `"SELECT"` or `"CREATE TABLE"`.
+    /// Empty when the server sent rows but no tag.
+    pub tag: String,
+    /// The affected-row count from the tag (INSERT, UPDATE, DELETE); -1 when
+    /// the tag has no count.
+    pub update_count: i64,
+}
+
 /// A parameter value for [`Connection::query_params`]. Rendering to a SQL
 /// literal is the injection-safety boundary — see `Value::literal`.
 #[derive(Debug, Clone)]
@@ -297,6 +311,9 @@ pub struct Connection {
     closed: bool,
     /// (#158) NoticeResponse texts of the last statement, oldest first.
     notices: Vec<String>,
+    /// (#158) The statement results of the running (or the last failed)
+    /// query; see [`Connection::take_partial_results`].
+    results: Vec<StatementResult>,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -648,7 +665,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
-            ext_load_error: None, closed: false, notices: Vec::new(),
+            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -847,7 +864,43 @@ impl Connection {
 
     /// Run a SQL statement. Returns `Some(Rows)` for row-returning statements,
     /// `None` for DDL/DML (check [`Connection::last_update_count`]).
+    ///
+    /// (#158) `query` returns ONE result set. When the SQL text gives two or
+    /// more (for example `SELECT 1; SELECT 2`), it returns an error and the
+    /// connection stays usable: use [`Connection::query_all`] for such SQL.
+    /// Statements without rows may come with it (`INSERT ...; SELECT ...`).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        let results = self.run(sql)?;
+        let sets = results.iter().filter(|r| r.rows.is_some()).count();
+        if sets > 1 {
+            return Err(Error(format!(
+                "query: the SQL returned {sets} result sets and query() returns one; \
+                 use query_all() to read every result set")));
+        }
+        Ok(results.into_iter().find_map(|r| r.rows))
+    }
+
+    /// (#158) Run SQL text that can hold more than one statement and return
+    /// the result of EVERY statement, in order: each result set and each
+    /// update count. [`Connection::last_update_count`] holds the count of the
+    /// last statement.
+    ///
+    /// The server stops at the first statement that fails. Then this returns
+    /// the error, and [`Connection::take_partial_results`] gives the results
+    /// of the statements before it.
+    pub fn query_all(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        self.run(sql)
+    }
+
+    /// (#158) After [`Connection::query_all`] (or `query`) failed: the
+    /// results of the statements that completed before the failure. Empty
+    /// after a call that succeeded. Each call takes the results out.
+    pub fn take_partial_results(&mut self) -> Vec<StatementResult> {
+        std::mem::take(&mut self.results)
+    }
+
+    fn run(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        self.results.clear();
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
         self.notices.clear();   // (#158) notices belong to one statement
         // (#158) Refuse empty or blank SQL on the client and send nothing.
@@ -857,7 +910,7 @@ impl Connection {
         if sql.trim().is_empty() {
             return Err(Error("empty SQL: the statement is empty or only blanks; nothing was sent".into()));
         }
-        let result = self.query_inner(sql);
+        let result = self.query_inner(sql).map(|()| std::mem::take(&mut self.results));
         // (#65) After a malformed message the stream position is unknown.
         if matches!(&result, Err(e) if e.0.starts_with(MALFORMED)) {
             self.closed = true;
@@ -883,7 +936,8 @@ impl Connection {
     /// A failed statement keeps the notices that came before its error.
     pub fn notices(&self) -> &[String] { &self.notices }
 
-    fn query_inner(&mut self, sql: &str) -> Result<Option<Rows>> {
+    /// Send `sql` and read every answer up to 'Z' into `self.results`.
+    fn query_inner(&mut self, sql: &str) -> Result<()> {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -893,6 +947,7 @@ impl Connection {
         self.s.write_all(&msg)?;
         self.s.flush()?;
 
+        // The result set of the statement being read ('T' seen, 'C' not yet).
         let mut rows: Option<Rows> = None;
         self.last_update_count = -1;
         self.dbos = None; // descriptor is per-statement
@@ -911,7 +966,11 @@ impl Connection {
                     }
                     let len = self.read_i32()? as usize;
                     self.read_n(len)?;
-                    return Ok(rows);
+                    // Rows with no 'C' tag still belong to the caller.
+                    if let Some(rs) = rows.take() {
+                        self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
+                    }
+                    return Ok(());
                 }
                 // EmptyQueryResponse (comment-only SQL): no length field.
                 // (#158) Do NOT return here: the server sends 'Z' after it.
@@ -930,6 +989,12 @@ impl Connection {
                         let oid = p.i32()?;
                         p.i16()?; p.i32()?; p.u8()?; // typlen, atttypmod, format
                         cols.push(Column { name, oid });
+                    }
+                    // (#158) Each 'T' starts the result set of a new
+                    // statement. Overwriting `rows` dropped the earlier sets
+                    // of multi-statement SQL in silence.
+                    if let Some(rs) = rows.take() {
+                        self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
                     rows = Some(Rows { columns: cols, rows: Vec::new() });
                 }
@@ -965,7 +1030,12 @@ impl Connection {
                 }
                 b'C' => { // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
                     let body = self.read_body()?;
-                    self.parse_command_tag(&String::from_utf8_lossy(&body));
+                    let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    self.parse_command_tag(&tag);
+                    // (#158) The tag ends one statement: keep its result.
+                    self.results.push(StatementResult {
+                        rows: rows.take(), tag, update_count: self.last_update_count });
+                    self.dbos = None; // the next statement sends its own descriptor
                 }
                 b'E' => { // server error. Drain to ReadyForQuery BEFORE
                           // returning, or the connection desyncs one message
@@ -1785,7 +1855,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, ext_refused: None,
-            ext_load_error: None, closed: false, notices: Vec::new(),
+            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
         }
     }
 
@@ -2479,6 +2549,84 @@ mod tests {
         assert_eq!(c.notices().len(), MAX_NOTICES);
         assert_eq!(c.notices()[0], "n50");
         assert_eq!(c.notices()[MAX_NOTICES - 1], "n149");
+    }
+
+    // ---- (#158 D) multi-statement SQL ---------------------------------------
+
+    fn two_selects() -> Vec<u8> {
+        let mut f = one_int_column();
+        f.extend(select_rows(&["1"]));
+        f.extend(tag("SELECT"));
+        f.extend(one_int_column());
+        f.extend(select_rows(&["2", "22"]));
+        f.extend(tag("SELECT"));
+        f.extend(ready());
+        f
+    }
+
+    /// `query` returns ONE result set. For SQL that gives two or more, it
+    /// returned the last one only and dropped the others in silence. It
+    /// must refuse, name query_all, and keep the connection in step.
+    #[test]
+    fn query_refuses_more_than_one_result_set() {
+        let mut input = two_selects();
+        input.extend(select_answer("3"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("SELECT 1; SELECT 2").expect_err("two result sets must not read as one");
+        assert!(e.0.contains("query_all"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 3")), "3");
+    }
+
+    /// query_all returns every result set and every update count, in order.
+    #[test]
+    fn query_all_returns_every_result_in_order() {
+        let mut input = two_selects();
+        input.extend(tag("INSERT 0 5"));
+        input.extend(one_int_column());
+        input.extend(select_rows(&["3"]));
+        input.extend(tag("SELECT"));
+        input.extend(tag("UPDATE 2"));
+        input.extend(ready());
+        input.extend(tag("INSERT 0 5"));
+        input.extend(select_answer("4"));
+        let (_server, mut c) = scripted(&input);
+        let r = c.query_all("SELECT 1; SELECT 2").unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].rows.as_ref().unwrap().rows, vec![vec![Some("1".to_string())]]);
+        assert_eq!(r[1].rows.as_ref().unwrap().rows,
+                   vec![vec![Some("2".to_string())], vec![Some("22".to_string())]]);
+        let r = c.query_all("INSERT ...; SELECT 3; UPDATE ...").unwrap();
+        assert_eq!(r.len(), 3);
+        assert!(r[0].rows.is_none());
+        assert_eq!((r[0].tag.as_str(), r[0].update_count), ("INSERT 0 5", 5));
+        assert_eq!(r[1].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("3"));
+        assert_eq!((r[2].tag.as_str(), r[2].update_count), ("UPDATE 2", 2));
+        assert_eq!(c.last_update_count, 2, "the count of the last statement");
+        // query() accepts one result set among statements without rows
+        assert_eq!(first_value(c.query("INSERT ...; SELECT 4")), "4");
+        assert!(c.take_partial_results().is_empty());
+    }
+
+    /// An error in statement k: the error is returned, the results of the
+    /// statements before it stay readable, and the connection stays in step.
+    #[test]
+    fn query_all_error_keeps_earlier_results() {
+        let mut input = one_int_column();
+        input.extend(select_rows(&["1"]));
+        input.extend(tag("SELECT"));
+        input.extend(tag("INSERT 0 1"));
+        input.extend(error("ERROR:  Divide by 0"));
+        input.extend(ready());
+        input.extend(select_answer("5"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query_all("SELECT 1; INSERT ...; SELECT 1/0; SELECT 9").expect_err("must fail");
+        assert!(e.0.contains("Divide by 0"), "{}", e.0);
+        let part = c.take_partial_results();
+        assert_eq!(part.len(), 2);
+        assert_eq!(part[0].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("1"));
+        assert_eq!(part[1].update_count, 1);
+        assert!(c.take_partial_results().is_empty(), "taken once");
+        assert_eq!(first_value(c.query("SELECT 5")), "5");
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
