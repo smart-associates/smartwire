@@ -55,7 +55,7 @@ classifiers = [
 
 [project.optional-dependencies]
 odbc = ["pyodbc"]
-jdbc = ["JayDeBeApi==1.*", "Jpype1==1.7.1"]
+jdbc = ["JayDeBeApi==1.*", "Jpype1==1.8.1"]
 test = ["pytest", "flaky==3.8.1"]
 doc = ["sphinx", "ipython", "numpydoc", "sphinx_rtd_theme"]
 
