@@ -320,6 +320,14 @@ Open a connection. Keywords: `host`, `database`, `user` (required);
 `security_level` (0 prefer unsecured [default], 1 only unsecured, 2 prefer
 TLS, 3 only TLS).
 
+`require_forward_secrecy` (#134, default `false`): NPS 7.2 negotiates TLS 1.2
+with RSA key exchange (`AES256-SHA256`), so a recorded session can be
+decrypted later with the server's RSA key. With `false` the driver connects
+and logs one `@warn` per such connection. With `true` the driver closes the
+socket before any authentication byte and throws a `SmartWireError` that
+names the protocol and cipher. The option needs TLS (`security_level` 2 or
+3); a cleartext session ignores it.
+
 `kerberos=true`: authenticate from the caller's Kerberos ticket cache
 (kinit) instead of a password — `password` is ignored in this mode. An
 explicit opt-in: a caller who did not pass `kerberos=true` gets a clear
@@ -334,7 +342,8 @@ function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
-                 local_data_dir::Union{String,Nothing}=nothing)
+                 local_data_dir::Union{String,Nothing}=nothing,
+                 require_forward_secrecy::Bool=false)
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
 
@@ -382,6 +391,7 @@ function connect(; host::String, database::String, user::String,
     if sec == UInt8('S')
         send_msg(c, vcat(pack_i16(HSV2_SSL_CONNECT), pack_i32(0)))
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
+        check_forward_secrecy!(c, require_forward_secrecy)
     elseif sec == UInt8('E')
         throw(SmartWireError("secure_session: authentication failed: $(read_error_body(c)) (frame 'E', security_level $security_level)"))
     elseif sec != UInt8('N')
@@ -598,6 +608,53 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     end
     c.tls = ssl
     c.tls_ctx = ctx
+end
+
+# #134: OpenSSL key-exchange NIDs (obj_mac.h). TLS 1.3 suites report
+# NID_kx_any; the key exchange is then always ephemeral.
+const NID_KX_RSA = Cint(1037)
+const NID_KX_ECDHE = Cint(1038)
+const NID_KX_DHE = Cint(1039)
+const NID_KX_ECDHE_PSK = Cint(1040)
+const NID_KX_DHE_PSK = Cint(1041)
+const NID_KX_ANY = Cint(1063)
+
+"""
+True when a TLS session with this protocol (`SSL_get_version`) and OpenSSL
+key-exchange NID (`SSL_CIPHER_get_kx_nid`) has forward secrecy (#134). TLS
+1.3 always has it. Below TLS 1.3 only an ephemeral (EC)DHE key exchange has
+it; RSA key exchange (NPS 7.2: `AES256-SHA256`) and plain PSK do not.
+"""
+forward_secret(protocol::AbstractString, kx_nid::Integer) =
+    protocol == "TLSv1.3" ||
+    kx_nid in (NID_KX_ECDHE, NID_KX_DHE, NID_KX_ECDHE_PSK, NID_KX_DHE_PSK, NID_KX_ANY)
+
+# #134: runs after SSL_connect and before the first HSV2 user frame, so a
+# refusal sends no user name, password or Kerberos token.
+function check_forward_secrecy!(c::Connection, required::Bool)
+    vp = @ccall "libssl".SSL_get_version(c.tls::Ptr{Cvoid})::Cstring
+    protocol = vp == C_NULL ? "" : unsafe_string(vp)
+    cipher = @ccall "libssl".SSL_get_current_cipher(c.tls::Ptr{Cvoid})::Ptr{Cvoid}
+    kx = Cint(0)
+    name = ""
+    if cipher != C_NULL
+        kx = @ccall "libssl".SSL_CIPHER_get_kx_nid(cipher::Ptr{Cvoid})::Cint
+        np = @ccall "libssl".SSL_CIPHER_get_name(cipher::Ptr{Cvoid})::Cstring
+        name = np == C_NULL ? "" : unsafe_string(np)
+    end
+    forward_secret(protocol, kx) && return nothing
+    if required
+        close(c)
+        throw(SmartWireError(
+            "TLS session without forward secrecy ($protocol $name) refused: " *
+            "require_forward_secrecy is set, so the connection was closed before " *
+            "authentication. The server chose RSA key exchange; NPS 7.2 offers no " *
+            "forward-secret cipher suite."))
+    end
+    @warn "smartwire: TLS session without forward secrecy ($protocol $name): a recorded " *
+          "session can be decrypted later with the server's RSA key; set " *
+          "require_forward_secrecy to refuse such sessions"
+    return nothing
 end
 
 # ---- query channel --------------------------------------------------------------

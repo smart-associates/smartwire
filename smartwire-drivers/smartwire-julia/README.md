@@ -29,6 +29,14 @@ n = SmartWire.execute(conn, "UPDATE customers SET active = false")  # row count
 SmartWire.close(conn)
 ```
 
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver logs one `@warn` per such connection. Pass
+`require_forward_secrecy=true` to refuse the session: the driver closes the
+socket before any authentication byte and throws `SmartWireError` with the
+protocol and cipher. The option needs TLS (`security_level` 2 or 3); a
+cleartext session ignores it.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
