@@ -29,11 +29,19 @@ when your SQL text sends them.
 - With no open transaction, `commit()` and `rollback()` send nothing.
 - After a statement fails inside a transaction, NPS ignores every later
   statement. The driver raises `TransactionAbortedError` (an
-  `InternalError`) for each one. Call `rollback()` to continue.
+  `InternalError`, `sqlstate` 25P02) for each one. Call `rollback()` or
+  send `ROLLBACK` as SQL to continue.
 - `commit()` of a failed transaction sends `ROLLBACK` and raises
-  `TransactionRolledBackError` (an `OperationalError`). Nothing is
-  committed.
-- `conn.autocommit = True` with an open transaction commits it.
+  `TransactionRolledBackError` (an `OperationalError`, `sqlstate` 40000).
+  Nothing is committed. `COMMIT` or `COMMIT WORK` as SQL text in a failed
+  transaction does the same.
+- `conn.autocommit = True` with an open transaction commits it. If the
+  transaction failed, the driver rolls it back, raises
+  `TransactionRolledBackError`, and `autocommit` stays False (as JDBC
+  `setAutoCommit(true)`).
+- A session that announces the PYTHON client type reads the NPS version
+  once, before the first `BEGIN`. This read never runs inside your
+  transaction.
 - `close()` with an open transaction never commits: the server rolls it
   back.
 - A `COMMIT` in the middle of SQL text ends the transaction. The
