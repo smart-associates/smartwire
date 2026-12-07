@@ -119,6 +119,7 @@ class SmartWireStatement implements Statement {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
             runSteps = connection.lastSteps();
+            notices = withCapWarnings(notices, runSteps);
             // #150 (security review): the wire layer stores at most MAX_STEPS
             // results. The statements past it ran on the server (the server
             // did not fail, so the transaction state is not touched), but
@@ -162,6 +163,26 @@ class SmartWireStatement implements Statement {
         if (done == null || done.isEmpty()) return "";
         return " (statement " + (done.size() + 1) + " of the SQL text failed; the " + done.size()
             + " statement(s) before it ran" + (connection.inTransaction() ? ")" : " and are committed)");
+    }
+
+    /**
+     * #150 review M2: maxRows counts the rows of the whole SQL text, so a
+     * later row set can lose rows or come back empty. Say so in a warning,
+     * so an empty set never reads as a set with no rows on the server.
+     * The first set is the normal JDBC case and gets no warning.
+     */
+    private static java.util.List<String> withCapWarnings(java.util.List<String> notices,
+                                                         java.util.List<WireConnection.Step> steps) {
+        if (steps == null) return notices;
+        java.util.List<String> out = null;
+        for (int i = 1; i < steps.size(); i++) {
+            WireConnection.Result r = steps.get(i).rows;
+            if (r == null || r.droppedRows == 0) continue;
+            if (out == null) out = new java.util.ArrayList<>(notices);
+            out.add("maxRows " + r.cap + " counts the rows of all result sets of the SQL text: result set " + (i + 1)
+                + " kept " + r.rows.size() + " row(s) and dropped " + r.droppedRows + " row(s)");
+        }
+        return out == null ? notices : out;
     }
 
     /**

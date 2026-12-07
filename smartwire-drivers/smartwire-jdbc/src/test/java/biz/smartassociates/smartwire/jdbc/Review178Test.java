@@ -11,6 +11,7 @@ public class Review178Test {
 
     public static void main(String[] args) throws Exception {
         metadataFlags();
+        maxRowsWarning();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -24,6 +25,26 @@ public class Review178Test {
         expect("M1 supportsMultipleTransactions() = true (#140)", md.supportsMultipleTransactions(), "");
         expect("M1 supportsStoredProcedures() = true (#137)", md.supportsStoredProcedures(), "");
         expect("M1 supportsGetGeneratedKeys() = false (not supported)", !md.supportsGetGeneratedKeys(), "");
+    }
+
+    /** M2: rows that maxRows drops from a later row set give a warning; an empty set never reads as empty. */
+    static void maxRowsWarning() throws Exception {
+        FakeWire f = new FakeWire();
+        f.select("A", "1").P().T("B").D("2").D("3").C("SELECT").Z()   // capped: set 2 loses 2 rows
+         .select("A", "1").select("B", "2").Z();                        // maxRows 2: nothing dropped
+        SmartWireConnection c = f.connection();
+        try (Statement st = c.createStatement()) {
+            f.wire.maxRows = 1;   // the test connection has no wire for setMaxRows (see MultiResult150Test)
+            st.execute("SELECT 1; SELECT b FROM t");
+            SQLWarning w = st.getWarnings();
+            expect("M2 a warning names the cap and the set", w != null && w.getMessage().contains("maxRows 1")
+                && w.getMessage().contains("result set 2") && w.getMessage().contains("2 row(s)"), w == null ? "null" : w.getMessage());
+            st.getMoreResults();
+            expect("M2 set 2 is empty", !st.getResultSet().next(), "");
+            f.wire.maxRows = 2;
+            st.execute("SELECT 1; SELECT 2");
+            expect("M2 no warning when nothing is dropped", st.getWarnings() == null, st.getWarnings() == null ? "" : st.getWarnings().getMessage());
+        }
     }
 
     static void expect(String what, boolean ok, String detail) {

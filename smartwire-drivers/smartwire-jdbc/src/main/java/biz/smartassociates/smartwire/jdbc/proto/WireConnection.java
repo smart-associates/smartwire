@@ -670,6 +670,8 @@ public final class WireConnection {
     public static final class Result {
         public final String[] colNames; public final int[] oids;
         public final java.util.List<String[]> rows = new java.util.ArrayList<>();
+        /** #150 review M2: rows of this set that maxRows read and dropped, and the cap then. */
+        public long droppedRows; public int cap;
         public Result(String[] n, int[] o){ colNames=n; oids=o; }
         public int cols(){ return colNames.length; }
     }
@@ -1059,7 +1061,7 @@ public final class WireConnection {
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
-                if(maxRows>0 && stored>=maxRows) break;   // #161: read past, never store
+                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
                 if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
                 int n=cur.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
@@ -1127,7 +1129,7 @@ public final class WireConnection {
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
-                if(maxRows>0 && stored>=maxRows) break;   // #161: read past, never store
+                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
                 if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
                 cur.rows.add(decodeDbosTuple(cur.cols())); stored++;
                 break;
