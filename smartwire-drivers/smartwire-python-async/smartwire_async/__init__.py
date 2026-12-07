@@ -79,8 +79,9 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
 _MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
-_MAX_EXT_BLOCK = 16 << 20
-_MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
+_MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
+_MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python
+_MAX_NOTICE_CHARS = 1 << 20  # #156: and at most 1 Mi characters of notice text per statement and per call
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 _T_DOUBLE, _T_INT, _T_FLOAT, _T_DATE, _T_NUMERIC = 2, 3, 4, 6, 7
@@ -319,10 +320,19 @@ def _notice_text(body: bytes) -> str:
 
 
 def _add_notices(keep: List[str], new: List[str]) -> None:
-    """Append, then drop the oldest so at most _MAX_NOTICES remain."""
-    keep.extend(new)
+    """Append, then drop the oldest so at most _MAX_NOTICES notices and at
+    most _MAX_NOTICE_CHARS characters remain. One notice longer than the
+    cap is cut. Result.notices and Connection.notices share the same str
+    objects, so a notice is stored once in memory."""
+    for text in new:
+        if len(text) > _MAX_NOTICE_CHARS:
+            text = text[:_MAX_NOTICE_CHARS - 20] + " [notice truncated]"
+        keep.append(text)
     if len(keep) > _MAX_NOTICES:
         del keep[:len(keep) - _MAX_NOTICES]
+    total = sum(len(t) for t in keep)
+    while total > _MAX_NOTICE_CHARS:
+        total -= len(keep.pop(0))
 
 
 def _trim_float(s: str) -> str:
@@ -392,6 +402,13 @@ class Connection:
         # #156: transaction state, from the command tags (see _ABORT_STATE).
         self._in_tx = False
         self._tx_failed = False
+        # #156 (class F): one call at a time. A second task fails fast with
+        # "connection busy" BEFORE it writes, so answers never interleave.
+        self._busy = False
+        # #156 (class F): True when the stream is at a message boundary with
+        # no answer pending: before the first send, and after the 'Z' of the
+        # last query was read. Any other end of a call closes the connection.
+        self._in_step = True
 
     @property
     def in_transaction(self) -> bool:
@@ -415,18 +432,26 @@ class Connection:
         try:
             return await self._r.readexactly(n)
         except asyncio.IncompleteReadError as e:
+            self._abandon()    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
 
-    async def _malformed(self, msg: str):
-        """The stream is in an unknown state: close the connection and raise."""
-        self._closed = True    # #156: later calls fail at once, never read stale data
+    def _abandon(self) -> None:
+        """#156 (class F): the stream is out of step. Close the connection so
+        that no later call reads the rest of this answer as its own. The
+        server rolls back an open transaction when the connection closes."""
+        self._closed = True
+        self._in_tx = self._tx_failed = False
         try:
             self._w.close()
-        except Exception:
-            pass
+        except Exception as e:   # the transport is already broken
+            print(f"smartwire_async: closing a broken connection failed: {e!r}", file=_sys.stderr)
+
+    async def _malformed(self, msg: str):
+        """The stream is in an unknown state: close the connection and raise."""
+        self._abandon()        # #156: later calls fail at once, never read stale data
         raise SmartWireError("malformed server message: " + msg + "; the connection is closed")
 
     async def _read_ext_cname(self) -> bytearray:
@@ -608,38 +633,54 @@ class Connection:
         the statements before k; the server does not run the rest."""
         if self._closed:                                   # (#29)
             raise SmartWireError("connection closed")
+        if self._busy:
+            # #156 (class F): the protocol has one answer in flight. Refuse
+            # before the write, and leave the running call's state alone.
+            raise SmartWireError("connection busy: another task is running a statement on this"
+                                 " connection; use one connection per task")
+        self.notices = []      # #156: also when the call is refused below
         # #156: empty or blank SQL is refused here and never sent. Nothing
         # can run, and the caller almost always has a bug upstream.
         if not sql or not sql.strip():
             raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
-        if self._tx_failed:
-            # #156: the server would ignore the statement (*ABORT STATE*), and
-            # a COMMIT would roll back. Send nothing that can read as success.
-            kw = _first_keyword(sql)
-            if kw == "COMMIT":
-                await self.query_all("ROLLBACK")
-                raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
-            if kw != "ROLLBACK":
-                raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
+        self._busy = True
+        try:
+            if self._tx_failed:
+                # #156: the server would ignore the statement (*ABORT STATE*),
+                # and a COMMIT would roll back. Send nothing that can read as
+                # success.
+                kw = _first_keyword(sql)
+                if kw == "COMMIT":
+                    await self._run("ROLLBACK")
+                    raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
+                if kw != "ROLLBACK":
+                    raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
+            return await self._run(sql)
+        finally:
+            self._busy = False
+
+    async def _run(self, sql: str) -> List[Result]:
+        """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql)
-        except Exception:
-            # #156: any failure inside a transaction fails the transaction.
-            # The server aborts it on an error; on a client-side failure the
-            # state is unknown, so only ROLLBACK may follow.
-            if self._in_tx:
-                self._tx_failed = True
+        except BaseException:
+            # #156 (class F): a cancel, a timeout, a decode error or any other
+            # exception before the 'Z' leaves the rest of the answer in the
+            # stream. Close the connection. (A server error and the driver's
+            # transaction errors are raised in step, after the 'Z'.)
+            if not self._in_step:
+                self._abandon()
             if self._ext_load_error is None:
                 raise
             # (#29) The server answers our load ERROR frame with "rolled back"
             # and closes the socket; the file error is the cause.
             why, self._ext_load_error = self._ext_load_error, None
-            self._closed = True
-            self._w.close()
+            self._abandon()
             raise SmartWireError(why) from None
 
     async def _query_inner(self, sql: str) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+        self._in_step = False    # #156: an answer is pending until its 'Z'
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
@@ -660,6 +701,7 @@ class Connection:
                 ch = chr(r)
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()
+                    self._in_step = True   # #156: the answer is complete
                     # GH #5: the server is ready again, so the connection is back
                     # in sync and a recorded containment refusal can now be
                     # surfaced as this statement's failure.
@@ -747,7 +789,7 @@ class Connection:
                     # Server error. Drain to ReadyForQuery BEFORE raising, or
                     # the connection desyncs one message per statement.
                     emsg = (await self._read_body()).split(b"\0")[0]
-                    await self._drain_to_ready()
+                    await self._drain_to_ready(res)
                     if self._in_tx:        # #156: NPS aborts the transaction
                         self._tx_failed = True
                     raise SmartWireError(emsg.decode("utf-8", "replace").strip(), results=results)
@@ -833,13 +875,10 @@ class Connection:
         await self.begin()
         try:
             yield self
-        except asyncio.CancelledError:
-            # A cancel can stop a statement mid-answer, so the stream state
-            # is unknown. Close the connection: the server rolls back.
-            self._closed = True
-            self._w.close()
-            raise
         except BaseException:
+            # A cancel or an error in the middle of a statement has already
+            # closed the connection (class F), and the server rolls back.
+            # Otherwise the stream is in step: roll back here.
             if self._in_tx and not self._closed:
                 await self.rollback()   # a failure here raises, chained to the original
             raise
@@ -867,14 +906,20 @@ class Connection:
 
     # After a server error: consume the stream up to ReadyForQuery so the
     # connection stays usable for the next statement.
-    async def _drain_to_ready(self) -> None:
+    async def _drain_to_ready(self, res: Optional[Result] = None) -> None:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
             # #156: 'I' (EmptyQueryResponse) has a length field too, as every
             # message except the external-table channel; read its body.
-            await self._read_body()
+            body = await self._read_body()
+            if r == ord("N"):      # #156: keep a notice that follows the error
+                text = _notice_text(body)
+                _add_notices(self.notices, [text])
+                if res is not None:
+                    _add_notices(res.notices, [text])
             if r == ord("Z"):
+                self._in_step = True   # #156: back in step
                 return
 
     # ---- external tables ----------------------------------------------------

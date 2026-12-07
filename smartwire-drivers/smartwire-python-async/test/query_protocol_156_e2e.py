@@ -113,6 +113,36 @@ async def run(host, user, pwd, db, krb):
         check(await raises(a.commit(), "40000"), "commit() of failed tx: 40000")
         check(not a.in_transaction, "commit() of a failed tx ends it")
 
+        # The server's own "COMMIT ignored" answer: force the path that the
+        # driver normally blocks, by hiding the failure from the driver.
+        await a.query("BEGIN")
+        check(await raises(a.query("SELECT 1/0")), "error in tx (forced path)")
+        a._tx_failed = False
+        check(await raises(a.query("COMMIT"), "40000"), "a COMMIT that the server ignored raises 40000")
+        check(not a.in_transaction, "the ignored COMMIT ended the transaction")
+
+        # class F: a second call while one runs fails fast; the first gets its answer
+        await a.execute(f"INSERT INTO {TABLE} SELECT a + 100 FROM {TABLE}")
+        for _ in range(5):
+            await a.execute(f"INSERT INTO {TABLE} SELECT a + (SELECT MAX(a) FROM {TABLE}) FROM {TABLE}")
+        n = int((await a.query(f"SELECT COUNT(*) FROM {TABLE}")).rows[0][0])
+        big = f"SELECT x.a, y.a FROM {TABLE} x CROSS JOIN {TABLE} y"
+        t = asyncio.create_task(a.query(big))
+        await asyncio.sleep(0)
+        check(await raises(a.query("SELECT 1"), text="busy"), "a concurrent call says busy")
+        check(len((await t).rows) == n * n, "the running call gets all its rows")
+        check((await a.query("SELECT 46")).rows == [["46"]], "in step after the busy refusal")
+
+        # class F: a timeout mid-answer closes the connection; it never reads stale data
+        c = await conn()
+        try:
+            await asyncio.wait_for(c.query(big), 0.05)
+            check(False, f"the timeout did not fire ({n * n} rows came first)")
+        except asyncio.TimeoutError:
+            check(c._closed, "a timeout mid-answer closes the connection")
+            check(await raises(c.query("SELECT 47"), text="closed"), "the next query says closed")
+        await c.close()
+
         # 4. multi-statement SQL
         rs = await a.query_all("SELECT 1 AS x; SELECT 2 AS y")
         check(len(rs) == 2 and rs[0].rows == [["1"]] and rs[1].rows == [["2"]]
@@ -124,7 +154,7 @@ async def run(host, user, pwd, db, krb):
         except sw.SmartWireError as e:
             check(len(e.results) == 1 and e.results[0].rows == [["1"]], f"earlier result readable: {e.results}")
         rs = await a.query_all(f"INSERT INTO {TABLE} VALUES (5); SELECT COUNT(*) FROM {TABLE}")
-        check(rs[0].update_count == 1 and rs[1].rows == [["5"]], f"DML + SELECT: {rs}")
+        check(rs[0].update_count == 1 and rs[1].rows == [[str(n + 1)]], f"DML + SELECT: {rs}")
         check((await a.query("SELECT 45")).rows == [["45"]], "in step at the end")
     finally:
         try:

@@ -75,6 +75,23 @@ class FakeNps:
         self.in_tx = False
         self.aborted = False
         self.extra_notices = 0  # notices to send before the next SELECT
+        self.slow = set()       # first SQL words whose answer comes in 2 parts
+
+    def special(self, sql: str):
+        """Answers that break the driver's parser (class F of the brief)."""
+        if sql == "BADUTF":       # a 'D' value that is not UTF-8
+            t = struct.pack(">h", 1) + b"c\0" + struct.pack(">ihib", 23, 4, -1, 0)
+            d = b"\x80" + struct.pack(">i", 6) + b"\xff\xfe"
+            return frame("T", t) + frame("D", d) + tag("SELECT") + z()
+        if sql == "YBEFOREX":     # a dbos tuple with no descriptor
+            return frame("Y", b"\0" * 8) + tag("SELECT") + z()
+        if sql == "ERRNOTICE":    # a notice after the error, before 'Z'
+            return error("boom") + notice("after the error") + z()
+        if sql == "BIGNOTICES":   # 5 notices of 300 000 characters each
+            return b"".join(notice(chr(ord("a") + i) * 300000) for i in range(5)) + tag("SELECT") + z()
+        if sql in ("SLOW", "HANGUP"):
+            return select("x", "SLOW") + z()
+        return None
 
     def stmt(self, s: str) -> (bytes, bool):
         """One statement. Returns (frames, stop) where stop means an error."""
@@ -138,7 +155,21 @@ class FakeNps:
                 assert head == b"P\xff\xff\xff\xff", head
                 sql = (await reader.readuntil(b"\0"))[:-1].decode()
                 self.sent.append(sql)
-                writer.write(self.answer(sql))
+                data = self.special(sql)
+                if data is None:
+                    data = self.answer(sql)
+                if sql.split(" ")[0] in self.slow:
+                    # Send the answer in two parts with a pause: a cancel or a
+                    # timeout in the pause stops the driver mid-message.
+                    writer.write(data[:20])
+                    await writer.drain()
+                    await asyncio.sleep(0.3)
+                    data = data[20:]
+                if sql == "HANGUP":       # the server dies mid-message
+                    writer.write(data[:12])
+                    await writer.drain()
+                    break
+                writer.write(data)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
@@ -377,9 +408,144 @@ async def t_multi(conn, nps):
     check(not conn.in_transaction, "ROLLBACK ends it")
 
 
+# ---- class F: never leave the connection out of step -------------------------
+# After the send, the stream is in step only when the driver has read the 'Z'.
+# Any other end of the call must close the connection. The next call then
+# raises "connection closed", and never reads the answer of another query.
+
+async def expect_closed(conn, what):
+    check(conn._closed, f"{what}: the connection is closed")
+    check(not conn.in_transaction and not conn.transaction_failed, f"{what}: transaction flags cleared")
+    try:
+        r = await conn.query("SELECT 42")
+        check(False, f"{what}: the next query must not return data: {r}")
+    except SmartWireError as e:
+        check("closed" in str(e), f"{what}: next query says closed: {e}")
+
+
+async def t_cancel_mid_row(conn, nps):
+    nps.slow.add("SLOW")
+    try:
+        await asyncio.wait_for(conn.query("SLOW"), 0.1)
+        check(False, "the timeout must fire")
+    except asyncio.TimeoutError:
+        pass
+    await asyncio.sleep(0.4)   # the rest of the answer arrives
+    await expect_closed(conn, "cancel mid-row")
+
+
+async def t_cancel_in_tx(conn, nps):
+    nps.slow.add("SLOW")
+    await conn.begin()
+    try:
+        await asyncio.wait_for(conn.query("SLOW"), 0.1)
+    except asyncio.TimeoutError:
+        pass
+    await expect_closed(conn, "cancel in a transaction")
+
+
+async def t_cancel_begin(conn, nps):
+    nps.slow.add("BEGIN")
+
+    async def body():
+        async with conn.transaction():
+            await conn.query("INSERT INTO SWY_T VALUES (1)")
+    try:
+        await asyncio.wait_for(body(), 0.1)
+    except asyncio.TimeoutError:
+        pass
+    await asyncio.sleep(0.4)
+    check("INSERT INTO SWY_T VALUES (1)" not in nps.sent, "the block did not run")
+    await expect_closed(conn, "cancel during begin")
+
+
+async def t_cancel_commit(conn, nps):
+    nps.slow.add("COMMIT")
+    await conn.begin()
+    await conn.query("INSERT INTO SWY_T VALUES (1)")
+    try:
+        await asyncio.wait_for(conn.commit(), 0.1)
+    except asyncio.TimeoutError:
+        pass
+    await asyncio.sleep(0.4)
+    await expect_closed(conn, "cancel during commit")
+
+
+async def t_bad_utf8(conn, nps):
+    try:
+        await conn.query("BADUTF")
+        check(False, "a row that is not UTF-8 must raise")
+    except Exception as e:
+        check(isinstance(e, (SmartWireError, UnicodeDecodeError)), f"raises: {type(e).__name__}")
+    await expect_closed(conn, "bad UTF-8")
+
+
+async def t_y_before_x(conn, nps):
+    try:
+        await conn.query("YBEFOREX")
+        check(False, "'Y' before 'X' must raise")
+    except SmartWireError:
+        pass
+    await expect_closed(conn, "'Y' before 'X'")
+
+
+async def t_hangup(conn, nps):
+    try:
+        await conn.query("HANGUP")
+        check(False, "a server that dies mid-message must raise")
+    except SmartWireError as e:
+        check("closed" in str(e), str(e))
+    await expect_closed(conn, "hang-up")
+
+
+async def t_concurrent(conn, nps):
+    nps.slow.add("SLOW")
+    a = asyncio.create_task(conn.query("SLOW"))
+    await asyncio.sleep(0.05)
+    try:
+        await conn.query("SELECT 9")
+        check(False, "a second call while one runs must raise")
+    except SmartWireError as e:
+        check("busy" in str(e), f"says busy: {e}")
+    check(nps.sent == ["SLOW"], f"the second call sent nothing: {nps.sent}")
+    check((await a).rows == [["SLOW"]], "the first call gets its own answer")
+    check(await one(conn, "SELECT 11") == [["11"]], "the next call gets its own answer")
+
+
+async def t_notices_reset_on_refusal(conn, nps):
+    await conn.query("SHOW DATESTYLE")
+    check(conn.notices != [], "notices of SHOW")
+    try:
+        await conn.query("  ")
+    except SmartWireError:
+        pass
+    check(conn.notices == [], f"a refused call resets conn.notices: {conn.notices}")
+
+
+async def t_notices_after_error(conn, nps):
+    try:
+        await conn.query("ERRNOTICE")
+        check(False, "ERRNOTICE raises")
+    except SmartWireError as e:
+        check("boom" in str(e), str(e))
+    check(conn.notices == ["after the error"], f"a notice after the error is kept: {conn.notices}")
+    check(await one(conn, "SELECT 42") == [["42"]], "in step after ERRNOTICE")
+
+
+async def t_notice_byte_cap(conn, nps):
+    r = await conn.query("BIGNOTICES")
+    total = sum(len(n) for n in r.notices)
+    check(total <= 1 << 20, f"at most 1 MiB of notice text per statement: {total}")
+    check(r.notices[-1] == "e" * 300000 and [n[0] for n in r.notices] == ["c", "d", "e"], f"the oldest dropped: {[n[0] for n in r.notices]}")
+    check(sum(len(n) for n in conn.notices) <= 1 << 20, "conn.notices is capped too")
+
+
 async def main():
     tests = [t_empty, t_empty_query_response, t_comment_only, t_notices, t_tx_sql_text,
-             t_abort_state_tag, t_tx_api_repeatable, t_tx_context_manager, t_multi]
+             t_abort_state_tag, t_tx_api_repeatable, t_tx_context_manager, t_multi,
+             t_cancel_mid_row, t_cancel_in_tx, t_cancel_begin, t_cancel_commit, t_bad_utf8,
+             t_y_before_x, t_hangup, t_concurrent, t_notices_reset_on_refusal,
+             t_notices_after_error, t_notice_byte_cap]
     only = sys.argv[1:]
     failed = 0
     for t in tests:
