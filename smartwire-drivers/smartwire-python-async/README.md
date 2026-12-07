@@ -36,6 +36,39 @@ One in-flight statement per connection (the protocol is request/response);
 open a connection per task, or several, and `asyncio.gather` them - the
 asyncpg model.
 
+## Statements, notices and transactions
+
+- `query(sql)` runs ONE statement and returns one `Result`. SQL text with
+  more than one statement raises `SmartWireError`: the server has run all
+  of them, and `e.results` holds every result.
+- `query_all(sql)` runs SQL text with one or more statements and returns
+  one `Result` per statement, in order. On an error in statement k,
+  `e.results` holds the results before k.
+- Empty or blank SQL raises `SmartWireError` and the driver sends nothing.
+- `Result.notices` holds the server notices of a statement, for example
+  the plan of `EXPLAIN` and the answer of `SHOW`. `conn.notices` holds the
+  notices of the last call. Both keep at most 100.
+- `Result.command_tag` holds the server tag, for example `INSERT 0 5`.
+
+```python
+async with conn.transaction():          # commits at the end of the block,
+    await conn.execute("INSERT ...")    # rolls back if the block raises
+
+await conn.begin()
+await conn.execute("UPDATE ...")
+await conn.commit()                     # or await conn.rollback()
+```
+
+Without `begin()` each statement commits on its own. SQL text `BEGIN`,
+`COMMIT` and `ROLLBACK` share the state of the API (`conn.in_transaction`).
+After an error inside a transaction, NPS ignores later statements and
+answers `COMMIT` with a rollback, with no error. The driver therefore:
+
+- refuses every statement except `ROLLBACK` with `sqlstate` `25P02` and
+  does not send it;
+- answers `COMMIT` (API or SQL text) with a `ROLLBACK` and raises with
+  `sqlstate` `40000`.
+
 ## Kerberos authentication
 
 ```python

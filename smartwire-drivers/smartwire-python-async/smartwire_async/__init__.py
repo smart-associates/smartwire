@@ -23,6 +23,10 @@
 #     res = await conn.query_params(
 #         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
 #     n = await conn.execute("UPDATE customers SET active = false")
+#     async with conn.transaction():     # #156: commit, or roll back on error
+#         await conn.execute("DELETE FROM customers WHERE active = false")
+#     plans = (await conn.query("EXPLAIN SELECT * FROM customers")).notices
+#     results = await conn.query_all("SELECT 1; SELECT 2")   # one Result each
 #     await conn.close()
 #
 # One in-flight statement per connection (the protocol is strictly
@@ -31,6 +35,7 @@
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import os as _os
 import ssl as _ssl
@@ -75,6 +80,8 @@ _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
 _MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
 _MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
+_MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python
+_MAX_NOTICE_CHARS = 1 << 20  # #156: and at most 1 Mi characters of notice text per statement and per call
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
 _T_DOUBLE, _T_INT, _T_FLOAT, _T_DATE, _T_NUMERIC = 2, 3, 4, 6, 7
@@ -96,7 +103,31 @@ def _latin9(b: bytes) -> str:
 
 
 class SmartWireError(Exception):
-    """The server's error text (or a clear client-side message), verbatim."""
+    """The server's error text (or a clear client-side message), verbatim.
+
+    `results` holds the results of the statements that completed before
+    the error, in order (#156: multi-statement SQL, see query_all).
+    `sqlstate` is set for the driver's transaction errors (#156): "25P02"
+    (the transaction is aborted), "40000" (rolled back, not committed),
+    "25001" (a transaction is already open). Otherwise it is None: the
+    NPS ErrorResponse carries no SQLSTATE."""
+
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None,
+                 sqlstate: Optional[str] = None):
+        super().__init__(message)
+        self.results: List[Result] = results if results is not None else []
+        self.sqlstate = sqlstate
+
+
+# #156: NPS answers every statement after an error in a transaction with the
+# tag "*ABORT STATE*" and NO error, and answers COMMIT with the tag "COMMIT"
+# while it rolls back. ReadyForQuery has no transaction-status byte. So the
+# driver follows the command tags itself and refuses to let either read as
+# success.
+_ABORT_STATE = "*ABORT STATE*"
+_TX_ABORTED = ("the transaction is aborted because an earlier statement failed; roll back"
+               " (rollback() or ROLLBACK) before the next statement")
+_TX_ROLLED_BACK = "the transaction was rolled back, not committed: a statement in it failed"
 
 
 @dataclass
@@ -104,10 +135,15 @@ class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
     lists of str (None = SQL NULL) rendered exactly as the appliance's text
     format. `update_count` is the affected-row count for DML (-1 if the
-    command tag carried none)."""
+    command tag carried none). `command_tag` is the server's tag for the
+    statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
+    the server notices of the statement (EXPLAIN plans, SHOW answers,
+    warnings), without the "NOTICE:" prefix, at most 100."""
     columns: List[Tuple[str, int]] = field(default_factory=list)
     rows: List[List[Optional[str]]] = field(default_factory=list)
     update_count: int = -1
+    command_tag: str = ""
+    notices: List[str] = field(default_factory=list)
 
 
 class _Dbos:
@@ -252,6 +288,53 @@ class _Dbos:
         return self._varying(rec, p).decode("utf-8", "replace")
 
 
+def _first_keyword(sql: str) -> str:
+    """#156: the first SQL word, upper case, after blanks and comments."""
+    i, n = 0, len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            i = n if e < 0 else e + 1
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0:
+                return ""
+            i = e + 2
+        else:
+            break
+    j = i
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper()
+
+
+def _notice_text(body: bytes) -> str:
+    """#156: a NoticeResponse body as text: no NUL, no "NOTICE:" prefix
+    (as smartwire-python)."""
+    text = body.split(b"\0")[0].decode("utf-8", "replace")
+    if text.startswith("NOTICE:"):
+        text = text[len("NOTICE:"):]
+    return text.strip()
+
+
+def _add_notices(keep: List[str], new: List[str]) -> None:
+    """Append, then drop the oldest so at most _MAX_NOTICES notices and at
+    most _MAX_NOTICE_CHARS characters remain. One notice longer than the
+    cap is cut. Result.notices and Connection.notices share the same str
+    objects, so a notice is stored once in memory."""
+    for text in new:
+        if len(text) > _MAX_NOTICE_CHARS:
+            text = text[:_MAX_NOTICE_CHARS - 20] + " [notice truncated]"
+        keep.append(text)
+    if len(keep) > _MAX_NOTICES:
+        del keep[:len(keep) - _MAX_NOTICES]
+    total = sum(len(t) for t in keep)
+    while total > _MAX_NOTICE_CHARS:
+        total -= len(keep.pop(0))
+
+
 def _trim_float(s: str) -> str:
     return s[:-2] if s.endswith(".0") else s
 
@@ -313,6 +396,30 @@ class Connection:
         # server ends the session, so _closed fails every later call at once.
         self._ext_load_error: Optional[str] = None
         self._closed = False
+        # #156: the notices of the last query()/query_all() call, at most 100
+        # (the oldest dropped), as cursor.notices in smartwire-python.
+        self.notices: List[str] = []
+        # #156: transaction state, from the command tags (see _ABORT_STATE).
+        self._in_tx = False
+        self._tx_failed = False
+        # #156 (class F): one call at a time. A second task fails fast with
+        # "connection busy" BEFORE it writes, so answers never interleave.
+        self._busy = False
+        # #156 (class F): True when the stream is at a message boundary with
+        # no answer pending: before the first send, and after the 'Z' of the
+        # last query was read. Any other end of a call closes the connection.
+        self._in_step = True
+
+    @property
+    def in_transaction(self) -> bool:
+        """True while a transaction (BEGIN) is open on the server."""
+        return self._in_tx
+
+    @property
+    def transaction_failed(self) -> bool:
+        """True when a statement of the open transaction failed: only
+        ROLLBACK can run until the transaction ends."""
+        return self._tx_failed
 
     # ---- transport (message envelope is BIG-endian) ------------------------
 
@@ -325,17 +432,27 @@ class Connection:
         try:
             return await self._r.readexactly(n)
         except asyncio.IncompleteReadError as e:
+            self._abandon()    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
 
-    async def _malformed(self, msg: str):
-        """The stream is in an unknown state: close the connection and raise."""
+    def _abandon(self) -> None:
+        """#156 (class F): the stream is out of step. Close the connection so
+        that no later call reads the rest of this answer as its own. The
+        server rolls back an open transaction when the connection closes."""
+        self._closed = True
+        self._in_tx = self._tx_failed = False
+        self._ext_refused = None
         try:
             self._w.close()
-        except Exception:
-            pass
+        except Exception as e:   # the transport is already broken
+            print(f"smartwire_async: closing a broken connection failed: {e!r}", file=_sys.stderr)
+
+    async def _malformed(self, msg: str):
+        """The stream is in an unknown state: close the connection and raise."""
+        self._abandon()        # #156: later calls fail at once, never read stale data
         raise SmartWireError("malformed server message: " + msg + "; the connection is closed")
 
     async def _read_ext_cname(self) -> bytearray:
@@ -495,29 +612,88 @@ class Connection:
     # ---- public API ---------------------------------------------------------
 
     async def query(self, sql: str) -> Result:
-        """Run a SQL statement. Row-returning statements fill columns/rows;
+        """Run ONE SQL statement. Row-returning statements fill columns/rows;
         DDL/DML set update_count. Raises SmartWireError on server error (the
-        connection remains usable — the driver drains to ready)."""
+        connection remains usable — the driver drains to ready).
+
+        #156: SQL text with more than one statement raises SmartWireError
+        (the server has run all of them; e.results holds every result).
+        Use query_all() for multi-statement SQL."""
+        results = await self.query_all(sql)
+        if len(results) > 1:
+            raise SmartWireError(
+                f"the SQL text has {len(results)} statements and the server ran all of them;"
+                " query() returns one result: use query_all() for multi-statement SQL",
+                results=results)
+        return results[0] if results else Result()
+
+    async def query_all(self, sql: str) -> List[Result]:
+        """Run SQL text with one or more statements. Returns one Result per
+        statement, in order (#156). Comment-only SQL returns []. On a server
+        error in statement k, SmartWireError.results holds the results of
+        the statements before k; the server does not run the rest."""
         if self._closed:                                   # (#29)
+            self.notices = []  # #156: no stale notices from an earlier call
             raise SmartWireError("connection closed")
+        if self._busy:
+            # #156 (class F): the protocol has one answer in flight. Refuse
+            # before the write, and leave the running call's state alone.
+            raise SmartWireError("connection busy: another task is running a statement on this"
+                                 " connection; use one connection per task")
+        self.notices = []      # #156: also when the call is refused below
+        # #156: empty or blank SQL is refused here and never sent. Nothing
+        # can run, and the caller almost always has a bug upstream.
+        if not sql or not sql.strip():
+            raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
+        self._busy = True
+        try:
+            if self._tx_failed:
+                # #156: the server would ignore the statement (*ABORT STATE*),
+                # and a COMMIT would roll back. Send nothing that can read as
+                # success.
+                kw = _first_keyword(sql)
+                if kw == "COMMIT":
+                    await self._run("ROLLBACK")
+                    raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
+                if kw != "ROLLBACK":
+                    raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
+            return await self._run(sql)
+        finally:
+            self._busy = False
+
+    async def _run(self, sql: str) -> List[Result]:
+        """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql)
-        except Exception:
+        except BaseException:
+            # #156 (class F): a cancel, a timeout, a decode error or any other
+            # exception before the 'Z' leaves the rest of the answer in the
+            # stream. Close the connection. (A server error and the driver's
+            # transaction errors are raised in step, after the 'Z'.)
+            if not self._in_step:
+                self._abandon()
             if self._ext_load_error is None:
                 raise
             # (#29) The server answers our load ERROR frame with "rolled back"
             # and closes the socket; the file error is the cause.
             why, self._ext_load_error = self._ext_load_error, None
-            self._closed = True
-            self._w.close()
+            self._abandon()
             raise SmartWireError(why) from None
 
-    async def _query_inner(self, sql: str) -> Result:
+    async def _query_inner(self, sql: str) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+        self._in_step = False    # #156: an answer is pending until its 'Z'
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
+        # #156: multi-statement SQL sends T/D/C for each statement before one
+        # 'Z'. A CommandComplete 'C' ends one statement: it closes the
+        # current Result and starts the next, so result sets never merge.
+        results: List[Result] = []
         res = Result()
+        self.notices = []
+        abort_state = False      # #156: the server ignored a statement
+        commit_ignored = False   # #156: COMMIT of an aborted transaction
         self._dbos = None            # descriptor is per-statement
         unload = None
         try:
@@ -527,6 +703,7 @@ class Connection:
                 ch = chr(r)
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()
+                    self._in_step = True   # #156: the answer is complete
                     # GH #5: the server is ready again, so the connection is back
                     # in sync and a recorded containment refusal can now be
                     # surfaced as this statement's failure.
@@ -534,9 +711,27 @@ class Connection:
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
-                    return res
-                if ch == "I":          # EmptyQueryResponse: no length field
-                    return res
+                    if res.columns or res.rows:    # rows with no 'C': keep them
+                        results.append(res)
+                    elif res.notices:              # notices after the last 'C'
+                        if results:
+                            _add_notices(results[-1].notices, res.notices)
+                        else:                      # no statement result at all
+                            results.append(res)
+                    if commit_ignored:
+                        raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                                             sqlstate="40000", results=results)
+                    if abort_state:
+                        raise SmartWireError("the server ignored the statement: " + _TX_ABORTED,
+                                             sqlstate="25P02", results=results)
+                    return results
+                if ch == "I":
+                    # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
+                    # length field (1, body NUL), and a 'Z' always follows.
+                    # Returning here left the body and the 'Z' in the stream,
+                    # so every later query read the answer of the one before.
+                    await self._read_body()
+                    continue
                 if ch == "T":          # row descriptor
                     body = await self._read_body()
                     n = struct.unpack(">h", body[:2])[0]
@@ -571,18 +766,50 @@ class Connection:
                         raise SmartWireError("'Y' before 'X'")
                     res.rows.append(self._dbos.decode(body, len(res.columns)))
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
-                    tag = (await self._read_body()).split(b"\0")[0].split()
-                    if len(tag) >= 3 and tag[0] == b"INSERT":
+                    res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
+                    tag = res.command_tag.split()
+                    if len(tag) >= 3 and tag[0] == "INSERT":
                         res.update_count = int(tag[2])
-                    elif len(tag) >= 2 and tag[0] in (b"UPDATE", b"DELETE"):
+                    elif len(tag) >= 2 and tag[0] in ("UPDATE", "DELETE"):
                         res.update_count = int(tag[1])
+                    # #156: follow the transaction state. BEGIN WORK, COMMIT
+                    # WORK and ROLLBACK WORK give the plain tags.
+                    head = tag[0].upper() if tag else ""
+                    if res.command_tag == _ABORT_STATE:
+                        abort_state = True
+                        self._in_tx = self._tx_failed = True
+                    elif head == "BEGIN":
+                        self._in_tx, self._tx_failed = True, False
+                    elif head in ("COMMIT", "ROLLBACK"):
+                        if head == "COMMIT" and any("COMMIT ignored" in n for n in res.notices):
+                            commit_ignored = True
+                        self._in_tx = self._tx_failed = False
+                    results.append(res)        # #156: this statement is complete
+                    res = Result()
+                    self._dbos = None
                 elif ch == "E":
                     # Server error. Drain to ReadyForQuery BEFORE raising, or
                     # the connection desyncs one message per statement.
                     emsg = (await self._read_body()).split(b"\0")[0]
-                    await self._drain_to_ready()
-                    raise SmartWireError(emsg.decode("utf-8", "replace").strip())
-                elif ch in "NPL":      # notice / portal / log
+                    await self._drain_to_ready(res)
+                    if self._in_tx:        # #156: NPS aborts the transaction
+                        self._tx_failed = True
+                    text = emsg.decode("utf-8", "replace").strip()
+                    # #156: a containment refusal recorded during this
+                    # statement belongs to THIS error. Left set, it failed
+                    # the next statement instead (GH #5 refusal at 'Z').
+                    refused = getattr(self, "_ext_refused", None)
+                    if refused is not None:
+                        self._ext_refused = None
+                        text = f"{text}; also: {refused}"
+                    raise SmartWireError(text, results=results)
+                elif ch == "N":
+                    # #156: NoticeResponse. EXPLAIN and SHOW give their answer
+                    # only as a notice; it must reach the caller.
+                    text = _notice_text(await self._read_body())
+                    _add_notices(res.notices, [text])
+                    _add_notices(self.notices, [text])
+                elif ch in "PL":       # portal / log
                     await self._read_body()
                 # ---- external-table data channel (REMOTESOURCE 'odbc') -----
                 elif ch == "u":
@@ -600,10 +827,72 @@ class Connection:
                 elif ch == "e":
                     await self._ext_receive_log()
                 else:
-                    raise SmartWireError(f"unexpected message type 0x{r:02x}")
+                    # #156: the stream position is unknown after an unknown
+                    # message. Close the connection: never read the next
+                    # statement's answer as this one's.
+                    await self._malformed(f"unexpected message type 0x{r:02x}")
         finally:
             if unload is not None:
                 unload.close()         # never leak the handle on an error path
+
+    # ---- transactions (#156) --------------------------------------------
+    # Without begin() every statement commits on its own (NPS auto-commit).
+    # SQL text BEGIN / COMMIT / ROLLBACK works too: the driver follows the
+    # command tags, so the API and the SQL text share one state.
+
+    async def begin(self) -> None:
+        """Open a transaction. Raises if one is already open."""
+        if self._in_tx:
+            raise SmartWireError("a transaction is already open: commit() or rollback() it first",
+                                 sqlstate="25001")
+        await self.query_all("BEGIN")
+        if not self._in_tx:
+            raise SmartWireError("BEGIN did not open a transaction")
+
+    async def commit(self) -> None:
+        """Commit the open transaction. If a statement in it failed, send
+        ROLLBACK and raise (sqlstate 40000): nothing reads as committed.
+        With no open transaction, do nothing (auto-commit already ran)."""
+        if not self._in_tx:
+            return
+        if self._tx_failed:
+            await self.query_all("ROLLBACK")
+            raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
+        try:
+            await self.query_all("COMMIT")
+        except SmartWireError as e:
+            if e.sqlstate == "40000":
+                raise
+            if self._in_tx and not self._closed:
+                await self.query_all("ROLLBACK")
+            raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
+                                 sqlstate="40000") from e
+        if self._in_tx:
+            raise SmartWireError("COMMIT did not end the transaction", sqlstate="40000")
+
+    async def rollback(self) -> None:
+        """Roll back the open transaction. With none open, do nothing."""
+        if not self._in_tx:
+            return
+        await self.query_all("ROLLBACK")
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        """`async with conn.transaction():` runs the block in a transaction.
+        It commits when the block ends normally, and rolls back when the
+        block raises. A block that swallowed a failed statement does not
+        commit: commit() rolls back and raises (sqlstate 40000)."""
+        await self.begin()
+        try:
+            yield self
+        except BaseException:
+            # A cancel or an error in the middle of a statement has already
+            # closed the connection (class F), and the server rolls back.
+            # Otherwise the stream is in step: roll back here.
+            if self._in_tx and not self._closed:
+                await self.rollback()   # a failure here raises, chained to the original
+            raise
+        await self.commit()
 
     async def execute(self, sql: str) -> int:
         """DDL/DML helper: the affected-row count (0 when the tag has none)."""
@@ -619,6 +908,10 @@ class Connection:
         return await self.query(_render_params(sql, params))
 
     async def close(self) -> None:
+        # #156: a closed connection has no transaction; the server rolls an
+        # open one back when the socket closes.
+        self._closed = True
+        self._in_tx = self._tx_failed = False
         self._w.close()
         try:
             await self._w.wait_closed()
@@ -627,14 +920,20 @@ class Connection:
 
     # After a server error: consume the stream up to ReadyForQuery so the
     # connection stays usable for the next statement.
-    async def _drain_to_ready(self) -> None:
+    async def _drain_to_ready(self, res: Optional[Result] = None) -> None:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
-            if r == ord("I"):
-                continue
-            await self._read_body()
+            # #156: 'I' (EmptyQueryResponse) has a length field too, as every
+            # message except the external-table channel; read its body.
+            body = await self._read_body()
+            if r == ord("N"):      # #156: keep a notice that follows the error
+                text = _notice_text(body)
+                _add_notices(self.notices, [text])
+                if res is not None:
+                    _add_notices(res.notices, [text])
             if r == ord("Z"):
+                self._in_step = True   # #156: back in step
                 return
 
     # ---- external tables ----------------------------------------------------

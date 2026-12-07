@@ -15,7 +15,12 @@ Python ≥3.9.
 security_level,kerberos])` → `await conn.query(sql)` (Result: columns
 [(name,oid)], rows of str|None, update_count), `await conn.query_params(sql,
 [..])` (injection-safe `?`), `await conn.execute(sql)` (count),
-`await conn.close()`. One in-flight statement per connection — gather over
+`await conn.close()`. #156: `query()` runs ONE statement (multi-statement
+SQL raises); `await conn.query_all(sql)` returns one Result per statement;
+`Result.notices`/`conn.notices` hold server notices (EXPLAIN, SHOW);
+`begin()`/`commit()`/`rollback()` and `async with conn.transaction():`;
+after an error in a transaction only ROLLBACK runs (25P02), COMMIT rolls
+back and raises (40000). Empty SQL raises and is not sent. One in-flight statement per connection — gather over
 multiple connections for concurrency (asyncpg model).
 
 ## Kerberos (`kerberos=True`)
