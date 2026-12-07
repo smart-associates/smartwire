@@ -15,11 +15,12 @@
 //! against a passive observer but NO protection against an active
 //! man-in-the-middle, so it warns once per process.
 //!
-//! OpenSSL's security level is dropped to 0 regardless, because classic NPS 7
-//! racks present certificates (small keys, MD5/SHA-1) that modern defaults
-//! reject outright. That governs PARAMETER STRENGTH, not whether the
-//! certificate is checked — the same distinction our JDBC driver draws with
-//! X509ExtendedTrustManager.
+//! (#179) Protocol floor TLS 1.2 and OpenSSL security level 1. Measured on
+//! NPS 7.2 and 11.2: both refuse TLS 1.0 and 1.1, and neither needs level 0.
+//! A stock NPS 7.x certificate (RSA 1024, MD5) connects at level 1 with
+//! verification off (with verification on it fails anyway: expired, no
+//! subjectAltName). The level governs PARAMETER STRENGTH, not whether the
+//! certificate is checked; ssl_verify decides that.
 
 use std::io::{Read, Write};
 use std::os::raw::{c_int, c_long, c_ulong, c_void};
@@ -50,6 +51,10 @@ extern "C" {
     fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
     fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
     fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
+    // --- (#179) the reason of a failed handshake ---------------------------
+    fn ERR_get_error() -> c_ulong;
+    fn ERR_clear_error();
+    fn ERR_error_string_n(e: c_ulong, buf: *mut i8, len: usize);
     fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_set_cipher_list(ctx: *mut SSL_CTX, list: *const i8) -> c_int;
@@ -109,7 +114,11 @@ const SSL_VERIFY_NONE: c_int = 0;
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55; // SSL_set_tlsext_host_name macro
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123; // SSL_CTX_set_min_proto_version macro
-const TLS1_VERSION: c_long = 0x0301;
+/// (#179) TLS 1.2: both appliances refuse TLS 1.0 and 1.1 (measured).
+const TLS1_2_VERSION: c_long = 0x0303;
+/// (#179) OpenSSL security level 1 (80-bit): accepts the RSA-1024 key of a
+/// stock NPS 7.x certificate; level 0 is not needed (measured).
+const SECURITY_LEVEL: c_int = 1;
 /// Treat any certificate in the trust store as a trust ANCHOR, not just a
 /// self-signed root. Required for pinning: appliance certificates are not
 /// necessarily self-signed (one measured is a leaf CN=PSPL issued by CN=NTZA,
@@ -201,17 +210,17 @@ impl SslStream {
         unsafe {
             let ctx = SSL_CTX_new(TLS_client_method());
             if ctx.is_null() { return Err(Error("SSL_CTX_new failed".into())); }
-            // Accept the weak self-signed certs old NPS 7 appliances present.
-            // This governs PARAMETER STRENGTH, not whether we verify; ssl_verify
-            // below is what decides that.
-            SSL_CTX_set_security_level(ctx, 0);
-            // Both of these are additionally REQUIRED, measured live on a real
-            // rack by the C driver (see smartwire.c's TLS notes): OpenSSL 3 and
-            // distro crypto policies refuse the appliance's legacy protocol
-            // before any certificate is even considered. set_security_level
-            // alone is not enough because the DEFAULT cipher list has the
-            // security level baked into it.
-            SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_VERSION, std::ptr::null_mut());
+            // (#179) Level 1 accepts the RSA-1024 key of a stock NPS 7.x
+            // certificate. This governs PARAMETER STRENGTH, not whether we
+            // verify; ssl_verify below decides that. The cipher list repeats
+            // the level, because a distro crypto policy bakes its own level
+            // into the DEFAULT list.
+            SSL_CTX_set_security_level(ctx, SECURITY_LEVEL);
+            // (#179) Never offer TLS 1.0 or 1.1: both appliances refuse them.
+            if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, std::ptr::null_mut()) != 1 {
+                SSL_CTX_free(ctx);
+                return Err(Error("could not set the TLS 1.2 minimum protocol version".into()));
+            }
             // Naming a certificate to trust and then not verifying against it is
             // never intended, so a root cert on its own implies Ca.
             let effective = match (verify, root_cert) {
@@ -285,12 +294,21 @@ impl SslStream {
                 SSL_free(ssl); SSL_CTX_free(ctx);
                 return Err(Error("SSL_set_fd failed".into()));
             }
+            // (#179) The error queue must hold only this handshake's reasons.
+            ERR_clear_error();
             let rc = SSL_connect(ssl);
             if rc != 1 {
                 let code = SSL_get_error(ssl, rc);
+                let reasons = take_err_reasons();
+                // (#179) A protocol-version failure first, in every mode: the
+                // server offers only TLS 1.0 or 1.1, below the driver's floor.
+                let detail = if is_protocol_version_failure(&reasons) {
+                    format!("{TLS_VERSION_FIX} (OpenSSL: {})", reasons.join("; "))
+                } else if is_non_tls_reply(&reasons) {
+                    format!("{NON_TLS_REPLY} (OpenSSL: {})", reasons.join("; "))
                 // Report the VERIFICATION reason when we asked to verify: the bare
                 // SSL_get_error code sends people hunting the wrong thing.
-                let detail = if effective != SslVerify::None {
+                } else if effective != SslVerify::None {
                     let vr = SSL_get_verify_result(ssl);
                     let s = X509_verify_cert_error_string(vr);
                     let reason = if s.is_null() { String::new() }
@@ -303,7 +321,7 @@ impl SslStream {
                          certificate has no subjectAltName and is long expired, so neither \
                          ca nor full can pass against one until it is rotated.")
                 } else {
-                    format!("TLS handshake failed (SSL_get_error {code})")
+                    format!("TLS handshake failed (SSL_get_error {code}; OpenSSL: {})", reasons.join("; "))
                 };
                 SSL_free(ssl); SSL_CTX_free(ctx);
                 return Err(Error(detail));
@@ -351,13 +369,55 @@ unsafe fn peer_verified(ssl: *mut SSL) -> bool {
     SSL_get_verify_result(ssl) == 0
 }
 
-/// The cipher list for ca and full modes. SECLEVEL=0 relaxes key, hash and
-/// protocol strength only; `!aNULL:!eNULL` keep authentication and
-/// encryption mandatory.
-pub(crate) const CIPHER_LIST: &str = "ALL:!aNULL:!eNULL:@SECLEVEL=0";
-/// ssl_verify=none asks for encryption without authentication, so it keeps
-/// the anonymous suites an old appliance may need; `!eNULL` still applies.
-pub(crate) const CIPHER_LIST_NO_VERIFY: &str = "ALL:!eNULL:@SECLEVEL=0";
+/// (#179) The error of a protocol-version failure names the fix.
+pub(crate) const TLS_VERSION_FIX: &str = "TLS handshake failed: the server offers only TLS 1.0 or 1.1, \
+    and the driver requires TLS 1.2 or higher. Fix: set enable_tls_v12 = true in postgresql.conf \
+    (NPS 7.x) and restart";
+
+/// (#214 review) The server answered the ClientHello with bytes that are
+/// not TLS: no protocol-version advice applies.
+pub(crate) const NON_TLS_REPLY: &str = "TLS handshake failed: the server answered with non-TLS bytes \
+    (for example a plaintext error frame, a proxy or a wrong port), not with a TLS record";
+
+/// Take the OpenSSL error queue as text, oldest first (it also clears it).
+unsafe fn take_err_reasons() -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let e = ERR_get_error();
+        if e == 0 { break; }
+        let mut buf = [0i8; 256];
+        ERR_error_string_n(e, buf.as_mut_ptr(), buf.len());
+        out.push(std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+    }
+    out
+}
+
+/// (#179) The OpenSSL reasons of a real protocol-version refusal: the
+/// client floor ("unsupported protocol", "no protocols available") or the
+/// server alert ("tlsv1 alert protocol version"). "wrong version number"
+/// is NOT one: OpenSSL gives it for any non-TLS reply.
+fn is_protocol_version_failure(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        ["unsupported protocol", "alert protocol version", "no protocols available"]
+            .iter().any(|k| r.contains(k))
+    })
+}
+
+/// (#214 review) The OpenSSL reasons of a reply that is not TLS.
+fn is_non_tls_reply(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        ["wrong version number", "packet length too long", "http request"].iter().any(|k| r.contains(k))
+    })
+}
+
+/// The cipher list for ca and full modes. `!aNULL:!eNULL` keep
+/// authentication and encryption mandatory; (#179) `@SECLEVEL=1`, never 0.
+pub(crate) const CIPHER_LIST: &str = "ALL:!aNULL:!eNULL:@SECLEVEL=1";
+/// ssl_verify=none asks for encryption without authentication, so it does not
+/// exclude anonymous suites; `!eNULL` still applies.
+pub(crate) const CIPHER_LIST_NO_VERIFY: &str = "ALL:!eNULL:@SECLEVEL=1";
 
 pub(crate) fn cipher_list(effective: &SslVerify) -> &'static str {
     match effective {
@@ -411,7 +471,6 @@ pub(crate) mod tests {
     fn cipher_list_excludes_anonymous_and_null() {
         assert!(CIPHER_LIST.contains("!aNULL"));
         assert!(CIPHER_LIST.contains("!eNULL"));
-        assert!(CIPHER_LIST.contains("@SECLEVEL=0"));
         // ssl_verify=none keeps anonymous suites but never null encryption.
         assert!(!cipher_list(&SslVerify::None).contains("!aNULL"));
         assert!(cipher_list(&SslVerify::None).contains("!eNULL"));
@@ -503,7 +562,86 @@ pub(crate) mod tests {
         r
     }
 
-    // ---- TLS regression: stock certificate and verified modes ------------------
+    // ---- (#179) protocol floor and security level -----------------------------
+
+    /// Both appliances refuse TLS 1.0 and 1.1 (measured), so the driver must
+    /// not offer them: a TLS 1.0-only server is refused.
+    #[test]
+    fn tls10_only_server_is_refused() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("t10", 2048, "sha256");
+        for args in [["-tls1", "-cipher", "AES256-SHA:@SECLEVEL=0"], ["-tls1_1", "-cipher", "AES256-SHA:@SECLEVEL=0"]] {
+            let mut a = vec!["-key", &key, "-cert", &cert];
+            a.extend(args);
+            // (#179 owner decision) The error names the fix, in every mode.
+            for mode in [SslVerify::None, SslVerify::Ca] {
+                let root = if mode == SslVerify::Ca { Some(cert.as_str()) } else { None };
+                let e = tls_to(&a, &mode, root).err().expect("a session below TLS 1.2 must be refused");
+                assert!(e.0.contains("set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"),
+                        "{args:?} {mode:?}: {}", e.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (#179) Only a protocol-version reason gives the enable_tls_v12 advice.
+    #[test]
+    fn protocol_version_failure_is_told_apart() {
+        let r = |s: &str| vec![s.to_string()];
+        assert!(is_protocol_version_failure(&r("error:0A000102:SSL routines::unsupported protocol")));
+        assert!(is_protocol_version_failure(&r("error:0A00042E:SSL routines::tlsv1 alert protocol version")));
+        assert!(!is_protocol_version_failure(&r("error:0A000086:SSL routines::certificate verify failed")));
+        assert!(!is_protocol_version_failure(&r("error:0A00010B:SSL routines::wrong version number")));
+        assert!(is_non_tls_reply(&r("error:0A00010B:SSL routines::wrong version number")));
+        assert!(!is_protocol_version_failure(&[]));
+    }
+
+    /// (#214 review) A non-TLS reply (a plaintext 'E' frame, a proxy, a
+    /// wrong port) is not a protocol-version refusal: no enable_tls_v12
+    /// advice, and the error says the server answered with non-TLS bytes.
+    #[test]
+    fn non_tls_reply_gets_no_enable_tls_v12_advice() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 512];
+            let _ = s.read(&mut b);                      // the ClientHello
+            let _ = s.write_all(b"EFATAL:  no pg_hba.conf entry for host\0");
+        });
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        let fd = tcp.as_raw_fd();
+        let e = SslStream::connect_verified(fd, "localhost", Box::new(tcp), &SslVerify::None, None, false)
+            .err().expect("a non-TLS reply must fail the handshake");
+        h.join().unwrap();
+        assert!(!e.0.contains("enable_tls_v12"), "{}", e.0);
+        assert!(e.0.contains("non-TLS"), "{}", e.0);
+    }
+
+    /// (#214 review) The context itself carries the TLS 1.2 minimum. (On
+    /// OpenSSL 3 security level 1 alone refuses TLS 1.0 and 1.1, so a
+    /// handshake test cannot show that the minimum-version call works.)
+    #[test]
+    fn context_minimum_protocol_is_tls_1_2() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("min", 2048, "sha256");
+        let s = tls_to(&["-key", &key, "-cert", &cert, "-tls1_2"], &SslVerify::None, None).expect("TLS 1.2 connects");
+        const SSL_CTRL_GET_MIN_PROTO_VERSION: c_int = 130;
+        let v = unsafe { SSL_CTX_ctrl(s.ctx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, std::ptr::null_mut()) };
+        assert_eq!(v, 0x0303, "the minimum protocol version of the context must be TLS 1.2");
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The cipher lists use security level 1, never 0.
+    #[test]
+    fn cipher_lists_use_security_level_1() {
+        for l in [CIPHER_LIST, CIPHER_LIST_NO_VERIFY] {
+            assert!(l.ends_with("@SECLEVEL=1"), "{l}");
+            assert!(!l.contains("@SECLEVEL=0"), "{l}");
+        }
+    }
 
     /// The stock NPS 7.x certificate shape (RSA 1024, MD5) still connects
     /// with verification off at TLS 1.2 (the NPS 7.2 suite AES256-SHA256),
