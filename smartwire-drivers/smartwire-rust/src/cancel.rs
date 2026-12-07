@@ -29,8 +29,7 @@ use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conn::{Error, Result};
@@ -60,6 +59,8 @@ fn left(end: Instant) -> Duration {
 }
 
 /// Send one CancelRequest and wait until the server closes the socket.
+/// The dial, the write and the read to EOF share ONE deadline: `end` is
+/// fixed before the dial, and each later step gets only the time left.
 pub(crate) fn send_cancel(t: &CancelTarget, deadline: Duration) -> std::io::Result<()> {
     let end = Instant::now() + deadline;
     let mut s = TcpStream::connect_timeout(&t.addr, deadline)?;
@@ -85,6 +86,58 @@ pub(crate) fn send_cancel(t: &CancelTarget, deadline: Duration) -> std::io::Resu
     }
 }
 
+#[derive(Debug, Default)]
+struct RunInner {
+    /// The number of the running statement call; 0 when idle.
+    running: u64,
+    /// The last number given out.
+    last: u64,
+    /// CancelHandle requests now in flight (sent, EOF not yet read).
+    inflight: u32,
+    /// The call number that the last CancelHandle request was for.
+    hit: u64,
+}
+
+/// (#199 review) Which statement call runs, shared by a connection and its
+/// [`CancelHandle`]s. A handle sends only while a call runs, and the end of
+/// each call waits for the requests in flight. So a cancel cannot reach the
+/// server after the call ended and stop the NEXT statement.
+#[derive(Debug, Default)]
+pub(crate) struct RunState {
+    m: Mutex<RunInner>,
+    cv: Condvar,
+}
+
+impl RunState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RunInner> {
+        // A panic in another thread cannot leave RunInner half-written.
+        self.m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Start a statement call; returns its number.
+    pub(crate) fn begin(&self) -> u64 {
+        let mut g = self.lock();
+        g.last += 1;
+        g.running = g.last;
+        g.last
+    }
+
+    /// End call `id`: no new request can start, then wait (at most 5 s) for
+    /// the requests in flight to finish their EOF read. Returns whether a
+    /// CancelHandle request hit this call.
+    pub(crate) fn end(&self, id: u64) -> bool {
+        let mut g = self.lock();
+        g.running = 0;
+        let (g, w) = self.cv.wait_timeout_while(g, CANCEL_DEADLINE, |g| g.inflight > 0)
+            .unwrap_or_else(|p| p.into_inner());
+        if w.timed_out() {
+            eprintln!("WARNING: smartwire: a cancel request was still in flight {CANCEL_DEADLINE:?} \
+                       after the statement ended; it can stop the next statement");
+        }
+        g.hit == id
+    }
+}
+
 /// Cancels the running query of a [`crate::Connection`] from any thread.
 ///
 /// [`CancelHandle::cancel`] sends the CancelRequest on a new socket and
@@ -93,21 +146,33 @@ pub(crate) fn send_cancel(t: &CancelTarget, deadline: Duration) -> std::io::Resu
 /// cancelled." or "Current transaction block is aborted. ..."), after the
 /// driver read its answer to the end. The connection stays usable.
 ///
-/// A cancel that arrives when no query runs can hit the next statement of
-/// the connection, as in libpq. A query timeout
-/// ([`crate::Connection::set_query_timeout`]) has no such race.
+/// When no statement runs, `cancel` sends nothing and returns `Ok(false)`.
+/// The end of each call waits for a request in flight, so a cancel never
+/// stops the next statement.
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
     pub(crate) target: CancelTarget,
-    pub(crate) flag: Arc<AtomicBool>,
+    pub(crate) run: Arc<RunState>,
 }
 
 impl CancelHandle {
     /// Send the cancel request and wait (at most 5 s) for the server to
-    /// confirm it.
-    pub fn cancel(&self) -> Result<()> {
-        self.flag.store(true, Ordering::SeqCst);
-        send_cancel(&self.target, CANCEL_DEADLINE)
+    /// confirm it. Returns `Ok(true)` when a request was sent and
+    /// confirmed, and `Ok(false)` when no statement ran (nothing was sent).
+    pub fn cancel(&self) -> Result<bool> {
+        {
+            let mut g = self.run.lock();
+            if g.running == 0 { return Ok(false); }
+            g.inflight += 1;
+            g.hit = g.running;
+        }
+        let r = send_cancel(&self.target, CANCEL_DEADLINE);
+        {
+            let mut g = self.run.lock();
+            g.inflight -= 1;
+        }
+        self.run.cv.notify_all();
+        r.map(|_| true)
             .map_err(|e| Error(format!("cancel request to {} failed: {e}", self.target.addr)))
     }
 }
@@ -150,12 +215,19 @@ pub(crate) struct TimerState {
     pub(crate) timed_out: bool,
     /// The cancel request failed (the drain still ran).
     pub(crate) cancel_error: Option<String>,
+    /// (#199 review) The end of the drain of the last call, when it had one.
+    pub(crate) drain_end: Option<Instant>,
+    /// The next call must end by this instant, its cancel and drain
+    /// included (the ROLLBACK after a cancel). Taken by `start`.
+    pub(crate) next_cap: Option<Instant>,
+    /// The cap of the running call.
+    cap: Option<Instant>,
 }
 
 impl TimerState {
     pub(crate) fn new(target: Option<CancelTarget>, ctl: Option<Box<dyn SockCtl>>) -> TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
-                     timed_out: false, cancel_error: None }
+                     timed_out: false, cancel_error: None, drain_end: None, next_cap: None, cap: None }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -167,11 +239,20 @@ impl TimerState {
         }
     }
 
-    /// Start a call: a query timeout, or none.
+    /// Start a call: a query timeout, or none. With a `next_cap`, the call
+    /// ignores the timeout: it cancels at half of the time left, and the
+    /// cancel and the drain also end by the cap.
     pub(crate) fn start(&mut self, timeout: Option<Duration>) {
         self.timed_out = false;
         self.cancel_error = None;
-        self.phase = match timeout { Some(t) => Phase::Query(Instant::now() + t), None => Phase::Off };
+        self.drain_end = None;
+        self.cap = self.next_cap.take();
+        let now = Instant::now();
+        self.phase = match (self.cap, timeout) {
+            (Some(cap), _) => Phase::Query(now + cap.saturating_duration_since(now) / 2),
+            (None, Some(t)) => Phase::Query(now + t),
+            (None, None) => Phase::Off,
+        };
         if self.phase == Phase::Off { self.set_timeout(None); }
     }
 
@@ -190,9 +271,15 @@ impl TimerState {
         let end = match self.phase {
             Phase::Off => { self.set_timeout(None); return Ok(()); }
             Phase::Query(end) if now >= end => {
-                self.fire_cancel();
-                let end = Instant::now() + self.drain;
+                let budget = match self.cap {
+                    Some(cap) => CANCEL_DEADLINE.min(left(cap)),
+                    None => CANCEL_DEADLINE,
+                };
+                self.fire_cancel(budget);
+                let mut end = Instant::now() + self.drain;
+                if let Some(cap) = self.cap { end = end.min(cap); }
                 self.phase = Phase::Drain(end);
+                self.drain_end = Some(end);
                 end
             }
             Phase::Drain(end) if now >= end => {
@@ -206,10 +293,10 @@ impl TimerState {
         Ok(())
     }
 
-    fn fire_cancel(&mut self) {
+    fn fire_cancel(&mut self, budget: Duration) {
         self.timed_out = true;
         self.cancel_error = match &self.target {
-            Some(t) => send_cancel(t, CANCEL_DEADLINE).err().map(|e| e.to_string()),
+            Some(t) => send_cancel(t, budget).err().map(|e| e.to_string()),
             None => Some("the server sent no BackendKeyData ('K'), so no cancel request is possible".into()),
         };
     }

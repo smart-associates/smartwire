@@ -137,9 +137,14 @@ socket first:
 
 A timed-out call fails with SQLSTATE `57014`, and the connection stays
 usable. When the cancel lands after a BEGIN of the same call, or on a
-COMMIT, the driver rolls the open transaction back. The crate is
-synchronous: a running call cannot be dropped half-way, so cancel it from
-another thread with the `CancelHandle`.
+COMMIT, the driver rolls the open transaction back. The ROLLBACK must end
+by the same 10 s drain deadline, so a call ends at the latest after the
+timeout + 5 s + 10 s. The crate is synchronous: a running call cannot be
+dropped half-way, so cancel it from another thread with the `CancelHandle`.
+
+`CancelHandle::cancel()` returns `Ok(false)` and sends nothing when no
+statement runs. The end of each call waits for a cancel request in flight,
+so a cancel never stops the next statement.
 
 ### Forward secrecy (#134)
 

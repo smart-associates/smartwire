@@ -419,8 +419,8 @@ pub struct Connection {
     pub(crate) timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
     /// (#188) The query timeout of every call; `None` = no limit.
     query_timeout: Option<std::time::Duration>,
-    /// (#188) Set by a [`CancelHandle`] when it sends a cancel.
-    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// (#188) The running call, shared with every [`CancelHandle`].
+    run_state: std::sync::Arc<cancel::RunState>,
     /// (#158) The last BEGIN/COMMIT/ROLLBACK tag of the running query.
     last_tx_tag: Option<&'static str>,
     /// (#158) The running query got the tag *ABORT STATE*.
@@ -811,7 +811,11 @@ impl Connection {
         // (#188) The cancel request goes to the same address, and a clone of
         // the socket sets its receive timeout (also under TLS: same socket).
         let peer = tcp.peer_addr().ok();
-        let ctl = tcp.try_clone().ok();
+        // A connection without the clone could not enforce a query timeout,
+        // so the failure is an error, not a silent loss of the timeout.
+        let ctl = tcp.try_clone()
+            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
+                                       opts.host, opts.port)))?;
         #[cfg(unix)]
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
@@ -823,7 +827,7 @@ impl Connection {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            run_state: Default::default(),
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -997,7 +1001,7 @@ impl Connection {
         c.query("set nz_encoding to 'utf8'")?;
         c.query("set DateStyle to 'ISO'")?;
         // (#188) From now on every read goes through the deadline stream.
-        c.install_timer(ctl.map(|t| Box::new(t) as Box<dyn cancel::SockCtl>));
+        c.install_timer(Some(Box::new(ctl)));
         Ok(c)
     }
 
@@ -1184,8 +1188,8 @@ impl Connection {
         self.server_error = false;
         self.last_tx_tag = None;
         self.saw_abort_state = false;
-        // (#188) A cancel flagged before this call is stale.
-        self.cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        // (#188) A CancelHandle sends only while this call runs.
+        let call = self.run_state.begin();
         // A local handle: a close inside the call drops self.timer.
         let timer = self.timer.clone();
         if let Some(t) = &timer { t.borrow_mut().start(self.query_timeout); }
@@ -1194,7 +1198,9 @@ impl Connection {
             Some(t) => t.borrow_mut().finish(),
             None => (false, None),
         };
-        let cancelled = timed_out || self.cancel_flag.swap(false, std::sync::atomic::Ordering::SeqCst);
+        // end() waits for a cancel in flight, so it cannot hit the next call.
+        let handle_hit = self.run_state.end(call);
+        let cancelled = timed_out || handle_hit;
         if timed_out {
             if let Err(e) = &result {
                 let how = match &cancel_error {
@@ -1224,12 +1230,16 @@ impl Connection {
         // server error left the server statement successful.
         if self.server_error && self.in_tx { self.tx_failed = true; }
         // (#188) The cancel hit this call after its BEGIN, or hit a COMMIT:
-        // a transaction is open that the caller did not keep. Roll it back,
-        // with the cancel-and-drain limits.
+        // a transaction is open that the caller did not keep. Roll it back
+        // within the SAME drain deadline: the ROLLBACK, its cancel and its
+        // drain all end by it (no new query timeout).
         if cancelled && result.is_err() && self.in_tx && (began_here || first_keyword_is(sql, "COMMIT")) {
-            let saved = self.query_timeout.replace(cancel::DRAIN_DEADLINE);
+            if let Some(t) = &timer {
+                let mut t = t.borrow_mut();
+                let cap = t.drain_end.unwrap_or_else(|| std::time::Instant::now() + t.drain);
+                t.next_cap = Some(cap);
+            }
             let rb = self.run("ROLLBACK");
-            self.query_timeout = saved;
             if let Err(e) = result {
                 return Err(Error(match rb {
                     Ok(_) => format!("{}. The open transaction was rolled back.", e.0),
@@ -1333,7 +1343,9 @@ impl Connection {
     /// SQLSTATE `57014`, and the connection stays usable. Only when that
     /// drain does not end in time does the driver close the connection.
     /// If the cancel lands after a BEGIN of the same call, or on a COMMIT,
-    /// the driver rolls the open transaction back (with the same limits).
+    /// the driver rolls the open transaction back. The ROLLBACK must end by
+    /// the same drain deadline, so the worst case is the timeout + 5 s for
+    /// the cancel + 10 s.
     /// A query that ended on its own just as the time ran out returns its
     /// normal result.
     pub fn set_query_timeout(&mut self, timeout: Option<std::time::Duration>) {
@@ -1346,7 +1358,7 @@ impl Connection {
     /// (#188) A handle that cancels the running query from another thread;
     /// see [`CancelHandle`]. `None` when the server sent no BackendKeyData.
     pub fn cancel_handle(&self) -> Option<CancelHandle> {
-        self.cancel_target.map(|target| CancelHandle { target, flag: self.cancel_flag.clone() })
+        self.cancel_target.map(|target| CancelHandle { target, run: self.run_state.clone() })
     }
 
     /// (#188) Put the deadline stream around the query stream.
@@ -2311,7 +2323,7 @@ mod tests {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            run_state: Default::default(),
         }
     }
 
@@ -3802,9 +3814,147 @@ mod tests {
         let e = c.query("CALL SWR_SPIN()").unwrap_err();
         assert!(e.0.contains("Query was cancelled"), "{}", e.0);
         assert!(!c.closed);
-        canceller.join().unwrap().expect("the cancel request was sent and confirmed");
+        assert!(canceller.join().unwrap().expect("the cancel request was sent and confirmed"));
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         assert_eq!(h.join().unwrap(), CANCEL_REQ);
+    }
+
+    /// (#199 review) A CancelHandle that fires when no statement runs sends
+    /// nothing, so it cannot stop the next statement.
+    #[test]
+    fn idle_cancel_sends_nothing() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let sent = handle.cancel();
+        assert!(matches!(sent, Ok(false)), "{sent:?}");
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "no cancel request may be sent when no statement runs: {sent:?}");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+        });
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        h.join().unwrap();
+    }
+
+    /// (#199 review) Two threads: a CancelHandle cancel is in flight when
+    /// the query ends on its own, and the server applies it late. The end of
+    /// the call waits for the server to close the cancel socket, so the
+    /// cancel cannot hit the next statement.
+    #[test]
+    fn handle_cancel_in_flight_does_not_hit_the_next_statement() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, req) = accept_cancel(&l);               // the cancel is in flight
+            srv.write_all(&select_answer("1")).unwrap();     // the query ended on its own
+            let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let a2 = applied.clone();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                a2.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(cs);                                     // applied, then closed
+            });
+            let p2 = read_p(&mut srv);
+            if applied.load(std::sync::atomic::Ordering::SeqCst) {
+                srv.write_all(&select_answer("42")).unwrap();
+            } else {
+                srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            }
+            late.join().unwrap();
+            (p2, req)
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            handle.cancel()
+        });
+        let r = c.query("SELECT slow()");
+        assert!(matches!(&r, Ok(Some(_))), "the query completed on its own: {r:?}");
+        assert_eq!(first_value(c.query("SELECT 42")), "42", "the next statement gets its own answer");
+        assert!(matches!(canceller.join().unwrap(), Ok(true)));
+        let (p2, req) = h.join().unwrap();
+        assert_eq!(p2, "SELECT 42");
+        assert_eq!(req, CANCEL_REQ);
+    }
+
+    /// (#199 review) A CancelHandle cancel after BEGIN of the same call also
+    /// rolls the open transaction back.
+    #[test]
+    fn handle_cancel_after_begin_rolls_back() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&answer(&["ROLLBACK"])).unwrap();
+            p2
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            handle.cancel()
+        });
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        assert!(e.0.contains("rolled back"), "{}", e.0);
+        assert!(!c.in_transaction());
+        assert!(matches!(canceller.join().unwrap(), Ok(true)));
+        assert_eq!(h.join().unwrap(), "ROLLBACK");
+    }
+
+    /// (#199 review) The ROLLBACK after a cancel fits the one drain deadline
+    /// of the cancelled call: a ROLLBACK that never answers does not get a
+    /// new query timeout plus a new drain.
+    #[test]
+    fn rollback_after_cancel_fits_the_drain_deadline() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);                         // ROLLBACK: no answer
+            let _second = l.accept();                          // its cancel: never closed
+            let mut b = [0u8; 64];
+            use std::io::Read;
+            while srv.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
+            p2
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let t = std::time::Instant::now();
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        let took = t.elapsed();
+        assert!(e.0.contains("ROLLBACK of the open transaction failed"), "{}", e.0);
+        assert!(took < std::time::Duration::from_millis(2000),
+                "timeout 0.3 s + one drain deadline of 1 s, got {took:?}");
+        drop(c);
+        assert_eq!(h.join().unwrap(), "ROLLBACK");
+    }
+
+    /// (#199 review) Dial, write and the EOF read of one cancel request share
+    /// ONE deadline.
+    #[test]
+    fn send_cancel_has_one_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = crate::cancel::CancelTarget { addr: l.local_addr().unwrap(), pid: 1, key: 2 };
+        let keep = std::thread::spawn(move || { let s = l.accept(); std::thread::sleep(std::time::Duration::from_secs(2)); drop(s); });
+        let start = std::time::Instant::now();
+        let e = crate::cancel::send_cancel(&t, std::time::Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_millis(700), "{:?}", start.elapsed());
+        keep.join().unwrap();
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.

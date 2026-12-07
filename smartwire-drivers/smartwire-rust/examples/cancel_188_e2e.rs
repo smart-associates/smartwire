@@ -102,7 +102,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
         let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(1)); h.cancel() });
         let r = c.query(&format!("CALL SWR_188_SPIN({n})"));
         let hr = th.join().unwrap();
-        ck.check(&format!("{label}: CancelHandle cancels"), matches!(&r, Err(e) if cancelled(e)) && hr.is_ok(),
+        ck.check(&format!("{label}: CancelHandle cancels"), matches!(&r, Err(e) if cancelled(e)) && matches!(hr, Ok(true)),
                  || format!("{r:?} {hr:?}"));
         ck.check(&format!("{label}: after the cancel SELECT 42 returns 42"), select42(&mut c), || "no".into());
     }
