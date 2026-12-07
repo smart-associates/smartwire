@@ -901,7 +901,9 @@ def test_96_send_outside_lock_with_5s_timeout():
     with mock.patch.object(core.socket, "create_connection", spy):
         _expect(smartwire.QueryTimeoutError,
                 lambda: c.cursor().execute("select SLOWQUERY"), "expired")
-    assert seen == {"locked": False, "timeout": 5.0}, seen
+    # #188: the dial gets the rest of the one 5 s cancel deadline.
+    assert seen["locked"] is False, seen
+    assert 4.5 < seen["timeout"] <= 5.0, seen
     c.close()
 
 

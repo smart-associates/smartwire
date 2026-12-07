@@ -302,6 +302,285 @@ def test_no_cancel_key_still_drains():
     print("ok   no cancel key: no cancel, the answer is drained")
 
 
+def _late_cancel_server(lst):
+    """A FakeNps whose statement fails with 'Query was cancelled.' when it
+    arrives while a cancel is sent but not yet applied."""
+    srv = FakeNps()
+    real_run = srv._run
+
+    def run(stmt):
+        if lst.pending:
+            return srv._fail(CANCELLED)
+        return real_run(stmt)
+    srv._run = run
+    return srv
+
+
+def _fire_at_first_read(srv, lst, fire):
+    """At the first one-byte read of the next statement (it runs), start
+    fire() in a second thread and wait until the listener has the
+    CancelRequest. Then the statement ends by itself."""
+    state = {"armed": True}
+
+    def on_read(s, n):
+        if state["armed"] and n == 1:
+            state["armed"] = False
+            threading.Thread(target=fire, daemon=True).start()
+            assert lst.received.wait(5), "no CancelRequest"
+    srv.on_read = on_read
+
+
+def test_cancel_thread_late_does_not_hit_next_statement():
+    """F2 addendum 3: cancel() from a second thread as the query ends by
+    itself. The end of the call waits for the in-flight cancel, so the
+    next statement returns its own answer."""
+    lst = CancelListener(delay=0.5)
+    srv = _late_cancel_server(lst)
+    c = _conn(srv, lst)
+    _fire_at_first_read(srv, lst, c.cancel)
+    assert _select(c, 7) == [[7]]
+    assert _select(c, 42) == [[42]], "the late cancel hit the next statement"
+    lst.close()
+    print("ok   cancel() as the query ends: the next statement gets its "
+          "own answer")
+
+
+def test_timer_late_does_not_hit_next_statement():
+    """The query_timeout timer fires as the query ends by itself."""
+    lst = CancelListener(delay=0.5)
+    srv = _late_cancel_server(lst)
+    c = _conn(srv, lst)
+    c.query_timeout = 3600
+    seq = {}
+    real = c._cancel_if_running
+
+    def fire():
+        real(c._running)
+    _fire_at_first_read(srv, lst, fire)
+    assert _select(c, 7) == [[7]]
+    seq["done"] = True
+    assert _select(c, 42) == [[42]], "the late timer cancel hit the next " \
+        "statement"
+    lst.close()
+    print("ok   the timeout timer as the query ends: the next statement "
+          "gets its own answer")
+
+
+def test_second_interrupt_during_drain_does_not_close():
+    """A second Ctrl-C during the drain is noted; the drain finishes and
+    the interrupt is raised after it. The connection stays usable."""
+    lst = CancelListener()
+    srv = SlowNps(lst)
+    c = _conn(srv, lst)
+    inner = srv.on_read
+    state = {"n": 0}
+
+    def on_read(s, n):
+        if n == 1 and state["n"] < 2:
+            state["n"] += 1
+            raise KeyboardInterrupt("interrupt %d" % state["n"])
+        inner(s, n)
+    srv.on_read = on_read
+    try:
+        c.cursor().execute("CALL sw188_loop()")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("no KeyboardInterrupt")
+    assert state["n"] == 2
+    assert lst.packets == [_packet()], lst.packets
+    assert c._sock is not None, "a second interrupt closed mid-query"
+    assert _select(c, 42) == [[42]]
+    lst.close()
+    print("ok   a second interrupt during the drain: noted, drained, raised")
+
+
+def test_second_interrupt_during_cancel_wait_does_not_close():
+    lst = CancelListener()
+    srv = SlowNps(lst)
+    c = _conn(srv, lst)
+    real_send = c._send_cancel
+
+    def send_then_interrupt(ticket):
+        real_send(ticket)
+        raise KeyboardInterrupt("second interrupt in the EOF wait")
+    c._send_cancel = send_then_interrupt
+    _interrupt_first_type_read(srv, KeyboardInterrupt())
+    try:
+        c.cursor().execute("CALL sw188_loop()")
+    except KeyboardInterrupt:
+        pass
+    assert c._sock is not None, "a second interrupt closed mid-query"
+    assert not srv.ran_out
+    c._send_cancel = real_send
+    assert _select(c, 42) == [[42]]
+    lst.close()
+    print("ok   a second interrupt in the cancel wait: the drain still runs")
+
+
+def test_drain_watchdog_after_z_does_not_break_socket():
+    """The watchdog fires just after the 'Z' was read. The drain must not
+    report success on a socket that the watchdog shut down."""
+    ours, theirs = socket.socketpair()
+    c = _connection(FakeNps())
+    f = core._ExactFile(ours.makefile(mode="rwb"))
+    c._usock, c._sock = ours, f
+    c._write, c._flush = f.write, f.flush
+    c.status = None
+    c._read = f.read
+    srv = FakeNps()
+    srv.out = bytearray()
+    srv._row_desc(b"t", 25)
+    srv._data_row(b"\xff")
+    srv._tag("SELECT 1")
+    answer = bytes(srv.out) + b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
+    srv.out = bytearray()
+    srv._row_desc(b"x", 23)
+    srv._data_row(b"42")
+    srv._tag("SELECT 1")
+    answer42 = bytes(srv.out) + b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
+
+    def serve():
+        try:
+            theirs.recv(65536)
+            theirs.sendall(answer)
+            theirs.recv(65536)
+            theirs.sendall(answer42)
+        except OSError:
+            pass
+    threading.Thread(target=serve, daemon=True).start()
+
+    class RacingTimer(object):
+        """A watchdog that is already running when the drain cancels it:
+        Timer.cancel() cannot stop it any more."""
+        def __init__(self, interval, function):
+            self.function = function
+            self.daemon = True
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            self.function()
+
+        def join(self, timeout=None):
+            pass
+    saved = core.threading.Timer
+    core.threading.Timer = RacingTimer
+    try:
+        try:
+            c.cursor().execute("SELECT bad")
+        except UnicodeDecodeError:
+            pass
+    finally:
+        core.threading.Timer = saved
+    if c._sock is not None:
+        try:
+            got = _select(c, 42)
+        except Exception as exc:
+            raise AssertionError("the drain reported success on a socket "
+                                 "that the watchdog shut down: %r" % exc)
+        assert got == [[42]], got
+    theirs.close()
+    print("ok   a watchdog that fires after 'Z': no success on a dead socket")
+
+
+def test_rollback_after_interrupted_begin_has_one_deadline():
+    """The ROLLBACK after an interrupted BEGIN has ONE absolute deadline:
+    a server that trickles one byte at a time cannot hold it."""
+    ours, theirs = socket.socketpair()
+    c = _connection(FakeNps())
+    c._usock = ours
+    f = core._ExactFile(ours.makefile(mode="rwb"))
+    c._sock, c._read = f, f.read
+    c._last_tx_tag = b"BEGIN"
+    stop = threading.Event()
+
+    def trickle():
+        while not stop.is_set():
+            try:
+                theirs.send(b"N")
+            except OSError:
+                return
+            time.sleep(0.05)
+    threading.Thread(target=trickle, daemon=True).start()
+
+    def slow_rollback():
+        while True:
+            if not c._read(1):
+                raise core.ConnectionClosedError()
+    c._send_rollback = slow_rollback
+    saved = core.DRAIN_SECONDS
+    core.DRAIN_SECONDS = 0.4
+    t0 = time.monotonic()
+    done = threading.Event()
+
+    def run():
+        try:
+            c._rollback_interrupted_tx_control("BEGIN")
+        finally:
+            done.set()
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        finished = done.wait(3)
+    finally:
+        core.DRAIN_SECONDS = saved
+        stop.set()
+    took = time.monotonic() - t0
+    theirs.close()
+    assert finished, "the ROLLBACK ran past its deadline (a per-read timeout)"
+    assert took < 1.5, took
+    assert c._sock is None, "a ROLLBACK past its deadline must close"
+    print("ok   the ROLLBACK after an interrupted BEGIN: one deadline")
+
+
+def test_cancel_send_has_one_deadline():
+    """One deadline for the whole cancel dial: a host name with two
+    addresses that do not answer must not get a full
+    CANCEL_CONNECT_TIMEOUT for each (socket.create_connection does)."""
+    c = _connection(FakeNps())
+    c._cancel_target = ("nps.invalid", 5480)
+    c.CANCEL_CONNECT_TIMEOUT = 0.6
+    real_gai, real_socket = socket.getaddrinfo, socket.socket
+
+    class BlackHole(object):
+        """A socket whose connect waits for its full timeout."""
+        def __init__(self, *args, **kw):
+            self.t = None
+
+        def settimeout(self, t):
+            self.t = t
+
+        def connect(self, sa):
+            time.sleep(self.t)
+            raise socket.timeout("timed out")
+
+        def close(self):
+            pass
+
+    def two_addresses(host, port, *args, **kw):
+        if host != "nps.invalid":
+            return real_gai(host, port, *args, **kw)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("192.0.2.1", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("192.0.2.2", port))]
+    socket.getaddrinfo, socket.socket = two_addresses, BlackHole
+    t0 = time.monotonic()
+    try:
+        try:
+            c._send_cancel((PID, KEY, False))
+        except core.InterfaceError:
+            pass
+        else:
+            raise AssertionError("no address answered, but no error")
+    finally:
+        socket.getaddrinfo, socket.socket = real_gai, real_socket
+    took = time.monotonic() - t0
+    assert took < 0.9, "the dial took %.2f s, more than one deadline" % took
+    print("ok   the cancel dial of all addresses shares one deadline")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
