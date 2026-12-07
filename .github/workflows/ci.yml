@@ -93,6 +93,8 @@ jobs:
           python test/parameter_injection_60_test.py
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
+          pip install pytest
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -158,6 +160,16 @@ jobs:
                       if (hashlib.sha256(a.read(n)).digest()
                               != hashlib.sha256(b.read(n)).digest()):
                           bad.append("%s: %s differs from driver-src rebuild" % (shipped, n))
+                  # #139: a pin change in pyproject.toml/setup.py changes only
+                  # dist-info, so compare the declared dependencies too.
+                  def requires(z):
+                      meta = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+                      text = z.read(meta[0]).decode("utf-8") if meta else ""
+                      return sorted(l for l in text.splitlines() if l.startswith("Requires-Dist:"))
+                  ra, rb = requires(a), requires(b)
+                  if ra != rb:
+                      bad.append("%s: Requires-Dist differs from rebuild: shipped %s, rebuilt %s"
+                                 % (shipped, sorted(set(rb) - set(ra)), sorted(set(ra) - set(rb))))
           if bad:
               print("STALE WHEELS:\n  " + "\n  ".join(bad))
               sys.exit(1)

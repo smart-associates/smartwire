@@ -29,6 +29,7 @@ An IdaDataBase instance represents a reference to a remote Netezza Warehouse dat
 maintaining attributes and methods for administration of the database.
 """
 import os
+import re
 #from os import path
 import sys
 import math
@@ -51,6 +52,51 @@ import smartwire_pyida
 from smartwire_pyida import sql
 from smartwire_pyida.utils import timed, set_verbose, set_autocommit
 from smartwire_pyida.exceptions import IdaDataBaseError, PrimaryKeyError
+
+
+_JDBC_DRIVER_JARS = ("smartwirejdbc.jar", "nzjdbc3.jar", "db2jcc4.jar", "db2jcc.jar")
+
+
+def _find_jdbc_jars(classpath, package_folder):
+    """Every known JDBC driver jar named on CLASSPATH or found in its folders
+    (with or without a trailing '*') or in the package folder, in that order,
+    without duplicates. (#139)"""
+    found = []
+
+    def add(path):
+        path = os.path.abspath(path)
+        if os.path.isfile(path) and path not in found:
+            found.append(path)
+
+    folders = []
+    for entry in [e for e in classpath.split(os.pathsep) if e]:
+        if os.path.basename(entry) in _JDBC_DRIVER_JARS:
+            add(entry)
+        else:
+            folders.append(entry[:-1] if entry.endswith('*') else entry)
+    folders.append(package_folder)
+    for folder in folders:
+        for jar in _JDBC_DRIVER_JARS:
+            add(os.path.join(folder, jar))
+    return found
+
+
+def _is_missing_driver_class(exc):
+    """True when a JDBC connect failed because the driver class is not on the
+    class path: JayDeBeApi's "Class <name> is not found" or Java's
+    ClassNotFoundException. Not for a server message that says "not found",
+    such as Kerberos "Server not found in Kerberos database" (#139, live)."""
+    text = str(exc)
+    return 'ClassNotFoundException' in text or bool(
+        re.search(r'\bClass [\w.$]+ is not found', text))
+
+
+def _major_version(version):
+    """Major number of a version string such as '1.8.1' or '0.6.3'; -1 if unreadable."""
+    try:
+        return int(str(version).split('.')[0])
+    except ValueError:
+        return -1
 
 class IdaDataBase(object):
     """
@@ -231,11 +277,22 @@ class IdaDataBase(object):
                   if not autocommit:
                     dsn += ';autocommit=false'
                   url_1stparam_del = ';'
+              elif dsn.startswith('jdbc:smartwire:'):
+                  # Smart Associates (#139): the smartwire JDBC jar, so no IBM
+                  # jar is needed. Its channel is auto-commit only: commit()
+                  # and rollback() do nothing, so a request for manual
+                  # transactions must fail here, not lose a rollback later.
+                  self._database_system = 'netezza'
+                  if not autocommit:
+                      raise IdaDataBaseError(
+                          "autocommit=False is not supported with jdbc:smartwire: "
+                          "(the smartwire JDBC driver runs in auto-commit mode). "
+                          "Use autocommit=True, or the default smartwire connection (a dict DSN).")
               elif dsn.startswith('jdbc:db2:'):
                   self._database_system = 'db2'
               else:
                   raise IdaDataBaseError(("The JDBC connection string is invalid for Db2 and Netezza. " +
-                                          "It has to start either with 'jdbc:db2:' or 'jdbc:netezza:'."))
+                                          "It has to start with 'jdbc:db2:', 'jdbc:netezza:' or 'jdbc:smartwire:'."))
 
             else:
                 self._con_type='odbc'
@@ -380,53 +437,71 @@ class IdaDataBase(object):
                                       "Cannot be defined in uid and pwd parameters " +
                                       "and in jdbc_url_string at the same time.")
 
-            # remove trailing ":" or ";" or spaces on dsn, we will replace.
-            dsn = dsn.rstrip(';: ')
-            # find parameters on dsn; if any exist, there will be an equals sign.
-            ix = dsn.find("=")
-
-            # if no parameters exist, then this is the complete dsn
-            if (ix < 0):
-                # nothing needs to be done, if uid and pwd are missing
-                # (uid and pwd are not needed for local database connections)
-                # otherwise both uid and pwd have to be specified
-                if uid and pwd:
-                    dsn = dsn + url_1stparam_del + 'user={};password={};'.format(uid, pwd)
-                elif not uid and not pwd:
-                   # Neither UID nor PWD have to be specified for local connections.
-                   # This assumes that if they're missing, the connection is local.
-                    pass
-                else:
-                    raise IdaDataBaseError(missingCredentialsMsg)
+            # Smart Associates (#139): on Netezza (IBM nzjdbc3.jar or the
+            # smartwire jar) uid and pwd go to the driver as connection
+            # properties. Upstream appended ";user=...;password=..." to the
+            # URL, so a ";" in a password added URL options of its own, and
+            # the password became part of the stored connection string.
+            # Db2 keeps upstream's URL form: no Db2 system is available to
+            # test a change.
+            self._jdbc_driver_args = None
+            if self._is_netezza_system():
+                url_l = dsn.lower()
+                if (uid or pwd) and ('user=' in url_l or 'password=' in url_l):
+                    raise IdaDataBaseError(ambiguousDefinitionMsg)
+                if bool(uid) != bool(pwd):
+                    raise IdaDataBaseError(missingCredentialsMsg +
+                                           " Give both uid and pwd, or put both in the JDBC URL.")
+                if uid:
+                    self._jdbc_driver_args = {'user': uid, 'password': pwd}
             else:
-                # if we know there is at least one parameter; we can assume there exists a ":" before the parameter
-                # portion of the string in a correctly formatted dsn.  Therefore, just check for the existence of 
-                # the uid and pwd and add if they are missing.  If they are on the string, IGNORE the string as-is.
+                # remove trailing ":" or ";" or spaces on dsn, we will replace.
+                dsn = dsn.rstrip(';: ')
+                # find parameters on dsn; if any exist, there will be an equals sign.
+                ix = dsn.find("=")
 
-                uidSpecified = uid != ''
-                pwdSpecified = pwd != ''
+                # if no parameters exist, then this is the complete dsn
+                if (ix < 0):
+                    # nothing needs to be done, if uid and pwd are missing
+                    # (uid and pwd are not needed for local database connections)
+                    # otherwise both uid and pwd have to be specified
+                    if uid and pwd:
+                        dsn = dsn + url_1stparam_del + 'user={};password={};'.format(uid, pwd)
+                    elif not uid and not pwd:
+                       # Neither UID nor PWD have to be specified for local connections.
+                       # This assumes that if they're missing, the connection is local.
+                        pass
+                    else:
+                        raise IdaDataBaseError(missingCredentialsMsg)
+                else:
+                    # if we know there is at least one parameter; we can assume there exists a ":" before the parameter
+                    # portion of the string in a correctly formatted dsn.  Therefore, just check for the existence of 
+                    # the uid and pwd and add if they are missing.  If they are on the string, IGNORE the string as-is.
 
-                if not ('user=' in dsn):
-                    if (uidSpecified):
-                       dsn = dsn + ';user=' + uid
-                elif (uidSpecified):
-                    raise IdaDataBaseError(ambiguousDefinitionMsg)
-                uidSpecified = uidSpecified | ('user=' in dsn)
+                    uidSpecified = uid != ''
+                    pwdSpecified = pwd != ''
 
-                if not ('password=' in dsn):
-                    if (pwdSpecified):
-                        dsn = dsn + ';password=' + pwd
-                elif (pwdSpecified):
-                    raise IdaDataBaseError(ambiguousDefinitionMsg)
-                pwdSpecified = pwdSpecified | ('password=' in dsn)
+                    if not ('user=' in dsn):
+                        if (uidSpecified):
+                           dsn = dsn + ';user=' + uid
+                    elif (uidSpecified):
+                        raise IdaDataBaseError(ambiguousDefinitionMsg)
+                    uidSpecified = uidSpecified | ('user=' in dsn)
 
-                # throw an exception if either uid or pwd are specified,
-                # i.e. not both or none of the two
-                if (uidSpecified^pwdSpecified):
-                    raise IdaDataBaseError(missingCredentialsMsg)
+                    if not ('password=' in dsn):
+                        if (pwdSpecified):
+                            dsn = dsn + ';password=' + pwd
+                    elif (pwdSpecified):
+                        raise IdaDataBaseError(ambiguousDefinitionMsg)
+                    pwdSpecified = pwdSpecified | ('password=' in dsn)
 
-                 # add trailing ";" to dsn.
-                dsn = dsn + ';'
+                    # throw an exception if either uid or pwd are specified,
+                    # i.e. not both or none of the two
+                    if (uidSpecified^pwdSpecified):
+                        raise IdaDataBaseError(missingCredentialsMsg)
+
+                     # add trailing ";" to dsn.
+                    dsn = dsn + ';'
 
             jdbc_url = dsn
 
@@ -445,84 +520,42 @@ class IdaDataBase(object):
                 message = ("Your JayDeBeApi module is not supported anymore.  Please install version 1.x or higher.")
                 raise IdaDataBaseError(message)
 
-            if jpype.__version__ != '0.6.3':
-                message = ("Your JPype1 version is not compatible with JayDeBeApi. Please install version 0.6.3.")
+            # Smart Associates (#139): upstream refused every JPype except
+            # 0.6.3, so with the pinned 1.x the JDBC path never connected.
+            # JayDeBeApi 1.x needs JPype 1.0 or later.
+            if _major_version(jpype.__version__) < 1:
+                message = ("JPype1 %s is too old for JayDeBeApi 1.x. Install the extra: "
+                           "pip install 'smartwire-pyida[jdbc]'." % jpype.__version__)
                 raise IdaDataBaseError(message)
 
             here = os.path.abspath(os.path.dirname(__file__))
             driver_not_found = ""
-            if self._is_netezza_system():
-                driverlibs = ["nzjdbc3.jar"]
-            else:
-                driverlibs = ["db2jcc4.jar", "db2jcc.jar"]
 
+            # Smart Associates (#139): the JVM starts once per process with
+            # one class path. Upstream put only the first jar that matched
+            # the current URL on it, so a later connection that needed the
+            # other jar (smartwire or IBM) failed with "class not found".
+            # Now every known driver jar found on CLASSPATH or in the
+            # package folder goes on the class path.
             if (not jpype.isJVMStarted()):
-                classpath = os.getenv('CLASSPATH','')
-                jarpath = ''
-                platform = sys.platform
-
-                if verbose: print("Trying to find a path to the JDBC driver jar file in CLASSPATH (%s)."%classpath)
-
-                if platform == 'win32':
-                    classpaths = classpath.split(';')
-                else:
-                    classpaths = classpath.split(':')
-
-                if any(dl for dl in driverlibs if dl in classpath):
-                    # A path to the driver exists in the classpath variable
-                    jarpaths =  [jp for jp in classpaths if any([dl in jp for dl in driverlibs])]
-                    jarpath = ""
-                    
-                    while jarpaths: # check if a least one path exists
-                        jarpath = jarpaths.pop(0) # just take the first
-                        if os.path.isfile(jarpath): # Is the path correct?
-                            if platform == 'win32':
-                                jarpath = jarpath.split(':')[1].replace('\\', '/') # get rid of windows style formatting
-                            break
-                        else:
-                            if verbose: print("The path %s does not seem to be correct.\nTrying to recover..."%jarpath)
-                            jarpath = ""
-
-                if not jarpath: # Means the search for a direct path in the CLASSPATH was not successful
-                    def _get_jdbc_driver_from_folders(folders):
-                        jarpath = ''
-                        if platform == 'win32':
-                            jarpaths = [fld.split(':')[1].replace('\\', '/') + "/" + dl
-                                        for fld in folders for dl in driverlibs if os.path.isfile(fld + "/" + dl)]
-                            if jarpaths == []:
-                                # check if classpath contains paths with wildcard "*" at the end
-                                jarpaths = [fld.split(':')[1].replace('\\', '/')[:-1] + dl
-                                            for fld in folders for dl in driverlibs if
-                                            fld[-1:] == '*' and os.path.isfile(fld + "/" + dl)]
-                        else:
-                            jarpaths = [fld + "/" + dl for fld in folders for dl in driverlibs if
-                                        os.path.isfile(fld + "/" + dl)]
-                            if jarpaths == []:
-                                # check if classpath contains paths with wildcard "*" at the end
-                                jarpaths = [fld[:-1] + dl
-                                            for fld in folders for dl in driverlibs if
-                                            fld[-1:] == '*' and os.path.isfile(fld[:-1] + dl)]
-                        if jarpaths:
-                            return jarpaths[0]
-                        
-                    if classpath: # There is at least something in the classpath variable
-                        # Let us see if the jar in a folder of the classpath
-                        if verbose: print("Trying to find the JDBC driver in the folders of CLASSPATH (%s)."%classpath)
-
-                        jarpath = _get_jdbc_driver_from_folders(classpaths)
-                    
-                        if not jarpath: # jarpath is still ''
-                            if verbose: print("Trying to find the JDBC driver in the local folder of ibmdbpy (%s)"%here)
-                            # Try to get the path to the driver from the ibmdbpy folder, the last chance
-                            jarpath = _get_jdbc_driver_from_folders([here])
-
-                if jarpath:
-                    if verbose: print("Found it at %s!\nTrying to connect..."%jarpath)
-
-                jpype.startJVM(jpype.getDefaultJVMPath(), '-Djava.class.path=%s' % jarpath)
+                classpath = os.getenv('CLASSPATH', '')
+                if verbose: print("Looking for JDBC driver jars in CLASSPATH (%s) and in %s." % (classpath, here))
+                jars = _find_jdbc_jars(classpath, here)
+                if verbose: print("JDBC class path: %s" % (jars or "(none found)"))
+                # convertStrings=True: JPype 1.x returns java.lang.String
+                # otherwise, and numpy/pandas then fail on the values (found
+                # live, #139: the upload's table cache raised ValueError).
+                jpype.startJVM(jpype.getDefaultJVMPath(),
+                               '-Djava.class.path=%s' % os.pathsep.join(jars),
+                               convertStrings=True)
 
 
-            if self._is_netezza_system():
+            if jdbc_url.startswith('jdbc:smartwire:'):
+                driver_not_found = ("HELP: The smartwire JDBC driver 'smartwirejdbc.jar' could not be found. "+
+                                    "Put the file 'smartwirejdbc.jar' (from the smartwire-jdbc installer) in the "+
+                                    "CLASSPATH variable or in a folder that is in the CLASSPATH variable, "+
+                                    "or in the folder '%s'."%here)
+            elif self._is_netezza_system():
                 driver_not_found = ("HELP: The Netezza JDBC driver library 'nzjdbc3.jar' could not be found. "+
                                     "Please, follow the instructions on "+
                                     "'https://www.ibm.com/support/knowledgecenter/en/SS5FPD_1.0.0/com.ibm.ips.doc/postgresql/odbc/c_datacon_plg_overview.html' "+
@@ -542,12 +575,12 @@ class IdaDataBase(object):
             self._connection_string = jdbc_url
 
             try:
-                if self._is_netezza_system():
-                    self._con = jaydebeapi.connect('org.netezza.Driver', self._connection_string)
-                else:
-                    self._con = jaydebeapi.connect('com.ibm.db2.jcc.DB2Driver', self._connection_string)
+                self._con = self._connect_jdbc()
             except  Exception as e:
-                print(driver_not_found)
+                # Smart Associates (#139): upstream printed the "jar not
+                # found" help on every error, also on a refused login.
+                if _is_missing_driver_class(e):
+                    print(driver_not_found)
                 raise IdaDataBaseError(e)
              
             if verbose: print("Connection successful!")
@@ -563,7 +596,10 @@ class IdaDataBase(object):
             # Smart Associates: CURRENT_CATALOG needs no right on the system table
             # _T_OBJECT, which a least-privilege account cannot read.
             self._database_name = self.ida_scalar_query('select CURRENT_CATALOG;')
-            self._upper_cased = self.ida_scalar_query('select identifier_case;') == 'UPPERCASE'
+            # Smart Associates (#139): CAST, because IBM nzjdbc3.jar cannot
+            # read the CHAR (bpchar) that identifier_case returns (live, 7.2).
+            self._upper_cased = str(self.ida_scalar_query(
+                'select cast(identifier_case as varchar(32));')).strip() == 'UPPERCASE'
         else:
             self._database_name = self.ida_scalar_query('select CURRENT_SERVER from SYSIBM.SYSDUMMY1')
 
@@ -1737,7 +1773,8 @@ class IdaDataBase(object):
         operations are notified in the console.
         """
         self._check_connection()  # Important
-        self._con.commit()
+        if not self._jdbc_autocommit_on():
+            self._con.commit()
         if os.getenv('VERBOSE') == 'True':
             print("<< COMMIT >>")
         self._reset_attributes("cache_show_tables")
@@ -1753,10 +1790,20 @@ class IdaDataBase(object):
         including those in the child IdaDataFrames, are discarded.
         """
         self._check_connection()  # Important
-        self._con.rollback()
+        if not self._jdbc_autocommit_on():
+            self._con.rollback()
         if os.getenv('VERBOSE') == 'True':
             print("<< ROLLBACK >>")
         self._reset_attributes("cache_show_tables")
+
+    def _jdbc_autocommit_on(self):
+        """Smart Associates (#139): True for a JDBC connection in auto-commit
+        mode. Every statement is already committed, so commit() and rollback()
+        have nothing to do; IBM nzjdbc3.jar raises "The connection object is in
+        auto-commit mode" on them (live, 7.2), which made close() fail."""
+        if self._con_type != 'jdbc':
+            return False
+        return bool(self._con.jconn.getAutoCommit())
 
     def close(self):
         """
@@ -1805,11 +1852,7 @@ class IdaDataBase(object):
                     print("The connection was successfully restored")
             elif self._con_type == 'jdbc':
                 try:
-                    import jaydebeapi
-                    if self._is_netezza_system():
-                        self._con = jaydebeapi.connect('org.netezza.Driver', self._connection_string)
-                    else:
-                        self._con = jaydebeapi.connect('com.ibm.db2.jcc.DB2Driver', self._connection_string)
+                    self._con = self._connect_jdbc()
                 except:
                     raise
                 else:
@@ -2441,7 +2484,10 @@ class IdaDataBase(object):
         autocommit operations will not be notified in the console to the user.
         """
         if os.getenv('AUTOCOMMIT') == 'True':
-            self._con.commit()
+            # #139: nothing to commit on a JDBC connection in auto-commit
+            # mode; IBM nzjdbc3.jar raises on commit() there.
+            if not self._jdbc_autocommit_on():
+                self._con.commit()
             if os.getenv('VERBOSE') == 'True':
                 print("<< AUTOCOMMIT >>")
 
@@ -2475,6 +2521,23 @@ class IdaDataBase(object):
                     read_sql("SELECT TABLEID FROM SYSCAT.TABLES LIMIT 1", self._con)
             except Exception as e:
                 raise IdaDataBaseError("The connection is closed")
+
+    # Smart Associates (#139): one JDBC connect for __init__ and reconnect().
+    _JDBC_DRIVER_CLASSES = (
+        ('jdbc:smartwire:', 'biz.smartassociates.smartwire.jdbc.SmartWireDriver'),
+        ('jdbc:netezza:', 'org.netezza.Driver'),
+        ('jdbc:db2:', 'com.ibm.db2.jcc.DB2Driver'),
+    )
+
+    def _connect_jdbc(self):
+        """Open the JDBC connection for self._connection_string."""
+        import jaydebeapi
+        url = self._connection_string
+        for prefix, driver_class in self._JDBC_DRIVER_CLASSES:
+            if url.startswith(prefix):
+                return jaydebeapi.connect(driver_class, url,
+                                          getattr(self, '_jdbc_driver_args', None))
+        raise IdaDataBaseError("No JDBC driver class for the URL prefix of %r" % url.split('//')[0])
 
     def _connect_odbc(self):
         """
