@@ -5,6 +5,8 @@ It serves ONE connection. It answers the NPS pre-TLS handshake (CLIENT_BEGIN
 'N', DB 'N', SSL_NEGOTIATE 'S', SSL_CONNECT), then runs a Python ssl server
 that offers TLS 1.2 only, with only the OpenSSL cipher given in --cipher (for
 example AES256-SHA256 for RSA key exchange, or ECDHE-RSA-AES256-GCM-SHA384).
+--tls 1.0 or --tls 1.1 offers only that version instead, at OpenSSL security
+level 0 (#179: a rack without enable_tls_v12).
 After the handshake it counts the application bytes the client sends (until
 the first 4 bytes, EOF or 5 s).
 
@@ -50,7 +52,11 @@ def read_frame(sock):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cipher", required=True)
+    ap.add_argument("--tls", default="1.2", choices=["1.0", "1.1", "1.2"])
     args = ap.parse_args()
+    version = {"1.0": ssl.TLSVersion.TLSv1, "1.1": ssl.TLSVersion.TLSv1_1,
+               "1.2": ssl.TLSVersion.TLSv1_2}[args.tls]
+    seclevel = "1" if args.tls == "1.2" else "0"
 
     with tempfile.TemporaryDirectory() as tmp:
         cert, key = os.path.join(tmp, "c.pem"), os.path.join(tmp, "k.pem")
@@ -60,9 +66,9 @@ def main():
              "-addext", "keyUsage=critical,digitalSignature,keyEncipherment"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_ciphers(args.cipher + ":@SECLEVEL=1")
+        ctx.minimum_version = version
+        ctx.maximum_version = version
+        ctx.set_ciphers(f"{args.cipher}:@SECLEVEL={seclevel}")
         ctx.load_cert_chain(cert, key)
 
         ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -86,7 +92,7 @@ def main():
             conn.sendall(b"S")
             read_frame(conn)  # SSL_CONNECT
             tls = ctx.wrap_socket(conn, server_side=True)
-        except (OSError, EOFError, ValueError) as e:
+        except (OSError, EOFError, ValueError, ssl.SSLError) as e:
             print(f"RESULT ERROR {type(e).__name__}: {e}", flush=True)
             return 0
         name = tls.cipher()[0]

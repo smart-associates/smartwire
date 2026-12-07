@@ -545,6 +545,23 @@ const TLS1_2_VERSION = Clong(0x0303)
 const SSL_CTRL_SET_MIN_PROTO_VERSION = Cint(123)
 const TLS_SECURITY_LEVEL = Cint(1)
 
+const TLS_FLOOR_FIX = "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+const TLS_VERSION_FAILURE =
+    r"protocol version|unsupported protocol|wrong version number|version too low|no protocols available"i
+
+# Drain the OpenSSL error queue of this thread into one string.
+function openssl_error_text()
+    parts = String[]
+    buf = Vector{UInt8}(undef, 256)
+    while true
+        code = @ccall "libcrypto".ERR_get_error()::Culong
+        code == 0 && break
+        @ccall "libcrypto".ERR_error_string_n(code::Culong, buf::Ptr{UInt8}, length(buf)::Csize_t)::Cvoid
+        push!(parts, unsafe_string(pointer(buf)))
+    end
+    return join(parts, "; ")
+end
+
 function configure_tls_ctx!(ctx::Ptr{Cvoid})
     @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, TLS_SECURITY_LEVEL::Cint)::Cvoid
     ok = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_SET_MIN_PROTO_VERSION::Cint,
@@ -628,6 +645,12 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
     if rc != 1
         err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
+        reason = openssl_error_text()
+        if occursin(TLS_VERSION_FAILURE, reason)
+            throw(SmartWireError(
+                "TLS handshake failed: the server offers no TLS 1.2 or later ($reason). " *
+                "This driver needs TLS 1.2: on the appliance, $TLS_FLOOR_FIX."))
+        end
         if mode != "none"
             vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
             reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
@@ -640,7 +663,8 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
                 "certificate has no subjectAltName and is long expired, so neither ca " *
                 "nor full can pass against one until it is rotated."))
         end
-        throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
+        throw(SmartWireError("TLS handshake failed (SSL_get_error $err" *
+                             (isempty(reason) ? ")" : ": $reason)")))
     end
     c.tls = ssl
     c.tls_ctx = ctx

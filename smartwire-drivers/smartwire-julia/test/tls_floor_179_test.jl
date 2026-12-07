@@ -29,4 +29,30 @@ check(lvl == 1, "security level must be 1, got $lvl")
 check(minv == 0x0303, "minimum protocol must be TLS 1.2 (0x0303), got $(repr(minv))")
 println("ok #179 TLS context: minimum TLS 1.2, security level 1")
 
+# A server that offers only TLS 1.0 or only TLS 1.1 (a rack without
+# enable_tls_v12) is refused, and the error names the fix. The fake is
+# test/fake_tls_nps.py.
+const HELPER = joinpath(@__DIR__, "fake_tls_nps.py")
+const FIX = "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+for (v, name) in (("1.0", "TLS 1.0"), ("1.1", "TLS 1.1"))
+    proc = open(`python3 -I $HELPER --cipher AES256-SHA --tls $v`, "r")
+    first = readline(proc)
+    startswith(first, "PORT ") || error("helper did not start: $first")
+    port = parse(Int, split(first)[2])
+    err = nothing
+    try
+        c = SmartWire.connect(; host="127.0.0.1", port=port, database="D", user="u",
+                              password="p", security_level=2)
+        SmartWire.close(c)
+    catch e
+        err = e
+    end
+    res = readline(proc)
+    wait(proc)
+    check(startswith(res, "RESULT ERROR"), "$name: the client must not negotiate $name, server: $res")
+    msg = err === nothing ? "no error" : sprint(showerror, err)
+    check(occursin(FIX, msg), "$name: the error must name the fix, got: $msg")
+    println("ok #179 $name-only server refused, the error names the fix")
+end
+
 exit(failures == 0 ? 0 : 1)
