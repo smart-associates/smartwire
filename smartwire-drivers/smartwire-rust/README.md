@@ -117,6 +117,26 @@ without chain verification - the goal is wire encryption, matching every
 reference Netezza client. Without the feature the driver refuses a TLS
 request honestly instead of silently downgrading.
 
+### Forward secrecy (#134)
+
+After the TLS handshake the driver reads the negotiated protocol and cipher.
+`Connection::tls_info()` gives them, with `forward_secret`.
+
+- TLS 1.3 and TLS 1.2 with ECDHE or DHE are forward secret. NPS 11.2
+  negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
+- TLS 1.2 with RSA key exchange is not forward secret: whoever records the
+  session and later gets the server's RSA key can decrypt it. NPS 7.2
+  negotiates `AES256-SHA256`. The driver connects and writes one warning
+  per connection to stderr.
+- Set `opts.require_forward_secrecy = true` to refuse such a session. The
+  driver closes the socket after the TLS handshake, before any
+  authentication message. The error names the protocol and the cipher.
+  The option demands TLS. With `security_level` 0 (prefer unsecured, the
+  default) the driver asks for TLS as level 2 does. When the server declines
+  TLS, the driver refuses before any login byte. With `security_level` 1
+  (only unsecured) it refuses before any network I/O. Each refusal closes
+  the socket.
+
 ## Why not ODBC?
 
 IBM's ODBC driver works, but it means installing and configuring native

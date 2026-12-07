@@ -131,6 +131,20 @@ impl Rows {
     }
 }
 
+/// (#134) The negotiated TLS session of a connection; see
+/// [`Connection::tls_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The protocol as OpenSSL names it, for example `"TLSv1.2"`.
+    pub protocol: String,
+    /// The cipher suite as OpenSSL names it, for example `"AES256-SHA256"`.
+    pub cipher: String,
+    /// False when the key exchange is RSA (TLS 1.2 suites without ECDHE or
+    /// DHE): a recorded session can then be decrypted later with the
+    /// server's RSA key. TLS 1.3 is always forward secret.
+    pub forward_secret: bool,
+}
+
 /// (#158) The result of ONE statement of the SQL text that
 /// [`Connection::query_all`] ran, in statement order.
 #[derive(Debug, Default)]
@@ -286,6 +300,27 @@ pub struct ConnectOpts {
     /// ticket cache should see a Kerberos error, not a confusing password
     /// rejection using a `password` field they never set.
     pub kerberos: bool,
+    /// (#134) Refuse a TLS session without forward secrecy (RSA key
+    /// exchange, as NPS 7.2 negotiates). The driver closes the socket after
+    /// the TLS handshake, BEFORE any authentication message, and the error
+    /// names the protocol and the cipher. Default false: such a session
+    /// connects with one warning on stderr.
+    ///
+    /// The option demands TLS: a cleartext session is worse than a TLS
+    /// session without forward secrecy. With `security_level` 0 (prefer
+    /// unsecured, the default) the driver asks for TLS as level 2 does.
+    /// When the server declines TLS, the driver refuses before any login
+    /// byte. With `security_level` 1 (only unsecured) it refuses before any
+    /// network I/O. Each refusal closes the socket. Needs the `tls` feature.
+    pub require_forward_secrecy: bool,
+}
+
+/// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
+/// database, user and password. Build options with
+/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
+/// field added in a later release does not break your code.
+impl Default for ConnectOpts {
+    fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
 
 impl ConnectOpts {
@@ -301,6 +336,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: false,
+            require_forward_secrecy: false,
         }
     }
 
@@ -321,6 +357,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: true,
+            require_forward_secrecy: false,
         }
     }
 }
@@ -373,6 +410,8 @@ pub struct Connection {
     /// now ignores every statement (tag *ABORT STATE*) and turns COMMIT
     /// into a rollback, so the driver refuses all but ROLLBACK.
     tx_failed: bool,
+    /// (#134) The TLS session, when the connection uses TLS.
+    tls_info: Option<TlsInfo>,
     /// (#158) The last BEGIN/COMMIT/ROLLBACK tag of the running query.
     last_tx_tag: Option<&'static str>,
     /// (#158) The running query got the tag *ABORT STATE*.
@@ -409,6 +448,19 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#134) Shuts the socket down when `connect` fails, so a refusal never
+/// leaves the session open at the server. `connect` disarms it on success.
+struct ShutdownOnError(Option<TcpStream>);
+impl Drop for ShutdownOnError {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() { let _ = s.shutdown(std::net::Shutdown::Both); }
+    }
+}
+
+/// (#134) require_forward_secrecy and a session that would be cleartext.
+const FS_NEEDS_TLS: &str = "require_forward_secrecy needs a TLS session, but the server declined TLS \
+    (or the security level allows cleartext); the connection was closed before authentication.";
+
 /// (#158) The tag NPS gives a statement that it ignored in an aborted transaction.
 const ABORT_STATE: &str = "*ABORT STATE*";
 /// (#158) The error for a statement refused in an aborted transaction.
@@ -749,9 +801,22 @@ impl Connection {
     /// HSV2 handshake (announcing ODBC, the master key) → authentication →
     /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
     pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        // (#134) security_level 1 never attempts TLS: refuse at once.
+        if opts.require_forward_secrecy && opts.security_level == 1 {
+            return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
+        }
         let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
             .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
         tcp.set_nodelay(true).ok();
+        // (#134) Every refusal and every other failure below closes the
+        // socket: the guard shuts it down unless the connect succeeds. (A
+        // TLS session that drops its stream must not leave the fd open.)
+        let mut guard = ShutdownOnError(Some(tcp.try_clone()
+            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket: {e}", opts.host, opts.port)))?));
+        // (#134) require_forward_secrecy ASKS for TLS: "prefer unsecured" (0)
+        // is sent as "prefer secured" (2), or the server answers 'N' to the
+        // unsecured preference and the option refuses a server with TLS.
+        let level = if opts.require_forward_secrecy && opts.security_level == 0 { 2 } else { opts.security_level };
         #[cfg(unix)]
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
@@ -761,7 +826,7 @@ impl Connection {
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
-            server_error: false, reached_ready: false,
+            server_error: false, reached_ready: false, tls_info: None,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -788,9 +853,14 @@ impl Connection {
 
         // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
         // upgrade the socket in place; 'N' = proceed in the clear.
-        c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &opts.security_level.to_be_bytes()[..]].concat())?;
+        c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &level.to_be_bytes()[..]].concat())?;
         match c.read_byte()? {
             b'N' => {
+                // (#134) The caller asked for forward secrecy, and cleartext
+                // has none: refuse before the USER message.
+                if opts.require_forward_secrecy {
+                    return Err(Error(FS_NEEDS_TLS.into()));
+                }
                 // The answer arrives in CLEARTEXT, before any TLS exists: an
                 // on-path attacker can flip 'S' to 'N' and strip the
                 // encryption the caller demanded. Level 3 means "only secured
@@ -808,13 +878,15 @@ impl Connection {
             }
             b'S' => {
                 c.send(&[&HSV2_SSL_CONNECT.to_be_bytes()[..], &0i32.to_be_bytes()[..]].concat())?;
-                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref())?;
+                // (#134) A refused session (require_forward_secrecy) returns
+                // here, before the USER message: no auth bytes are sent.
+                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref(),
+                              opts.require_forward_secrecy)?;
             }
             b'E' => {
                 let msg = c.read_error_body()?;
                 return Err(Error(format!(
-                    "secure_session: authentication failed: {msg} (frame 'E', securityLevel {})",
-                    opts.security_level)));
+                    "secure_session: authentication failed: {msg} (frame 'E', securityLevel {level})")));
             }
             other => return Err(Error(format!("secure_session: bad byte 0x{other:02x}"))),
         }
@@ -921,18 +993,19 @@ impl Connection {
         // tuples keep the stored encoding — see decode paths) + ISO dates.
         c.query("set nz_encoding to 'utf8'")?;
         c.query("set DateStyle to 'ISO'")?;
+        guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
 
     /// Placeholder that the `tls` feature replaces; without it, refuse
     /// honestly rather than silently continue unencrypted.
     #[cfg(not(feature = "tls"))]
-    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>, _require_fs: bool) -> Result<()> {
         Err(Error("server requires TLS: rebuild with the 'tls' feature (OpenSSL)".into()))
     }
 
     #[cfg(feature = "tls")]
-    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>, require_fs: bool) -> Result<()> {
         // Swap a dummy in so we can move the TcpStream box into the TLS
         // session (which must keep it alive — dropping it would close the
         // socket OpenSSL is now driving via the raw fd).
@@ -951,7 +1024,8 @@ impl Connection {
         let plain: Box<dyn Stream> = std::mem::replace(&mut self.s, Box::new(Closed));
         let mode = crate::tls::SslVerify::parse(verify)?;
         let tls = crate::tls::SslStream::connect_verified(
-            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root)?;
+            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root, require_fs)?;
+        self.tls_info = Some(tls.info.clone());
         self.s = Box::new(tls);
         Ok(())
     }
@@ -1198,6 +1272,10 @@ impl Connection {
     /// nested BEGIN only as notices. A failed call keeps the notices that
     /// came before its error.
     pub fn notices(&self) -> &[String] { &self.notices }
+
+    /// (#134) The negotiated TLS protocol and cipher, and whether the session
+    /// is forward secret. `None` when the connection does not use TLS.
+    pub fn tls_info(&self) -> Option<&TlsInfo> { self.tls_info.as_ref() }
 
     /// Keep a notice within the count and byte caps, dropping the oldest.
     fn push_notice(&mut self, mut text: String) {
@@ -2151,7 +2229,7 @@ mod tests {
             local_data_dir: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
-            server_error: false, reached_ready: false,
+            server_error: false, reached_ready: false, tls_info: None,
         }
     }
 
@@ -3349,6 +3427,191 @@ mod tests {
         assert!(c.closed, "the drop must close after a failed ROLLBACK");
         assert!(!c.in_transaction());
         assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+    }
+
+    // ---- (#134) require_forward_secrecy: nothing after the handshake ----------
+
+    /// A fake appliance: it answers the plaintext steps up to SSL_CONNECT,
+    /// then relays the TLS bytes to `openssl s_server` and records the TLS
+    /// records the client sends. Returns the number of application-data
+    /// records (type 23) the client sent after the handshake: the USER
+    /// message and every later message travel in them.
+    #[cfg(feature = "tls")]
+    fn app_records_after_tls(server_args: &[&str], require_fs: bool) -> (Result<Connection>, usize) {
+        let (r, app, _, _) = app_records_after_tls_at(server_args, require_fs, 3);
+        (r, app)
+    }
+
+    /// As `app_records_after_tls`, at a given security level. Also returns
+    /// the level the client asked for and whether the client closed the
+    /// socket (EOF at the relay within 5 s).
+    #[cfg(feature = "tls")]
+    fn app_records_after_tls_at(server_args: &[&str], require_fs: bool, level: i32)
+                                -> (Result<Connection>, usize, i32, bool) {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let args: Vec<String> = server_args.iter().map(|s| s.to_string()).collect();
+        let relay = std::thread::spawn(move || -> (usize, i32, bool) {
+            let (mut cli, _) = l.accept().unwrap();
+            cli.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            // CLIENT_BEGIN, database and SSL_NEGOTIATE get 'N', 'N', 'S';
+            // SSL_CONNECT gets no answer: TLS starts.
+            let mut asked = -1;
+            for (i, answer) in [&b"N"[..], b"N", b"S", b""].into_iter().enumerate() {
+                let f = read_frame(&mut cli).expect("handshake frame");
+                if i == 2 { asked = i32::from_be_bytes(f[f.len() - 4..].try_into().unwrap()); }
+                cli.write_all(answer).unwrap();
+            }
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (mut srv, up) = crate::tls::tests::s_server(&a);
+            let (mut up_r, mut cli_w) = (up.try_clone().unwrap(), cli.try_clone().unwrap());
+            let down = std::thread::spawn(move || { let _ = std::io::copy(&mut up_r, &mut cli_w); });
+            // client -> server: copy and parse the TLS records
+            let mut up_w = up;
+            let (mut buf, mut app, mut eof) = (Vec::new(), 0usize, false);
+            let mut chunk = [0u8; 16384];
+            'outer: loop {
+                let k = match cli.read(&mut chunk) {
+                    Ok(0) => { eof = true; break }
+                    Err(_) => break,
+                    Ok(k) => k,
+                };
+                if up_w.write_all(&chunk[..k]).is_err() { break; }
+                buf.extend_from_slice(&chunk[..k]);
+                while buf.len() >= 5 {
+                    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if buf.len() < 5 + len { break; }
+                    if buf[0] == 23 {
+                        app += 1;
+                        break 'outer;   // auth bytes left the client: stop here
+                    }
+                    buf.drain(..5 + len);
+                }
+            }
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            let _ = up_w.shutdown(std::net::Shutdown::Both);
+            let _ = down.join();
+            let _ = srv.kill();
+            let _ = srv.wait();
+            (app, asked, eof)
+        });
+        let mut o = ConnectOpts::new("127.0.0.1", "SWTEST", "SWPW", "not-a-real-password");
+        o.port = port;
+        o.security_level = level;
+        o.require_forward_secrecy = require_fs;
+        let r = Connection::connect(&o);
+        let (app, asked, eof) = relay.join().unwrap();
+        (r, app, asked, eof)
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn require_forward_secrecy_refuses_before_any_auth_bytes() {
+        if std::process::Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("SKIP: no openssl CLI"); return;
+        }
+        let (dir, key, cert) = crate::tls::tests::make_cert("fsc", 2048, "sha256");
+        let rsa = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "AES256-SHA256"];
+        let ecdhe = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"];
+        // RSA key exchange + option: refused, and NO application data left the client
+        let (r, app) = app_records_after_tls(&rsa, true);
+        let e = r.err().expect("must be refused");
+        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256"), "{}", e.0);
+        assert_eq!(app, 0, "no authentication message may be sent");
+        // control: without the option the client goes on and sends USER
+        let (_r, app) = app_records_after_tls(&rsa, false);
+        assert!(app > 0, "the test must see the auth bytes when they are sent");
+        // ECDHE + option: the session is accepted and the client goes on
+        let (_r, app) = app_records_after_tls(&ecdhe, true);
+        assert!(app > 0, "a forward-secret session is not refused");
+        // (AMENDMENT 2) the default level 0 + option asks for TLS (level 2)
+        // and connects over TLS to a server that offers it
+        let (_r, app, asked, _) = app_records_after_tls_at(&ecdhe, true, 0);
+        assert_eq!(asked, 2, "prefer unsecured + option must ask for TLS");
+        assert!(app > 0, "the session is TLS and the client goes on");
+        // a refusal (RSA key exchange) closes the socket: EOF at the server
+        for level in [0, 2, 3] {
+            let (r, app, _, eof) = app_records_after_tls_at(&rsa, true, level);
+            assert!(r.is_err() && app == 0, "{level}: refused before any auth byte");
+            assert!(eof, "{level}: the refusal must close the socket");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- (#134 amendment) require_forward_secrecy demands TLS ----------------
+
+    /// Serve the handshake up to an 'N' answer to SSL_NEGOTIATE. Returns the
+    /// security level the client asked for, the bytes it sent after the
+    /// answer, and whether the client closed the socket (EOF) within 3 s.
+    fn serve_ssl_answer_eof() -> (u16, std::thread::JoinHandle<(i32, Vec<u8>, bool)>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut level = -1;
+            for i in 0..3 {               // CLIENT_BEGIN, DB, SSL_NEGOTIATE
+                let f = read_frame(&mut s).unwrap();
+                if i == 2 { level = i32::from_be_bytes(f[f.len() - 4..].try_into().unwrap()); }
+                s.write_all(b"N").unwrap();
+            }
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut rest = Vec::new();
+            let eof = s.read_to_end(&mut rest).is_ok();
+            (level, rest, eof)
+        });
+        (port, h)
+    }
+
+    /// The server declines TLS ('N'): with the option, the connect fails, no
+    /// login byte (USER and later) reaches the server, and the client closes
+    /// the socket (EOF at the server). With the option, "prefer unsecured"
+    /// (0) ASKS for TLS like "prefer secured" (2). Without the option, the
+    /// client asks as configured and goes on in cleartext as before.
+    #[test]
+    fn require_forward_secrecy_refuses_a_cleartext_session() {
+        for level in [0, 2] {
+            let (port, h) = serve_ssl_answer_eof();
+            let mut o = opts_for(port);
+            o.security_level = level;
+            o.require_forward_secrecy = true;
+            let e = Connection::connect(&o).err().expect("cleartext must be refused");
+            assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{level}: {}", e.0);
+            let (asked, rest, eof) = h.join().unwrap();
+            assert_eq!(asked, 2, "{level}: the option asks for TLS (prefer secured)");
+            assert!(rest.is_empty(), "{level}: no login byte may reach the server");
+            assert!(eof, "{level}: the refusal must close the socket");
+        }
+        let (port, h) = serve_ssl_answer_eof();
+        let _ = Connection::connect(&opts_for(port));
+        let (asked, rest, _) = h.join().unwrap();
+        assert_eq!(asked, 0, "without the option the level is sent as configured");
+        assert!(!rest.is_empty(), "without the option the client carries on");
+    }
+
+    /// security_level 1 never attempts TLS: refuse before any network I/O.
+    #[test]
+    fn require_forward_secrecy_with_level_1_refuses_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut o = opts_for(l.local_addr().unwrap().port());
+        o.security_level = 1;
+        o.require_forward_secrecy = true;
+        let e = Connection::connect(&o).err().expect("refused");
+        assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
+        assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
+    /// so a new field does not break them; the defaults equal new().
+    #[test]
+    fn connect_opts_default_matches_new() {
+        let o = ConnectOpts { host: "h".into(), database: "d".into(), user: "u".into(),
+                              password: "p".into(), ..Default::default() };
+        let n = ConnectOpts::new("h", "d", "u", "p");
+        assert_eq!(format!("{o:?}"), format!("{n:?}"));
+        assert_eq!((o.port, o.security_level, o.ssl_verify.as_str(), o.require_forward_secrecy),
+                   (5480, 0, "none", false));
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
