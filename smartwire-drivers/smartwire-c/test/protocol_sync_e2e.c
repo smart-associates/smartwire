@@ -6,7 +6,7 @@
  *   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
  *   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=SWTEST ./build/protocol_sync_e2e
  *
- * It creates only SWC_153 and SWC_153B, drops them at the end, and checks
+ * It creates only SWC_153, SWC_153B and SWC_153C, drops them at the end, and checks
  * that no SWC_ object remains.
  */
 #include "smartwire.h"
@@ -65,6 +65,7 @@ static void run(void)
     if (!C || !C2) { fail++; smartwire_close(C); smartwire_close(C2); return; }
     smartwire_result_free(smartwire_query(C, "DROP TABLE SWC_153 IF EXISTS"));
     smartwire_result_free(smartwire_query(C, "DROP TABLE SWC_153B IF EXISTS"));
+    smartwire_result_free(smartwire_query(C, "DROP TABLE SWC_153C IF EXISTS"));
 
     /* A: empty, blank and comment-only SQL */
     r = smartwire_query(C, "");
@@ -145,6 +146,23 @@ static void run(void)
           "B_begin_and_error_in_one_string");
     CHECK(exec_ok(C, "/* end */ ROLLBACK") && value_is(C, "SELECT 42", "42"), "B_rollback_then_in_step");
 
+    /* review finding 1: smartwire_query never drops rows or the count of a
+     * multi-statement string in silence (the pre-0.2.8 rule, measured live) */
+    CHECK(value_is(C, "SELECT 7 AS a; COMMIT", "7"), "R1_select_then_commit_keeps_rows");
+    CHECK(exec_ok(C, "CREATE TABLE SWC_153C (a int)") &&
+          value_is(C, "SELECT 7 AS a; DROP TABLE SWC_153C", "7"), "R1_select_then_drop_keeps_rows");
+    CHECK(value_is(C, "INSERT INTO SWC_153B VALUES (9); SELECT 8 AS b", "8") &&
+          smartwire_update_count(C) == 1, "R1_insert_then_select_rows_and_count");
+    CHECK(value_is(C, "SELECT a FROM SWC_153B WHERE a < 0; SELECT 9 AS c", "9"),
+          "R1_last_row_returning_statement");
+    /* review finding 6: "; ROLLBACK" ends a failed transaction */
+    CHECK(exec_ok(C, "BEGIN") && !exec_ok(C, "SELECT 1/0") && exec_ok(C, "; ROLLBACK") &&
+          smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R6_semicolon_rollback");
+    /* review finding 2: a refused call leaves no notice of the call before */
+    smartwire_result_free(smartwire_query(C, "EXPLAIN SELECT 1"));
+    r = smartwire_query_params(C, "SELECT ?", 0, NULL);
+    CHECK(!r && smartwire_notice_count(C) == 0, "R2_refused_call_clears_notices");
+
     /* C: notices */
     r = smartwire_query(C, "EXPLAIN SELECT 1");
     CHECK(r && notice_has("QUERY PLAN"), "C_explain_plan");
@@ -163,6 +181,7 @@ static void run(void)
 
     /* cleanup */
     CHECK(exec_ok(C, "DROP TABLE SWC_153") && exec_ok(C, "DROP TABLE SWC_153B"), "cleanup_drop");
+    smartwire_result_free(smartwire_query(C, "DROP TABLE SWC_153C IF EXISTS"));
     CHECK(value_is(C2, "SELECT count(*) FROM _v_object_data WHERE objname LIKE 'SWC_%'", "0"),
           "cleanup_no_SWC_objects");
     smartwire_close(C);
