@@ -112,6 +112,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public boolean supportsMultipleTransactions() { return true; }
     // DDL is transactional: CREATE TABLE inside BEGIN ... ROLLBACK leaves no table (NPS 11.2).
     @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return true; }
+    // #138: addBatch/executeBatch run the batch (Spring batchUpdate reads this flag).
+    @Override public boolean supportsBatchUpdates() { return true; }
+    // #150: a multi-statement text gives every result; getMoreResults(KEEP_CURRENT_RESULT) keeps one open.
+    @Override public boolean supportsMultipleResultSets() { return true; }
+    @Override public boolean supportsMultipleOpenResults() { return true; }
     @Override public int getMaxColumnNameLength() { return 128; }
     @Override public int getMaxTableNameLength() { return 128; }
     @Override public int getMaxSchemaNameLength() { return 128; }
