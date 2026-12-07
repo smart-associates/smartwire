@@ -41,7 +41,8 @@ final class MaxRows {
                 }
                 if (j >= n) return sql;                         // unterminated: leave it to the server
                 // A backslash may be an escape: the end of the text is then not certain (review).
-                if (sql.indexOf('\\', i) >= 0 && sql.indexOf('\\', i) < j) return sql;
+                // Only inside this literal (#203 review): a scan to the end of the SQL was quadratic.
+                for (int k = i + 1; k < j; k++) if (sql.charAt(k) == '\\') return sql;
                 i = j + 1;
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
                 int j = sql.indexOf('\n', i);
