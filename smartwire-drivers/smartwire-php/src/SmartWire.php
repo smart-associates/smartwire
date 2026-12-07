@@ -333,8 +333,13 @@ final class SmartWire
      * @return list<array<string,?string>> rows keyed by column name
      *         (values are strings; null = SQL NULL). Empty for DDL/DML —
      *         see updateCount().
-     * @throws SmartWireException on server or I/O error (the connection stays
-     *         usable — smartwire drains to ready).
+     * @throws SmartWireException on a server error: smartwire reads the
+     *         answer to ReadyForQuery, so the connection stays usable. On an
+     *         I/O error, or an answer that smartwire cannot decode, smartwire
+     *         CLOSES the connection (the message ends with "; connection
+     *         closed") and every later call throws "connection closed".
+     *         Also thrown, with nothing sent, for empty or blank SQL and for
+     *         a statement in a failed transaction (see transactionStatus()).
      */
     public function query(string $sql): array
     {
@@ -589,10 +594,25 @@ final class SmartWire
         }
     }
 
-    /** (#175) A SmartWireException with the SQLSTATE that smartwire names in the text. */
+    /**
+     * (#175) The exact error texts that libsmartwire itself writes for a
+     * failed transaction (smartwire.c: SW_ABORTED_MSG and the COMMIT
+     * refusal), mapped to their SQLSTATE. The match is on the WHOLE text, not
+     * a search: a server error message can hold user data (a value in a
+     * constraint error), so "SQLSTATE 25P02" inside it must never set a
+     * driver state. NPS server errors start with "ERROR:", so they never
+     * equal one of these texts.
+     */
+    private const DRIVER_SQLSTATES = [
+        'the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
+        'the server ignored the statement: the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
+        'the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)' => '40000',
+    ];
+
+    /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
     private static function failure(string $err, string $sql, array $results): SmartWireException
     {
-        $state = preg_match('/SQLSTATE ([0-9A-Z]{5})/', $err, $m) ? $m[1] : null;
+        $state = self::DRIVER_SQLSTATES[$err] ?? null;
         return new SmartWireException("$err (sql: $sql)", $state, $results);
     }
 

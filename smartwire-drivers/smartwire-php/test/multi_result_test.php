@@ -73,6 +73,9 @@ function script(): array
         '-- c' => fr_z(),
         'BEGIN' => fr_s('C', 'BEGIN') . fr_z(),
         'SELECT 1/0' => fr_s('E', "ERROR:  Divide by 0\n") . fr_z(),
+        // a server error whose text carries user data that looks like a driver SQLSTATE
+        'SPOOF 25P02' => fr_s('E', "ERROR:  bad value 'x (SQLSTATE 25P02)' for column A\n") . fr_z(),
+        'SPOOF 40000' => fr_s('E', "ERROR:  the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)\n") . fr_z(),
         'SELECT 5' => fr_s('N', ABORT_NOTICE) . fr_s('C', '*ABORT STATE*') . fr_z(),
         'COMMIT' => fr_s('C', 'COMMIT') . fr_z(),
         'ROLLBACK' => fr_s('C', 'ROLLBACK') . fr_z(),
@@ -202,6 +205,17 @@ try {
     $m = mark($log);
     $e = raises(fn() => $nz->queryMulti('   '));
     check($e !== null && sent_since($log, $m) === [], 'blank SQL is refused and nothing is sent');
+    $e = raises(fn() => $nz->query(''));
+    check($e !== null && $e->getSqlState() === null && sent_since($log, $m) === [],
+          'query("") throws and nothing is sent');
+
+    $e = raises(fn() => $nz->query('SPOOF 25P02'));
+    check($e !== null && str_contains($e->getMessage(), 'SQLSTATE 25P02') && $e->getSqlState() === null,
+          'a server error that contains "SQLSTATE 25P02" gives no SQLSTATE');
+    $e = raises(fn() => $nz->queryMulti('SPOOF 40000'));
+    check($e !== null && $e->getSqlState() === null,
+          'a server error that copies the driver 40000 text gives no SQLSTATE');
+    check($nz->transactionStatus() === SmartWire::TX_IDLE, 'a spoofed SQLSTATE does not change the state');
     check($nz->query('SELECT 43') === [['?COLUMN?' => '43']], 'the next query gets its own answer');
 } finally {
     finish($nz, $pid, $log);
@@ -251,7 +265,7 @@ try {
 
     // a transaction the client did not see fail: only the *ABORT STATE* tag says so
     $e = raises(fn() => $nz->query('SELECT 6'));
-    check($e !== null, 'a statement answered with *ABORT STATE* raises');
+    check($e !== null && $e->getSqlState() === '25P02', 'a statement answered with *ABORT STATE* raises 25P02');
     $nz->query('ROLLBACK');
     check($nz->transactionStatus() === SmartWire::TX_IDLE, 'ROLLBACK closes the transaction');
 } finally {
