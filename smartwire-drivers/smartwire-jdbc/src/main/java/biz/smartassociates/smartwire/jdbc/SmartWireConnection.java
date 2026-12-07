@@ -71,6 +71,8 @@ final class SmartWireConnection implements Connection {
         int tagsAfterTx();
         /** The server ignored a statement of the last query (*ABORT STATE*). */
         boolean abortState();
+        /** The row count of the last command tag of the last query, or -1 (a test sender has none). */
+        default int updateCount() { return -1; }
     }
     private final Sender sender;
 
@@ -97,6 +99,7 @@ final class SmartWireConnection implements Connection {
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
             @Override public boolean abortState() { return w.sawAbortState; }
+            @Override public int updateCount() { return w.lastUpdateCount; }
         };
     }
 
@@ -335,6 +338,9 @@ final class SmartWireConnection implements Connection {
 
     /** True while a transaction is open on the server. */
     boolean inTransaction() { return inTx; }
+
+    /** The row count of the last command tag of the last query, or -1. */
+    int lastUpdateCount() { return sender.updateCount(); }
 
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
         WireConnection.Result r;

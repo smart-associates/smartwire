@@ -64,6 +64,7 @@ class SmartWireStatement implements Statement {
 
     /** Run one statement with the timeout and cancel guard of section 7. */
     private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
+        requireText(sql);
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
         connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
@@ -106,6 +107,18 @@ class SmartWireStatement implements Statement {
             if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
         }
+    }
+
+    /**
+     * #149: an empty or blank SQL text is refused before anything is sent.
+     * NPS answers it with EmptyQueryResponse, which has no result and no
+     * row count; a caller that sends it has a defect (for example a script
+     * splitter that gives an empty last statement), so it gets a clear error.
+     */
+    static void requireText(String sql) throws SQLException {
+        if (sql == null || sql.trim().isEmpty())
+            throw new SQLException("the SQL text is " + (sql == null ? "null" : "empty or only blanks")
+                + "; nothing was sent to the server", "42601");
     }
 
     /**
@@ -153,7 +166,7 @@ class SmartWireStatement implements Statement {
             // the command tag ("INSERT 0 5" / "UPDATE 3"); tags without a
             // count (CREATE, DROP, SET ...) report 0 (not -1 = "no more results").
             currentResultSet = null;
-            updateCount = Math.max(wire.lastUpdateCount, 0);
+            updateCount = Math.max(connection.lastUpdateCount(), 0);
             return false;
         }
     }

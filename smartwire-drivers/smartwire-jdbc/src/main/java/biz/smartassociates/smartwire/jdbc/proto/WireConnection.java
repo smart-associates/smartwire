@@ -985,8 +985,14 @@ public final class WireConnection {
                     throw new IOException(m); }
                 return res;
             }
-            case 'I':                  // EmptyQueryResponse: no length field
-                return res;
+            case 'I': {                // EmptyQueryResponse
+                // #149: NPS 7.2 and 11.2 send 'I' with a length (1) and a NUL
+                // body, and then 'Z' (raw-wire capture, 2026-12-07). A return
+                // here left the length and the 'Z' unread, and every later
+                // query read the answer of the query before it.
+                readN(readI32());
+                break;
+            }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
                 int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n];
@@ -1101,8 +1107,7 @@ public final class WireConnection {
         while(true){
             int r=readByte();
             readN(4);                          // marker
-            if(r=='I') continue;               // EmptyQueryResponse has no length
-            readN(readI32());                  // skip body
+            readN(readI32());                  // skip body ('I' too has a length: #149)
             if(r=='Z') return;
         }
     }

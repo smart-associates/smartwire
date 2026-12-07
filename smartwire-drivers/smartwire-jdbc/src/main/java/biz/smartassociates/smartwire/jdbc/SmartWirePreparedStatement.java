@@ -39,6 +39,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
+        requireText(sql);   // #149: a null text gave a NullPointerException here
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
     }
