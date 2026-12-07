@@ -46,7 +46,7 @@ def jdbc(monkeypatch):
     monkeypatch.setitem(sys.modules, "jpype", jpype)
 
     answers = {"select CURRENT_CATALOG;": "SYSTEM",
-               "select identifier_case;": "UPPERCASE"}
+               "select cast(identifier_case as varchar(32));": "UPPERCASE"}
     monkeypatch.setattr(base.IdaDataBase, "ida_scalar_query",
                         lambda self, q: answers[q])
     return types.SimpleNamespace(calls=calls, jpype=jpype)
@@ -229,3 +229,48 @@ def test_class_not_found_exception_prints_jar_help(jdbc, capsys, monkeypatch):
     with pytest.raises(IdaDataBaseError):
         base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
     assert "nzjdbc3.jar" in capsys.readouterr().out
+
+
+class _JConn(object):
+    def __init__(self, auto):
+        self.auto = auto
+
+    def getAutoCommit(self):
+        return self.auto
+
+
+class _TxCon(_StubCon):
+    def __init__(self, auto):
+        self.jconn = _JConn(auto)
+        self.calls = []
+
+    def commit(self):
+        self.calls.append("commit")
+
+    def rollback(self):
+        self.calls.append("rollback")
+
+
+@pytest.mark.parametrize("auto,expected", [(True, []), (False, ["commit", "rollback"])])
+def test_commit_and_rollback_skip_only_in_jdbc_autocommit(jdbc, monkeypatch, auto, expected):
+    # IBM nzjdbc3.jar raises on commit() in auto-commit mode, so close()
+    # failed (live, #139). With auto-commit off, both calls must still reach
+    # the driver: a skipped rollback would lose nothing only in auto-commit.
+    idadb = base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
+    con = _TxCon(auto)
+    idadb._con = con
+    monkeypatch.setattr(base.IdaDataBase, "_check_connection", lambda self: None)
+    idadb.commit()
+    idadb.rollback()
+    assert con.calls == expected
+
+
+def test_internal_autocommit_skips_commit_in_jdbc_autocommit(jdbc, monkeypatch):
+    # _autocommit() after each write called the driver's commit() directly
+    # (live, #139: IBM jar "The connection object is in auto-commit mode").
+    idadb = base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
+    monkeypatch.setenv("AUTOCOMMIT", "True")
+    for auto, expected in ((True, []), (False, ["commit"])):
+        idadb._con = _TxCon(auto)
+        idadb._autocommit()
+        assert idadb._con.calls == expected

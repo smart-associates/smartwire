@@ -596,7 +596,10 @@ class IdaDataBase(object):
             # Smart Associates: CURRENT_CATALOG needs no right on the system table
             # _T_OBJECT, which a least-privilege account cannot read.
             self._database_name = self.ida_scalar_query('select CURRENT_CATALOG;')
-            self._upper_cased = self.ida_scalar_query('select identifier_case;') == 'UPPERCASE'
+            # Smart Associates (#139): CAST, because IBM nzjdbc3.jar cannot
+            # read the CHAR (bpchar) that identifier_case returns (live, 7.2).
+            self._upper_cased = str(self.ida_scalar_query(
+                'select cast(identifier_case as varchar(32));')).strip() == 'UPPERCASE'
         else:
             self._database_name = self.ida_scalar_query('select CURRENT_SERVER from SYSIBM.SYSDUMMY1')
 
@@ -1770,7 +1773,8 @@ class IdaDataBase(object):
         operations are notified in the console.
         """
         self._check_connection()  # Important
-        self._con.commit()
+        if not self._jdbc_autocommit_on():
+            self._con.commit()
         if os.getenv('VERBOSE') == 'True':
             print("<< COMMIT >>")
         self._reset_attributes("cache_show_tables")
@@ -1786,10 +1790,20 @@ class IdaDataBase(object):
         including those in the child IdaDataFrames, are discarded.
         """
         self._check_connection()  # Important
-        self._con.rollback()
+        if not self._jdbc_autocommit_on():
+            self._con.rollback()
         if os.getenv('VERBOSE') == 'True':
             print("<< ROLLBACK >>")
         self._reset_attributes("cache_show_tables")
+
+    def _jdbc_autocommit_on(self):
+        """Smart Associates (#139): True for a JDBC connection in auto-commit
+        mode. Every statement is already committed, so commit() and rollback()
+        have nothing to do; IBM nzjdbc3.jar raises "The connection object is in
+        auto-commit mode" on them (live, 7.2), which made close() fail."""
+        if self._con_type != 'jdbc':
+            return False
+        return bool(self._con.jconn.getAutoCommit())
 
     def close(self):
         """
@@ -2470,7 +2484,10 @@ class IdaDataBase(object):
         autocommit operations will not be notified in the console to the user.
         """
         if os.getenv('AUTOCOMMIT') == 'True':
-            self._con.commit()
+            # #139: nothing to commit on a JDBC connection in auto-commit
+            # mode; IBM nzjdbc3.jar raises on commit() there.
+            if not self._jdbc_autocommit_on():
+                self._con.commit()
             if os.getenv('VERBOSE') == 'True':
                 print("<< AUTOCOMMIT >>")
 

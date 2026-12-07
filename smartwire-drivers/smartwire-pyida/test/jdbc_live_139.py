@@ -12,8 +12,15 @@ password is in the repository:
     SMARTWIRE_TEST_NZJDBC_JAR    path of IBM nzjdbc3.jar
     SMARTWIRE_TEST_KERBEROS      1 = log in with the Kerberos ticket in KRB5CCNAME
                                  (USER is still required; no password; HOSTS must be the SPN
-                                 host names). Only the smartwire jar has a
-                                 Kerberos URL option here.
+                                 host names). For the IBM jar, give the JVM a
+                                 JAAS entry "EntryModuleName" and a hosts file
+                                 that maps each IP to its SPN host name, e.g.
+                                 JAVA_TOOL_OPTIONS="-Djava.security.auth.login.config=jaas.conf
+                                 -Djavax.security.auth.useSubjectCredsOnly=false
+                                 -Djdk.net.hosts.file=hosts" (the jar builds its
+                                 SPN from a reverse lookup).
+    SMARTWIRE_TEST_NZJDBC_HOSTS  optional subset of HOSTS for the IBM jar; the
+                                 run is then INCOMPLETE
     SMARTWIRE_TEST_READONLY      1 = the user cannot create a table: skip the
                                  upload step (the run is then INCOMPLETE)
     SMARTWIRE_TEST_READ_TABLE    an existing SCHEMA.TABLE the user can read
@@ -53,6 +60,7 @@ ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
 KERBEROS = os.environ.get("SMARTWIRE_TEST_KERBEROS") == "1"
 READONLY = os.environ.get("SMARTWIRE_TEST_READONLY") == "1"
 READ_TABLE = os.environ.get("SMARTWIRE_TEST_READ_TABLE", "")
+NZJDBC_HOSTS = [h.strip() for h in os.environ.get("SMARTWIRE_TEST_NZJDBC_HOSTS", "").split(",") if h.strip()]
 
 TEXT = ["O'Brien", "1); DROP TABLE X; --", "\u20acuro", "", None]
 
@@ -61,14 +69,16 @@ def run(kind, host):
     url = "jdbc:%s://%s:%d/%s" % (kind, host, PORT, DB)
     if KERBEROS:
         # The NPS user name still goes in the URL; the ticket proves it.
-        idadb = smartwire_pyida.IdaDataBase(dsn=url + "?kerberos=true&user=" + USER)
+        suffix = ("?kerberos=true&user=" if kind == "smartwire" else ";user=") + USER
+        idadb = smartwire_pyida.IdaDataBase(dsn=url + suffix)
     else:
         idadb = smartwire_pyida.IdaDataBase(dsn=url, uid=USER, pwd=PASSWORD)
     table = "SWPYIDA_JDBC139_%s" % kind.upper()
     try:
         assert idadb._con_type == "jdbc", idadb._con_type
         assert idadb.ida_scalar_query("SELECT 1") == 1
-        version = idadb.ida_scalar_query("SELECT VERSION()")
+        # CAST: IBM nzjdbc3.jar cannot read CHAR (bpchar) results from 7.2.
+        version = idadb.ida_scalar_query("SELECT CAST(VERSION() AS VARCHAR(200))")
         if READONLY:
             # IdaDataFrame on an existing table: the JDBC branch of the
             # column lookup in frame.py, and a read into pandas.
@@ -122,9 +132,6 @@ def main():
               " (or SMARTWIRE_TEST_KERBEROS=1) are required")
         return 2
     kinds = [k for k, jar in JARS.items() if jar]
-    if KERBEROS and "netezza" in kinds:
-        print("SKIP jdbc:netezza: in Kerberos mode (IBM jar needs a JAAS set-up)")
-        kinds.remove("netezza")
     for k in kinds:
         if not os.path.isfile(JARS[k]):
             print("jar for %s not found: %s" % (k, JARS[k]))
@@ -133,9 +140,13 @@ def main():
     import jpype
     print("smartwire_pyida %s, JPype %s" % (smartwire_pyida.__version__, jpype.__version__))
 
-    failed, passed = [], []
+    failed, passed, skipped = [], [], []
     for host in HOSTS:
         for kind in kinds:
+            if kind == "netezza" and NZJDBC_HOSTS and host not in NZJDBC_HOSTS:
+                skipped.append("%s via jdbc:netezza:" % host)
+                print("SKIP %s via jdbc:netezza: (not in SMARTWIRE_TEST_NZJDBC_HOSTS)" % host)
+                continue
             label = "%s via jdbc:%s:" % (host, kind)
             try:
                 version = run(kind, host)
@@ -157,9 +168,10 @@ def main():
 
     if failed:
         return 1
-    if len(kinds) < 2 or len(HOSTS) < 2 or READONLY:
-        print("INCOMPLETE: %d jar(s), %d host(s)%s" % (len(kinds), len(HOSTS),
-                                                      ", upload skipped" if READONLY else ""))
+    if len(kinds) < 2 or len(HOSTS) < 2 or READONLY or skipped:
+        print("INCOMPLETE: %d jar(s), %d host(s)%s%s" % (len(kinds), len(HOSTS),
+                                                        ", upload skipped" if READONLY else "",
+                                                        ", skipped: " + "; ".join(skipped) if skipped else ""))
         return 0 if ALLOW_PARTIAL else 3
     return 0
 
