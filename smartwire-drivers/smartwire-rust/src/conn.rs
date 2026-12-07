@@ -295,6 +295,8 @@ pub struct Connection {
     /// `closed` makes every later call fail at once.
     ext_load_error: Option<String>,
     closed: bool,
+    /// (#158) NoticeResponse texts of the last statement, oldest first.
+    notices: Vec<String>,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -321,6 +323,9 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#158) At most this many notices are kept per statement; older ones drop.
+/// GROOM and long EXPLAIN plans can send many, and memory must stay bounded.
+pub const MAX_NOTICES: usize = 100;
 fn malformed(what: impl std::fmt::Display) -> Error { Error(format!("{MALFORMED}{what}")) }
 /// Bounds-checked sub-slice b[o..o+n].
 fn sl(b: &[u8], o: usize, n: usize) -> Result<&[u8]> {
@@ -643,7 +648,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
-            ext_load_error: None, closed: false,
+            ext_load_error: None, closed: false, notices: Vec::new(),
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -844,6 +849,7 @@ impl Connection {
     /// `None` for DDL/DML (check [`Connection::last_update_count`]).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
+        self.notices.clear();   // (#158) notices belong to one statement
         // (#158) Refuse empty or blank SQL on the client and send nothing.
         // There is nothing to run, and an empty query is almost always a
         // caller defect (an unset variable, a failed template), so it must
@@ -870,6 +876,12 @@ impl Connection {
         }
         result
     }
+
+    /// (#158) The NoticeResponse texts of the last statement, oldest first
+    /// (at most [`MAX_NOTICES`]). NPS gives EXPLAIN plans, SHOW answers,
+    /// GROOM progress and warnings such as a nested BEGIN only as notices.
+    /// A failed statement keeps the notices that came before its error.
+    pub fn notices(&self) -> &[String] { &self.notices }
 
     fn query_inner(&mut self, sql: &str) -> Result<Option<Rows>> {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
@@ -963,7 +975,14 @@ impl Connection {
                     self.drain_to_ready()?;
                     return Err(Error(msg));
                 }
-                b'N' | b'P' | b'L' => { // notice / portal / log: skip body
+                b'N' => { // (#158) notice: keep the text. EXPLAIN and SHOW
+                          // answer ONLY with notices, so skipping them lost
+                          // the whole answer.
+                    let body = self.read_body()?;
+                    if self.notices.len() >= MAX_NOTICES { self.notices.remove(0); }
+                    self.notices.push(String::from_utf8_lossy(&body).trim_matches('\0').trim_end().to_string());
+                }
+                b'P' | b'L' => { // portal / log: skip body
                     self.read_body()?;
                 }
                 // ---- external-table data channel (REMOTESOURCE 'odbc') ----
@@ -1766,7 +1785,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, ext_refused: None,
-            ext_load_error: None, closed: false,
+            ext_load_error: None, closed: false, notices: Vec::new(),
         }
     }
 
@@ -2418,6 +2437,48 @@ mod tests {
         assert!(c.query("-- c").expect("comment-only SQL is no error").is_none());
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         assert_eq!(first_value(c.query("SELECT 43")), "43");
+    }
+
+    // ---- (#158 C) notices --------------------------------------------------
+
+    /// EXPLAIN and SHOW answer only with NoticeResponse 'N'. The driver
+    /// skipped every 'N', so both returned Ok(None) with no text.
+    #[test]
+    fn notices_are_kept_per_statement() {
+        let mut input = notice("NOTICE:  QUERY PLAN:");
+        input.extend(notice("NOTICE:  Node 1. [SPU Sequential Scan]"));
+        input.extend(tag("EXPLAIN"));
+        input.extend(ready());
+        input.extend(notice("NOTICE:  DATESTYLE is ISO with US (NonEuropean) conventions"));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        input.extend(select_answer("1"));
+        input.extend(notice("NOTICE:  before the error"));
+        input.extend(error("ERROR:  boom"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("EXPLAIN SELECT 1").unwrap().is_none());
+        assert_eq!(c.notices(), ["NOTICE:  QUERY PLAN:", "NOTICE:  Node 1. [SPU Sequential Scan]"]);
+        assert!(c.query("SHOW DATESTYLE").unwrap().is_none());
+        assert_eq!(c.notices(), ["NOTICE:  DATESTYLE is ISO with US (NonEuropean) conventions"]);
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert!(c.notices().is_empty(), "notices are per statement");
+        assert!(c.query("SELECT boom").is_err());
+        assert_eq!(c.notices(), ["NOTICE:  before the error"], "a failed statement keeps its notices");
+    }
+
+    /// At most MAX_NOTICES notices per statement; the oldest ones drop.
+    #[test]
+    fn notices_are_capped_and_keep_the_newest() {
+        let mut input = Vec::new();
+        for i in 0..150 { input.extend(notice(&format!("n{i}"))); }
+        input.extend(tag("GROOM"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query("GROOM TABLE t").unwrap();
+        assert_eq!(c.notices().len(), MAX_NOTICES);
+        assert_eq!(c.notices()[0], "n50");
+        assert_eq!(c.notices()[MAX_NOTICES - 1], "n149");
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
