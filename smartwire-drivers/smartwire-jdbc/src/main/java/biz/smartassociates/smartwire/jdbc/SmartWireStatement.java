@@ -75,6 +75,13 @@ class SmartWireStatement implements Statement {
 
     /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
     static final String QUERY_CANCELLED = "Query was cancelled";
+    /** #188 (F2 addendum): the server text when the cancel lands inside an NZPLSQL statement. */
+    static final String BLOCK_ABORTED = "Current transaction block is aborted";
+
+    /** #188: run r on the timer thread after ms milliseconds (the drain deadline). */
+    static java.util.concurrent.ScheduledFuture<?> schedule(Runnable r, long ms) {
+        return TIMER.schedule(r, ms, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
 
     /** Run one statement with the timeout and cancel guard of section 7. */
     /** #150: the results of the last run, read under the query lock. */
@@ -135,13 +142,25 @@ class SmartWireStatement implements Statement {
                     + dropped + " statement(s). Send at most " + WireConnection.MAX_STEPS + " statements per execute.", "54000");
             return r;
         } catch (IOException e) {
+            // #188 (F2): the cancel and the drain did not end the statement in
+            // time, so the drain deadline closed the session.
+            if (connection.drainAborted(run))
+                throw new SQLNonTransientConnectionException(failPrefix + "the statement did not end within "
+                    + SmartWireConnection.drainDeadlineMs / 1000.0 + " s after the cancel request, so the driver closed"
+                    + " the connection (" + e.getMessage() + ")", "08006", e);
+            boolean cancelled = connection.wasCancelled(run);
+            // #188: a cancel that hit BEGIN or COMMIT: the driver rolls back, so the transaction state is certain.
+            String settled = cancelled ? connection.settleAfterCancel() : "";
+            String m = String.valueOf(e.getMessage());
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is
             // set, and an unrelated error of the statement must stay itself
-            // (9.9.3; found by a CI run under load).
-            if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
+            // (9.9.3; found by a CI run under load). NPS gives one of two texts (F2 addendum).
+            if (fired.get() && cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
                 throw new SQLTimeoutException("the query timeout of " + timeout
-                    + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
+                    + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
+            if (cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
+                throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             // Rule F: the wire layer closed the session (its read position was unknown).
@@ -153,6 +172,8 @@ class SmartWireStatement implements Statement {
             if (timer != null) timer.cancel(false);
             if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
+            // #188 (F2 addendum 3): a cancel in flight must finish (EOF) before the caller sends more.
+            connection.awaitCancels();
         }
     }
 
