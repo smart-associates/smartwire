@@ -200,11 +200,13 @@ char *smartwire_tls_peer_cert_pem(smartwire_conn *c);
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
 
-/* Close and free the connection. Safe on NULL.
- * (#153) Called from a notice callback, the close waits until the running
- * query call returns: that call still returns its value, and then the
- * connection is freed. Do not use the connection after that, also not
- * smartwire_error(). */
+/* Close and free the connection. Safe on NULL. A second call on the same
+ * handle is undefined (the handle is freed).
+ * (#153) Called from a notice callback, it closes the socket and marks the
+ * connection closed but does NOT free the handle: the running call returns
+ * its value, smartwire_error() stays readable, and every later call fails
+ * with "connection closed". The caller must still call smartwire_close()
+ * once more, outside the callback, to free the handle. */
 void smartwire_close(smartwire_conn *c);
 
 /*
