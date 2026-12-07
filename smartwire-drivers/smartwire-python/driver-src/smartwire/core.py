@@ -393,13 +393,14 @@ class TransactionAbortedError(InternalError):
     """A statement failed inside the open transaction (#154). NPS ignores
     every later statement of the transaction (tag *ABORT STATE*), so the
     driver refuses them. Call rollback() to end the transaction."""
-    pass
+    sqlstate = "25P02"
 
 
 class TransactionRolledBackError(OperationalError):
     """commit() did not commit (#154): a statement of the transaction failed,
-    or COMMIT failed, and the transaction is rolled back."""
-    pass
+    or COMMIT failed, and the transaction is rolled back. COMMIT as SQL text
+    in a failed transaction raises it too."""
+    sqlstate = "40000"
 
 
 class ArrayContentNotSupportedError(NotSupportedError):
@@ -998,10 +999,16 @@ class Cursor():
 
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
-            # REMOTESOURCE version probe can run.
-            if (getattr(self._c, "_tx_failed", False)
-                    and not _is_rollback(operation)):
-                raise TransactionAbortedError(_ABORTED_TEXT)
+            # REMOTESOURCE version probe can run. COMMIT as SQL text acts
+            # as commit(): it rolls back and raises.
+            if getattr(self._c, "_tx_failed", False):
+                keyword = _first_keyword(operation)
+                if keyword == "COMMIT":
+                    self._c.commit()
+                    raise InternalError("commit() of a failed transaction "
+                                        "returned")  # commit() raises
+                if keyword != "ROLLBACK":
+                    raise TransactionAbortedError(_ABORTED_TEXT)
 
             # External-table portability: adapt the REMOTESOURCE literal to
             # what this server generation accepts from the announced client
@@ -1015,6 +1022,7 @@ class Cursor():
             # commit() or rollback() the next statement opens a new
             # transaction.
             if not self._c.in_transaction and not self._c.autocommit:
+                self._probe_before_begin()
                 self._c.execute(self, "begin", None)
                 if not self._c.in_transaction:
                     raise OperationalError(
@@ -1041,11 +1049,15 @@ class Cursor():
         if cached is not None:
             return cached
         major = 0
+        # #154: never inside a transaction. A failed probe there would abort
+        # the user's transaction with no visible cause. The probe runs
+        # before BEGIN (_probe_before_begin); inside, the version is unknown.
+        if getattr(self._c, "in_transaction", False):
+            self._c.log.warning(
+                "NPS version probe skipped inside a transaction; the "
+                "version is unknown")
+            return major
         try:
-            # #154: never in a failed transaction; the server would ignore
-            # it and answer with no row.
-            if getattr(self._c, "_tx_failed", False):
-                raise TransactionAbortedError(_ABORTED_TEXT)
             probe = self._c.cursor()
             # Bypass the public execute() so the probe can never recurse
             # through the REMOTESOURCE rewrite path.
@@ -1063,6 +1075,21 @@ class Cursor():
             return major
         self._c._nps_major_version = major
         return major
+
+    def _probe_before_begin(self):
+        """#154: a session that announces a client type other than ODBC
+        needs the NPS version (REMOTESOURCE, ANALYZE). Probe it once per
+        connection before the first BEGIN, so that the probe never runs
+        inside the user's transaction."""
+        c = self._c
+        announced = getattr(c, "_announced_client_type",
+                            handshake.ANNOUNCED_CLIENT_TYPE)
+        if (announced == handshake.NPSCLIENT_TYPE_ODBC
+                or getattr(c, "_nps_major_version", None) is not None
+                or getattr(c, "_probed_before_begin", False)):
+            return
+        c._probed_before_begin = True
+        self._nps_major_version()
 
     def _adapt_remotesource(self, operation):
         """Rewrite REMOTESOURCE 'python'/'odbc'/'jdbc' to the literal the
@@ -1255,12 +1282,13 @@ _ABORTED_TEXT = ("the transaction is aborted because a statement in it "
                  "failed; call rollback() before the next statement")
 
 
-def _is_rollback(sql):
-    """#154: True when the first keyword of the SQL text, after blanks and
-    comments, is ROLLBACK. It is the only statement that a failed
-    transaction accepts."""
+def _first_keyword(sql):
+    """#154: the first keyword of the SQL text (str or bytes), after blanks
+    and comments, in upper case; "" when there is none."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
-        return False
+        return ""
     i, n = 0, len(sql)
     while i < n:
         if sql[i].isspace():
@@ -1271,12 +1299,20 @@ def _is_rollback(sql):
         elif sql.startswith("/*", i):
             e = sql.find("*/", i + 2)
             if e < 0:
-                return False
+                return ""
             i = e + 2
         else:
             break
-    return (sql[i:i + 8].upper() == "ROLLBACK"
-            and (i + 8 == n or not (sql[i + 8].isalnum() or sql[i + 8] == "_")))
+    j = i
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper()
+
+
+def _is_rollback(sql):
+    """#154: True when the first keyword is ROLLBACK. It is the only
+    statement that a failed transaction accepts."""
+    return _first_keyword(sql) == "ROLLBACK"
 
 
 def _add_notice(cursor, notice):
@@ -1461,6 +1497,8 @@ class Connection():
     _tags_after_tx = 0
     _saw_abort_state = False
     _sent = False
+    _client_refused = False
+    _probed_before_begin = False
 
     # DBAPI Extension: supply exceptions as attributes on the connection
     Warning = property(lambda self: self._getError(Warning))
@@ -2509,10 +2547,14 @@ class Connection():
         goes through here, so the transaction state always follows the
         server's command tags (#146, #154)."""
         self._sent = False
+        self._client_refused = False
         try:
             response = self._execute_wire(cursor, query, vals)
         except BaseException:
-            if self._sent:
+            if self._client_refused:
+                # The server statement succeeded: follow its tags only.
+                self._track_tx()
+            elif self._sent:
                 # "BEGIN; bad" ends with the BEGIN applied: follow the tags,
                 # and mark an open transaction failed.
                 if self.in_transaction:
@@ -2670,6 +2712,9 @@ class Connection():
 
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
+            # The server statement succeeded; only the client refused the
+            # file (#37). The transaction is intact (#154).
+            self._client_refused = True
             raise ProgrammingError(refused)
 
         return response
