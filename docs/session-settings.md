@@ -174,3 +174,16 @@ The driver loads and checks the shipped catalog and the time zone list once per 
 5. **Number literal.** An integral value with a magnitude below 1e15 is its integer digits. Every other value is written in scientific form from its shortest round-trip digits: the first digit, then `.` and the other digits if there are any, then `e`, then the exponent with a `-` sign if negative, no `+` and no leading zeros. Examples: `1e15`, `1.5e20`, `1e-7`, `2.5e-10`.
 6. **Site row names.** A site row replaces a shipped row when their names are equal after normalisation (section 3).
 7. **Cancel after close.** A cancel that a timer or `cancel()` sends just after `close()` can reach a backend pid that the server has given to a new session. This is the same protocol limit as 9.6.5, and the client cannot close it.
+
+### 9.10 Cancel and drain (#188, owner decision 2026-12-07)
+NPS 7.2 aborts the backend and restarts the whole system for about 5 minutes when a client closes its socket while a query runs. On a cancel or a timeout, a driver therefore does these steps in this order:
+1. Send the CancelRequest (int32 16, int32 80877102, pid, key) in plaintext on a new socket. Read that socket to EOF: the server closes it after it has applied the cancel. One deadline of 5 s covers the connect, the write and the read.
+2. Read the running query to its 'Z'. One deadline of about 10 s from the start of the cancel covers the cancel and this drain. A server that keeps sending data does not extend it.
+3. If the 'Z' has not arrived at half the drain deadline, send the CancelRequest once more: a cancel can be lost. Only a request that was really sent (EOF read) starts the deadline; after a failed send the statement runs on.
+4. Close the session only when the deadline has passed and the query still waits for its 'Z'. A deadline that fires after the 'Z' does nothing. Clear the transaction flags (rule F).
+
+The cancel socket dials the connected peer address of the session, never a new DNS lookup of the host name. `close()` and `abort()` while a statement runs on another thread do steps 1 to 4 before they close the session.
+
+The server answers the cancelled query with `Query was cancelled.` or, inside an NZPLSQL statement, `Current transaction block is aborted. Must issue ROLLBACK to continue.`. Both are a cancel.
+
+The end of every call waits (at most 5 s) until every cancel send of the session has finished its EOF read, so a late cancel cannot reach the next statement. This closes the window of 9.6.5 for one session. A cancel that hits BEGIN, COMMIT or ROLLBACK leaves the transaction state unknown, so the driver sends ROLLBACK after the drain and reports that no transaction is open. After a COMMIT, the error says that the outcome of the COMMIT is not known. A decode or protocol error still closes at once, because the stream position is unknown.

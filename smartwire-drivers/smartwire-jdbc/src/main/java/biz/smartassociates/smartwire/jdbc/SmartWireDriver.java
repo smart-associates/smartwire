@@ -189,13 +189,19 @@ public class SmartWireDriver implements Driver {
     @Override
     public Connection connect(String url, Properties info) throws SQLException {
         if (!acceptsURL(url)) return null; // per JDBC contract: not our URL
-        Params p = parse(url, info);
+        Params p;
+        // #160: a bad property value is a SQLException for the caller, with the real message.
+        try { p = parse(url, info); }
+        catch (IllegalArgumentException e) { throw new SQLException("invalid connection property: " + e.getMessage(), "HY024", e); }
         // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_ODBC (#107)
         // (the universal client type), authenticate (MD5 on NPS 7.2 / SHA256 on NPS 11.2),
         // bootstrap the session to UTF-8, and return a live connection.
         // Validated against devnz (NPS 7.2, CP_VERSION 3) and devcp4d
         // (NPS 11.2, CP_VERSION 5). See ../smartwire-drivers-program/PROTOCOL.md.
-        return new SmartWireConnection(p);
+        try { return new SmartWireConnection(p); }
+        catch (RuntimeException | LinkageError e) {
+            throw new java.sql.SQLNonTransientConnectionException("netezza-jdbc internal error while connecting: " + e, "08001", e);
+        }
     }
 
     @Override public int getMajorVersion() { return 0; }
