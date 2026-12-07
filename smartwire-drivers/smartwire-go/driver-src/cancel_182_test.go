@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -173,4 +174,58 @@ func TestCancelThenDrainKeepsTheConnection188(t *testing.T) {
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The stmtRunning guard: a context that ends when no statement of this
+// connection runs must send NO cancel request. A cancel sent then could stop
+// a later statement on the server.
+func TestNoCancelWhenNoStatementRuns182(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	var dials atomic.Int32
+	d := pipeDialer{serve: func(c net.Conn) { dials.Add(1); io.Copy(io.Discard, c); c.Close() }}
+
+	t.Run("idle connection", func(t *testing.T) {
+		dials.Store(0)
+		cli, srv := net.Pipe()
+		defer srv.Close()
+		cn := &conn{c: cli, dialer: d, opts: values{}, processID: 1, secretKey: 2, haveCancelKey: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		finish := cn.watchCancel(ctx)
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		finish()
+		if n := dials.Load(); n != 0 || cn.bad {
+			t.Fatalf("idle cancel: %d cancel connections, bad=%v", n, cn.bad)
+		}
+	})
+
+	t.Run("answer already read to Z", func(t *testing.T) {
+		dials.Store(0)
+		cli, srv := net.Pipe()
+		go func() {
+			buf := make([]byte, 4096)
+			srv.Read(buf)
+			srv.Write(wireJoin(wireSelect("A", "1"), wireReady()))
+			srv.Read(buf)
+			srv.Write(wireJoin(wireSelect("A", "2"), wireReady()))
+		}()
+		cn := &conn{c: cli, dialer: d, opts: values{}, processID: 1, secretKey: 2, haveCancelKey: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		r, err := cn.QueryContext(ctx, "SELECT 1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest := make([]driver.Value, 1)
+		for r.Next(dest) == nil {
+		}
+		cancel() // between statements: the answer reached 'Z'
+		time.Sleep(100 * time.Millisecond)
+		r.Close()
+		if n := dials.Load(); n != 0 || cn.bad {
+			t.Fatalf("cancel after 'Z': %d cancel connections, bad=%v", n, cn.bad)
+		}
+		if got := queryOne(t, cn, "SELECT 2"); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("next query read %v", got)
+		}
+	})
 }
