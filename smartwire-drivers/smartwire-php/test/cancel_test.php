@@ -149,6 +149,9 @@ try {
     $e = null;
     try { $nz->setQueryTimeout(-1); } catch (SmartWireException $e) { }
     check($e !== null, 'a negative timeout is refused');
+    $e = null;
+    try { $nz->setQueryTimeout(3000000000); } catch (SmartWireException $e) { }
+    check($e !== null, 'a timeout above 2147483647 ms is refused (FFI would cut it to a negative int)');
     $nz->close();
     usleep(100000);
     $lines = is_file($log) ? file($log, FILE_IGNORE_NEW_LINES) : [];

@@ -105,6 +105,7 @@ typedef struct {
     int timeout_ms;
     int timed_out;             /* the timeout sent the cancel */
     int user_cancelled;        /* smartwire_cancel() ran during the statement */
+    int resent;                /* the second CancelRequest went out (addendum 4) */
     unsigned start_epoch;
 } sw_qstate;
 
@@ -190,6 +191,11 @@ struct smartwire_conn {
     unsigned long stmt_seq;    /* statements sent so far */
     unsigned long stmt_no;     /* the running statement; 0 = idle */
     int cancel_inflight;       /* CancelRequests whose EOF read has not ended */
+    /* (#188 review) After the login the socket is NON-BLOCKING, so a read is
+     * tried first and poll() runs only when no data is there. A read outside
+     * a statement waits at most io_timeout_ms (0 = no limit). */
+    int nonblocking;
+    int io_timeout_ms;
 };
 #define SW_MAX_NOTICES 100
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
@@ -246,7 +252,7 @@ static int sw_poll_until(int fd, short ev, long long until)
 {
     for (;;) {
         long long left = until - sw_now_ms();
-        if (left <= 0) return -1;
+        if (left <= 0) { errno = ETIMEDOUT; return -1; }   /* not a stale errno */
         struct pollfd p = { fd, ev, 0 };
         int r = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
         if (r > 0) return (p.revents & (POLLERR | POLLNVAL)) && !(p.revents & ev) ? -1 : 0;
@@ -311,42 +317,99 @@ fail:
     return -1;
 }
 
-/* Before each read of a running statement: wait for data, and run the
- * timeout and the drain deadline. Data that keeps coming does not move the
- * drain deadline. Returns 0 when a read may go ahead, -1 with c->err set
- * when the drain failed (the caller then closes the connection). */
-static int sw_wait_readable(smartwire_conn *c)
+/* The clock of cancel_cv: CLOCK_MONOTONIC where the platform can set it
+ * (a wall-clock jump must not stretch or cut the wait). */
+#ifdef __APPLE__
+#define SW_CV_CLOCK CLOCK_REALTIME
+#else
+#define SW_CV_CLOCK CLOCK_MONOTONIC
+#endif
+
+/* With cancel_mu held: wait until cond() is false or ms have passed. */
+static void sw_cv_wait_ms(smartwire_conn *c, int (*cond)(const smartwire_conn *), int ms)
+{
+    struct timespec until;
+    clock_gettime(SW_CV_CLOCK, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    while (cond(c) && pthread_cond_timedwait(&c->cancel_cv, &c->cancel_mu, &until) == 0) {}
+}
+static int sw_has_inflight(const smartwire_conn *c) { return c->cancel_inflight > 0; }
+static void sw_wait_inflight(smartwire_conn *c, int ms) { sw_cv_wait_ms(c, sw_has_inflight, ms); }
+
+/* (#188) The deadlines of a running statement, checked before every read
+ * with the clock only (no system call):
+ * - a smartwire_cancel() that was really sent starts the drain deadline;
+ * - the timeout sends the CancelRequest and starts the drain deadline;
+ * - (F2 addendum 4) a cancel can be LOST (sent before the backend started
+ *   the query, or ignored). Then the query runs on. So at HALF the drain
+ *   deadline without 'Z', the CancelRequest goes out once more; the socket
+ *   is closed only at the full deadline (NPS 7.2 restarts on a close under
+ *   a running query, so that is the last resort).
+ * Rows that keep coming do not move the deadline. Returns 0, or -1 with
+ * c->err set when the drain failed (the caller then closes). */
+static int sw_check_deadlines(smartwire_conn *c)
 {
     sw_qstate *q = c->q;
-    if (!q || c->fd < 0) return 0;
-#ifndef SMARTWIRE_NO_TLS
-    if (c->ssl && SSL_pending(c->ssl) > 0) return 0;
-#endif
+    if (!q) return 0;
+    long long now = sw_now_ms();
+    if (!q->drain_at && atomic_load(&c->cancel_epoch) != q->start_epoch) {
+        q->user_cancelled = 1;
+        q->drain_at = now + sw_drain_ms;
+    }
+    if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
+        char why[256];
+        q->timed_out = 1;
+        /* A failed send does not close at once: the resend at half the
+         * drain deadline is the second chance. */
+        (void)sw_cancel_request(c, why, sizeof why);
+        q->drain_at = sw_now_ms() + sw_drain_ms;
+        return 0;
+    }
+    if (q->drain_at && !q->resent && now >= q->drain_at - sw_drain_ms / 2) {
+        char why[256];
+        q->resent = 1;
+        (void)sw_cancel_request(c, why, sizeof why);
+        now = sw_now_ms();
+    }
+    if (q->drain_at && now >= q->drain_at) {
+        nz_set_err(c, "%s, and the server did not end the statement within "
+                      "%d ms (two cancel requests sent)", q->timed_out ?
+                      "the statement timed out and was cancelled" :
+                      "the statement was cancelled", sw_drain_ms);
+        return -1;
+    }
+    return 0;
+}
+
+/* Wait until the socket has data (ev = POLLIN) or room (POLLOUT). In a
+ * statement: wait in steps of at most 200 ms and run the deadlines between
+ * them (that is how a smartwire_cancel() from another thread is seen).
+ * Outside a statement: wait at most io_timeout_ms (0 = no limit). */
+static int sw_wait_io(smartwire_conn *c, short ev)
+{
+    if (c->fd < 0) { nz_set_err(c, "connection closed"); return -1; }
+    sw_qstate *q = c->q;
+    if (!q) {
+        struct pollfd p = { c->fd, ev, 0 };
+        for (;;) {
+            int r = poll(&p, 1, c->io_timeout_ms > 0 ? c->io_timeout_ms : -1);
+            if (r > 0) return 0;
+            if (r == 0) { nz_set_err(c, "read timed out after %d ms", c->io_timeout_ms); return -1; }
+            if (errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+        }
+    }
     for (;;) {
+        if (sw_check_deadlines(c)) return -1;
         long long now = sw_now_ms();
-        if (!q->drain_at && atomic_load(&c->cancel_epoch) != q->start_epoch) {
-            q->user_cancelled = 1;                 /* smartwire_cancel() sent it */
-            q->drain_at = now + sw_drain_ms;
-        }
-        if (q->drain_at && now >= q->drain_at) {
-            nz_set_err(c, "%s, and the server did not end the statement within "
-                          "%d ms", q->timed_out ? "the statement timed out and was "
-                          "cancelled" : "the statement was cancelled", sw_drain_ms);
-            return -1;
-        }
-        if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
-            char why[256];
-            q->timed_out = 1;
-            if (sw_cancel_request(c, why, sizeof why)) {
-                nz_set_err(c, "query timed out after %d ms, and %s", q->timeout_ms, why);
-                return -1;
-            }
-            q->drain_at = sw_now_ms() + sw_drain_ms;
-            continue;
-        }
-        long long until = q->drain_at ? q->drain_at : q->timeout_at ? q->timeout_at : now + 200;
-        if (until - now > 200) until = now + 200;  /* look for smartwire_cancel() */
-        struct pollfd p = { c->fd, POLLIN, 0 };
+        long long until = now + 200;
+        if (q->drain_at && q->drain_at < until) until = q->drain_at;
+        if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
+            until = q->drain_at - sw_drain_ms / 2;
+        if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
+        if (until < now) until = now;
+        struct pollfd p = { c->fd, ev, 0 };
         int r = poll(&p, 1, (int)(until - now));
         if (r > 0) return 0;
         if (r < 0 && errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
@@ -361,7 +424,14 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     if (c->ssl) {
         while (n) {
             int w = SSL_write(c->ssl, buf, (int)n);
-            if (w <= 0) { nz_set_err(c, "SSL_write failed"); return -1; }
+            if (w <= 0) {
+                int e = SSL_get_error(c->ssl, w);
+                if (e == SSL_ERROR_WANT_WRITE && !sw_wait_io(c, POLLOUT)) continue;
+                if (e == SSL_ERROR_WANT_READ && !sw_wait_io(c, POLLIN)) continue;
+                if (!*c->err || (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ))
+                    nz_set_err(c, "SSL_write failed");
+                return -1;
+            }
             buf = (const char *)buf + w; n -= (size_t)w;
         }
         return 0;
@@ -371,7 +441,8 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
         ssize_t w = write(c->fd, buf, n);
         if (w < 0) {
             if (errno == EINTR) continue;
-            nz_set_err(c, "write: %s", strerror(errno));
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !sw_wait_io(c, POLLOUT)) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) nz_set_err(c, "write: %s", strerror(errno));
             return -1;
         }
         buf = (const char *)buf + w; n -= (size_t)w;
@@ -379,23 +450,35 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     return 0;
 }
 
+/* (#188 review) Read first, poll only when no data is there: no extra
+ * system call per read. The deadlines are checked with the clock. */
 static int read_n(smartwire_conn *c, void *buf, size_t n)
 {
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
-            if (sw_wait_readable(c)) return -1;
+            if (sw_check_deadlines(c)) return -1;
             int r = SSL_read(c->ssl, buf, (int)n);
-            if (r <= 0) { nz_set_err(c, "SSL_read failed"); return -1; }
+            if (r <= 0) {
+                int e = SSL_get_error(c->ssl, r);
+                if (e == SSL_ERROR_WANT_READ) { if (sw_wait_io(c, POLLIN)) return -1; continue; }
+                if (e == SSL_ERROR_WANT_WRITE) { if (sw_wait_io(c, POLLOUT)) return -1; continue; }
+                nz_set_err(c, "SSL_read failed");
+                return -1;
+            }
             buf = (char *)buf + r; n -= (size_t)r;
         }
         return 0;
     }
 #endif
     while (n) {
-        if (sw_wait_readable(c)) return -1;
+        if (sw_check_deadlines(c)) return -1;
         ssize_t r = read(c->fd, buf, n);
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (sw_wait_io(c, POLLIN)) return -1;
+            continue;
+        }
         if (r <= 0) { nz_set_err(c, "connection closed mid-message"); return -1; }
         buf = (char *)buf + r; n -= (size_t)r;
     }
@@ -1443,11 +1526,14 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
             struct timeval tv = {5, 0};              /* never wait for ever for the close */
             setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             unsigned char sink[1];
-            /* (#188) No statement deadline here: SO_RCVTIMEO bounds the wait
-             * (the statement poll would wait in 200 ms steps for ever). */
+            /* (#188) No statement deadline here: 5 s bound the wait for the
+             * close (SO_RCVTIMEO for a blocking socket, io_timeout_ms for
+             * the non-blocking one). */
             sw_qstate *q = c->q;
             c->q = NULL;
+            c->io_timeout_ms = 5000;
             while (read_n(c, sink, 1) == 0) {}       /* until the server closes */
+            c->io_timeout_ms = 0;
             c->q = q;
         }
         snprintf(c->err, sizeof c->err, "%s", keep);
@@ -1715,12 +1801,13 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
     q.timeout_ms = internal ? sw_drain_ms : c->query_timeout_ms;
     sw_qstate *outer = c->q;
     int in_tx_before = c->in_tx;
-    if (!outer) {
-        pthread_mutex_lock(&c->cancel_mu);
-        c->stmt_no = ++c->stmt_seq;            /* smartwire_cancel() may send now */
-        pthread_mutex_unlock(&c->cancel_mu);
-    }
+    /* (addendum 4) Read the start epoch under the cancel lock, BEFORE the
+     * statement is marked as running: a cancel sent after that point bumps
+     * the epoch later and is seen; none can fall between the two. */
+    pthread_mutex_lock(&c->cancel_mu);
     q.start_epoch = atomic_load(&c->cancel_epoch);
+    if (!outer) c->stmt_no = ++c->stmt_seq;    /* smartwire_cancel() may send now */
+    pthread_mutex_unlock(&c->cancel_mu);
     if (q.timeout_ms > 0) q.timeout_at = sw_now_ms() + q.timeout_ms;
     c->q = &q;
     int rc = sw_run_core(c, sql, internal);
@@ -1730,13 +1817,10 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
          * it, and every cancel already on its way finishes its EOF read
          * (the server has then applied it) before the next statement can
          * go out. At most the cancel deadline. */
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += sw_cancel_io_ms / 1000 + 1;
         pthread_mutex_lock(&c->cancel_mu);
         c->stmt_no = 0;
-        while (c->cancel_inflight > 0 &&
-               pthread_cond_timedwait(&c->cancel_cv, &c->cancel_mu, &until) == 0) {}
+        pthread_cond_broadcast(&c->cancel_cv);  /* a waiting smartwire_close() */
+        sw_wait_inflight(c, sw_cancel_io_ms + 1000);
         pthread_mutex_unlock(&c->cancel_mu);
     }
     if (!(q.timed_out || q.user_cancelled) || rc == 0 || c->closed) return rc;
@@ -3056,7 +3140,15 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     c->peer = peer;                    /* (#188) the cancel socket dials this */
     c->peerlen = peerlen;
     pthread_mutex_init(&c->cancel_mu, NULL);
-    pthread_cond_init(&c->cancel_cv, NULL);
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+#ifndef __APPLE__
+        pthread_condattr_setclock(&ca, SW_CV_CLOCK);
+#endif
+        pthread_cond_init(&c->cancel_cv, &ca);
+        pthread_condattr_destroy(&ca);
+    }
     if (local_data_dir) {
         /* Own the string: the caller's opts struct is often stack memory that
          * is gone by the time an external-table statement runs. */
@@ -3371,6 +3463,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         }
     }
 
+    /* (#188 review) From here on the socket is non-blocking: read_n tries
+     * the read first and polls only when no data is there, so a statement
+     * deadline costs no extra system call per read. raw_write waits for
+     * room the same way. */
+    {
+        int fl = fcntl(c->fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(c->fd, F_SETFL, fl | O_NONBLOCK) < 0)
+            FAIL("fcntl O_NONBLOCK: %s", strerror(errno));
+        c->nonblocking = 1;
+    }
+
     /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
      * keep the stored encoding) + ISO dates. */
     smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
@@ -3439,6 +3542,15 @@ void smartwire_close(smartwire_conn *c)
         c->tx_failed = 0;
         return;
     }
+    /* (#188 review) A smartwire_cancel() in another thread may still use
+     * the cancel lock and the peer address: wait until it has finished
+     * (bounded by its 5 s deadline) before the mutex and the handle go.
+     * Closing while another thread is INSIDE a call on c is not allowed (the
+     * header says so): to stop that call, use smartwire_cancel(), and close
+     * after the call has returned. */
+    pthread_mutex_lock(&c->cancel_mu);
+    sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
+    pthread_mutex_unlock(&c->cancel_mu);
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);
@@ -3497,10 +3609,12 @@ int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)
     pthread_mutex_lock(&c->cancel_mu);
     if (!c->stmt_no) { pthread_mutex_unlock(&c->cancel_mu); return 1; }
     c->cancel_inflight++;
-    atomic_fetch_add(&c->cancel_epoch, 1);    /* the running call starts its drain deadline */
     pthread_mutex_unlock(&c->cancel_mu);
     int rc = sw_cancel_request(c, errbuf, errlen);
     pthread_mutex_lock(&c->cancel_mu);
+    /* (addendum 4) Only a cancel that really went out counts: the running
+     * call starts its drain deadline when it sees the new epoch. */
+    if (rc == 0) atomic_fetch_add(&c->cancel_epoch, 1);
     c->cancel_inflight--;
     pthread_cond_broadcast(&c->cancel_cv);
     pthread_mutex_unlock(&c->cancel_mu);

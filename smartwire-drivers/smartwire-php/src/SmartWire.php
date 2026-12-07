@@ -439,8 +439,10 @@ final class SmartWire
         if ($this->conn === null) {
             throw new SmartWireException('connection closed');
         }
-        if ($milliseconds < 0) {
-            throw new SmartWireException('the query timeout must be 0 (none) or more milliseconds');
+        // The C parameter is an int: FFI cuts a bigger PHP int to 32 bits,
+        // and 3000000000 becomes negative (measured).
+        if ($milliseconds < 0 || $milliseconds > 2147483647) {
+            throw new SmartWireException('the query timeout must be 0 (none) to 2147483647 milliseconds');
         }
         self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
     }

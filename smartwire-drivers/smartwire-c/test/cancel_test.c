@@ -32,6 +32,7 @@ static int failures;
 /* ---- fake appliance (child process, one thread per connection) ----------- */
 
 static int cancel_delay_ms;          /* the fake applies a cancel this late */
+static int fake_ignore;              /* the fake ignores this many valid cancels */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int running, cancel_flag;
 static int logfd;
@@ -107,9 +108,11 @@ static void serve_cancel(int fd, const unsigned char *h)
     int ok = be32(h) == 16 && code == 80877102 && pid == FAKE_PID && key == FAKE_KEY;
     sleep_ms(cancel_delay_ms);
     pthread_mutex_lock(&mu);
-    if (ok && running) cancel_flag = 1;
+    int ignored = ok && fake_ignore > 0;
+    if (ignored) fake_ignore--;                      /* a LOST cancel */
+    else if (ok && running) cancel_flag = 1;
     pthread_mutex_unlock(&mu);
-    dprintf(logfd, "CANCEL %s\n", ok ? "ok" : "badkey");
+    dprintf(logfd, "CANCEL %s\n", ignored ? "ignored" : ok ? "ok" : "badkey");
     /* the server closes the cancel socket after it applied the cancel */
 }
 
@@ -336,7 +339,35 @@ static void test_trickle_closes_at_deadline(void)
     CHECK(strstr(one_value(c, "SELECT 42", v, sizeof v), "connection closed") != NULL,
           "trickle: later calls fail with connection closed [%s]", v);
     smartwire_close(c);
-    CHECK(fake_stop("CANCEL ok") == 1, "trickle: the cancel was sent before the close");
+    CHECK(fake_stop("CANCEL ok") == 2,
+          "trickle: the cancel was sent, and once more at half the drain deadline, before the close");
+    sw_drain_ms = 10000;
+}
+
+/* (F2 addendum 4) The server loses the first cancel. The library sends it
+ * once more at half the drain deadline, and does not close mid-query. */
+static void test_lost_cancel_is_resent(void)
+{
+    char v[600];
+    sw_drain_ms = 1000;
+    fake_ignore = 1;
+    fake_start(0);
+    smartwire_conn *c = open_conn();
+    smartwire_set_query_timeout(c, 200);
+    long long t0 = now_ms();
+    one_value(c, "SLOW 5000", v, sizeof v);
+    long long dt = now_ms() - t0;
+    CHECK(strstr(v, "timed out after 200 ms") && strstr(v, "Query was cancelled") &&
+          !strstr(v, "connection closed"),
+          "lost cancel: the second cancel stops the statement and the connection stays [%s]", v);
+    CHECK(dt >= 650 && dt < 1200, "lost cancel: resent at half the drain deadline (%lld ms)", dt);
+    smartwire_set_query_timeout(c, 0);
+    CHECK(strcmp(one_value(c, "SELECT 42", v, sizeof v), "42") == 0,
+          "lost cancel: the next query returns 42 (%s)", v);
+    smartwire_close(c);
+    int ok = fake_stop("CANCEL ok");
+    CHECK(ok == 1, "lost cancel: one ignored and one obeyed CancelRequest (%d obeyed)", ok);
+    fake_ignore = 0;
     sw_drain_ms = 10000;
 }
 
@@ -417,6 +448,7 @@ int main(void)
     test_cancel_in_callers_transaction();
     test_late_cancel();
     test_trickle_closes_at_deadline();
+    test_lost_cancel_is_resent();
     test_cancel_from_thread();
     test_two_thread_late_cancel();
     if (failures) { fprintf(stderr, "cancel_test: %d FAILED\n", failures); return 1; }
