@@ -2613,6 +2613,14 @@ class Connection():
         except BaseException as exc:
             if self._sent and not self._at_z:
                 self._recover_stream(exc)
+            elif (self._sock is not None
+                  and isinstance(exc, (ConnectionClosedError, OSError))):
+                # EOF or a socket error outside an answer (for example the
+                # server ended the session): the link is dead. Close it, so
+                # that every later call raises ConnectionClosedError.
+                self.log.warning("connection lost (%r): the connection is "
+                                 "closed", exc)
+                self._close_quietly()
             if self._sock is None:
                 # Closed: the server ends the session and rolls back.
                 self.in_transaction = False
