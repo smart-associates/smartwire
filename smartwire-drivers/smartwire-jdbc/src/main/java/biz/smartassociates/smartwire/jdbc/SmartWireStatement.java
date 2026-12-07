@@ -408,25 +408,47 @@ class SmartWireStatement implements Statement {
         java.util.List<String> todo = new java.util.ArrayList<>(batch);
         batch.clear();   // JDBC: the batch is empty after executeBatch, also after a failure
         int[] counts = new int[todo.size()];
+        // Review M3: each execute clears the chain, so keep the notices of
+        // every batch statement here and show them all at the end.
+        java.util.ArrayDeque<String> kept = new java.util.ArrayDeque<>();
+        long[] keptChars = {0};
         for (int i = 0; i < todo.size(); i++) {
             boolean rows;
             try {
                 rows = executeImpl(todo.get(i));
             } catch (SQLException e) {
+                notices = keep(kept, keptChars, notices);
                 throw new BatchUpdateException("batch statement " + (i + 1) + " of " + todo.size() + " failed: "
                     + e.getMessage() + ranNote(i), e.getSQLState(), e.getErrorCode(),
                     java.util.Arrays.copyOf(counts, i), e);
             }
             if (rows) {
+                java.util.List<String> all = keep(kept, keptChars, notices);
                 clearResults();
+                notices = all;
                 throw new BatchUpdateException("batch statement " + (i + 1) + " of " + todo.size()
                     + " returned a result set; a batch takes only statements that return an update count"
                     + " (the statement ran)" + ranNote(i), "0A000", 0, java.util.Arrays.copyOf(counts, i));
             }
             counts[i] = Math.max(updateCount, 0);
+            keep(kept, keptChars, notices);
         }
+        java.util.List<String> all = new java.util.ArrayList<>(kept);
         clearResults();
+        notices = all;
         return counts;
+    }
+
+    /** Add notices to the batch chain with the cap of one chain (count and size); returns the chain. */
+    private static java.util.List<String> keep(java.util.ArrayDeque<String> kept, long[] chars, java.util.List<String> add) {
+        for (String n : add) {
+            kept.addLast(n);
+            chars[0] += n.length();
+            while (kept.size() > 1 && (kept.size() > SmartWireConnection.MAX_WARNINGS
+                    || chars[0] > WireConnection.MAX_NOTICE_BYTES))
+                chars[0] -= kept.removeFirst().length();
+        }
+        return new java.util.ArrayList<>(kept);
     }
 
     /** What happened to the statements before a failed batch statement. */

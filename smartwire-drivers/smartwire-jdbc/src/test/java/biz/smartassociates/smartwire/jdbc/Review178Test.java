@@ -12,6 +12,7 @@ public class Review178Test {
     public static void main(String[] args) throws Exception {
         metadataFlags();
         maxRowsWarning();
+        batchWarnings();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -44,6 +45,25 @@ public class Review178Test {
             f.wire.maxRows = 2;
             st.execute("SELECT 1; SELECT 2");
             expect("M2 no warning when nothing is dropped", st.getWarnings() == null, st.getWarnings() == null ? "" : st.getWarnings().getMessage());
+        }
+    }
+
+    /** M3: the notices of every batch statement reach the statement's warning chain. */
+    static void batchWarnings() throws Exception {
+        FakeWire f = new FakeWire();
+        f.N("first notice").C("INSERT 0 1").Z().N("second notice").C("INSERT 0 1").Z()
+         .N("third notice").C("INSERT 0 1").Z().N("fourth notice").E("boom").Z();
+        try (Statement st = f.connection().createStatement()) {
+            st.addBatch("INSERT 1"); st.addBatch("INSERT 2");
+            st.executeBatch();
+            SQLWarning w = st.getWarnings();
+            expect("M3 batch: both notices in order", w != null && "first notice".equals(w.getMessage())
+                && w.getNextWarning() != null && "second notice".equals(w.getNextWarning().getMessage()), w == null ? "null" : w.getMessage());
+            st.addBatch("INSERT 3"); st.addBatch("BAD");
+            try { st.executeBatch(); fail("M3 failed batch did not throw"); } catch (BatchUpdateException e) { /* expected */ }
+            w = st.getWarnings();
+            expect("M3 failed batch: the notices before and of the failure", w != null && "third notice".equals(w.getMessage())
+                && w.getNextWarning() != null && "fourth notice".equals(w.getNextWarning().getMessage()), w == null ? "null" : w.getMessage());
         }
     }
 
