@@ -1060,6 +1060,99 @@ def test_session_ended_before_send_closes():
     print("ok   session ended (EOF before the send): closed, flags clear")
 
 
+def test_interrupt_inside_message_closes_without_drain():
+    """Rule F: an interrupt inside a message (stream position unknown)
+    must close at once. No drain read may be tried."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    state = {"seen_d": False, "after": 0}
+
+    def on_read(s, n):
+        if state["seen_d"] is None:
+            state["after"] += 1
+        elif n == 1 and s.out[:1] == b"D":
+            state["seen_d"] = True
+        elif state["seen_d"] and n == 4:
+            state["seen_d"] = None
+            raise KeyboardInterrupt()
+    srv.on_read = on_read
+    drains = []
+    c._drain_to_z = lambda: drains.append(1) or True
+    try:
+        _select(c, 7)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("no KeyboardInterrupt")
+    assert drains == [], "a drain was tried inside a message"
+    assert state["after"] == 0, "%d reads after the interrupt" % state["after"]
+    assert c._sock is None, "the connection stayed open"
+    assert not c.in_transaction and not c._tx_failed
+    print("ok   interrupt inside a message: closed at once, no drain read")
+
+
+def _trickle_connection():
+    """A connection on a real socket pair whose server answers 'T', a 'D'
+    with invalid UTF-8, then trickles the 'C' frame at 1 byte per 0.5 s."""
+    ours, theirs = socket.socketpair()
+    c = _connection(FakeNps())
+    f = core._ExactFile(ours.makefile(mode="rwb"))
+    c._usock, c._sock = ours, f
+    c._read, c._write, c._flush = f.read, f.write, f.flush
+    c.status = None  # no length word of an earlier 'Z' is pending
+    srv = FakeNps()
+    srv.out = bytearray()
+    srv._row_desc(b"t", 25)
+    srv._data_row(b"\xff")
+    head = bytes(srv.out)
+    srv.out = bytearray()
+    srv._tag("SELECT 1" + " " * 40)
+    tail = bytes(srv.out) + b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
+    stop = threading.Event()
+
+    def serve():
+        try:
+            theirs.recv(65536)
+            theirs.sendall(head)
+            for i in range(len(tail)):
+                if stop.wait(0.5):
+                    return
+                theirs.sendall(tail[i:i + 1])
+        except OSError:
+            pass
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return c, stop, theirs
+
+
+def test_drain_has_one_absolute_deadline():
+    """Rule F2: the drain ends at DRAIN_SECONDS in total, also when the
+    server trickles one byte at a time; then the connection is closed."""
+    import time
+    saved = core.DRAIN_SECONDS
+    core.DRAIN_SECONDS = 2
+    c, stop, theirs = _trickle_connection()
+    try:
+        t0 = time.monotonic()
+        try:
+            c.cursor().execute("SELECT bad")
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError("invalid UTF-8 did not raise")
+        took = time.monotonic() - t0
+    finally:
+        core.DRAIN_SECONDS = saved
+        stop.set()
+        theirs.close()
+    assert took < 2 + 1.5, "the drain took %.1f s" % took
+    assert c._sock is None, "the connection stayed open after the deadline"
+    assert not c.in_transaction and not c._tx_failed
+    print("ok   a trickling server: the drain ends at its deadline "
+          "(%.1f s) and closes" % took)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
