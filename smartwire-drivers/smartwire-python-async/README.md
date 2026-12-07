@@ -36,6 +36,83 @@ One in-flight statement per connection (the protocol is request/response);
 open a connection per task, or several, and `asyncio.gather` them - the
 asyncpg model.
 
+## Statements, notices and transactions
+
+- `query(sql)` runs ONE statement and returns one `Result`. SQL text with
+  more than one statement raises `SmartWireError`: the server has run all
+  of them, and `e.results` holds every result.
+- `query_all(sql)` runs SQL text with one or more statements and returns
+  one `Result` per statement, in order. On an error in statement k,
+  `e.results` holds the results before k.
+- Empty or blank SQL raises `SmartWireError` and the driver sends nothing.
+- `Result.notices` holds the server notices of a statement, for example
+  the plan of `EXPLAIN` and the answer of `SHOW`. `conn.notices` holds the
+  notices of the last call. Both keep at most 100.
+- `Result.command_tag` holds the server tag, for example `INSERT 0 5`.
+
+```python
+async with conn.transaction():          # commits at the end of the block,
+    await conn.execute("INSERT ...")    # rolls back if the block raises
+
+await conn.begin()
+await conn.execute("UPDATE ...")
+await conn.commit()                     # or await conn.rollback()
+```
+
+Without `begin()` each statement commits on its own. SQL text `BEGIN`,
+`COMMIT` and `ROLLBACK` share the state of the API (`conn.in_transaction`).
+After an error inside a transaction, NPS ignores later statements and
+answers `COMMIT` with a rollback, with no error. The driver therefore:
+
+- refuses every statement except `ROLLBACK` with `sqlstate` `25P02` and
+  does not send it;
+- answers `COMMIT` (API or SQL text) with a `ROLLBACK` and raises with
+  `sqlstate` `40000`.
+
+## Cancel and timeout
+
+`asyncio.wait_for(conn.query(sql), timeout)` and a task cancel stop the
+caller at once. The driver then does these steps in a background task:
+
+1. It sends the NPS cancel request for the running statement (a new
+   plaintext connection to the same port, with the session key from the
+   login). NPS ends the statement with `Query was cancelled.`
+2. It reads the rest of the answer, for at most 10 s.
+3. It closes the connection only if step 2 fails.
+
+The connection stays busy until these steps end. The next call on it waits
+for them and then runs. If a `transaction()` block was cancelled, the driver
+rolls the transaction back after the drain. `close()` during a running
+statement also cancels and drains first.
+
+The reason: NPS 7.2 aborts the backend and restarts the whole system when a
+client closes its socket while a query runs.
+
+Run `await conn.close()` before the event loop ends. At the end of
+`asyncio.run()` the loop cancels every task that still runs, also a drain.
+The driver must then close the socket while a query may still run, and it
+logs a WARNING. A protocol or decode error
+still closes the connection at once, because the stream position is unknown.
+
+## TLS forward secrecy
+
+After the TLS handshake the driver checks the session. TLS 1.3 and an
+ECDHE or DHE key exchange have forward secrecy. NPS 7.2 negotiates
+`TLSv1.2 AES256-SHA256`, which uses RSA key transport: anyone who later
+gets the server's RSA key can decrypt a recorded session. NPS 11.2
+negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
+
+- Default: the driver connects and logs one WARNING per connection
+  (logger `smartwire_async`).
+- `require_forward_secrecy=True`: the driver refuses such a session and
+  closes the socket before the login sends a user name, a password or a
+  Kerberos token.
+- The option demands TLS. At the default `security_level=0` it asks the
+  server for TLS, as level 2 does. When the server declines TLS, the
+  driver refuses before any login byte. With `security_level=1` (never TLS) it refuses
+  before any network I/O. Cleartext is worse than TLS without forward
+  secrecy.
+
 ## Kerberos authentication
 
 ```python

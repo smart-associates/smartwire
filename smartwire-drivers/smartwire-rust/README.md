@@ -38,6 +38,48 @@ let rows = conn.query_params(
 let n = conn.execute("UPDATE customers SET active = false WHERE id = 42")?;
 ```
 
+## Transactions, notices and multi-statement SQL (#158)
+
+```rust
+// Transactions: the guard rolls back when it is dropped without commit().
+let mut tx = conn.transaction()?;
+tx.execute("INSERT INTO t VALUES (1)")?;
+tx.commit()?;
+// Or: conn.begin()?; ...; conn.commit()?; / conn.rollback()?;
+
+// EXPLAIN and SHOW answer with notices.
+conn.query("EXPLAIN SELECT 1")?;
+for n in conn.notices() { println!("{n}"); }
+
+// Every result of multi-statement SQL, in order.
+for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
+    println!("{} {} {:?}", r.tag, r.update_count, r.rows.map(|x| x.rows.len()));
+}
+```
+
+- After an error inside a transaction, NPS ignores every later statement and
+  turns COMMIT into a rollback. The driver follows the state from the command
+  tags. It refuses every statement except ROLLBACK with SQLSTATE `25P02` and
+  sends nothing. A COMMIT (the API or SQL text) of a failed transaction sends
+  ROLLBACK and fails with `40000`. Read the code with `Error::sqlstate()`.
+- `query()` returns one result set. For SQL that gives more than one, it
+  fails and names `query_all()`. The driver can count the result sets only
+  after the server ran the SQL, so the statements DID run. Read their
+  results with `take_partial_results()`.
+- After an error in statement k, `take_partial_results()` gives the results
+  of the statements before it.
+- Measured on NPS 7.2 and 11.2: the server stops at the first failed
+  statement and runs none after it. Outside a transaction, each statement
+  commits on its own: `INSERT ...; SELECT 1/0` keeps the row. Inside a
+  transaction, the error fails it, and the rollback drops the changes.
+- `notices()` holds the notices of the last call, for all its statements, at
+  most 100 notices and 1 MiB. The oldest drop first.
+- Empty or blank SQL, and SQL with a NUL byte, fail on the client and send
+  nothing. They do not fail an open transaction.
+- An error before the end of the server answer (an I/O error, an unknown
+  message, a server cancel) closes the connection. The server then rolls
+  back an open transaction.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -74,6 +116,61 @@ mainstream Linux). The appliance's self-signed certificate is accepted
 without chain verification - the goal is wire encryption, matching every
 reference Netezza client. Without the feature the driver refuses a TLS
 request honestly instead of silently downgrading.
+
+## Query timeout and cancel (#188)
+
+```rust
+conn.set_query_timeout(Some(std::time::Duration::from_secs(30)));
+let handle = conn.cancel_handle().unwrap();   // Send + Clone, for another thread
+std::thread::spawn(move || { let _ = handle.cancel(); });
+```
+
+On NPS 7.2 a socket that closes under a running query aborts the backend,
+and the whole system restarts (measured). So the driver never closes the
+socket first:
+
+1. It sends the CancelRequest (pid and key from the login) on a new socket
+   and waits up to 5 s until the server confirms it.
+2. It reads the answer of the cancelled query to its end, within one 10 s
+   deadline. A cancel can be lost, so when the answer has not ended after
+   5 s, the driver sends the CancelRequest once more.
+3. Only when that drain does not end in time does it close the connection.
+
+The cancel goes to the connected peer address, not to a new DNS lookup of
+the host name. Only a cancel request that was really sent counts. A close
+or drop cannot cut a running query: a call holds `&mut Connection`, and
+`Connection` is not `Send`.
+
+A timed-out call fails with SQLSTATE `57014`, and the connection stays
+usable. When the cancel lands after a BEGIN of the same call, or on a
+COMMIT, the driver rolls the open transaction back. The ROLLBACK must end
+by the same 10 s drain deadline, so a call ends at the latest after the
+timeout + 5 s + 10 s. The crate is synchronous: a running call cannot be
+dropped half-way, so cancel it from another thread with the `CancelHandle`.
+
+`CancelHandle::cancel()` returns `Ok(false)` and sends nothing when no
+statement runs. The end of each call waits for a cancel request in flight,
+so a cancel never stops the next statement.
+
+### Forward secrecy (#134)
+
+After the TLS handshake the driver reads the negotiated protocol and cipher.
+`Connection::tls_info()` gives them, with `forward_secret`.
+
+- TLS 1.3 and TLS 1.2 with ECDHE or DHE are forward secret. NPS 11.2
+  negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
+- TLS 1.2 with RSA key exchange is not forward secret: whoever records the
+  session and later gets the server's RSA key can decrypt it. NPS 7.2
+  negotiates `AES256-SHA256`. The driver connects and writes one warning
+  per connection to stderr.
+- Set `opts.require_forward_secrecy = true` to refuse such a session. The
+  driver closes the socket after the TLS handshake, before any
+  authentication message. The error names the protocol and the cipher.
+  The option demands TLS. With `security_level` 0 (prefer unsecured, the
+  default) the driver asks for TLS as level 2 does. When the server declines
+  TLS, the driver refuses before any login byte. With `security_level` 1
+  (only unsecured) it refuses before any network I/O. Each refusal closes
+  the socket.
 
 ## Why not ODBC?
 

@@ -39,6 +39,118 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`SecurityLevel` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| `BeginTransaction` / `Commit` / `Rollback`, and BEGIN/COMMIT/ROLLBACK SQL | ✅ |
+| Notices (EXPLAIN plans, SHOW answers): `Notices`, `InfoMessage` | ✅ |
+| Multi-statement text: `NextResult`, `RecordsAffected` | ✅ |
+
+## TLS, forward secrecy and cancel (#180, #134, #188)
+
+- On Linux the driver offers its own cipher-suite list: TLS 1.3 and
+  ECDHE/DHE suites first, then the static RSA suites that NPS 7.2 needs
+  (`TLS_RSA_WITH_AES_256_CBC_SHA256`). Before, the list came from the host
+  OpenSSL configuration, and a host with no system cipher list could not
+  reach NPS 7.2. Windows and macOS use the OS defaults.
+- A TLS handshake that fails before the server certificate (no shared
+  protocol version or cipher suite) now says so. Only a rejected
+  certificate gives "certificate verification failed".
+- On Linux the driver offers TLS 1.2 and TLS 1.3 suites only. An NPS 7
+  rack that speaks only TLS 1.0 or 1.1 fails the handshake on Linux;
+  Windows and macOS follow the OS policy. Enable TLS 1.2 on such a rack:
+  set `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and
+  restart NPS (see `TLS-CERTIFICATES.md`, section 5). SHA-1 suites wait
+  for the owner decision in #179.
+- A server that closes the TCP connection during the TLS handshake gives
+  "the server closed the connection during the TLS handshake". Every
+  refused or failed handshake closes the socket at once.
+- NPS 7.2 chooses static RSA key exchange, so its TLS sessions have no
+  forward secrecy: anyone who records a session and later gets the
+  server's RSA key can decrypt it. The driver writes one WARNING per such
+  connection (stderr and `DebugLog`). Set `RequireForwardSecrecy=true` to
+  refuse such a session: the driver closes the socket after the TLS
+  handshake and sends no user name, password or Kerberos token.
+  NPS 11.2 (ECDHE) passes.
+- `RequireForwardSecrecy=true` demands TLS. If the server declines TLS,
+  the driver closes the socket before the USER frame and fails with
+  "require_forward_secrecy needs a TLS session, but the server declined
+  TLS (or the security level allows cleartext); the connection was closed
+  before authentication.". With the key, `SecurityLevel=0` (prefer
+  unsecured, the default) asks the server for TLS, as `SecurityLevel=2`
+  does. With `SecurityLevel=1` (only unsecured) the driver fails at once,
+  with no network I/O. Every refusal closes the socket.
+- Cancel and query timeout: the driver sends the NPS cancel request and
+  reads the reply to its end, so the connection stays usable. If the
+  server does not end the statement within 10 s, the driver closes the
+  connection. NPS 7.2 restarts when a client closes its socket while a
+  query runs, so the driver never closes first.
+- After it sends the cancel request, the driver reads the cancel socket
+  until the server closes it, as libpq does. One 5 s deadline covers the
+  dial and the read. The statement call returns only after that, so a
+  late cancel cannot fail the next statement. This applies to the query
+  timeout and to `Cancel()` from another thread. `Cancel()` with no
+  statement running sends nothing. A timeout can therefore take up to
+  5 s longer when the server is slow to apply the cancel.
+- A cancel can be lost (sent before the statement starts, or ignored).
+  If the server has not ended the statement at half the drain deadline
+  (5 s), the driver sends the cancel request once more. It closes only at
+  the full deadline.
+- The cancel request dials the connected address of the session socket,
+  not a new DNS lookup of the host name.
+- `Close()` or `Dispose()` while a statement runs on another thread
+  cancels the statement, waits for the drain, and closes only then. It
+  sends no ROLLBACK after that cancel: the server rolls back an open
+  transaction when the session ends.
+- A cancel that lands during `BEGIN` or `COMMIT` leaves the transaction
+  state unknown. The driver then sends `ROLLBACK` with a 5 s deadline and
+  writes a WARNING, so the connection is in autocommit again.
+- On NPS 7.2 a cancelled `CALL` can end with "Current transaction block
+  is aborted" instead of "Query was cancelled.". The driver reports both
+  as a query timeout.
+
+## Transactions, notices and multi-statement text (#155)
+
+- Outside a transaction, each statement commits on its own.
+  `conn.BeginTransaction()` opens a real transaction. `Commit()` and
+  `Rollback()` end it, and the connection can then begin the next one.
+  `Dispose()` without `Commit()` rolls back. NPS runs every transaction as
+  SERIALIZABLE, so `IsolationLevel` is always `Serializable`.
+- NPS sends no transaction status. The driver follows the command tags.
+  After a failed statement in a transaction, every statement except
+  ROLLBACK throws `SmartWireException` with `SqlState` 25P02 and is not
+  sent. A COMMIT (API or SQL text) of such a transaction sends ROLLBACK and
+  throws with `SqlState` 40000.
+- `cmd.Notices`, `conn.Notices` and the reader's `Notices` hold the NOTICE
+  texts of the last statement (at most 100). `conn.InfoMessage` fires for
+  each statement that has notices. `ExecuteReader` of EXPLAIN or SHOW gives
+  a reader with `FieldCount` 0.
+- `SELECT 1; SELECT 2` gives two result sets: call `NextResult()`.
+  `ExecuteNonQuery` and `RecordsAffected` add up the INSERT, UPDATE and
+  DELETE counts of all statements. An error in any statement throws.
+- An empty or blank `CommandText` throws, and nothing goes to the server.
+- `cmd.Transaction` is not checked, as in Npgsql. NPS has one session per
+  connection, so every command on a connection runs in that connection's
+  open transaction, set or not.
+- An `InfoMessage` handler runs after the driver has read the whole reply
+  and updated the transaction state. An exception from the handler goes to
+  stderr as a WARNING; it never replaces the server error.
+- One connection runs one statement at a time. A second call from another
+  thread fails at once with "connection busy". If a reply cannot be read to
+  its end (a lost socket, a malformed message), the driver closes the
+  connection, and the server rolls back an open transaction.
+- `ServerVersion` is read once at `Open`, so it also works in a failed
+  transaction. `Open` therefore runs `SELECT version()`.
+- Notices: at most 100 and at most 1 MiB of text per statement; the oldest
+  go first. A notice that comes after an error is kept.
+
+### Release notes: behaviour changes in #155
+
+- `ExecuteScalar` of a multi-statement text returns the value from the
+  FIRST result set. Before, it returned the value from the last one.
+- An error in statement k of a multi-statement text throws. The result sets
+  of statements 1 to k-1 are not returned. This is deliberate: a failed
+  text must never read as a partial success.
+- `ExecuteReader` of a statement with no result set (INSERT, EXPLAIN, SHOW)
+  returns a reader with `FieldCount` 0. Before, it threw "statement
+  returned no result set".
 
 ## Client type and REMOTESOURCE (#107)
 

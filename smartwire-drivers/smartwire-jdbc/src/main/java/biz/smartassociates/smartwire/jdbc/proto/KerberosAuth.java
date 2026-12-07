@@ -253,6 +253,23 @@ final class KerberosAuth {
         }
     }
 
+    /**
+     * #141: the client principal of the Java Kerberos credential (ticket cache
+     * or keytab), for example "adam@EXAMPLE.ORG". The login reads the cache or
+     * the keytab only; it does not contact the KDC or the appliance.
+     */
+    static String defaultPrincipal(Options opts) throws java.io.IOException {
+        try {
+            Subject s = login(opts);
+            for (javax.security.auth.kerberos.KerberosPrincipal kp
+                    : s.getPrincipals(javax.security.auth.kerberos.KerberosPrincipal.class))
+                return kp.getName();
+            throw new java.io.IOException("the Kerberos login gave no principal");
+        } catch (javax.security.auth.login.LoginException e) {
+            throw noTicketError(e);
+        }
+    }
+
     /** Build the standard GSS-API init token for SPN netezza@<host> — used
      *  by the AUTH_REQ_GSS(7) branch, which this appliance actually sends
      *  live (see WireConnection.doGssApiAuth's doc comment for why this
