@@ -95,6 +95,8 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
         super.set(idx, v);
     }
 
+    @Override int callerIndex(int k) { return hasReturn ? k + 1 : k; }
+
     private SQLException noOutParameter(int idx) {
         String why = hasReturn
             ? "only parameter 1 (the return value of {? = call ...}) is an OUT parameter"

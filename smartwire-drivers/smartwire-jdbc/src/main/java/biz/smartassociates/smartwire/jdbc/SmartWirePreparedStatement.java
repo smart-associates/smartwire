@@ -36,13 +36,19 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private final String sql;
     private Object[] params;
+    /** #183: true for each parameter the caller set (NULL included); an unset one is refused, never sent as NULL. */
+    private boolean[] bound;
 
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
         requireText(sql);   // #149: a null text gave a NullPointerException here
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
+        this.bound = new boolean[params.length];
     }
+
+    /** The caller's index of placeholder k (1-based); {@link SmartWireCallableStatement} shifts past the return value. */
+    int callerIndex(int k) { return k; }
 
     /** Count '?' placeholders outside literals, identifiers and comments (GH #80). */
     private static int countPlaceholders(String s) throws SQLException {
@@ -109,6 +115,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (idx < 1 || idx > params.length)
             throw new SQLException("Parameter index out of range: " + idx + " (have " + params.length + ")");
         params[idx - 1] = v;
+        bound[idx - 1] = true;
     }
 
     @Override public void setNull(int i, int sqlType) throws SQLException { set(i, null); }
@@ -127,7 +134,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
     @Override public void setObject(int i, Object x) throws SQLException { set(i, x); }
     @Override public void setObject(int i, Object x, int targetSqlType) throws SQLException { set(i, x); }
-    @Override public void clearParameters() throws SQLException { params = new Object[params.length]; }
+    @Override public void clearParameters() throws SQLException {
+        params = new Object[params.length];
+        bound = new boolean[params.length];
+    }
 
     // ---- literal rendering (the security boundary) -------------------------
 
@@ -174,6 +184,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     /** Substitute bound parameters for real '?' placeholders (see {@link #scanPlaceholders}). */
     String render() throws SQLException {
+        // #183: JDBC requires an error for a parameter that is not set; it was sent as NULL.
+        for (int k = 0; k < bound.length; k++)
+            if (!bound[k]) throw new SQLException("parameter " + callerIndex(k + 1) + " is not set; set it"
+                + " (setNull for NULL) before the statement runs; nothing was sent to the server", "07001");
         StringBuilder out = new StringBuilder(sql.length() + 32);
         final int[] st = {0, 0};   // [0] = next parameter, [1] = start of pending verbatim text
         scanPlaceholders(sql, i -> {

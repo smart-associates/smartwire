@@ -3,7 +3,8 @@ import java.util.*;
 
 /**
  * Live proof for the Statement fixes #149 (empty SQL), #150 (multiple
- * results), #151 (notices as SQLWarning), #141 (no user) and #138 (batches).
+ * results), #151 (notices as SQLWarning), #141 (no user), #138 (batches)
+ * and #183 (unset parameters).
  *
  *   SMARTWIRE_TEST_HOSTS     comma-separated appliances
  *   SMARTWIRE_TEST_USER      NPS user
@@ -33,15 +34,16 @@ public class StatementE2E {
         for (String h : hosts.split(",")) {
             url = "jdbc:smartwire://" + h + ":5480/" + db + "?user=" + user + (krb ? "&kerberos=true" : "");
             try (Connection c = DriverManager.getConnection(url, props)) {
-                exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true);
+                exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true); exec(c, "DROP TABLE SWJ_183", true);
                 try {
                     emptySql(h, c);
                     multiResults(h, c);
                     warnings(h, c);
                     noUser(h, db);
                     batches(h, c);
+                    unsetParams(h, c);
                 } finally {
-                    exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true);
+                    exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true); exec(c, "DROP TABLE SWJ_183", true);
                 }
             } catch (Exception e) {
                 fail(h, "connection or unexpected error: " + e);
@@ -289,6 +291,26 @@ public class StatementE2E {
         try (Statement s = c.createStatement()) {
             check(h, "#138 tx: the failed batch left nothing, the good one committed",
                 one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a = 3001") == 0 && one(s, "SELECT COUNT(*) FROM SWJ_138 WHERE a IN (3002, 3003)") == 2, "");
+        }
+    }
+
+    /** #183: an unset parameter throws 07001 and nothing runs; setNull still sends NULL. */
+    static void unsetParams(String h, Connection c) throws Exception {
+        exec(c, "CREATE TABLE SWJ_183 (a INTEGER, b VARCHAR(10))", false);
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO SWJ_183 VALUES (?, ?)")) {
+            ps.setInt(1, 1);
+            sqlState(h, "#183 executeUpdate with parameter 2 unset", "07001", ps::executeUpdate);
+            sqlState(h, "#183 addBatch with parameter 2 unset", "07001", ps::addBatch);
+            check(h, "#183 the failed addBatch added nothing", ps.executeBatch().length == 0, "");
+            ps.setNull(2, Types.VARCHAR);
+            check(h, "#183 setNull: executeUpdate returns 1", ps.executeUpdate() == 1, "");
+            ps.clearParameters();
+            sqlState(h, "#183 execute after clearParameters", "07001", ps::execute);
+        }
+        try (Statement s = c.createStatement()) {
+            check(h, "#183 only the setNull row reached the table",
+                one(s, "SELECT COUNT(*) FROM SWJ_183") == 1 && one(s, "SELECT COUNT(*) FROM SWJ_183 WHERE a = 1 AND b IS NULL") == 1, "");
+            check(h, "#183 after the refusals: SELECT 42 returns 42", one(s, "SELECT 42") == 42, "");
         }
     }
 
