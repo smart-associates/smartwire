@@ -991,9 +991,16 @@ class Cursor():
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
+            # #146: the state follows the server's command tags, so after
+            # commit() or rollback() the next statement opens a new
+            # transaction.
             if not self._c.in_transaction and not self._c.autocommit:
                 self._c.execute(self, "begin", None)
-                self._c.in_transaction = True
+                if not self._c.in_transaction:
+                    raise OperationalError(
+                        "BEGIN did not open a transaction (last transaction "
+                        "tag %r); the statement was not sent"
+                        % self._c._last_tx_tag)
             self._c.execute(self, operation, args)
         except AttributeError as e:
             if self._c is None:
@@ -1393,6 +1400,13 @@ class Connection():
     _running_cursor = None
     _backend_key_data = None
     _query_timeout_source = None
+    # Transaction state (#146), from the server's command tags, never
+    # from ReadyForQuery: NPS sends it with an empty body.
+    in_transaction = False
+    _autocommit = True
+    _last_tx_tag = None
+    _tags_after_tx = 0
+    _sent = False
 
     # DBAPI Extension: supply exceptions as attributes on the connection
     Warning = property(lambda self: self._getError(Warning))
@@ -2140,18 +2154,53 @@ class Connection():
         """
         return Cursor(self)
 
+    # Transactions (#146). With autocommit=True (the default) NPS runs
+    # every statement in its own transaction. With autocommit=False the
+    # driver sends BEGIN before the first statement of each transaction and
+    # COMMIT or ROLLBACK on commit() / rollback(). The state follows the
+    # command tags BEGIN, COMMIT and ROLLBACK, also when they come from SQL
+    # text. NPS runs every transaction as SERIALIZABLE.
+
+    @property
+    def autocommit(self):
+        """True (the default): each statement commits. False: statements
+        run in a transaction that commit() or rollback() ends. Setting True
+        while a transaction is open commits it (as JDBC setAutoCommit)."""
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value):
+        value = bool(value)
+        if value and not self._autocommit and self.in_transaction:
+            self.commit()
+        self._autocommit = value
+
+    def _check_open(self):
+        if self._sock is None:
+            raise ConnectionClosedError()
+
     def commit(self):
         """Commits the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+        With no open transaction it sends nothing.
         """
+        self._check_open()
+        if not self.in_transaction:
+            return
         self.execute(self._cursor, "commit", None)
+        if self.in_transaction:
+            raise OperationalError(
+                "COMMIT did not end the transaction (last transaction tag "
+                "%r)" % self._last_tx_tag)
 
     def rollback(self):
         """Rolls back the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+        With no open transaction it sends nothing.
         """
+        self._check_open()
         if not self.in_transaction:
             return
         self.execute(self._cursor, "rollback", None)
@@ -2178,10 +2227,15 @@ class Connection():
         finally:
             self._usock.close()
             self._sock = None
+            # The server rolls back an open transaction when the session
+            # ends; close() never commits.
+            self.in_transaction = False
 
     def handle_READY_FOR_QUERY(self, data, ps):
-        # Byte1 -   Status indicator.
-        self.in_transaction = data != IDLE
+        # NPS sends ReadyForQuery with an empty body: it has no
+        # transaction-status byte (#146). The transaction state comes from
+        # the command tags (handle_COMMAND_COMPLETE, _track_tx).
+        pass
 
     def inspect_datetime(self, value):
         if value.tzinfo is None:
@@ -2371,6 +2425,39 @@ class Connection():
         return query
 
     def execute(self, cursor, query, vals):
+        """Run one SQL text on the wire. Every statement of the connection
+        goes through here, so the transaction state always follows the
+        server's command tags (#146)."""
+        self._sent = False
+        try:
+            response = self._execute_wire(cursor, query, vals)
+        except BaseException:
+            if self._sent:
+                # "BEGIN; bad" ends with the BEGIN applied.
+                self._track_tx()
+            raise
+        self._track_tx()
+        return response
+
+    def _track_tx(self):
+        """Follow the transaction tags of the last SQL text."""
+        tag = self._last_tx_tag
+        if tag == b"BEGIN":
+            self.in_transaction = True
+        elif tag in (b"COMMIT", b"ROLLBACK"):
+            self.in_transaction = False
+            # SQL text "INSERT a; COMMIT; INSERT b" with autocommit=False:
+            # INSERT b ran after the COMMIT, outside a transaction, and the
+            # server committed it. A later rollback() cannot undo it.
+            if not self._autocommit and self._tags_after_tx > 0:
+                msg = ("SQL text ended the transaction with %s and ran %d "
+                       "more statement(s) after it in auto-commit; "
+                       "rollback() cannot undo them"
+                       % (tag.decode(), self._tags_after_tx))
+                self.log.warning(msg)
+                warn(msg, stacklevel=4)
+
+    def _execute_wire(self, cursor, query, vals):
 
         self.error = None
         self._extab_refused = None
@@ -2407,6 +2494,10 @@ class Connection():
             if isinstance(query, str):
                 query = query.encode('utf8')
         buf.extend(query + NULL_BYTE)
+        # The command tags of this SQL text (#146).
+        self._last_tx_tag = None
+        self._tags_after_tx = 0
+        self._sent = True
         self._write(buf)
         self._flush()
 
@@ -3460,6 +3551,13 @@ class Connection():
     def handle_COMMAND_COMPLETE(self, data, cursor):
         values = data[:-1].split(b' ')
         command = values[0]
+        # #146: the transaction tags. BEGIN WORK, COMMIT WORK and
+        # ROLLBACK WORK also give BEGIN, COMMIT and ROLLBACK.
+        if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
+            self._last_tx_tag = command
+            self._tags_after_tx = 0
+        else:
+            self._tags_after_tx += 1
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:
