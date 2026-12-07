@@ -165,6 +165,7 @@ final class SmartWireConnection implements Connection {
         this.wire.localDataDir = p.localDataDir;
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
+        this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
@@ -172,6 +173,8 @@ final class SmartWireConnection implements Connection {
         try {
             wire.connect(p.host, p.port, p.database, user, p.password, p.securityLevel);
         } catch (Exception e) {
+            // A failed handshake must not leave its socket open (#134 review: assert EOF).
+            try { wire.close(); } catch (IOException | RuntimeException ce) { LOG.warning("close after the failed connect: " + ce); }
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
         }

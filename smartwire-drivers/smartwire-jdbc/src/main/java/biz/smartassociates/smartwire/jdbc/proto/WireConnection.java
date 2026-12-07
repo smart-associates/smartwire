@@ -228,9 +228,13 @@ public final class WireConnection {
             params.setEndpointIdentificationAlgorithm("HTTPS");
             ssl.setSSLParameters(params);
         }
+        enableTls12Floor(ssl);   // #179
+        offerOnlyForwardSecret(ssl);   // #134
         try {
             ssl.startHandshake();
         } catch (javax.net.ssl.SSLHandshakeException e) {
+            belowTls12Floor(e);   // #179
+            noCommonForwardSecretSuite(e);   // #134
             // The default message ("PKIX path building failed") sends people
             // hunting the wrong thing on a self-signed appliance.
             throw new IOException("TLS certificate verification failed for "
@@ -298,7 +302,10 @@ public final class WireConnection {
             javax.net.ssl.SSLSocket ssl=(javax.net.ssl.SSLSocket)
                 ctx.getSocketFactory().createSocket(sock,host,sock.getPort(),true);
             ssl.setUseClientMode(true);
-            ssl.startHandshake();
+            enableTls12Floor(ssl);   // #179
+            offerOnlyForwardSecret(ssl);   // #134
+            try { ssl.startHandshake(); }
+            catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); throw e; }
             sock=ssl;
             in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
@@ -483,6 +490,112 @@ public final class WireConnection {
     /** True when the caller asked for TLS in any way that a cleartext 'N'
      *  reply would void: securityLevel 3, a certificate check, or a pinned
      *  root certificate (#39). */
+    /** #134 phase 2: refuse a session without forward secrecy, and a cleartext
+     *  session, before the first login byte. Off by default. */
+    public boolean requireForwardSecrecy;
+    /** #134: the protocol and cipher suite of the TLS session, or null in cleartext. */
+    public volatile String tlsProtocol, tlsCipher;
+
+    static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+
+    /**
+     * #134: null when the session is forward secret, else the reason. TLS 1.3
+     * always is. Below it, only an ephemeral key exchange is: the JSSE (IANA)
+     * suite names start with TLS_ECDHE_ or TLS_DHE_. TLS_RSA_* (NPS 7.2
+     * negotiates TLS_RSA_WITH_AES_256_CBC_SHA256) and static TLS_ECDH_* are not.
+     */
+    public static String forwardSecrecyGap(String protocol, String cipher) {
+        if ("TLSv1.3".equals(protocol)) return null;
+        if (cipher != null && (cipher.startsWith("TLS_ECDHE_") || cipher.startsWith("TLS_DHE_")
+                || cipher.startsWith("SSL_DHE_"))) return null;
+        return "protocol " + protocol + ", cipher " + cipher;
+    }
+
+    /**
+     * #134 (review of PR #209): with requireForwardSecrecy, offer only
+     * forward-secret suites (TLS 1.3, ECDHE, DHE), so a server that prefers
+     * TLS_RSA but also supports ECDHE still connects. The check after the
+     * handshake stays.
+     */
+    private void offerOnlyForwardSecret(javax.net.ssl.SSLSocket ssl) throws IOException {
+        if (!requireForwardSecrecy) return;
+        java.util.List<String> keep = new java.util.ArrayList<>();
+        boolean any = false;
+        for (String c : ssl.getEnabledCipherSuites()) {
+            boolean fs = c.startsWith("TLS_ECDHE_") || c.startsWith("TLS_DHE_")
+                || c.startsWith("TLS_AES_") || c.startsWith("TLS_CHACHA20_");   // TLS 1.3 suites
+            if (fs) any = true;
+            if (fs || c.equals("TLS_EMPTY_RENEGOTIATION_INFO_SCSV")) keep.add(c);
+        }
+        if (!any) {
+            closeQuietly();
+            throw new IOException("requireForwardSecrecy: this JVM enables no forward-secret cipher suite;"
+                + " the connection was closed before authentication.");
+        }
+        ssl.setEnabledCipherSuites(keep.toArray(new String[0]));
+    }
+
+    /** #179: the driver offers only these protocols, whatever java.security enables. */
+    static final String[] TLS_FLOOR = {"TLSv1.3", "TLSv1.2"};
+
+    /** #179 (owner decision: keep the TLS 1.2 floor): a customer java.security
+     *  can re-enable TLS 1.0 and 1.1; the driver never offers them. */
+    private void enableTls12Floor(javax.net.ssl.SSLSocket ssl) throws IOException {
+        java.util.List<String> supported = java.util.Arrays.asList(ssl.getSupportedProtocols());
+        java.util.List<String> keep = new java.util.ArrayList<>();
+        for (String p : TLS_FLOOR) if (supported.contains(p)) keep.add(p);
+        if (keep.isEmpty()) {
+            closeQuietly();
+            throw new IOException("this JVM supports neither TLS 1.3 nor TLS 1.2; the driver refuses TLS 1.0 and 1.1 (#179)"
+                + " and closed the connection before authentication.");
+        }
+        ssl.setEnabledProtocols(keep.toArray(new String[0]));
+    }
+
+    /** #179: a server that speaks only TLS 1.0 or 1.1 fails the handshake with a
+     *  protocol-version error; name the server-side fix, and close before authentication. */
+    private void belowTls12Floor(javax.net.ssl.SSLHandshakeException e) throws IOException {
+        String m = e.getMessage();
+        if (m == null) return;
+        String l = m.toLowerCase(java.util.Locale.ROOT);
+        if (!(l.contains("protocol_version") || l.contains("protocol version") || l.contains("no appropriate protocol"))) return;
+        closeQuietly();
+        throw new IOException("TLS handshake failed: the server offers only TLS 1.0 or 1.1, and the driver refuses"
+            + " TLS 1.0 and 1.1 (#179). Fix on the server: set enable_tls_v12 = true in postgresql.conf (NPS 7.x)"
+            + " and restart. The connection was closed before authentication (" + m + ")", e);
+    }
+
+    /** #134: a server with no forward-secret suite answers the restricted offer
+     *  with the handshake_failure alert; say why, and close before authentication. */
+    private void noCommonForwardSecretSuite(javax.net.ssl.SSLHandshakeException e) throws IOException {
+        if (!requireForwardSecrecy || e.getMessage() == null || !e.getMessage().contains("handshake_failure")) return;
+        closeQuietly();
+        throw new IOException("TLS session has no forward secrecy: the server accepts none of the forward-secret"
+            + " cipher suites (TLS 1.3, ECDHE, DHE) that requireForwardSecrecy offers, so the connection was closed"
+            + " before authentication (" + e.getMessage() + ")", e);
+    }
+
+    /** #134: the refusal for a cleartext session when requireForwardSecrecy is set. */
+    static final String FS_NEEDS_TLS = "requireForwardSecrecy needs a TLS session, but the server declined TLS"
+        + " (or the security level allows cleartext); the connection was closed before authentication.";
+
+    /** #134: after the TLS handshake, before the USER frame. Warn once per
+     *  connection, or refuse and close when requireForwardSecrecy is set. */
+    private void checkForwardSecrecy() throws IOException {
+        javax.net.ssl.SSLSession ses = ((javax.net.ssl.SSLSocket) sock).getSession();
+        tlsProtocol = ses.getProtocol();
+        tlsCipher = ses.getCipherSuite();
+        String gap = forwardSecrecyGap(tlsProtocol, tlsCipher);
+        if (gap == null) return;
+        if (requireForwardSecrecy) {
+            closeQuietly();
+            throw new IOException("TLS session has no forward secrecy (" + gap + "); requireForwardSecrecy refuses it,"
+                + " so the connection was closed before authentication.");
+        }
+        LOG.warning("TLS session without forward secrecy (" + tlsProtocol + " " + tlsCipher + "): a recorded session"
+            + " can be decrypted later with the server's RSA key; set requireForwardSecrecy=true to refuse such sessions");
+    }
+
     boolean requiresTls(int securityLevel){
         return securityLevel>=3
             || "ca".equals(sslVerify) || "full".equals(sslVerify)
@@ -526,6 +639,14 @@ public final class WireConnection {
 
     public void connect(String host, int port, String db, String user, String pw, int securityLevel) throws Exception {
         this.host=host; this.database=db; this.user=user; this.port=port;
+        // #134 (amendment 2): with requireForwardSecrecy, "only unsecured" is
+        // refused before any network I/O, and "prefer unsecured" asks for TLS
+        // as "prefer secured" does (else the server answers 'N' although it offers TLS).
+        if(requireForwardSecrecy){
+            if(securityLevel==Wire.SEC_ONLY_UNSECURED) throw new IOException("requireForwardSecrecy needs a TLS session,"
+                +" but securityLevel=1 (only unsecured) never asks for TLS; nothing was sent to the server.");
+            if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
+        }
         sock=new Socket(host,port); sock.setTcpNoDelay(true);
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
@@ -563,15 +684,18 @@ public final class WireConnection {
             // or sslRootCert) is a demand for TLS too: it runs only after
             // an 'S', so accepting 'N' would void it silently (#39). Fail
             // closed.
-            if(requiresTls(securityLevel)) throw new IOException(
+            if(requiresTls(securityLevel)){ closeQuietly(); throw new IOException(
                 "server (or an on-path attacker) refused TLS ('N') but "
                 +"TLS is required (securityLevel=3, sslVerify=ca/full or "
-                +"sslRootCert is set); refusing to continue in cleartext");
+                +"sslRootCert is set); refusing to continue in cleartext"); }
+            // #134 (amendment): cleartext is worse than a TLS session without forward secrecy.
+            if(requireForwardSecrecy){ closeQuietly(); throw new IOException(FS_NEEDS_TLS); }
             /* unsecured session */
         }
         else if(s=='S'){
             send(cat(i16(HSV2_SSL_CONNECT), i32(0)));
             upgradeToTls();
+            checkForwardSecrecy();   // #134: before the USER frame, so no login byte leaves on a refusal
         }
         else if(s=='E') throw new IOException("secure_session: authentication failed: "+readErrorBody()+" (frame 'E', securityLevel "+securityLevel+")");
         else throw new IOException("secure_session: bad byte "+s);

@@ -258,13 +258,16 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: {distribution: temurin, java-version: "17", cache: maven}
       - run: mvn -B -q verify
-      - name: on failure, rerun the session-settings checks with their output
+      - name: on failure, rerun the session-settings, forward-secrecy and TLS floor checks with their output
         # mvn -q hides the output of the offline checks that antrun runs, so a
         # failed check shows only "Java returned: 1". This prints each FAIL line.
         if: failure()
         run: |
           mvn -B -q -DskipTests test-compile
-          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.SessionSettingsTest
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.SessionSettingsTest || true
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.proto.ForwardSecrecy134Test || true
+          java -cp "target/classes:target/test-classes" biz.smartassociates.smartwire.jdbc.proto.TlsFloor179Test || true
+          java -version
       - run: ./run-tests.sh
       - name: committed dist jar matches a clean rebuild of src (#58)
         run: python3 ../../packaging/check_jdbc_jar.py
