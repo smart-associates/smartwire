@@ -178,6 +178,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.UnsetParam183Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.NestedComment185Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>

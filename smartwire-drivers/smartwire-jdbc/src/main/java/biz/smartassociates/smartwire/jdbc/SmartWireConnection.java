@@ -545,7 +545,10 @@ final class SmartWireConnection implements Connection {
             char ch = sql.charAt(i);
             if (Character.isWhitespace(ch)) i++;
             else if (sql.startsWith("--", i)) { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; }
-            else if (sql.startsWith("/*", i)) { int e = sql.indexOf("*/", i + 2); if (e < 0) return false; i = e + 2; }
+            else if (sql.startsWith("/*", i)) {   // #185: block comments nest
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
+                if (i < 0) return false;
+            }
             else break;
         }
         int k = kw.length();

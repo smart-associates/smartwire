@@ -51,9 +51,20 @@ public class MaxRows161Test {
         same("WITH ... INSERT", "WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x", 200);
         same("WITH ... DELETE", "WITH x AS (SELECT 1) DELETE FROM t", 200);
         same("backslash in quoted text", "SELECT 'it\\'s; x' FROM t", 200);
-        same("nested block comment", "SELECT 1 /* a /* b */ ; c */", 200);
+        // #185: block comments nest, as on the server; the ';' is inside the comment.
+        rw("nested block comment", "SELECT 1 /* a /* b */ ; c */", "SELECT 1 /* a /* b */ ; c */\nLIMIT 200");
         rw("INTO inside a subquery string is fine", "SELECT 'INSERT INTO' FROM t", "SELECT 'INSERT INTO' FROM t\nLIMIT 200");
         rw("CRLF line ends", "SELECT 1\r\n-- c\r\n", "SELECT 1\r\n-- c\r\n\nLIMIT 200");
+        // #203 review: the backslash check of a literal scans only that literal.
+        // 100 000 literals: a scan to the end of the SQL per literal took minutes.
+        StringBuilder in = new StringBuilder("SELECT a FROM t WHERE b IN ('x'");
+        for (int i = 0; i < 100_000; i++) in.append(", 'v").append(i).append('\'');
+        in.append(")");
+        long t0 = System.nanoTime();
+        String out = MaxRows.apply(in.toString(), 200);
+        double sec = (System.nanoTime() - t0) / 1e9;
+        expect("long IN list: rewritten", out.endsWith(")\nLIMIT 200") ? "ok" : out.substring(out.length() - 20), "ok");
+        expect("long IN list: linear time (" + sec + " s; the old scan took 2 s here)", sec < 0.5 ? "ok" : "slow", "ok");
         System.out.println("MaxRows161Test: " + checks + " checks passed");
     }
 
