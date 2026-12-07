@@ -372,7 +372,9 @@ public sealed class SmartWireConnection : DbConnection
     /// </summary>
     private void RollbackAfterCancel(string sql)
     {
-        if (!Wire.LastCancelled || Wire.IsClosed) return;
+        // PR #194 review: a pending Close ends the session, and the server
+        // rolls back then; a ROLLBACK here would only delay the close.
+        if (!Wire.LastCancelled || Wire.IsClosed || Wire.ClosePending) return;
         string kw = FirstKeyword(sql);
         bool begin = kw is "BEGIN" or "START";
         if (!begin && !(kw is "COMMIT" or "END" && _inTx)) return;

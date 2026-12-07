@@ -53,6 +53,15 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 - A TLS handshake that fails before the server certificate (no shared
   protocol version or cipher suite) now says so. Only a rejected
   certificate gives "certificate verification failed".
+- On Linux the driver offers TLS 1.2 and TLS 1.3 suites only. An NPS 7
+  rack that speaks only TLS 1.0 or 1.1 fails the handshake on Linux;
+  Windows and macOS follow the OS policy. Enable TLS 1.2 on such a rack:
+  set `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and
+  restart NPS (see `TLS-CERTIFICATES.md`, section 5). SHA-1 suites wait
+  for the owner decision in #179.
+- A server that closes the TCP connection during the TLS handshake gives
+  "the server closed the connection during the TLS handshake". Every
+  refused or failed handshake closes the socket at once.
 - NPS 7.2 chooses static RSA key exchange, so its TLS sessions have no
   forward secrecy: anyone who records a session and later gets the
   server's RSA key can decrypt it. The driver writes one WARNING per such
@@ -87,7 +96,9 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 - The cancel request dials the connected address of the session socket,
   not a new DNS lookup of the host name.
 - `Close()` or `Dispose()` while a statement runs on another thread
-  cancels the statement, waits for the drain, and closes only then.
+  cancels the statement, waits for the drain, and closes only then. It
+  sends no ROLLBACK after that cancel: the server rolls back an open
+  transaction when the session ends.
 - A cancel that lands during `BEGIN` or `COMMIT` leaves the transaction
   state unknown. The driver then sends `ROLLBACK` with a 5 s deadline and
   writes a WARNING, so the connection is in autocommit again.

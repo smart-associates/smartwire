@@ -233,8 +233,11 @@ public sealed class WireProtocol : IDisposable
         var options = new SslClientAuthenticationOptions
         {
             TargetHost = host,
-            // Old NPS 7 racks negotiate legacy protocol versions; let the OS
-            // policy decide rather than pinning, but allow the range.
+            // The OS policy chooses the protocol versions. On Linux the suite
+            // list below has TLS 1.2 and 1.3 suites only, so a rack that
+            // speaks only TLS 1.0 or 1.1 fails there (SHA-1 suites wait for
+            // the owner decision in #179). Such a rack needs enable_tls_v12
+            // in its postgresql.conf (TLS-CERTIFICATES.md, section 5).
             EnabledSslProtocols = System.Security.Authentication.SslProtocols.None,
         };
         // #180: on Linux the offered suites come from the host OpenSSL
@@ -281,6 +284,11 @@ public sealed class WireProtocol : IDisposable
                 : $"TLS handshake with {host} failed before the server certificate: no shared TLS protocol "
                 + $"version or cipher suite, or the server ended the handshake: {cause}. NPS 7.2 needs TLS 1.2 "
                 + "with TLS_RSA_WITH_AES_256_CBC_SHA256; NPS 11.2 uses ECDHE suites.", e);
+        }
+        catch (IOException e) when (!certRejected)
+        {
+            throw new SmartWireException(
+                $"the server closed the connection during the TLS handshake with {host}: {InnerMessages(e)}", e);
         }
         catch (System.Security.Authentication.AuthenticationException e)
         {
@@ -497,6 +505,25 @@ public sealed class WireProtocol : IDisposable
                         string? krb5Username = null, string? krb5Password = null, string? krb5Domain = null,
                         string? sslVerify = null, string? sslRootCert = null)
     {
+        // PR #194 review: every refusal and failure in the handshake closes
+        // the socket at once, not at garbage collection.
+        try
+        {
+            ConnectCore(host, port, database, user, password, securityLevel,
+                        krb5Username, krb5Password, krb5Domain, sslVerify, sslRootCert);
+        }
+        catch (Exception)
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    private void ConnectCore(string host, int port, string database, string user,
+                             string? password, int securityLevel,
+                             string? krb5Username, string? krb5Password, string? krb5Domain,
+                             string? sslVerify, string? sslRootCert)
+    {
         SslVerify = NormaliseSslVerify(sslVerify, sslRootCert);
         SslRootCert = sslRootCert;
         _krbCompleted = false;
@@ -550,6 +577,12 @@ public sealed class WireProtocol : IDisposable
         if (RequireForwardSecrecy && securityLevel == 0) securityLevel = 2;
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
+        // #134 amendment: cleartext is worse than a TLS session without
+        // forward secrecy. Close before the USER frame (no login byte). This
+        // check comes first, so the key always gives its own text.
+        if (sec == 'N' && RequireForwardSecrecy)
+            throw new SmartWireException(NoTlsForForwardSecrecy
+                + $" RequireForwardSecrecy=true, requested SecurityLevel={securityLevel}.");
         // The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
         // 'N' and strip the TLS the caller demanded. Level 3 means "only
         // secured session". A certificate check (SslVerify ca/full or
@@ -561,14 +594,6 @@ public sealed class WireProtocol : IDisposable
                 "server (or an on-path attacker) refused TLS ('N') but "
               + "TLS is required (securityLevel=3, SslVerify=ca/full or "
               + "SslRootCert is set); refusing to continue in cleartext");
-        // #134 amendment: cleartext is worse than a TLS session without
-        // forward secrecy. Close before the USER frame (no login byte).
-        if (sec == 'N' && RequireForwardSecrecy)
-        {
-            Dispose();
-            throw new SmartWireException(NoTlsForForwardSecrecy
-                + $" RequireForwardSecrecy=true, requested SecurityLevel={securityLevel}.");
-        }
         if (sec == 'S')
         {
             Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));
@@ -874,7 +899,17 @@ public sealed class WireProtocol : IDisposable
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
             lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _cancelSent = false; }
             _inStep = false;
-            try { return QueryCore(sql); }
+            NpsResult? result;
+            bool late;
+            try
+            {
+                result = QueryCore(sql);
+                // PR #194 review: the drain watchdog can close the socket
+                // after the 'Z' read but before the in-step mark. End the run
+                // under the lock (the watchdog checks it there), and report a
+                // close that happened before.
+                late = EndRunClosedByWatchdog();
+            }
             catch (Exception e) when (LastSent && !_inStep)
             {
                 // #155 rule F: the reply was not read to its 'Z', so the next
@@ -890,6 +925,11 @@ public sealed class WireProtocol : IDisposable
                 throw new SmartWireException(
                     $"{e.Message}; the connection is closed, because the reply was not read to its end", e);
             }
+            catch (Exception e) when (EndRunClosedByWatchdog())
+            {
+                Dispose();
+                throw new SmartWireException(LateDrainClose + ": " + e.Message, e);
+            }
             finally
             {
                 lock (_runLock)
@@ -904,8 +944,24 @@ public sealed class WireProtocol : IDisposable
                     WaitForCancels();
                 }
             }
+            if (late)
+            {
+                Dispose();
+                throw new SmartWireException(LateDrainClose);
+            }
+            return result;
         }
         finally { Monitor.Exit(_ioLock); }
+    }
+
+    private const string LateDrainClose =
+        "the drain deadline closed the connection just as the cancelled statement ended; the connection is closed";
+
+    /// <summary>Mark the run as ended (under _runLock, so the watchdog can no
+    /// longer fire) and tell whether the watchdog already closed the socket.</summary>
+    private bool EndRunClosedByWatchdog()
+    {
+        lock (_runLock) { _running = false; return _drainTimedOut; }
     }
 
     private readonly object _ioLock = new();
@@ -916,6 +972,8 @@ public sealed class WireProtocol : IDisposable
         "connection busy: another statement runs on this connection; use one connection per thread";
     /// <summary>The last query's reply was read (or drained) to its 'Z'.</summary>
     private bool _inStep = true;
+    /// <summary>Test seam: runs after the 'Z' read, before the in-step mark.</summary>
+    internal Action? AfterZHook;
 
     /// <summary>True after Dispose (or a close on an out-of-step reply).</summary>
     internal bool IsClosed => _tcp is null && !_streamOnly;
@@ -1016,6 +1074,7 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     public void CloseAfterDrain()
     {
+        ClosePending = true;
         long runId = 0;
         lock (_runLock) if (_running) runId = _runId;
         if (runId != 0)
@@ -1028,10 +1087,22 @@ public sealed class WireProtocol : IDisposable
                 SessionSettings.Debug?.Invoke(w);
             }
         }
+        // The run ends within the cancel deadline plus the drain deadline
+        // (the drain watchdog closes at worst); wait for that.
         bool got = Monitor.TryEnter(_ioLock, CancelDrainBound + CancelConnectTimeout + TimeSpan.FromSeconds(2));
+        if (!got)
+        {
+            string w = "smartwire: WARNING - close: the running statement did not end after the cancel and the drain deadline; closing under it";
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
         try { Dispose(); }
         finally { if (got) Monitor.Exit(_ioLock); }
     }
+
+    /// <summary>PR #194 review: Close() runs. The server rolls back an open
+    /// transaction when the session ends, so no ROLLBACK is sent then.</summary>
+    internal volatile bool ClosePending;
 
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
     private int _cancelsInFlight;
@@ -1277,6 +1348,7 @@ public sealed class WireProtocol : IDisposable
                         ReadN(ReadI32());
                         // A result set with no 'C' tag still belongs to the caller.
                         if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
+                        AfterZHook?.Invoke();
                         _inStep = true;
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now

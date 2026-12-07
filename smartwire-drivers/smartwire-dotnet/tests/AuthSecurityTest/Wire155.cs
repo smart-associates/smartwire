@@ -459,6 +459,52 @@ internal static class Wire155
             T.Check(ev.IndexOf("cancel") >= 0 && ev.IndexOf("eof") > ev.IndexOf("cancel"), $"close during a statement: cancel first, then the close: [{string.Join(",", ev)}]");
             T.Check(c.State == ConnectionState.Closed, $"close during a statement: the connection is closed: {c.State}");
         }
+        // 1f. PR #194 review: the drain deadline fires between the 'Z' read
+        // and the in-step mark. The call must report the closed connection,
+        // not return success on a socket that the watchdog closed.
+        {
+            var oldBound = SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound;
+            SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = TimeSpan.FromSeconds(1);
+            try
+            {
+                // The server ignores every cancel; the statement ends by itself
+                // at 1.2 s, and the hook holds the in-step mark past the 2 s
+                // drain deadline (cancel at 1 s plus the 1 s bound).
+                using var f = new Nps { LateCancelMs = 0, IgnoreCancels = 5 };
+                using var c = Open(f);
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SLOWISH";
+                cmd.CommandTimeout = 1;
+                c.Wire.AfterZHook = () => Thread.Sleep(1500);
+                string e = Time(() => { string r = "?"; string x = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return x == "OK" ? r : x; });
+                c.Wire.AfterZHook = null;
+                T.Check(e.Contains("closed"), $"drain race: a close by the watchdog after 'Z' is reported: {e}");
+                T.Check(c.State == ConnectionState.Closed, $"drain race: the connection is closed: {c.State}");
+            }
+            finally { SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = oldBound; }
+        }
+        // 1g. PR #194 review: Close() during a COMMIT on another thread. The
+        // cancel lands during COMMIT; the driver must not start a ROLLBACK
+        // (the server rolls back when the session closes).
+        {
+            using var f = new Nps { LateCancelMs = 0, CommitDelayMs = 3000 };
+            var c = Open(f);
+            NonQuery(c, "BEGIN");
+            NonQuery(c, "INSERT INTO T VALUES (6)");
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "COMMIT";
+            var run = Task.Run(() => Err(() => cmd.ExecuteNonQuery()));
+            Thread.Sleep(500);
+            string ce = Err(c.Close);
+            string re = run.Wait(15000) ? run.Result : "BAD hang";
+            Thread.Sleep(200);
+            var seen = f.Seen();
+            T.Check(ce == "OK" && re.Contains("Query was cancelled"), $"close during COMMIT: the COMMIT ends with the cancel error: {re}; close: {ce}");
+            T.Check(!seen.Contains("ROLLBACK"), $"close during COMMIT: no ROLLBACK after the cancel: {string.Join("|", seen)}");
+            var ev = f.EventList();
+            T.Check(ev.IndexOf("eof") > ev.IndexOf("cancel") && ev.IndexOf("cancel") >= 0, $"close during COMMIT: cancel first, then the close: [{string.Join(",", ev)}]");
+            T.Check(!f.Table.Contains(6), "close during COMMIT: nothing was committed");
+        }
         // 2. A cancel during BEGIN (the server applied the BEGIN) and during
         // COMMIT (the transaction stays open): the driver rolls back.
         foreach (var kw in new[] { "BEGIN", "COMMIT" })

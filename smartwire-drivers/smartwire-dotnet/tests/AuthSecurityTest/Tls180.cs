@@ -14,6 +14,7 @@ using SmartAssociates.SmartWire;
 //   Ecdhe    TLS 1.2, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (as NPS 11.2)
 //   Tls13    TLS 1.3
 //   NoShared TLS 1.2, a suite the driver does not offer
+//   CloseAfterS  answers 'S', then closes the TCP connection (no handshake)
 // After TLS it records each handshake opcode and completes a login.
 //
 // #180 needs a host where OpenSSL sets no system cipher list. The test runs
@@ -21,7 +22,7 @@ using SmartAssociates.SmartWire;
 // gives exactly that, on any Linux host.
 internal static class Tls180
 {
-    internal enum Mode { RsaOnly, Ecdhe, Tls13, NoShared }
+    internal enum Mode { RsaOnly, Ecdhe, Tls13, NoShared, CloseAfterS }
 
     internal sealed class TlsNps : IDisposable
     {
@@ -71,6 +72,7 @@ internal static class Tls180
                     ns.WriteByte((byte)'N');
                     ns.Flush();
                 }
+                if (_mode == Mode.CloseAfterS) { s.Close(); return; }
                 var ssl = new SslStream(ns, false);
                 var o = new SslServerAuthenticationOptions
                 {
@@ -88,7 +90,7 @@ internal static class Tls180
                         },
                     });
                 try { ssl.AuthenticateAsServer(o); }
-                catch (Exception e) { ServerError = e.Message; return; }
+                catch (Exception e) { ServerError = e.Message; WaitEof(s); return; }
                 while (true)
                 {
                     var (op, _) = Frame(ssl);
@@ -116,6 +118,21 @@ internal static class Tls180
             }
             catch (EndOfStreamException) { SawEof = true; }
             catch (Exception) { /* client closed */ }
+        }
+
+        /// <summary>After a failed handshake: does the client close its
+        /// socket (EOF or reset) within 2 s?</summary>
+        private void WaitEof(Socket s)
+        {
+            try
+            {
+                s.ReceiveTimeout = 2000;
+                var b = new byte[512];
+                while (s.Receive(b) > 0) { }
+                SawEof = true;
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset) { SawEof = true; }
+            catch (Exception) { /* timeout: the client kept the socket open */ }
         }
 
         /// <summary>The level in the client's TLS negotiation frame.</summary>
@@ -153,6 +170,22 @@ internal static class Tls180
         finally { SmartWireConnection.DebugLog = old; }
     }
 
+    /// <summary>Open, and keep the connection object undisposed, so that a
+    /// test sees whether the driver itself closed the socket.</summary>
+    private static string OpenHeld(TlsNps f, string extra, List<SmartWireConnection> held)
+    {
+        var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p;SecurityLevel=3{extra}");
+        held.Add(c);
+        try
+        {
+            var t = Task.Run(() => { c.Open(); });
+            if (!t.Wait(15000)) return "BAD hang";
+            return "OK";
+        }
+        catch (AggregateException ae) when (ae.InnerException is SmartWireException e) { return e.Message; }
+        catch (AggregateException ae) { return "BAD " + ae.InnerException?.GetType().Name + ": " + ae.InnerException?.Message; }
+    }
+
     /// <summary>Run in the parent: start the child with no system cipher list.</summary>
     public static void Run()
     {
@@ -184,9 +217,10 @@ internal static class Tls180
     }
 
     /// <summary>#134: RequireForwardSecrecy is ignored when TLS is off.</summary>
-    /// <summary>#134 amendment: RequireForwardSecrecy=true demands TLS. A
-    /// server that declines TLS ('N') gets no login byte, and a security
-    /// level that never tries TLS fails before any network I/O.</summary>
+    /// <summary>#134 amendments: RequireForwardSecrecy=true demands TLS. A
+    /// server that declines TLS ('N') gets no login byte and sees EOF, and
+    /// SecurityLevel=1 (never TLS) fails before any network I/O. Without the
+    /// key, cleartext is unchanged.</summary>
     public static void NoTls()
     {
         static string OpenErr(Wire155.Nps f, string extra)
@@ -219,6 +253,31 @@ internal static class Tls180
             lock (f.HsOps) accepted = f.Accepted;
             T.Check(e.Contains("require_forward_secrecy needs a TLS session") && e.Contains("SecurityLevel=1"), $"#134 RequireForwardSecrecy=true with SecurityLevel=1 (only unsecured) fails: {e}");
             T.Check(!accepted, "#134 SecurityLevel=1 with RequireForwardSecrecy=true: no network I/O");
+        }
+        // PR #194 review: SecurityLevel=3 or SslVerify=ca with the key also
+        // gets the amendment text, and the driver closes the socket itself
+        // (the connection object is not disposed before the check).
+        foreach (var extra in new[] { ";SecurityLevel=3", ";SecurityLevel=2;SslVerify=ca" })
+        {
+            using var f = new Wire155.Nps();
+            var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p{extra};RequireForwardSecrecy=true");
+            string e;
+            try { c.Open(); e = "OK"; } catch (Exception x) { e = x.Message; }
+            Thread.Sleep(300);
+            T.Check(e.Contains(Want), $"#134 RequireForwardSecrecy=true{extra}: the amendment text: {e}");
+            T.Check(f.SawEof, $"#134 RequireForwardSecrecy=true{extra}: EOF at the server before the connection object is disposed");
+            c.Dispose();
+        }
+        {
+            // A refusal without the key (SecurityLevel=3, server 'N') also
+            // closes the socket at once.
+            using var f = new Wire155.Nps();
+            var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p;SecurityLevel=3");
+            string e;
+            try { c.Open(); e = "OK"; } catch (Exception x) { e = x.Message; }
+            Thread.Sleep(300);
+            T.Check(e.Contains("refusing to continue in cleartext") && f.SawEof, $"SecurityLevel=3, server 'N': refused, EOF at the server ({f.SawEof}): {e}");
+            c.Dispose();
         }
         {
             // Without the option, a server that declines TLS still connects.
@@ -277,6 +336,29 @@ internal static class Tls180
             C(e != "OK" && !e.Contains("certificate verification failed") && e.Contains("handshake"),
                 $"#180 no shared cipher: the error names the handshake, not the certificate: {e}");
         }
+        // PR #194 review: every handshake failure closes the socket at once
+        // (EOF at the server while the connection object is still alive),
+        // and each failure keeps its own class.
+        var held = new List<SmartWireConnection>();
+        using (var f = new TlsNps(Mode.NoShared))
+        {
+            string e = OpenHeld(f, "", held);
+            Thread.Sleep(300);
+            C(e.Contains("before the server certificate") && f.SawEof, $"#180 a handshake failure closes the socket (EOF at the server: {f.SawEof}): {e}");
+        }
+        using (var f = new TlsNps(Mode.Ecdhe))
+        {
+            string e = OpenHeld(f, ";SslVerify=ca", held);
+            Thread.Sleep(300);
+            C(e.Contains("certificate verification failed"), $"#180 an untrusted certificate with SslVerify=ca is a certificate error: {e}");
+            C(f.SawEof, "#180 a rejected certificate closes the socket: EOF at the server");
+        }
+        using (var f = new TlsNps(Mode.CloseAfterS))
+        {
+            string e = OpenHeld(f, "", held);
+            C(e.Contains("the server closed the connection during the TLS handshake"), $"#180 a server that closes TCP in the handshake is named: {e}");
+        }
+        foreach (var c in held) c.Dispose();
         Console.WriteLine("CHILD DONE");
         return 0;
     }
