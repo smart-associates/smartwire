@@ -500,6 +500,24 @@ def _placeholder_positions(query):
     """Return the indexes of each '?' placeholder outside SQL literals,
     quoted identifiers and comments (#80). An unterminated literal,
     identifier or block comment raises ProgrammingError."""
+    return [i for i in _code_positions(query) if query[i] == '?']
+
+
+def _is_statement_list(query):
+    """True when the SQL text holds more than one statement: a ';'
+    outside literals, quoted identifiers and comments with more code
+    after it (#154). A final ';' alone does not count."""
+    code = _code_positions(query)
+    semis = [i for i in code if query[i] == ';']
+    return any(query[i] != ';' and i > semis[0] for i in code) \
+        if semis else False
+
+
+def _code_positions(query):
+    """Return the indexes of the code characters of the SQL text: every
+    non-blank character outside comments. A literal or quoted identifier
+    counts once, at its opening quote. An unterminated literal,
+    identifier or block comment raises ProgrammingError."""
     positions = []
     i = 0
     n = len(query)
@@ -517,6 +535,7 @@ def _placeholder_positions(query):
                 if k + 1 < n and query[k + 1] == c:
                     j = k + 2
                     continue
+                positions.append(i)
                 i = k + 1
                 break
         elif c == '-' and query.startswith('--', i):
@@ -533,7 +552,7 @@ def _placeholder_positions(query):
                     "nested /* comment at offset %d in statement" % i)
             i = k + 2
         else:
-            if c == '?':
+            if not c.isspace():
                 positions.append(i)
             i += 1
     return positions
@@ -2562,9 +2581,19 @@ class Connection():
                 major = 'any'
             else:
                 major = cursor._nps_major_version()
-            if major == 'any' or major == 0 or major >= 11:
-                statement = statement + " ANALYZE"
-                self.execute(cursor, statement, None)
+            # The describe runs on a private cursor: it must never change
+            # the result sets, rows or notices of the caller's cursor (review
+            # of PR #171: "SELECT ?; SELECT 2" gave the description of the
+            # describe and a phantom [None] row). A statement list gets no
+            # describe: NPS applies ANALYZE to the last statement only and
+            # RUNS the statements before it (live, NPS 7.2 and 11.2), and
+            # a last statement that is not a SELECT fails the call.
+            if ((major == 'any' or major == 0 or major >= 11)
+                    and not _is_statement_list(statement)):
+                describe = Cursor(self)
+                describe.query_timeout = getattr(cursor, "query_timeout",
+                                                 None)
+                self.execute(describe, statement + " ANALYZE", None)
 
         return query
 

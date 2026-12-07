@@ -41,6 +41,7 @@ class FakeNps:
         self.in_tx = False
         self.aborted = False
         self.sent = []
+        self.describes = []
         self.out = bytearray(4)  # length word of the login ReadyForQuery
 
     def _frame(self, code, body=None):
@@ -58,7 +59,25 @@ class FakeNps:
         assert buf[:1] == b"P", buf
         sql = buf[5:].rstrip(b"\x00").decode()
         self.sent.append(sql)
-        stmts = [s.strip() for s in sql.split(";") if s.strip()]
+        stmts = [s.strip() for s in sql.split(";")
+                 if re.sub(r"--[^\n]*", "", s).strip()]
+        if stmts and stmts[-1].upper().endswith(" ANALYZE"):
+            # The describe of Prepare (measured, NPS 7.2 and 11.2): the
+            # statements before the last one RUN; the last one is only
+            # described (P, T, C, no rows) when it is a SELECT, and is a
+            # syntax error otherwise.
+            self.describes.append(sql)
+            last = stmts[-1][:-len(" ANALYZE")]
+            for stmt in stmts[:-1]:
+                if not self._run(stmt):
+                    break
+            else:
+                if last.lower().startswith("select"):
+                    self._select(last, describe=True)
+                else:
+                    self._frame(b"E", b"ERROR:  found \"ANALYZE\"\n\x00")
+            self.out += b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
+            return
         if not stmts:
             # Measured: I ffffffff 00000001 00, then Z.
             self.out += b"I\xff\xff\xff\xff" + struct.pack("!i", 1) + b"\x00"
@@ -76,14 +95,17 @@ class FakeNps:
         del self.out[:n]
         return data
 
-    def _select(self, s):
+    def _select(self, s, describe=False):
         m = re.match(r"select (.*?)( where 1=0)?$", s, re.I)
         cols, values = [], []
         for i, item in enumerate(m.group(1).split(",")):
             item = item.strip()
-            mm = re.match(r"(\d+|'[^']*')(?: as (\w+))?$", item, re.I)
+            mm = re.match(r"(\d+|'[^']*'|null)(?: as (\w+))?$", item, re.I)
             lit, name = mm.group(1), (mm.group(2) or "?COLUMN?").upper()
-            if lit.startswith("'"):
+            if lit.lower() == "null":
+                cols.append((name, INT4))
+                values.append(None)
+            elif lit.startswith("'"):
                 cols.append((name, VARCHAR))
                 values.append(lit[1:-1].encode())
             else:
@@ -95,10 +117,15 @@ class FakeNps:
             body += name.encode() + b"\x00" + struct.pack("!ihic", oid, -1,
                                                           -1, b"\x00")
         self._frame(b"T", body)
-        if not m.group(2):
-            row = b"\xff" * ((len(cols) + 7) // 8)
+        if not m.group(2) and not describe:
+            # Null bitmap: column 0 is the high bit of the first byte.
+            nbytes = (len(cols) + 7) // 8
+            present = sum(1 << (nbytes * 8 - 1 - i)
+                          for i, v in enumerate(values) if v is not None)
+            row = present.to_bytes(nbytes, "big")
             for v in values:
-                row += struct.pack("!i", len(v) + 4) + v
+                if v is not None:
+                    row += struct.pack("!i", len(v) + 4) + v
             self._frame(b"D", row)
         self._tag("SELECT")
         return True
@@ -159,6 +186,7 @@ def _connection(server, autocommit=True):
         VARCHAR: (core.FC_BINARY,
                   lambda d, o, n: d[o:o + n].decode("utf8")),
     }
+    conn._announced_client_type = core.handshake.NPSCLIENT_TYPE_ODBC
     conn._cursor = core.Cursor(conn)
     conn.in_transaction = False
     conn.autocommit = autocommit
@@ -337,6 +365,71 @@ def test_empty_sql_gives_no_notice():
     cur.execute("SELECT 43")
     assert _rows(cur) == [[43]]
     print("ok   empty SQL: no false notice; the next statements in step")
+
+
+def test_param_single_select():
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("SELECT ? AS a", (1,))
+    assert _names(cur) == ["A"] and _rows(cur) == [[1]], "set 1"
+    assert cur.nextset() is None
+    print("ok   SELECT ? AS a with (1,): one set [1]")
+
+
+def test_param_multi_select():
+    """Review of PR #171: the describe reset the outer result state, and
+    its first statement gave a phantom [None] row."""
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("SELECT 'n' AS x; BEGIN; BEGIN; ROLLBACK")
+    cur.execute("SELECT ? AS a; SELECT 2 AS b", (1,))
+    assert _names(cur) == ["A"], _names(cur)
+    assert _rows(cur) == [[1]], "set 1"
+    assert cur.nextset() is True and _names(cur) == ["B"]
+    assert _rows(cur) == [[2]], "set 2"
+    assert cur.nextset() is None
+    assert list(cur.notices) == [], "notices of an earlier call"
+    # The describe must never run the earlier statements of a list.
+    assert not [d for d in srv.describes if ";" in d], srv.describes
+    print("ok   SELECT ?; SELECT 2 with (1,): sets [1] and [2], no "
+          "phantom row")
+
+
+def test_param_select_then_insert_runs_once():
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("SELECT ? AS a; INSERT INTO t VALUES (5)", (1,))
+    assert _rows(cur) == [[1]]
+    assert cur.nextset() and cur.rowcount == 1
+    assert srv.committed == [5], srv.committed
+    print("ok   SELECT ?; INSERT: works, the INSERT runs once")
+
+
+def test_param_insert_then_select():
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (?); SELECT 3 AS c", (4,))
+    assert cur.rowcount == 1 and cur.description is None
+    assert cur.nextset() and _rows(cur) == [[3]]
+    assert srv.committed == [4], srv.committed
+    print("ok   INSERT ?; SELECT 3: rowcount 1, then [3]")
+
+
+def test_param_executemany_select():
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.executemany("SELECT ? AS a", [(1,), (2,)])
+    assert _names(cur) == ["A"] and _rows(cur) == [[2]], "last execute"
+    cur.executemany("INSERT INTO t VALUES (?); SELECT 9 AS z",
+                    [(6,), (7,)])
+    assert srv.committed == [6, 7], srv.committed
+    assert cur.rowcount == 2, cur.rowcount
+    print("ok   executemany with parameters: no phantom rows")
 
 
 def test_new_execute_drops_pending_sets():

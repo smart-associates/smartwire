@@ -170,7 +170,41 @@ def run(host):
               rows(ex(c, "SELECT 42")) == [[42]]
               and rows(ex(c, "SELECT 43")) == [[43]])
 
-        # 9. Single statements unchanged.
+        # 9. Parameters (the default ODBC session runs the describe).
+        cur = c.cursor()
+        cur.execute("SELECT ? AS a", (1,))
+        check(host, "SELECT ? with (1,): one set [1]",
+              names(cur) == ["A"] and rows(cur) == [[1]]
+              and cur.nextset() is None)
+        cur.execute("SELECT ? AS a; SELECT 2 AS b", (1,))
+        s1 = (names(cur), rows(cur))
+        more = cur.nextset()
+        s2 = (names(cur), rows(cur))
+        check(host, "SELECT ?; SELECT 2 with (1,): [1] then [2], no "
+              "phantom row", s1 == (["A"], [[1]]) and more is True
+              and s2 == (["B"], [[2]]) and cur.nextset() is None, (s1, s2))
+        cur.execute("SELECT ? AS a; INSERT INTO %s VALUES (30)" % T, (1,))
+        a = rows(cur)
+        cur.nextset()
+        check(host, "SELECT ?; INSERT: [1], rowcount 1, row 30 once",
+              a == [[1]] and cur.rowcount == 1
+              and committed(obs) == [1, 2, 10, 30], (a, committed(obs)))
+        cur.execute("INSERT INTO %s VALUES (?); SELECT 3 AS c" % T, (40,))
+        rc = cur.rowcount
+        cur.nextset()
+        check(host, "INSERT ?; SELECT 3: rowcount 1, then [3]",
+              rc == 1 and rows(cur) == [[3]], rc)
+        cur.executemany("SELECT ? AS a", [(5,), (6,)])
+        check(host, "executemany SELECT ?: [6], no phantom row",
+              rows(cur) == [[6]])
+        cur.executemany("INSERT INTO %s VALUES (?)" % T, [(50,), (51,)])
+        check(host, "executemany INSERT ?: rowcount 2, rows once",
+              cur.rowcount == 2
+              and committed(obs) == [1, 2, 10, 30, 40, 50, 51],
+              committed(obs))
+        ex(c, "DELETE FROM %s WHERE a >= 30" % T)
+
+        # 10. Single statements unchanged.
         cur = ex(c, "SELECT a FROM %s ORDER BY a" % T)
         check(host, "single SELECT: rows, no next set",
               rows(cur) == [[1], [2], [10]] and cur.nextset() is None)
