@@ -60,8 +60,10 @@ server's RSA private key can decrypt it. NPS 11.2 negotiates ECDHE.
 - `require_forward_secrecy=True` refuses such a session. The driver closes
   the socket after the TLS handshake and before it sends the user name, the
   password or a Kerberos token, and raises `InterfaceError`.
-- The option needs TLS (`securityLevel` 2 or 3). On a cleartext session it
-  does nothing. The strings `true` and `false` are accepted, so the option
+- The option demands TLS. When the server declines TLS, the driver refuses
+  the cleartext session before any login byte. With `securityLevel=1`
+  ("only unsecured") it refuses at once, before any network I/O. Use
+  `securityLevel` 3 (or 2) with the option. The strings `true` and `false` are accepted, so the option
   also works in a SQLAlchemy URL query and in a smartwire-pyida dsn dict.
 
 ## Kerberos authentication

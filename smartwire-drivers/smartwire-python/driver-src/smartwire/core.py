@@ -1564,6 +1564,9 @@ class Connection():
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
+        # securityLevel 1 ("only unsecured") never attempts TLS.
+        if self._require_forward_secrecy and securityLevel == 1:
+            raise InterfaceError(handshake.CLEARTEXT_REFUSAL)
         # Session settings (#102, docs/session-settings.md). Resolved and
         # checked before any network I/O: a bad name, value or file fails
         # here, and no socket is opened.

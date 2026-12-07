@@ -33,6 +33,10 @@ from smartwire import core  # noqa: E402
 REFUSAL = ("TLS session has no forward secrecy (protocol TLSv1.2, cipher "
            "AES256-SHA256); require_forward_secrecy refuses it, so the "
            "connection was closed before authentication.")
+CLEARTEXT_REFUSAL = (
+    "require_forward_secrecy needs a TLS session, but the server declined "
+    "TLS (or the security level allows cleartext); the connection was "
+    "closed before authentication.")
 checks = 0
 
 
@@ -232,10 +236,32 @@ def main():
             print("ok   %s (%s): no warning, the option connects"
                   % (name, srv.tls_info[1]))
 
-        srv, fs, err = attempt(None, level=0, require_forward_secrecy=True)
-        check(fs == [] and b"DUMMYUSER" in srv.after,
-              "no TLS: the option does nothing (%r)" % (err,))
-        print("ok   no TLS: the option does nothing")
+        # Amendment: the option demands TLS. A server that declines TLS
+        # must not lead to a cleartext login.
+        for level in (0, 2):
+            srv, fs, err = attempt(None, level=level,
+                                   require_forward_secrecy=True)
+            check(isinstance(err, core.InterfaceError)
+                  and str(err) == CLEARTEXT_REFUSAL,
+                  "level %d, server declines TLS: %r" % (level, err))
+            check(srv.after == b"", "level %d: login bytes reached the "
+                  "server: %r" % (level, srv.after))
+            srv, fs, err = attempt(None, level=level)
+            check(fs == [] and b"DUMMYUSER" in srv.after,
+                  "level %d without the option: cleartext as before (%r)"
+                  % (level, err))
+        print("ok   server declines TLS: the option refuses, no login byte; "
+              "without it, unchanged")
+        try:
+            smartwire.connect(user="u", host="127.0.0.1", port=1,
+                              database="db", password="pw", securityLevel=1,
+                              require_forward_secrecy=True)
+        except core.InterfaceError as e:
+            check(str(e) == CLEARTEXT_REFUSAL, "level 1: %r" % (e,))
+        else:
+            check(False, "level 1 with the option connected")
+        print("ok   securityLevel 1 (never TLS): refused before any network "
+              "I/O")
 
     print("[OK] forward_secrecy_134_test: %d checks passed" % checks)
 

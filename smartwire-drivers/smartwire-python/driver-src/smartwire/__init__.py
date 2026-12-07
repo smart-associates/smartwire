@@ -62,10 +62,11 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
     # session without forward secrecy (TLS 1.2 with RSA key exchange, as
     # NPS 7.2 negotiates) and logs one WARNING for the connection. True
     # refuses such a session: the driver closes the socket before any login
-    # byte (user name, password, Kerberos token) is sent. The option needs
-    # TLS (securityLevel 2 or 3, or a server that requires TLS); on a
-    # cleartext session it does nothing. Strings 'true'/'false' (for
-    # example from a URL) are accepted.
+    # byte (user name, password, Kerberos token) is sent. The option also
+    # demands TLS: a cleartext session (the server declines TLS) is refused
+    # before any login byte, and securityLevel 1 is refused before any
+    # network I/O. Strings 'true'/'false' (for example from a URL) are
+    # accepted.
     # session (#102): {setting name: value}, the highest source of the
     # session settings in docs/session-settings.md.
     # local_data_dir (#37): confine the client files that the server names in

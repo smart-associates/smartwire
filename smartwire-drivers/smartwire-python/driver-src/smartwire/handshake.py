@@ -123,6 +123,12 @@ def parse_bool_option(name, value):
         "%s must be true or false (got %r)" % (name, value))
 
 
+CLEARTEXT_REFUSAL = (
+    "require_forward_secrecy needs a TLS session, but the server declined "
+    "TLS (or the security level allows cleartext); the connection was "
+    "closed before authentication.")
+
+
 def forward_secret(protocol, cipher):
     """#134: True when the TLS session has forward secrecy. TLS 1.3 always
     has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
@@ -135,6 +141,9 @@ def forward_secret(protocol, cipher):
 
 
 class Handshake():
+    # #134: off unless the caller asks (also for a Handshake made without
+    # __init__, as some tests do).
+    _require_forward_secrecy = False
 
     def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False,
                  require_forward_secrecy=False):
@@ -500,6 +509,14 @@ class Handshake():
                             "('N') but ca_certs/ssl_verify requests a "
                             "verified TLS session; refusing to continue in "
                             "cleartext")
+                    # #134 amendment: the option demands TLS. Cleartext is
+                    # worse than a TLS session without forward secrecy.
+                    if self._require_forward_secrecy and not secured:
+                        try:
+                            self._usock.close()
+                        except OSError:
+                            pass
+                        raise core.InterfaceError(CLEARTEXT_REFUSAL)
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")
                     information = 0
