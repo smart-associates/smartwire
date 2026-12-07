@@ -2,12 +2,14 @@ package smartwire
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
+	"net"
 	"time"
 )
 
@@ -126,24 +128,36 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 		go func() {
 			select {
 			case <-done:
-				// GH #152, coordinator rules F and F2: the statement is
-				// interrupted. The read in progress (or the drain in
-				// rows.Close) may run to 'Z' for cancelDrainTimeout at most:
-				// NPS 7.2 restarts when a client closes its socket while a
-				// query runs. If the answer is not read to 'Z' by then, the
-				// read fails and finish closes the connection, so the rest
-				// of this answer is never read as the answer of the next
-				// query. The server cancel below does not reach NPS yet:
-				// the driver does not keep the cancel key (#182, #188).
+				// #188 and rule F2, in this order: (1) ask the server to
+				// cancel the running statement, (2) let the read in progress
+				// (or the drain in rows.Close) run to 'Z' for at most
+				// cancelDrainTimeout, (3) only then, in finish, close the
+				// connection if the answer did not reach 'Z'. NPS 7.2
+				// restarts when a client closes its socket while a query
+				// runs. Nothing is sent when no statement runs (a
+				// transaction context that ends between statements), so a
+				// cancel never reaches a later statement on purpose.
+				if !cn.stmtRunning.Load() {
+					finished <- struct{}{}
+					return
+				}
 				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
-				// At this point the function level context is canceled,
-				// so it must not be used for the additional network
-				// request to cancel the query.
-				// Create a new context to pass into the dial.
-				ctxCancel, cancel := context.WithTimeout(context.Background(), time.Second*10)
-				defer cancel()
-
-				_ = cn.cancel(ctxCancel)
+				cn.sendCancel()
+				// F2 addendum 4: a cancel can be lost (sent before the
+				// backend starts the query, or ignored). If 'Z' has not
+				// come at half the drain deadline, send it once more.
+				// The connection closes only at the full deadline.
+				retry := time.NewTimer(cancelDrainTimeout / 2)
+				defer retry.Stop()
+				select {
+				case finished <- struct{}{}:
+					return
+				case <-retry.C:
+				}
+				if cn.stmtRunning.Load() {
+					elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
+					cn.sendCancel()
+				}
 				finished <- struct{}{}
 			case <-finished:
 			}
@@ -157,7 +171,7 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 				// transaction state.
 				if cn.bad || cn.respOpen {
 					cn.bad = true
-					cn.respOpen = false
+					cn.setRespOpen(false)
 					cn.txnStatus = txnStatusIdle
 					_ = cn.c.Close()
 				} else {
@@ -170,35 +184,64 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 	return nil
 }
 
-func (cn *conn) cancel(ctx context.Context) error {
-	c, err := dial(ctx, cn.dialer, cn.opts)
+// cancelDialTimeout limits the connect of the cancel socket.
+var cancelDialTimeout = 5 * time.Second
+
+// cancelRequest is the 16-byte NPS (PostgreSQL) CancelRequest: int32 16,
+// int32 80877102, int32 pid, int32 key, big-endian.
+func cancelRequest(pid, key int) []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint32(b[0:], 16)
+	binary.BigEndian.PutUint32(b[4:], 80877102)
+	binary.BigEndian.PutUint32(b[8:], uint32(int32(pid)))
+	binary.BigEndian.PutUint32(b[12:], uint32(int32(key)))
+	return b
+}
+
+// cancel asks the server to stop the running statement of this connection
+// (#182). It opens a new TCP connection to the same host and port, sends the
+// CancelRequest with the key of the 'K' message, and closes it; the server
+// sends no reply. The request goes in plaintext also on a TLS session: NPS
+// sets up TLS only inside its own handshake, and a TLS-first cancel socket
+// hangs (docs/session-settings.md, section 7). Before, the driver started
+// TLS on the cancel socket and sent zero keys.
+func (cn *conn) cancel() error {
+	if !cn.haveCancelKey {
+		return fmterrorf("the server sent no cancel key (BackendKeyData), so the statement cannot be cancelled")
+	}
+	if _, isTLS := cn.c.(*tls.Conn); isTLS && cn.tlsCancelWarned.CompareAndSwap(false, true) {
+		elog.Fatalf(chopPath(funName()), "this TLS session sends its cancel request in plaintext (NPS has no TLS cancel); "+
+			"an observer on the network can learn the cancel key and cancel statements of this session, but cannot read data")
+	}
+	nw, addr := cn.cancelAddr()
+	// F2 addendum 3: ONE deadline covers the dial, the write and the EOF
+	// read, so the cancel cannot use up the drain deadline.
+	deadline := time.Now().Add(cancelDialTimeout)
+	var c net.Conn
+	var err error
+	if cn.dialer == nil {
+		c, err = net.DialTimeout(nw, addr, time.Until(deadline))
+	} else if d, ok := cn.dialer.(DialerContext); ok {
+		ctx, stop := context.WithDeadline(context.Background(), deadline)
+		defer stop()
+		c, err = d.DialContext(ctx, nw, addr)
+	} else {
+		c, err = cn.dialer.DialTimeout(nw, addr, time.Until(deadline))
+	}
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-
-	{
-		can := conn{
-			c: c,
-		}
-		err = can.ssl(cn.opts)
-		if err != nil {
-			return err
-		}
-
-		w := can.writeBuf(0)
-		w.int32(80877102) // cancel request code
-		w.int32(cn.processID)
-		w.int32(cn.secretKey)
-
-		if err := can.sendStartupPacket(w); err != nil {
-			return err
-		}
-	}
-
-	// Read until EOF to ensure that the server received the cancel.
-	{
-		_, err := io.Copy(ioutil.Discard, c)
+	_ = c.SetDeadline(deadline)
+	if _, err = c.Write(cancelRequest(cn.processID, cn.secretKey)); err != nil {
 		return err
 	}
+	// F2 addendum 2: the server closes the cancel socket after it has
+	// applied the cancel. Wait for that close (as libpq does) before the
+	// caller may send its next statement, or a late cancel can stop the
+	// NEXT statement. The same deadline bounds the wait.
+	if _, err = io.Copy(io.Discard, c); err != nil {
+		return fmterrorf("the server did not close the cancel socket within %v: %v", cancelDialTimeout, err)
+	}
+	return nil
 }

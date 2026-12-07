@@ -257,8 +257,14 @@ func (cn *conn) sendQuery(query string) error {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return err
 	}
-	cn.respOpen = true
+	cn.setRespOpen(true)
 	return nil
+}
+
+// setRespOpen sets respOpen and its copy for the watchCancel goroutine.
+func (cn *conn) setRespOpen(open bool) {
+	cn.respOpen = open
+	cn.stmtRunning.Store(open)
 }
 
 // recvBody reads the int32 length and the body of a framed message.
@@ -312,7 +318,7 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 			return typ, nil, tag, nil
 		case 'Z':
 			cn.recvBody()
-			cn.respOpen = false
+			cn.setRespOpen(false)
 			err = cn.respErr
 			cn.respErr = nil
 			// GH #5: the server is ready again, so the connection is back in
