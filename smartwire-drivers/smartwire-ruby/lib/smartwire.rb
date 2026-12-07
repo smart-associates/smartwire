@@ -29,6 +29,16 @@ module SmartWire
   # verbatim — never a generic wrapper hiding the actual problem.
   class Error < StandardError; end
 
+  # #134: true when a TLS session with this protocol and OpenSSL cipher name
+  # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3, only an
+  # ephemeral (EC)DHE key exchange has it; RSA key exchange (for example
+  # AES256-SHA256) and plain PSK do not.
+  def self.forward_secret?(protocol, cipher)
+    return true if protocol.to_s == 'TLSv1.3'
+
+    cipher.to_s.match?(/\A(?:ECDHE|DHE|EDH)-/)
+  end
+
   Column = Struct.new(:name, :oid)
 
   # A decoded result set: columns (name+oid) and rows of Strings (nil = NULL).
@@ -181,11 +191,17 @@ module SmartWire
     # defence-in-depth against a COMPROMISED OR SPOOFED appliance — a real
     # scenario precisely because certificate verification is off by default,
     # which lets a man-in-the-middle choose these paths.
+    # require_forward_secrecy (#134): false (the default) connects to a TLS
+    # session without forward secrecy (TLS 1.2 with RSA key exchange, which
+    # NPS 7.2 negotiates) and writes ONE warning per connection to $stderr.
+    # true closes such a session before any authentication byte is sent and
+    # raises SmartWire::Error. The option needs TLS: it has no effect on a
+    # cleartext session (security_level 0/1 answered with 'N').
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
-                     local_data_dir: nil)
+                     local_data_dir: nil, require_forward_secrecy: false)
       new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
-               ssl_verify, ssl_root_cert, local_data_dir)
+               ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
     end
 
     private_class_method :new
@@ -340,8 +356,10 @@ module SmartWire
     end
 
     def do_connect(host, port, database, user, password, security_level, kerberos,
-                   ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil)
+                   ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil,
+                   require_forward_secrecy = false)
       @ssl_verify = ssl_verify
+      @require_forward_secrecy = require_forward_secrecy ? true : false
       @ssl_root_cert = ssl_root_cert
       @local_data_dir = local_data_dir
       @ext_refused = nil
@@ -540,7 +558,35 @@ module SmartWire
                      'has no subjectAltName and is long expired, so neither ca nor full ' \
                      'can pass against one until it is rotated.'
       end
+      check_forward_secrecy(ssl)
       @s = ssl
+    end
+
+    # #134: TLS 1.3 is always forward secret; TLS 1.2 is not when the key
+    # exchange is RSA (NPS 7.2 picks AES256-SHA256). A recorded session of that
+    # kind can be decrypted later by anyone who gets the server's RSA key.
+    # The check runs after the TLS handshake and before the first HSV2_USER
+    # frame, so a refusal sends no user name, password or Kerberos token.
+    def check_forward_secrecy(ssl)
+      protocol = ssl.ssl_version.to_s
+      cipher = ssl.cipher&.first.to_s
+      return if SmartWire.forward_secret?(protocol, cipher)
+
+      if @require_forward_secrecy
+        begin
+          ssl.close # sync_close: closes the TCP socket too
+        rescue StandardError
+          nil
+        end
+        @s = nil
+        raise Error, "TLS session without forward secrecy (#{protocol} #{cipher}) refused: " \
+                     'require_forward_secrecy is set, so the connection was closed before ' \
+                     'authentication. The server chose RSA key exchange; NPS 7.2 offers no ' \
+                     'forward-secret cipher suite.'
+      end
+      warn "smartwire: WARNING - TLS session without forward secrecy (#{protocol} #{cipher}): " \
+           "a recorded session can be decrypted later with the server's RSA key; " \
+           'set require_forward_secrecy to refuse such sessions'
     end
 
     # Once per PROCESS, not per connection: a pool opening hundreds of
