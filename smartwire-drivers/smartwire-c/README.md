@@ -76,14 +76,21 @@ for (int i = 0; i < smartwire_notice_count(c); i++)
 smartwire_result_free(r);
 ```
 
-- `smartwire_query` with a multi-statement string returns the result of the
-  LAST statement (as libpq `PQexec` does). `smartwire_query_multi` and
-  `smartwire_next_result` return every result. A statement error is returned
-  after the results of the statements before it.
+- `smartwire_query` with a multi-statement string returns ONE result: the
+  result of the LAST statement that returns rows (a SELECT, also with 0
+  rows), or the last result if no statement returns rows. So
+  `SELECT 7; COMMIT` gives the row 7. `smartwire_update_count` is the LAST
+  non-negative row count of any statement, so `INSERT ...; SELECT ...` gives
+  the INSERT count. This is what the library did before 0.2.8 whenever the
+  call worked (measured live).
+- `smartwire_query_multi` and `smartwire_next_result` return every result. A
+  statement error is returned after the results of the statements before it.
 - `smartwire_result_tag` and `smartwire_result_update_count` give the command
   tag and the row count of each result.
 - `smartwire_notice_count` and `smartwire_notice` give the newest 100 notices
-  of the last call. `smartwire_set_notice_callback` gets every notice.
+  (at most 1 MiB) of the last call. `smartwire_notices_dropped` counts the
+  notices that are not kept. `smartwire_set_notice_callback` gets the kept
+  notices at the end of each call.
 - `smartwire_transaction_status` gives `SMARTWIRE_TX_IDLE`,
   `SMARTWIRE_TX_ACTIVE` or `SMARTWIRE_TX_FAILED`. NPS sends no transaction
   status, so the library keeps it from the command tags.
@@ -101,9 +108,13 @@ return `NULL` with an error:
    error text contains `SQLSTATE 40000`. Before, the call read as success but
    NPS committed nothing.
 
+4. A failure in the middle of the answer (I/O, a frame that cannot be
+   decoded) closes the connection. Before, the next calls read the rest of the
+   broken answer as their own.
+
 A multi-statement string with two row-returning statements failed before with
 `row descriptor 'T' after 1 row(s)` and left the connection out of step. It now
-succeeds.
+succeeds and gives the rows of the last SELECT.
 
 All values arrive as UTF-8 C strings rendered exactly like the appliance's
 text format; `NULL` pointer = SQL NULL. One connection = one thread at a

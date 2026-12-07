@@ -58,7 +58,7 @@ static void fr_select(fbuf *f, const char *col, const char *val)
 
 typedef struct { const char *sql; fbuf ans; } script_row;
 
-static script_row S[32];
+static script_row S[64];
 static int NS;
 
 static fbuf *answer(const char *sql)
@@ -125,6 +125,43 @@ static void build_script(void)
     /* rule F: a message type the protocol does not have */
     f = answer("UNKNOWN MSG");
         fr_s(f, 'q', "junk"); fr_s(f, 'C', "SELECT"); fr_Z(f);
+    /* review finding 1: multi-statement strings with old smartwire_query.
+     * Frames as captured live (2026-12-07): a SELECT is P T D.. C, a
+     * zero-row SELECT is P T C, COMMIT outside a transaction is C COMMIT. */
+    f = answer("SELECT 7 AS a; COMMIT");
+        fr_select(f, "A", "7"); fr_s(f, 'C', "COMMIT"); fr_Z(f);
+    f = answer("SELECT 7 AS a; DROP TABLE SWC_T");
+        fr_select(f, "A", "7"); fr_s(f, 'C', "DROP TABLE"); fr_Z(f);
+    f = answer("INSERT INTO SWC_T VALUES (1); SELECT 8 AS b");
+        fr_s(f, 'C', "INSERT 0 1"); fr_select(f, "B", "8"); fr_Z(f);
+    f = answer("INSERT INTO SWC_T VALUES (1); INSERT INTO SWC_T SELECT a FROM SWC_T");
+        fr_s(f, 'C', "INSERT 0 1"); fr_s(f, 'C', "INSERT 0 2"); fr_Z(f);
+    f = answer("INSERT INTO SWC_T VALUES (1); DROP TABLE SWC_T");
+        fr_s(f, 'C', "INSERT 0 1"); fr_s(f, 'C', "DROP TABLE"); fr_Z(f);
+    f = answer("SELECT a FROM SWC_T WHERE a < 0; SELECT 9 AS c; COMMIT");
+        fr_s(f, 'P', "blank");
+        { unsigned char tt[] = {0, 1, 'A', 0, 0,0,0,23, 0,4, 0xff,0xff,0xff,0xff, 0};
+          fr(f, 'T', tt, sizeof tt); }
+        fr_s(f, 'C', "SELECT");
+        fr_select(f, "C", "9"); fr_s(f, 'C', "COMMIT"); fr_Z(f);
+    /* review finding 4: a data row with no row descriptor before it */
+    f = answer("D BEFORE T");
+        { unsigned char d[] = {0x80, 0, 0, 0, 5, 'x'}; fr(f, 'D', d, sizeof d); }
+        fr_s(f, 'C', "SELECT"); fr_Z(f);
+    f = answer("Y BEFORE T");
+        { unsigned char x[72] = {0};
+          x[35] = 1;                                    /* one field */
+          x[39] = 3; x[43] = 4;                         /* T_INT, size 4 */
+          x[51] = 2;                                    /* offset 2 */
+          x[67] = 1;                                    /* fixed */
+          fr(f, 'X', x, sizeof x); }
+        { unsigned char y[] = {0, 0, 0, 8, 8, 0, 1, 0, 0, 0, 0, 0};
+          fr(f, 'Y', y, sizeof y); }
+        fr_s(f, 'C', "SELECT"); fr_Z(f);
+    /* review finding 5: the server answers COMMIT itself with an error */
+    f = answer("COMMIT WORK"); fr_s(f, 'E', "ERROR:  commit failed\n"); fr_Z(f);
+    /* review finding 6: a leading ';' before ROLLBACK */
+    f = answer("; ROLLBACK"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
     f = answer("NOTICE FLOOD");
         for (int i = 0; i < 105; i++) { char m[32]; sprintf(m, "NOTICE:  n%d\n", i); fr_s(f, 'N', m); }
         fr_s(f, 'C', "GROOM"); fr_Z(f);
@@ -270,6 +307,37 @@ static void old_api_cases(void)
     smartwire_result_free(r);
     stop();
 
+    /* review finding 1: old callers never lose rows or the count in silence */
+    start();
+    CHECK(q_value("SELECT 7 AS a; COMMIT", "7"), "R1_select_then_commit_keeps_rows");
+    CHECK(q_value("SELECT 7 AS a; DROP TABLE SWC_T", "7"), "R1_select_then_ddl_keeps_rows");
+    r = smartwire_query(C, "INSERT INTO SWC_T VALUES (1); SELECT 8 AS b");
+    CHECK(r && smartwire_nrows(r) == 1 && strcmp(smartwire_value(r, 0, 0), "8") == 0 &&
+          smartwire_update_count(C) == 1, "R1_insert_then_select_rows_and_count [%lld]",
+          smartwire_update_count(C));
+    smartwire_result_free(r);
+    r = smartwire_query(C, "INSERT INTO SWC_T VALUES (1); INSERT INTO SWC_T SELECT a FROM SWC_T");
+    CHECK(r && smartwire_update_count(C) == 2, "R1_two_inserts_last_count");
+    smartwire_result_free(r);
+    r = smartwire_query(C, "INSERT INTO SWC_T VALUES (1); DROP TABLE SWC_T");
+    CHECK(r && smartwire_update_count(C) == 1, "R1_insert_then_ddl_keeps_count");
+    smartwire_result_free(r);
+    CHECK(q_value("SELECT a FROM SWC_T WHERE a < 0; SELECT 9 AS c; COMMIT", "9"),
+          "R1_last_row_returning_statement");
+    stop();
+
+    /* review finding 4: a 'D' or 'Y' before any 'T' is a protocol error */
+    const char *notdesc[] = { "D BEFORE T", "Y BEFORE T" };
+    for (int i = 0; i < 2; i++) {
+        start();
+        r = smartwire_query(C, notdesc[i]);
+        CHECK(!r && strstr(smartwire_error(C), "before a row descriptor") &&
+              strstr(smartwire_error(C), "connection closed"), "R4_%s [%s]", notdesc[i],
+              smartwire_error(C));
+        smartwire_result_free(r);
+        stop();
+    }
+
     /* F: a decode failure before 'Z' closes the connection; the next call
      * gets a clear closed error, never the rest of the broken answer */
     const char *broken[] = { "BAD ROW", "UNKNOWN MSG" };
@@ -315,6 +383,15 @@ static void old_api_cases(void)
 
 #ifndef SW_TEST_OLD_API_ONLY
 static void notice_cb(void *arg, const char *m) { (void)m; (*(int *)arg)++; }
+
+/* review finding 3: a callback that closes the connection */
+static int closing_calls;
+static void closing_cb(void *arg, const char *m)
+{
+    (void)arg; (void)m;
+    closing_calls++;
+    smartwire_close(C);
+}
 
 /* A callback that calls back into the connection (rule G): it must be
  * refused, and it must see the final transaction state of the outer call. */
@@ -428,6 +505,75 @@ static void new_api_cases(void)
     smartwire_result_free(smartwire_query(C, "BEGIN"));
     smartwire_query(C, "SELECT 1/0");
     CHECK(smartwire_notice_count(C) == 0, "C_cleared_per_call");
+    smartwire_result_free(smartwire_query(C, "/* x */ rollback"));
+
+    /* review finding 8: notices not kept are counted */
+    smartwire_result_free(smartwire_query(C, "NOTICE FLOOD"));
+    CHECK(smartwire_notices_dropped(C) == 5, "R8_dropped_counted [%d]", smartwire_notices_dropped(C));
+    CHECK(q_value("SELECT 42", "42") && smartwire_notices_dropped(C) == 0, "R8_dropped_reset");
+
+    /* review finding 2: every public call clears the notices before any
+     * refusal, also the refusals outside the query channel */
+    smartwire_result_free(smartwire_query(C, "EXPLAIN SELECT 1"));
+    r = smartwire_query_params(C, "SELECT ?", 0, NULL);          /* refused */
+    CHECK(!r && smartwire_notice_count(C) == 0, "R2_params_refusal_clears_notices");
+    smartwire_result_free(smartwire_query(C, "EXPLAIN SELECT 1"));
+    r = smartwire_query(C, "   ");                                /* refused */
+    CHECK(!r && smartwire_notice_count(C) == 0, "R2_blank_refusal_clears_notices");
+    smartwire_result_free(smartwire_query(C, "EXPLAIN SELECT 1"));
+    r = smartwire_query_multi(C, "");                             /* refused */
+    CHECK(!r && smartwire_notice_count(C) == 0, "R2_multi_refusal_clears_notices");
+    smartwire_result_free(smartwire_query(C, "EXPLAIN SELECT 1"));
+    smartwire_result_free(smartwire_query(C, "BEGIN; NOTICE THEN ERROR"));
+    CHECK(smartwire_notice_count(C) == 1, "R2_setup_notice_in_failed_tx");
+    r = smartwire_query(C, "SELECT 42");                          /* 25P02 refusal */
+    CHECK(!r && smartwire_notice_count(C) == 0, "R2_tx_refusal_clears_notices");
+
+    /* review finding 6: a leading ';' does not hide the ROLLBACK */
+    r = smartwire_query(C, "; ROLLBACK");
+    CHECK(r && smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R6_semicolon_rollback [%s]",
+          smartwire_error(C));
+    smartwire_result_free(r);
+
+    /* review finding 5: a COMMIT that the server answers with an error
+     * ends the transaction: ROLLBACK is sent and the state is idle */
+    smartwire_result_free(smartwire_query(C, "BEGIN"));
+    r = smartwire_query(C, "COMMIT WORK");
+    CHECK(!r && strstr(smartwire_error(C), "commit failed") &&
+          smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R5_failed_commit_idle [%s]",
+          smartwire_error(C));
+    CHECK(q_value("SELECT 42", "42"), "R5_then_in_step");
+
+    stop();
+    CHECK(sent("COMMIT WORK") && strstr(sentlog, "COMMIT WORK\nROLLBACK\n"),
+          "R5_rollback_sent_after_failed_commit");
+    CHECK(sent("; ROLLBACK"), "R6_semicolon_rollback_sent");
+
+    /* review finding 3: smartwire_close() from a notice callback. The close
+     * waits until the running call ends; the call still returns its result.
+     * Run this file under ASan to prove there is no use after free. */
+    start();
+    smartwire_set_notice_callback(C, closing_cb, NULL);
+    r = smartwire_query(C, "EXPLAIN SELECT 1");
+    C = NULL;                                  /* closed by the callback */
+    CHECK(r && smartwire_result_tag(r) && strcmp(smartwire_result_tag(r), "EXPLAIN") == 0 &&
+          closing_calls == 1, "R3_close_in_callback_deferred");
+    smartwire_result_free(r);
+    stop();
+
+    /* last: before the fix these calls dereference NULL and crash */
+    start();
+    /* review finding 7: NULL connection, SQL or parameter array */
+    CHECK(!smartwire_query(NULL, "SELECT 1") && !smartwire_query_multi(NULL, "SELECT 1") &&
+          !smartwire_query_params(NULL, "SELECT 1", 0, NULL) && !smartwire_next_result(NULL),
+          "R7_null_connection");
+    CHECK(!smartwire_query(C, NULL) && strstr(smartwire_error(C), "NULL"), "R7_null_sql");
+    CHECK(!smartwire_query_multi(C, NULL) && strstr(smartwire_error(C), "NULL"), "R7_null_sql_multi");
+    CHECK(!smartwire_query_params(C, NULL, 0, NULL) && strstr(smartwire_error(C), "NULL"),
+          "R7_null_sql_params");
+    CHECK(!smartwire_query_params(C, "SELECT ?", 1, NULL) && strstr(smartwire_error(C), "NULL"),
+          "R7_null_params_array");
+    CHECK(q_value("SELECT 42", "42"), "R7_then_in_step");
     stop();
 }
 #endif
@@ -435,6 +581,7 @@ static void new_api_cases(void)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, NULL, _IOLBF, 0);  /* every line out before a crash */
     alarm(120);                        /* last guard against a hang */
     old_api_cases();
 #ifndef SW_TEST_OLD_API_ONLY

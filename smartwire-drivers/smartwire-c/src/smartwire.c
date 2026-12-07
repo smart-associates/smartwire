@@ -152,6 +152,10 @@ struct smartwire_conn {
      * callback that calls back into this connection is refused, so it cannot
      * read or change the state of the call that is still running. */
     int busy;
+    /* (#153 review) smartwire_close() called from a notice callback: the
+     * free waits until the running call has returned its value. */
+    int close_pending;
+    int notices_dropped;       /* notices of the last call that were not kept */
 };
 #define SW_MAX_NOTICES 100
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
@@ -836,6 +840,7 @@ int smartwire_transaction_status(const smartwire_conn *c)
 
 static void notices_clear(smartwire_conn *c)
 {
+    c->notices_dropped = 0;
     for (int i = 0; i < c->nnotices; i++)
         free(c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
     c->notice_start = c->nnotices = 0;
@@ -852,6 +857,7 @@ static void notice_drop_oldest(smartwire_conn *c)
     c->notices[c->notice_start] = NULL;
     c->notice_start = (c->notice_start + 1) % SW_MAX_NOTICES;
     c->nnotices--;
+    c->notices_dropped++;
 }
 
 /* Bounded by count AND by bytes: a server can send many large notices. */
@@ -860,7 +866,9 @@ static void notice_add(smartwire_conn *c, const char *text)
     size_t len = strlen(text);
     if (len > SW_MAX_NOTICE_BYTES) len = SW_MAX_NOTICE_BYTES;   /* keep the head */
     char *copy = malloc(len + 1);
-    if (!copy) return;                     /* out of memory: the callback saw it */
+    /* Out of memory: the notice is lost. Count it, so that
+     * smartwire_notices_dropped() shows that the list is not complete. */
+    if (!copy) { c->notices_dropped++; return; }
     memcpy(copy, text, len);
     copy[len] = 0;
     while (c->nnotices && (c->nnotices == SW_MAX_NOTICES ||
@@ -871,6 +879,7 @@ static void notice_add(smartwire_conn *c, const char *text)
 }
 
 int smartwire_notice_count(const smartwire_conn *c) { return c ? c->nnotices : 0; }
+int smartwire_notices_dropped(const smartwire_conn *c) { return c ? c->notices_dropped : 0; }
 
 const char *smartwire_notice(const smartwire_conn *c, int i)
 {
@@ -1453,14 +1462,16 @@ static int results_push(smartwire_conn *c, smartwire_result *r)
     return 0;
 }
 
-/* (#153) The first keyword of the SQL text, after blanks, -- comments and
+/* (#153) The first keyword of the SQL text, after blanks, ';', -- comments and
  * slash-star comments, matched without regard to case. Used only to let
  * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
  * transaction: the server decides everything else. */
 static int sw_first_keyword_is(const char *s, const char *kw)
 {
     for (;;) {
-        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
+        /* ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK. */
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v' ||
+               *s == ';') s++;
         if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
         if (s[0] == '/' && s[1] == '*') {
             const char *e = strstr(s + 2, "*/");
@@ -1560,9 +1571,6 @@ static int sw_run(smartwire_conn *c, const char *sql)
     FILE *unload = NULL;
     int have_err = 0;          /* a statement error is recorded in c->err */
 
-#define SW_CUR() do { if (!res && !(res = result_new())) { \
-        nz_set_err(c, "out of memory"); goto fail; } } while (0)
-
     for (;;) {
         int r = read_byte(c);
         if (r < 0) goto fail;
@@ -1591,6 +1599,21 @@ static int sw_run(smartwire_conn *c, const char *sql)
                 c->ext_refused = 0;
                 nz_set_err(c, "%s", c->ext_refused_err);
                 return -1;
+            }
+            /* (#153 review) The server answered COMMIT itself with an error
+             * while the transaction is still open by our tags. NPS (like
+             * PostgreSQL) ends the transaction there; follow JDBC #140 and
+             * send ROLLBACK, so client and server agree that it is over. A
+             * failed ROLLBACK closes the connection (rule F). */
+            if (have_err && c->in_tx && !c->closed && sw_first_keyword_is(sql, "COMMIT")) {
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                int rbrc = sw_run(c, "ROLLBACK");
+                results_clear(c);
+                nz_set_err(c, "%s; the transaction is rolled back%s", why,
+                           rbrc ? " (the ROLLBACK failed; connection closed)" : "");
+                c->in_tx = 0;
+                c->tx_failed = 0;
             }
             return have_err ? -1 : 0;
         } else if (r == 'I') {
@@ -1657,7 +1680,12 @@ static int sw_run(smartwire_conn *c, const char *sql)
             }
             free(body);
         } else if (r == 'D') {                          /* PG-style row */
-            SW_CUR();
+            /* (#153 review) Rows need the column count of a row descriptor.
+             * A row without one is a broken stream (rule F), never a result. */
+            if (!res) {
+                nz_set_err(c, "protocol error: data row 'D' before a row descriptor 'T'");
+                goto fail;
+            }
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1712,7 +1740,10 @@ static int sw_run(smartwire_conn *c, const char *sql)
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
         } else if (r == 'Y') {                          /* dbos data tuple */
-            SW_CUR();
+            if (!res) {                                 /* (#153 review), as 'D' */
+                nz_set_err(c, "protocol error: dbos tuple 'Y' before a row descriptor 'T'");
+                goto fail;
+            }
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1872,25 +1903,47 @@ fail:
     results_clear(c);
     sw_close_broken(c);
     return -1;
-#undef SW_CUR
+}
+
+/* (#153 review) Start of every public query call, BEFORE any refusal: a
+ * refused call must not leave the notices, results or error of the call
+ * before it readable as its own. Returns -2 for a re-entrant call from a
+ * notice callback (nothing is changed: the running call owns the state). */
+static int sw_begin_call(smartwire_conn *c, const char *sql)
+{
+    if (c->busy) return -2;
+    c->err[0] = 0;
+    c->update_count = -1;
+    results_clear(c);
+    notices_clear(c);
+    if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    return 0;
 }
 
 /* (#153) Run sql under the re-entry guard, then give each kept notice to the
  * callback. The callbacks run only AFTER the answer was read to 'Z' (or the
  * connection was closed) and the transaction state is final, so a callback
- * sees the finished state and cannot interrupt the stream. Returns 0, -1 with
- * c->err set, or -2 for a re-entrant call (c->err NOT changed: it belongs to
- * the call that is still running). */
+ * sees the finished state and cannot interrupt the stream. Returns 0 or -1
+ * with c->err set. */
 static int sw_exec(smartwire_conn *c, const char *sql)
 {
-    if (c->busy) return -2;
     c->busy = 1;
     int rc = sw_run(c, sql);
     if (c->notice_fn)
-        for (int i = 0; i < c->nnotices; i++)
+        for (int i = 0; i < c->nnotices && !c->close_pending; i++)
             c->notice_fn(c->notice_arg, c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
     c->busy = 0;
     return rc;
+}
+
+static void sw_free_conn(smartwire_conn *c);
+
+/* (#153 review) End of a public call. If a notice callback called
+ * smartwire_close(), free the connection now that the call is complete. The
+ * caller must not use c after this. */
+static void sw_end_call(smartwire_conn *c)
+{
+    if (c->close_pending) sw_free_conn(c);
 }
 
 /* The result a caller gets when the SQL ran but produced no statement result
@@ -1903,47 +1956,77 @@ static smartwire_result *sw_take(smartwire_conn *c, int i)
     return r;
 }
 
+/* (#153 review) The rule of smartwire_query() for a multi-statement string,
+ * chosen so that no old caller loses rows or a count in silence. It is what
+ * the library did before #153 whenever that worked (measured live):
+ *   - the result is the LAST statement result that has a row descriptor
+ *     (a SELECT, also with 0 rows); with none, the last result;
+ *   - smartwire_update_count() is the LAST non-negative count of any
+ *     statement ("INSERT ...; SELECT ..." gives the INSERT count). */
+static smartwire_result *sw_pick_for_query(smartwire_conn *c)
+{
+    long long count = -1;
+    int pick = c->nresults - 1;
+    for (int i = 0; i < c->nresults; i++)
+        if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
+    for (int i = c->nresults - 1; i >= 0; i--)
+        if (c->results[i]->ncols > 0) { pick = i; break; }
+    smartwire_result *r = sw_take(c, pick);
+    c->update_count = count;
+    return r;
+}
+
 smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
 {
-    int rc = sw_exec(c, sql);
-    if (rc == -2) return NULL;                          /* re-entrant: refused */
-    if (rc) {
+    if (!c) return NULL;
+    int brc = sw_begin_call(c, sql);
+    if (brc == -2) return NULL;                         /* re-entrant: refused */
+    if (brc) return NULL;
+    smartwire_result *r = NULL;
+    if (sw_exec(c, sql)) {
+        /* as before #153: the count of the statements before the error */
+        long long count = -1;
+        for (int i = 0; i < c->nresults; i++)
+            if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
         results_clear(c);
-        c->update_count = -1;
-        return NULL;
-    }
-    /* (#153) A multi-statement string: return the LAST statement's result,
-     * like libpq's PQexec. Before #153 "CREATE ...; SELECT ..." returned the
-     * SELECT rows, so this keeps those callers working. The earlier results
-     * are freed here; smartwire_query_multi() returns every one. */
-    if (c->nresults == 0) {
-        smartwire_result *r = result_new();
+        c->update_count = count;
+    } else if (c->nresults == 0) {
+        r = result_new();
         if (!r) nz_set_err(c, "out of memory");
-        return r;
+    } else {
+        r = sw_pick_for_query(c);
+        results_clear(c);
     }
-    smartwire_result *r = sw_take(c, c->nresults - 1);
-    results_clear(c);
+    sw_end_call(c);
     return r;
 }
 
 smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
 {
+    if (!c) return NULL;
+    int brc = sw_begin_call(c, sql);
+    if (brc) return NULL;                               /* re-entrant or NULL sql */
+    smartwire_result *r = NULL;
     int rc = sw_exec(c, sql);
-    if (rc == -2) return NULL;                          /* re-entrant: refused */
-    if (rc && c->nresults == 0) { c->update_count = -1; return NULL; }
-    if (rc) {
-        /* Statement k failed: hand out 1..k-1 first, then the error. */
-        snprintf(c->deferred_err, sizeof c->deferred_err, "%s", c->err);
-        c->has_deferred_err = 1;
-        c->err[0] = 0;
+    if (rc && c->nresults == 0) {
+        c->update_count = -1;
+    } else {
+        if (rc) {
+            /* Statement k failed: hand out 1..k-1 first, then the error. */
+            snprintf(c->deferred_err, sizeof c->deferred_err, "%s", c->err);
+            c->has_deferred_err = 1;
+            c->err[0] = 0;
+        }
+        if (c->nresults == 0) {
+            r = result_new();
+            if (!r) nz_set_err(c, "out of memory");
+        } else {
+            c->result_pos = 1;
+            r = sw_take(c, 0);
+        }
     }
-    if (c->nresults == 0) {
-        smartwire_result *r = result_new();
-        if (!r) nz_set_err(c, "out of memory");
-        return r;
-    }
-    c->result_pos = 1;
-    return sw_take(c, 0);
+    sw_end_call(c);
+    return r;
 }
 
 smartwire_result *smartwire_next_result(smartwire_conn *c)
@@ -2056,7 +2139,13 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
                            int nparams, const char *const *params)
 {
     nz_buf out = {0};
-    if (c->busy) return NULL;                           /* (#153) re-entrant: refused */
+    if (!c) return NULL;
+    /* (#153 review) clear the state of the last call BEFORE any refusal */
+    if (sw_begin_call(c, sql)) return NULL;
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return NULL;
+    }
     if (sw_render_params(c, sql, nparams, params, &out) != 0) {
         free(out.p);
         return NULL;
@@ -3084,6 +3173,14 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
 void smartwire_close(smartwire_conn *c)
 {
     if (!c) return;
+    /* (#153 review) From a notice callback: the running call still uses c.
+     * Free it when that call returns (see sw_end_call). */
+    if (c->busy) { c->close_pending = 1; return; }
+    sw_free_conn(c);
+}
+
+static void sw_free_conn(smartwire_conn *c)
+{
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);

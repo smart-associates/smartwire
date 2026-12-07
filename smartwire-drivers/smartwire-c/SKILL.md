@@ -23,7 +23,7 @@ smartwire_value` — UTF-8, NULL = SQL NULL) → `smartwire_result_free` / `smar
 NULL return = error (connection stays usable after server errors — the
 library drains to ReadyForQuery).
 (#153) `smartwire_query_multi` + `smartwire_next_result` return one result per
-statement (`smartwire_query` returns the LAST); `smartwire_result_tag`,
+statement (`smartwire_query` returns the last row-returning result, and the last non-negative count); `smartwire_result_tag`,
 `smartwire_result_update_count`; `smartwire_notice_count` / `smartwire_notice` /
 `smartwire_set_notice_callback` for EXPLAIN, SHOW and other notices;
 `smartwire_transaction_status`. Empty SQL is refused; after an error inside

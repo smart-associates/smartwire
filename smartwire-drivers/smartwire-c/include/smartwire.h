@@ -200,7 +200,11 @@ char *smartwire_tls_peer_cert_pem(smartwire_conn *c);
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
 
-/* Close and free the connection. Safe on NULL. */
+/* Close and free the connection. Safe on NULL.
+ * (#153) Called from a notice callback, the close waits until the running
+ * query call returns: that call still returns its value, and then the
+ * connection is freed. Do not use the connection after that, also not
+ * smartwire_error(). */
 void smartwire_close(smartwire_conn *c);
 
 /*
@@ -227,12 +231,20 @@ void smartwire_close(smartwire_conn *c);
  *     place and returns NULL with "SQLSTATE 40000". NPS answers COMMIT with a
  *     success tag there, but commits nothing.
  *   - A statement that NPS answers with the tag "*ABORT STATE*".
- * A multi-statement string ("SELECT 1; SELECT 2") gives the result of the
- * LAST statement (as libpq PQexec does), and smartwire_update_count() is the
- * count of that statement. Before, it failed with "row descriptor 'T' after 1
- * row(s)" and the next calls got wrong answers. If any statement fails, the
- * call returns NULL with the first error. Use smartwire_query_multi() to read
- * the result of every statement.
+ * A multi-statement string gives ONE result, by this rule:
+ *   - the result of the LAST statement that returns rows (a SELECT, also
+ *     with 0 rows); if no statement returns rows, the result of the last
+ *     statement. "SELECT 7; COMMIT" gives the row 7.
+ *   - smartwire_update_count() is the LAST non-negative row count of any
+ *     statement. "INSERT ... (1 row); SELECT ..." gives 1.
+ * This is what the library did before 0.2.8 whenever the call worked
+ * (measured live). The change: two row-returning statements ("SELECT 1;
+ * SELECT 2") failed before with "row descriptor 'T' after 1 row(s)" and left
+ * the connection out of step; now the call gives the rows of the LAST
+ * SELECT, and the rows of the earlier SELECTs are not returned. Use
+ * smartwire_query_multi() to read the result of every statement.
+ * If any statement fails, the call returns NULL with the first error.
+ * sql = NULL is refused with an error; c = NULL returns NULL.
  */
 smartwire_result *smartwire_query(smartwire_conn *c, const char *sql);
 
@@ -298,6 +310,9 @@ int smartwire_transaction_status(const smartwire_conn *c);
  * the server text verbatim, for example "NOTICE:  Output style is ISO, ...\n".
  */
 int smartwire_notice_count(const smartwire_conn *c);
+/* (#153) The number of notices of the last call that are NOT in the list:
+ * dropped by the limits above or for lack of memory. 0 = the list is complete. */
+int smartwire_notices_dropped(const smartwire_conn *c);
 /* Notice i (0 = oldest kept), or NULL when i is out of range. Owned by the
  * connection, valid until the next query call or smartwire_close(). */
 const char *smartwire_notice(const smartwire_conn *c, int i);
