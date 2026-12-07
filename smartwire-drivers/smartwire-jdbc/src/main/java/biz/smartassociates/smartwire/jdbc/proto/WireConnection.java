@@ -226,9 +226,11 @@ public final class WireConnection {
             params.setEndpointIdentificationAlgorithm("HTTPS");
             ssl.setSSLParameters(params);
         }
+        offerOnlyForwardSecret(ssl);   // #134
         try {
             ssl.startHandshake();
         } catch (javax.net.ssl.SSLHandshakeException e) {
+            noCommonForwardSecretSuite(e);   // #134
             // The default message ("PKIX path building failed") sends people
             // hunting the wrong thing on a self-signed appliance.
             throw new IOException("TLS certificate verification failed for "
@@ -296,7 +298,9 @@ public final class WireConnection {
             javax.net.ssl.SSLSocket ssl=(javax.net.ssl.SSLSocket)
                 ctx.getSocketFactory().createSocket(sock,host,sock.getPort(),true);
             ssl.setUseClientMode(true);
-            ssl.startHandshake();
+            offerOnlyForwardSecret(ssl);   // #134
+            try { ssl.startHandshake(); }
+            catch (javax.net.ssl.SSLHandshakeException e) { noCommonForwardSecretSuite(e); throw e; }
             sock=ssl;
             in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
@@ -500,6 +504,40 @@ public final class WireConnection {
         if (cipher != null && (cipher.startsWith("TLS_ECDHE_") || cipher.startsWith("TLS_DHE_")
                 || cipher.startsWith("SSL_DHE_"))) return null;
         return "protocol " + protocol + ", cipher " + cipher;
+    }
+
+    /**
+     * #134 (review of PR #209): with requireForwardSecrecy, offer only
+     * forward-secret suites (TLS 1.3, ECDHE, DHE), so a server that prefers
+     * TLS_RSA but also supports ECDHE still connects. The check after the
+     * handshake stays.
+     */
+    private void offerOnlyForwardSecret(javax.net.ssl.SSLSocket ssl) throws IOException {
+        if (!requireForwardSecrecy) return;
+        java.util.List<String> keep = new java.util.ArrayList<>();
+        boolean any = false;
+        for (String c : ssl.getEnabledCipherSuites()) {
+            boolean fs = c.startsWith("TLS_ECDHE_") || c.startsWith("TLS_DHE_")
+                || c.startsWith("TLS_AES_") || c.startsWith("TLS_CHACHA20_");   // TLS 1.3 suites
+            if (fs) any = true;
+            if (fs || c.equals("TLS_EMPTY_RENEGOTIATION_INFO_SCSV")) keep.add(c);
+        }
+        if (!any) {
+            closeQuietly();
+            throw new IOException("requireForwardSecrecy: this JVM enables no forward-secret cipher suite;"
+                + " the connection was closed before authentication.");
+        }
+        ssl.setEnabledCipherSuites(keep.toArray(new String[0]));
+    }
+
+    /** #134: a server with no forward-secret suite answers the restricted offer
+     *  with the handshake_failure alert; say why, and close before authentication. */
+    private void noCommonForwardSecretSuite(javax.net.ssl.SSLHandshakeException e) throws IOException {
+        if (!requireForwardSecrecy || e.getMessage() == null || !e.getMessage().contains("handshake_failure")) return;
+        closeQuietly();
+        throw new IOException("TLS session has no forward secrecy: the server accepts none of the forward-secret"
+            + " cipher suites (TLS 1.3, ECDHE, DHE) that requireForwardSecrecy offers, so the connection was closed"
+            + " before authentication (" + e.getMessage() + ")", e);
     }
 
     /** #134: the refusal for a cleartext session when requireForwardSecrecy is set. */

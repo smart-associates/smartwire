@@ -56,9 +56,10 @@ public class ForwardSecrecy134Test {
         try (Fake f = new Fake('S', "TLSv1.2", RSA)) {
             warnings.clear();
             String m = connect(f, true, 2);
-            expect("RSA, option: refused with the protocol and cipher",
-                m.contains("TLS session has no forward secrecy (protocol TLSv1.2, cipher " + RSA + "); requireForwardSecrecy refuses it,"
-                    + " so the connection was closed before authentication."), m);
+            // Review #209: the client offers only forward-secret suites, so an RSA-only server fails the handshake.
+            expect("RSA only, option: refused, the server accepts no forward-secret suite",
+                m.contains("TLS session has no forward secrecy: the server accepts none of the forward-secret cipher suites")
+                    && m.contains("closed before authentication"), m);
             expect("RSA, option: no frame after the TLS handshake (no login byte)", f.afterTls.isEmpty(), f.afterTls.toString());
             expect("RSA, option: the server reads EOF", f.awaitEof(), "");
             expect("RSA, option: no WARNING (the error says it)", warnings.isEmpty(), warnings.toString());
@@ -84,14 +85,31 @@ public class ForwardSecrecy134Test {
             expect("TLS 1.3: no WARNING", warnings.isEmpty(), warnings.toString());
         }
 
+        // 5b. Review #209 L9: a server that prefers TLS_RSA but also supports ECDHE.
+        String[] both = {RSA, ECDHE};
+        try (Fake f = new Fake('S', "TLSv1.2", both)) {
+            warnings.clear();
+            connect(f, false, 2);
+            expect("prefers RSA, default: RSA is negotiated (with the WARNING)", RSA.equals(f.negotiated) && warnings.size() == 1,
+                f.negotiated + " " + warnings);
+        }
+        try (Fake f = new Fake('S', "TLSv1.2", both)) {
+            warnings.clear();
+            String m = connect(f, true, 2);
+            expect("prefers RSA, option: the client offers only forward-secret suites, so ECDHE is negotiated",
+                ECDHE.equals(f.negotiated), f.negotiated + " " + m);
+            expect("prefers RSA, option: connects (USER over TLS)", f.afterTls.contains(Wire.HSV2_USER), m);
+            expect("prefers RSA, option: no WARNING", warnings.isEmpty(), warnings.toString());
+        }
+
         // 6. Amendment 1: a server that declines TLS ('N').
-        try (Fake f = new Fake('N', null, null)) {
+        try (Fake f = new Fake('N', null, (String) null)) {
             String m = connect(f, true, 2);
             expect("declines TLS, option: refused", m.contains(WireConnection.FS_NEEDS_TLS), m);
             expect("declines TLS, option: no USER frame (no login byte)", !f.opcodes.contains(Wire.HSV2_USER), f.opcodes.toString());
             expect("declines TLS, option: the server reads EOF", f.awaitEof(), "");
         }
-        try (Fake f = new Fake('N', null, null)) {
+        try (Fake f = new Fake('N', null, (String) null)) {
             String m = connect(f, false, 0);
             expect("declines TLS, no option: unchanged, the handshake reaches USER in cleartext",
                 f.awaitOpcode(Wire.HSV2_USER) && !m.contains("needs a TLS"), m + " " + f.opcodes);
@@ -107,13 +125,13 @@ public class ForwardSecrecy134Test {
             connect(f, false, 0);
             expect("level 0, no option: the level stays 0", f.level == Wire.SEC_PREFER_UNSECURED, String.valueOf(f.level));
         }
-        try (Fake f = new Fake('N', null, null)) {
+        try (Fake f = new Fake('N', null, (String) null)) {
             String m = connect(f, true, 0);
             expect("level 0, option, server declines: refused", m.contains(WireConnection.FS_NEEDS_TLS), m);
             expect("level 0, option, server declines: the server reads EOF", f.awaitEof(), "");
         }
         // "only unsecured" (1): refused before any network I/O.
-        try (Fake f = new Fake('N', null, null)) {
+        try (Fake f = new Fake('N', null, (String) null)) {
             String m = connect(f, true, 1);
             expect("level 1, option: refused", m.contains("securityLevel=1 (only unsecured) never asks for TLS"), m);
             Thread.sleep(200);
@@ -176,7 +194,14 @@ public class ForwardSecrecy134Test {
         volatile boolean accepted, eof;
         volatile int level = -1;
 
+        volatile String negotiated;
+
         Fake(char answer, String protocol, String cipher) throws IOException {
+            this(answer, protocol, cipher == null ? null : new String[]{cipher});
+        }
+
+        /** Several suites, in the server's order of preference. */
+        Fake(char answer, String protocol, String[] ciphers) throws IOException {
             Thread t = new Thread(() -> {
                 try (Socket s = srv.accept()) {
                     accepted = true;
@@ -200,8 +225,12 @@ public class ForwardSecrecy134Test {
                                 .createSocket(s, null, s.getPort(), false);
                             ssl.setUseClientMode(false);
                             ssl.setEnabledProtocols(new String[]{protocol});
-                            ssl.setEnabledCipherSuites(new String[]{cipher});
+                            ssl.setEnabledCipherSuites(ciphers);
+                            javax.net.ssl.SSLParameters sp = ssl.getSSLParameters();
+                            sp.setUseCipherSuitesOrder(true);   // the server's preference wins
+                            ssl.setSSLParameters(sp);
                             ssl.startHandshake();
+                            negotiated = ssl.getSession().getCipherSuite();
                             in = new DataInputStream(ssl.getInputStream());
                             out = ssl.getOutputStream();
                             tls = true;

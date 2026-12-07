@@ -66,7 +66,8 @@ public class ForwardSecrecyE2E {
                 } catch (SQLException e) {
                     System.out.println("  [" + h + "] option, level " + level + ": " + e.getMessage());
                     check(h, "option, level " + level + ": " + (secret ? "connects" : "refused with protocol and cipher"),
-                        !secret && e.getMessage().contains("TLS session has no forward secrecy (protocol " + protocol + ", cipher " + cipher + ")"),
+                        !secret && e.getMessage().contains("TLS session has no forward secrecy")
+                            && e.getMessage().contains("closed before authentication"),
                         e.getMessage());
                 }
             }
