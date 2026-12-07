@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -556,6 +557,13 @@ type conn struct {
 	respAbort bool
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
+	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
+	// respOpen for the watchCancel goroutine (it must not read respOpen),
+	// so that a cancel request goes out only while a statement runs.
+	haveCancelKey   bool
+	stmtRunning     atomic.Bool
+	tlsCancelWarned atomic.Bool
+
 	// openRows: the rows that own the open response (GH #152 review).
 	openRows      *rows
 	notices       []string
@@ -1551,7 +1559,7 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
-	cn.respOpen = true
+	cn.setRespOpen(true)
 
 	for {
 		typ, body, _, err := cn.nextRespMsg()
@@ -3367,10 +3375,14 @@ func (cn *conn) Conn_processAuthResponse() (status bool, err error) {
 			if err != nil {
 				return fail(err)
 			}
-			areq := x.int32()
-			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", areq)
-			areq = x.int32()
-			elog.Debugf(chopPath(funName()), "Backend response KEY  %d \n", areq)
+			// #182: keep the BackendKeyData (int32 pid, int32 key) for the
+			// cancel request. Before, it was read and dropped, so a cancel
+			// went out with zero keys and never stopped a query. The key
+			// is not logged: with the pid it can cancel this session.
+			cn.processID = x.int32()
+			cn.secretKey = x.int32()
+			cn.haveCancelKey = true
+			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", cn.processID)
 
 		case 'Z':
 			elog.Debugln(chopPath(funName()), "Authentication Successful")
