@@ -29,6 +29,11 @@ try (PreparedStatement ps = c.prepareStatement(
 
 URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
 
+Every `?` parameter must be set before `execute`, `executeQuery`,
+`executeUpdate` or `addBatch`. An unset parameter throws SQLSTATE 07001 and
+the driver sends nothing; use `setNull` for NULL. `clearParameters()` unsets
+all parameters.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
