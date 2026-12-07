@@ -366,6 +366,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/tls12_rsa_server_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/tls_floor_179_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
