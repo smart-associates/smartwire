@@ -655,6 +655,13 @@ defmodule SmartWire do
         %{conn | transport: :ssl, sock: ssl}
 
       {:error, why} ->
+        if tls_not_tls?(why) do
+          raise Error,
+            message:
+              "TLS handshake failed: the server answered with non-TLS bytes after accepting " <>
+                "TLS; check the host and port (#{inspect(why)})."
+        end
+
         if tls_version_failure?(why) do
           raise Error,
             message:
@@ -666,11 +673,19 @@ defmodule SmartWire do
     end
   end
 
-  # A protocol_version alert, sent by either side, means the server has no
-  # TLS 1.2 or later (#179).
+  # Only a protocol_version alert, sent by either side, means the server has
+  # no TLS 1.2 or later (#179). No text match: an unrelated error must never
+  # get the enable_tls_v12 advice.
   defp tls_version_failure?({:tls_alert, {:protocol_version, _}}), do: true
   defp tls_version_failure?({:tls_alert, :protocol_version}), do: true
-  defp tls_version_failure?(why), do: inspect(why) =~ ~r/protocol.version/i
+  defp tls_version_failure?(_why), do: false
+
+  # Non-TLS bytes after 'S' (a plaintext 'E' frame, a proxy, the wrong port):
+  # OTP reports an unexpected_message alert with unsupported_record_type.
+  defp tls_not_tls?({:tls_alert, {:unexpected_message, msg}}),
+    do: to_string(msg) =~ "unsupported_record_type"
+
+  defp tls_not_tls?(_why), do: false
 
   defp tls_failed(why, "none", _host) do
     raise Error, message: "TLS handshake failed: #{inspect(why)}"

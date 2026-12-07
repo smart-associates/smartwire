@@ -101,3 +101,31 @@ sha256 =
 {_res, srv} = run_session.(:"tlsv1.2", sha256)
 check.(srv == {:ok, :"tlsv1.2"}, "TLS 1.2 AES256-SHA256 (NPS 7.2): must connect, server got #{inspect(srv)}")
 IO.puts("ok #179 TLS 1.2 with the static-RSA suite AES256-SHA256 still connects")
+
+# Non-TLS bytes after 'S' (a plaintext 'E' frame, a proxy, the wrong port) are
+# not a TLS version problem: the error must not name enable_tls_v12.
+{:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+{:ok, port} = :inet.port(lsock)
+spawn(fn ->
+  {:ok, s} = :gen_tcp.accept(lsock, 10_000)
+  1 = recv_frame.(s); :ok = :gen_tcp.send(s, "N")
+  2 = recv_frame.(s); :ok = :gen_tcp.send(s, "N")
+  11 = recv_frame.(s); :ok = :gen_tcp.send(s, "S")
+  12 = recv_frame.(s)
+  :ok = :gen_tcp.send(s, String.duplicate("EFATAL:  not a TLS server\0", 4))
+  Process.sleep(1000)
+  :gen_tcp.close(s)
+end)
+res =
+  try do
+    SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u",
+                      password: "p", security_level: 2)
+  rescue
+    e -> {:raised, Exception.message(e)}
+  end
+:gen_tcp.close(lsock)
+check.(match?({tag, m} when tag in [:error, :raised] and is_binary(m), res) and
+         not String.contains?(elem(res, 1), "enable_tls_v12") and
+         String.contains?(elem(res, 1), "non-TLS bytes after accepting TLS; check the host and port"),
+       "non-TLS answer: the error must not name enable_tls_v12, got #{inspect(res)}")
+IO.puts("ok #179 non-TLS bytes after S: no enable_tls_v12 text (#{inspect(res)})")
