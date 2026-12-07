@@ -664,6 +664,9 @@ public final class WireConnection {
         public int cols(){ return colNames.length; }
     }
 
+    /** #161: Statement.setMaxRows for the running query; rows past it are read and dropped. 0 = no limit. */
+    public int maxRows = 0;
+
     /** Affected-row count parsed from the last command tag ('C' message),
      *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
     public int lastUpdateCount = -1;
@@ -994,6 +997,7 @@ public final class WireConnection {
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
                 if(res==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
+                if(maxRows>0 && res.rows.size()>=maxRows) break;   // #161: read past, never store
                 int n=res.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
                 // before any allocation; otherwise close and fail.
@@ -1053,6 +1057,7 @@ public final class WireConnection {
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
                 if(res==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
+                if(maxRows>0 && res.rows.size()>=maxRows) break;   // #161: read past, never store
                 res.rows.add(decodeDbosTuple(res.cols()));
                 break;
             }
