@@ -2132,6 +2132,8 @@ class Connection():
                 "and can cancel its statements (no data is exposed)")
         target = self._cancel_target
         s = None
+        # #188: one 5 s deadline for connect, send and the wait for EOF.
+        deadline = _monotonic() + self.CANCEL_CONNECT_TIMEOUT
         try:
             if len(target) == 1:
                 addr = target[0]
@@ -2143,6 +2145,23 @@ class Connection():
                 s = socket.create_connection(
                     addr, timeout=self.CANCEL_CONNECT_TIMEOUT)
             s.sendall(packet)
+            # #188 (as libpq): the server closes the cancel socket after it
+            # has applied the cancel. Wait for that EOF, so that a late
+            # cancel cannot hit the next statement of this connection.
+            try:
+                while True:
+                    left = deadline - _monotonic()
+                    if left <= 0:
+                        raise socket.timeout("timed out")
+                    s.settimeout(left)
+                    if not s.recv(64):
+                        break
+            except socket.timeout:
+                self.log.warning("cancel request for backend pid %s: the "
+                                 "server did not close the cancel socket "
+                                 "in %s s", pid, self.CANCEL_CONNECT_TIMEOUT)
+            except OSError:
+                pass  # a reset: the server closed the socket
         except socket.error as exc:
             self.log.warning("cancel request to %s failed: %s", addr, exc)
             raise InterfaceError("cancel request failed", exc)
@@ -2612,7 +2631,7 @@ class Connection():
             response = self._execute_wire(cursor, query, vals)
         except BaseException as exc:
             if self._sent and not self._at_z:
-                self._recover_stream(exc)
+                self._recover_stream(exc, query)
             elif (self._sock is not None
                   and isinstance(exc, (ConnectionClosedError, OSError))):
                 # EOF or a socket error outside an answer (for example the
@@ -2644,19 +2663,27 @@ class Connection():
                 "rollback()")
         return response
 
-    def _recover_stream(self, exc):
-        """Rule F and F2: an exception came between the send and the 'Z'.
-        When the stream is at a message boundary (a complete message was
-        read, e.g. a decode error, or an interrupt between messages), drain
-        to 'Z' for at most DRAIN_SECONDS. Otherwise, or when the drain
-        fails, close the connection."""
+    def _recover_stream(self, exc, query=None):
+        """Rule F and F2 (#188): an exception came between the send and the
+        'Z'. When the stream is at a message boundary (an interrupt or a
+        socket timeout between messages, or a decode error of a complete
+        message): (1) send the CancelRequest and wait until the server
+        closes the cancel socket, (2) drain to 'Z' for at most
+        DRAIN_SECONDS, (3) close only if that fails. NPS 7.2 restarts the
+        whole system when a client closes its socket while a query runs.
+        A position that is not known (a partial message, an I/O error)
+        still closes at once."""
         if self._sock is None:
             return
         drained = False
         why = "the stream position is unknown"
-        if self._pos_known and not isinstance(
-                exc, (OSError, ConnectionClosedError)):
+        timed_out = isinstance(exc, socket.timeout)
+        if self._pos_known and (timed_out or not isinstance(
+                exc, (OSError, ConnectionClosedError))):
             try:
+                if timed_out:
+                    self._reopen_reader()
+                self._cancel_for_drain(exc)
                 drained = self._drain_to_z()
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
@@ -2665,12 +2692,85 @@ class Connection():
             self.log.warning("statement interrupted by %r; the answer was "
                              "read to its end, the connection stays usable",
                              exc)
+            self._rollback_interrupted_tx_control(query)
             return
         self.log.warning("statement interrupted by %r and %s: the "
                          "connection is closed", exc, why)
         self._close_quietly()
         self.in_transaction = False
         self._tx_failed = False
+
+    def _reopen_reader(self):
+        """After a socket timeout the socket file refuses every later read
+        ("cannot read from timed out object"). The timeout came at a
+        message boundary, so its buffer is empty: a new file on the same
+        socket continues the stream."""
+        if not isinstance(self._usock, socket.socket):
+            return  # a test double: its reader still works
+        f = _ExactFile(self._usock.makefile(mode="rwb"))
+        self._sock = f
+        self._read, self._write, self._flush = f.read, f.write, f.flush
+
+    def _cancel_for_drain(self, exc):
+        """#188 step 1: cancel the running query before the drain. The send
+        waits until the server closes the cancel socket (5 s at most), so a
+        late cancel cannot hit the next statement."""
+        if self._backend_key_data is None:
+            self.log.warning("statement interrupted by %r: the server sent "
+                             "no cancel key, so the driver drains without a "
+                             "cancel", exc)
+            return
+        lock = getattr(self, "_cancel_lock", None)
+        if lock is not None:
+            with lock:
+                ticket = self._cancel_ticket()
+        else:
+            ticket = self._cancel_ticket()
+        try:
+            self._send_cancel(ticket)
+        except Exception as cancel_exc:
+            self.log.warning("statement interrupted by %r: the cancel was "
+                             "not sent (%s); the driver drains", exc,
+                             cancel_exc)
+
+    def _rollback_interrupted_tx_control(self, query):
+        """#188: the interrupt hit the driver's own BEGIN or COMMIT. When a
+        transaction is still open after the drain, roll it back (bounded by
+        DRAIN_SECONDS), so the transaction state is never left half done.
+        If that fails, close the connection."""
+        if not (isinstance(query, str)
+                and query.strip().lower() in ("begin", "commit")):
+            return
+        self._track_tx()
+        if not self.in_transaction:
+            return
+        sock = self._usock
+        try:
+            old_timeout = sock.gettimeout()
+        except Exception:
+            old_timeout = None
+        try:
+            try:
+                sock.settimeout(DRAIN_SECONDS)
+            except Exception:
+                pass
+            self._send_rollback()
+            self.log.warning("the interrupt hit %s: the open transaction "
+                             "is rolled back", query.strip().upper())
+        except BaseException as rb_exc:
+            self.log.warning("ROLLBACK after an interrupted %s failed (%r): "
+                             "the connection is closed",
+                             query.strip().upper(), rb_exc)
+            if self._sock is not None:
+                self._close_quietly()
+            self.in_transaction = False
+            self._tx_failed = False
+        finally:
+            try:
+                if self._sock is not None:
+                    sock.settimeout(old_timeout)
+            except Exception:
+                pass
 
     def _drain_to_z(self):
         """Read and discard messages to 'Z'. Command tags are still
