@@ -333,6 +333,7 @@ defmodule SmartWire do
   defp after_cancel(conn, sql, server_msg) do
     rolled =
       if rollback_needed?(sql, Process.get({__MODULE__, :tx_tag})) do
+        Process.delete({__MODULE__, :resend_at})
         Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + @cancel_ms)
 
         try do
@@ -892,7 +893,9 @@ defmodule SmartWire do
     r = read_byte(conn)
     read_n(conn, 4)
     cond do
-      r == ?I -> drain_to_ready(conn)
+      # 'I' (EmptyQueryResponse) has an int32 length (1) and a NUL body,
+      # like every standard message (brief rule A)
+      r == ?I -> read_body(conn); drain_to_ready(conn)
       true ->
         body = read_body(conn)
         if r == ?C, do: note_tx_tag(body |> :binary.split(<<0>>) |> hd())
@@ -1471,6 +1474,17 @@ defmodule SmartWire do
 
   defp read_n(_conn, 0), do: <<>>
   defp read_n(conn, n) do
+    # #188: during a drain, check the absolute deadline (and the resend
+    # time) before every read, not only when a read times out.
+    case Process.get({__MODULE__, :deadline}) do
+      nil -> read_n_now(conn, n)
+      d ->
+        due = min(d, Process.get({__MODULE__, :resend_at}) || d)
+        if System.monotonic_time(:millisecond) >= due, do: on_timeout(conn, n), else: read_n_now(conn, n)
+    end
+  end
+
+  defp read_n_now(conn, n) do
     case transport_recv(conn, n) do
       {:ok, data} when byte_size(data) == n -> data
       {:ok, data} -> data <> read_n(conn, n - byte_size(data))

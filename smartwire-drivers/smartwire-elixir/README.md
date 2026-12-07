@@ -42,9 +42,14 @@ a running statement from another process. If the statement has not ended
 5 s after the cancel request, the driver sends it once more, because a first
 cancel can be lost. The cancel request goes to the connected peer address,
 not to a new DNS lookup. `SmartWire.close(conn)` from another process while
-a statement runs cancels and drains that statement first. A process that is
-killed while its statement runs still closes the socket (the socket belongs
-to it).
+a statement runs cancels and drains that statement first.
+
+Limit: the socket belongs to the process that called `connect/1`. If that
+process, or a process that runs a statement, is killed while the statement
+runs (`Task.shutdown`, a supervisor kill, a linked crash), the socket closes
+under the running query, and an NPS 7.2 system restarts. Do not kill a
+process that runs a statement. Call `SmartWire.cancel(conn)` or
+`SmartWire.close(conn)` from another process, and let the statement end.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

@@ -72,6 +72,7 @@ defmodule FakeNps do
       {"SLOW", p} when p != nil -> put_main(st, cancelled())
       {"BEGIN", p} when p != nil -> put_main(st, tag("BEGIN"))
       {"TRICKLE", _} -> spawn(fn -> trickle(st) end)
+      {"CHATTY", _} -> spawn(fn -> chatty(st) end)
       # DEAF: the first cancel is lost (ignored), the second is obeyed
       {"DEAF", p} when p != nil ->
         if Agent.get(st, & &1.cancels) >= 2,
@@ -96,6 +97,15 @@ defmodule FakeNps do
   defp trickle_body(st) do
     case put_main(st, "x") do
       :ok -> Process.sleep(200); trickle_body(st)
+      _ -> :ok
+    end
+  end
+
+  # Whole notice messages every 2 ms, for ever: each read gets data at once,
+  # so only an absolute drain deadline can end this.
+  defp chatty(st) do
+    case put_main(st, msg("N", "NOTICE:  still here\n" <> <<0>>)) do
+      :ok -> Process.sleep(2); chatty(st)
       _ -> :ok
     end
   end
@@ -138,12 +148,14 @@ defmodule FakeNps do
 
     cond do
       String.starts_with?(sql, "set ") -> :gen_tcp.send(s, tag("SET VARIABLE"))
-      sql in ["SLOW", "BEGIN", "TRICKLE", "LATE", "DEAF"] -> Agent.update(st, &%{&1 | pending: sql})
+      sql in ["SLOW", "BEGIN", "TRICKLE", "LATE", "DEAF", "CHATTY"] -> Agent.update(st, &%{&1 | pending: sql})
       sql == "QUICK" -> spawn(fn -> Process.sleep(300); :gen_tcp.send(s, tag("SELECT 0")) end)
       state.cancels > 0 and not state.applied and scenario in ["LATE", "QUICK"] ->
         add(st, "hit #{sql}")
         :gen_tcp.send(s, cancelled())
       sql == "SELECT 42" -> :gen_tcp.send(s, answer42())
+      # a server error, then 'I' (int32 length 1 and a NUL body), then 'Z'
+      sql == "IERR" -> :gen_tcp.send(s, msg("E", "ERROR:  x\n" <> <<0>>) <> msg("I", <<0>>) <> msg("Z"))
       true -> :gen_tcp.send(s, tag(sql))
     end
   end
@@ -157,7 +169,7 @@ conn = fn port, extra ->
 end
 q42 = fn c -> match?({:ok, %{rows: [["42"]]}}, SmartWire.query(c, "SELECT 42")) end
 key_line = "cancel #{FakeNps.pid()} #{FakeNps.key()}"
-spawn(fn -> Process.sleep(150_000); IO.puts("FAILED: watchdog"); System.halt(1) end)
+spawn(fn -> Process.sleep(60_000 * 3); IO.puts("FAILED: watchdog"); System.halt(1) end)
 
 # 1. The read timeout fires mid-query: cancel with the login key, drain, and the
 # connection stays usable.
@@ -263,3 +275,26 @@ ci = Enum.find_index(rep, &String.starts_with?(&1, "cancel"))
 ei = Enum.find_index(rep, &(&1 == "eof"))
 check.(ci != nil and ei != nil and ci < ei, "close: the cancel must come before the close: #{inspect(rep)}")
 IO.puts("ok #188 close/1 from another process: cancelled and drained before the close")
+
+# 9. Brief rule A: the drain after a server error frames 'I' with its int32
+# length (1) and its NUL body.
+{port, _st} = FakeNps.start("SLOW")
+c = conn.(port, [])
+check.(match?({:error, "ERROR:  x" <> _}, SmartWire.query(c, "IERR")), "ierr: the server error expected")
+check.(q42.(c), "ierr: the next query must return 42 (the drain must frame 'I')")
+SmartWire.close(c)
+IO.puts("ok #188 drain frames 'I' with its length and body")
+
+# 10. A server that sends whole notices every 2 ms after the cancel: every
+# read gets data, so the drain must check its absolute deadline on each read.
+Application.put_env(:smart_wire, :cancel_drain_ms, 2_000)
+{port, st} = FakeNps.start("CHATTY")
+c = conn.(port, timeout: 500)
+t0 = System.monotonic_time(:millisecond)
+res = SmartWire.query(c, "CHATTY")
+el = System.monotonic_time(:millisecond) - t0
+check.(match?({:error, _}, res), "chatty: error expected, got #{inspect(res)}")
+check.(el < 3_500, "chatty: the drain must end at its absolute deadline, took #{el} ms")
+Process.sleep(300)
+check.(Enum.member?(FakeNps.report(st), "eof"), "chatty: the server must see the close")
+IO.puts("ok #188 chatty server: drain stopped at the absolute deadline after #{el} ms")
