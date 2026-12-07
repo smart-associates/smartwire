@@ -112,7 +112,13 @@ public class StatementE2E {
             boolean more = s.getMoreResults();
             List<Integer> m2 = all(s.getResultSet());
             check(h, "#150 maxRows 1 limits the rows of the whole query", m1.equals(List.of(1)) && more && m2.isEmpty(), m1 + " " + m2);
+            SQLWarning mw = s.getWarnings();
+            check(h, "#150 the empty second set has a maxRows warning", mw != null && mw.getMessage().contains("maxRows 1") && mw.getMessage().contains("result set 2"),
+                mw == null ? "null" : mw.getMessage());
             s.setMaxRows(0);
+            sqlState(h, "#150 executeUpdate of a SELECT", "07000", () -> s.executeUpdate("SELECT 1"));
+            sqlState(h, "#150 executeQuery of an INSERT", "02000", () -> s.executeQuery("INSERT INTO SWJ_150 VALUES (9)"));
+            s.execute("DELETE FROM SWJ_150 WHERE a = 9");
 
             // An error in statement 2: raised, and statement 1 is committed (auto-commit).
             try { s.execute("INSERT INTO SWJ_150 VALUES (3); SELECT * FROM SWJ_NOSUCH"); fail(h, "#150 error in statement 2: no exception"); }
@@ -207,6 +213,17 @@ public class StatementE2E {
             s.addBatch("DROP TABLE SWJ_138D");
             int[] n = s.executeBatch();
             check(h, "#138 mixed Statement batch counts [0, 1, 1, 1, 2, 0]", Arrays.equals(n, new int[]{0, 1, 1, 1, 2, 0}), Arrays.toString(n));
+            s.addBatch("SHOW DATESTYLE");
+            s.addBatch("SHOW INLIST_THRESHOLD");
+            s.executeBatch();
+            SQLWarning bw = s.getWarnings();
+            check(h, "#138 the notices of every batch statement are warnings", bw != null && bw.getMessage().contains("Output style")
+                && bw.getNextWarning() != null && bw.getNextWarning().getMessage().contains("INLIST_THRESHOLD"), bw == null ? "null" : bw.getMessage());
+            try (CallableStatement cs = c.prepareCall("{call no_such_proc_138()}")) {
+                try { cs.addBatch(); fail(h, "#138 CallableStatement.addBatch: no exception"); }
+                catch (SQLFeatureNotSupportedException e) { check(h, "#138 CallableStatement.addBatch is refused before anything runs", true, ""); }
+            }
+            check(h, "#138 Spring sees batch support", c.getMetaData().supportsBatchUpdates() && c.getMetaData().supportsMultipleResultSets(), "");
             s.addBatch("SELECT 1");
             try { s.executeBatch(); fail(h, "#138 SELECT in a batch: no exception"); }
             catch (BatchUpdateException e) { check(h, "#138 SELECT in a batch throws BatchUpdateException", e.getMessage().contains("result set"), e.getMessage()); }
