@@ -17,5 +17,5 @@ defmodule SmartWire.MixProject do
     ]
   end
 
-  def application, do: [extra_applications: [:crypto, :ssl]]
+  def application, do: [extra_applications: [:logger, :crypto, :ssl]]
 end

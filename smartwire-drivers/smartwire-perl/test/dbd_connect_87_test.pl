@@ -41,6 +41,17 @@ $dbh = DBI->connect('dbi:SmartWire:host=h;database=D;ssl_verfy=full', 'u', 'p',
     { RaiseError => 0, PrintError => 0 });
 $f++, warn "FAILED unknown DSN key accepted\n" if $dbh || $calls;
 $f++, warn "FAILED error text: $DBI::errstr\n" unless ($DBI::errstr // '') =~ /unknown DSN key 'ssl_verfy'/;
+# #134: require_forward_secrecy comes from the DSN or the sw_ attribute
+%got = ();
+$dbh = DBI->connect('dbi:SmartWire:host=h;database=D;require_forward_secrecy=1', 'u', 'p',
+    { RaiseError => 0, PrintError => 0 });
+$f++, warn "FAILED DSN require_forward_secrecy\n"
+    unless $dbh && ($got{require_forward_secrecy} // '') eq '1';
+%got = ();
+$dbh = DBI->connect('dbi:SmartWire:host=h;database=D', 'u', 'p',
+    { RaiseError => 0, PrintError => 0, sw_require_forward_secrecy => 1 });
+$f++, warn "FAILED attr require_forward_secrecy\n"
+    unless $dbh && ($got{require_forward_secrecy} // '') eq '1';
 # prepare counts placeholders with the #80 lexer
 $dbh = DBI->connect('dbi:SmartWire:host=h;database=D', 'u', 'p', { PrintError => 0 });
 my $sth = $dbh->prepare(qq{SELECT "o'brien" FROM t -- it's ?\nWHERE a = '?' AND b = ?});

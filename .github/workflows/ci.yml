@@ -325,6 +325,7 @@ jobs:
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
+      - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -333,7 +334,8 @@ jobs:
       - run: perl smartwire-perl/test/exttab_parent_swap_98_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
+      - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
@@ -351,6 +353,10 @@ jobs:
       - run: julia --project=. test/local_data_dir_51_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/forward_secrecy_134_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
@@ -371,6 +377,8 @@ jobs:
       - run: elixir test/tls13_offer_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/tls12_rsa_server_134_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
