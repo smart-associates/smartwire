@@ -169,6 +169,72 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
     let v = one(&mut c, &format!("SELECT COUNT(*) FROM {T}"));
     ck.check("D single statement on a real table", matches!(&v, Ok(x) if x == "5"), || format!("{v:?}"));
 
+    // ---- review items (#158) ----
+    // 1: a client-side refusal must not fail the server transaction
+    c.begin()?;
+    c.execute(&format!("INSERT INTO {T} VALUES (6)"))?;
+    let r = c.query("   ");
+    ck.check("R1 blank SQL in a tx is refused", r.is_err() && !c.transaction_failed(), || format!("{r:?}"));
+    let r = c.commit();
+    let n = count(&mut other);
+    ck.check("R1 the tx still commits", r.is_ok() && matches!(&n, Ok(v) if v == "6"), || format!("{r:?} {n:?}"));
+
+    // 2: query() refusing two sets says the statements ran, results kept
+    let r = c.query(&format!("INSERT INTO {T} VALUES (7); SELECT 1; SELECT 2"));
+    let part = c.take_partial_results();
+    let n = count(&mut other);
+    ck.check("R2 query() of two sets: error says executed, results kept, INSERT committed",
+             r.as_ref().is_err_and(|e| e.0.contains("executed")) && part.len() == 3
+                 && part[0].update_count == 1 && matches!(&n, Ok(v) if v == "7"),
+             || format!("{r:?} {} {n:?}", part.len()));
+
+    // 5: measured: outside a tx each statement commits on its own, and the
+    // server stops at the error
+    let r = c.query_all(&format!("INSERT INTO {T} VALUES (8); SELECT 1/0; INSERT INTO {T} VALUES (9)"));
+    let part = c.take_partial_results();
+    let n = count(&mut other);
+    ck.check("R5 outside a tx: the INSERT before the error stays, the one after never runs",
+             r.is_err() && part.len() == 1 && matches!(&n, Ok(v) if v == "8"), || format!("{r:?} {part:?} {n:?}"));
+    // inside a tx the same SQL loses everything at the rollback
+    c.begin()?;
+    let r = c.query_all(&format!("INSERT INTO {T} VALUES (10); SELECT 1/0"));
+    let failed = c.transaction_failed();
+    c.rollback()?;
+    let n = count(&mut other);
+    ck.check("R5 inside a tx: the error fails the tx and the rollback drops the INSERT",
+             r.is_err() && failed && matches!(&n, Ok(v) if v == "8"), || format!("{r:?} {failed} {n:?}"));
+
+    // 8: CALL of a RETURNS REFTABLE procedure gives one result set
+    c.execute(&format!("CREATE OR REPLACE PROCEDURE SWR_158_P() RETURNS REFTABLE({T}) LANGUAGE NZPLSQL AS \
+        BEGIN_PROC BEGIN EXECUTE IMMEDIATE 'INSERT INTO ' || REFTABLENAME || ' VALUES (7)'; \
+        EXECUTE IMMEDIATE 'INSERT INTO ' || REFTABLENAME || ' VALUES (8)'; RETURN REFTABLE; END; END_PROC;"))?;
+    let r = c.query("CALL SWR_158_P()");
+    ck.check("R8 CALL of a REFTABLE procedure through query()",
+             matches!(&r, Ok(Some(rows)) if rows.rows.len() == 2), || format!("{r:?}"));
+    c.execute("DROP PROCEDURE SWR_158_P()")?;
+
+    // gap: a refused external-table path inside a tx keeps the tx healthy
+    let dir = std::env::temp_dir().join(format!("swr_158_dir_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| Error(e.to_string()))?;
+    let mut o2 = opts.clone();
+    o2.local_data_dir = Some(dir.to_string_lossy().into_owned());
+    let mut d = Connection::connect(&o2)?;
+    let before = count(&mut other)?;
+    d.begin()?;
+    d.execute(&format!("INSERT INTO {T} VALUES (11)"))?;
+    let r = d.execute(&format!("CREATE EXTERNAL TABLE '/tmp/swr_158_outside.dat' \
+        USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT i FROM {T}"));
+    let healthy = !d.transaction_failed();
+    let rc = d.commit();
+    let n = count(&mut other)?;
+    ck.check("gap: refused unload in a tx, the tx stays healthy and commits",
+             r.as_ref().is_err_and(|e| e.0.contains("refused")) && healthy && rc.is_ok()
+                 && n.parse::<i64>().ok() == before.parse::<i64>().ok().map(|b| b + 1),
+             || format!("{r:?} healthy={healthy} {rc:?} {before}->{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file("/tmp/swr_158_outside.dat");
+    c.execute(&format!("DELETE FROM {T} WHERE i > 5"))?;
+
     // ---- regression: external-table unload and reload still work ----
     let f = std::env::temp_dir().join(format!("swr_158_{}.dat", std::process::id()));
     let f = f.to_string_lossy();

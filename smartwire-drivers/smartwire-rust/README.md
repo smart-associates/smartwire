@@ -63,9 +63,22 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   sends nothing. A COMMIT (the API or SQL text) of a failed transaction sends
   ROLLBACK and fails with `40000`. Read the code with `Error::sqlstate()`.
 - `query()` returns one result set. For SQL that gives more than one, it
-  fails and names `query_all()`. After an error in statement k,
-  `take_partial_results()` gives the results of the statements before it.
-- Empty or blank SQL fails on the client and sends nothing.
+  fails and names `query_all()`. The driver can count the result sets only
+  after the server ran the SQL, so the statements DID run. Read their
+  results with `take_partial_results()`.
+- After an error in statement k, `take_partial_results()` gives the results
+  of the statements before it.
+- Measured on NPS 7.2 and 11.2: the server stops at the first failed
+  statement and runs none after it. Outside a transaction, each statement
+  commits on its own: `INSERT ...; SELECT 1/0` keeps the row. Inside a
+  transaction, the error fails it, and the rollback drops the changes.
+- `notices()` holds the notices of the last call, for all its statements, at
+  most 100 notices and 1 MiB. The oldest drop first.
+- Empty or blank SQL fails on the client and sends nothing. It does not fail
+  an open transaction.
+- An error before the end of the server answer (an I/O error, an unknown
+  message, a server cancel) closes the connection. The server then rolls
+  back an open transaction.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
