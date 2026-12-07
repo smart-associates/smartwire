@@ -310,6 +310,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/SessionSettingsTest
         working-directory: smartwire-drivers/smartwire-dotnet
+      - run: dotnet run --project tests/TlsPinTest
+        working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:
     name: ruby / perl / php offline suites
