@@ -73,7 +73,11 @@ class FakeNps:
                     break
             else:
                 if last.lower().startswith("select"):
+                    # A marker notice and an update tag: they show when
+                    # the describe leaks into the caller's cursor.
+                    self._frame(b"N", b"NOTICE:  describe-only\n\x00")
                     self._select(last, describe=True)
+                    self._tag("INSERT 0 7")
                 else:
                     self._frame(b"E", b"ERROR:  found \"ANALYZE\"\n\x00")
             self.out += b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -410,6 +414,24 @@ def test_param_single_select():
     assert _names(cur) == ["A"] and _rows(cur) == [[1]], "set 1"
     assert cur.nextset() is None
     print("ok   SELECT ? AS a with (1,): one set [1]")
+
+
+def test_describe_never_touches_the_user_cursor():
+    """Review of PR #171: the describe of a parameterised SELECT runs on
+    a private cursor. The user cursor shows its own statement only: its
+    description, rows, rowcount and notices, not those of the describe."""
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("SELECT ? AS a", (1,))
+    assert srv.describes, "the describe did not run"
+    assert list(cur.notices) == [], list(cur.notices)
+    assert _names(cur) == ["A"], _names(cur)
+    assert cur.rowcount == -1, cur.rowcount
+    assert _rows(cur) == [[1]]
+    assert cur.nextset() is None, "a set of the describe"
+    print("ok   describe on a private cursor: the user cursor shows only "
+          "its own statement")
 
 
 def test_param_multi_select():
