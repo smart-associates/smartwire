@@ -15,13 +15,13 @@ import java.util.concurrent.Executor;
  * <p>Transactions (#140). In auto-commit mode (the default) NPS runs every
  * statement in its own transaction. With {@code setAutoCommit(false)} the
  * driver sends BEGIN before the first statement and COMMIT or ROLLBACK on
- * {@link #commit()} / {@link #rollback()}. Measured on NPS 11.2: after an
+ * {@link #commit()} / {@link #rollback()}. Measured on NPS 7.2 and 11.2: after an
  * error inside a transaction the server answers later statements with the
  * tag {@code *ABORT STATE*} and does nothing, and COMMIT answers
  * {@code COMMIT} but rolls back. So the driver marks the transaction failed
  * at the first error: later statements throw SQLSTATE 25P02, and commit()
  * rolls back and throws SQLSTATE 40000. NPS runs every transaction as
- * SERIALIZABLE, whatever level is set.
+ * SERIALIZABLE, whatever level is set (measured on NPS 7.2 and 11.2).
  *
  * <p>Only statement creation, metadata basics, and lifecycle are implemented;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
@@ -65,7 +65,12 @@ final class SmartWireConnection implements Connection {
     /** #140: how the connection sends SQL and reads the command tags; a test replaces it. */
     interface Sender {
         WireConnection.Result send(String sql) throws IOException;
-        java.util.List<String> tags();
+        /** The last BEGIN/COMMIT/ROLLBACK tag of the last query, or null. */
+        String txTag();
+        /** Tags after txTag() in the last query. */
+        int tagsAfterTx();
+        /** The server ignored a statement of the last query (*ABORT STATE*). */
+        boolean abortState();
     }
     private final Sender sender;
 
@@ -87,7 +92,9 @@ final class SmartWireConnection implements Connection {
         final WireConnection w = this.wire;
         this.sender = new Sender() {
             @Override public WireConnection.Result send(String sql) throws IOException { return w.query(sql); }
-            @Override public java.util.List<String> tags() { return w.lastCommandTags; }
+            @Override public String txTag() { return w.lastTxTag; }
+            @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
+            @Override public boolean abortState() { return w.sawAbortState; }
         };
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
@@ -255,8 +262,11 @@ final class SmartWireConnection implements Connection {
         // Cheap liveness check: run SELECT 1 and confirm we get a row back.
         if (isClosed()) return false;
         // #140: never open a transaction for a liveness check. A failed
-        // transaction is still a live connection.
-        if (txFailed) return true;
+        // transaction is still a live connection: the server answers
+        // SELECT 1 there with *ABORT STATE*, which proves the socket.
+        if (txFailed) {
+            try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+        }
         try {
             WireConnection.Result r = metaQuery("SELECT 1");
             return r != null && !r.rows.isEmpty();
@@ -275,7 +285,9 @@ final class SmartWireConnection implements Connection {
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
         if (txFailed && !isRollback(sql)) throw aborted();
-        if (!autoCommit && !inTx) txQuery("BEGIN");
+        // BEGIN runs inside the caller's timed run; an IOException (also a
+        // cancel) stays an IOException, so a timeout still reads as one.
+        if (!autoCommit && !inTx) tracked("BEGIN");
         return tracked(sql);
     }
 
@@ -313,14 +325,18 @@ final class SmartWireConnection implements Connection {
 
     /** Follow the command tags of the last query; true when the server ignored a statement. */
     private boolean track() {
-        boolean ignored = false;
-        for (String t : sender.tags()) {
-            String head = t.split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT);
-            if (head.equals("BEGIN")) { inTx = true; txFailed = false; }
-            else if (head.equals("COMMIT") || head.equals("ROLLBACK")) { inTx = false; txFailed = false; }
-            else if (t.equals(ABORT_STATE)) ignored = true;
+        String tx = sender.txTag();
+        if ("BEGIN".equals(tx)) { inTx = true; txFailed = false; }
+        else if ("COMMIT".equals(tx) || "ROLLBACK".equals(tx)) {
+            inTx = false; txFailed = false;
+            // SQL text "INSERT a; COMMIT; INSERT b" in manual-commit mode:
+            // INSERT b ran after the COMMIT, outside any transaction, and the
+            // server committed it. A later rollback() cannot undo it.
+            if (!autoCommit && sender.tagsAfterTx() > 0)
+                LOG.warning("SQL text ended the transaction with " + tx + " and ran " + sender.tagsAfterTx()
+                    + " more statement(s) after it in auto-commit; rollback() cannot undo them");
         }
-        return ignored;
+        return sender.abortState();
     }
 
     private static SQLException aborted() {
@@ -328,9 +344,19 @@ final class SmartWireConnection implements Connection {
             + " call rollback() before the next statement", "25P02");
     }
 
-    /** First keyword ROLLBACK: allowed in a failed transaction (ends it). */
-    private static boolean isRollback(String sql) {
-        return sql != null && sql.trim().regionMatches(true, 0, "ROLLBACK", 0, 8);
+    /** First keyword ROLLBACK, after blanks and comments: allowed in a failed transaction (ends it). */
+    static boolean isRollback(String sql) {
+        if (sql == null) return false;
+        int i = 0, n = sql.length();
+        while (i < n) {
+            char ch = sql.charAt(i);
+            if (Character.isWhitespace(ch)) i++;
+            else if (sql.startsWith("--", i)) { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (sql.startsWith("/*", i)) { int e = sql.indexOf("*/", i + 2); if (e < 0) return false; i = e + 2; }
+            else break;
+        }
+        return sql.regionMatches(true, i, "ROLLBACK", 0, 8)
+            && (i + 8 == n || !Character.isLetterOrDigit(sql.charAt(i + 8)));
     }
 
     private void txQuery(String sql) throws SQLException {
@@ -355,7 +381,8 @@ final class SmartWireConnection implements Connection {
     @Override
     public void commit() throws SQLException {
         checkOpen();
-        if (autoCommit) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        // In auto-commit mode only a transaction that SQL text opened (BEGIN) can be committed.
+        if (autoCommit && !inTx) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;   // nothing ran since the last commit or rollback
         if (txFailed) {
             txQuery("ROLLBACK");
@@ -370,13 +397,13 @@ final class SmartWireConnection implements Connection {
             }
             throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
         }
-        if (inTx) throw new SQLException("COMMIT did not end the transaction (tags " + sender.tags() + ")", "40000");
+        if (inTx) throw new SQLException("COMMIT did not end the transaction (last transaction tag " + sender.txTag() + ")", "40000");
     }
 
     @Override
     public void rollback() throws SQLException {
         checkOpen();
-        if (autoCommit) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        if (autoCommit && !inTx) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;
         txQuery("ROLLBACK");
     }
@@ -451,7 +478,7 @@ final class SmartWireConnection implements Connection {
         return new SmartWirePreparedStatement(this, wire, sql);
     }
     // Result-set type/concurrency/holdability and generated-key hints are
-    // accepted and ignored (we are forward-only, read-only, auto-commit).
+    // accepted and ignored (result sets are forward-only and read-only).
     @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException { return prepareStatement(sql); }
     @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException { return prepareStatement(sql); }
     @Override public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException { return prepareStatement(sql); }

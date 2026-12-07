@@ -667,8 +667,15 @@ public final class WireConnection {
     /** Affected-row count parsed from the last command tag ('C' message),
      *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
     public int lastUpdateCount = -1;
-    /** #140: every command tag of the last query, in order ("BEGIN", "INSERT 0 1", "COMMIT" ...). */
+    /** The last command tags of the last query, for diagnostics (at most MAX_NOTICES). */
     public final java.util.List<String> lastCommandTags = new java.util.ArrayList<>();
+    /** #140: the last transaction tag of the last query (BEGIN, COMMIT or ROLLBACK), or null.
+     *  Kept apart from lastCommandTags, so a long script cannot push it out. */
+    public String lastTxTag;
+    /** #140: the number of tags after lastTxTag in the last query (statements that ran after it). */
+    public int tagsAfterTxTag;
+    /** #140: the server ignored a statement of the last query (tag *ABORT STATE*). */
+    public boolean sawAbortState;
 
     // True once the session is switched to UTF-8 (see connect() bootstrap).
     // Governs how text column bytes are turned into Java Strings.
@@ -958,6 +965,7 @@ public final class WireConnection {
         Result res=null;
         lastUpdateCount=-1;
         lastCommandTags.clear();
+        lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
@@ -1095,8 +1103,11 @@ public final class WireConnection {
     /** Extract the affected-row count from a command tag. Tags look like
      *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT". */
     private void parseCommandTag(String tag){
-        lastCommandTags.add(tag);   // keep the LAST tags: a script can end with COMMIT
+        lastCommandTags.add(tag);
         if(lastCommandTags.size()>MAX_NOTICES) lastCommandTags.remove(0);
+        String head=tag.split("\\s+",2)[0].toUpperCase(java.util.Locale.ROOT);
+        if(head.equals("BEGIN")||head.equals("COMMIT")||head.equals("ROLLBACK")){ lastTxTag=head; tagsAfterTxTag=0; }
+        else { tagsAfterTxTag++; if(tag.equals("*ABORT STATE*")) sawAbortState=true; }
         String[] parts=tag.split("\\s+");
         try {
             if(parts.length>=3 && parts[0].equals("INSERT")) lastUpdateCount=Integer.parseInt(parts[2]);

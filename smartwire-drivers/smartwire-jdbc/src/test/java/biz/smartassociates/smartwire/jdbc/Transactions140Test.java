@@ -19,31 +19,42 @@ import java.util.List;
  */
 public class Transactions140Test {
 
-    /** A fake NPS session: counts the rows that are really committed. */
+    /** A fake NPS session: counts the rows that are really committed. ';' splits statements. */
     static final class FakeNps implements SmartWireConnection.Sender {
         final List<String> sent = new ArrayList<>();
-        final List<String> tags = new ArrayList<>();
-        boolean inTx, aborted;
+        boolean inTx, aborted, failCommit, commitNoTag, failBegin, xdbDenied, dead;
         int pending, committed;
+        String txTag; int after; boolean abortState;
 
         @Override public WireConnection.Result send(String sql) throws IOException {
             sent.add(sql);
-            tags.clear();
-            String q = sql.trim().toUpperCase();
-            if (q.equals("BEGIN")) { inTx = true; tags.add("BEGIN"); }
-            else if (q.equals("COMMIT")) { if (!aborted) committed += pending; end(); tags.add("COMMIT"); }
-            else if (q.startsWith("ROLLBACK")) { end(); tags.add("ROLLBACK"); }
-            else if (q.equals("FAIL")) { if (inTx) aborted = true; throw new IOException("query error: ERROR:  boom"); }
-            else if (q.equals("IGNORED")) { tags.add(SmartWireConnection.ABORT_STATE); }
-            else if (aborted) { tags.add(SmartWireConnection.ABORT_STATE); }
-            else if (q.startsWith("SELECT")) { tags.add("SELECT"); }
-            else { if (inTx) pending++; else committed++; tags.add("INSERT 0 1"); }
-            WireConnection.Result r = new WireConnection.Result(new String[]{"?COLUMN?"}, new int[]{23});
-            r.rows.add(new String[]{"1"});
+            txTag = null; after = 0; abortState = false;
+            if (dead) throw new IOException("Connection reset");
+            for (String part : sql.split(";")) one(part.trim().toUpperCase());
+            WireConnection.Result r = new WireConnection.Result(new String[]{"A", "B"}, new int[]{25, 25});
+            r.rows.add(new String[]{"X", "Y"});
             return r;
         }
+        private void one(String q) throws IOException {
+            if (q.equals("BEGIN")) { if (failBegin) throw new IOException("Query was cancelled"); inTx = true; tx("BEGIN"); }
+            else if (q.equals("COMMIT")) {
+                if (failCommit) throw new IOException("Connection reset during COMMIT");
+                if (commitNoTag) { tag(); return; }
+                if (!aborted) committed += pending; end(); tx("COMMIT");
+            }
+            else if (q.startsWith("ROLLBACK")) { end(); tx("ROLLBACK"); }
+            else if (q.equals("FAIL")) { if (inTx) aborted = true; throw new IOException("query error: ERROR:  boom"); }
+            else if (q.contains("_XDB") && xdbDenied) { if (inTx) aborted = true; throw new IOException("ERROR:  Permission denied on \"_V_SCHEMA_XDB\""); }
+            else if (q.equals("IGNORED") || aborted) { abortState = true; tag(); }
+            else if (q.startsWith("SELECT")) tag();
+            else { if (inTx) pending++; else committed++; tag(); }
+        }
+        private void tx(String t) { txTag = t; after = 0; }
+        private void tag() { after++; }
         private void end() { inTx = false; aborted = false; pending = 0; }
-        @Override public List<String> tags() { return tags; }
+        @Override public String txTag() { return txTag; }
+        @Override public int tagsAfterTx() { return after; }
+        @Override public boolean abortState() { return abortState; }
     }
 
     private static int checks;
@@ -85,7 +96,8 @@ public class Transactions140Test {
         state("next statement in the failed transaction", "25P02", () -> c.statementQuery("INSERT 5"));
         state("metadata in the failed transaction", "25P02", () -> c.metaQuery("SELECT 1"));
         expect("nothing was sent in the failed state", nps.sent.toString(), "[]");
-        expect("isValid() is true and sends nothing", String.valueOf(c.isValid(1)) + nps.sent, "true[]");
+        expect("isValid() is true and only probes the socket", String.valueOf(c.isValid(1)) + nps.sent, "true[SELECT 1]");
+        nps.sent.clear();
         state("commit() of the failed transaction", "40000", c::commit);
         expect("commit() sent ROLLBACK, not COMMIT", nps.sent.toString(), "[ROLLBACK]");
         expect("nothing of the failed transaction committed", nps.committed, 2);
@@ -125,7 +137,81 @@ public class Transactions140Test {
         state("TRANSACTION_NONE", "HY024", () -> c.setTransactionIsolation(Connection.TRANSACTION_NONE));
         state("unknown isolation level", "HY024", () -> c.setTransactionIsolation(99));
 
+        // ---- review fixes ----
+        reviewFixes();
         System.out.println("Transactions140Test: " + checks + " checks passed");
+    }
+
+    static void reviewFixes() throws Exception {
+        // Multi-statement text: "BEGIN; FAIL" leaves a failed transaction.
+        FakeNps nps = new FakeNps();
+        SmartWireConnection c = new SmartWireConnection(nps);
+        try { c.statementQuery("BEGIN; FAIL"); fail("BEGIN; FAIL did not throw"); } catch (IOException e) { /* expected */ }
+        state("after BEGIN; FAIL the next statement", "25P02", () -> c.statementQuery("INSERT 1"));
+        // rollback() ends a transaction that SQL text opened, also in auto-commit mode.
+        c.rollback();
+        expect("rollback() in auto-commit ends a SQL-text transaction", String.valueOf(c.inTransaction()), "false");
+
+        // A COMMIT in the SQL text, then more statements: they ran outside the transaction.
+        c.setAutoCommit(false);
+        c.statementQuery("INSERT a; COMMIT; INSERT b");
+        expect("mid-text COMMIT ends the transaction", String.valueOf(c.inTransaction()), "false");
+        expect("mid-text COMMIT: the statement after it was committed by the server", nps.committed, 2);
+        nps.sent.clear();
+        c.statementQuery("INSERT c");
+        expect("after a mid-text COMMIT the next statement opens a transaction", nps.sent.toString(), "[BEGIN, INSERT c]");
+
+        // COMMIT fails on the wire: ROLLBACK is sent and 40000 thrown.
+        nps.failCommit = true;
+        nps.sent.clear();
+        state("COMMIT that fails on the wire", "40000", c::commit);
+        expect("a failed COMMIT is followed by ROLLBACK", nps.sent.toString(), "[COMMIT, ROLLBACK]");
+        expect("after a failed COMMIT no transaction is open", String.valueOf(c.inTransaction()), "false");
+        nps.failCommit = false;
+
+        // COMMIT that does not end the transaction.
+        c.statementQuery("INSERT d");
+        nps.commitNoTag = true;
+        state("COMMIT with no COMMIT tag", "40000", c::commit);
+        nps.commitNoTag = false;
+        c.rollback();
+
+        // A failure of the implicit BEGIN stays an IOException (a timeout must read as a timeout).
+        nps.failBegin = true;
+        try { c.statementQuery("INSERT e"); fail("failed BEGIN did not throw"); }
+        catch (IOException e) { pass("a cancelled BEGIN throws IOException (" + e.getMessage() + ")"); }
+        catch (SQLException e) { fail("a cancelled BEGIN threw SQLException: " + e.getMessage()); }
+        nps.failBegin = false;
+
+        // isValid() in a failed transaction checks the socket.
+        c.statementQuery("INSERT f");
+        try { c.statementQuery("FAIL"); } catch (IOException e) { /* expected */ }
+        expect("isValid() in a failed transaction: live socket", String.valueOf(c.isValid(1)), "true");
+        nps.dead = true;
+        expect("isValid() in a failed transaction: dead socket", String.valueOf(c.isValid(1)), "false");
+        nps.dead = false;
+        c.rollback();
+
+        // ROLLBACK after comments is accepted in the failed state.
+        expect("isRollback with a line comment", String.valueOf(SmartWireConnection.isRollback("-- x\n  rollback")), "true");
+        expect("isRollback with a block comment", String.valueOf(SmartWireConnection.isRollback("/* x */ROLLBACK WORK")), "true");
+        expect("isRollback refuses ROLLBACKX", String.valueOf(SmartWireConnection.isRollback("ROLLBACKX")), "false");
+        expect("isRollback refuses an unterminated comment", String.valueOf(SmartWireConnection.isRollback("/* ROLLBACK")), "false");
+
+        // The _xdb probe: never inside a transaction; cached after a refusal outside one.
+        FakeNps n2 = new FakeNps();
+        n2.xdbDenied = true;
+        SmartWireConnection c2 = new SmartWireConnection(n2);
+        c2.setAutoCommit(false);
+        c2.statementQuery("INSERT 1");
+        new SmartWireDatabaseMetaData(c2, null).getSchemas(null, null);
+        expect("inside a transaction no _xdb probe is sent", String.valueOf(n2.sent.stream().anyMatch(q -> q.contains("_xdb"))), "false");
+        c2.commit();
+        expect("the transaction survives null-catalog metadata", n2.committed, 1);
+        new SmartWireDatabaseMetaData(c2, null).getSchemas(null, null);
+        expect("outside a transaction the probe runs once", n2.sent.stream().filter(q -> q.contains("_xdb")).count(), 1);
+        new SmartWireDatabaseMetaData(c2, null).getSchemas(null, null);
+        expect("the refusal is remembered for the connection", n2.sent.stream().filter(q -> q.contains("_xdb")).count(), 1);
     }
 
     interface Action { void run() throws Exception; }

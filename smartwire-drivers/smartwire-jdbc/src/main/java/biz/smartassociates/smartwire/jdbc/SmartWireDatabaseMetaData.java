@@ -157,8 +157,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         return "\"" + catalog.replace("\"", "\"\"") + "\".." + view;
     }
 
+    /** The connected database (a test connection has no wire client). */
+    private String connectedDb() { return wire != null ? wire.database : connection.getCatalog(); }
+
     private String view(String catalog, String view) {
-        return catalogView(catalog, wire.database, view);
+        return catalogView(catalog, connectedDb(), view);
     }
 
     /** Placeholder for the FROM view in a catalog query. */
@@ -192,8 +195,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 connection.xdbReadable.put(view, Boolean.TRUE);
                 return r;
             } catch (IOException e) {
-                connection.xdbReadable.put(view, Boolean.FALSE);
                 String m = String.valueOf(e.getMessage());
+                // Remember only an answer about the view itself; a timeout or a
+                // dropped socket says nothing about it, so the next call probes again.
+                boolean answer = m.contains("Permission denied") || m.contains("does not exist");
+                if (answer) connection.xdbReadable.put(view, Boolean.FALSE);
                 java.util.logging.Level lvl = m.contains("Permission denied")
                     ? java.util.logging.Level.FINE : java.util.logging.Level.WARNING;
                 SmartWireConnection.LOG.log(lvl, "DatabaseMetaData: " + view + "_xdb not readable ("
@@ -203,7 +209,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         WireConnection.Result all = null;
         java.util.Set<java.util.List<String>> seen = new java.util.HashSet<>();
         for (String[] db : connection.metaQuery("SELECT database FROM _v_database ORDER BY database").rows) {
-            WireConnection.Result r = connection.metaQuery(sql.replace(FROM, catalogView(db[0], wire.database, view)));
+            WireConnection.Result r = connection.metaQuery(sql.replace(FROM, catalogView(db[0], connectedDb(), view)));
             if (all == null) all = new WireConnection.Result(r.colNames, r.oids);
             for (String[] row : r.rows) if (seen.add(java.util.Arrays.asList(row))) all.rows.add(row);
         }

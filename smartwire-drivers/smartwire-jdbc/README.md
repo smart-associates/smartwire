@@ -124,7 +124,12 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
   statement and turns COMMIT into a rollback. The driver therefore throws
   SQLSTATE 25P02 for every later statement, and `commit()` rolls back and
   throws SQLSTATE 40000. Call `rollback()` to start again.
-- `commit()` and `rollback()` in auto-commit mode throw SQLSTATE 25000.
+- `commit()` and `rollback()` in auto-commit mode throw SQLSTATE 25000,
+  unless SQL text opened a transaction with BEGIN.
+- The driver follows BEGIN, COMMIT and ROLLBACK that you send as SQL text.
+  A COMMIT or ROLLBACK inside a multi-statement text ends the transaction:
+  in manual-commit mode, the statements after it in the same text run in
+  auto-commit, and `rollback()` cannot undo them. The driver logs a warning.
 - `setAutoCommit(true)` commits an open transaction.
 - Closing the connection with an open transaction rolls it back.
 - NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
