@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"io"
 	"math/big"
 	"net"
@@ -251,5 +252,109 @@ func TestForwardSecrecyWarningOnStandardLog134(t *testing.T) {
 		if strings.Contains(out, "FATAL") {
 			t.Fatalf("%s: the warning carries a FATAL label: %q", tc.name, out)
 		}
+	}
+}
+
+// levelNPS answers SSL_NEGOTIATE as NPS does: 'S' when the client asks for
+// a secured session (level 2 or 3) and offerTLS is true, else 'N'. It
+// reports the requested level and what followed: "tls" with the count of
+// application bytes, or "eof" when the client closed without a login byte.
+type levelResult struct {
+	level int
+	tls   bool
+	bytes int
+	eof   bool
+}
+
+func levelNPS(cfg *tls.Config, offerTLS bool) (net.Conn, <-chan levelResult) {
+	cli, srv := net.Pipe()
+	out := make(chan levelResult, 1)
+	go func() {
+		defer srv.Close()
+		var r levelResult
+		msg := make([]byte, 10)
+		if _, err := io.ReadFull(srv, msg); err != nil {
+			out <- r
+			return
+		}
+		r.level = int(int32(binary.BigEndian.Uint32(msg[6:10])))
+		if !offerTLS || r.level < 2 {
+			srv.Write([]byte{'N'})
+			n, err := io.Copy(io.Discard, srv)
+			r.bytes, r.eof = int(n), err == nil
+			out <- r
+			return
+		}
+		srv.Write([]byte{'S'})
+		if _, err := io.ReadFull(srv, msg); err != nil {
+			out <- r
+			return
+		}
+		ts := tls.Server(srv, cfg)
+		if err := ts.Handshake(); err != nil {
+			out <- r
+			return
+		}
+		r.tls = true
+		n, err := io.Copy(io.Discard, ts)
+		r.bytes, r.eof = int(n), err == nil
+		out <- r
+	}()
+	return cli, out
+}
+
+// AMENDMENT 2: with require_forward_secrecy=true, "prefer unsecured" (0, the
+// Go default) asks for TLS like "prefer secured" (2). Every refusal closes
+// the socket: the fake server sees EOF and no login byte.
+func TestRequireForwardSecrecyAsksForTLS134(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	saved := SecurityWarnings.Writer()
+	SecurityWarnings.SetOutput(io.Discard)
+	defer SecurityWarnings.SetOutput(saved)
+	cert := rsaTestCert(t)
+	ecdhe := &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384}}
+	rsaKx := &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_256_GCM_SHA384}}
+	for _, level := range []string{"", "0", "2"} {
+		// A server that offers TLS with ECDHE: the option connects over TLS.
+		c, got := levelNPS(ecdhe, true)
+		cn := &conn{c: c, opts: values{"securityLevel": level, "require_forward_secrecy": "true"}}
+		if ok, err := cn.Conn_secure_session(); !ok || err != nil {
+			t.Fatalf("level %q, ECDHE server: ok=%v err=%v", level, ok, err)
+		}
+		cn.c.Write([]byte("auth"))
+		cn.c.Close()
+		if r := <-got; !r.tls || r.level < 2 || r.bytes != 4 {
+			t.Fatalf("level %q, ECDHE server: %+v; want TLS at a secured level", level, r)
+		}
+		// An RSA key-exchange server: refused after the handshake, socket closed.
+		c, got = levelNPS(rsaKx, true)
+		cn = &conn{c: c, opts: values{"securityLevel": level, "require_forward_secrecy": "true"}}
+		if ok, err := cn.Conn_secure_session(); ok || err == nil || !strings.Contains(err.Error(), "without forward secrecy") {
+			t.Fatalf("level %q, RSA server: ok=%v err=%v", level, ok, err)
+		}
+		if r := <-got; !r.tls || r.bytes != 0 || !r.eof {
+			t.Fatalf("level %q, RSA server: %+v; want a TLS handshake, then EOF with no byte", level, r)
+		}
+		// A server that declines TLS: refused, socket closed, no login byte.
+		c, got = levelNPS(nil, false)
+		cn = &conn{c: c, opts: values{"securityLevel": level, "require_forward_secrecy": "true"}}
+		if ok, err := cn.Conn_secure_session(); ok || err == nil || !strings.Contains(err.Error(), "require_forward_secrecy needs a TLS session") {
+			t.Fatalf("level %q, server declines TLS: ok=%v err=%v", level, ok, err)
+		}
+		if r := <-got; r.tls || r.bytes != 0 || !r.eof {
+			t.Fatalf("level %q, server declines TLS: %+v; want EOF with no byte", level, r)
+		}
+	}
+	// Without the option, level 0 still asks for an unsecured session.
+	c, got := levelNPS(ecdhe, true)
+	cn := &conn{c: c, opts: values{"securityLevel": "0"}}
+	if ok, err := cn.Conn_secure_session(); !ok || err != nil {
+		t.Fatalf("level 0 without the option: ok=%v err=%v", ok, err)
+	}
+	cn.c.Close()
+	if r := <-got; r.tls || r.level != 0 {
+		t.Fatalf("level 0 without the option: %+v; want an unsecured request", r)
 	}
 }

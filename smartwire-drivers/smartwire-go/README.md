@@ -62,9 +62,11 @@ driver. NPS 11.2 negotiates ECDHE, which is forward secret.
   session before it sends any authentication data. The error names the
   protocol and the cipher.
 - The key also demands TLS, because cleartext is worse than TLS without
-  forward secrecy. When the server declines TLS, the driver closes the
-  connection before it sends any login data. With `securityLevel=1` (only
-  unsecured), the driver refuses at once, before any network I/O.
+  forward secrecy. At `securityLevel=0` (prefer unsecured, the default) the
+  driver then asks for TLS, as at level 2. When the server declines TLS, the
+  driver closes the connection before it sends any login data. With
+  `securityLevel=1` (only unsecured), the driver refuses at once, before any
+  network I/O.
 
 ## Cancel
 

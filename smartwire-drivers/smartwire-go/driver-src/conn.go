@@ -3646,9 +3646,18 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			 *      2	Preferred Secured session
 			 *      3	Only Secured session
 			 */
+			level := cn.opts["securityLevel"]
+			// #134 AMENDMENT 2: require_forward_secrecy demands TLS, so
+			// "prefer unsecured" (0, the default) asks for TLS like
+			// "prefer secured" (2). Level 1 was refused before the dial.
+			if req, _ := requireForwardSecrecy(cn.opts); req {
+				if n, _ := strconv.Atoi(strings.TrimSpace(level)); n == 0 {
+					level = "2"
+				}
+			}
 			message = HSV2Msg{
 				opcode:  information,
-				payload: cn.opts["securityLevel"],
+				payload: level,
 			}
 
 		case HSV2_SSL_CONNECT:
