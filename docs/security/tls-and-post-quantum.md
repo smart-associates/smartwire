@@ -139,9 +139,9 @@ OpenSSL-based driver two times:
 | smartwire-c, smartwire-php | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.0 |
 | smartwire-rust | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.0 |
 | smartwire-julia | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 with the RHEL 9 policy. TLS 1.0 with OpenSSL defaults. |
-| smartwire-ruby | Ruby `openssl`, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 with the RHEL 9 policy. TLS 1.0 with OpenSSL defaults. |
-| smartwire-perl | `IO::Socket::SSL` (OpenSSL), OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 with the RHEL 9 policy. TLS 1.0 with OpenSSL defaults. |
-| smartwire-elixir | Erlang/OTP `ssl` | Yes, from the version with the Issue #134 fix. Before that fix: No. | No with OTP 26 | TLS 1.0 |
+| smartwire-ruby | Ruby `openssl`, OpenSSL `@SECLEVEL=1` (Issue #179) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 (Issue #179) |
+| smartwire-perl | `IO::Socket::SSL` (OpenSSL), OpenSSL `@SECLEVEL=1` (Issue #179) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 (Issue #179) |
+| smartwire-elixir | Erlang/OTP `ssl` | Yes, from the version with the Issue #134 fix. Before that fix: No. | No with OTP 26 | TLS 1.2 (Issue #179) |
 | smartwire-r | none | Not applicable. The R driver has no TLS and refuses `security_level` 2 and 3. | Not applicable | Not applicable |
 
 Notes:

@@ -27,8 +27,10 @@ All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
   via Ruby bignums; LATIN9 char/varchar; UTF-8 n-types); error-drain on 'E'.
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
-- TLS security_level 2/3 via OpenSSL::SSL with ciphers
-  'DEFAULT@SECLEVEL=0' (NPS 7 weak self-signed certs). Both gens, both levels.
+- TLS security_level 2/3 via OpenSSL::SSL: TLS 1.2 minimum, @SECLEVEL=1,
+  DEFAULT plus the static-RSA AES suites NPS 7.2 needs (#179). A TLS 1.0-only
+  server fails with "set enable_tls_v12 = true in postgresql.conf (NPS 7.x)
+  and restart". Both gens, both levels.
 
 ## Test
 ```bash

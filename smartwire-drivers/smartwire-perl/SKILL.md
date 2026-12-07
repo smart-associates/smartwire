@@ -35,9 +35,10 @@ All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
 - `query_params` injection-safe '?' binding (hostile input inert).
 - `do()` returns real affected-row counts from command tags.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
-- TLS security_level 2/3 via IO::Socket::SSL with
-  `SSL_cipher_list => 'DEFAULT@SECLEVEL=0'` (accepts NPS 7's weak
-  self-signed certs — same OpenSSL seclevel fix as the Rust driver).
+- TLS security_level 2/3 via IO::Socket::SSL: TLS 1.2 minimum, @SECLEVEL=1,
+  DEFAULT plus the static-RSA AES suites NPS 7.2 needs (#179). A TLS 1.0-only
+  server fails with "set enable_tls_v12 = true in postgresql.conf (NPS 7.x)
+  and restart".
 - DBI layer: prepare/execute/fetchrow/selectall/do/ping, NUM_OF_FIELDS/
   NAME attrs, AutoCommit honesty (refuses AutoCommit=0), DESTROY finishes
   prefetched handles (no "cleared whilst still active" warnings).
