@@ -20,6 +20,13 @@ import java.sql.Types;
  * <p>Identity mapping: JDBC "catalog" = Netezza DATABASE, JDBC "schema" =
  * Netezza SCHEMA (ADMIN by default). Unquoted identifiers fold to upper case
  * on NPS, so patterns are matched case-insensitively via UPPER().
+ *
+ * <p>#142: the catalog argument selects the database whose catalog views are
+ * read ({@code "DB".._v_table}, live-checked on 7.2 and 11.2). Before, every
+ * call read the connected database, so a tool showed the connected
+ * database's schemas and tables under every other database. A null catalog
+ * means every database: the {@code _xdb} view when the user may read it,
+ * else the same query on each database of {@code _v_database}.
  */
 final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
@@ -35,7 +42,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     @Override public String getDatabaseProductName() { return "IBM Netezza (Smart Associates JDBC)"; }
     @Override public String getDatabaseProductVersion() throws SQLException {
-        try { return wire.query("SELECT version()").rows.get(0)[0]; }
+        try { return connection.metaQuery("SELECT version()").rows.get(0)[0]; }
         catch (IOException e) { throw new SQLException(e.getMessage(), e); }
     }
     @Override public String getDriverName() { return "Smart Associates Netezza JDBC Driver"; }
@@ -58,6 +65,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public String getCatalogTerm() { return "database"; }
     @Override public String getSchemaTerm() { return "schema"; }
     @Override public String getProcedureTerm() { return "procedure"; }
+    // #137: CALL p(...), CALL SCHEMA.p(...) and CALL DB..p(...) run (live 7.2, 11.2).
+    @Override public boolean supportsStoredProcedures() { return true; }
+    @Override public boolean supportsSchemasInProcedureCalls() { return true; }
+    @Override public boolean supportsCatalogsInProcedureCalls() { return true; }
+    @Override public int getMaxProcedureNameLength() { return 128; }
     @Override public boolean isCatalogAtStart() { return true; }
     @Override public String getCatalogSeparator() { return "."; }
     @Override public boolean supportsCatalogsInDataManipulation() { return true; }
@@ -91,10 +103,20 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public boolean supportsResultSetConcurrency(int type, int c) {
         return type == ResultSet.TYPE_FORWARD_ONLY && c == ResultSet.CONCUR_READ_ONLY;
     }
-    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_READ_COMMITTED; }
+    // #140: NPS runs every transaction as SERIALIZABLE (measured, NPS 11.2);
+    // the driver accepts the lower levels as SERIALIZABLE, as JDBC allows.
+    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_SERIALIZABLE; }
     @Override public boolean supportsTransactionIsolationLevel(int level) {
-        return level == Connection.TRANSACTION_READ_COMMITTED || level == Connection.TRANSACTION_SERIALIZABLE;
+        return level == Connection.TRANSACTION_SERIALIZABLE;
     }
+    @Override public boolean supportsMultipleTransactions() { return true; }
+    // DDL is transactional: CREATE TABLE inside BEGIN ... ROLLBACK leaves no table (NPS 11.2).
+    @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return true; }
+    // #138: addBatch/executeBatch run the batch (Spring batchUpdate reads this flag).
+    @Override public boolean supportsBatchUpdates() { return true; }
+    // #150: a multi-statement text gives every result; getMoreResults(KEEP_CURRENT_RESULT) keeps one open.
+    @Override public boolean supportsMultipleResultSets() { return true; }
+    @Override public boolean supportsMultipleOpenResults() { return true; }
     @Override public int getMaxColumnNameLength() { return 128; }
     @Override public int getMaxTableNameLength() { return 128; }
     @Override public int getMaxSchemaNameLength() { return 128; }
@@ -121,9 +143,91 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     private ResultSet mapped(String sql, String[] outCols,
                              java.util.function.Function<String[], String[]> mapper) throws SQLException {
         try {
-            WireConnection.Result in = wire.query(sql);
+            WireConnection.Result in = connection.metaQuery(sql);
             java.util.List<String[]> rows = new java.util.ArrayList<>();
             if (in != null) for (String[] r : in.rows) rows.add(mapper.apply(r));
+            return local(outCols, rows);
+        } catch (IOException e) {
+            throw new SQLException("catalog query failed: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * #142: the catalog view {@code view} of database {@code catalog}: the
+     * plain view for the connected database (or a null/empty catalog), else
+     * {@code "CATALOG"..view} with the name quoted as stored.
+     */
+    static String catalogView(String catalog, String connectedDb, String view) {
+        if (catalog == null || catalog.isEmpty() || catalog.equalsIgnoreCase(connectedDb)) return view;
+        return "\"" + catalog.replace("\"", "\"\"") + "\".." + view;
+    }
+
+    /** The connected database (a test connection has no wire client). */
+    private String connectedDb() { return wire != null ? wire.database : connection.getCatalog(); }
+
+    private String view(String catalog, String view) {
+        return catalogView(catalog, connectedDb(), view);
+    }
+
+    /** Placeholder for the FROM view in a catalog query. */
+    static final String FROM = "{FROM}";
+
+    /**
+     * #142: run a catalog query for one database, or for all when catalog is
+     * null. All databases: first {@code view_xdb} (one query; an ordinary user
+     * gets "Permission denied" on most _xdb views, live 7.2 and 11.2), then the
+     * same query on {@code "DB"..view} for every database the user can see.
+     * Both paths return the same rows; duplicate rows (the SYSTEM built-in
+     * views that every database shows) are removed.
+     */
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql) throws IOException, SQLException {
+        return catalogQuery(catalog, view, sql, true);
+    }
+
+    /** {@code xdb} false: the view has no _xdb form (_v_procedure, live 7.2 and 11.2). */
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql, boolean xdb)
+            throws IOException, SQLException {
+        if (catalog != null) return connection.metaQuery(sql.replace(FROM, view(catalog, view)));
+        // #140: the probe of an _xdb view runs once per connection, and never
+        // inside a transaction: its expected "Permission denied" would abort
+        // the caller's transaction. Inside one, an unknown view takes the
+        // per-database path, which gives the same rows.
+        Boolean readable = xdb ? connection.xdbReadable.get(view) : Boolean.FALSE;
+        if (Boolean.TRUE.equals(readable)) return connection.metaQuery(sql.replace(FROM, view + "_xdb"));
+        if (readable == null && !connection.inTransaction()) {
+            try {
+                WireConnection.Result r = connection.metaQuery(sql.replace(FROM, view + "_xdb"));
+                connection.xdbReadable.put(view, Boolean.TRUE);
+                return r;
+            } catch (IOException e) {
+                String m = String.valueOf(e.getMessage());
+                // Remember only an answer about the view itself; a timeout or a
+                // dropped socket says nothing about it, so the next call probes again.
+                boolean answer = m.contains("Permission denied") || m.contains("does not exist");
+                if (answer) connection.xdbReadable.put(view, Boolean.FALSE);
+                java.util.logging.Level lvl = m.contains("Permission denied")
+                    ? java.util.logging.Level.FINE : java.util.logging.Level.WARNING;
+                SmartWireConnection.LOG.log(lvl, "DatabaseMetaData: " + view + "_xdb not readable ("
+                    + m + "); reading " + view + " of each database for this connection");
+            }
+        }
+        WireConnection.Result all = null;
+        java.util.Set<java.util.List<String>> seen = new java.util.HashSet<>();
+        for (String[] db : connection.metaQuery("SELECT database FROM _v_database ORDER BY database").rows) {
+            WireConnection.Result r = connection.metaQuery(sql.replace(FROM, catalogView(db[0], connectedDb(), view)));
+            if (all == null) all = new WireConnection.Result(r.colNames, r.oids);
+            for (String[] row : r.rows) if (seen.add(java.util.Arrays.asList(row))) all.rows.add(row);
+        }
+        return all != null ? all : connection.metaQuery(sql.replace(FROM, view));
+    }
+
+    /** {@link #mapped} over {@link #catalogQuery}. */
+    private ResultSet mappedCatalog(String catalog, String view, String sql, String[] outCols,
+                                    java.util.function.Function<String[], String[]> mapper) throws SQLException {
+        try {
+            WireConnection.Result in = catalogQuery(catalog, view, sql);
+            java.util.List<String[]> rows = new java.util.ArrayList<>();
+            for (String[] r : in.rows) rows.add(mapper.apply(r));
             return local(outCols, rows);
         } catch (IOException e) {
             throw new SQLException("catalog query failed: " + e.getMessage(), e);
@@ -147,9 +251,10 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     @Override
     public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
-        return mapped("SELECT schema FROM _v_schema WHERE 1=1" + like("schema", schemaPattern) + " ORDER BY schema",
+        return mappedCatalog(catalog, "_v_schema", "SELECT database, schema FROM " + FROM + " WHERE 1=1"
+            + like("schema", schemaPattern) + " ORDER BY database, schema",
             new String[]{"TABLE_SCHEM", "TABLE_CATALOG"},
-            r -> new String[]{r[0], wire.database});
+            r -> new String[]{r[1], r[0]});
     }
 
     @Override
@@ -174,15 +279,15 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         try {
             if (wantTables) {
-                WireConnection.Result r = wire.query(
-                    "SELECT database, schema, tablename FROM _v_table WHERE objtype='TABLE'"
+                WireConnection.Result r = catalogQuery(catalog, "_v_table",
+                    "SELECT database, schema, tablename FROM " + FROM + " WHERE objtype='TABLE'"
                     + like("schema", schemaPattern) + like("tablename", tableNamePattern)
                     + " ORDER BY tablename");
                 for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "TABLE", null});
             }
             if (wantViews) {
-                WireConnection.Result r = wire.query(
-                    "SELECT database, schema, viewname FROM _v_view WHERE 1=1"
+                WireConnection.Result r = catalogQuery(catalog, "_v_view",
+                    "SELECT database, schema, viewname FROM " + FROM + " WHERE 1=1"
                     + like("schema", schemaPattern) + like("viewname", tableNamePattern)
                     + " ORDER BY viewname");
                 for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", null});
@@ -201,9 +306,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "COLUMN_DEF","SQL_DATA_TYPE","SQL_DATETIME_SUB","CHAR_OCTET_LENGTH","ORDINAL_POSITION",
             "IS_NULLABLE","SCOPE_CATALOG","SCOPE_SCHEMA","SCOPE_TABLE","SOURCE_DATA_TYPE",
             "IS_AUTOINCREMENT","IS_GENERATEDCOLUMN"};
-        return mapped(
+        return mappedCatalog(catalog, "_v_relation_column",
             "SELECT name, attname, format_type, attnum, attnotnull, schema, database"
-            + " FROM _v_relation_column WHERE 1=1"
+            + " FROM " + FROM + " WHERE 1=1"
             + like("schema", schemaPattern) + like("name", tableNamePattern) + like("attname", columnNamePattern)
             + " ORDER BY name, attnum",
             cols,
@@ -243,16 +348,24 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         if (f.startsWith("ST_GEOMETRY") || f.startsWith("VARBINARY") || f.startsWith("BINARY")) return Types.VARBINARY;
         return Types.OTHER;
     }
-    /** "(p[,s])" size component of a FORMAT_TYPE, or null. */
-    private static String sizeOf(String fmt) {
+    /**
+     * "(p[,s])" size component of a FORMAT_TYPE, or null. Only digits count:
+     * NPS also writes {@code (ANY)} and {@code REFTABLE(DB.SCHEMA.T)}, and a
+     * tool reads these columns with getInt (#137).
+     */
+    static String sizeOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || c < 0) return null;
-        return fmt.substring(a + 1, b > 0 && b < c ? b : c).trim();
+        return digits(fmt.substring(a + 1, b > 0 && b < c ? b : c));
     }
-    private static String digitsOf(String fmt) {
+    static String digitsOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || b < 0 || c < 0 || b > c) return null;
-        return fmt.substring(b + 1, c).trim();
+        return digits(fmt.substring(b + 1, c));
+    }
+    private static String digits(String s) {
+        s = s.trim();
+        return s.matches("[0-9]+") ? s : null;
     }
 
     @Override
@@ -260,12 +373,13 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         // Netezza PKs are informational (not enforced) but tools still show
         // them. contype 'p' = primary key in _v_relation_keydata.
         String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","KEY_SEQ","PK_NAME"};
-        return mapped(
-            "SELECT relation, attname, conseq, constraintname FROM _v_relation_keydata"
+        return mappedCatalog(catalog, "_v_relation_keydata",
+            "SELECT relation, attname, conseq, constraintname, database, schema FROM " + FROM
             + " WHERE contype='p'" + (table != null ? " AND UPPER(relation)=UPPER('" + table.replace("'","''") + "')" : "")
+            + (schema != null ? " AND UPPER(schema)=UPPER('" + schema.replace("'","''") + "')" : "")
             + " ORDER BY conseq",
             cols,
-            r -> new String[]{ null, schema, r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
+            r -> new String[]{ r[4], r[5], r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
     }
 
     // Referential metadata NPS doesn't enforce: return honest empties so
@@ -281,9 +395,112 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "INDEX_NAME","TYPE","ORDINAL_POSITION","COLUMN_NAME","ASC_OR_DESC","CARDINALITY","PAGES",
             "FILTER_CONDITION"}, java.util.Collections.emptyList());
     }
-    @Override public ResultSet getProcedures(String c, String s, String p) {
-        return local(new String[]{"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","R1","R2","R3",
-            "REMARKS","PROCEDURE_TYPE","SPECIFIC_NAME"}, java.util.Collections.emptyList());
+    // ---- stored procedures (#137) ------------------------------------------
+
+    /** The _v_procedure columns that getProcedures and getProcedureColumns read. */
+    private WireConnection.Result procedures(String catalog, String schemaPattern, String procedurePattern)
+            throws SQLException {
+        try {
+            return catalogQuery(catalog, "_v_procedure",
+                "SELECT database, schema, procedure, description, proceduresignature, arguments, returns, varargs"
+                + " FROM " + FROM + " WHERE 1=1"
+                + like("schema", schemaPattern) + like("procedure", procedurePattern)
+                + " ORDER BY database, schema, procedure, proceduresignature", false);
+        } catch (IOException e) {
+            throw new SQLException("procedure catalog query failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public ResultSet getProcedures(String catalog, String schemaPattern, String procedurePattern) throws SQLException {
+        String[] cols = {"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","R1","R2","R3",
+            "REMARKS","PROCEDURE_TYPE","SPECIFIC_NAME"};
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        // Every NPS procedure has a RETURNS clause, so each one returns a result.
+        // A VARARGS procedure lists no arguments (ARGUMENTS is "()", live 7.2
+        // and 11.2), so REMARKS says that it takes any number.
+        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows) {
+            String remarks = r[3];
+            if (isTrue(r[7])) remarks = remarks == null ? "VARARGS" : remarks + " (VARARGS)";
+            rows.add(new String[]{ r[0], r[1], r[2], null, null, null, remarks,
+                String.valueOf(procedureReturnsResult), r[4] });
+        }
+        return local(cols, rows);
+    }
+
+    @Override
+    public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedurePattern,
+                                         String columnPattern) throws SQLException {
+        String[] cols = {"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","COLUMN_NAME","COLUMN_TYPE",
+            "DATA_TYPE","TYPE_NAME","PRECISION","LENGTH","SCALE","RADIX","NULLABLE","REMARKS","COLUMN_DEF",
+            "SQL_DATA_TYPE","SQL_DATETIME_SUB","CHAR_OCTET_LENGTH","ORDINAL_POSITION","IS_NULLABLE","SPECIFIC_NAME"};
+        java.util.regex.Pattern want = jdbcPattern(columnPattern);
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows) {
+            // The RETURNS value is ordinal 0. NPS arguments have no names: NZPLSQL
+            // reads them as $1, $2, ..., so those are the column names.
+            java.util.List<String> types = new java.util.ArrayList<>();
+            types.add(r[6]);
+            types.addAll(splitArgs(r[5]));
+            for (int i = 0; i < types.size(); i++) {
+                String name = i == 0 ? "RETURN_VALUE" : "$" + i;
+                if (want != null && !want.matcher(name).matches()) continue;
+                String fmt = types.get(i) == null ? "" : types.get(i);
+                String size = sizeOf(fmt), digits = digitsOf(fmt);
+                // RETURNS REFTABLE(...) returns a table: a result column, not a scalar return.
+                boolean table = i == 0 && fmt.toUpperCase().startsWith("REFTABLE");
+                rows.add(new String[]{ r[0], r[1], r[2], name,
+                    String.valueOf(i == 0 ? (table ? procedureColumnResult : procedureColumnReturn) : procedureColumnIn),
+                    String.valueOf(jdbcTypeOf(fmt)), fmt, size, size, digits, "10",
+                    String.valueOf(procedureNullableUnknown), null, null, null, null, size,
+                    String.valueOf(i), "", r[4] });
+            }
+        }
+        return local(cols, rows);
+    }
+
+    private static boolean isTrue(String v) {
+        return v != null && (v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true"));
+    }
+
+    /**
+     * Split _v_procedure.ARGUMENTS, for example
+     * {@code (INTEGER, NUMERIC(10,2), CHARACTER VARYING(100))}, at the commas
+     * outside parentheses. {@code ()} gives an empty list.
+     */
+    static java.util.List<String> splitArgs(String arguments) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (arguments == null) return out;
+        String a = arguments.trim();
+        if (a.startsWith("(") && a.endsWith(")")) a = a.substring(1, a.length() - 1);
+        int depth = 0, start = 0;
+        for (int i = 0; i < a.length(); i++) {
+            char ch = a.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth--;
+            else if (ch == ',' && depth == 0) { out.add(a.substring(start, i).trim()); start = i + 1; }
+        }
+        String last = a.substring(start).trim();
+        if (!last.isEmpty() || !out.isEmpty()) out.add(last);
+        return out;
+    }
+
+    /**
+     * A JDBC search pattern ({@code %}, {@code _}, escape {@code \}) as a
+     * case-insensitive regex, or null for "match all". Used where the match
+     * is client-side (procedure argument names are not stored on the server).
+     */
+    static java.util.regex.Pattern jdbcPattern(String pattern) {
+        if (pattern == null || pattern.isEmpty() || pattern.equals("%")) return null;
+        StringBuilder re = new StringBuilder();
+        for (int i = 0; i < pattern.length(); i++) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\' && i + 1 < pattern.length()) re.append(java.util.regex.Pattern.quote(String.valueOf(pattern.charAt(++i))));
+            else if (ch == '%') re.append(".*");
+            else if (ch == '_') re.append('.');
+            else re.append(java.util.regex.Pattern.quote(String.valueOf(ch)));
+        }
+        return java.util.regex.Pattern.compile(re.toString(), java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
     }
     @Override public ResultSet getUDTs(String c, String s, String t, int[] types) {
         return local(new String[]{"TYPE_CAT","TYPE_SCHEM","TYPE_NAME","CLASS_NAME","DATA_TYPE",

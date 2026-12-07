@@ -34,7 +34,17 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 | Affected-row counts | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level:` 2/3, incl. NPS 7 self-signed certs) | ✅ |
+| Forward-secrecy check (`require_forward_secrecy:`, #134) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver writes one warning per such connection to
+`$stderr`. Pass `require_forward_secrecy: true` to refuse the session: the
+driver closes the socket before any authentication byte and raises
+`SmartWire::Error` with the protocol and cipher. The option also needs a TLS session. With it, `security_level:` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
 
 External tables (`REMOTESOURCE 'odbc'`):
 

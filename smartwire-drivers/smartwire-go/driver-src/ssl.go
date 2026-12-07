@@ -24,6 +24,26 @@ const (
 // ssl generates a function to upgrade a net.Conn based on the "sslmode" and
 // related settings. The function is nil when no upgrade should take place.
 func ssl(o values) (func(net.Conn) (net.Conn, error), error) {
+	tlsConf, verifyCaOnly, err := sslConfig(o)
+	if err != nil {
+		return nil, err
+	}
+	return func(conn net.Conn) (net.Conn, error) {
+		client := tls.Client(conn, tlsConf)
+		if verifyCaOnly {
+			err := sslVerifyCertificateAuthority(client, tlsConf)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return client, nil
+	}, nil
+}
+
+// sslConfig builds the client tls.Config. #179: MinVersion is TLS 1.2 (the
+// owner's floor for every driver), set here explicitly and not left to the
+// Go default; no option takes a user tls.Config.
+func sslConfig(o values) (*tls.Config, bool, error) {
 	verifyCaOnly := false
 	tlsConf := tls.Config{}
 	tlsConf.MinVersion = tls.VersionTLS12
@@ -67,16 +87,16 @@ func ssl(o values) (func(net.Conn) (net.Conn, error), error) {
 	case "verify-full":
 		tlsConf.ServerName = o["host"]
 	default:
-		return nil, fmterrorf(`unsupported sslmode %q; only "require" (default), "verify-full", and "verify-ca" supported`, mode)
+		return nil, false, fmterrorf(`unsupported sslmode %q; only "require" (default), "verify-full", and "verify-ca" supported`, mode)
 	}
 
 	err := sslClientCertificates(&tlsConf, o)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	err = sslCertificateAuthority(&tlsConf, o)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Accept renegotiation requests initiated by the backend.
@@ -86,16 +106,7 @@ func ssl(o values) (func(net.Conn) (net.Conn, error), error) {
 	// also initiates renegotiations and cannot be reconfigured.
 	tlsConf.Renegotiation = tls.RenegotiateFreelyAsClient
 
-	return func(conn net.Conn) (net.Conn, error) {
-		client := tls.Client(conn, &tlsConf)
-		if verifyCaOnly {
-			err := sslVerifyCertificateAuthority(client, &tlsConf)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return client, nil
-	}, nil
+	return &tlsConf, verifyCaOnly, nil
 }
 
 // sslClientCertificates adds the certificate specified in the "sslcert" and

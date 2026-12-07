@@ -286,7 +286,9 @@ try (Connection c = DriverManager.getConnection(url);
   including `.nzlog`/`.nzbad` log-file retrieval.
 
 **On the roadmap (throws a clear "not supported yet" until then):**
-- Scrollable/updatable result sets, batch execution.
+- Scrollable/updatable result sets.
+- An external-table fast path for large batches (batches run one statement
+  at a time today).
 - CallableStatement (stored procedures).
 - Maven Central publication (coming soon — for now the jar ships from this
   repository and with Smart Associates platforms).

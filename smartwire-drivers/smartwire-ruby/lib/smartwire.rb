@@ -29,6 +29,16 @@ module SmartWire
   # verbatim — never a generic wrapper hiding the actual problem.
   class Error < StandardError; end
 
+  # #134: true when a TLS session with this protocol and OpenSSL cipher name
+  # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3, only an
+  # ephemeral (EC)DHE key exchange has it; RSA key exchange (for example
+  # AES256-SHA256) and plain PSK do not.
+  def self.forward_secret?(protocol, cipher)
+    return true if protocol.to_s == 'TLSv1.3'
+
+    cipher.to_s.match?(/\A(?:ECDHE|DHE|EDH)-/)
+  end
+
   Column = Struct.new(:name, :oid)
 
   # A decoded result set: columns (name+oid) and rows of Strings (nil = NULL).
@@ -181,11 +191,19 @@ module SmartWire
     # defence-in-depth against a COMPROMISED OR SPOOFED appliance — a real
     # scenario precisely because certificate verification is off by default,
     # which lets a man-in-the-middle choose these paths.
+    # require_forward_secrecy (#134): false (the default) connects to a TLS
+    # session without forward secrecy (TLS 1.2 with RSA key exchange, which
+    # NPS 7.2 negotiates) and writes ONE warning per connection to $stderr.
+    # true closes such a session before any authentication byte is sent and
+    # raises SmartWire::Error. The option also needs a TLS session: with it,
+    # security_level 0 (prefer unsecured) asks for TLS as level 2 does, level
+    # 1 (only unsecured) is refused before any network I/O, and a server that
+    # declines TLS ('N') is refused before any authentication byte.
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
-                     local_data_dir: nil)
+                     local_data_dir: nil, require_forward_secrecy: false)
       new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
-               ssl_verify, ssl_root_cert, local_data_dir)
+               ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
     end
 
     private_class_method :new
@@ -340,8 +358,10 @@ module SmartWire
     end
 
     def do_connect(host, port, database, user, password, security_level, kerberos,
-                   ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil)
+                   ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil,
+                   require_forward_secrecy = false)
       @ssl_verify = ssl_verify
+      @require_forward_secrecy = require_forward_secrecy ? true : false
       @ssl_root_cert = ssl_root_cert
       @local_data_dir = local_data_dir
       @ext_refused = nil
@@ -349,6 +369,13 @@ module SmartWire
       @database = database
       @user = user
       @last_update_count = -1
+      if @require_forward_secrecy
+        # #134: the option needs TLS. Level 1 never asks for it: refuse before
+        # any I/O. Level 0 asks for TLS like level 2 (prefer secured).
+        raise Error, FS_NEEDS_TLS if security_level == 1
+
+        security_level = 2 if security_level.zero?
+      end
       @s = TCPSocket.new(host, port)
       @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
 
@@ -379,6 +406,15 @@ module SmartWire
         # 'N' and strip the encryption. Level 3 = "only secured session".
         # Certificate verification requested (ssl_verify ca/full or
         # ssl_root_cert) is also a TLS requirement (#63), as in C/Rust/Go.
+        if @require_forward_secrecy # (#134) cleartext has no forward secrecy
+          begin
+            @s.close
+          rescue IOError, SystemCallError
+            nil
+          end
+          @s = nil
+          raise Error, FS_NEEDS_TLS
+        end
         if security_level >= 3
           raise Error, "server (or an on-path attacker) refused TLS ('N') " \
                        'but security_level 3 requires a secured session; ' \
@@ -552,7 +588,38 @@ module SmartWire
                      'has no subjectAltName and is long expired, so neither ca nor full ' \
                      'can pass against one until it is rotated.'
       end
+      check_forward_secrecy(ssl)
       @s = ssl
+    end
+
+    # #134: TLS 1.3 is always forward secret; TLS 1.2 is not when the key
+    # exchange is RSA (NPS 7.2 picks AES256-SHA256). A recorded session of that
+    # kind can be decrypted later by anyone who gets the server's RSA key.
+    # The check runs after the TLS handshake and before the first HSV2_USER
+    # frame, so a refusal sends no user name, password or Kerberos token.
+    FS_NEEDS_TLS = 'require_forward_secrecy needs a TLS session, but the server declined TLS ' \
+                   '(or the security level allows cleartext); the connection was closed before ' \
+                   'authentication.'
+
+    def check_forward_secrecy(ssl)
+      protocol = ssl.ssl_version.to_s
+      cipher = ssl.cipher&.first.to_s
+      return if SmartWire.forward_secret?(protocol, cipher)
+
+      if @require_forward_secrecy
+        begin
+          ssl.close # sync_close: closes the TCP socket too
+        rescue StandardError
+          nil
+        end
+        @s = nil
+        raise Error, "TLS session has no forward secrecy (protocol #{protocol}, cipher #{cipher}); " \
+                     'require_forward_secrecy refuses it, so the connection was closed before ' \
+                     'authentication.'
+      end
+      warn "smartwire: WARNING - TLS session without forward secrecy (#{protocol} #{cipher}): " \
+           "a recorded session can be decrypted later with the server's RSA key; " \
+           'set require_forward_secrecy to refuse such sessions'
     end
 
     # Once per PROCESS, not per connection: a pool opening hundreds of

@@ -27,13 +27,9 @@ import java.util.Properties;
  * Per appliance: every active set row of the catalog is applied and read back
  * with SHOW (NPS answers SHOW with a NOTICE "X is Y"), a priority above the
  * user limit fails the connection with the server error, and query_timeout=2
- * cancels a long query after about 2 s, after which SELECT 1 works on the
- * same connection.
+ * is the statement default. CancelDrainE2E proves the timeout itself.
  */
 public class SessionSettingsE2E {
-
-    static final String LONG_QUERY =
-        "SELECT count(*) FROM _v_obj_relation a, _v_obj_relation b, _v_obj_relation c, _v_obj_relation d";
 
     static int failures;
 
@@ -151,23 +147,16 @@ public class SessionSettingsE2E {
         }
     }
 
+    /** The session default reaches the statement. The live timeout and
+     *  cancel() proof is CancelDrainE2E (#188): a light NZPLSQL loop, because
+     *  a cross join cancelled on NPS 7.2 restarted the whole system (rule F2). */
     static void timeout(String url) throws Exception {
         Properties p = new Properties();
         p.setProperty("session.query_timeout", "2");
         try (Connection c = DriverManager.getConnection(url, p); Statement s = c.createStatement()) {
             check(s.getQueryTimeout() == 2, "getQueryTimeout gives the session default 2");
-            long t0 = System.nanoTime();
-            try {
-                s.executeQuery(LONG_QUERY);
-                fail("the long query finished; expected a timeout");
-            } catch (SQLTimeoutException e) {
-                double sec = (System.nanoTime() - t0) / 1e9;
-                boolean ok = sec >= 1.9 && sec < 10 && e.getMessage().contains("query timeout of 2 s expired");
-                System.out.printf("  %s timeout after %.2f s: %s%n", ok ? "OK  " : "FAIL", sec, e.getMessage());
-                if (!ok) failures++;
-            }
             try (ResultSet rs = s.executeQuery("SELECT 1")) {
-                check(rs.next() && "1".equals(rs.getString(1)), "SELECT 1 on the same connection after the timeout");
+                check(rs.next() && "1".equals(rs.getString(1)), "a quick statement runs under the timeout");
             }
             // A per-statement value replaces the session default; 0 = no limit.
             s.setQueryTimeout(0);
@@ -176,25 +165,6 @@ public class SessionSettingsE2E {
             s.cancel();
             try (ResultSet rs = s.executeQuery("SELECT 2")) {
                 check(rs.next() && "2".equals(rs.getString(1)), "idle cancel() does not hit the next statement");
-            }
-            // An explicit cancel() from another thread while the long query runs.
-            Thread t = new Thread(() -> {
-                try { Thread.sleep(1500); s.cancel(); } catch (Exception e) { System.out.println("  cancel thread: " + e); }
-            });
-            t.start();
-            long t1 = System.nanoTime();
-            try {
-                s.executeQuery(LONG_QUERY);
-                fail("the long query finished; expected cancel() to stop it");
-            } catch (SQLException e) {
-                double sec = (System.nanoTime() - t1) / 1e9;
-                boolean ok = !(e instanceof SQLTimeoutException) && sec < 10;
-                System.out.printf("  %s cancel() after %.2f s: %s%n", ok ? "OK  " : "FAIL", sec, e.getMessage());
-                if (!ok) failures++;
-            }
-            t.join();
-            try (ResultSet rs = s.executeQuery("SELECT 1")) {
-                check(rs.next(), "SELECT 1 on the same connection after cancel()");
             }
         }
     }
