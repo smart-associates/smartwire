@@ -63,7 +63,8 @@ cc -DSMARTWIRE_NO_TLS ...  # zero-dependency build (TLS requests then error clea
 Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
 SHA-256): full type matrix (D + dbos), injection-safe params, update
 counts, external tables round-trip + log files, TLS levels 2+3 (OpenSSL
-verify-none + security level 0 for NPS 7's weak certs), error-drain.
+verify-none; since #179 TLS 1.2+ at OpenSSL security level 1, which still
+accepts NPS 7's RSA-1024/MD5 certs), error-drain.
 Compiles -Wall -Wextra clean.
 
 IBM®, Netezza®, and PureData® are trademarks or registered trademarks of International Business Machines Corporation in the United States, other countries, or both. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.

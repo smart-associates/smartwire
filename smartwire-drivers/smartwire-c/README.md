@@ -24,7 +24,7 @@ cc -DSMARTWIRE_NO_TLS -O2 -fPIC -shared -o libsmartwire.so src/smartwire.c -Iinc
 ```c
 #include "smartwire.h"
 
-char err[256];
+char err[512];
 smartwire_conn *c = smartwire_connect("nps-host", 5480, "DEVELOPMENT", "admin",
                         "secret", 0, err, sizeof err);
 if (!c) { fprintf(stderr, "%s\n", err); return 1; }
@@ -54,9 +54,59 @@ smartwire_close(c);
 | Injection-safe `?` parameters | ✅ |
 | Affected-row counts (`smartwire_update_count`) | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
-| TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
+| TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ TLS 1.2 or later, OpenSSL security level 1 (#179) |
 | UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
+
+## TLS floor (#179)
+
+The library offers TLS 1.2 and later only, at OpenSSL security level 1. Both
+lab appliances (NPS 7.2 and NPS 11.2) negotiate TLS 1.2 and refuse TLS 1.0
+and 1.1. Level 1 still accepts the stock NPS 7.x certificate (RSA 1024, MD5
+signature), unverified or pinned with `ssl_verify="ca"`. It refuses a
+verified key below 1024 bits and the anonymous (aNULL) suites, also with
+`ssl_verify="none"`. An appliance that offers only TLS 1.0/1.1 now fails the
+connect with "TLS handshake failed": set `enable_tls_v12 = true` in its
+`postgresql.conf` (see `../TLS-CERTIFICATES.md`, section 5).
+A server that accepts TLS ('S') and then sends non-TLS bytes (a cleartext
+error, a proxy, the wrong port) fails with "the server answered with non-TLS
+bytes after accepting TLS; check the host and port". That error does not name
+`enable_tls_v12`, because a server setting does not fix it.
+
+## TLS forward secrecy (#134)
+
+NPS 7.2 picks TLS 1.2 `AES256-SHA256`: a static RSA key exchange. Anyone who
+records such a session and later gets the appliance's RSA private key can
+decrypt it. NPS 11.2 picks `ECDHE-RSA-AES256-GCM-SHA384`, which is forward
+secret.
+
+```c
+smartwire_opts o; memset(&o, 0, sizeof o);
+o.host = "nps.example.com"; o.database = "DB"; o.user = "U"; o.password = pw;
+o.security_level = 3;                               /* TLS only */
+smartwire_conn *c = smartwire_connect_opts_flags(&o,
+        SMARTWIRE_REQUIRE_FORWARD_SECRECY, err, sizeof err);
+/* NPS 7.2: c == NULL, err = "TLS session has no forward secrecy (protocol
+   TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..." */
+if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
+              smartwire_tls_cipher(c), smartwire_tls_forward_secret(c));
+```
+
+- Default: the library connects, and writes ONE warning per connection to
+  stderr: `smartwire: WARNING - TLS session without forward secrecy
+  (TLSv1.2 AES256-SHA256): ...`. stderr is the channel of the library's other
+  TLS warning. A program reads the same fact from
+  `smartwire_tls_forward_secret()` (1 yes, 0 no, -1 no TLS).
+- `SMARTWIRE_REQUIRE_FORWARD_SECRECY` (flag of `smartwire_connect_opts_flags`):
+  the library closes a non-forward-secret session after the TLS handshake,
+  BEFORE it sends the user name, the password or a Kerberos token. The flag
+  also demands TLS. At `security_level` 0 ("prefer unsecured") it asks for
+  TLS like level 2. When the server declines TLS, the connect fails before
+  any login byte ("require_forward_secrecy needs a TLS session, ..."), and
+  `security_level` 1 fails before any network I/O.
+- The flag is a new function, not a new `smartwire_opts` field: the caller
+  allocates that struct, so a new field would break programs that were built
+  against an older header. An unknown flag bit fails the connect.
 
 ## Timeout and cancel (#188)
 

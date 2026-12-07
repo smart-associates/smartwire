@@ -19,7 +19,7 @@
  * text format (CHAR/VARCHAR arrive as LATIN9 on the wire and are
  * transcoded); a NULL pointer represents SQL NULL.
  *
- *   char err[256];
+ *   char err[512];
  *   smartwire_conn *c = smartwire_connect("nps-host", 5480, "DEVELOPMENT", "admin",
  *                           "secret", 0, err, sizeof err);
  *   if (!c) { fprintf(stderr, "%s\n", err); return 1; }
@@ -176,6 +176,40 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                     char *errbuf, size_t errlen);
 
 /*
+ * (#134) Connect flags for smartwire_connect_opts_flags().
+ *
+ * SMARTWIRE_REQUIRE_FORWARD_SECRECY: refuse a TLS session without forward
+ * secrecy. NPS 7.2 picks TLS 1.2 with a static RSA key exchange (for example
+ * AES256-SHA256): anyone who records the session and later gets the server's
+ * RSA private key can decrypt it. With this flag the library closes such a
+ * session right after the TLS handshake, BEFORE it sends the user name, the
+ * password or a Kerberos token, and the connect fails with an error that
+ * names the protocol and the cipher. TLS 1.3 and TLS 1.2 ECDHE/DHE sessions
+ * are forward secret. The flag also demands TLS, because cleartext is worse:
+ * at security_level 0 ("prefer unsecured") it ASKS for TLS like level 2;
+ * when the server declines TLS, the connect fails before the USER message;
+ * security_level 1 (never TLS) fails before any network I/O.
+ *
+ * Without the flag, a non-forward-secret session connects and the library
+ * writes ONE warning per connection to stderr (the same channel as the
+ * unverified-TLS warning). smartwire_tls_forward_secret() gives the same
+ * fact to the program.
+ */
+#define SMARTWIRE_REQUIRE_FORWARD_SECRECY 0x1u
+
+/*
+ * smartwire_connect_opts() plus flags (SMARTWIRE_REQUIRE_FORWARD_SECRECY).
+ * flags = 0 is exactly smartwire_connect_opts(). An unknown flag bit fails
+ * the connect, so a program built for a newer library cannot lose a
+ * protection without notice. This is a new function and not a new field of
+ * smartwire_opts: the caller allocates that struct, so a bigger struct would
+ * make the library read past the struct of a program built against an older
+ * header.
+ */
+smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
+                    unsigned int flags, char *errbuf, size_t errlen);
+
+/*
  * The PEM text of the certificate the appliance presented on THIS connection,
  * or NULL when the session is not TLS (or the library was built
  * -DSMARTWIRE_NO_TLS). Caller frees with smartwire_free_string().
@@ -196,6 +230,21 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  * band before pinning it in production.
  */
 char *smartwire_tls_peer_cert_pem(smartwire_conn *c);
+
+/*
+ * (#134) The TLS session of this connection. The strings are static and stay
+ * valid for the life of the process; do not free them.
+ *   smartwire_tls_protocol(): "TLSv1.2", "TLSv1.3", ... or NULL without TLS.
+ *   smartwire_tls_cipher():   the OpenSSL cipher name, for example
+ *                             "AES256-SHA256", or NULL without TLS.
+ *   smartwire_tls_forward_secret(): 1 when the key exchange is forward secret
+ *       (TLS 1.3, or TLS 1.2 ECDHE/DHE), 0 when it is not (static RSA, PSK),
+ *       -1 when the session is not TLS (or c is NULL, or the library was
+ *       built -DSMARTWIRE_NO_TLS).
+ */
+const char *smartwire_tls_protocol(const smartwire_conn *c);
+const char *smartwire_tls_cipher(const smartwire_conn *c);
+int smartwire_tls_forward_secret(const smartwire_conn *c);
 
 /*
  * (#188) Statement timeout, in milliseconds; 0 (the default) = none. When a
