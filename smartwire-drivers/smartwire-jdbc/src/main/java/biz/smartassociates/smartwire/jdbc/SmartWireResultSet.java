@@ -90,21 +90,120 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         return v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true") || v.equals("1");
     }
 
-    @Override public byte getByte(int c) throws SQLException { String v = cell(c); return v == null ? 0 : Byte.parseByte(v.trim()); }
-    @Override public short getShort(int c) throws SQLException { String v = cell(c); return v == null ? 0 : Short.parseShort(v.trim()); }
-    @Override public int getInt(int c) throws SQLException { String v = cell(c); return v == null ? 0 : Integer.parseInt(v.trim()); }
-    @Override public long getLong(int c) throws SQLException { String v = cell(c); return v == null ? 0L : Long.parseLong(v.trim()); }
-    @Override public float getFloat(int c) throws SQLException { String v = cell(c); return v == null ? 0f : Float.parseFloat(v.trim()); }
-    @Override public double getDouble(int c) throws SQLException { String v = cell(c); return v == null ? 0d : Double.parseDouble(v.trim()); }
+    // #160: a value that does not convert throws SQLException, never a
+    // NumberFormatException or IllegalArgumentException. A tool that catches
+    // SQLException (DBeaver shows any other exception as "Internal jdbc
+    // driver error") then sees the column, the type and the value.
 
-    @Override public BigDecimal getBigDecimal(int c) throws SQLException { String v = cell(c); return v == null ? null : new BigDecimal(v.trim()); }
+    /** A whole number for getByte..getLong. "3", "3.00" and "-7.9" convert (truncated, as pgjdbc does). */
+    private long whole(int c, String type, long min, long max) throws SQLException {
+        String v = cell(c);
+        if (v == null) return 0;
+        String t = v.trim();
+        try { long n = Long.parseLong(t); if (n >= min && n <= max) return n; }
+        catch (NumberFormatException e) { /* not a plain long: try a decimal below */ }
+        BigDecimal b = decimal(c, t, type);
+        // compareTo first: it compares exponents, so "1e999999999" costs nothing.
+        // Rescale only a value in range with |b| >= 1: its scale is then smaller
+        // than its digit count, so setScale cannot compute a huge power of 10.
+        if (b.compareTo(BigDecimal.valueOf(min).subtract(BigDecimal.ONE)) <= 0
+            || b.compareTo(BigDecimal.valueOf(max).add(BigDecimal.ONE)) >= 0)
+            throw outOfRange(c, type, t);
+        if (b.abs().compareTo(BigDecimal.ONE) < 0) return 0;
+        BigDecimal w = b.setScale(0, java.math.RoundingMode.DOWN);
+        if (w.compareTo(BigDecimal.valueOf(min)) < 0 || w.compareTo(BigDecimal.valueOf(max)) > 0)
+            throw outOfRange(c, type, t);
+        return w.longValue();
+    }
+
+    private BigDecimal decimal(int c, String t, String type) throws SQLException {
+        try { return new BigDecimal(t); }
+        catch (NumberFormatException e) { throw cannotConvert(c, type, t, "22018", e); }
+    }
+
+    private SQLException outOfRange(int c, String type, String t) {
+        return new SQLDataException("column " + c + " (" + typeName(c) + ") value " + quote(t)
+            + " is out of range for " + type, "22003");
+    }
+
+    private SQLException cannotConvert(int c, String type, String t, String state, Exception cause) {
+        return new SQLDataException("column " + c + " (" + typeName(c) + ") value " + quote(t)
+            + " cannot be read as " + type, state, cause);
+    }
+
+    private String typeName(int c) {
+        return meta.getColumnTypeName(c);
+    }
+
+    /** At most 64 characters of the value, so a long text does not flood the message. */
+    private static String quote(String t) {
+        return "'" + (t.length() > 64 ? t.substring(0, 64) + "..." : t) + "'";
+    }
+
+    @Override public byte getByte(int c) throws SQLException { return (byte) whole(c, "byte", Byte.MIN_VALUE, Byte.MAX_VALUE); }
+    @Override public short getShort(int c) throws SQLException { return (short) whole(c, "short", Short.MIN_VALUE, Short.MAX_VALUE); }
+    @Override public int getInt(int c) throws SQLException { return (int) whole(c, "int", Integer.MIN_VALUE, Integer.MAX_VALUE); }
+    @Override public long getLong(int c) throws SQLException { return whole(c, "long", Long.MIN_VALUE, Long.MAX_VALUE); }
+
+    @Override public float getFloat(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return 0f;
+        try { return Float.parseFloat(v.trim()); }
+        catch (NumberFormatException e) { throw cannotConvert(c, "float", v.trim(), "22018", e); }
+    }
+
+    @Override public double getDouble(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return 0d;
+        try { return Double.parseDouble(v.trim()); }
+        catch (NumberFormatException e) { throw cannotConvert(c, "double", v.trim(), "22018", e); }
+    }
+
+    @Override public BigDecimal getBigDecimal(int c) throws SQLException {
+        String v = cell(c);
+        return v == null ? null : decimal(c, v.trim(), "BigDecimal");
+    }
     @Override @Deprecated public BigDecimal getBigDecimal(int c, int scale) throws SQLException {
         BigDecimal b = getBigDecimal(c); return b == null ? null : b.setScale(scale, java.math.RoundingMode.HALF_UP);
     }
 
-    @Override public Date getDate(int c) throws SQLException { String v = cell(c); return v == null ? null : Date.valueOf(v.trim()); }
-    @Override public Time getTime(int c) throws SQLException { String v = cell(c); return v == null ? null : Time.valueOf(v.trim()); }
-    @Override public Timestamp getTimestamp(int c) throws SQLException { String v = cell(c); return v == null ? null : Timestamp.valueOf(v.trim()); }
+    /** yyyy-mm-dd, also the date part of a timestamp. */
+    private static final java.util.regex.Pattern DATE = java.util.regex.Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})(?:[ T].*)?$");
+    /** hh:mm:ss, alone or after the date of a timestamp; a fraction may follow. A zone
+     *  offset (TIMETZ) does not match: dropping it would return a wrong time (review). */
+    private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?$");
+
+    @Override public Date getDate(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return null;
+        String t = v.trim();
+        java.util.regex.Matcher m = DATE.matcher(t);
+        if (t.endsWith(" BC")) throw cannotConvert(c, "Date", t, "22007", null);   // java.sql.Date has no era: never return the AD date
+        try { if (m.matches()) return Date.valueOf(m.group(1)); }
+        catch (IllegalArgumentException e) { throw cannotConvert(c, "Date", t, "22007", e); }
+        throw cannotConvert(c, "Date", t, "22007", null);
+    }
+
+    @Override public Time getTime(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return null;
+        String t = v.trim();
+        java.util.regex.Matcher m = TIME.matcher(t);
+        try { if (m.matches()) return Time.valueOf(m.group(1)); }
+        catch (IllegalArgumentException e) { throw cannotConvert(c, "Time", t, "22007", e); }
+        throw cannotConvert(c, "Time", t, "22007", null);
+    }
+
+    @Override public Timestamp getTimestamp(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return null;
+        String t = v.trim();
+        if (t.endsWith(" BC")) throw cannotConvert(c, "Timestamp", t, "22007", null);
+        try {
+            if (DATE.matcher(t).matches() && t.length() == 10) return Timestamp.valueOf(t + " 00:00:00");
+            return Timestamp.valueOf(t.replace('T', ' '));
+        } catch (IllegalArgumentException e) { throw cannotConvert(c, "Timestamp", t, "22007", e); }
+    }
 
     @Override
     public Object getObject(int c) throws SQLException {
@@ -112,11 +211,11 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         String v = cell(c);
         if (v == null) return null;
         switch (meta.oid(c)) {
-            case 21: case 23: return Integer.valueOf(v.trim());        // int2/int4
-            case 20: return Long.valueOf(v.trim());                    // int8
-            case 700: return Float.valueOf(v.trim());                  // float4
-            case 701: return Double.valueOf(v.trim());                 // float8
-            case 1700: return new BigDecimal(v.trim());                // numeric
+            case 21: case 23: return getInt(c);                        // int2/int4
+            case 20: return getLong(c);                                // int8
+            case 700: return getFloat(c);                              // float4
+            case 701: return getDouble(c);                             // float8
+            case 1700: return getBigDecimal(c);                        // numeric
             case 16: return getBoolean(c);                             // bool
             default: return v;                                         // text/date/time as String
         }

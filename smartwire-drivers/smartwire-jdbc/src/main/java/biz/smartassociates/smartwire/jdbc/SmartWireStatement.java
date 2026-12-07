@@ -95,6 +95,8 @@ class SmartWireStatement implements Statement {
             if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
                 throw new SQLTimeoutException("the query timeout of " + timeout
                     + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
+            if (e instanceof SmartWireConnection.InternalWireError)
+                throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             throw new SQLException(failPrefix + e.getMessage(), e);
         } finally {
             if (timer != null) timer.cancel(false);
@@ -102,8 +104,23 @@ class SmartWireStatement implements Statement {
         }
     }
 
+    /**
+     * #160: a client-side defect (not on the wire: {@link #run} handles that)
+     * reaches the caller as a SQLException with the real cause, never as an
+     * unchecked exception.
+     */
+    static SQLException internal(Throwable e) {
+        SmartWireConnection.LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error", e);
+        return new SQLException("netezza-jdbc internal error: " + e, "XX000", e);
+    }
+
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
+        try { return executeQueryImpl(sql); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    private ResultSet executeQueryImpl(String sql) throws SQLException {
         checkOpen();
         WireConnection.Result r = run(sql, "Query failed: ");
         if (r == null) throw new SQLException("Query returned no result set: " + sql);
@@ -114,6 +131,11 @@ class SmartWireStatement implements Statement {
 
     @Override
     public boolean execute(String sql) throws SQLException {
+        try { return executeImpl(sql); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    private boolean executeImpl(String sql) throws SQLException {
         checkOpen();
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
