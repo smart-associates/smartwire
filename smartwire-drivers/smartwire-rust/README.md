@@ -132,8 +132,14 @@ socket first:
 1. It sends the CancelRequest (pid and key from the login) on a new socket
    and waits up to 5 s until the server confirms it.
 2. It reads the answer of the cancelled query to its end, within one 10 s
-   deadline.
+   deadline. A cancel can be lost, so when the answer has not ended after
+   5 s, the driver sends the CancelRequest once more.
 3. Only when that drain does not end in time does it close the connection.
+
+The cancel goes to the connected peer address, not to a new DNS lookup of
+the host name. Only a cancel request that was really sent counts. A close
+or drop cannot cut a running query: a call holds `&mut Connection`, and
+`Connection` is not `Send`.
 
 A timed-out call fails with SQLSTATE `57014`, and the connection stays
 usable. When the cancel lands after a BEGIN of the same call, or on a

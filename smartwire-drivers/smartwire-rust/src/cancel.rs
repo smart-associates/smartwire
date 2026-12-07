@@ -12,8 +12,20 @@
 //!    cancel from hitting the caller's NEXT statement.
 //! 2. It reads the query channel on to ReadyForQuery 'Z' with ONE absolute
 //!    deadline (10 s) for the whole drain. Each read gets the time left.
-//! 3. Only when the drain does not reach 'Z' in time does the read fail,
-//!    and the connection then closes (the caller sees the error).
+//!    A cancel can be LOST (it reached the backend before the query
+//!    started, or the server ignored it). So when 'Z' has not come at half
+//!    the drain deadline, the driver sends the CancelRequest once more.
+//! 3. Only when the drain does not reach 'Z' by the full deadline does the
+//!    read fail, and the connection then closes (the caller sees the error).
+//!
+//! The cancel dials the connected peer address of the query socket, never
+//! a new DNS lookup: a lookup has no time limit, and round-robin DNS can
+//! give another server.
+//!
+//! A close or drop cannot happen while a query runs: a call holds
+//! `&mut Connection`, and `Connection` is not `Send` (a test enforces it).
+//! So no close can cut a running query; the only close under a query is
+//! the drain deadline of step 3.
 //!
 //! The deadlines work through `SO_RCVTIMEO` slices of at most 250 ms on the
 //! socket. A read that times out returned NO bytes, so the wrapper retries
@@ -160,16 +172,18 @@ impl CancelHandle {
     /// confirm it. Returns `Ok(true)` when a request was sent and
     /// confirmed, and `Ok(false)` when no statement ran (nothing was sent).
     pub fn cancel(&self) -> Result<bool> {
-        {
+        let id = {
             let mut g = self.run.lock();
             if g.running == 0 { return Ok(false); }
             g.inflight += 1;
-            g.hit = g.running;
-        }
+            g.running
+        };
         let r = send_cancel(&self.target, CANCEL_DEADLINE);
         {
             let mut g = self.run.lock();
             g.inflight -= 1;
+            // Only a request that was really sent counts.
+            if r.is_ok() { g.hit = id; }
         }
         self.run.cv.notify_all();
         r.map(|_| true)
@@ -215,6 +229,11 @@ pub(crate) struct TimerState {
     pub(crate) timed_out: bool,
     /// The cancel request failed (the drain still ran).
     pub(crate) cancel_error: Option<String>,
+    /// A cancel request of this call was really sent (the server closed
+    /// the cancel socket). Only such a cancel counts.
+    pub(crate) cancel_sent: bool,
+    /// Half of the drain: send the cancel once more when 'Z' has not come.
+    resend_at: Option<Instant>,
     /// (#199 review) The end of the drain of the last call, when it had one.
     pub(crate) drain_end: Option<Instant>,
     /// The next call must end by this instant, its cancel and drain
@@ -227,7 +246,8 @@ pub(crate) struct TimerState {
 impl TimerState {
     pub(crate) fn new(target: Option<CancelTarget>, ctl: Option<Box<dyn SockCtl>>) -> TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
-                     timed_out: false, cancel_error: None, drain_end: None, next_cap: None, cap: None }
+                     timed_out: false, cancel_error: None, cancel_sent: false, resend_at: None,
+                     drain_end: None, next_cap: None, cap: None }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -245,6 +265,8 @@ impl TimerState {
     pub(crate) fn start(&mut self, timeout: Option<Duration>) {
         self.timed_out = false;
         self.cancel_error = None;
+        self.cancel_sent = false;
+        self.resend_at = None;
         self.drain_end = None;
         self.cap = self.next_cap.take();
         let now = Instant::now();
@@ -257,11 +279,13 @@ impl TimerState {
     }
 
     /// End a call: no deadline, blocking reads. Returns whether the call
-    /// timed out, and the cancel error if the cancel request failed.
-    pub(crate) fn finish(&mut self) -> (bool, Option<String>) {
+    /// timed out, whether a cancel request was really sent, and the cancel
+    /// error when no request was sent.
+    pub(crate) fn finish(&mut self) -> (bool, bool, Option<String>) {
         self.phase = Phase::Off;
+        self.resend_at = None;
         self.set_timeout(None);
-        (std::mem::take(&mut self.timed_out), self.cancel_error.take())
+        (std::mem::take(&mut self.timed_out), std::mem::take(&mut self.cancel_sent), self.cancel_error.take())
     }
 
     /// Before each read: fire the cancel when the query deadline passed,
@@ -275,16 +299,25 @@ impl TimerState {
                     Some(cap) => CANCEL_DEADLINE.min(left(cap)),
                     None => CANCEL_DEADLINE,
                 };
-                self.fire_cancel(budget);
-                let mut end = Instant::now() + self.drain;
+                self.timed_out = true;
+                self.send_one(budget);
+                let start = Instant::now();
+                let mut end = start + self.drain;
                 if let Some(cap) = self.cap { end = end.min(cap); }
                 self.phase = Phase::Drain(end);
                 self.drain_end = Some(end);
+                self.resend_at = Some(start + end.saturating_duration_since(start) / 2);
                 end
             }
             Phase::Drain(end) if now >= end => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, format!(
                     "the drain after the cancel did not reach ReadyForQuery within {:?}", self.drain)));
+            }
+            // A lost cancel: send it once more, within the drain deadline.
+            Phase::Drain(end) if self.resend_at.is_some_and(|m| now >= m) => {
+                self.resend_at = None;
+                self.send_one(CANCEL_DEADLINE.min(left(end)));
+                end
             }
             Phase::Query(end) | Phase::Drain(end) => end,
         };
@@ -293,12 +326,18 @@ impl TimerState {
         Ok(())
     }
 
-    fn fire_cancel(&mut self, budget: Duration) {
-        self.timed_out = true;
-        self.cancel_error = match &self.target {
-            Some(t) => send_cancel(t, budget).err().map(|e| e.to_string()),
-            None => Some("the server sent no BackendKeyData ('K'), so no cancel request is possible".into()),
+    /// Send one cancel request. A success marks the call cancelled; the
+    /// error is kept only while no request of the call was sent.
+    fn send_one(&mut self, budget: Duration) {
+        let r = match &self.target {
+            Some(t) => send_cancel(t, budget).map_err(|e| e.to_string()),
+            None => Err("the server sent no BackendKeyData ('K'), so no cancel request is possible".into()),
         };
+        match r {
+            Ok(()) => { self.cancel_sent = true; self.cancel_error = None; }
+            Err(e) if !self.cancel_sent => self.cancel_error = Some(e),
+            Err(_) => {}
+        }
     }
 
     fn deadline_runs(&self) -> bool { self.phase != Phase::Off }
