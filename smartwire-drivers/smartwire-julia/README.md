@@ -43,8 +43,12 @@ its end within 10 s (it sends the cancel again after 5 s), rolls back a
 transaction that a cancelled `BEGIN` or `COMMIT` left open, and then raises
 the `InterruptException`. A second Ctrl-C waits until the drain ends. Only if
 the drain fails does the driver close the connection. `SmartWire.close(conn)`
-while a statement runs in another task cancels and drains it first. TLS I/O
-waits without a block of the thread, so a `Timer` can cancel a TLS statement.
+while a statement runs in another task cancels and drains it first. If the
+statement does not end, `close` interrupts that task at the deadline, and the
+task closes the connection itself. TLS I/O waits without a block of the
+thread, so a `Timer` can cancel a TLS statement. TLS uses the system libssl
+and POSIX calls (`dup`, `fcntl`), so TLS works on Linux and macOS only, not on
+Windows.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

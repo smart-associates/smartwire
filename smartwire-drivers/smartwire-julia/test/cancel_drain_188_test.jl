@@ -15,6 +15,7 @@ using .SmartWire
 using Sockets
 
 const PID = Int32(4242)
+const BIG = 300_000
 const KEY = Int32(0x5EED1234)
 
 failures = 0
@@ -65,6 +66,11 @@ function cancel_conn(f::Fake, s)
         put_main(f, tag("BEGIN"))
     elseif f.scenario == "TRICKLE"
         @async trickle(f)
+    elseif f.scenario == "BIGROW" && p !== nothing
+        # the rest of the large row, then the cancel error
+        put_main(f, vcat(zeros(UInt8, BIG - BIG ÷ 2), cancelled()))
+    elseif f.scenario == "NEVER"
+        f.pending = p        # every cancel is ignored
     elseif f.scenario == "DEAF"
         # the first cancel is lost (ignored); the second one is obeyed
         f.cancels == 2 && p !== nothing && put_main(f, cancelled())
@@ -84,8 +90,14 @@ function answer(f::Fake, s, sql)
     push!(f.report, "seen $sql")
     if startswith(sql, "set ")
         write(s, tag("SET VARIABLE"))
-    elseif sql in ("SLOW", "BEGIN", "TRICKLE", "LATE", "DEAF")
+    elseif sql in ("SLOW", "BEGIN", "TRICKLE", "LATE", "DEAF", "NEVER")
         f.pending = sql
+    elseif sql == "BIGROW"
+        # a row descriptor, then a 'D' header that announces BIG bytes and
+        # only half of the body: the driver waits in the middle of the body
+        f.pending = sql
+        write(s, msg('T', vcat(UInt8[0, 1], Vector{UInt8}("c"), [0x00], i32(25), UInt8[0xFF, 0xFF], i32(-1), [0x00])))
+        write(s, vcat(UInt8['D', 0xFF, 0xFF, 0xFF, 0xFF], i32(BIG), zeros(UInt8, BIG ÷ 2)))
     elseif sql == "QUICK"
         @async (sleep(0.3); put_main(f, tag("SELECT 0")))
     elseif f.cancels > 0 && !f.applied && f.scenario in ("LATE", "QUICK")
@@ -127,6 +139,11 @@ function main_conn(f::Fake, s, head)
         sql = String(buf[6:i-1])
         buf = buf[i+1:end]
         answer(f, s, sql)
+        if f.scenario == "STUCK" && sql == "set DateStyle to 'ISO'"
+            # after the login the fake does not read for 3 s, then reads to EOF
+            sleep(3.0); read(s); push!(f.report, "eof"); f.main = nothing
+            return
+        end
     end
 end
 
@@ -265,6 +282,70 @@ ci = findfirst(l -> startswith(l, "cancel"), f.report); ei = findfirst(==("eof")
 check(ci !== nothing && ei !== nothing && ci < ei, "close: the cancel must come before the close: $(f.report)")
 close(f.srv)
 println("ok #188 close while a query runs in another task: cancelled and drained before the close")
+
+# 9. An interrupt in the middle of a large 'D' body (more than 64 KiB): the
+# driver buffers each whole message, so it is still at a message boundary.
+# It cancels and drains; it must not close under the running query.
+SmartWire.DRAIN_SECONDS[] = 10.0
+f = fake("BIGROW"); c = conn(f)
+tm = interrupt_after(0.5)
+res = run(c, "BIGROW"); close(tm)
+check(res isa InterruptException, "bigrow: InterruptException expected, got $res")
+check(!c.closed && is42(c), "bigrow: the connection must stay open, next query = 42")
+check(count(==(key_line), f.report) == 1, "bigrow: one CancelRequest expected: $(f.report)")
+SmartWire.close(c); close(f.srv)
+println("ok #188 interrupt in the middle of a large row: cancelled and drained, next query = 42")
+
+# 10. close(c) from another task while every cancel is ignored: at the full
+# deadline close interrupts the query task, and that task closes; close never
+# frees the socket under a task that waits on it.
+SmartWire.DRAIN_SECONDS[] = 2.0
+f = fake("NEVER"); c = conn(f)
+qt = @async run(c, "NEVER")
+sleep(0.3)
+t0 = time()
+SmartWire.close(c)
+el = time() - t0
+res = fetch(qt)
+check(res isa InterruptException, "close/never: the query task must end by the close interrupt, got $res")
+check(istaskdone(qt) && c.closed, "close/never: the query task must have ended before close returned")
+check(el < 4.5, "close/never: close must end near the deadline, took $(round(el; digits=1)) s")
+close(f.srv)
+println("ok #188 close with a lost cancel: the query task closes at the deadline")
+
+# 11. An interrupt while the SQL is being sent leaves part of it on the wire:
+# the driver closes (no statement runs yet, so the close is safe).
+f = fake("STUCK"); c = conn(f)
+tm = interrupt_after(0.5)
+res = run(c, "SELECT '" * "x"^64_000_000 * "'"); close(tm)
+check(res isa InterruptException, "send: InterruptException expected, got $res")
+check(c.closed, "send: the connection must be closed after an interrupted send")
+close(f.srv)
+println("ok #188 interrupt during the send: the connection is closed")
+
+# 12. A refusal during connect (level 3, server answers 'N') closes the socket.
+let srv = listen(ip"127.0.0.1", 0)
+    port = Int(getsockname(srv)[2])
+    out = Channel{Any}(1)
+    @async begin
+        s = accept(srv)
+        for _ in 1:3
+            n = be32(read(s, 4)); read(s, n - 4); write(s, UInt8('N')); flush(s)
+        end
+        t = Timer(_ -> close(s), 5)
+        rest = try read(s) catch; UInt8[] end   # to EOF
+        put!(out, isopen(t) ? (:eof, length(rest)) : (:no_eof, length(rest)))
+        close(t)
+    end
+    err = try SmartWire.connect(host="127.0.0.1", port=port, database="D", user="u",
+                                password="p", security_level=3); nothing catch e; e end
+    timedwait(() -> isready(out), 7.0)
+    r = isready(out) ? take!(out) : (:none, 0)
+    check(err isa SmartWire.SmartWireError, "refusal: an error expected, got $err")
+    check(r == (:eof, 0), "refusal: the server must see EOF and no byte, got $r")
+    close(srv)
+    println("ok #188 connect refusal closes the socket")
+end
 
 failures == 0 || (println(stderr, "$failures failure(s)"); exit(1))
 println("all #188 checks passed")

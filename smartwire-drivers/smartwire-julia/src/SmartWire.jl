@@ -128,11 +128,17 @@ mutable struct Connection
     tx_tag::Union{String,Nothing}
     deadline::Float64     # absolute drain deadline for TLS waits; 0 = none
     tls_fd::Cint          # dup of the socket fd, polled while TLS waits (-1 = none)
+    close_requested::Bool # close() from another task gave up waiting: the query task closes
+    # Read buffer (#188): each standard message is read whole into it before
+    # it is parsed, so an interrupt always leaves the stream at a message
+    # boundary. rbuf[rpos:end] holds the bytes not yet taken.
+    rbuf::Vector{UInt8}
+    rpos::Int
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
-            false, false, false, nothing, 0.0, Cint(-1))
+            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -146,6 +152,7 @@ function raw_write(c::Connection, data::Vector{UInt8})
         # non-blocking (#188), so a wait yields to other tasks: a Timer can
         # call cancel(c) while a TLS query runs.
         while true
+            c.tls == C_NULL && throw(SmartWireError("connection is closed"))
             n = @ccall "libssl".SSL_write(c.tls::Ptr{Cvoid}, data::Ptr{UInt8},
                                           length(data)::Cint)::Cint
             n == length(data) && return
@@ -159,7 +166,6 @@ end
 
 const SSL_ERROR_WANT_READ = Cint(2)
 const SSL_ERROR_WANT_WRITE = Cint(3)
-const UNBUFFERED_LIMIT = 65536   # a TCPSocket read up to this size waits, then copies
 
 # Waits until the TLS fd is readable (or writable). It yields to other tasks.
 # During a drain (#188) it obeys the drain deadline, and an interrupt is noted
@@ -173,26 +179,77 @@ function tls_wait(c::Connection, readable::Bool)
         ev = try
             poll_fd(RawFD(c.tls_fd), timeout; readable=readable, writable=!readable)
         catch e
-            (e isa InterruptException && c.draining) || rethrow()
+            (e isa InterruptException && c.draining && !c.close_requested) || rethrow()
             c.noted_interrupt = true
             continue
         end
+        # the connection can be closed while this task waited
+        (c.closed || c.tls == C_NULL || c.tls_fd < 0) && throw(SmartWireError("connection is closed"))
         ev.timedout || return
     end
 end
 
-# A TCPSocket read of at most UNBUFFERED_LIMIT bytes waits for all of them and
-# only then takes them, so an interrupt during the wait loses no byte. During
-# a drain the interrupt is noted and the read goes on.
-function sock_read(c::Connection, n::Integer)
+# Reads at least 1 and at most k bytes. The wait (eof) takes no byte, so an
+# interrupt during it loses nothing. During a drain the interrupt is noted and
+# the read goes on (unless close() asked the task to stop).
+function sock_read_some(c::Connection, k::Integer)
     while true
         try
-            return read(c.sock, n)
+            eof(c.sock) && throw(SmartWireError("connection closed mid-message"))
+            return read(c.sock, min(k, bytesavailable(c.sock)))
         catch e
-            (e isa InterruptException && c.draining) || rethrow()
+            (e isa InterruptException && c.draining && !c.close_requested) || rethrow()
             c.noted_interrupt = true
         end
     end
+end
+
+function tls_read_some(c::Connection, k::Integer)
+    buf = Vector{UInt8}(undef, k)
+    while true
+        c.tls == C_NULL && throw(SmartWireError("connection is closed"))
+        r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid}, buf::Ptr{UInt8}, k::Cint)::Cint
+        r > 0 && return resize!(buf, r)
+        err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, r::Cint)::Cint
+        err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
+            throw(SmartWireError("SSL_read failed"))
+        tls_wait(c, err == SSL_ERROR_WANT_READ)
+    end
+end
+
+buffered(c::Connection) = length(c.rbuf) - c.rpos + 1
+
+# Make at least n bytes available in the read buffer. Each read appends at
+# once, so an interrupt between reads keeps every byte read so far.
+function fill_buf!(c::Connection, n::Integer)
+    while buffered(c) < n
+        k = min(n - buffered(c), READ_CHUNK)
+        append!(c.rbuf, c.tls == C_NULL ? sock_read_some(c, k) : tls_read_some(c, k))
+    end
+end
+
+function take_buf!(c::Connection, n::Integer)
+    v = c.rbuf[c.rpos:c.rpos+n-1]
+    c.rpos += n
+    if c.rpos > length(c.rbuf)
+        empty!(c.rbuf); c.rpos = 1
+    elseif c.rpos > READ_CHUNK
+        c.rbuf = c.rbuf[c.rpos:end]; c.rpos = 1
+    end
+    v
+end
+
+const STANDARD_TYPES = "ZCTDXYNPLEIK"
+
+# #188: read the next message whole into the buffer (type, marker, length,
+# body) before any of it is taken. Other message types (external tables)
+# have other framing and are not read ahead.
+function prefetch_message!(c::Connection)
+    fill_buf!(c, 1)
+    occursin(Char(c.rbuf[c.rpos]), STANDARD_TYPES) || return
+    fill_buf!(c, 9)
+    len = ntoh(reinterpret(Int32, c.rbuf[c.rpos+5:c.rpos+8])[1])
+    0 <= len <= MAX_MESSAGE_BYTES && fill_buf!(c, 9 + len)
 end
 
 # #68: a server length is bounded (as .NET MaxMessageBytes), and the TLS path
@@ -205,36 +262,9 @@ const MAX_EXT_NAME = 65536
 function read_n(c::Connection, n::Integer)::Vector{UInt8}
     (n < 0 || n > MAX_MESSAGE_BYTES) && throw(SmartWireError("malformed server message: length $n out of range"))
     n == 0 && return UInt8[]
-    if c.tls == C_NULL
-        n <= UNBUFFERED_LIMIT && return check_len(sock_read(c, n), n)
-        buf = Vector{UInt8}(undef, n); got = 0
-        while got < n
-            k = min(n - got, UNBUFFERED_LIMIT)
-            copyto!(buf, got + 1, check_len(sock_read(c, k), k), 1, k)
-            got += k
-        end
-        return buf
-    end
-    buf = Vector{UInt8}(undef, min(n, READ_CHUNK)); got = 0
-    while got < n
-        got == length(buf) && resize!(buf, min(n, 2 * length(buf)))
-        r = @ccall "libssl".SSL_read(c.tls::Ptr{Cvoid},
-                                     (pointer(buf) + got)::Ptr{UInt8},
-                                     (length(buf) - got)::Cint)::Cint
-        if r > 0
-            got += r
-            continue
-        end
-        err = @ccall "libssl".SSL_get_error(c.tls::Ptr{Cvoid}, r::Cint)::Cint
-        err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) ||
-            throw(SmartWireError("SSL_read failed"))
-        tls_wait(c, err == SSL_ERROR_WANT_READ)
-    end
-    buf
+    fill_buf!(c, n)
+    take_buf!(c, n)
 end
-
-check_len(buf, n) = length(buf) == n ? buf :
-    throw(SmartWireError("connection closed mid-message"))
 
 read_byte(c::Connection) = read_n(c, 1)[1]
 read_i32(c::Connection) = ntoh(reinterpret(Int32, read_n(c, 4))[1])
@@ -423,6 +453,18 @@ function connect(; host::String, database::String, user::String,
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
+    try
+        connect_session!(c, user, password, security_level, kerberos, ssl_verify,
+                         ssl_root_cert, database)
+    catch
+        close_now(c)    # every refusal and error closes the socket (and TLS state)
+        rethrow()
+    end
+    c
+end
+
+function connect_session!(c::Connection, user, password, security_level, kerberos,
+                          ssl_verify, ssl_root_cert, database)
 
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     version = 6
@@ -552,7 +594,8 @@ function connect(; host::String, database::String, user::String,
             # failed ("connection closed mid-message", losing the server's
             # reason) or blocked. Same approach as the C port's single
             # short read.
-            e = String(readavailable(c.sock))
+            buffered(c) == 0 && fill_buf!(c, 1)
+            e = String(take_buf!(c, buffered(c)))
             throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
         end
     end
@@ -585,14 +628,29 @@ function close(c::Connection)
             end
             sleep(0.02)
         end
-        c.running != 0 && @warn "smartwire: the statement in another task did not end " *
-            "within $(limit) s after the cancel; closing the connection"
+        if c.running != 0
+            @warn "smartwire: the statement in another task did not end " *
+                "within $(limit) s after the cancel; closing the connection"
+            # Never free the socket under a task that waits on it: that task
+            # closes the connection itself when it gets this interrupt.
+            c.close_requested = true
+            try
+                istaskdone(t) || schedule(t, InterruptException(); error=true)
+            catch e
+                @warn "smartwire: could not interrupt the query task" exception = e
+            end
+            t1 = time()
+            while c.running != 0 && time() - t1 < CANCEL_SECONDS
+                sleep(0.02)
+            end
+        end
     end
     close_now(c)
 end
 
 function close_now(c::Connection)
     c.closed = true
+    empty!(c.rbuf); c.rpos = 1
     if c.tls != C_NULL
         @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
         @ccall "libssl".SSL_CTX_free(c.tls_ctx::Ptr{Cvoid})::Cvoid
@@ -764,7 +822,14 @@ query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(
 
 function run_query(c::Connection, sql::String)::Result
     c.tx_tag = nothing
-    raw_write(c, query_msg(sql))
+    try
+        raw_write(c, query_msg(sql))
+    catch
+        # A partial send leaves part of the SQL on the wire. No statement runs
+        # yet, so the close is safe.
+        close_now(c)
+        rethrow()
+    end
 
     columns = Tuple{String,Int32}[]
     rows = Vector{Union{String,Missing}}[]
@@ -775,8 +840,9 @@ function run_query(c::Connection, sql::String)::Result
     try
         while true
             c.at_boundary = true
-            r = Char(read_byte(c))
+            prefetch_message!(c)
             c.at_boundary = false
+            r = Char(read_byte(c))
             read_n(c, 4)    # 4-byte marker follows every control byte
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
                 # GH #5: the server is ready again, so the connection is back in
@@ -863,7 +929,9 @@ function run_query(c::Connection, sql::String)::Result
         # drain, then raise the interrupt. Anywhere else the read position is
         # unknown, so the only safe end is a close.
         if e isa InterruptException && !c.closed
-            if c.at_boundary
+            if c.close_requested
+                close_now(c)     # close() from another task gave up waiting
+            elseif c.at_boundary
                 c.at_boundary = false
                 recover!(c, sql)
             else
@@ -971,11 +1039,14 @@ function recover!(c::Connection, sql::String)
         # A second Ctrl-C waits until the drain is over: Julia raises it then.
         disable_sigint() do
             cancel(c)
-            ok = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
-            if ok && rollback_needed(c, sql)
-                ok = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
+            why = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
+            if why === nothing && rollback_needed(c, sql)
+                why = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
             end
-            ok || close_now(c)
+            if why !== nothing
+                close_now(c)     # close first, at the deadline; then log
+                @warn "smartwire: the cancelled statement $why; the connection is closed"
+            end
         end
         c.noted_interrupt &&
             @warn "smartwire: a second interrupt arrived during the drain; it was held until the drain ended"
@@ -984,12 +1055,11 @@ function recover!(c::Connection, sql::String)
     end
 end
 
-const STANDARD_TYPES = "ZCTDXYNPLEIK"
-
 # Reads to 'Z' within ONE absolute deadline. At half the deadline it sends the
 # CancelRequest once more (a first cancel can be lost); only the full deadline
-# closes. Returns false on the deadline or on a protocol error.
-function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Bool=false)::Bool
+# closes. Returns nothing at 'Z', or the reason on the deadline or on a
+# protocol error.
+function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Bool=false)
     c.deadline = time() + secs
     expired = Ref(false)
     # plaintext reads end when the socket closes; TLS waits obey c.deadline
@@ -1002,15 +1072,14 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
             occursin(r, STANDARD_TYPES) ||
                 throw(SmartWireError("unexpected message type $(repr(r)) while draining"))
             read_n(c, 4)
-            r == 'I' && continue
+            # every standard message, 'I' too (length 1, NUL body), has a length
             body = read_body(c)
             r == 'C' && note_tx_tag!(c, split(String(body), '\0')[1])
-            r == 'Z' && return true
+            r == 'Z' && return nothing
         end
     catch e
-        why = expired[] || c.deadline <= time() ? "did not end within $(secs) s" : "failed ($(sprint(showerror, e)))"
-        @warn "smartwire: the cancelled statement $why; closing the connection"
-        return false
+        return expired[] || c.deadline <= time() ? "did not end within $(secs) s" :
+            "failed ($(sprint(showerror, e)))"
     finally
         Base.close(timer)
         half === nothing || Base.close(half)
