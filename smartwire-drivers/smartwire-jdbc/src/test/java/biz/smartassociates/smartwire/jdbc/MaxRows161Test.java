@@ -51,7 +51,8 @@ public class MaxRows161Test {
         same("WITH ... INSERT", "WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM x", 200);
         same("WITH ... DELETE", "WITH x AS (SELECT 1) DELETE FROM t", 200);
         same("backslash in quoted text", "SELECT 'it\\'s; x' FROM t", 200);
-        same("nested block comment", "SELECT 1 /* a /* b */ ; c */", 200);
+        // #185: block comments nest, as on the server; the ';' is inside the comment.
+        rw("nested block comment", "SELECT 1 /* a /* b */ ; c */", "SELECT 1 /* a /* b */ ; c */\nLIMIT 200");
         rw("INTO inside a subquery string is fine", "SELECT 'INSERT INTO' FROM t", "SELECT 'INSERT INTO' FROM t\nLIMIT 200");
         rw("CRLF line ends", "SELECT 1\r\n-- c\r\n", "SELECT 1\r\n-- c\r\n\nLIMIT 200");
         System.out.println("MaxRows161Test: " + checks + " checks passed");

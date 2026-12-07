@@ -4,7 +4,7 @@ import java.util.*;
 /**
  * Live proof for the Statement fixes #149 (empty SQL), #150 (multiple
  * results), #151 (notices as SQLWarning), #141 (no user), #138 (batches)
- * and #183 (unset parameters).
+ * #183 (unset parameters) and #185 (nested block comments).
  *
  *   SMARTWIRE_TEST_HOSTS     comma-separated appliances
  *   SMARTWIRE_TEST_USER      NPS user
@@ -42,6 +42,7 @@ public class StatementE2E {
                     noUser(h, db);
                     batches(h, c);
                     unsetParams(h, c);
+                    nestedComments(h, c);
                 } finally {
                     exec(c, "DROP TABLE SWJ_150", true); exec(c, "DROP TABLE SWJ_138", true); exec(c, "DROP TABLE SWJ_138D", true); exec(c, "DROP TABLE SWJ_183", true);
                 }
@@ -311,6 +312,27 @@ public class StatementE2E {
             check(h, "#183 only the setNull row reached the table",
                 one(s, "SELECT COUNT(*) FROM SWJ_183") == 1 && one(s, "SELECT COUNT(*) FROM SWJ_183 WHERE a = 1 AND b IS NULL") == 1, "");
             check(h, "#183 after the refusals: SELECT 42 returns 42", one(s, "SELECT 42") == 42, "");
+        }
+    }
+
+    /** #185: NPS nests block comments; the driver's lexers follow the same rule. */
+    static void nestedComments(String h, Connection c) throws Exception {
+        try (Statement s = c.createStatement()) {
+            check(h, "#185 '/* a /* b */ */ SELECT 6' returns 6", one(s, "/* a /* b */ */ SELECT 6") == 6, "");
+            boolean rs = s.execute("/* a /* b */ SELECT 7 */");
+            check(h, "#185 '/* a /* b */ SELECT 7 */' has no statement", !rs && s.getResultSet() == null, "");
+            s.setMaxRows(1);
+            try (ResultSet r = s.executeQuery("/* a /* b */ */ SELECT 1 UNION ALL SELECT 2 /* x /* LIMIT 9 */ */")) {
+                check(h, "#185 maxRows 1 after a nested comment: 1 row", all(r).size() == 1, "");
+            }
+            s.setMaxRows(0);
+            check(h, "#185 after the comments: SELECT 42 returns 42", one(s, "SELECT 42") == 42, "");
+        }
+        try (PreparedStatement ps = c.prepareStatement("/* x /* ? */ ? */ SELECT ?")) {
+            ps.setInt(1, 5);
+            try (ResultSet r = ps.executeQuery()) {
+                check(h, "#185 prepared: one placeholder after the nested comment, returns 5", first(r) == 5, "");
+            }
         }
     }
 

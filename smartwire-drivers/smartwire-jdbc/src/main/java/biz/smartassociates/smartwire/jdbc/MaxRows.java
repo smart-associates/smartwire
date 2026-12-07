@@ -8,8 +8,9 @@ package biz.smartassociates.smartwire.jdbc;
  * unchanged, and the wire layer stores at most n rows of it.
  *
  * <p>The lexer skips quoted text ('...' and "..."), line comments and block
- * comments, and tracks parentheses. It leaves the SQL unchanged when it is
- * not certain: a backslash in quoted text, a nested block comment, or a
+ * comments (nested, as on the server: #185), and tracks parentheses. It
+ * leaves the SQL unchanged when it is not certain: a backslash in quoted
+ * text, an unterminated comment, or a
  * top-level word that writes data (INTO, INSERT, UPDATE, ...). It tracks parentheses, so a LIMIT or a ';' inside a subquery,
  * a string or a comment does not count. A trailing ';' stays at the end:
  * the LIMIT goes before it, on a new line, so a trailing line comment
@@ -46,10 +47,9 @@ final class MaxRows {
                 int j = sql.indexOf('\n', i);
                 i = j < 0 ? n : j + 1;
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
-                int j = sql.indexOf("*/", i + 2);
-                if (j < 0) return sql;
-                if (sql.indexOf("/*", i + 2) >= 0 && sql.indexOf("/*", i + 2) < j) return sql;   // nested: not certain
-                i = j + 2;
+                int j = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);   // #185: nested
+                if (j < 0) return sql;                          // unterminated: leave it to the server
+                i = j;
             } else if (c == '(') { depth++; i++; }
             else if (c == ')') { depth--; i++; }
             else if (c == ';') {
