@@ -68,6 +68,8 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
         let r = c.query(sql);
         ck.check(&format!("A {sql:?} refused"), r.as_ref().is_err_and(|e| e.0.contains("empty")), || format!("{r:?}"));
     }
+    let r = c.query("\0");
+    ck.check("A NUL SQL refused", r.as_ref().is_err_and(|e| e.0.contains("NUL")), || format!("{r:?}"));
     for sql in ["-- c", "/* c */"] {
         let r = c.query(sql);
         ck.check(&format!("A {sql:?} gives no result"), matches!(r, Ok(None)), || format!("{r:?}"));

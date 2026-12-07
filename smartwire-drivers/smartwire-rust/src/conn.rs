@@ -1023,6 +1023,7 @@ impl Connection {
     /// Open a transaction (sends BEGIN). Errors: `25001` when one is
     /// already open, `25P02` when the open one failed (roll it back first).
     pub fn begin(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when refused
         if self.tx_failed { return Err(Error(TX_ABORTED.into())); }
         if self.in_tx {
             return Err(Error("[25001] begin: a transaction is already open; nothing was sent".into()));
@@ -1038,6 +1039,7 @@ impl Connection {
     /// driver sends ROLLBACK and returns `40000`: nothing is committed.
     /// Without an open transaction it returns `25000` and sends nothing.
     pub fn commit(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when refused
         if !self.in_tx {
             return Err(Error("[25000] commit: no transaction is open; nothing was sent".into()));
         }
@@ -1061,6 +1063,7 @@ impl Connection {
     /// Roll back the open transaction (sends ROLLBACK). Without an open
     /// transaction this does nothing and sends nothing.
     pub fn rollback(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when nothing is sent
         if !self.in_tx { return Ok(()); }
         self.run("ROLLBACK")?;
         if self.in_tx {
@@ -1088,9 +1091,11 @@ impl Connection {
 
     /// (#158) Run `sql` and follow the transaction state from its tags.
     fn run(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        // (#158) Notices belong to one call: clear them before any refusal,
+        // or a refused call shows the notices of the call before it.
+        self.notices.clear();
         if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
             self.results.clear();
-            self.notices.clear();
             if first_keyword_is(sql, "COMMIT") {
                 return Err(self.roll_back_failed_tx());
             }
@@ -1138,13 +1143,20 @@ impl Connection {
     fn run_untracked(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
         self.results.clear();
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
-        self.notices.clear();   // (#158) notices belong to one statement
         // (#158) Refuse empty or blank SQL on the client and send nothing.
         // There is nothing to run, and an empty query is almost always a
         // caller defect (an unset variable, a failed template), so it must
         // not read as a successful statement.
         if sql.trim().is_empty() {
             return Err(Error("empty SQL: the statement is empty or only blanks; nothing was sent".into()));
+        }
+        // (#158) The simple-query message ends the SQL text at the first NUL,
+        // so the server would run only the part before it ("\0" alone gives
+        // an EmptyQueryResponse). Refuse instead of running a different
+        // statement than the caller wrote.
+        if sql.contains('\0') {
+            return Err(Error("SQL contains a NUL byte: the server would ignore the text after it; \
+                              nothing was sent".into()));
         }
         self.reached_ready = false;
         let result = self.query_inner(sql).map(|()| std::mem::take(&mut self.results));
@@ -1239,11 +1251,13 @@ impl Connection {
                     }
                     return Ok(());
                 }
-                // EmptyQueryResponse (comment-only SQL): no length field.
-                // (#158) Do NOT return here: the server sends 'Z' after it.
-                // Returning left that 'Z' in the stream, so every later
-                // query read the answer of the query before it.
-                b'I' => {}
+                // EmptyQueryResponse, for SQL that is empty for the server.
+                // Measured on NPS 7.2 and 11.2: the marker, an int32 length
+                // (1) and a body (one NUL), then 'Z'. (#158) Read the body,
+                // and do NOT return here: returning left the 'Z' in the
+                // stream, so every later query read the answer of the query
+                // before it.
+                b'I' => { self.read_body()?; }
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
                     let mut p = Cursor::new(&body);
@@ -1354,12 +1368,12 @@ impl Connection {
     }
 
     /// After a server error: consume messages up to ReadyForQuery so the
-    /// connection stays usable. Only length-framed messages follow an error.
+    /// connection stays usable. Every message here is length-framed, 'I'
+    /// too (measured on NPS 7.2 and 11.2).
     fn drain_to_ready(&mut self) -> Result<()> {
         loop {
             let r = self.read_byte()?;
             self.read_n(4)?;
-            if r == b'I' { continue; }
             self.read_body()?;
             if r == b'Z' { return Ok(()); }
         }
@@ -2751,7 +2765,10 @@ mod tests {
             .map(|s| String::from_utf8_lossy(&s[5..]).into_owned()).collect()
     }
     fn ready() -> Vec<u8> { frame(b'Z', &[]) }
-    fn empty_query() -> Vec<u8> { vec![b'I', 0, 0, 0, 0] }
+    /// EmptyQueryResponse as measured on NPS 7.2 and 11.2 (SQL "\0"): the
+    /// marker, an int32 length 1 and a 1-byte body. 'Z' follows.
+    fn empty_query() -> Vec<u8> { vec![b'I', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0] }
+    fn measured_ready() -> Vec<u8> { vec![b'Z', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0] }
     fn tag(t: &str) -> Vec<u8> { frame(b'C', format!("{t}\0").as_bytes()) }
     fn notice(t: &str) -> Vec<u8> { frame(b'N', format!("{t}\0").as_bytes()) }
     fn error(t: &str) -> Vec<u8> { frame(b'E', format!("{t}\0").as_bytes()) }
@@ -2780,7 +2797,7 @@ mod tests {
 
     // ---- (#158 A) empty, blank and comment-only SQL ------------------------
 
-    /// NPS answers comment-only SQL with 'I' (no length field) and THEN 'Z'.
+    /// NPS answers SQL that is empty for the server with 'I' and THEN 'Z'.
     /// Returning at 'I' left the 'Z' in the stream: the next query read it
     /// as its answer, and every later query read the answer of the one
     /// before.
@@ -3247,6 +3264,91 @@ mod tests {
         c.query("SHOW Y").unwrap();
         assert_eq!(c.notices().len(), 1);
         assert!(c.notices()[0].len() <= MAX_NOTICE_BYTES);
+    }
+
+    // ---- (#158 re-review) ---------------------------------------------------
+
+    /// The measured 'I' frame has a length and a body. Reading no length
+    /// left "00 00 00 01 00" in the stream: "unexpected message type 0x00".
+    #[test]
+    fn empty_query_response_with_measured_bytes() {
+        let mut input = empty_query();
+        input.extend(measured_ready());
+        input.extend(select_answer("42"));
+        input.extend(error("ERROR:  x"));          // an error, then 'I' while draining
+        input.extend(empty_query());
+        input.extend(measured_ready());
+        input.extend(select_answer("43"));
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("SELECT ''").expect("'I' is no error").is_none());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert!(c.query("SELECT x").unwrap_err().0.contains("ERROR:  x"));
+        assert!(!c.closed, "the drain read the 'I' frame");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+    }
+
+    /// The server ends the SQL text at a NUL byte, so "SELECT 1\0; DROP .."
+    /// would run only a part of what the caller wrote. Refuse, send nothing.
+    #[test]
+    fn sql_with_a_nul_byte_is_refused_and_not_sent() {
+        let (server, mut c) = scripted(&select_answer("1"));
+        for sql in ["\0", "SELECT 1\0; SELECT 2"] {
+            let e = c.query(sql).expect_err("NUL must be refused");
+            assert!(e.0.contains("NUL"), "{sql:?}: {}", e.0);
+        }
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert_eq!(sent_queries(server, c), ["SELECT 1"]);
+    }
+
+    /// Every public call starts with no notices, also when it is refused
+    /// before anything is sent.
+    #[test]
+    fn refused_calls_do_not_keep_old_notices() {
+        let mut input = Vec::new();
+        for _ in 0..4 {
+            input.extend(notice("NOTICE:  old"));
+            input.extend(tag("SHOW"));
+            input.extend(ready());
+        }
+        input.extend(answer(&["BEGIN"]));
+        input.extend(notice("NOTICE:  old"));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query("SHOW A").unwrap();
+        assert!(c.commit().is_err(), "no transaction");
+        assert!(c.notices().is_empty(), "commit() refusal");
+        c.query("SHOW A").unwrap();
+        assert!(c.query("  ").is_err());
+        assert!(c.notices().is_empty(), "empty SQL refusal");
+        c.query("SHOW A").unwrap();
+        c.rollback().unwrap();
+        assert!(c.notices().is_empty(), "rollback() with nothing to do");
+        c.query("SHOW A").unwrap();
+        c.begin().unwrap();
+        c.query("SHOW A").unwrap();
+        assert!(c.begin().is_err(), "nested begin");
+        assert!(c.notices().is_empty(), "begin() refusal");
+        c.closed = true;
+        c.notices.push("NOTICE:  old".into());
+        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+        assert!(c.notices().is_empty(), "connection closed refusal");
+    }
+
+    /// Guard drop: the ROLLBACK fails with a server error while the
+    /// connection is still open. The drop must close the connection.
+    #[test]
+    fn guard_drop_closes_when_rollback_gets_a_server_error() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  rollback refused"));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        {
+            let _tx = c.transaction().unwrap();
+        }
+        assert!(c.closed, "the drop must close after a failed ROLLBACK");
+        assert!(!c.in_transaction());
+        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.

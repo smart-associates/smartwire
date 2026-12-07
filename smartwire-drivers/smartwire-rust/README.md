@@ -74,8 +74,8 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   transaction, the error fails it, and the rollback drops the changes.
 - `notices()` holds the notices of the last call, for all its statements, at
   most 100 notices and 1 MiB. The oldest drop first.
-- Empty or blank SQL fails on the client and sends nothing. It does not fail
-  an open transaction.
+- Empty or blank SQL, and SQL with a NUL byte, fail on the client and send
+  nothing. They do not fail an open transaction.
 - An error before the end of the server answer (an I/O error, an unknown
   message, a server cancel) closes the connection. The server then rolls
   back an open transaction.
