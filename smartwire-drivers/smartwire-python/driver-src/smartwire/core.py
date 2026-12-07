@@ -1612,7 +1612,18 @@ class Connection():
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None,
-            session=None):
+            session=None, require_forward_secrecy=False):
+        # #134: checked before any network I/O, as the session settings.
+        self._require_forward_secrecy = handshake.parse_bool_option(
+            "require_forward_secrecy", require_forward_secrecy)
+        # securityLevel 1 ("only unsecured") never attempts TLS.
+        if self._require_forward_secrecy and securityLevel == 1:
+            raise InterfaceError(handshake.CLEARTEXT_REFUSAL)
+        # Amendment 2: at "prefer unsecured" (0) the server answers 'N', so
+        # the option would refuse a server that offers TLS. Ask for TLS as
+        # "prefer secured" (2) does; a server without TLS is still refused.
+        if self._require_forward_secrecy and securityLevel == 0:
+            securityLevel = 2
         # Session settings (#102, docs/session-settings.md). Resolved and
         # checked before any network I/O: a bad name, value or file fails
         # here, and no socket is opened.
@@ -2050,10 +2061,17 @@ class Connection():
             COPY_OUT_RESPONSE: self.handle_COPY_OUT_RESPONSE}
 
         self._announced_client_type = handshake.ANNOUNCED_CLIENT_TYPE
-        hs = handshake.Handshake(self._usock, self._sock, ssl, self.log,
-                                 host=self.host, kerberos=self._kerberos)
-        response = hs.startup(database, securityLevel,
-                              user, password, pgOptions)
+        hs = handshake.Handshake(
+            self._usock, self._sock, ssl, self.log, host=self.host,
+            kerberos=self._kerberos,
+            require_forward_secrecy=self._require_forward_secrecy)
+        try:
+            response = hs.startup(database, securityLevel,
+                                  user, password, pgOptions)
+        except BaseException:
+            # #134 review: close the TCP session at once on a failed login.
+            hs.close_hard()
+            raise
 
         if response is not False:
             # After a TLS upgrade the handshake holds a new socket and a new
@@ -2067,6 +2085,7 @@ class Connection():
             self._backend_key_data = getattr(hs, "backend_key_data", None)
         else:
             why = hs.server_error
+            hs.close_hard()
             raise ProgrammingError(
                 "Error in handshake" + (": " + why if why else ""))
 
