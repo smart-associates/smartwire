@@ -14,6 +14,7 @@ Run: python3 test/transactions_157_driver_test.py
 import logging
 import os
 import re
+import socket
 import struct
 import sys
 import warnings
@@ -60,6 +61,8 @@ class FakeNps:
         self.in_tx = False
         self.aborted = False
         self.dead = False
+        self.cut = None        # (exception, bytes still delivered) on read
+        self.write_exc = None  # an exception for the next write
         self.sent = []
         self.out = bytearray(4)  # length word of the login ReadyForQuery
         store.sessions.append(self)
@@ -78,6 +81,10 @@ class FakeNps:
         buf = bytes(buf)
         if buf == core.TERMINATE_MSG or self.dead:
             return len(buf)
+        if self.write_exc is not None:
+            exc, self.write_exc = self.write_exc, None
+            self.dead = True
+            raise exc
         assert buf[:1] == b"P", buf
         sql = buf[5:].rstrip(b"\x00").decode()
         self.sent.append(sql)
@@ -96,6 +103,13 @@ class FakeNps:
     def read(self, n):
         if self.dead:
             return b""  # the server closed the socket (DROP SESSION)
+        if self.cut is not None:
+            exc, left = self.cut
+            if left < n:
+                # The socket fails here: a raw OSError, as a real socket.
+                self.cut, self.dead = None, True
+                raise exc
+            self.cut = (exc, left - n)
         assert len(self.out) >= n, "driver reads past the server answer"
         data = bytes(self.out[:n])
         del self.out[:n]
@@ -339,6 +353,89 @@ def test_is_disconnect_classes():
     for e in no:
         assert d.is_disconnect(e, None, None) is False, repr(e)
     print("ok   #186: is_disconnect true for closed connections only")
+
+
+def _lost_socket(make_cut, what):
+    """#186: the socket fails with a raw OSError. SQLAlchemy must see a
+    disconnect: the connection is invalidated, the next checkout is new."""
+    st = Store()
+    eng = _engine(st)
+    with eng.connect() as c:
+        first = _raw(c)
+        c.exec_driver_sql("SELECT 1")
+        c.commit()
+    make_cut(first.fake)
+    with eng.connect() as c:
+        try:
+            c.exec_driver_sql("SELECT 1")
+        except sa_exc.DBAPIError as e:
+            assert e.connection_invalidated, "%s: not invalidated (%r)" % (
+                what, e.orig)
+        except OSError as e:
+            raise AssertionError("%s: raw %r reached the caller, the pool "
+                                 "keeps the connection" % (what, e))
+        else:
+            raise AssertionError("%s: raised nothing" % what)
+    with eng.connect() as c:
+        assert _raw(c) is not first, "%s: the pool gave out the dead " \
+            "connection" % what
+        assert c.exec_driver_sql("SELECT 7").scalar() == 7
+    print("ok   #186: %s is a disconnect; the pool reconnects" % what)
+
+
+def test_reset_between_answers():
+    def cut(srv):
+        srv.cut = (ConnectionResetError(104, "Connection reset by peer"), 0)
+    _lost_socket(cut, "ConnectionResetError between answers")
+
+
+def test_reset_mid_answer():
+    def cut(srv):
+        srv.cut = (ConnectionResetError(104, "Connection reset by peer"), 14)
+    _lost_socket(cut, "ConnectionResetError mid-answer")
+
+
+def test_timeout_inside_a_message():
+    def cut(srv):
+        srv.cut = (socket.timeout("timed out"), 7)
+    _lost_socket(cut, "socket.timeout inside a message")
+
+
+def test_broken_pipe_on_send():
+    def cut(srv):
+        srv.write_exc = BrokenPipeError(32, "Broken pipe")
+    _lost_socket(cut, "BrokenPipeError on send")
+
+
+def test_is_disconnect_os_errors():
+    d = _engine(Store()).dialect
+    yes = [ConnectionResetError(104, "reset"), BrokenPipeError(32, "pipe"),
+           ConnectionAbortedError(103, "aborted"), socket.timeout("t")]
+    no = [FileNotFoundError(2, "No such file", "/data/x.csv"),
+          PermissionError(13, "Permission denied", "/data/x.csv"),
+          core.InterfaceError("connection busy: another thread runs a "
+                              "statement on this connection")]
+    for e in yes:
+        assert d.is_disconnect(e, None, None) is True, repr(e)
+    for e in no:
+        assert d.is_disconnect(e, None, None) is False, repr(e)
+    print("ok   #186: socket OSErrors are disconnects; file errors and "
+          "'connection busy' are not")
+
+
+
+def test_close_of_a_dead_connection_is_quiet():
+    """#186: after a disconnect the driver has closed the connection; the
+    pool's close must not raise (SQLAlchemy logged it as an error)."""
+    conn = _connection(Store())
+    conn.fake.cut = (ConnectionResetError(104, "reset"), 0)
+    try:
+        conn.cursor().execute("SELECT 1")
+    except (OSError, core.Error):
+        pass
+    assert conn._sock is None, "the driver did not close the dead link"
+    _engine(Store()).dialect.do_close(conn)  # must not raise
+    print("ok   #186: do_close of a dead connection raises nothing")
 
 
 if __name__ == "__main__":

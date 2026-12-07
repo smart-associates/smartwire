@@ -6,6 +6,7 @@ from . import processors
 from .base import NetezzaExecutionContext, NetezzaDialect, log
 from sqlalchemy import exc, types as sqltypes, util
 import decimal
+import socket
 from .base import DATETIME
 
 class _netezzaNumeric_smartwire(sqltypes.Numeric):
@@ -141,21 +142,95 @@ class NetezzaDialect_smartwire(NetezzaDialect):
                          "communication error", "malformed server message",
                          "connection closed")
 
+    # #186: the socket errors that mean the link to the server is gone.
+    # The driver can raise one of them raw, before it marks the connection
+    # closed. Other OSErrors (a local_data_dir file that is missing or not
+    # readable) leave the connection usable and are not disconnects.
+    _socket_errors = (ConnectionError, socket.timeout)
+
+    def _dbapi_module(self):
+        return self.loaded_dbapi if hasattr(self, "loaded_dbapi") \
+            else self.dbapi
+
+    def _lost_socket(self, e, connection=None):
+        if isinstance(e, self._socket_errors):
+            return True
+        # Any OSError after which the driver closed the connection.
+        raw = self._raw(connection) if connection is not None else None
+        return (isinstance(e, OSError) and raw is not None
+                and getattr(raw, "_sock", True) is None)
+
     def is_disconnect(self, e, connection, cursor):
         # #186: without this, SQLAlchemy kept a dead connection in the pool
         # and gave it out again. A failed transaction (TransactionAborted,
         # TransactionRolledBack) is not a disconnect: rollback() ends it and
-        # the connection stays in the pool.
-        dbapi = self.loaded_dbapi if hasattr(self, "loaded_dbapi") \
-            else self.dbapi
+        # the connection stays in the pool. "connection busy" (two threads
+        # on one connection) is not a disconnect either.
+        dbapi = self._dbapi_module()
         core = getattr(dbapi, "core", None)
         closed_cls = getattr(core, "ConnectionClosedError", None)
         if closed_cls is not None and isinstance(e, closed_cls):
             return True
+        if isinstance(e, OSError):
+            return self._lost_socket(e, connection)
         if isinstance(e, dbapi.InterfaceError):
             text = str(e).lower()
             return any(t in text for t in self._disconnect_texts)
         return False
+
+    def _wrap_lost_socket(self, e, connection):
+        """SQLAlchemy asks is_disconnect() only for DBAPI errors, so a raw
+        socket OSError from the driver left the dead connection in the pool
+        (#186). Raise it as the driver's ConnectionClosedError instead."""
+        if isinstance(e, OSError) and self._lost_socket(e, connection):
+            closed = getattr(getattr(self._dbapi_module(), "core", None),
+                             "ConnectionClosedError", None)
+            if closed is not None:
+                raise closed("connection lost: %r" % (e,)) from e
+
+    def do_execute(self, cursor, statement, parameters, context=None):
+        try:
+            cursor.execute(statement, parameters)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_execute_no_params(self, cursor, statement, context=None):
+        try:
+            cursor.execute(statement)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_executemany(self, cursor, statement, parameters, context=None):
+        try:
+            cursor.executemany(statement, parameters)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_commit(self, dbapi_connection):
+        try:
+            dbapi_connection.commit()
+        except OSError as e:
+            self._wrap_lost_socket(e, dbapi_connection)
+            raise
+
+    def do_rollback(self, dbapi_connection):
+        try:
+            dbapi_connection.rollback()
+        except OSError as e:
+            self._wrap_lost_socket(e, dbapi_connection)
+            raise
+
+    def do_close(self, dbapi_connection):
+        # The driver raises ConnectionClosedError on close() of a closed
+        # connection (DBAPI rule). After a disconnect (#186) the driver has
+        # closed it already: SQLAlchemy would log that as an error on every
+        # invalidation. Skip close() then.
+        if getattr(dbapi_connection, "_sock", True) is None:
+            return
+        dbapi_connection.close()
 
     def get_isolation_level(self, connection):
         # Read the connection, not the engine setting: SQLAlchemy restores

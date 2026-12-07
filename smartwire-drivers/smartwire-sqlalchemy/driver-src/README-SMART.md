@@ -157,6 +157,12 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   "malformed server message", "connection closed"). SQLAlchemy then drops
   the dead connection; before, the pool gave it out again. Failed
   transactions and other `InterfaceError`s ("Cursor closed") are not
-  disconnects. Tests: `test/transactions_157_driver_test.py` (the real
+  disconnects. The raw socket errors that the driver can raise first
+  (`ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`,
+  `socket.timeout`) are disconnects too: the dialect raises them as
+  `ConnectionClosedError`, because SQLAlchemy asks `is_disconnect` only for
+  DBAPI errors. File errors of `local_data_dir` and "connection busy" are
+  not disconnects. `do_close` skips a connection the driver closed already.
+  Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
