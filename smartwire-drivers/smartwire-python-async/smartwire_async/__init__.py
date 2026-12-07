@@ -1531,6 +1531,18 @@ def _warn_unverified_tls_once() -> None:
           "<data-dir>/security/server-cert.pem.", file=_sys.stderr)
 
 
+def _forward_secret(protocol: str, cipher: str) -> bool:
+    """#134: True when the TLS session has forward secrecy. TLS 1.3 always
+    has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
+    has it: OpenSSL names ECDHE-*, DHE-* and the old EDH-*. A name without
+    them (for example AES256-SHA256, which NPS 7.2 negotiates) is static
+    RSA key transport."""
+    if protocol == "TLSv1.3":
+        return True
+    c = (cipher or "").upper()
+    return c.startswith(("ECDHE-", "DHE-", "EDH-"))
+
+
 def _build_ssl_context(ssl_verify, ssl_root_cert):
     """Build the client SSL context for the requested verification mode."""
     mode = (ssl_verify or "none").strip().lower()
@@ -1586,7 +1598,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   kerberos: bool = False,
                   ssl_verify: str = "none",
                   ssl_root_cert: str = None,
-                  local_data_dir: str = None) -> Connection:
+                  local_data_dir: str = None,
+                  require_forward_secrecy: bool = False) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS.
 
@@ -1616,6 +1629,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     process. A three-way rather than a boolean because a stock appliance
     certificate cannot satisfy hostname checking, so a boolean "verify" would
     offer a secure mode that is impossible to use.
+
+    require_forward_secrecy (#134): False (default) connects to a TLS
+      session without forward secrecy (TLS 1.2 with RSA key exchange, as NPS
+      7.2 negotiates) and logs one WARNING for the connection. True refuses
+      such a session: the driver closes the socket before the login sends
+      any user name, password or Kerberos token. The option needs TLS
+      (security_level 2 or 3); on a cleartext session it does nothing.
 
     kerberos=True: authenticate from the caller's Kerberos ticket cache
     (kinit) instead of a password — password is ignored in this mode. An
@@ -1692,6 +1712,20 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         writer._transport = new_transport          # noqa: SLF001
         reader._transport = new_transport          # type: ignore[attr-defined]
         c._tls = True
+        # #134: a session without forward secrecy can be decrypted later by
+        # anyone who gets the server's RSA key. Check it BEFORE the login.
+        ssl_obj = new_transport.get_extra_info("ssl_object")
+        proto = ssl_obj.version() if ssl_obj is not None else None
+        cipher = ssl_obj.cipher()[0] if ssl_obj is not None and ssl_obj.cipher() else None
+        if not _forward_secret(proto, cipher):
+            if require_forward_secrecy:
+                c._abandon()
+                raise SmartWireError(
+                    f"TLS session without forward secrecy ({proto} {cipher}) refused:"
+                    " require_forward_secrecy=True; nothing of the login was sent")
+            _log.warning("smartwire_async: TLS session without forward secrecy (%s %s) to %s:"
+                         " a recorded session can be decrypted later with the server's RSA key;"
+                         " set require_forward_secrecy to refuse such sessions", proto, cipher, host)
     elif sec == ord("E"):
         msg = await c._read_error_body()
         raise SmartWireError(f"secure_session: authentication failed: {msg} "

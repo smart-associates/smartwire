@@ -89,6 +89,22 @@ The reason: NPS 7.2 aborts the backend and restarts the whole system when a
 client closes its socket while a query runs. A protocol or decode error
 still closes the connection at once, because the stream position is unknown.
 
+## TLS forward secrecy
+
+After the TLS handshake the driver checks the session. TLS 1.3 and an
+ECDHE or DHE key exchange have forward secrecy. NPS 7.2 negotiates
+`TLSv1.2 AES256-SHA256`, which uses RSA key transport: anyone who later
+gets the server's RSA key can decrypt a recorded session. NPS 11.2
+negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
+
+- Default: the driver connects and logs one WARNING per connection
+  (logger `smartwire_async`).
+- `require_forward_secrecy=True`: the driver refuses such a session and
+  closes the socket before the login sends a user name, a password or a
+  Kerberos token.
+- The option needs TLS (`security_level` 2 or 3). On a cleartext session
+  it does nothing.
+
 ## Kerberos authentication
 
 ```python
