@@ -243,5 +243,34 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 150; kill 'KILL', getppid();
     check(defined $ci && defined $ei && $ci < $ei, "disconnect: the cancel must come before the close: @$rep");
     print "ok #188 disconnect from a signal handler mid-query: cancelled before the close\n";
 }
+{   # 9. A die from SIGINT mid-query: after the drain the driver restores the
+    # caller's pending alarm, and a second SIGINT noted during the drain is
+    # raised again when the statement has ended.
+    no warnings "once";
+    local $Smart::Wire::Client::DRAIN_SECONDS = 4;
+    my ($port, $pid, $r) = fake('DEAF');    # the drain lasts about 2 s
+    my $c = conn($port);
+    my ($ints, $fired) = (0, 0);
+    local $SIG{INT}  = sub { $ints++; die "int\n" };
+    local $SIG{ALRM} = sub { $fired = 1 };
+    my $parent = $$;
+    my $kid = fork // die; if (!$kid) { select(undef, undef, undef, 0.5); kill 'INT', $parent;
+                                        select(undef, undef, undef, 1.0); kill 'INT', $parent; exit 0 }
+    alarm 4;
+    my $t0 = time;
+    my $res = eval { $c->query('DEAF'); 1 };
+    my $err = $@;
+    waitpid($kid, 0);
+    check(!$res && $err eq "int\n", "sigint: the caller's die must come through, got: $err");
+    check($ints == 2, "sigint: the second SIGINT must be raised after the drain, handler ran $ints times");
+    select(undef, undef, undef, 0.1) while !$fired && time - $t0 < 6;
+    alarm 0;
+    check($fired, 'sigint: the caller\'s pending alarm must be restored after the drain');
+    my $q = eval { $c->query('SELECT 42') };
+    check($q && $q->{rows}[0][0] eq '42', "sigint: next query = 42 ($@)");
+    $c->disconnect;
+    report($pid, $r);
+    print "ok #188 SIGINT mid-query: pending alarm restored, second SIGINT raised after the drain\n";
+}
 kill 'KILL', $watchdog;
 exit($fail ? 1 : 0);

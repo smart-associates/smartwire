@@ -425,12 +425,24 @@ sub query {
     $self->{close_pending} = 0;
     my @res = eval { $self->_run_query($sql) };
     my $err = $@;
-    $self->_recover($sql) if $err && $self->{busy} && $self->{s};
+    my ($old_alarm, $t0, @noted) = (0, 0);
+    if ($err && $self->{busy} && $self->{s}) {
+        $t0 = Time::HiRes::time();
+        ($old_alarm, @noted) = $self->_recover($sql);
+    }
     $self->{running} = 0;
     if ($self->{close_pending}) {    # disconnect() during the statement
         $self->{close_pending} = 0;
         $self->_close_quietly;
     }
+    # Give the caller back its pending alarm (less the drain time), and raise
+    # again each signal that arrived during the drain: the caller's handlers
+    # run now that the statement has ended.
+    if ($old_alarm) {
+        my $left = $old_alarm - (Time::HiRes::time() - $t0);
+        alarm($left >= 1 ? int($left + 0.5) : 1);
+    }
+    kill $_, $$ for @noted;
     die $err if $err;
     return $res[0];
 }
@@ -604,12 +616,20 @@ sub _send_cancel {
 # A die while the statement ran: cancel, drain to 'Z' within ONE deadline,
 # roll back a transaction that a cancelled BEGIN or COMMIT left open, and
 # close only if that fails or the position is not known.
+# Returns the caller's pending alarm (seconds) and the signals that arrived
+# during the drain; query() restores the alarm and raises the signals again.
 sub _recover {
     my ($self, $sql) = @_;
-    my $noted = 0;    # a second interrupt waits until the drain has ended
-    local $SIG{ALRM} = sub { $noted++ };
-    local $SIG{INT}  = sub { $noted++ };
+    my @noted;    # a second interrupt waits until the drain has ended
+    local $SIG{ALRM} = sub { push @noted, 'ALRM' };
+    local $SIG{INT}  = sub { push @noted, 'INT' };
     my $old_alarm = alarm 0;
+    $self->_recover_drain($sql);
+    return ($old_alarm, @noted);
+}
+
+sub _recover_drain {
+    my ($self, $sql) = @_;
     if (!defined $self->{resync}) {
         warn "smartwire: WARNING - interrupted where the stream position is not known; "
            . "closing the connection\n";
