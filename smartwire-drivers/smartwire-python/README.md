@@ -74,8 +74,8 @@ DHE suites first, then the static-RSA AES suites that NPS 7.2 needs
 (`AES256-GCM-SHA384`, `AES128-GCM-SHA256`, `AES256-SHA256`,
 `AES128-SHA256`). Before, the list came from the Python build, and stock
 CPython 3.10+ (python.org, Ubuntu, Windows, macOS) has no static-RSA suite,
-so TLS to NPS 7.2 failed with "Error in handshake". TLS 1.3 suites, the
-protocol floor and the security level do not change. Like the stock
+so TLS to NPS 7.2 failed with "Error in handshake". TLS 1.3 suites and
+the security level do not change. Like the stock
 CPython list, the driver's list has no SHA-1 MAC, DSS or AES-CCM suite. A
 handshake that fails now names the cause (no shared cipher, no shared
 protocol version, certificate verification) and never falls back to
@@ -87,6 +87,19 @@ The driver's list replaces the cipher list of the system crypto policy
 policy, pass `ssl={'ciphers': 'PROFILE=SYSTEM'}` where the system OpenSSL
 supports it. An invalid string raises `InterfaceError` before any login
 byte.
+
+## TLS 1.2 minimum (#179)
+
+The driver refuses TLS 1.0 and TLS 1.1. It sets the TLS 1.2 minimum
+itself, because Python 3.9 sets no minimum unless a system crypto policy
+does. An `ssl={'ciphers': ...}` override never lowers this minimum.
+
+An NPS 7.x server with only `ssl = true` in `postgresql.conf` offers only
+TLS 1.0. TLS to such a server fails with `InterfaceError` "no shared TLS
+protocol version with the server". To fix it, set
+`enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and restart NPS.
+The driver never falls back to cleartext after this failure, also at
+`securityLevel=2`.
 
 ## Kerberos authentication
 

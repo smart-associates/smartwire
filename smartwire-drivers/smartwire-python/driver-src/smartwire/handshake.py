@@ -150,9 +150,26 @@ _NO_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
                 "VERSION_TOO_LOW", "VERSION_TOO_HIGH")
 
 
+# #179 (owner decision): every driver refuses TLS 1.0 and TLS 1.1. Python
+# 3.9 sets no minimum of its own (only a system crypto policy does), so the
+# driver sets it. An NPS 7.x rack with only "ssl = true" offers TLS 1.0.
+TLS_MIN_VERSION = ssl.TLSVersion.TLSv1_2
+TLS_VERSION_HINT = (
+    "no shared TLS protocol version with the server (the driver needs TLS "
+    "1.2 or later): set enable_tls_v12 = true in postgresql.conf (NPS 7.x) "
+    "and restart; the file is in $NZ_DATA_DIR")
+
+
+def tls_floor(ssl_context):
+    """#179: raise the context minimum to TLS 1.2; never lower it."""
+    current = ssl_context.minimum_version
+    if (current == ssl.TLSVersion.MINIMUM_SUPPORTED
+            or int(current) < int(TLS_MIN_VERSION)):
+        ssl_context.minimum_version = TLS_MIN_VERSION
+
+
 def tls_failure_cause(err):
     """#202: the cause of a failed TLS handshake, in words."""
-    import ssl
     reason = (getattr(err, "reason", None) or "").upper()
     if (isinstance(err, ssl.SSLCertVerificationError)
             or "CERTIFICATE_VERIFY_FAILED" in reason):
@@ -164,7 +181,7 @@ def tls_failure_cause(err):
         return ("no shared cipher or other handshake parameter with the "
                 "server")
     if reason in _NO_PROTOCOL:
-        return "no shared TLS protocol version with the server"
+        return TLS_VERSION_HINT
     return "TLS error " + (reason or type(err).__name__)
 
 
@@ -556,8 +573,8 @@ class Handshake():
                     # not depend on how Python was built. Forward-secret
                     # suites first; the static-RSA AES suites are for NPS
                     # 7.2 (#134 warns about them, require_forward_secrecy
-                    # refuses them). TLS 1.3 suites, the protocol floor and
-                    # the security level are not changed.
+                    # refuses them). TLS 1.3 suites and the security level are
+                    # not changed; #179 sets the protocol floor below.
                     ciphers = self.ssl_params.get('ciphers') or TLS_CIPHERS
                     try:
                         ssl_context.set_ciphers(ciphers)
@@ -567,6 +584,9 @@ class Handshake():
                             "the TLS cipher list is invalid (ssl ciphers=%r: "
                             "%s); the connection was closed before "
                             "authentication" % (ciphers, cipher_err))
+                    # #179: the protocol floor, after the cipher list, so a
+                    # ciphers override can never lower it.
+                    tls_floor(ssl_context)
 
                 if beresp == b'N':
                     # The answer byte arrives in CLEARTEXT, before any TLS
