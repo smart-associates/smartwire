@@ -380,13 +380,19 @@ final class SmartWireConnection implements Connection {
      * close is outside the cancel lock (review L6: an SSL close can block).
      */
     private void drainExpired(long id) {
+        long gen;
         synchronized (cancelLock) {
+            // Decide under the lock that beginRun takes: run id is still the
+            // current run, and the number of its query binds the close to it
+            // (security review: a run that starts later is never closed).
             if (runId != id || cancelledRun != id || wire == null) return;
+            gen = wire.busyGeneration();
+            if (gen < 0) return;   // between two queries, or the 'Z' was read
             abortedRun = id;   // before the close: the run reads it after its read fails
         }
         Runnable hook = beforeDrainCloseForTests;
         if (hook != null) hook.run();
-        if (!wire.abortIfBusy()) {
+        if (!wire.abortIfBusy(gen)) {
             synchronized (cancelLock) { if (abortedRun == id) abortedRun = 0; }
             return;
         }

@@ -47,6 +47,8 @@ public final class WireConnection {
      *  waits for its 'Z', never a healthy one that has read it. */
     private final Object abortLock = new Object();
     private boolean reading;
+    /** #188 (security review): the number of the current query; a close is bound to it. */
+    private long queryGen;
     /** #188 (F2 addendum 4): the connected peer of the session socket. The
      *  cancel dials it, never a new DNS lookup of the host name. */
     private volatile java.net.InetAddress peerAddr;
@@ -695,19 +697,24 @@ public final class WireConnection {
     }
 
     /**
-     * #188: the last step of a cancel. Close the session socket only while a
-     * query still waits for its 'Z' (the cancel and the drain did not end it
-     * within their deadline). Takes no query lock. Returns true when it closed.
+     * #188: the last step of a cancel. Close the session socket only while
+     * the query with number gen (from busyGeneration) still waits for its
+     * 'Z'. A later query has another number, so a late drain deadline never
+     * closes it (security review of PR #208). Takes no query lock. Returns
+     * true when it closed.
      */
-    public boolean abortIfBusy(){
+    public boolean abortIfBusy(long gen){
         synchronized(abortLock){
-            if(!reading) return false;
+            if(!reading || queryGen!=gen) return false;
             closeQuietly();
             return true;
         }
     }
 
-    private void setReading(boolean v){ synchronized(abortLock){ reading=v; } }
+    /** #188: the number of the query that waits for its 'Z' now, or -1 when none does. */
+    public long busyGeneration(){ synchronized(abortLock){ return reading ? queryGen : -1; } }
+
+    private void setReading(boolean v){ synchronized(abortLock){ if(v) queryGen++; reading=v; } }
 
     /** #188: true while a query waits for its 'Z'. */
     public boolean isBusy(){ synchronized(abortLock){ return reading; } }

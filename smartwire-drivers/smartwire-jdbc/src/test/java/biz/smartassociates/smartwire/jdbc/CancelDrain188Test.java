@@ -259,6 +259,8 @@ public class CancelDrain188Test {
         final Set<String> slow = Collections.synchronizedSet(new HashSet<>());
         final CountDownLatch quickEndStarted = new CountDownLatch(1);
         final CountDownLatch cancelAccepted = new CountDownLatch(1);
+        /** TRICKLEEND sends notices until this opens, then ends normally. */
+        final CountDownLatch trickleEnd = new CountDownLatch(1);
         final Object lock = new Object();
         volatile boolean running, cancelFlag, blockText, workCancelled, clientClosed, closedWhileRunning;
         /** Review #208: the server ignores this many cancel requests (a lost cancel). */
@@ -375,6 +377,11 @@ public class CancelDrain188Test {
                         } else if (sql.startsWith("WAIT")) {   // ends by itself after n ms unless cancelled
                             if (awaitCancel(Long.parseLong(sql.substring(4)))) cancelled(out);
                             else msg(out, 'C', "SET VARIABLE");
+                        } else if (sql.equals("TRICKLEEND")) {
+                            for (int i = 0; !trickleEnd.await(100, TimeUnit.MILLISECONDS); i++) {
+                                msg(out, 'N', "NOTICE:  still running " + i); out.flush();
+                            }
+                            msg(out, 'C', "SET VARIABLE");
                         } else if (sql.equals("TRICKLE")) {
                             for (int i = 0; ; i++) { msg(out, 'N', "NOTICE:  still running " + i); out.flush(); Thread.sleep(300); }
                         } else if (sql.startsWith("SELECT ")) {
