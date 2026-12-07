@@ -1,4 +1,4 @@
-"""Offline: transactions follow the server (issue #146).
+"""Offline: transactions follow the server (issues #146 and #154).
 
 #146: with autocommit=False only the first transaction was real. NPS sends
 ReadyForQuery with an empty body, so the driver read "in transaction" after
@@ -257,10 +257,95 @@ def test_autocommit_true_unchanged():
     print("ok   autocommit=True: every statement commits, no BEGIN")
 
 
+def test_statement_after_error_raises():
+    """#154 part 1: the server ignores the statement; the caller must know."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (20)")
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    else:
+        raise AssertionError("SELECT 1/0 did not raise")
+    n = len(srv.sent)
+    try:
+        cur.execute("INSERT INTO t VALUES (21)")
+    except core.TransactionAbortedError as exc:
+        assert isinstance(exc, core.InternalError), type(exc)
+        assert "rollback()" in str(exc), exc
+    else:
+        raise AssertionError("statement after an error returned success "
+                             "(rowcount %s)" % cur.rowcount)
+    # Refused on the client: the server does not see it.
+    assert len(srv.sent) == n, srv.sent[n:]
+    c.rollback()
+    cur.execute("INSERT INTO t VALUES (22)")
+    c.commit()
+    assert srv.committed == [22], srv.committed
+    print("ok   #154 statement after an error raises TransactionAbortedError; "
+          "rollback() recovers")
 
 
+def test_commit_of_failed_transaction_raises():
+    """#154 part 2: COMMIT of an aborted transaction rolls back."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (10)")
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    try:
+        c.commit()
+    except core.TransactionRolledBackError as exc:
+        assert isinstance(exc, core.OperationalError), type(exc)
+    else:
+        raise AssertionError("commit() of a failed transaction returned")
+    assert srv.committed == [], srv.committed
+    assert _sql(srv)[-1] == "rollback", srv.sent
+    assert not c.in_transaction
+    # The connection is usable: the next statement opens a new transaction.
+    cur.execute("INSERT INTO t VALUES (11)")
+    c.commit()
+    assert srv.committed == [11], srv.committed
+    print("ok   #154 commit() of a failed transaction sends ROLLBACK and "
+          "raises TransactionRolledBackError")
 
 
+def test_abort_state_tag_raises():
+    """The server state is the authority: a statement that the server
+    answers with *ABORT STATE* raises, also when the driver did not see
+    the error (here, the error came in SQL text with BEGIN)."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=True)
+    cur = c.cursor()
+    try:
+        cur.execute("BEGIN; INSERT INTO t VALUES (1); SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    assert c.in_transaction, "BEGIN in SQL text must open the transaction"
+    try:
+        cur.execute("INSERT INTO t VALUES (2)")
+    except core.TransactionAbortedError:
+        pass
+    else:
+        raise AssertionError("no error after 'BEGIN; ...; error'")
+    # Bypass the client check: the tag alone must raise too.
+    c._tx_failed = False
+    try:
+        cur.execute("INSERT INTO t VALUES (3)")
+    except core.TransactionAbortedError:
+        pass
+    else:
+        raise AssertionError("*ABORT STATE* tag read as success")
+    assert c._tx_failed
+    c.rollback()
+    assert not c.in_transaction
+    assert srv.committed == [], srv.committed
+    print("ok   BEGIN in SQL text and the *ABORT STATE* tag are followed")
 
 
 def test_sql_text_transaction_control():
@@ -289,6 +374,27 @@ def test_sql_text_transaction_control():
           "mid-text warns")
 
 
+def test_rollback_sql_text_allowed_in_failed_transaction():
+    for sql in ("ROLLBACK", "  rollback work", "-- c\n/* d */ Rollback;",
+                "ROLLBACK\n"):
+        assert core._is_rollback(sql), sql
+    for sql in ("ROLLBACKX", "rollback_1", "SELECT 1; ROLLBACK", "/* open",
+                b"ROLLBACK", None, ""):
+        assert not core._is_rollback(sql), sql
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    cur.execute("/* undo */ ROLLBACK")
+    assert not c.in_transaction and not c._tx_failed
+    cur.execute("INSERT INTO t VALUES (2)")
+    c.commit()
+    assert srv.committed == [2], srv.committed
+    print("ok   ROLLBACK as SQL text ends a failed transaction")
 
 
 def test_begin_without_begin_tag_refuses_statement():
@@ -314,6 +420,28 @@ def test_begin_without_begin_tag_refuses_statement():
     print("ok   no BEGIN tag: the statement is not sent")
 
 
+def test_groom_refused_then_rollback():
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    try:
+        cur.execute("GROOM TABLE t VERSIONS")
+    except core.ProgrammingError:
+        pass
+    else:
+        raise AssertionError("GROOM in a transaction did not raise")
+    try:
+        cur.execute("SELECT 1")
+    except core.TransactionAbortedError:
+        pass
+    else:
+        raise AssertionError("SELECT after the refused GROOM returned")
+    c.rollback()
+    cur.execute("INSERT INTO t VALUES (2)")
+    c.commit()
+    assert srv.committed == [2], srv.committed
+    print("ok   GROOM refused in a transaction; rollback() recovers")
 
 
 def test_ddl_rollback():
@@ -328,6 +456,58 @@ def test_ddl_rollback():
     print("ok   DDL in a second transaction is rolled back")
 
 
+def test_autocommit_true_commits_open_transaction():
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    c.autocommit = True
+    assert srv.committed == [1], srv.committed
+    assert not c.in_transaction
+    assert c.autocommit is True
+    cur.execute("INSERT INTO t VALUES (2)")
+    assert srv.committed == [1, 2]
+    # A failed transaction: switching on autocommit rolls back and raises.
+    c.autocommit = False
+    cur.execute("INSERT INTO t VALUES (3)")
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    try:
+        c.autocommit = True
+    except core.TransactionRolledBackError:
+        pass
+    else:
+        raise AssertionError("autocommit=True on a failed transaction "
+                             "did not raise")
+    assert c.autocommit is False
+    assert not c.in_transaction
+    assert srv.committed == [1, 2], srv.committed
+    print("ok   autocommit=True commits the open transaction; a failed one "
+          "raises")
+
+
+def test_internal_probe_never_opens_or_runs_in_failed_tx():
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    n = len(srv.sent)
+    assert cur._nps_major_version() == 0
+    assert len(srv.sent) == n, "probe ran inside a failed transaction"
+    c.rollback()
+    n = len(srv.sent)
+    cur._nps_major_version()
+    assert _sql(srv)[n:] == [
+        "select system_software_version from _v_system_info"], srv.sent[n:]
+    assert not c.in_transaction, "the probe opened a transaction"
+    print("ok   the version probe never opens a transaction and never runs "
+          "in a failed one")
 
 
 def test_client_side_error_does_not_fail_transaction():

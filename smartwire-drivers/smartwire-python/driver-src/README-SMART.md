@@ -306,6 +306,13 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
 
+## Next release (December 2026) — transactions (#146, #154)
+
+- **#146:** with `autocommit=False`, only the first transaction was real. NPS sends ReadyForQuery with an empty body, and the driver read "in transaction" from it after every statement. So it never sent `BEGIN` again, every later statement committed at once, and `rollback()` undid nothing. The driver now follows the command tags `BEGIN`, `COMMIT` and `ROLLBACK` (also from SQL text), and sends `BEGIN` before the first statement of each transaction. `commit()` and `rollback()` send nothing when no transaction is open.
+- **#154:** after an error inside a transaction, NPS ignores later statements (tag `*ABORT STATE*`), and `COMMIT` answers `COMMIT` but rolls back. The driver reported success. Now later statements raise `TransactionAbortedError` (an `InternalError`) until `rollback()`, and `commit()` sends `ROLLBACK` and raises `TransactionRolledBackError` (an `OperationalError`). The version probe does not run in a failed transaction.
+- Setting `autocommit = True` with an open transaction commits it. `close()` never commits. A `COMMIT` in the middle of SQL text gives a warning, because the statements after it commit at once.
+- Tests: `test/transactions_146_test.py` (offline) and `test/transactions_146_live.py` (live, NPS 7.2 and 11.2).
+
 ## smart.20 (November 2026) — external-table name cap (#123)
 
 - A server-sent external-table file name or log directory of 65536 bytes or more is a malformed message: the connection closes and `InterfaceError` is raised. Before, the name was buffered without limit.

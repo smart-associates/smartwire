@@ -389,6 +389,19 @@ class QueryTimeoutError(OperationalError):
     pass
 
 
+class TransactionAbortedError(InternalError):
+    """A statement failed inside the open transaction (#154). NPS ignores
+    every later statement of the transaction (tag *ABORT STATE*), so the
+    driver refuses them. Call rollback() to end the transaction."""
+    pass
+
+
+class TransactionRolledBackError(OperationalError):
+    """commit() did not commit (#154): a statement of the transaction failed,
+    or COMMIT failed, and the transaction is rolled back."""
+    pass
+
+
 class ArrayContentNotSupportedError(NotSupportedError):
     """
     Raised when attempting to transmit an array where the base type is not
@@ -983,6 +996,13 @@ class Cursor():
             self.stream = stream
             self.clear()
 
+            # #154: the server ignores every statement of a failed
+            # transaction except ROLLBACK. Refuse them here, before the
+            # REMOTESOURCE version probe can run.
+            if (getattr(self._c, "_tx_failed", False)
+                    and not _is_rollback(operation)):
+                raise TransactionAbortedError(_ABORTED_TEXT)
+
             # External-table portability: adapt the REMOTESOURCE literal to
             # what this server generation accepts from the announced client
             # type (see the REMOTESOURCE_AUTOADAPT comment above for the why).
@@ -1022,6 +1042,10 @@ class Cursor():
             return cached
         major = 0
         try:
+            # #154: never in a failed transaction; the server would ignore
+            # it and answer with no row.
+            if getattr(self._c, "_tx_failed", False):
+                raise TransactionAbortedError(_ABORTED_TEXT)
             probe = self._c.cursor()
             # Bypass the public execute() so the probe can never recurse
             # through the REMOTESOURCE rewrite path.
@@ -1227,6 +1251,34 @@ CLOSE = b'C'
 MAX_NOTICES = 100
 
 
+_ABORTED_TEXT = ("the transaction is aborted because a statement in it "
+                 "failed; call rollback() before the next statement")
+
+
+def _is_rollback(sql):
+    """#154: True when the first keyword of the SQL text, after blanks and
+    comments, is ROLLBACK. It is the only statement that a failed
+    transaction accepts."""
+    if not isinstance(sql, str):
+        return False
+    i, n = 0, len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            i = n if e < 0 else e + 1
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0:
+                return False
+            i = e + 2
+        else:
+            break
+    return (sql[i:i + 8].upper() == "ROLLBACK"
+            and (i + 8 == n or not (sql[i + 8].isalnum() or sql[i + 8] == "_")))
+
+
 def _add_notice(cursor, notice):
     # s.9.7: keep the last 100 notices of one statement. cursor.notices
     # stays a list, as before.
@@ -1400,12 +1452,14 @@ class Connection():
     _running_cursor = None
     _backend_key_data = None
     _query_timeout_source = None
-    # Transaction state (#146), from the server's command tags, never
+    # Transaction state (#146, #154), from the server's command tags, never
     # from ReadyForQuery: NPS sends it with an empty body.
     in_transaction = False
+    _tx_failed = False
     _autocommit = True
     _last_tx_tag = None
     _tags_after_tx = 0
+    _saw_abort_state = False
     _sent = False
 
     # DBAPI Extension: supply exceptions as attributes on the connection
@@ -2154,12 +2208,18 @@ class Connection():
         """
         return Cursor(self)
 
-    # Transactions (#146). With autocommit=True (the default) NPS runs
-    # every statement in its own transaction. With autocommit=False the
+    # Transactions (#146, #154). With autocommit=True (the default) NPS
+    # runs every statement in its own transaction. With autocommit=False the
     # driver sends BEGIN before the first statement of each transaction and
     # COMMIT or ROLLBACK on commit() / rollback(). The state follows the
     # command tags BEGIN, COMMIT and ROLLBACK, also when they come from SQL
-    # text. NPS runs every transaction as SERIALIZABLE.
+    # text. Measured on NPS 7.2 and 11.2: after an error inside a
+    # transaction the server answers later statements with the tag
+    # *ABORT STATE* and does nothing, and COMMIT answers COMMIT but rolls
+    # back. So the driver marks the transaction failed at the first error:
+    # later statements raise TransactionAbortedError, and commit() rolls
+    # back and raises TransactionRolledBackError. NPS runs every
+    # transaction as SERIALIZABLE.
 
     @property
     def autocommit(self):
@@ -2183,12 +2243,30 @@ class Connection():
         """Commits the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
-        With no open transaction it sends nothing.
+        With no open transaction it sends nothing. A failed transaction is
+        rolled back, and TransactionRolledBackError is raised.
         """
         self._check_open()
         if not self.in_transaction:
             return
-        self.execute(self._cursor, "commit", None)
+        if self._tx_failed:
+            self.execute(self._cursor, "rollback", None)
+            raise TransactionRolledBackError(
+                "the transaction was rolled back, not committed: a "
+                "statement in it failed")
+        try:
+            self.execute(self._cursor, "commit", None)
+        except Exception as exc:
+            # State unknown: end it, so that the next statement starts clean.
+            if self._sock is not None and self.in_transaction:
+                try:
+                    self.execute(self._cursor, "rollback", None)
+                except Exception as rb_exc:
+                    self.log.warning("ROLLBACK after a failed COMMIT "
+                                     "failed: %s", rb_exc)
+            raise TransactionRolledBackError(
+                "COMMIT failed, the transaction is rolled back: %s"
+                % _server_text(exc)) from exc
         if self.in_transaction:
             raise OperationalError(
                 "COMMIT did not end the transaction (last transaction tag "
@@ -2198,7 +2276,8 @@ class Connection():
         """Rolls back the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
-        With no open transaction it sends nothing.
+        With no open transaction it sends nothing. It also ends a failed
+        transaction.
         """
         self._check_open()
         if not self.in_transaction:
@@ -2230,6 +2309,7 @@ class Connection():
             # The server rolls back an open transaction when the session
             # ends; close() never commits.
             self.in_transaction = False
+            self._tx_failed = False
 
     def handle_READY_FOR_QUERY(self, data, ps):
         # NPS sends ReadyForQuery with an empty body: it has no
@@ -2427,25 +2507,39 @@ class Connection():
     def execute(self, cursor, query, vals):
         """Run one SQL text on the wire. Every statement of the connection
         goes through here, so the transaction state always follows the
-        server's command tags (#146)."""
+        server's command tags (#146, #154)."""
         self._sent = False
         try:
             response = self._execute_wire(cursor, query, vals)
         except BaseException:
             if self._sent:
-                # "BEGIN; bad" ends with the BEGIN applied.
+                # "BEGIN; bad" ends with the BEGIN applied: follow the tags,
+                # and mark an open transaction failed.
+                if self.in_transaction:
+                    self._tx_failed = True
                 self._track_tx()
+                if self.in_transaction:
+                    self._tx_failed = True
             raise
-        self._track_tx()
+        if self._track_tx():
+            if self.in_transaction:
+                self._tx_failed = True
+            raise TransactionAbortedError(
+                "the server ignored the statement: the transaction is "
+                "aborted because an earlier statement in it failed; call "
+                "rollback()")
         return response
 
     def _track_tx(self):
-        """Follow the transaction tags of the last SQL text."""
+        """Follow the transaction tags of the last SQL text. Returns True
+        when the server ignored a statement after the last tag."""
         tag = self._last_tx_tag
         if tag == b"BEGIN":
             self.in_transaction = True
+            self._tx_failed = False
         elif tag in (b"COMMIT", b"ROLLBACK"):
             self.in_transaction = False
+            self._tx_failed = False
             # SQL text "INSERT a; COMMIT; INSERT b" with autocommit=False:
             # INSERT b ran after the COMMIT, outside a transaction, and the
             # server committed it. A later rollback() cannot undo it.
@@ -2456,6 +2550,7 @@ class Connection():
                        % (tag.decode(), self._tags_after_tx))
                 self.log.warning(msg)
                 warn(msg, stacklevel=4)
+        return self._saw_abort_state
 
     def _execute_wire(self, cursor, query, vals):
 
@@ -2494,9 +2589,10 @@ class Connection():
             if isinstance(query, str):
                 query = query.encode('utf8')
         buf.extend(query + NULL_BYTE)
-        # The command tags of this SQL text (#146).
+        # The command tags of this SQL text (#146, #154).
         self._last_tx_tag = None
         self._tags_after_tx = 0
+        self._saw_abort_state = False
         self._sent = True
         self._write(buf)
         self._flush()
@@ -3551,13 +3647,16 @@ class Connection():
     def handle_COMMAND_COMPLETE(self, data, cursor):
         values = data[:-1].split(b' ')
         command = values[0]
-        # #146: the transaction tags. BEGIN WORK, COMMIT WORK and
+        # #146, #154: the transaction tags. BEGIN WORK, COMMIT WORK and
         # ROLLBACK WORK also give BEGIN, COMMIT and ROLLBACK.
         if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
             self._last_tx_tag = command
             self._tags_after_tx = 0
+            self._saw_abort_state = False
         else:
             self._tags_after_tx += 1
+            if data[:-1].strip() == b"*ABORT STATE*":
+                self._saw_abort_state = True
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:
