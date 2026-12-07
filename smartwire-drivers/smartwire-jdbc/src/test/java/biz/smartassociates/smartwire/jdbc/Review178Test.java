@@ -15,6 +15,7 @@ public class Review178Test {
         batchWarnings();
         releaseRows();
         sspiUser();
+        callableBatch();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -112,6 +113,20 @@ public class Review178Test {
         } finally {
             System.setProperty("user.name", old);
         }
+    }
+
+    /** L6: a CallableStatement batch is refused before anything runs. */
+    static void callableBatch() throws Exception {
+        FakeWire f = new FakeWire();
+        SmartWireConnection c = f.connection();
+        try (CallableStatement cs = c.prepareCall("{call p(?)}")) {
+            cs.setInt(1, 1);
+            try { cs.addBatch(); fail("L6 addBatch() did not throw"); }
+            catch (SQLFeatureNotSupportedException e) { expect("L6 CallableStatement.addBatch() throws SQLFeatureNotSupportedException", true, ""); }
+            try { cs.executeBatch(); fail("L6 executeBatch() did not throw"); }
+            catch (SQLFeatureNotSupportedException e) { expect("L6 CallableStatement.executeBatch() throws SQLFeatureNotSupportedException", true, ""); }
+        }
+        expect("L6 nothing was sent", f.queries().isEmpty(), f.queries().toString());
     }
 
     static void expect(String what, boolean ok, String detail) {
