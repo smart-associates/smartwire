@@ -62,8 +62,9 @@ server's RSA private key can decrypt it. NPS 11.2 negotiates ECDHE.
   password or a Kerberos token, and raises `InterfaceError`.
 - The option demands TLS. When the server declines TLS, the driver refuses
   the cleartext session before any login byte. With `securityLevel=1`
-  ("only unsecured") it refuses at once, before any network I/O. Use
-  `securityLevel` 3 (or 2) with the option. The strings `true` and `false` are accepted, so the option
+  ("only unsecured") it refuses at once, before any network I/O. At the
+  default `securityLevel=0` the option asks for TLS, as level 2 does. On
+  every refusal the driver closes the TCP session at once. The strings `true` and `false` are accepted (`None` means not set), so the option
   also works in a SQLAlchemy URL query and in a smartwire-pyida dsn dict.
 
 ## TLS cipher list (#202)
