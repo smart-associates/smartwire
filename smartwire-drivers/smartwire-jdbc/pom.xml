@@ -152,9 +152,11 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Getters160Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
-<java classname="biz.smartassociates.smartwire.jdbc.Guard160Test"
+                <java classname="biz.smartassociates.smartwire.jdbc.Guard160Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.MaxRows161Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.WireCap161Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>

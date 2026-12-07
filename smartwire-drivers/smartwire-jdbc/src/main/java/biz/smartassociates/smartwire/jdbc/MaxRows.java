@@ -8,7 +8,9 @@ package biz.smartassociates.smartwire.jdbc;
  * unchanged, and the wire layer stores at most n rows of it.
  *
  * <p>The lexer skips quoted text ('...' and "..."), line comments and block
- * comments, and tracks parentheses, so a LIMIT or a ';' inside a subquery,
+ * comments, and tracks parentheses. It leaves the SQL unchanged when it is
+ * not certain: a backslash in quoted text, a nested block comment, or a
+ * top-level word that writes data (INTO, INSERT, UPDATE, ...). It tracks parentheses, so a LIMIT or a ';' inside a subquery,
  * a string or a comment does not count. A trailing ';' stays at the end:
  * the LIMIT goes before it, on a new line, so a trailing line comment
  * cannot swallow it. The driver never sends a cancel for a limit: a cancel
@@ -16,6 +18,9 @@ package biz.smartassociates.smartwire.jdbc;
  */
 final class MaxRows {
     private MaxRows() { }
+
+    private static final java.util.Set<String> WRITES =
+        java.util.Set.of("INTO", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE");
 
     static String apply(String sql, int max) {
         if (max <= 0 || sql == null) return sql;
@@ -34,6 +39,8 @@ final class MaxRows {
                     j++;
                 }
                 if (j >= n) return sql;                         // unterminated: leave it to the server
+                // A backslash may be an escape: the end of the text is then not certain (review).
+                if (sql.indexOf('\\', i) >= 0 && sql.indexOf('\\', i) < j) return sql;
                 i = j + 1;
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
                 int j = sql.indexOf('\n', i);
@@ -41,6 +48,7 @@ final class MaxRows {
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
                 int j = sql.indexOf("*/", i + 2);
                 if (j < 0) return sql;
+                if (sql.indexOf("/*", i + 2) >= 0 && sql.indexOf("/*", i + 2) < j) return sql;   // nested: not certain
                 i = j + 2;
             } else if (c == '(') { depth++; i++; }
             else if (c == ')') { depth--; i++; }
@@ -55,6 +63,9 @@ final class MaxRows {
                 if (first == null) first = w;
                 // OFFSET too: "OFFSET n LIMIT m" is not proven on NPS, so the SQL stays as written.
                 if (depth == 0 && (w.equalsIgnoreCase("LIMIT") || w.equalsIgnoreCase("OFFSET"))) hasLimit = true;
+                // A statement that writes data is never limited (review): SELECT ... INTO,
+                // WITH ... INSERT/UPDATE/DELETE/MERGE. A LIMIT would silently drop rows.
+                if (depth == 0 && WRITES.contains(w.toUpperCase(java.util.Locale.ROOT))) return sql;
                 i = j;
             } else i++;
         }
