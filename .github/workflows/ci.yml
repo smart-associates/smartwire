@@ -62,6 +62,7 @@ jobs:
           python test/query_protocol_156_test.py
           python test/cancel_drain_188_test.py
           python test/forward_secrecy_134_test.py
+          python test/tls_floor_179_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
