@@ -37,6 +37,7 @@ public class StatementE2E {
                 try {
                     emptySql(h, c);
                     multiResults(h, c);
+                    warnings(h, c);
                 } finally {
                     exec(c, "DROP TABLE SWJ_150", true);
                 }
@@ -132,6 +133,37 @@ public class StatementE2E {
                 check(h, "#150 tx: after rollback the row of statement 1 is gone", one(s, "SELECT COUNT(*) FROM SWJ_150 WHERE a = 4") == 0, "");
                 t.commit();
             }
+        }
+    }
+
+    /** #151: notices reach the caller as SQLWarnings. */
+    static void warnings(String h, Connection c) throws Exception {
+        try (Statement s = c.createStatement()) {
+            s.execute("SHOW DATESTYLE");
+            SQLWarning w = s.getWarnings();
+            check(h, "#151 SHOW DATESTYLE: the answer is a warning", w != null && w.getMessage().startsWith("Output style is ISO"), w == null ? "null" : w.getMessage());
+            check(h, "#151 SHOW: SQLSTATE 01000", w != null && "01000".equals(w.getSQLState()), "");
+            s.execute("EXPLAIN SELECT * FROM SWJ_150");
+            w = s.getWarnings();
+            check(h, "#151 EXPLAIN: the plan is a warning", w != null && w.getMessage().contains("QUERY PLAN") && w.getMessage().contains("SWJ_150"), w == null ? "null" : w.getMessage());
+            one(s, "SELECT 1");
+            check(h, "#151 the next execute clears the chain", s.getWarnings() == null, "");
+            // SQL text BEGIN twice: the second gives a NOTICE "already a transaction in progress".
+            s.execute("BEGIN");
+            s.execute("BEGIN");
+            w = s.getWarnings();
+            check(h, "#151 nested BEGIN: the notice is a warning", w != null && w.getMessage().contains("already a transaction in progress"), w == null ? "null" : w.getMessage());
+            s.execute("ROLLBACK");
+            check(h, "#151 the Connection chain has no statement notice", c.getWarnings() == null, "");
+        }
+        // #102: the SHOW answer of a session setting still reaches the caller.
+        Properties p = new Properties(); p.putAll(props); p.setProperty("session.inlist_threshold", "77");
+        try (Connection d = DriverManager.getConnection(url, p); Statement s = d.createStatement()) {
+            s.execute("SHOW INLIST_THRESHOLD");
+            SQLWarning w = s.getWarnings();
+            check(h, "#151 with a session setting: SHOW gives the set value", w != null && w.getMessage().contains("77"), w == null ? "null" : w.getMessage());
+        } catch (SQLException e) {
+            check(h, "#151 session setting connect", false, e.getMessage());
         }
     }
 

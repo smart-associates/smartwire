@@ -75,6 +75,8 @@ final class SmartWireConnection implements Connection {
         default int updateCount() { return -1; }
         /** #150: the results of the last query, one per statement, or null (a test sender has none). */
         default java.util.List<WireConnection.Step> steps() { return null; }
+        /** #151: the NOTICE texts of the last query, in arrival order. */
+        default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
     }
     private final Sender sender;
 
@@ -103,6 +105,7 @@ final class SmartWireConnection implements Connection {
             @Override public boolean abortState() { return w.sawAbortState; }
             @Override public int updateCount() { return w.lastUpdateCount; }
             @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
+            @Override public java.util.List<String> notices() { return w.lastNotices; }
         };
     }
 
@@ -321,11 +324,56 @@ final class SmartWireConnection implements Connection {
      * always follows the server.
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
+        statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
         if (txFailed && !isRollback(sql)) throw aborted();
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
-        if (!autoCommit && !inTx) tracked("BEGIN");
-        return tracked(sql);
+        if (!autoCommit && !inTx) connTracked("BEGIN");
+        try {
+            return tracked(sql);
+        } finally {
+            statementNotices = new java.util.ArrayList<>(sender.notices());
+        }
+    }
+
+    // ---- warnings (#151) -----------------------------------------------------
+    // NPS answers EXPLAIN, SHOW, GROOM and some transaction commands with a
+    // NOTICE, not with rows. Each notice becomes an SQLWarning (SQLSTATE
+    // 01000): the notices of a statement go to the chain of its Statement,
+    // the notices of a connection-level call (commit, rollback, the BEGIN
+    // that the driver sends) go to the chain of this Connection.
+
+    /** At most this many warnings in a chain; the oldest drop (as the wire layer does). */
+    static final int MAX_WARNINGS = 100;
+    /** The notices of the last statementQuery (empty when it sent nothing). */
+    private java.util.List<String> statementNotices = java.util.Collections.emptyList();
+    /** The notices of connection-level calls since the last clearWarnings(). */
+    private final java.util.ArrayDeque<String> connectionNotices = new java.util.ArrayDeque<>();
+
+    /** #151: the notices of the last statementQuery. */
+    java.util.List<String> statementNotices() { return statementNotices; }
+
+    /** Run a connection-level query; its notices go to the Connection chain, also on failure. */
+    private WireConnection.Result connTracked(String sql) throws IOException, SQLException {
+        try {
+            return tracked(sql);
+        } finally {
+            for (String n : sender.notices()) {
+                connectionNotices.addLast(n);
+                if (connectionNotices.size() > MAX_WARNINGS) connectionNotices.removeFirst();
+            }
+        }
+    }
+
+    /** The NOTICE text as NPS sends it, "NOTICE:  text", as an SQLWarning chain (null when empty). */
+    static SQLWarning warnings(Iterable<String> notices) {
+        SQLWarning head = null;
+        for (String n : notices) {
+            String text = n.startsWith("NOTICE:") ? n.substring(7).trim() : n;
+            SQLWarning w = new SQLWarning(text, "01000");
+            if (head == null) head = w; else head.setNextWarning(w);
+        }
+        return head;
     }
 
     /**
@@ -407,7 +455,7 @@ final class SmartWireConnection implements Connection {
 
     private void txQuery(String sql) throws SQLException {
         try {
-            tracked(sql);
+            connTracked(sql);
         } catch (IOException e) {
             throw new SQLException(sql + " failed: " + e.getMessage(), e);
         }
@@ -435,10 +483,10 @@ final class SmartWireConnection implements Connection {
             throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         try {
-            tracked("COMMIT");
+            connTracked("COMMIT");
         } catch (IOException e) {
             // State unknown: end it, so the next statement starts clean.
-            try { tracked("ROLLBACK"); } catch (IOException | SQLException re) {
+            try { connTracked("ROLLBACK"); } catch (IOException | SQLException re) {
                 LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
             }
             throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
@@ -490,8 +538,8 @@ final class SmartWireConnection implements Connection {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);
     }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() { }
+    @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); }
     @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setHoldability(int h) { }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }

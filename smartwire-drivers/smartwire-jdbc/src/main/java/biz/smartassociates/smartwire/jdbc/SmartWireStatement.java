@@ -28,6 +28,8 @@ class SmartWireStatement implements Statement {
     private int updateCount = -1;
     /** #150: the results after the current one, in order. */
     private final java.util.ArrayDeque<WireConnection.Step> moreResults = new java.util.ArrayDeque<>();
+    /** #151: the notices of the last execute, as SQLWarnings; cleared at the next execute. */
+    private java.util.List<String> notices = java.util.Collections.emptyList();
     /** #150: row sets kept open by getMoreResults(KEEP_CURRENT_RESULT). */
     private final java.util.List<SmartWireResultSet> keptResultSets = new java.util.ArrayList<>();
     private boolean closed;
@@ -100,7 +102,11 @@ class SmartWireStatement implements Statement {
             // #161: a limit goes to the server as LIMIT n when the SQL allows it;
             // the wire layer stores at most n rows of any statement.
             if (wire != null) wire.maxRows = maxRows;
-            return connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
+            try {
+                return connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
+            } finally {
+                notices = connection.statementNotices();   // #151: also the notices before an error
+            }
         } catch (IOException e) {
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is
@@ -237,6 +243,7 @@ class SmartWireStatement implements Statement {
 
     /** #150: a new execute closes every result of the last one (JDBC). */
     private void clearResults() {
+        notices = java.util.Collections.emptyList();   // #151: JDBC clears the chain at each execute
         if (currentResultSet != null) currentResultSet.close();
         for (SmartWireResultSet r : keptResultSets) r.close();
         keptResultSets.clear();
@@ -299,8 +306,8 @@ class SmartWireStatement implements Statement {
     @Override public boolean isPoolable() { return false; }
     @Override public void closeOnCompletion() { }
     @Override public boolean isCloseOnCompletion() { return false; }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() { }
+    @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return SmartWireConnection.warnings(notices); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); notices = java.util.Collections.emptyList(); }
     @Override public void setCursorName(String name) { }
     /** #102: a real cancel. It does nothing when no statement of this
      *  Statement runs, so it never reaches another session or statement. */
