@@ -843,7 +843,7 @@ public sealed class WireProtocol : IDisposable
             LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-            lock (_runLock) { _runId++; _running = true; _drainTimedOut = false; }
+            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _cancelSent = false; }
             _inStep = false;
             try { return QueryCore(sql); }
             catch (Exception e) when (LastSent && !_inStep)
@@ -868,6 +868,9 @@ public sealed class WireProtocol : IDisposable
                     _running = false;
                     _drainTimer?.Dispose();
                     _drainTimer = null;
+                    // F2 addendum 2: return only after any cancel of this
+                    // statement is applied by the server.
+                    WaitForCancels();
                 }
             }
         }
@@ -930,7 +933,11 @@ public sealed class WireProtocol : IDisposable
             host = Host; port = Port;
             packet = CancelPacket(BackendPid, BackendKey);
             if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
+            // F2 addendum 2: Query() does not return until this cancel is
+            // applied, so a late cancel cannot hit the next statement.
+            _cancelsInFlight++;
         }
+        try
         {
             if (warn)
             {
@@ -948,9 +955,61 @@ public sealed class WireProtocol : IDisposable
             {
                 throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
             }
+            lock (_runLock) if (runId == _runId) _cancelSent = true;
             StartDrainWatchdog(runId);
             return true;
         }
+        finally
+        {
+            lock (_runLock) { _cancelsInFlight--; Monitor.PulseAll(_runLock); }
+        }
+    }
+
+    /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
+    private int _cancelsInFlight;
+    private bool _cancelSent;
+
+    /// <summary>True when the driver sent a CancelRequest during the last
+    /// Query() call.</summary>
+    internal bool LastCancelled { get { lock (_runLock) return _cancelSent; } }
+
+    /// <summary>F2 addendum 2: wait (with _runLock held) until no cancel
+    /// request is in progress. The cancel itself is bounded by
+    /// CancelConnectTimeout, so the wait has the same bound plus a margin.</summary>
+    private void WaitForCancels()
+    {
+        var end = DateTime.UtcNow + CancelConnectTimeout + TimeSpan.FromSeconds(1);
+        while (_cancelsInFlight > 0)
+        {
+            var left = end - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero || !Monitor.Wait(_runLock, left))
+            {
+                if (_cancelsInFlight == 0) break;
+                string w = "smartwire: WARNING - a cancel request did not end in time; it can still reach the next statement";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                break;
+            }
+        }
+    }
+
+    /// <summary>Run <paramref name="sql"/> and cancel it when it runs longer
+    /// than <paramref name="deadline"/> (the cancel drain then bounds it).
+    /// The driver uses it for the ROLLBACK after a cancelled BEGIN or COMMIT.</summary>
+    internal NpsResult? QueryWithDeadline(string sql, TimeSpan deadline)
+    {
+        long runId = NextRunId;
+        using var t = new Timer(_ =>
+        {
+            try { CancelRunning(runId); }
+            catch (Exception e)
+            {
+                string w = $"smartwire: WARNING - the deadline of '{sql}' expired but the cancel could not be sent: {e.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+        }, null, deadline, Timeout.InfiniteTimeSpan);
+        return Query(sql);
     }
 
     /// <summary>#188: how long the driver reads to 'Z' after a cancel before
@@ -1008,13 +1067,37 @@ public sealed class WireProtocol : IDisposable
             var s = tcp.GetStream();
             s.Write(packet);
             s.Flush();
+            // F2 addendum 2 (as libpq): the server closes the cancel socket
+            // after it has applied the cancel. Read to EOF within the same
+            // deadline, so the caller cannot send its next statement before
+            // the cancel lands (a late cancel would fail that statement).
+            var buf = new byte[64];
+            var end = DateTime.UtcNow + CancelConnectTimeout;
+            while (true)
+            {
+                int left = (int)Math.Ceiling((end - DateTime.UtcNow).TotalMilliseconds);
+                if (left <= 0) { CancelEofTimeout(host, port); break; }
+                s.ReadTimeout = left;
+                int n;
+                try { n = s.Read(buf, 0, buf.Length); }
+                catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut })
+                { CancelEofTimeout(host, port); break; }
+                catch (IOException) { break; }  // a reset also ends the request
+                if (n == 0) break;
+            }
         }
         catch (Exception e) when (e is not SmartWireException)
         {
             var cause = e is AggregateException ae ? ae.InnerException ?? e : e;
             throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {cause.Message}", cause);
         }
-        // The server sends no reply; closing the socket ends the request.
+    }
+
+    private static void CancelEofTimeout(string host, int port)
+    {
+        string w = $"smartwire: WARNING - the server at {host}:{port} did not close the cancel socket within {CancelConnectTimeout.TotalSeconds:0} s";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
     }
 
     /// <summary>NOTICE texts of the last statement (SHOW answers with one).</summary>

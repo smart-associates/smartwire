@@ -344,6 +344,7 @@ public sealed class SmartWireConnection : DbConnection
                     if (_inTx) _txFailed = true;
                 }
                 PublishNotices();
+                RollbackAfterCancel(sql);
                 throw;
             }
             bool ignored = Track();
@@ -354,6 +355,35 @@ public sealed class SmartWireConnection : DbConnection
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
+    }
+
+    /// <summary>F2 addendum 2: the ROLLBACK after a cancelled BEGIN or
+    /// COMMIT must end within this time (then it is cancelled, drained and,
+    /// at worst, the connection is closed). Settable for tests.</summary>
+    internal static TimeSpan CancelRollbackDeadline = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// F2 addendum 2: a cancel that lands during BEGIN or COMMIT leaves the
+    /// server transaction state unknown (a cancelled BEGIN can be applied, a
+    /// cancelled COMMIT leaves the transaction open). Roll back, with a
+    /// deadline, so the connection is in autocommit again.
+    /// </summary>
+    private void RollbackAfterCancel(string sql)
+    {
+        if (!Wire.LastCancelled || Wire.IsClosed) return;
+        string kw = FirstKeyword(sql);
+        bool begin = kw is "BEGIN" or "START";
+        if (!begin && !(kw is "COMMIT" or "END" && _inTx)) return;
+        string w = $"smartwire: WARNING - a cancel landed during {kw}; the driver sends ROLLBACK, so no transaction stays open";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
+        try { Tracked("ROLLBACK", s => Wire.QueryWithDeadline(s, CancelRollbackDeadline)); }
+        catch (Exception e)
+        {
+            string w2 = $"smartwire: WARNING - the ROLLBACK after the cancelled {kw} failed: {e.Message}";
+            Console.Error.WriteLine(w2);
+            SessionSettings.Debug?.Invoke(w2);
+        }
     }
 
     /// <summary>The wire closed the session (rule F, or the server ended

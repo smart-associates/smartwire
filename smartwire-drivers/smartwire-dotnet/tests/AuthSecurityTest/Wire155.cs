@@ -29,6 +29,36 @@ internal static class Wire155
         private bool _inTx, _failed;
         public int Port => ((IPEndPoint)_l.LocalEndpoint).Port;
         public bool VersionError, UnloadThenError;
+        /// <summary>F2 addendum 2: when 0 or more, the fake accepts cancel
+        /// sockets and applies each cancel this many ms after it arrives, to
+        /// the statement that runs THEN (none: the cancel is dropped), and
+        /// closes the cancel socket only after that.</summary>
+        public int LateCancelMs = -1;
+        public int BeginDelayMs, CommitDelayMs;
+        private readonly object _lk = new();
+        private bool _busy, _cancelHit;
+        public int CancelsApplied, CancelsDropped;
+        public bool ServerInTx { get { lock (_lk) return _inTx; } }
+
+        private void CancelLoop()
+        {
+            try
+            {
+                while (true)
+                {
+                    var cs = _l.AcceptSocket();
+                    Task.Run(() =>
+                    {
+                        using var cns = new NetworkStream(cs, true);
+                        var p = Read(cns, 16);
+                        if (((p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7]) != 80877102) return;
+                        Thread.Sleep(LateCancelMs);
+                        lock (_lk) { if (_busy) { _cancelHit = true; CancelsApplied++; } else CancelsDropped++; }
+                    });
+                }
+            }
+            catch (Exception) { /* listener stopped */ }
+        }
 
         public Nps()
         {
@@ -59,6 +89,7 @@ internal static class Wire155
                 ns.Write(Cat(new[] { (byte)'K' }, new byte[8], BE(1), BE(2)));
                 ns.Write(Cat(new[] { (byte)'Z' }, new byte[8]));
                 ns.Flush();
+                if (LateCancelMs >= 0) Task.Run(CancelLoop);
                 while (true)
                 {
                     int t = ns.ReadByte();
@@ -77,8 +108,27 @@ internal static class Wire155
                         ns.Flush();
                         return;
                     }
+                    lock (_lk) _busy = true;
                     if (sql == "SLOW") Thread.Sleep(1500);
+                    if (sql == "SLOWISH") Thread.Sleep(1200);
+                    if (sql == "BEGIN") Thread.Sleep(BeginDelayMs);
+                    if (sql == "COMMIT") Thread.Sleep(CommitDelayMs);
                     if (sql == "NEVERZ") { Thread.Sleep(20000); return; } // no answer, even after a cancel
+                    bool hit;
+                    lock (_lk) { _busy = false; hit = _cancelHit; _cancelHit = false; }
+                    if (hit)
+                    {
+                        // The worst case: a cancelled BEGIN is applied, and a
+                        // cancelled COMMIT leaves the transaction open.
+                        lock (_lk)
+                        {
+                            if (sql == "BEGIN") _inTx = true;
+                            if (sql == "COMMIT") _failed = true;
+                        }
+                        ns.Write(Cat(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Query was cancelled.\n\0")), Z));
+                        ns.Flush();
+                        continue;
+                    }
                     ns.Write(Answer(sql));
                     ns.Flush();
                     // The client acks an unload ('u') with 4 bytes.
@@ -105,6 +155,7 @@ internal static class Wire155
                 if (u == "EMPTYQ") { o.Add(EmptyQuery); continue; }
                 if (u == "SELECT VERSION()" && VersionError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  version refused\n\0"))); break; }
                 if (u.StartsWith("UNLOAD ")) { o.Add(UnloadFrames(st[7..], "x")); if (UnloadThenError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  unload failed on the server\n\0"))); break; } o.Add(Tag("UNLOAD")); continue; }
+                if (u == "SLOWISH") { o.Add(RowDesc("S", 23)); o.Add(Row("7")); o.Add(Tag("SELECT")); continue; }
                 if (u == "SLOW") { o.Add(RowDesc("S", 23)); o.Add(Row("1")); o.Add(Tag("SELECT")); continue; }
                 if (u == "BADROW") { o.Add(Row("1")); o.Add(Tag("SELECT")); continue; } // 'D' before 'T'
                 if (u == "BADUTF8") { o.Add(RowDesc("B", 25)); o.Add(Frame('D', Cat(new byte[] { 0x80 }, BE(6), new byte[] { 0xC3, 0x28 }))); o.Add(Tag("SELECT")); continue; }
@@ -278,6 +329,48 @@ internal static class Wire155
         Review169();
         Rereview169();
         Cancel188();
+        LateCancel188();
+    }
+
+    // ---- F2 addendum 2: a late cancel never hits the next statement --------
+    static void LateCancel188()
+    {
+        // 1. The timeout fires just before the statement ends on its own; the
+        // server applies the cancel 1.5 s later. The driver waits for the
+        // cancel socket to close, so the next statement gets its own answer.
+        {
+            using var f = new Nps { LateCancelMs = 1500 };
+            using var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOWISH";
+            cmd.CommandTimeout = 1;
+            var sw = Stopwatch.StartNew();
+            string first = Time(() => { string r = "?"; string e = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return e == "OK" ? r : e; });
+            sw.Stop();
+            T.Check(first == "7", $"late cancel: the statement that ended on its own keeps its answer: {first}");
+            T.Check(sw.Elapsed > TimeSpan.FromSeconds(2.2), $"late cancel: the call returns only after the cancel socket closed ({sw.Elapsed.TotalSeconds:0.0} s)");
+            string next = Time(() => Scalar(c, "SLOW"));
+            T.Check(next == "1", $"late cancel: the next statement returns its own answer, not 'Query was cancelled.': {next}");
+            T.Check(f.CancelsDropped == 1 && f.CancelsApplied == 0, $"late cancel: the cancel reached an idle server: dropped {f.CancelsDropped}, applied {f.CancelsApplied}");
+            T.Check(c.State == ConnectionState.Open, $"late cancel: the connection stays open: {c.State}");
+        }
+        // 2. A cancel during BEGIN (the server applied the BEGIN) and during
+        // COMMIT (the transaction stays open): the driver rolls back.
+        foreach (var kw in new[] { "BEGIN", "COMMIT" })
+        {
+            using var f = new Nps { LateCancelMs = 0, BeginDelayMs = kw == "BEGIN" ? 2500 : 0, CommitDelayMs = kw == "COMMIT" ? 2500 : 0 };
+            using var c = Open(f);
+            if (kw == "COMMIT") { NonQuery(c, "BEGIN"); NonQuery(c, "INSERT INTO T VALUES (3)"); }
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = kw;
+            cmd.CommandTimeout = 1;
+            string e = Time(() => Err(() => cmd.ExecuteNonQuery()));
+            T.Check(e.Contains("query timeout expired") && e.Contains("Query was cancelled"), $"cancel during {kw}: the timeout error comes back: {e}");
+            T.Check(f.Seen().Last() == "ROLLBACK", $"cancel during {kw}: the driver sent ROLLBACK: {string.Join("|", f.Seen())}");
+            T.Check(!f.ServerInTx && !c.InTransaction, $"cancel during {kw}: no transaction stays open: server {f.ServerInTx}, driver {c.InTransaction}");
+            T.Check(NonQuery(c, "INSERT INTO T VALUES (4)") == "1" && f.Table.Contains(4) && !f.Table.Contains(3),
+                $"cancel during {kw}: the next INSERT autocommits, the cancelled work is gone: {string.Join(",", f.Table)}");
+        }
     }
 
     // ---- #188: drain after the cancel, for a bounded time ------------------

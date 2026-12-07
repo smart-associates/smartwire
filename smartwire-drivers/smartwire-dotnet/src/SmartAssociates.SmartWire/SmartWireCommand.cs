@@ -178,8 +178,11 @@ public sealed class SmartWireCommand : DbCommand
                 throw new SmartWireException(
                     $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
             }
+            // #188, measured on NPS 7.2: a cancelled CALL can end with
+            // "Current transaction block is aborted" instead.
             catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
-                                               && e.Message.Contains("Query was cancelled", StringComparison.Ordinal))
+                                               && (e.Message.Contains("Query was cancelled", StringComparison.Ordinal)
+                                                   || (wire.LastCancelled && e.Message.Contains("Current transaction block is aborted", StringComparison.Ordinal))))
             {
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";
