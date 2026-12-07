@@ -195,6 +195,7 @@ jobs:
           assert "+smart" in smartwire.__version__
           print("dialect smartwire:// ->", d.__name__, "| driver", smartwire.__version__)
           EOF
+          python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
