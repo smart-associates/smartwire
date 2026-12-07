@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics;
 using System.Data.Common;
 using System.Net;
 using System.Net.Sockets;
@@ -77,6 +78,7 @@ internal static class Wire155
                         return;
                     }
                     if (sql == "SLOW") Thread.Sleep(1500);
+                    if (sql == "NEVERZ") { Thread.Sleep(20000); return; } // no answer, even after a cancel
                     ns.Write(Answer(sql));
                     ns.Flush();
                     // The client acks an unload ('u') with 4 bytes.
@@ -275,6 +277,36 @@ internal static class Wire155
         MultiStatement();
         Review169();
         Rereview169();
+        Cancel188();
+    }
+
+    // ---- #188: drain after the cancel, for a bounded time ------------------
+    static void Cancel188()
+    {
+        using var f = new Nps();
+        using var c = Open(f);
+        var cancels = new List<byte[]>();
+        c.Wire.CancelSender = (_, _, packet) => { lock (cancels) cancels.Add(packet); };
+        var oldBound = SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound;
+        SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = TimeSpan.FromSeconds(1);
+        try
+        {
+            var tx = c.BeginTransaction();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "NEVERZ";
+            cmd.CommandTimeout = 1;
+            var sw = Stopwatch.StartNew();
+            string e = Time(() => Err(() => cmd.ExecuteNonQuery()));
+            sw.Stop();
+            T.Check(sw.Elapsed < TimeSpan.FromSeconds(8), $"#188 a server that never ends the cancelled statement: the drain is bounded ({sw.Elapsed.TotalSeconds:0.0} s): {e}");
+            T.Check(e.Contains("timeout") && e.Contains("closed"), $"#188 the error says timeout and closed: {e}");
+            T.Check(cancels.Count == 1 && cancels[0].Length == 16, $"#188 one CancelRequest was sent first: {cancels.Count}");
+            T.Check(c.State == ConnectionState.Closed && !c.InTransaction, $"#188 the connection is closed, no transaction: {c.State} {c.InTransaction}");
+            T.Check(Err(tx.Commit).StartsWith("[40000]"), "#188 Commit after the close gives 40000");
+        }
+        finally { SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = oldBound; }
+        // The control (a server that answers the cancel keeps the connection)
+        // is in SessionSettingsTest ("SELECT 1 after timeout").
     }
 
     // ---- PR #169 re-review ------------------------------------------------

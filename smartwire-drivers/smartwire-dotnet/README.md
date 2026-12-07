@@ -43,6 +43,30 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 | Notices (EXPLAIN plans, SHOW answers): `Notices`, `InfoMessage` | ✅ |
 | Multi-statement text: `NextResult`, `RecordsAffected` | ✅ |
 
+## TLS, forward secrecy and cancel (#180, #134, #188)
+
+- On Linux the driver offers its own cipher-suite list: TLS 1.3 and
+  ECDHE/DHE suites first, then the static RSA suites that NPS 7.2 needs
+  (`TLS_RSA_WITH_AES_256_CBC_SHA256`). Before, the list came from the host
+  OpenSSL configuration, and a host with no system cipher list could not
+  reach NPS 7.2. Windows and macOS use the OS defaults.
+- A TLS handshake that fails before the server certificate (no shared
+  protocol version or cipher suite) now says so. Only a rejected
+  certificate gives "certificate verification failed".
+- NPS 7.2 chooses static RSA key exchange, so its TLS sessions have no
+  forward secrecy: anyone who records a session and later gets the
+  server's RSA key can decrypt it. The driver writes one WARNING per such
+  connection (stderr and `DebugLog`). Set `RequireForwardSecrecy=true` to
+  refuse such a session: the driver closes the socket after the TLS
+  handshake and sends no user name, password or Kerberos token. The key
+  needs TLS (`SecurityLevel` 2 or 3); without TLS it has no effect.
+  NPS 11.2 (ECDHE) passes.
+- Cancel and query timeout: the driver sends the NPS cancel request and
+  reads the reply to its end, so the connection stays usable. If the
+  server does not end the statement within 10 s, the driver closes the
+  connection. NPS 7.2 restarts when a client closes its socket while a
+  query runs, so the driver never closes first.
+
 ## Transactions, notices and multi-statement text (#155)
 
 - Outside a transaction, each statement commits on its own.

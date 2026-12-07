@@ -171,6 +171,13 @@ public sealed class SmartWireCommand : DbCommand
             // A timeout only when the timer fired AND the server reports the
             // cancel: during a failed cancel the flag is set, and an unrelated
             // error must stay itself (9.9.3; found by a JDBC CI run under load).
+            // #188: the server did not end the cancelled statement in time,
+            // and the driver closed the connection.
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1 && wire.IsClosed)
+            {
+                throw new SmartWireException(
+                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
+            }
             catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
                                                && e.Message.Contains("Query was cancelled", StringComparison.Ordinal))
             {

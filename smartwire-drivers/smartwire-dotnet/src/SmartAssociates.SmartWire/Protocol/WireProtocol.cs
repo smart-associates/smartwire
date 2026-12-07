@@ -233,12 +233,22 @@ public sealed class WireProtocol : IDisposable
             // policy decide rather than pinning, but allow the range.
             EnabledSslProtocols = System.Security.Authentication.SslProtocols.None,
         };
+        // #180: on Linux the offered suites come from the host OpenSSL
+        // configuration. With no system cipher list, .NET offers only ECDHE
+        // and DHE suites, and NPS 7.2 (static RSA only) ends the handshake.
+        // Offer the forward-secret suites first and the static RSA suites
+        // that NPS 7.2 needs last. Windows and macOS keep the OS defaults.
+        if (OperatingSystem.IsLinux()) options.CipherSuitesPolicy = LinuxSuites;
 
+        // #180: the certificate callback runs only when the handshake got as
+        // far as the certificate, so it tells a certificate failure from a
+        // handshake failure (no shared protocol or cipher suite).
+        bool certSeen = false, certRejected = false;
         SslStream ssl;
         if (SslVerify == "none")
         {
             WarnUnverifiedTlsOnce();
-            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, _, _, _) => true);
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, _, _, _) => { certSeen = true; return true; });
         }
         else
         {
@@ -246,13 +256,27 @@ public sealed class WireProtocol : IDisposable
             // from the callback: a callback that returns true IS NOT
             // verification, and that mistake is invisible because everything
             // still connects.
-            ssl = new SslStream(_s!, leaveInnerStreamOpen: false,
-                (_, cert, chain, errors) => ValidateCertificate(host, cert, errors));
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, cert, chain, errors) =>
+            {
+                certSeen = true;
+                bool ok = ValidateCertificate(host, cert, errors);
+                certRejected = !ok;
+                return ok;
+            });
         }
 
         try
         {
             ssl.AuthenticateAsClient(options);
+        }
+        catch (System.Security.Authentication.AuthenticationException e) when (!certRejected)
+        {
+            string cause = InnerMessages(e);
+            throw new SmartWireException(certSeen
+                ? $"TLS handshake with {host} failed after the server certificate was accepted: {cause}"
+                : $"TLS handshake with {host} failed before the server certificate: no shared TLS protocol "
+                + $"version or cipher suite, or the server ended the handshake: {cause}. NPS 7.2 needs TLS 1.2 "
+                + "with TLS_RSA_WITH_AES_256_CBC_SHA256; NPS 11.2 uses ECDHE suites.", e);
         }
         catch (System.Security.Authentication.AuthenticationException e)
         {
@@ -264,7 +288,89 @@ public sealed class WireProtocol : IDisposable
               + "appliance certificate has no subjectAltName and is long expired, so "
               + "neither ca nor full can pass against one until it is rotated.", e);
         }
+        CheckForwardSecrecy(ssl, host);
         return ssl;
+    }
+
+    /// <summary>#180: the suites offered on Linux, forward-secret first.</summary>
+    private static readonly CipherSuitesPolicy? LinuxSuites = OperatingSystem.IsLinux() ? new(new[]
+    {
+        TlsCipherSuite.TLS_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+        // Static RSA key exchange: no forward secrecy (see #134), but
+        // NPS 7.2 accepts nothing else.
+        TlsCipherSuite.TLS_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_RSA_WITH_AES_256_CBC_SHA256,
+        TlsCipherSuite.TLS_RSA_WITH_AES_128_CBC_SHA256,
+    }) : null;
+
+    private static string InnerMessages(Exception e)
+    {
+        var parts = new List<string>();
+        for (Exception? x = e; x is not null; x = x.InnerException)
+            if (!string.IsNullOrWhiteSpace(x.Message) && !parts.Contains(x.Message)) parts.Add(x.Message.TrimEnd('.'));
+        return string.Join(": ", parts);
+    }
+
+    /// <summary>#134: refuse a non-forward-secret session before any
+    /// authentication byte. Set before <see cref="Connect"/>.</summary>
+    public bool RequireForwardSecrecy { get; set; }
+
+    internal static string TlsProtocolName(System.Security.Authentication.SslProtocols p) => p switch
+    {
+#pragma warning disable SYSLIB0039 // names only, nothing is enabled here
+        System.Security.Authentication.SslProtocols.Tls => "TLSv1.0",
+        System.Security.Authentication.SslProtocols.Tls11 => "TLSv1.1",
+#pragma warning restore SYSLIB0039
+        System.Security.Authentication.SslProtocols.Tls12 => "TLSv1.2",
+        System.Security.Authentication.SslProtocols.Tls13 => "TLSv1.3",
+        _ => p.ToString(),
+    };
+
+    /// <summary>#134: TLS 1.3 is always forward secret; below it only the
+    /// ephemeral key exchanges (ECDHE, DHE) are.</summary>
+    internal static bool IsForwardSecret(System.Security.Authentication.SslProtocols p, TlsCipherSuite cs)
+    {
+        if (p == System.Security.Authentication.SslProtocols.Tls13) return true;
+        string n = cs.ToString();
+        return n.StartsWith("TLS_ECDHE_", StringComparison.Ordinal) || n.StartsWith("TLS_DHE_", StringComparison.Ordinal);
+    }
+
+    private void CheckForwardSecrecy(SslStream ssl, string host)
+    {
+        var p = ssl.SslProtocol;
+        var cs = ssl.NegotiatedCipherSuite;
+        if (IsForwardSecret(p, cs)) return;
+        string what = $"{TlsProtocolName(p)} {cs}";
+        if (RequireForwardSecrecy)
+        {
+            // Nothing after the TLS handshake has been sent: no user name,
+            // no password, no Kerberos token.
+            try { ssl.Dispose(); } catch (Exception) { /* closing */ }
+            Dispose();
+            throw new SmartWireException(
+                $"TLS session without forward secrecy ({what}) with {host} refused: RequireForwardSecrecy=true. "
+              + "The server chose static RSA key exchange; nothing was sent after the TLS handshake.");
+        }
+        // One WARNING per connection.
+        string w = $"smartwire: WARNING - TLS session without forward secrecy ({what}): a recorded session can be "
+                 + "decrypted later with the server's RSA key; set RequireForwardSecrecy=true to refuse such sessions";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
     }
 
     /// <summary>Chain + optional hostname validation against either a pinned
@@ -737,19 +843,33 @@ public sealed class WireProtocol : IDisposable
             LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-            lock (_runLock) { _runId++; _running = true; }
+            lock (_runLock) { _runId++; _running = true; _drainTimedOut = false; }
             _inStep = false;
             try { return QueryCore(sql); }
             catch (Exception e) when (LastSent && !_inStep)
             {
                 // #155 rule F: the reply was not read to its 'Z', so the next
                 // statement would read the rest of this one. Close.
+                bool drainTimedOut;
+                lock (_runLock) drainTimedOut = _drainTimedOut;
                 Dispose();
+                if (drainTimedOut)
+                    throw new SmartWireException(
+                        $"the server did not end the cancelled statement within {CancelDrainBound.TotalSeconds:0} s "
+                      + "after the cancel request; the connection is closed", e);
                 if (e is SmartWireException && e.Message.Contains("connection is closed", StringComparison.Ordinal)) throw;
                 throw new SmartWireException(
                     $"{e.Message}; the connection is closed, because the reply was not read to its end", e);
             }
-            finally { lock (_runLock) _running = false; }
+            finally
+            {
+                lock (_runLock)
+                {
+                    _running = false;
+                    _drainTimer?.Dispose();
+                    _drainTimer = null;
+                }
+            }
         }
         finally { Monitor.Exit(_ioLock); }
     }
@@ -828,7 +948,45 @@ public sealed class WireProtocol : IDisposable
             {
                 throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
             }
+            StartDrainWatchdog(runId);
             return true;
+        }
+    }
+
+    /// <summary>#188: how long the driver reads to 'Z' after a cancel before
+    /// it closes the connection. Settable for tests.</summary>
+    internal static TimeSpan CancelDrainBound = TimeSpan.FromSeconds(10);
+
+    private Timer? _drainTimer;
+    private bool _drainTimedOut;
+
+    /// <summary>
+    /// #188: after the CancelRequest the running Query() reads on to 'Z'
+    /// (the server ends the statement with "Query was cancelled"), so the
+    /// connection stays usable. NPS 7.2 aborts and restarts when a client
+    /// closes its socket while a query runs, so the socket is closed only
+    /// when that drain does not end within CancelDrainBound. Closing the
+    /// socket ends the blocked read; Query() then reports the closed
+    /// connection.
+    /// </summary>
+    private void StartDrainWatchdog(long runId)
+    {
+        lock (_runLock)
+        {
+            if (!_running || runId != _runId || _drainTimer is not null) return;
+            _drainTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                {
+                    if (!_running || runId != _runId || _inStep) return;
+                    _drainTimedOut = true;
+                    try { _s.Dispose(); } catch (Exception) { /* closing */ }
+                    try { _tcp?.Dispose(); } catch (Exception) { /* closing */ }
+                }
+                string w = $"smartwire: WARNING - the server did not end the cancelled statement within {CancelDrainBound.TotalSeconds:0} s; closing the connection";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }, null, CancelDrainBound, Timeout.InfiniteTimeSpan);
         }
     }
 

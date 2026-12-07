@@ -136,6 +136,16 @@ public sealed class SmartWireConnection : DbConnection
                 _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
             };
+            // #134: refuse a TLS session without forward secrecy (needs TLS;
+            // ignored when the session is not TLS).
+            var rfs = p.GetValueOrDefault("requireforwardsecrecy");
+            Wire.RequireForwardSecrecy = rfs switch
+            {
+                null or "" => false,
+                _ when rfs.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+                _ when rfs.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+                _ => throw new SmartWireException($"connection string: RequireForwardSecrecy must be true or false, got '{rfs}'"),
+            };
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
