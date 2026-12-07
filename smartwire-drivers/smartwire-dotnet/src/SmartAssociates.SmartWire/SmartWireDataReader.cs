@@ -6,22 +6,39 @@ using SmartAssociates.SmartWire.Protocol;
 namespace SmartAssociates.SmartWire;
 
 /// <summary>
-/// Forward-only, read-only reader over one decoded result set. The wire
-/// layer already produced every value as a correctly-decoded string (or null
-/// for SQL NULL); the typed getters parse on demand using the invariant
-/// culture, so results do not change with the host's locale.
+/// Forward-only, read-only reader over the decoded result sets of one SQL
+/// text, in server order (#155: <see cref="NextResult"/> moves to the next
+/// one). The wire layer already produced every value as a correctly-decoded
+/// string (or null for SQL NULL); the typed getters parse on demand using the
+/// invariant culture, so results do not change with the host's locale.
 /// </summary>
 public sealed class SmartWireDataReader : DbDataReader
 {
-    private readonly NpsResult _r;
+    private static readonly NpsResult NoSet = new();
+    private readonly List<NpsResult> _sets;
+    private int _set;
+    private NpsResult _r;
     private int _row = -1;
+    private readonly int _affected;
 
-    internal SmartWireDataReader(NpsResult r) => _r = r;
+    internal SmartWireDataReader(List<NpsResult> sets, int recordsAffected, IReadOnlyList<string> notices)
+    {
+        _sets = sets;
+        _r = sets.Count > 0 ? sets[0] : NoSet;
+        _affected = recordsAffected;
+        Notices = notices;
+    }
+
+    /// <summary>The NOTICE texts of the statement (#155): the EXPLAIN plan,
+    /// a SHOW answer. A text with only notices gives FieldCount 0.</summary>
+    public IReadOnlyList<string> Notices { get; }
 
     public override int FieldCount => _r.Columns.Count;
     public override bool HasRows => _r.Rows.Count > 0;
     public override bool IsClosed => false;
-    public override int RecordsAffected => -1;
+    /// <summary>The sum of the INSERT, UPDATE and DELETE counts of the text;
+    /// -1 when no statement has a count (SELECT only).</summary>
+    public override int RecordsAffected => _affected;
     public override int Depth => 0;
 
     public override bool Read()
@@ -30,7 +47,21 @@ public sealed class SmartWireDataReader : DbDataReader
         _row++;
         return true;
     }
-    public override bool NextResult() => false; // one result set per statement
+
+    /// <summary>Move to the next result set of a multi-statement text.</summary>
+    public override bool NextResult()
+    {
+        if (_set + 1 >= _sets.Count)
+        {
+            _set = _sets.Count;
+            _r = NoSet;
+            _row = -1;
+            return false;
+        }
+        _r = _sets[++_set];
+        _row = -1;
+        return true;
+    }
 
     private string? Cell(int ordinal)
     {
