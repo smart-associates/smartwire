@@ -42,6 +42,42 @@ db, err := sql.Open("smartwire", dsn)              // was: sql.Open("nzgo", dsn)
 Beyond those two lines the API is unchanged from stock nzgo, so existing code needs no
 modification.
 
+## TLS forward secrecy
+
+After the TLS handshake, the driver reads the negotiated protocol and cipher.
+A TLS 1.2 session with the RSA key exchange (`TLS_RSA_*`) has no forward
+secrecy: whoever records the session and later gets the server's RSA key can
+decrypt it. NPS 7.2 negotiates `TLS_RSA_WITH_AES_128_CBC_SHA256` with this
+driver. NPS 11.2 negotiates ECDHE, which is forward secret.
+
+- By default the driver connects and writes one line per connection that
+  starts with `WARNING: TLS session without forward secrecy`. The line goes
+  to `smartwire.SecurityWarnings`, a standard library `*log.Logger` that
+  writes to stderr, also when `logLevel` is off. When `logLevel` is `Info` or
+  `Debug`, the driver log gets the line too.
+- To silence the warning, call
+  `smartwire.SecurityWarnings.SetOutput(io.Discard)`. To route it, give
+  `SetOutput` any `io.Writer`.
+- With `require_forward_secrecy=true` in the DSN, the driver refuses such a
+  session before it sends any authentication data. The error names the
+  protocol and the cipher.
+- The key also demands TLS, because cleartext is worse than TLS without
+  forward secrecy. At `securityLevel=0` (prefer unsecured, the default) the
+  driver then asks for TLS, as at level 2. When the server declines TLS, the
+  driver closes the connection before it sends any login data. With
+  `securityLevel=1` (only unsecured), the driver refuses at once, before any
+  network I/O.
+
+## Cancel
+
+A context cancel or timeout sends the NPS cancel request (a new plaintext
+socket, also on a TLS connection) while a statement runs. The driver waits
+until the server closes the cancel socket, so a late cancel cannot stop the
+next statement. One 5 s deadline covers the whole cancel exchange. The
+driver then reads the answer to the end for 10 s at most and keeps the
+connection. It
+closes the connection only when that read fails.
+
 ## Kerberos
 
 **Not supported in this build, on purpose.** Kerberos authentication

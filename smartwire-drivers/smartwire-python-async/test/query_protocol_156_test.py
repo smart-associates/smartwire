@@ -435,6 +435,13 @@ async def expect_closed(conn, what):
         check("closed" in str(e), f"{what}: next query says closed: {e}")
 
 
+async def expect_in_step(conn, what):
+    # #188: a cancel or a timeout drains the answer to 'Z' (this fake server
+    # has no BackendKeyData, so no cancel request) and keeps the connection.
+    check(await one(conn, "SELECT 42") == [["42"]], f"{what}: the next query gets its own answer")
+    check(not conn._closed, f"{what}: the connection stays open")
+
+
 async def t_cancel_mid_row(conn, nps):
     nps.slow.add("SLOW")
     try:
@@ -442,8 +449,7 @@ async def t_cancel_mid_row(conn, nps):
         check(False, "the timeout must fire")
     except asyncio.TimeoutError:
         pass
-    await asyncio.sleep(0.4)   # the rest of the answer arrives
-    await expect_closed(conn, "cancel mid-row")
+    await expect_in_step(conn, "cancel mid-row")
 
 
 async def t_cancel_in_tx(conn, nps):
@@ -453,7 +459,9 @@ async def t_cancel_in_tx(conn, nps):
         await asyncio.wait_for(conn.query("SLOW"), 0.1)
     except asyncio.TimeoutError:
         pass
-    await expect_closed(conn, "cancel in a transaction")
+    await expect_in_step(conn, "cancel in a transaction")
+    check(conn.in_transaction and nps.in_tx, "the statement completed in the drain; the transaction stays open")
+    await conn.rollback()
 
 
 async def t_cancel_begin(conn, nps):
@@ -466,9 +474,10 @@ async def t_cancel_begin(conn, nps):
         await asyncio.wait_for(body(), 0.1)
     except asyncio.TimeoutError:
         pass
-    await asyncio.sleep(0.4)
+    await expect_in_step(conn, "cancel during begin")
     check("INSERT INTO SWY_T VALUES (1)" not in nps.sent, "the block did not run")
-    await expect_closed(conn, "cancel during begin")
+    check(nps.sent[-2] == "ROLLBACK" and not nps.in_tx and not conn.in_transaction,
+          f"the BEGIN that completed in the drain is rolled back: {nps.sent}")
 
 
 async def t_cancel_commit(conn, nps):
@@ -479,8 +488,8 @@ async def t_cancel_commit(conn, nps):
         await asyncio.wait_for(conn.commit(), 0.1)
     except asyncio.TimeoutError:
         pass
-    await asyncio.sleep(0.4)
-    await expect_closed(conn, "cancel during commit")
+    await expect_in_step(conn, "cancel during commit")
+    check(not conn.in_transaction and not nps.in_tx, "the COMMIT completed in the drain")
 
 
 async def t_bad_utf8(conn, nps):

@@ -60,6 +60,8 @@ jobs:
           python test/exttab_parent_swap_98_test.py
           python test/exttab_name_cap_123_test.py
           python test/query_protocol_156_test.py
+          python test/cancel_drain_188_test.py
+          python test/forward_secrecy_134_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
