@@ -65,6 +65,7 @@ jobs:
           pip install scramp looseversion
           python test/closed_connection_test.py
           python test/transactions_146_test.py
+          python test/nextset_154_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
           python test/local_data_dir_test.py

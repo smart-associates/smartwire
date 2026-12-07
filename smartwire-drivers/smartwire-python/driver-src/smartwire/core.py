@@ -920,6 +920,9 @@ class Cursor():
         self.ps = None
         self._row_count = -1
         self._cached_rows = deque()
+        # #154: the result sets after the current one, of the last
+        # execute(): (ps, rows, rowcount) for each statement, in order.
+        self._pending_sets = deque()
         self.notices = deque()
         # Seconds, per statement of this cursor (#102). None uses the
         # connection's query_timeout; 0 means no limit.
@@ -1168,6 +1171,28 @@ class Cursor():
         except TypeError:
             raise ProgrammingError("attempting to use unexecuted cursor")
 
+    def nextset(self):
+        """Go to the next result set of the last execute() (#154).
+        This method is part of the `DBAPI 2.0 specification
+        <http://www.python.org/dev/peps/pep-0249/>`_.
+        A SQL text with more than one statement gives one result set for
+        each statement, in order, also for a statement without rows (its
+        description is None and its rowcount is the update count).
+        execute() makes the first set current. nextset() discards the
+        unread rows of the current set and returns True, or returns None
+        when no set follows (the current set stays). cursor.notices holds
+        the notices of all statements of the execute().
+        """
+        if self._c is None:
+            raise InterfaceError("Cursor closed")
+        if self.ps is None:
+            raise ProgrammingError("A query hasn't been issued.")
+        if not self._pending_sets:
+            return None
+        self.ps, self._cached_rows, self._row_count = \
+            self._pending_sets.popleft()
+        return True
+
     def close(self):
         """Closes the cursor.
         This method is part of the `DBAPI 2.0 specification
@@ -1211,6 +1236,7 @@ class Cursor():
         self.ps = None
         self._row_count = -1
         self._cached_rows.clear()
+        self._pending_sets = deque()
         self.notices.clear()
 
 
@@ -2559,6 +2585,11 @@ class Connection():
         cursor.notices = []
         cursor._row_count = -1
         cursor.ps = {'row_desc': []}
+        # #154: one result set per statement. connNextResultSet ends a set
+        # at each command tag; _finish_result_sets makes the first current.
+        cursor._cached_rows = deque()
+        cursor._pending_sets = deque()
+        cursor._done_sets = []
 
         if vals is None:
             vals = ()
@@ -2629,6 +2660,7 @@ class Connection():
                     self._running_cursor = None
                 if timer is not None:
                     timer.cancel()
+        self._finish_result_sets(cursor, failed=server is not None)
         # A timeout only when the timer fired AND the server reports the
         # cancel: during a failed cancel the flag is set, and an unrelated
         # error must stay itself (9.9.3; found by a JDBC CI run under load).
@@ -2674,6 +2706,44 @@ class Connection():
 
         return response
 
+    def _end_result_set(self, cursor):
+        """#154: a command tag ends the result set of one statement. Keep
+        it, and start an empty set for the next statement. Before, all
+        statements of a SQL text shared one set: the description of the
+        last statement over the rows of all statements."""
+        done = getattr(cursor, "_done_sets", None)
+        if done is None:
+            return
+        done.append((cursor.ps, cursor._cached_rows, cursor._row_count))
+        cursor.ps = {'row_desc': []}
+        cursor._cached_rows = deque()
+        cursor._row_count = -1
+
+    def _finish_result_sets(self, cursor, failed):
+        """#154: after ReadyForQuery, make the first result set current
+        and keep the others for nextset(). Measured on NPS 7.2 and 11.2: a
+        failed statement sends no command tag and ends the statement list,
+        and the statements before it stay done (also committed with
+        autocommit). So their sets stay readable after the error. The
+        failed statement gives no set: its row description or partial rows
+        must not read as a result."""
+        done = getattr(cursor, "_done_sets", None)
+        if done is None:
+            return
+        cursor._done_sets = None
+        if not failed and (cursor.ps['row_desc'] or cursor._cached_rows
+                           or cursor._row_count != -1):
+            # Output after the last tag (for example the empty row of an
+            # EmptyQueryResponse) is a set of its own.
+            done.append((cursor.ps, cursor._cached_rows, cursor._row_count))
+        elif failed:
+            cursor.ps = {'row_desc': []}
+            cursor._cached_rows = deque()
+            cursor._row_count = -1
+        if done:
+            cursor.ps, cursor._cached_rows, cursor._row_count = done[0]
+            cursor._pending_sets = deque(done[1:])
+
     def connNextResultSet(self, cursor):
 
         fname = None
@@ -2689,6 +2759,7 @@ class Connection():
                 length = i_unpack(self._read(4))[0]
                 data = self._read(length)
                 self.handle_COMMAND_COMPLETE(data, cursor)
+                self._end_result_set(cursor)
                 self.log.debug("Response received from "
                                "backend: %s", str(data, self._client_encoding))
                 continue
@@ -2798,13 +2869,13 @@ class Connection():
                 self.log.debug("Response received from backend:%s", notice)
 
             if response == b"I":
+                # EmptyQueryResponse: I ffffffff 00000001 00 (measured).
+                # The 1-byte body is a NUL, not a notice: before, it gave a
+                # false empty notice.
                 length = i_unpack(self._read(4))[0]
-                notice = str(self._read(length), self._client_encoding)
-                if notice.startswith('NOTICE:'):
-                    notice = notice[len('NOTICE:'):]
-                notice = notice.strip().rstrip('\x00')
-                _add_notice(cursor, notice)
-                self.log.debug("Response received from backend:%s", notice)
+                self._read(length)
+                self.log.debug("Response received from backend: "
+                               "EmptyQueryResponse")
                 cursor._cached_rows.append([])
 
     def Res_get_dbos_column_descriptions(self, data, tupdesc):
