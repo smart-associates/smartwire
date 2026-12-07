@@ -40,6 +40,14 @@ internal static class Wire155
         /// the statement that runs THEN (none: the cancel is dropped), and
         /// closes the cancel socket only after that.</summary>
         public int LateCancelMs = -1;
+        /// <summary>F2 addendum 2: SLOWISH holds its answer until a cancel
+        /// arrives (at most 10 s; an ignored cancel counts too), then ends on
+        /// its own. A cancel that is not ignored is then
+        /// applied LateCancelMs after the statement ended. So the cancel is
+        /// always sent while the statement runs and always lands late,
+        /// whatever the timer delay on a loaded host.</summary>
+        public bool EndOnCancel;
+        private readonly ManualResetEventSlim _cancelArrived = new(), _slowishEnded = new();
         public int BeginDelayMs, CommitDelayMs;
         private readonly object _lk = new();
         private bool _busy, _cancelHit;
@@ -59,13 +67,15 @@ internal static class Wire155
                 while (true)
                 {
                     var cs = _l.AcceptSocket();
-                    Task.Run(() =>
+                    Spawn(() =>
                     {
                         using var cns = new NetworkStream(cs, true);
                         var p = Read(cns, 16);
                         if (((p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7]) != 80877102) return;
                         lock (Events) Events.Add("cancel");
+                        _cancelArrived.Set();
                         lock (_lk) if (CancelsIgnored < IgnoreCancels) { CancelsIgnored++; return; }
+                        if (EndOnCancel) _slowishEnded.Wait(10000);
                         Thread.Sleep(LateCancelMs);
                         lock (_lk) { if (_busy) { _cancelHit = true; CancelsApplied++; } else CancelsDropped++; }
                     });
@@ -78,8 +88,15 @@ internal static class Wire155
         {
             _l = new TcpListener(IPAddress.Loopback, 0);
             _l.Start();
-            Task.Run(Session);
+            Spawn(Session);
         }
+
+        /// <summary>CI run 47915128789: the fake ran on thread-pool tasks
+        /// that block (accept, read, sleep). On a small runner they used up
+        /// the pool, and the driver's timer callback ran late. Each fake
+        /// task gets its own thread, so the fake never waits for the pool
+        /// and never delays the driver's pool work.</summary>
+        private static void Spawn(Action a) => new Thread(() => a()) { IsBackground = true }.Start();
 
         public List<string> Seen() { lock (Sql) return new List<string>(Sql); }
         public List<string> SeenAfter(int n) { lock (Sql) return Sql.Skip(n).ToList(); }
@@ -105,7 +122,7 @@ internal static class Wire155
                 ns.Write(Cat(new[] { (byte)'K' }, new byte[8], BE(1), BE(2)));
                 ns.Write(Cat(new[] { (byte)'Z' }, new byte[8]));
                 ns.Flush();
-                if (LateCancelMs >= 0) Task.Run(CancelLoop);
+                if (LateCancelMs >= 0) Spawn(CancelLoop);
                 while (true)
                 {
                     int t = ns.ReadByte();
@@ -126,7 +143,8 @@ internal static class Wire155
                     }
                     lock (_lk) _busy = true;
                     if (sql == "SLOW") Thread.Sleep(1500);
-                    if (sql == "SLOWISH") Thread.Sleep(1200);
+                    if (sql == "SLOWISH" && EndOnCancel) _cancelArrived.Wait(10000);
+                    else if (sql == "SLOWISH") Thread.Sleep(1200);
                     if (sql == "LONG")
                         for (int k = 0; k < 400; k++) { lock (_lk) if (_cancelHit) break; Thread.Sleep(50); }
                     if (sql == "BEGIN") Thread.Sleep(BeginDelayMs);
@@ -134,6 +152,7 @@ internal static class Wire155
                     if (sql == "NEVERZ") { Thread.Sleep(20000); return; } // no answer, even after a cancel
                     bool hit;
                     lock (_lk) { _busy = false; hit = _cancelHit; _cancelHit = false; }
+                    if (sql == "SLOWISH") _slowishEnded.Set();
                     if (hit)
                     {
                         // The worst case: a cancelled BEGIN is applied, and a
@@ -354,20 +373,38 @@ internal static class Wire155
     // ---- F2 addendum 2: a late cancel never hits the next statement --------
     static void LateCancel188()
     {
-        // 1. The timeout fires just before the statement ends on its own; the
-        // server applies the cancel 1.5 s later. The driver waits for the
-        // cancel socket to close, so the next statement gets its own answer.
+        // 1. The timeout fires while the statement runs; the statement then
+        // ends on its own, and the server applies the cancel 1.5 s later.
+        // The driver waits for the cancel socket to close, so the next
+        // statement gets its own answer. The fake ends the statement when
+        // the cancel arrives (EndOnCancel), so a late timer on a loaded host
+        // cannot skip the case (CI run 47915128789: the timer ran after the
+        // statement had ended, and no cancel was sent).
         {
-            using var f = new Nps { LateCancelMs = 1500 };
+            using var f = new Nps { LateCancelMs = 1500, EndOnCancel = true };
             using var c = Open(f);
             using var cmd = c.CreateCommand();
             cmd.CommandText = "SLOWISH";
             cmd.CommandTimeout = 1;
+            int droppedAtReturn = -1, appliedAtReturn = -1;
+            bool sent = false;
             var sw = Stopwatch.StartNew();
-            string first = Time(() => { string r = "?"; string e = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return e == "OK" ? r : e; });
+            string first = Time(() =>
+            {
+                string r = "?";
+                string e = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!);
+                // Read at the return of the call, before anything else runs.
+                droppedAtReturn = Volatile.Read(ref f.CancelsDropped); appliedAtReturn = Volatile.Read(ref f.CancelsApplied);
+                sent = c.Wire.LastCancelled;
+                return e == "OK" ? r : e;
+            });
             sw.Stop();
+            T.Check(sent && f.EventList().Count(x => x == "cancel") == 1, $"late cancel: the timeout sent one cancel while the statement ran: sent {sent}, [{string.Join(",", f.EventList())}]");
             T.Check(first == "7", $"late cancel: the statement that ended on its own keeps its answer: {first}");
-            T.Check(sw.Elapsed > TimeSpan.FromSeconds(2.2), $"late cancel: the call returns only after the cancel socket closed ({sw.Elapsed.TotalSeconds:0.0} s)");
+            // The fake counts the cancel and only then closes the cancel
+            // socket. A call that returns before that close sees 0 here.
+            T.Check(droppedAtReturn == 1 && appliedAtReturn == 0, $"late cancel: the call returns only after the cancel socket closed: dropped {droppedAtReturn}, applied {appliedAtReturn} at the return ({sw.Elapsed.TotalSeconds:0.0} s)");
+            T.Check(sw.Elapsed > TimeSpan.FromSeconds(2.4), $"late cancel: the call took the timeout plus the late cancel ({sw.Elapsed.TotalSeconds:0.0} s)");
             string next = Time(() => Scalar(c, "SLOW"));
             T.Check(next == "1", $"late cancel: the next statement returns its own answer, not 'Query was cancelled.': {next}");
             T.Check(f.CancelsDropped == 1 && f.CancelsApplied == 0, $"late cancel: the cancel reached an idle server: dropped {f.CancelsDropped}, applied {f.CancelsApplied}");
@@ -468,16 +505,25 @@ internal static class Wire155
             try
             {
                 // The server ignores every cancel; the statement ends by itself
-                // at 1.2 s, and the hook holds the in-step mark past the 2 s
-                // drain deadline (cancel at 1 s plus the 1 s bound).
-                using var f = new Nps { LateCancelMs = 0, IgnoreCancels = 5 };
+                // when the first cancel arrives (EndOnCancel, so a late timer
+                // cannot skip the case), and the hook holds the in-step mark
+                // past the 1 s drain deadline.
+                using var f = new Nps { LateCancelMs = 0, IgnoreCancels = 5, EndOnCancel = true };
                 using var c = Open(f);
                 using var cmd = c.CreateCommand();
                 cmd.CommandText = "SLOWISH";
                 cmd.CommandTimeout = 1;
-                c.Wire.AfterZHook = () => Thread.Sleep(1500);
-                string e = Time(() => { string r = "?"; string x = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return x == "OK" ? r : x; });
+                // The hook holds until the watchdog reports its close (it
+                // writes the warning after it closed the socket), at most 10 s.
+                using var closed = new ManualResetEventSlim();
+                var oldDebug = SmartAssociates.SmartWire.SessionSettings.Debug;
+                SmartAssociates.SmartWire.SessionSettings.Debug = m => { if (m.Contains("closing the connection", StringComparison.Ordinal)) closed.Set(); };
+                c.Wire.AfterZHook = () => closed.Wait(10000);
+                string e;
+                try { e = Time(() => { string r = "?"; string x = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return x == "OK" ? r : x; }); }
+                finally { SmartAssociates.SmartWire.SessionSettings.Debug = oldDebug; }
                 c.Wire.AfterZHook = null;
+                T.Check(closed.IsSet, "drain race: the watchdog closed the socket while the hook held the in-step mark");
                 T.Check(e.Contains("closed"), $"drain race: a close by the watchdog after 'Z' is reported: {e}");
                 T.Check(c.State == ConnectionState.Closed, $"drain race: the connection is closed: {c.State}");
             }

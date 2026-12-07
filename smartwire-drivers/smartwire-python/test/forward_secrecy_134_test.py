@@ -82,6 +82,7 @@ class FakeNpsTls(threading.Thread):
         self.after = b""
         self.eof = False          # the client closed the TCP session
         self.level = None         # the securityLevel the client asked for
+        self.tls_error = None     # the server side of a failed handshake
         self.tls_info = None
         self.error = None
 
@@ -139,7 +140,18 @@ class FakeNpsTls(threading.Thread):
                 self.eof = True           # the client closed before TLS
                 c.close()
                 return
-            t = self.ctx.wrap_socket(c, server_side=True)
+            t = self.ctx.wrap_socket(c, server_side=True,
+                                     do_handshake_on_connect=False)
+            try:
+                t.do_handshake()
+            except ssl.SSLError as e:
+                # A failed handshake: is the TCP session closed by the
+                # client? Read the plain socket under the TLS object.
+                self.tls_error = e
+                raw = socket.socket(fileno=t.detach())
+                self._record(raw)
+                raw.close()
+                return
             self.tls_info = (t.version(), t.cipher()[0])
             try:
                 t.sendall(b"N")           # the last answer, inside TLS
@@ -165,27 +177,7 @@ class Capture(logging.Handler):
         self.records.append(record.getMessage())
 
 
-CLIENT_OFFERS_RSA = "AES256-SHA256" in [
-    c["name"] for c in ssl.create_default_context().get_ciphers()]
-_default_context = ssl.create_default_context
-
-
-def _context_with_rsa(*args, **kwargs):
-    """Stock Python 3.10+ builds (not a distribution build that follows
-    the system crypto policy) drop RSA key exchange from the default
-    client cipher list. Such a client cannot negotiate AES256-SHA256 at
-    all, so the test adds it back to reach the check after the
-    handshake. The driver itself does not change the cipher list."""
-    ctx = _default_context(*args, **kwargs)
-    ctx.set_ciphers("DEFAULT:AES256-SHA256:@SECLEVEL=0")
-    return ctx
-
-
 def attempt(ctx, level=3, **kw):
-    before = ssl.create_default_context
-    # Only when a test has not replaced the factory itself.
-    if not CLIENT_OFFERS_RSA and before is _default_context:
-        ssl.create_default_context = _context_with_rsa
     srv = FakeNpsTls(ctx)
     srv.start()
     cap = Capture()
@@ -200,7 +192,6 @@ def attempt(ctx, level=3, **kw):
         err = e
     finally:
         root.removeHandler(cap)
-        ssl.create_default_context = before
     srv.join(10)
     check(srv.error is None, "fake server: %r" % (srv.error,))
     fs = [m for m in cap.records if "forward secrecy" in m]
@@ -208,8 +199,6 @@ def attempt(ctx, level=3, **kw):
 
 
 def main():
-    print("client default cipher list offers AES256-SHA256: %s"
-          % CLIENT_OFFERS_RSA)
     with tempfile.TemporaryDirectory() as d:
         crt, key = make_cert(d)
         rsa, ecdhe, tls13 = (server_ctx(crt, key, m)

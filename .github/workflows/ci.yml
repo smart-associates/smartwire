@@ -69,7 +69,10 @@ jobs:
           pip install scramp looseversion
           python test/closed_connection_test.py
           python test/transactions_146_test.py
+          python test/cancel_188_test.py
           python test/forward_secrecy_134_test.py
+          python test/tls_ciphers_202_test.py
+          python test/tls_floor_179_test.py
           python test/nextset_154_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
@@ -101,7 +104,7 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/nextset_173_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
