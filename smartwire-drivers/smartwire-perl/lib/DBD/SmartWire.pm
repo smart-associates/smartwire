@@ -172,6 +172,14 @@ sub bind_param {
     return 1;
 }
 
+# DBI $sth->cancel (#188): ask the server to stop the running statement, for
+# example from an alarm handler. See Smart::Wire::Client::cancel.
+sub cancel {
+    my $sth = shift;
+    my $client = $sth->{Database}{sw_client} or return 0;
+    return $client->cancel;
+}
+
 sub execute {
     my ($sth, @params) = @_;
     my @bind = @params ? @params : @{ $sth->{nz_params} // [] };
