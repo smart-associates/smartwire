@@ -25,7 +25,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unsafe"
 
 	"biz.smartassociates/smartwire-go/v12/oid"
 )
@@ -545,6 +544,22 @@ type conn struct {
 	guardium_clientOSUser   string
 	guardium_applName       string
 	guardium_clientOS       string
+
+	// GH #152: the response reader state (see response.go).
+	// respOpen: a query was sent and its 'Z' is not read yet.
+	// respGen: the number of the current statement; rows of an earlier
+	// statement are stale. respErr: the first 'E' of the open response.
+	// respAbort: the open response had the tag "*ABORT STATE*".
+	respOpen  bool
+	respGen   uint64
+	respErr   error
+	respAbort bool
+	// notices of the last statement (at most maxNotices), and the optional
+	// callback for each notice (Connector.SetNoticeHandler).
+	notices       []string
+	noticeHandler func(string)
+	// unloadFile is the client-side file of a running unload ('u' to 'U').
+	unloadFile *os.File
 }
 
 // Handle driver-side settings in parsed connection string.
@@ -684,8 +699,9 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	}
 
 	cn = &conn{
-		opts:   o,
-		dialer: c.dialer,
+		opts:          o,
+		dialer:        c.dialer,
+		noticeHandler: c.noticeHandler,
 		// The type is fixed for the life of the connection (#11).
 		announcedClientType: AnnouncedClientType,
 	}
@@ -963,7 +979,9 @@ func (cn *conn) Commit() (err error) {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return err
 		}
-		return ErrInFailedTransaction
+		// GH #152: SQLSTATE 40000; errors.Is(err, ErrInFailedTransaction)
+		// stays true.
+		return errTxRolledBack()
 	}
 
 	_, commandTag, err := cn.simpleExec("COMMIT")
@@ -1020,166 +1038,39 @@ func (cn *conn) gname() string {
 	return strconv.FormatInt(int64(cn.namei), 10)
 }
 
+// simpleExec runs query and reads its whole response. Rows of a statement
+// that returns rows are read and discarded (GH #152: they killed the
+// connection). The result is the one of the last command tag; a statement
+// with no tag (empty or comment-only SQL) gives emptyRows.
 func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, err error) {
-
-	var fname string
-	var filename readBuf
-	var fh *os.File
-
-	if cn.status == CONN_EXECUTING || cn.status == CONN_FETCHING {
-		cn.status = CONN_CONNECTED
-		cn.Sock_clear_socket()
-	} else if cn.status == CONN_CANCELLED {
-		// Control will reach here only when the query was really huge and
-		// even after Cancel request sent, it took too long to cancel and
-		// Conn_clear_sock returned as data was not yet available
-		cn.Sock_clear_socket()
-	}
-
-	// Smart Associates fork: adapt REMOTESOURCE 'golang' to what this NPS
-	// generation accepts ('odbc' on NPS < 11) so external tables work on 7.x.
-	query = cn.adaptRemoteSource(query)
-
-	elog.Infoln("Processing query:", query)
-	var buffer *writeBuf
-
-	if cn.commandNumber != -1 {
-		cn.commandNumber++
-		buffer = &writeBuf{
-			buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},
-			pos: 1,
-		}
-		if cn.commandNumber > 100000 {
-			cn.commandNumber = 1
-		}
-	}
-
-	buffer.string(query)
-	elog.Debugln(chopPath(funName()), "Buffer sent to nps: ", buffer.buf)
-
-	_, err = cn.c.Write(buffer.buf)
+	// GH #152: the response reader raises a protocolError on a short read.
+	defer cn.errRecover(&err)
+	send, after, err := cn.startStatement(query)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
 		return emptyRows, commandTag, err
 	}
-
-	cn.status = CONN_EXECUTING
-
+	if err = cn.sendQuery(send); err != nil {
+		return emptyRows, commandTag, err
+	}
+	res = emptyRows
 	for {
-		var response byte
-		response, err = cn.recvSingleByte()
+		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return emptyRows, commandTag, err
 		}
-		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recvN(4)
-		switch response {
-
+		switch typ {
 		case 'C':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			res, commandTag, err = cn.parseComplete(responseBuf.string())
-		case 'Z': /* Backend is ready for new query (6.4) */
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, commandTag, err
+			r, t, perr := cn.parseComplete(tag)
+			if perr != nil {
+				return emptyRows, t, perr
 			}
-			// GH #5: the server is ready again, so the connection is back in sync
-			// and a recorded containment refusal can now be surfaced as this
-			// statement's failure.
-			if cn.extRefused != "" {
-				why := cn.extRefused
-				cn.extRefused = ""
-				return emptyRows, commandTag, fmterrorf("%s", why)
+			res, commandTag = r, t
+		case 'Z':
+			if after != nil {
+				return emptyRows, commandTag, after
 			}
 			return res, commandTag, nil
-		case 'E':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			errorString := responseBuf.string()
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, commandTag, err
-			}
-			return res, commandTag, nil
-		case 'I':
-			res = emptyRows
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, commandTag, err
-			}
-			return res, commandTag, nil
-		case 'N':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			elog.Infoln(funName(), responseBuf.string())
-		case 'l':
-			err := cn.xferTable()
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return nil, commandTag, err
-			}
-			break
-		case 'x': /* handle Ext Tbl parser abort */
-			cn.recvN(4)
-			errorString := fmt.Sprintf("Error operation cancel")
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, commandTag, err
-			}
-			return res, commandTag, nil
-		case 'e':
-			logDir := cn.recvN(cn.recvExtLen())
-			filename = append(filename, cn.recvExtName()...)
-			filename = append(filename, '\x00') /* null terminate it */
-			logType := cn.recvN(4)
-			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
-				elog.Debugln(chopPath(funName()), "Error in writing file received from BE")
-			}
-			break
-		case 'u': /* unload - initialize application protocol */
-			// in ODBC, the first 10 bytes are utilized to populate clientVersion, formatType and bufSize
-			// these are not needed in go lang, hence ignoring 10 bytes
-			cn.recvN(10)
-			/* Next 16 bytes are Reserved Bytes for future extension*/
-			cn.recvN(16)
-			/* Get the filename (specified in dataobject)*/
-			fileSpecSize := cn.recvN(4)
-			fname := cn.recvN(fileSpecSize.int32())
-			fname = append(fname, '\x00') /* null terminate it */
-			// Refused: keep speaking the protocol -- ack and stream as usual --
-			// but send the bytes to the null device so nothing lands outside the
-			// allowlist and no temp litter is left. The statement fails at 'Z'.
-			unloadTarget := cn.checkedExtTabPath(fname.string())
-			if unloadTarget == "" {
-				unloadTarget = os.DevNull
-			}
-			// #51: no-follow, link count 1.
-			fh, err = cn.openExtTabSink(unloadTarget)
-			if err != nil { // file open failed
-				// Report error to the client
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return emptyRows, commandTag, err
-			} else {
-				// file open successfully, send status back to datawriter
-				elog.Debugln(chopPath(funName()), "Successfully opened file: ", fh.Name())
-				buf := []byte{'\x00', '\x00', '\x00', '\x00'}
-				cn.c.Write(buf)
-			}
-		case 'U': /* handle unload data */
-			err = cn.receiveAndWriteDatatoExternal(fname, fh)
-		default:
-			cn.bad = true
-			errorString := fmt.Sprintf("Unknown response for simple exec: %q", response)
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return emptyRows, commandTag, err
-			}
-			return emptyRows, commandTag, nil
 		}
 	}
 }
@@ -1435,171 +1326,50 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	return status
 }
 
-func (cn *conn) connNextResultSet(query string) (res *rows, err error) {
-	var filename readBuf
+// simpleQuery runs query and reads its response up to the first row
+// description. The rows read the rest. A response with no row description
+// (comment-only SQL, SHOW, a DDL statement) gives rows with no columns: before
+// GH #152 comment-only SQL gave nil rows and a nil-pointer panic, and a
+// notice gave a fake one-row result set with a column named NOTICE. The
+// notices are now in Notices (see NoticeReader).
+func (cn *conn) simpleQuery(query string) (res *rows, err error) {
+	defer cn.errRecover(&err)
+
+	send, after, err := cn.startStatement(query)
+	if err != nil {
+		return nil, err
+	}
+	if err = cn.sendQuery(send); err != nil {
+		return nil, err
+	}
+	res = &rows{cn: cn, gen: cn.respGen}
 	for {
-		response, err := cn.recvSingleByte()
+		typ, body, tag, err := cn.nextRespMsg()
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
 		}
-		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recvN(4)
-		switch response {
-
-		case 'A': /* Asynchronous Messages are ignored */
-			fallthrough
-		case 0: /* Ignored any null characters */
-			fallthrough
-		case 'L': /* This is receieved from server for batch queries after processing rows */
-			break
-		case 'C': /* portal query command, no tuples returned */
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			resStr := fmt.Sprintf("%s", responseBuf.string())
-			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", resStr)
-			break
-		case 'Z':
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, err
-			}
-			return res, nil
-		case 'N':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			res = &rows{cn: cn}
-			res.noticetag = responseBuf.string()
-			elog.Debugf(chopPath(funName()), "notice received from backend: %s \n", res.noticetag)
-			column := make([]string, 1)
-			column[0] = "NOTICE"
-			res.rowsHeader = rowsHeader{
-				colNames: column,
-			}
-		case 'P': /* get the Portal name */
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", responseBuf.string())
-			break
+		switch typ {
 		case 'T':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			res = &rows{cn: cn}
-			res.rowsHeader = parsePortalRowDescribe(&responseBuf)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, err
-			}
+			res.rowsHeader = parsePortalRowDescribe(&body)
 			return res, nil
-		case 'I':
-			if res == nil {
-				res = &rows{
-					cn: cn,
-				}
+		case 'C':
+			r, t, perr := cn.parseComplete(tag)
+			if perr != nil {
+				return nil, perr
 			}
+			res.result, res.tag = r, t
+		case 'Z':
 			res.done = true
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, err
+			if after != nil {
+				return nil, after
 			}
 			return res, nil
-		case 'E':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			errorString := responseBuf.string()
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, err
-			}
-			return res, nil
-		case 'l':
-			err := cn.xferTable()
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return nil, err
-			}
-			break
-		case 'x': /* handle Ext Tbl parser abort */
-			cn.recvN(4)
-			errorString := fmt.Sprintf("Error operation cancel")
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return res, err
-			}
-			return res, nil
-		case 'e':
-			logDir := cn.recvN(cn.recvExtLen())
-			filename = append(filename, cn.recvExtName()...)
-			filename = append(filename, '\x00') /* null terminate it */
-			logType := cn.recvN(4)
-			if !(cn.getFileFromBE(logDir.string(), filename.string(), logType.int32())) {
-				elog.Debugln(chopPath(funName()), "Error in writing file received from BE")
-			}
-			break
-		default:
+		case 'D', 'X', 'Y':
 			cn.bad = true
-			errorString := fmt.Sprintf("Unexpected response: %q", response)
-			err = errors.New(errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return nil, err
-			}
-			return nil, nil
-		}
-
-	}
-}
-
-func (cn *conn) simpleQuery(query string) (res *rows, err error) {
-
-	defer cn.errRecover(&err)
-
-	if cn.status == CONN_EXECUTING || cn.status == CONN_FETCHING {
-		cn.status = CONN_CONNECTED
-		cn.Sock_clear_socket()
-	} else if cn.status == CONN_CANCELLED {
-		// Control will reach here only when the query was really huge and
-		// even after Cancel request sent, it took too long to cancel and
-		// Conn_clear_sock returned as data was not yet available
-		cn.Sock_clear_socket()
-	}
-	// Smart Associates fork: adapt REMOTESOURCE literal per NPS generation
-	// (see adaptRemoteSource). The "remotesource" quick-check short-circuits
-	// for ordinary queries — including the version probe — so no recursion.
-	query = cn.adaptRemoteSource(query)
-	elog.Infoln("Processing query:", query)
-
-	buffer := &writeBuf{
-		buf: []byte{'P', '\xFF', '\xFF', '\xFF', '\xFF'},
-		pos: 1,
-	}
-
-	if cn.commandNumber != -1 {
-		cn.commandNumber++
-		buffer = &writeBuf{
-			buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},
-			pos: 1,
-		}
-		if cn.commandNumber > 100000 {
-			cn.commandNumber = 1
+			malformed("row data %q before a row description", typ)
 		}
 	}
-
-	buffer.string(query)
-	elog.Debugln(chopPath(funName()), "Buffer sent to nps: ", buffer.buf)
-
-	_, err = cn.c.Write(buffer.buf)
-	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return nil, err
-	}
-
-	cn.status = CONN_EXECUTING
-
-	return cn.connNextResultSet(query)
-
 }
 
 type noRows struct{}
@@ -1682,7 +1452,9 @@ func (cn *conn) npsMajorVersion() int {
 	return 0
 }
 
-func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
+func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
+	// GH #152: the response reader raises a protocolError on a short read.
+	defer cn.errRecover(&err)
 
 	// Smart Associates fork: DO NOT lowercase the whole query. Upstream did
 	// `query = strings.ToLower(query)`, which corrupts double-quoted
@@ -1738,46 +1510,35 @@ func (cn *conn) prepareTo(query, stmtName string) (*stmt, error) {
 	// #11), so a trailing ';' is dropped from the describe.
 	query = strings.TrimRight(query, "; \t\r\n")
 
-	cn.Sock_clear_socket()
+	// GH #152: read the describe response to its 'Z', so that the statement
+	// that follows starts on a frame boundary.
+	if _, _, err := cn.startStatement(query); err != nil {
+		return nil, err
+	}
 	elog.Infoln("Processing query:", query)
 	buffer := &writeBuf{
 		buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},
 		pos: 1,
 	}
 	buffer.string(query + " ANALYZE ")
-	_, err := cn.c.Write(buffer.buf)
+	_, err = cn.c.Write(buffer.buf)
 	if err != nil {
+		cn.bad = true
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
+	cn.respOpen = true
 
 	for {
-		response, err := cn.recvSingleByte()
+		typ, body, _, err := cn.nextRespMsg()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
-			return nil, err
+			return st, elog.Fatalf(chopPath(funName()), err.Error())
 		}
-		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		cn.recvN(4)
-		switch response {
-
-		case 'P': /* get the Portal name */
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			elog.Debugf(chopPath(funName()), "response received from backend: %s \n", responseBuf.string())
-			break
+		switch typ {
 		case 'T':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			st.rowsHeader = parsePortalRowDescribe(&responseBuf)
+			st.rowsHeader = parsePortalRowDescribe(&body)
+		case 'Z':
 			return st, nil
-		case 'E':
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			return st, elog.Fatalf(chopPath(funName()), responseBuf.string())
-		default:
-			cn.bad = true
-			return nil, elog.Fatalf(chopPath(funName()), "Unexpected response for analyze query: %q", response)
 		}
 	}
 }
@@ -2489,89 +2250,10 @@ func (cn *conn) Conn_send_query() error {
 	return nil
 }
 
-func (rs *rows) readTuplesForCatalogueQuery(dest []driver.Value) (b byte, err error) {
-
-	conn := rs.cn
-	response := conn.recv1Buf(&rs.rb)
-	switch response {
-
-	case 'D':
-		for i := range dest {
-			length := rs.rb.int32()
-			length = length - 4
-			dest[i], err = decode(&conn.parameterStatus, rs.rb.next(length), rs.colTyps[i].OID, rs.colFmts[i])
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return response, err
-			}
-			elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
-		}
-		response = rs.rb.byte()
-		return response, nil
-	default:
-		return response, nil
-	}
-}
-
+// NextForCatalogueQuery reads one row, as Next does. The startup queries use
+// it; before GH #152 it read a different part of each frame.
 func (res *rows) NextForCatalogueQuery(dest []driver.Value) (err error) {
-
-	if res.done {
-		return io.EOF
-	}
-
-	cn := res.cn
-	if cn.bad {
-		return driver.ErrBadConn
-	}
-	defer cn.errRecover(&err)
-
-	response, err := cn.recvSingleByte()
-	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return err
-	}
-
-	for {
-		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		switch response {
-
-		case 'C':
-			elog.Debugln(chopPath(funName()), "All Rows fetched")
-			res.done = true
-			return io.EOF
-
-		case 'D':
-			cn.recvN(7)
-			length := cn.recvByte()
-			cn.recvByte()
-			responseBuf := cn.recvN(int(length))
-			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
-			err = cn.saveMessage(response, &responseBuf)
-			response, err = res.readTuplesForCatalogueQuery(dest)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
-			}
-			// for processing result set which return multiple rows
-			for response == 68 {
-				cn.recvN(7)
-				length := cn.recvByte()
-				cn.recvByte()
-				responseBuf := cn.recvN(int(length))
-				elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
-				err = cn.saveMessage(response, &responseBuf)
-				response, err = res.readTuplesForCatalogueQuery(dest)
-				if err != nil {
-					elog.Fatalf(chopPath(funName()), err.Error())
-					return err
-				}
-			}
-			continue
-		default:
-			return elog.Fatalf(chopPath(funName()), "Unknown response: %d", response)
-		}
-	}
-
+	return res.Next(dest)
 }
 
 func convertDecimalToBinary(number byte) []byte {
@@ -2588,133 +2270,127 @@ func convertDecimalToBinary(number byte) []byte {
 	return binary
 }
 
-func (rs *rows) readTuples(dest []driver.Value) (err error) {
-
-	var bitmap []byte
-	conn := rs.cn
-	bitmaplen := len(dest) / 8
-	if (len(dest) % 8) > 0 {
-		bitmaplen++
+// readTuples decodes the body of a 'D' row: a null bitmap (one bit per
+// column, most significant bit first), then each value that is not null with
+// an int32 length that counts its own 4 bytes. A nil dest discards the row.
+func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
+	n := len(rs.colNames)
+	bitmap := body.next((n + 7) / 8)
+	if dest == nil {
+		return nil
 	}
-	response := conn.recv1Buf(&rs.rb)
-	if response == 'D' {
-		buffer := rs.rb.next(bitmaplen)
-		for bitmaplen != 0 {
-			decimal := *(*byte)(unsafe.Pointer(&buffer[bitmaplen-1]))
-			binary := convertDecimalToBinary(decimal)
-			bitmap = append(binary, bitmap...)
-			bitmaplen--
+	if len(dest) < n {
+		malformed("'D' row has %d columns, the destination has %d", n, len(dest))
+	}
+	for i := 0; i < n; i++ {
+		if bitmap[i/8]&(0x80>>(uint(i)%8)) == 0 {
+			dest[i] = nil
+			continue
 		}
-		for i := range dest {
-			if bitmap[i] == 0 {
-				dest[i] = nil
-			} else {
-				length := rs.rb.int32()
-				length = length - 4
-				dest[i], err = decode(&conn.parameterStatus, rs.rb.next(length), rs.colTyps[i].OID, rs.colFmts[i])
-				if err != nil {
-					elog.Fatalf(chopPath(funName()), err.Error())
-					return err
-				}
-			}
-			elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
+		length := body.int32() - 4
+		dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
+		if err != nil {
+			elog.Fatalf(chopPath(funName()), err.Error())
+			return err
 		}
+		elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
 	}
 	return nil
 }
 
+// stale reports whether another statement started on the connection after
+// these rows, or the response is fully read. The rest of the response was
+// then read by startStatement, so there is nothing left for these rows.
+func (res *rows) stale() bool {
+	return res.gen != res.cn.respGen || !res.cn.respOpen
+}
+
+// Next reads the next row of the current result set. At the end of the set
+// it reads ahead to the next row description (then HasNextResultSet is
+// true) or to the end of the response. A server error in any statement of
+// the query is returned, also after the rows of earlier statements (GH #152).
 func (res *rows) Next(dest []driver.Value) (err error) {
-	if res.done {
+	if res.done || res.setDone {
 		return io.EOF
 	}
-
 	cn := res.cn
+	if res.stale() {
+		res.done = true
+		return io.EOF
+	}
 	if cn.bad {
 		return driver.ErrBadConn
 	}
 	defer cn.errRecover(&err)
 
-	if res.noticetag != "" {
-		dest[0] = res.noticetag
-		res.done = true
-		return
-	}
-
-	response, err := cn.recvSingleByte()
-	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return err
-	}
-
 	for {
-		elog.Debugf(chopPath(funName()), "Backend response  %c \n", response)
-		switch response {
-
-		case 'C':
-			elog.Debugln(chopPath(funName()), "All Rows fetched")
-			re, _ := cn.connNextResultSet("")
-			if re == nil {
-				res.done = true
-			} else {
-				res.next = &re.rowsHeader
-			}
-			return io.EOF
-
+		typ, body, tag, err := cn.nextRespMsg()
+		if err != nil {
+			res.done = true
+			return err
+		}
+		switch typ {
 		case 'D':
-			cn.recvN(4)
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
-			err = cn.saveMessage(response, &responseBuf)
-			err = res.readTuples(dest)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
-			}
-			return
-		case 'E':
-			cn.recvN(4)
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			errorString := responseBuf.string()
-			err = errors.New(errorString)
-			elog.Infoln(funName(), errorString)
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
-			}
-			return nil
-		case 'Z': /* Backend is ready for new query (6.4) */
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
-			}
-			return nil
-
-		case 'X': //	get dbos tuple descriptor
-			cn.recvN(4)
-			length := cn.recvN(4)
-			responseBuf := cn.recvN(int(length.int32()))
-			elog.Debugln(chopPath(funName()), "Reading message from backend ", responseBuf)
-			res.Res_get_dbos_column_descriptions(&responseBuf)
+			return res.readTuples(body, dest)
+		case 'X': // the DBOS tuple descriptor of a table scan
+			res.Res_get_dbos_column_descriptions(&body)
 			res.dbosTuple = true
-			response, err = cn.recvSingleByte()
-			break
-
-		case 'Y': //	get dbos data tuple
+		case 'Y': // a DBOS data tuple
 			res.status = PGRES_TUPLES_OK
-			res.Res_read_dbos_tuple(dest)
-			return /* continue reading */
-
-		case 0:
+			res.Res_read_dbos_tuple(body, dest)
+			return nil
+		case 'C':
+			r, t, perr := cn.parseComplete(tag)
+			if perr != nil {
+				res.done = true
+				return perr
+			}
+			res.result, res.tag = r, t
+			return res.endSet()
+		case 'T':
+			h := parsePortalRowDescribe(&body)
+			res.next = &h
+			res.setDone = true
+			return io.EOF
+		case 'Z':
 			res.done = true
 			return io.EOF
-
-		default:
-			return elog.Fatalf(chopPath(funName()), "Unknown response: %d", response)
 		}
 	}
+}
 
+// endSet reads past the end of a result set to the next row description or
+// to 'Z'. The tags of statements without rows on the way are kept in
+// Result and Tag.
+func (res *rows) endSet() error {
+	cn := res.cn
+	for {
+		typ, body, tag, err := cn.nextRespMsg()
+		if err != nil {
+			res.done = true
+			return err
+		}
+		switch typ {
+		case 'T':
+			h := parsePortalRowDescribe(&body)
+			res.next = &h
+			res.setDone = true
+			return io.EOF
+		case 'C':
+			r, t, perr := cn.parseComplete(tag)
+			if perr != nil {
+				res.done = true
+				return perr
+			}
+			res.result, res.tag = r, t
+		case 'Z':
+			res.done = true
+			return io.EOF
+		case 'D', 'X', 'Y':
+			cn.bad = true
+			malformed("row data %q before a row description", typ)
+		}
+	}
 }
 
 func CTable_FieldAt(tupdesc DbosTupleDesc, recP readBuf, field int) readBuf {
@@ -3211,24 +2887,20 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 	return
 }
 
-func (res *rows) Res_read_dbos_tuple(dest []driver.Value) {
+func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 
 	// For alignment issues, the buffer is defined as Int8 array
 	// as this is used for Int8s (in date-time data-types)
-	conn := res.cn
 	var field_lf, cur_field int
 	var workspace int64
 	var bitmap []byte
 
 	numFields := res.dbosTupleDescriptor.numFields
 
-	// The dbos tuple length
-	conn.recvN(8)
-	reclenbuf := conn.recvN(4)
-	reclen := int(reclenbuf.int32())
-
-	// The dbos data tuple
-	r := conn.recvN(reclen)
+	// The dbos tuple length, then the dbos data tuple (GH #152: from the
+	// message body, which the response reader read).
+	reclen := int(body.int32())
+	r := readBuf(body.next(reclen))
 
 	if int(reclen) > res.dbosTupleDescriptor.maxRecordSize {
 		res.dbosTupleDescriptor.maxRecordSize = int(reclen)
@@ -4660,11 +4332,15 @@ type rows struct {
 	cn     *conn
 	finish func()
 	rowsHeader
-	done      bool
-	rb        readBuf
-	result    driver.Result
-	tag       string
-	noticetag string
+	// done: the response is read to its 'Z', or the rows are stale.
+	// setDone: the current result set ended; next holds the row
+	// description of the next set, if there is one.
+	done    bool
+	setDone bool
+	gen     uint64
+	rb      readBuf
+	result  driver.Result
+	tag     string
 
 	next                *rowsHeader
 	dbosTuple           bool
@@ -4672,30 +4348,23 @@ type rows struct {
 	dbosTupleDescriptor DbosTupleDesc
 }
 
-func (rs *rows) Close() error {
+// Close reads the rest of the response, so that the connection is ready for
+// the next statement, and returns a server error that the rest contained.
+func (rs *rows) Close() (err error) {
 	if finish := rs.finish; finish != nil {
 		defer finish()
 	}
-	// no need to look at cn.bad as Next() will
-	for {
-		err := rs.Next(nil)
-		switch err {
-		case nil:
-		case io.EOF:
-			// rs.Next can return io.EOF on both 'Z' (ready for query) and 'T' (row
-			// description, used with HasNextResultSet). We need to fetch messages until
-			// we hit a 'Z', which is done by waiting for done to be set.
-			if rs.done {
-				return nil
-			}
-		default:
-			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
-				return err
-			}
-			return nil
-		}
+	if rs.done {
+		return nil
 	}
+	rs.done = true
+	if rs.stale() {
+		return nil
+	}
+	if rs.cn.bad {
+		return driver.ErrBadConn
+	}
+	return rs.cn.drainResponse()
 }
 
 func (rs *rows) Columns() []string {
@@ -4714,16 +4383,27 @@ func (rs *rows) Tag() string {
 }
 
 func (rs *rows) HasNextResultSet() bool {
-	hasNext := rs.next != nil && !rs.done
-	return hasNext
+	return rs.next != nil
 }
 
+// NextResultSet moves to the next result set of a multi-statement query
+// (GH #152). Rows of the current set that were not read are discarded.
 func (rs *rows) NextResultSet() error {
+	for !rs.done && !rs.setDone {
+		if err := rs.Next(nil); err != nil && err != io.EOF {
+			return err
+		}
+	}
 	if rs.next == nil {
 		return io.EOF
 	}
 	rs.rowsHeader = *rs.next
 	rs.next = nil
+	rs.setDone = false
+	rs.result = nil
+	rs.tag = ""
+	rs.dbosTuple = false
+	rs.dbosTupleDescriptor = DbosTupleDesc{}
 	return nil
 }
 
@@ -4845,7 +4525,12 @@ func (cn *conn) processParameterStatus(r *readBuf) {
 }
 
 func (cn *conn) processReadyForQuery(r *readBuf) {
-	cn.txnStatus = transactionStatus(r.byte())
+	// NPS sends ReadyForQuery with an empty body: there is no transaction
+	// status byte, and the driver keeps the state from the command tags
+	// (GH #152).
+	if len(*r) > 0 {
+		cn.txnStatus = transactionStatus(r.byte())
+	}
 }
 
 func (cn *conn) readReadyForQuery() error {

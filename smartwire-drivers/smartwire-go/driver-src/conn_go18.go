@@ -18,6 +18,10 @@ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.Na
 	}
 	finish := cn.watchCancel(ctx)
 	r, err := cn.query(query, list)
+	if err == nil && r == nil {
+		// GH #152: never hand database/sql a nil Rows (it panicked here).
+		err = fmterrorf("no result for the query")
+	}
 	if err != nil {
 		if finish != nil {
 			finish()
@@ -79,13 +83,18 @@ func (cn *conn) Ping(ctx context.Context) error {
 	if finish := cn.watchCancel(ctx); finish != nil {
 		defer finish()
 	}
+	// GH #152: in a failed transaction the driver refuses every statement
+	// but ROLLBACK. The connection is alive, so do not report it as bad.
+	if cn.txnStatus == txnStatusInFailedTransaction {
+		return nil
+	}
 	rows, err := cn.simpleQuery("SELECT 'smartwire ping test';")
 	if err != nil {
 		return driver.ErrBadConn // https://golang.org/pkg/database/sql/driver/#Pinger
 	}
-	noofcols := make([]driver.Value, len(rows.Columns()))
-	rows.NextForCatalogueQuery(noofcols)
-	rows.Close()
+	if err := rows.Close(); err != nil {
+		return driver.ErrBadConn
+	}
 	return nil
 }
 
