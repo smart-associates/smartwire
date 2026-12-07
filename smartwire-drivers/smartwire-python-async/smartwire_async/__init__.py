@@ -54,6 +54,9 @@ _log = logging.getLogger("smartwire_async")
 # or when that fails, does it close the socket: NPS 7.2 aborts the backend
 # and restarts the whole system when a client closes its socket while a
 # query runs (measured 2026-12-07).
+_FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server declined TLS"
+                 " (or the security level allows cleartext); the connection was closed before"
+                 " authentication.")
 _DRAIN_SECONDS = 10.0
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
@@ -1662,8 +1665,11 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       session without forward secrecy (TLS 1.2 with RSA key exchange, as NPS
       7.2 negotiates) and logs one WARNING for the connection. True refuses
       such a session: the driver closes the socket before the login sends
-      any user name, password or Kerberos token. The option needs TLS
-      (security_level 2 or 3); on a cleartext session it does nothing.
+      any user name, password or Kerberos token. The option demands TLS: a
+      cleartext session is worse than a TLS session without forward
+      secrecy. With security_level=1 (never TLS) connect() refuses before
+      any network I/O; when the server declines TLS ('N') it refuses before
+      any login byte.
 
     kerberos=True: authenticate from the caller's Kerberos ticket cache
     (kinit) instead of a password — password is ignored in this mode. An
@@ -1675,6 +1681,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     capability only (ctypes against the system libgssapi_krb5.so.2) — it
     adds no new hard dependency; a host with no Kerberos runtime still
     connects with a password identically to before."""
+    if require_forward_secrecy and security_level == 1:
+        # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
+        raise SmartWireError(_FS_NEEDS_TLS)
     reader, writer = await asyncio.open_connection(host, port)
     sock = writer.get_extra_info("socket")
     if sock is not None:
@@ -1727,6 +1736,11 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
             "server (or an on-path attacker) refused TLS ('N') but "
             "ssl_verify/ssl_root_cert requires a verified TLS session; "
             "refusing to continue in cleartext")
+    if sec == ord("N") and require_forward_secrecy:
+        # #134 amendment: the caller asked for forward secrecy, so cleartext
+        # is refused. Close before any login byte (user, password, token).
+        c._abandon()
+        raise SmartWireError(_FS_NEEDS_TLS)
     if sec == ord("S"):
         await c._send(struct.pack(">hi", _HSV2_SSL_CONNECT, 0))
         ctx = _build_ssl_context(ssl_verify, ssl_root_cert)

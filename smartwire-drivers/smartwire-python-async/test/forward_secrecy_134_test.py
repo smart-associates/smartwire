@@ -144,7 +144,60 @@ async def attempt(ctx, **kw):
     return srv, fs, err
 
 
+async def cleartext_attempt(level, **kw):
+    """A fake server that declines TLS: it answers 'N' to every frame and
+    records what the client sends."""
+    seen = []
+    conns = []
+
+    async def server(r, w):
+        conns.append(1)
+        try:
+            for _ in range(5):          # BEGIN, DB, SSL_NEGOTIATE, then USER ...
+                data = await asyncio.wait_for(r.read(4096), 2)
+                if not data:
+                    break
+                seen.append(data)
+                w.write(b"N")
+                await w.drain()
+        except Exception:
+            pass
+        finally:
+            w.close()
+
+    srv = await asyncio.start_server(server, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    err = None
+    try:
+        await asyncio.wait_for(smartwire_async.connect(
+            host="127.0.0.1", port=port, database="db", user="DUMMYUSER",
+            password="pw", security_level=level, **kw), 5)
+    except Exception as e:      # without the option: a later cleartext failure
+        err = e
+    await asyncio.sleep(0.1)
+    srv.close()
+    await srv.wait_closed()
+    return err, any(b"DUMMYUSER" in d for d in seen), len(conns)
+
+
+async def test_cleartext():
+    # Amendment of 2026-12-07: the option demands TLS.
+    for level in (0, 2):
+        err, sent_user, _ = await cleartext_attempt(level, require_forward_secrecy=True)
+        check(isinstance(err, SmartWireError) and "require_forward_secrecy needs a TLS session" in str(err),
+              f"level {level}, server declines TLS: refused: {err!r}")
+        check(not sent_user, f"level {level}: no login byte in cleartext")
+        err, sent_user, _ = await cleartext_attempt(level)
+        check(sent_user, f"level {level} without the option: unchanged, goes on to USER ({err!r})")
+    err, sent_user, nconn = await cleartext_attempt(1, require_forward_secrecy=True)
+    check(isinstance(err, SmartWireError) and "require_forward_secrecy needs a TLS session" in str(err),
+          f"level 1 (never TLS): refused: {err!r}")
+    check(nconn == 0, "level 1: refused before any network I/O")
+    print("ok   require_forward_secrecy refuses a cleartext session before any login byte")
+
+
 async def main():
+    await test_cleartext()
     with tempfile.TemporaryDirectory() as d:
         crt, key = make_cert(d)
         rsa, ecdhe, tls13 = (server_ctx(crt, key, m) for m in ("rsa", "ecdhe", "tls13"))

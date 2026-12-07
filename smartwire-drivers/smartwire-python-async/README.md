@@ -107,8 +107,10 @@ negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
 - `require_forward_secrecy=True`: the driver refuses such a session and
   closes the socket before the login sends a user name, a password or a
   Kerberos token.
-- The option needs TLS (`security_level` 2 or 3). On a cleartext session
-  it does nothing.
+- The option demands TLS. When the server declines TLS, the driver refuses
+  before any login byte. With `security_level=1` (never TLS) it refuses
+  before any network I/O. Cleartext is worse than TLS without forward
+  secrecy.
 
 ## Kerberos authentication
 
