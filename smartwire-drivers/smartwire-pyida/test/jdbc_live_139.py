@@ -10,6 +10,14 @@ password is in the repository:
     SMARTWIRE_TEST_PORT          default 5480
     SMARTWIRE_TEST_SMARTWIRE_JAR path of smartwirejdbc.jar
     SMARTWIRE_TEST_NZJDBC_JAR    path of IBM nzjdbc3.jar
+    SMARTWIRE_TEST_KERBEROS      1 = log in with the Kerberos ticket in KRB5CCNAME
+                                 (USER is still required; no password; HOSTS must be the SPN
+                                 host names). Only the smartwire jar has a
+                                 Kerberos URL option here.
+    SMARTWIRE_TEST_READONLY      1 = the user cannot create a table: skip the
+                                 upload step (the run is then INCOMPLETE)
+    SMARTWIRE_TEST_READ_TABLE    an existing SCHEMA.TABLE the user can read
+                                 (required with SMARTWIRE_TEST_READONLY)
     SMARTWIRE_TEST_ALLOW_PARTIAL 1 = do not require both jars and both generations
     SMARTWIRE_TEST_INSTALLED     1 = import the installed wheel, not driver-src
 
@@ -42,18 +50,41 @@ PORT = int(os.environ.get("SMARTWIRE_TEST_PORT", "5480"))
 JARS = {"smartwire": os.environ.get("SMARTWIRE_TEST_SMARTWIRE_JAR", ""),
         "netezza": os.environ.get("SMARTWIRE_TEST_NZJDBC_JAR", "")}
 ALLOW_PARTIAL = os.environ.get("SMARTWIRE_TEST_ALLOW_PARTIAL") == "1"
+KERBEROS = os.environ.get("SMARTWIRE_TEST_KERBEROS") == "1"
+READONLY = os.environ.get("SMARTWIRE_TEST_READONLY") == "1"
+READ_TABLE = os.environ.get("SMARTWIRE_TEST_READ_TABLE", "")
 
 TEXT = ["O'Brien", "1); DROP TABLE X; --", "\u20acuro", "", None]
 
 
 def run(kind, host):
     url = "jdbc:%s://%s:%d/%s" % (kind, host, PORT, DB)
-    idadb = smartwire_pyida.IdaDataBase(dsn=url, uid=USER, pwd=PASSWORD)
+    if KERBEROS:
+        # The NPS user name still goes in the URL; the ticket proves it.
+        idadb = smartwire_pyida.IdaDataBase(dsn=url + "?kerberos=true&user=" + USER)
+    else:
+        idadb = smartwire_pyida.IdaDataBase(dsn=url, uid=USER, pwd=PASSWORD)
     table = "SWPYIDA_JDBC139_%s" % kind.upper()
     try:
         assert idadb._con_type == "jdbc", idadb._con_type
         assert idadb.ida_scalar_query("SELECT 1") == 1
         version = idadb.ida_scalar_query("SELECT VERSION()")
+        if READONLY:
+            # IdaDataFrame on an existing table: the JDBC branch of the
+            # column lookup in frame.py, and a read into pandas.
+            frame = smartwire_pyida.IdaDataFrame(idadb, READ_TABLE)
+            assert len(frame.columns) > 0, "no columns"
+            sch, tab = READ_TABLE.split(".")
+            n = idadb.ida_scalar_query('SELECT COUNT(*) FROM "%s"."%s"' % (sch, tab))
+            assert frame.shape[0] == n, "shape %r, count %r" % (frame.shape, n)
+            # A read of rows into pandas through jaydebeapi. A catalog view,
+            # because the only readable lab table has 64 KB rows.
+            rows = idadb.ida_query("SELECT TABLENAME, OBJID FROM _V_TABLE ORDER BY OBJID LIMIT 5")
+            assert len(rows) >= 1 and list(rows.columns) == ["TABLENAME", "OBJID"], rows
+            idadb._con.close()
+            idadb.reconnect()
+            assert idadb.ida_scalar_query("SELECT 1") == 1
+            return version
         idadb._reset_attributes("cache_show_tables")
         if idadb.exists_table(table):
             idadb.drop_table(table)
@@ -83,10 +114,17 @@ def run(kind, host):
 
 
 def main():
-    if not (HOSTS and USER and PASSWORD):
-        print("SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD are required")
+    if READONLY and "." not in READ_TABLE:
+        print("SMARTWIRE_TEST_READ_TABLE=SCHEMA.TABLE is required with SMARTWIRE_TEST_READONLY=1")
+        return 2
+    if not HOSTS or not USER or not (KERBEROS or PASSWORD):
+        print("SMARTWIRE_TEST_HOSTS, and SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD"
+              " (or SMARTWIRE_TEST_KERBEROS=1) are required")
         return 2
     kinds = [k for k, jar in JARS.items() if jar]
+    if KERBEROS and "netezza" in kinds:
+        print("SKIP jdbc:netezza: in Kerberos mode (IBM jar needs a JAAS set-up)")
+        kinds.remove("netezza")
     for k in kinds:
         if not os.path.isfile(JARS[k]):
             print("jar for %s not found: %s" % (k, JARS[k]))
@@ -110,7 +148,7 @@ def main():
     # The smartwire path must refuse manual transactions before connecting.
     try:
         smartwire_pyida.IdaDataBase(dsn="jdbc:smartwire://%s:%d/%s" % (HOSTS[0], PORT, DB),
-                                    uid=USER, pwd=PASSWORD, autocommit=False)
+                                    uid=USER or "u", pwd=PASSWORD or "p", autocommit=False)
         failed.append("autocommit=False refused")
         print("FAIL jdbc:smartwire: with autocommit=False connected")
     except IdaDataBaseError:
@@ -119,8 +157,9 @@ def main():
 
     if failed:
         return 1
-    if len(kinds) < 2 or len(HOSTS) < 2:
-        print("INCOMPLETE: %d jar(s), %d host(s)" % (len(kinds), len(HOSTS)))
+    if len(kinds) < 2 or len(HOSTS) < 2 or READONLY:
+        print("INCOMPLETE: %d jar(s), %d host(s)%s" % (len(kinds), len(HOSTS),
+                                                      ", upload skipped" if READONLY else ""))
         return 0 if ALLOW_PARTIAL else 3
     return 0
 
