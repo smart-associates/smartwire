@@ -62,6 +62,8 @@ class _Cursor(object):
         return self._rows.pop(0) if self._rows else None
 
     def fetchall(self):
+        if self.con.sent and "BROKEN" in self.con.sent[-1]:
+            raise _ServerError("fetch failed")
         rows, self._rows = self._rows, []
         return rows
 
