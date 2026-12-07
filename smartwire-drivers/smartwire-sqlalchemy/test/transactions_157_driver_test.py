@@ -438,6 +438,55 @@ def test_close_of_a_dead_connection_is_quiet():
     print("ok   #186: do_close of a dead connection raises nothing")
 
 
+
+def _reset_during(end, where, failed=False):
+    """#186: the socket resets while COMMIT or ROLLBACK runs. SQLAlchemy
+    must get ConnectionClosedError and invalidate the pooled connection."""
+    st = Store()
+    eng = _engine(st)
+    with eng.connect() as c:
+        first = _raw(c)
+        c.exec_driver_sql("INSERT INTO t VALUES (1)")
+        if failed:
+            try:
+                c.exec_driver_sql("SELECT 1/0")
+            except sa_exc.ProgrammingError:
+                pass
+        first.fake.cut = (ConnectionResetError(104, "Connection reset by "
+                                               "peer"), where)
+        try:
+            getattr(c, end)()
+        except sa_exc.DBAPIError as e:
+            assert isinstance(e.orig, core.ConnectionClosedError), \
+                "%s: %r" % (end, e.orig)
+            assert e.connection_invalidated, "%s: not invalidated" % end
+        except OSError as e:
+            raise AssertionError("%s: raw %r reached the caller" % (end, e))
+        else:
+            raise AssertionError("%s: a reset raised nothing" % end)
+    with eng.connect() as c:
+        assert _raw(c) is not first, "%s: the pool kept the dead " \
+            "connection" % end
+        assert c.exec_driver_sql("SELECT 7").scalar() == 7
+    assert st.committed == [], st.committed
+    print("ok   #186: a reset during %s raises ConnectionClosedError and "
+          "invalidates" % end.upper())
+
+
+def test_reset_during_commit():
+    _reset_during("commit", 0)
+
+
+def test_reset_during_commit_of_failed_transaction():
+    # commit() of a failed transaction sends ROLLBACK; a reset there is a
+    # raw OSError from the driver.
+    _reset_during("commit", 0, failed=True)
+
+
+def test_reset_during_rollback():
+    _reset_during("rollback", 0)
+
+
 if __name__ == "__main__":
     print("sqlalchemy", sa.__version__, "smartwire", smartwire.__version__)
     tests = [v for k, v in sorted(globals().items())
