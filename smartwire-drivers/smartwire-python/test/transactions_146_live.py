@@ -40,7 +40,7 @@ def _connect(host, **kw):
 def check(host, what, ok, detail=""):
     RESULTS.setdefault(host, [0, 0])[0 if ok else 1] += 1
     print("%s %-11s %s%s" % ("ok  " if ok else "FAIL", host.split(".")[0],
-                             what, "" if ok else "  [%s]" % detail))
+                             what, "" if ok else "  [%s]" % (detail,)))
 
 
 def ex(conn, sql, args=None):
@@ -228,11 +228,94 @@ def run(host):
         check(host, "the failed transaction is rolled back, autocommit stays False",
               29 not in rows(obs) and c.autocommit is False and not c.in_transaction)
 
+        # 12b. COMMIT as SQL text in a failed transaction acts as commit().
+        for text in ("COMMIT", "COMMIT WORK"):
+            ex(c, "INSERT INTO %s VALUES (40)" % T)
+            expect_raise(host, "failing statement", core.ProgrammingError, lambda: ex(c, "SELECT 1/0"))
+            e = expect_raise(host, "SQL text %s in a failed transaction raises "
+                             "TransactionRolledBackError" % text,
+                             core.TransactionRolledBackError, lambda: ex(c, text))
+            check(host, "%s: sqlstate 40000, transaction closed, nothing committed" % text,
+                  e is not None and getattr(e, "sqlstate", None) == "40000"
+                  and not c.in_transaction and not c._tx_failed and 40 not in rows(obs),
+                  (getattr(e, "sqlstate", None), c.in_transaction, rows(obs)))
+        ex(c, "INSERT INTO %s VALUES (41)" % T)
+        c.commit()
+        check(host, "after SQL-text COMMIT of a failed transaction, the next one commits",
+              41 in rows(obs), rows(obs))
+
+        # 12c. b"ROLLBACK" ends a failed transaction.
+        ex(c, "INSERT INTO %s VALUES (42)" % T)
+        expect_raise(host, "failing statement", core.ProgrammingError, lambda: ex(c, "SELECT 1/0"))
+        ex(c, b"ROLLBACK")
+        check(host, "b'ROLLBACK' ends the failed transaction",
+              not c.in_transaction and not c._tx_failed and 42 not in rows(obs), rows(obs))
+
         # 13. close() with an open transaction rolls back.
         ex(c, "INSERT INTO %s VALUES (30)" % T)
         c.close()
         c = None
         check(host, "close() with an open transaction: rolled back", 30 not in rows(obs), rows(obs))
+
+        # 14. A PYTHON session: the version probe runs before BEGIN, never
+        # inside the transaction; an external-table load in the
+        # transaction works and rolls back.
+        from smartwire import handshake
+        saved = handshake.ANNOUNCED_CLIENT_TYPE
+        handshake.ANNOUNCED_CLIENT_TYPE = handshake.NPSCLIENT_TYPE_PYTHON
+        try:
+            c = _connect(host)
+        finally:
+            handshake.ANNOUNCED_CLIENT_TYPE = saved
+        c.autocommit = False
+        ex(c, "INSERT INTO %s VALUES (50)" % T)
+        major = getattr(c, "_nps_major_version", None)
+        check(host, "PYTHON session: version probed before the first BEGIN",
+              isinstance(major, int) and major > 0, major)
+        fd, path = tempfile.mkstemp(suffix=".csv", prefix="sw146_")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write("51\n")
+            ex(c, "INSERT INTO %s SELECT * FROM EXTERNAL '%s' (a INTEGER) "
+                  "USING (REMOTESOURCE 'python' DELIMITER ',')" % (T, path))
+            check(host, "PYTHON session: external load in the transaction",
+                  not c._tx_failed and c.in_transaction)
+            c.rollback()
+            check(host, "PYTHON session: rollback removes both rows",
+                  50 not in rows(obs) and 51 not in rows(obs), rows(obs))
+        finally:
+            os.unlink(path)
+        c.close()
+        c = None
+
+        # 15. A client-side #37 refusal of an unload file does not fail
+        # the transaction: the server statement succeeded.
+        root = tempfile.mkdtemp(prefix="sw146_root_")
+        outside = tempfile.mkdtemp(prefix="sw146_out_")
+        try:
+            c = _connect(host, local_data_dir=root)
+            c.autocommit = False
+            ex(c, "INSERT INTO %s VALUES (60)" % T)
+            expect_raise(host, "unload outside local_data_dir is refused",
+                         core.ProgrammingError,
+                         lambda: ex(c, "CREATE EXTERNAL TABLE '%s/x.csv' USING "
+                                       "(REMOTESOURCE 'odbc' DELIMITER ',') AS "
+                                       "SELECT 1 AS a" % outside))
+            check(host, "the refusal does not mark the transaction failed",
+                  c.in_transaction and not c._tx_failed,
+                  (c.in_transaction, c._tx_failed))
+            ex(c, "INSERT INTO %s VALUES (61)" % T)
+            c.commit()
+            check(host, "after the refusal, the transaction commits",
+                  60 in rows(obs) and 61 in rows(obs), rows(obs))
+            check(host, "no file is written outside local_data_dir",
+                  os.listdir(outside) == [], os.listdir(outside))
+            c.close()
+            c = None
+        finally:
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(outside, ignore_errors=True)
     finally:
         if c is not None:
             try:
