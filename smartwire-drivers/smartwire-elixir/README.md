@@ -7,6 +7,11 @@ wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+Requirements: Elixir 1.14 or later and Erlang/OTP 23 or later. Elixir 1.14
+needs OTP 23. The TLS client offers TLS 1.3 (#134), which OTP supports from
+OTP 22. We test on OTP 26 (CI and the live tests). We did not test OTP 27
+or OTP 28.
+
 ## Quick start
 
 ```elixir
@@ -24,6 +29,15 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 :ok = SmartWire.close(conn)
 ```
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver logs one `Logger.warning` per such
+connection. Pass `require_forward_secrecy: true` to refuse the session: the
+driver closes the socket before any authentication byte and returns
+`{:error, message}` with the protocol and cipher. The option also needs a TLS session. With it, `security_level:` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

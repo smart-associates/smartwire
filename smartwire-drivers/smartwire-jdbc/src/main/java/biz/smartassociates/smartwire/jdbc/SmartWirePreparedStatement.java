@@ -32,16 +32,23 @@ import java.sql.*;
  * untouched; an unterminated literal, identifier or block comment fails the
  * prepare with an {@link SQLException} (GH #80, see {@link #scanPlaceholders}).
  */
-final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
+class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private final String sql;
     private Object[] params;
+    /** #183: true for each parameter the caller set (NULL included); an unset one is refused, never sent as NULL. */
+    private boolean[] bound;
 
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
+        requireText(sql);   // #149: a null text gave a NullPointerException here
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
+        this.bound = new boolean[params.length];
     }
+
+    /** The caller's index of placeholder k (1-based); {@link SmartWireCallableStatement} shifts past the return value. */
+    int callerIndex(int k) { return k; }
 
     /** Count '?' placeholders outside literals, identifiers and comments (GH #80). */
     private static int countPlaceholders(String s) throws SQLException {
@@ -58,7 +65,7 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      * about what is outside SQL text, or a bound value can become SQL. It
      * skips {@code '...'} literals and {@code "..."} identifiers (a doubled
      * quote is an escape), {@code --} comments to end of line and
-     * block comments. An unterminated literal, identifier or block comment
+     * block comments, which nest as on the server (#185). An unterminated literal, identifier or block comment
      * throws, because a guess there is unsafe.
      */
     static void scanPlaceholders(String s, PlaceholderSink sink) throws SQLException {
@@ -82,18 +89,9 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             } else if (ch == '-' && i + 1 < n && s.charAt(i + 1) == '-') {
                 while (i < n && s.charAt(i) != '\n') i++;
             } else if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
-                int depth = 0;
-                while (true) {
-                    if (i >= n) throw new SQLException("unterminated block comment in SQL text", "42601");
-                    if (s.charAt(i) == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
-                        if (depth > 0) throw new SQLException("nested block comment in SQL text (refused: the server's nesting rule is not assumed)", "42601");
-                        depth++; i += 2;
-                    }
-                    else if (s.charAt(i) == '*' && i + 1 < n && s.charAt(i + 1) == '/') {
-                        depth--; i += 2;
-                        if (depth == 0) break;
-                    } else i++;
-                }
+                // #185: NPS nests block comments; the shared lexer follows it.
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(s, i);
+                if (i < 0) throw new SQLException("unterminated block comment in SQL text", "42601");
             } else {
                 if (ch == '?') sink.at(i);
                 i++;
@@ -103,10 +101,12 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     // ---- parameter setters -------------------------------------------------
 
-    private void set(int idx, Object v) throws SQLException {
+    /** Bind one value. {@link SmartWireCallableStatement} overrides it to shift past the return value (#137). */
+    void set(int idx, Object v) throws SQLException {
         if (idx < 1 || idx > params.length)
             throw new SQLException("Parameter index out of range: " + idx + " (have " + params.length + ")");
         params[idx - 1] = v;
+        bound[idx - 1] = true;
     }
 
     @Override public void setNull(int i, int sqlType) throws SQLException { set(i, null); }
@@ -125,7 +125,10 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
     @Override public void setObject(int i, Object x) throws SQLException { set(i, x); }
     @Override public void setObject(int i, Object x, int targetSqlType) throws SQLException { set(i, x); }
-    @Override public void clearParameters() throws SQLException { params = new Object[params.length]; }
+    @Override public void clearParameters() throws SQLException {
+        params = new Object[params.length];
+        bound = new boolean[params.length];
+    }
 
     // ---- literal rendering (the security boundary) -------------------------
 
@@ -172,6 +175,10 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     /** Substitute bound parameters for real '?' placeholders (see {@link #scanPlaceholders}). */
     String render() throws SQLException {
+        // #183: JDBC requires an error for a parameter that is not set; it was sent as NULL.
+        for (int k = 0; k < bound.length; k++)
+            if (!bound[k]) throw new SQLException("parameter " + callerIndex(k + 1) + " is not set; set it"
+                + " (setNull for NULL) before the statement runs; nothing was sent to the server", "07001");
         StringBuilder out = new StringBuilder(sql.length() + 32);
         final int[] st = {0, 0};   // [0] = next parameter, [1] = start of pending verbatim text
         scanPlaceholders(sql, i -> {
@@ -179,22 +186,49 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             out.append(sql, st[1], i).append(literal(params[st[0]++]));
             st[1] = i + 1;
         });
+        // params has one slot per placeholder of this same scan of the final
+        // sql, so every slot is used here; the 07001 check above covers unset ones.
         out.append(sql, st[1], sql.length());
-        if (st[0] != params.length) throw new SQLException("Parameter " + (st[0] + 1) + " was never set");
         return out.toString();
     }
 
     // ---- execution (render, then run through the simple-query path) --------
 
-    @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(render()); }
-    @Override public int executeUpdate() throws SQLException { return super.executeUpdate(render()); }
-    @Override public boolean execute() throws SQLException { return super.execute(render()); }
+    // #160: render() runs before the Statement guard; it needs its own.
+    @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(rendered()); }
+    @Override public int executeUpdate() throws SQLException { return super.executeUpdate(rendered()); }
+    @Override public boolean execute() throws SQLException { return super.execute(rendered()); }
+
+    /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
+    @Override public void addBatch() throws SQLException {
+        checkOpen();
+        addRenderedBatch(rendered());
+    }
+
+    /** JDBC: a PreparedStatement takes no SQL text in addBatch. */
+    @Override public void addBatch(String sql) throws SQLException {
+        throw new SQLException("addBatch(String) cannot be called on a PreparedStatement; use addBatch()", "HY000");
+    }
+
+    private String rendered() throws SQLException {
+        try { return render(); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    /** Number of '?' placeholders in the SQL that is sent. */
+    final int placeholderCount() { return params.length; }
 
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
-        // Parameter type reflection is not implemented; expose the count so
-        // tools that only ask "how many params?" still work.
-        final int count = params.length;
+        return parameterMetaData(params.length, 0);
+    }
+
+    /**
+     * Parameter type reflection is not implemented; expose the count so
+     * tools that only ask "how many params?" still work. {@code outIndex}
+     * is the one OUT parameter (the #137 return value), or 0 for none.
+     */
+    static ParameterMetaData parameterMetaData(final int count, final int outIndex) {
         return new ParameterMetaData() {
             @Override public int getParameterCount() { return count; }
             @Override public int isNullable(int p) { return ParameterMetaData.parameterNullableUnknown; }
@@ -204,7 +238,7 @@ final class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             @Override public int getParameterType(int p) { return Types.OTHER; }
             @Override public String getParameterTypeName(int p) { return "OTHER"; }
             @Override public String getParameterClassName(int p) { return "java.lang.Object"; }
-            @Override public int getParameterMode(int p) { return ParameterMetaData.parameterModeIn; }
+            @Override public int getParameterMode(int p) { return p == outIndex ? ParameterMetaData.parameterModeOut : ParameterMetaData.parameterModeIn; }
             @Override public <T> T unwrap(Class<T> iface) throws SQLException {
                 if (iface.isInstance(this)) return iface.cast(this);
                 throw new SQLException("Not a wrapper for " + iface);

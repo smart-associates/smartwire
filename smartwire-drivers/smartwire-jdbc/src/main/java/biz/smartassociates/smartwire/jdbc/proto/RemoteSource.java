@@ -104,8 +104,9 @@ public final class RemoteSource {
         return j < 0 ? s.length() : j + 1;
     }
 
+    /** #185: block comments nest, as on the server. */
     private static int skipBlock(String s, int i) {
-        int j = s.indexOf("*/", i + 2);
-        return j < 0 ? s.length() : j + 2;
+        int j = SqlLexer.skipBlockComment(s, i);
+        return j < 0 ? s.length() : j;
     }
 }

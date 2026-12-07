@@ -172,7 +172,11 @@ internal static class Review9
             var e = T.Err(() => cmd.ExecuteNonQuery());
             sw.Stop();
             T.Check(e.StartsWith("query timeout expired"), "9.6.3 timeout error: " + e);
-            T.Check(sw.ElapsedMilliseconds < 2500, $"9.6.3 statement ends while the cancel socket is slow: {sw.ElapsedMilliseconds} ms");
+            // F2 addendum 2 replaces the old 9.6.3 rule ("a slow cancel socket
+            // does not hold the statement end"): the statement returns only
+            // after the cancel request has ended, so a late cancel cannot hit
+            // the next statement. The cancel request has its own 5 s bound.
+            T.Check(sw.ElapsedMilliseconds is > 3500 and < 7500, $"9.6.3 statement returns after the slow cancel request ends: {sw.ElapsedMilliseconds} ms");
             T.Check(Protocol_CancelTimeout() == TimeSpan.FromSeconds(5), "9.6.3 cancel connect timeout is 5 s");
         }
 
@@ -286,6 +290,7 @@ internal static class Review9
             int deadPort = ((System.Net.IPEndPoint)closed.LocalEndpoint).Port;
             closed.Stop();
             c.Wire.Port = deadPort; // real sender, refused connect
+            c.Wire.Peer = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, deadPort); // the cancel dials the peer address
             using var cmd = c.CreateCommand();
             cmd.CommandText = "slow";
             var t = Task.Run(() => T.Err(() => cmd.ExecuteNonQuery()));

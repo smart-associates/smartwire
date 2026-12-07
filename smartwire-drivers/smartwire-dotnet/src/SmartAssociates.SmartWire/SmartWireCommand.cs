@@ -65,37 +65,84 @@ public sealed class SmartWireCommand : DbCommand
     private SmartWireConnection Conn =>
         _conn ?? throw new SmartWireException("command has no connection");
 
+    /// <summary>The NOTICE texts of this command's last execution (#155):
+    /// the EXPLAIN plan, a SHOW answer, GROOM progress. At most 100.</summary>
+    public IReadOnlyList<string> Notices { get; private set; } = Array.Empty<string>();
+
+    /// <summary>The sum of the INSERT, UPDATE and DELETE counts of every
+    /// statement in the text (#155: "INSERT ...; SELECT ..." keeps the
+    /// INSERT count); 0 when no statement has a count.</summary>
     public override int ExecuteNonQuery()
     {
-        Run(Render());
-        return (int)Math.Max(Conn.Wire.LastUpdateCount, 0);
+        long n = AffectedRows(Run(Render()));
+        return (int)Math.Min(Math.Max(n, 0), int.MaxValue);
     }
 
+    /// <summary>The first column of the first row of the first result set
+    /// (#155: of the first, not the last, as ADO.NET defines it).</summary>
     public override object? ExecuteScalar()
     {
-        var r = Run(Render());
+        var r = Run(Render()).Select(s => s.ResultSet).FirstOrDefault(s => s is not null);
         return r is { Rows.Count: > 0 } ? r.Rows[0][0] : null;
     }
 
+    /// <summary>A reader over every result set of the text, in order
+    /// (#155: NextResult). A text with no result set (INSERT, EXPLAIN,
+    /// SHOW) gives a reader with FieldCount 0; its notices are in
+    /// <see cref="SmartWireDataReader.Notices"/>.</summary>
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        var r = Run(Render())
-            ?? throw new SmartWireException($"statement returned no result set: {CommandText}");
-        return new SmartWireDataReader(r);
+        var results = Run(Render());
+        long n = AffectedRows(results);
+        return new SmartWireDataReader(
+            results.Select(s => s.ResultSet).OfType<Protocol.NpsResult>().ToList(),
+            n >= 0 ? (int)Math.Min(n, int.MaxValue) : -1,
+            Notices);
+    }
+
+    /// <summary>Sum of the counts of the statements that have one, else -1.</summary>
+    private static long AffectedRows(List<Protocol.NpsStatementResult> results)
+    {
+        long sum = -1;
+        foreach (var s in results)
+            if (s.UpdateCount >= 0) sum = Math.Max(sum, 0) + s.UpdateCount;
+        return sum;
+    }
+
+    /// <summary>The run id of this command's statement while it runs (9.6.4).</summary>
+    private long _currentRun;
+
+    /// <summary>Run one SQL text through the connection's transaction
+    /// tracking (#155) and return the answer of every statement in it.</summary>
+    private List<Protocol.NpsStatementResult> Run(string sql)
+    {
+        // #155: NPS answers an empty or blank text with EmptyQueryResponse.
+        // Refuse it here with a clear error and send nothing.
+        if (string.IsNullOrWhiteSpace(sql))
+            throw new SmartWireException("CommandText is empty: there is no SQL statement to run");
+        var conn = Conn;
+        var wire = conn.Wire;
+        // 9.6.1: never leave a timeout unenforced in silence
+        if (CommandTimeout > 0 && !wire.HasBackendKey)
+            throw new SmartWireException(Protocol.WireProtocol.NoKeyError);
+        Notices = Array.Empty<string>();
+        try
+        {
+            // Copy the results while the connection lock is held.
+            return conn.Tracked(sql, s => { RunTimed(s); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
+        }
+        finally
+        {
+            Notices = conn.Notices;
+        }
     }
 
     /// <summary>Run one statement under the timeout (#102). The timer
     /// cancels only the statement that this call starts.</summary>
-    /// <summary>The run id of this command's statement while it runs (9.6.4).</summary>
-    private long _currentRun;
-
-    private Protocol.NpsResult? Run(string sql)
+    private Protocol.NpsResult? RunTimed(string sql)
     {
         var wire = Conn.Wire;
         int timeout = CommandTimeout;
-        // 9.6.1: never leave a timeout unenforced in silence
-        if (timeout > 0 && !wire.HasBackendKey)
-            throw new SmartWireException(Protocol.WireProtocol.NoKeyError);
         long runId = wire.NextRunId; // 9.6.2: each run gets a new id
         Interlocked.Exchange(ref _currentRun, runId);
         try
@@ -124,8 +171,18 @@ public sealed class SmartWireCommand : DbCommand
             // A timeout only when the timer fired AND the server reports the
             // cancel: during a failed cancel the flag is set, and an unrelated
             // error must stay itself (9.9.3; found by a JDBC CI run under load).
+            // #188: the server did not end the cancelled statement in time,
+            // and the driver closed the connection.
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1 && wire.IsClosed)
+            {
+                throw new SmartWireException(
+                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
+            }
+            // #188, measured on NPS 7.2: a cancelled CALL can end with
+            // "Current transaction block is aborted" instead.
             catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
-                                               && e.Message.Contains("Query was cancelled", StringComparison.Ordinal))
+                                               && (e.Message.Contains("Query was cancelled", StringComparison.Ordinal)
+                                                   || (wire.LastCancelled && e.Message.Contains("Current transaction block is aborted", StringComparison.Ordinal))))
             {
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";

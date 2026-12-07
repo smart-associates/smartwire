@@ -144,6 +144,33 @@ def _prepare_query(query_string, silent = False):
             print("> " + query_string)
     return query_string
 
+def _read_last_result_set(cursor, first_row_only=False):
+    """
+    Smart Associates (#173): read every result set of the last execute()
+    and return (description, rows) of the LAST set that has a description,
+    or (None, None) if no set has one.
+
+    smartwire-python with #154 gives one result set per statement (PEP 249).
+    Upstream read only the current (first) set: "SET ...; SELECT ..." gave
+    None, and "SELECT 1; SELECT 2" gave the first SELECT. A driver without
+    nextset() (smartwire-python before #154, jaydebeapi) has one set.
+    With first_row_only, only the first row of each set is read; nextset()
+    discards the rest.
+    """
+    last = (None, None)
+    while True:
+        if cursor.description is not None:
+            if first_row_only:
+                row = cursor.fetchone()
+                rows = [] if row is None else [row]
+            else:
+                rows = list(cursor.fetchall())
+            last = (list(cursor.description), rows)
+        nextset = getattr(cursor, 'nextset', None)
+        if nextset is None or not nextset():
+            return last
+
+
 def _prepare_and_execute(idaobject, query, autocommit = True, silent = False):
     """
     See IdaDataBase._prepare_and_execute
@@ -293,17 +320,15 @@ def _ida_query_NZPY(idadb, query, silent, first_row_only, autocommit):
 
         if autocommit is True:
             idadb._autocommit()
-        # Smart Associates (#159): a statement with no result set has no
-        # description. Upstream took any fetchone() error for "no result
-        # set" and returned None, so a failed fetch read as success.
-        if cursor.description is None:
+        # Smart Associates (#173): the last result set with a description.
+        description, rows = _read_last_result_set(cursor, first_row_only)
+        if description is None:
             return None #non-SELECT query, didn't return anything
-        firstRow = cursor.fetchone()
         #query with SELECT statement, mind that resultset might be empty
         if first_row_only is True:
-            if firstRow is not None:
+            if rows:
                 #this following processing was proposed by Edouard
-                tuple_as_list = list(tuple(firstRow))
+                tuple_as_list = list(tuple(rows[0]))
                 for index, element in enumerate(tuple_as_list):
                     if element is None:
                         tuple_as_list[index] = np.nan
@@ -315,16 +340,11 @@ def _ida_query_NZPY(idadb, query, silent, first_row_only, autocommit):
                 return tuple()
         else:
             colnames=[]
-            if type(cursor.description[0][0]) == bytes:
-                colnames = [column[0].decode() for column in cursor.description]
+            if type(description[0][0]) == bytes:
+                colnames = [column[0].decode() for column in description]
             else:
-                colnames = [column[0] for column in cursor.description]
-            if firstRow is None:
-                result = pd.DataFrame([], columns= colnames)
-            else:
-                data = [firstRow]
-                data.extend(cursor.fetchall())
-                result = pd.DataFrame(data, columns= colnames)
+                colnames = [column[0] for column in description]
+            result = pd.DataFrame(rows, columns= colnames)
             #convert to Series if only one column
             if len(result.columns) == 1:
                 result = result[result.columns[0]]
@@ -445,7 +465,16 @@ def ida_scalar_query(idadb, query, silent = False, autocommit = False):
         if autocommit is True:
             idadb._autocommit()
             
-        result = cursor.fetchone()[0]
+        # Smart Associates (#173): the first value of the last result set
+        # with a description.
+        description, rows = _read_last_result_set(cursor, first_row_only=True)
+        if description is None:
+            from smartwire_pyida.exceptions import IdaDataBaseError
+            raise IdaDataBaseError("ida_scalar_query: the SQL returned no result set")
+        if not rows:
+            from smartwire_pyida.exceptions import IdaDataBaseError
+            raise IdaDataBaseError("ida_scalar_query: the SQL returned no row")
+        result = rows[0][0]
         if result is None:
             result = np.nan
     except:

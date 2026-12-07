@@ -381,7 +381,9 @@ internal static class Offline
         using (var c = new SmartWireConnection(Cs(f)))
         {
             c.Open();
-            T.Check(f.SqlSeen().Count == 2, "no setting: only the two bootstrap statements: " + string.Join(" | ", f.SqlSeen()));
+            // #155: Open also reads version() once (ServerVersion cache).
+            T.Check(f.SqlSeen().SequenceEqual(new[] { "set nz_encoding to 'utf8'", "set DateStyle to 'ISO'", "SELECT version()" }),
+                "no setting: only the two bootstrap statements and version(): " + string.Join(" | ", f.SqlSeen()));
         }
 
         // applied in rule_order after login, with a debug line each
@@ -393,7 +395,7 @@ internal static class Offline
             Environment.SetEnvironmentVariable("SMARTWIRE_SESSION_CLIENT_USER_ID", "envuser");
             c.Open();
             Environment.SetEnvironmentVariable("SMARTWIRE_SESSION_CLIENT_USER_ID", null);
-            var got = f.SqlSeen().Skip(2).ToList();
+            var got = f.SqlSeen().Skip(2).Where(x => x != "SELECT version()").ToList();
             var want = new[] { "SET TIME ZONE 'Europe/Warsaw'", "SET CLIENT_USER_ID TO 'envuser'", "ALTER SESSION SET PRIORITY TO LOW", "SET SERIALIZABLE TO TRUE" };
             T.Check(got.SequenceEqual(want), "applied in rule_order: " + string.Join(" | ", got));
             T.Check(log.Count == 4 && log[1].Contains("environment variable SMARTWIRE_SESSION_CLIENT_USER_ID"), "debug log has source: " + string.Join(" | ", log));
@@ -452,6 +454,14 @@ internal static class Offline
             cmd.Cancel();
             Thread.Sleep(200);
             T.Check(f.Cancels.Count == 1, "Cancel() with no running statement sends nothing");
+            // #188, measured on NPS 7.2: a cancelled CALL ends with "Current
+            // transaction block is aborted"; that is the timeout too.
+            f.CancelSeen.Reset();
+            f.Script = sql => sql == "slowcall" ? "HANGABORT" : null;
+            cmd.CommandText = "slowcall";
+            var ea = T.Err(() => cmd.ExecuteNonQuery());
+            T.Check(ea.StartsWith("query timeout expired: the statement ran longer than 1 s") && ea.Contains("Current transaction block is aborted"), "#188 the aborted-block answer to a cancel is a timeout: " + ea);
+            f.Script = sql => sql == "slow" ? "HANG" : null;
 
             // explicit CommandTimeout = 0 replaces the session value; Cancel() from another thread
             cmd.CommandTimeout = 0;
@@ -583,20 +593,48 @@ internal static class Live
                 Console.WriteLine($"[{host}]   priority=HIGH: {e}");
             }
 
-            // query_timeout 2 s cancels a long query, the connection stays usable
-            using (var c = new SmartWireConnection(baseCs + ";Session.query_timeout=2"))
+            // #188: a timeout cancels a long statement, and the connection
+            // stays usable. Rule F2: NPS 7.2 restarts when a client closes a
+            // socket mid-query, so the long statement is a light NZPLSQL
+            // counter loop (about 5 s, no table data), never a cross join.
+            string spin = $"SWN_188_SPIN_{Environment.ProcessId}";
+            using (var admin = new SmartWireConnection(baseCs))
             {
-                c.Open();
-                using var cmd = c.CreateCommand();
-                cmd.CommandText = "SELECT count(*) FROM _v_obj_relation a, _v_obj_relation b, _v_obj_relation c, _v_obj_relation d";
-                var sw = Stopwatch.StartNew();
-                var e = T.Err(() => cmd.ExecuteScalar());
-                sw.Stop();
-                T.Check(e.StartsWith("query timeout expired") && sw.Elapsed.TotalSeconds is > 1.8 and < 10, $"[{host}] timeout: {sw.ElapsedMilliseconds} ms: {e}");
-                Console.WriteLine($"[{host}]   timeout after {sw.ElapsedMilliseconds} ms: {e}");
-                cmd.CommandText = "SELECT 1";
-                var one = T.Err(() => Console.WriteLine($"[{host}]   SELECT 1 after timeout = {cmd.ExecuteScalar()}"));
-                T.Check(one == "OK", $"[{host}] SELECT 1 after timeout: {one}");
+                admin.Open();
+                using var ddl = admin.CreateCommand();
+                ddl.CommandText = $"CREATE OR REPLACE PROCEDURE {spin}() RETURNS INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC "
+                    + "DECLARE i INTEGER; BEGIN i := 0; WHILE i < 200000 LOOP i := i + 1; END LOOP; RETURN i; END; END_PROC";
+                ddl.ExecuteNonQuery();
+                try
+                {
+                    foreach (var (extra, name) in new[] { (";Session.query_timeout=1", "session query_timeout=1"), ("", "CommandTimeout=1") })
+                    {
+                        using var c = new SmartWireConnection(baseCs + extra);
+                        c.Open();
+                        using var cmd = c.CreateCommand();
+                        if (extra.Length == 0) cmd.CommandTimeout = 1;
+                        cmd.CommandText = $"CALL {spin}()";
+                        var sw = Stopwatch.StartNew();
+                        var e = T.Err(() => cmd.ExecuteScalar());
+                        sw.Stop();
+                        bool cancelled = e.Contains("Query was cancelled.") || e.Contains("Current transaction block is aborted");
+                        T.Check(e.StartsWith("query timeout expired") && cancelled && sw.Elapsed.TotalSeconds is > 0.8 and < 10,
+                                $"[{host}] {name}: the cancel error comes back: {sw.ElapsedMilliseconds} ms: {e}");
+                        T.Check(c.State == System.Data.ConnectionState.Open, $"[{host}] {name}: the connection stays open: {c.State}");
+                        Console.WriteLine($"[{host}]   {name}: timeout after {sw.ElapsedMilliseconds} ms: {e}");
+                        cmd.CommandTimeout = 30;
+                        cmd.CommandText = "SELECT 42";
+                        string got = "";
+                        var one = T.Err(() => got = Convert.ToString(cmd.ExecuteScalar())!);
+                        T.Check(one == "OK" && got == "42", $"[{host}] {name}: SELECT 42 after the timeout: {one} {got}");
+                        Console.WriteLine($"[{host}]   {name}: SELECT 42 after the timeout = {got}");
+                    }
+                }
+                finally
+                {
+                    ddl.CommandText = $"DROP PROCEDURE {spin}()";
+                    ddl.ExecuteNonQuery();
+                }
             }
         }
         catch (Exception e)
