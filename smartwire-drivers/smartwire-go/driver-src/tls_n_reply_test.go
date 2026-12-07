@@ -19,6 +19,7 @@ func newFeedConn(in []byte) *feedConn { return &feedConn{in: bytes.NewReader(in)
 
 func (f *feedConn) Read(p []byte) (int, error)  { return f.in.Read(p) }
 func (f *feedConn) Write(p []byte) (int, error) { return f.written.Write(p) }
+func (f *feedConn) Close() error                { return nil }
 
 // #39: a server answer 'N' to SSL_NEGOTIATE must be fatal when the caller
 // asked for certificate verification, and must stay allowed otherwise.
