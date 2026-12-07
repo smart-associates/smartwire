@@ -17,10 +17,17 @@ func (cn *conn) sendCancel() bool {
 // cancelAddr is the address of the cancel socket. F2 addendum 4 of #188: for
 // TCP it is the connected peer address of the main socket, not a new lookup
 // of the host name: a lookup has no time limit, and round-robin DNS can
-// reach another server.
+// reach another server. With a custom Dialer (a SOCKS or proxy dialer)
+// RemoteAddr is the proxy, so the cancel goes through that dialer to the
+// configured host:port (review of #210).
 func (cn *conn) cancelAddr() (string, string) {
 	nw, addr := network(cn.opts)
 	if nw != "tcp" || cn.c == nil {
+		return nw, addr
+	}
+	switch cn.dialer.(type) {
+	case nil, defaultDialer:
+	default:
 		return nw, addr
 	}
 	if ra, ok := cn.c.RemoteAddr().(*net.TCPAddr); ok && ra != nil {

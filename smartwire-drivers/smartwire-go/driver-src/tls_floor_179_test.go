@@ -10,6 +10,21 @@ import (
 	"testing"
 )
 
+// Go's own client floor is TLS 1.2 too, so the handshake test below cannot
+// show that the driver sets the floor. This test fails when the explicit
+// MinVersion is deleted from the driver's tls.Config.
+func TestTLSConfigHasTheTLS12Floor179(t *testing.T) {
+	for _, mode := range []string{"", "require", "verify-ca", "verify-full"} {
+		cfg, _, err := sslConfig(values{"sslmode": mode, "host": "h", "sslcert": "/nonexistent", "sslkey": "/nonexistent"})
+		if err != nil {
+			t.Fatalf("sslmode %q: %v", mode, err)
+		}
+		if cfg.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("sslmode %q: MinVersion %#x, want TLS 1.2", mode, cfg.MinVersion)
+		}
+	}
+}
+
 func TestTLSFloorRefusesTLS10WithTheFix179(t *testing.T) {
 	elog.Initialize("OFF", "", "")
 	cert := rsaTestCert(t)

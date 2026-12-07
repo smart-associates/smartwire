@@ -124,17 +124,57 @@ func (r *recordDialer) DialTimeout(nw, a string, _ time.Duration) (net.Conn, err
 	return r.Dial(nw, a)
 }
 
+// With the default dialer, the cancel dials the connected peer address: the
+// host name does not resolve, so only the peer address can reach the
+// listener.
 func TestCancelDialsThePeerAddress188(t *testing.T) {
 	elog.Initialize("OFF", "", "")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		b := make([]byte, 16)
+		io.ReadFull(c, b)
+		c.Close()
+		got <- b
+	}()
+	main := addrConn{remote: ln.Addr()}
+	cn := &conn{c: main, dialer: defaultDialer{}, opts: values{"host": "nps.example.invalid", "port": "5480"},
+		haveCancelKey: true, processID: 5}
+	if err := cn.cancel(); err != nil {
+		t.Fatalf("the cancel did not reach the peer address: %v", err)
+	}
+	select {
+	case b := <-got:
+		if len(b) != 16 || b[11] != 5 {
+			t.Fatalf("the peer got % x", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no cancel request at the peer address")
+	}
+}
+
+// Review of #210: with a custom Dialer (a SOCKS or proxy dialer), RemoteAddr
+// of the main socket is the proxy. The cancel must go through that dialer to
+// the configured host:port, or it is lost.
+func TestCancelThroughACustomDialerReachesTheTarget188(t *testing.T) {
+	elog.Initialize("OFF", "", "")
 	rd := &recordDialer{}
-	main := addrConn{remote: &net.TCPAddr{IP: net.IPv4(10, 1, 2, 3), Port: 5480}}
-	cn := &conn{c: main, dialer: rd, opts: values{"host": "nps.example.invalid", "port": "5480"},
+	proxied := addrConn{remote: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 1080}} // the proxy
+	cn := &conn{c: proxied, dialer: rd, opts: values{"host": "nps.example.invalid", "port": "5480"},
 		haveCancelKey: true}
 	if err := cn.cancel(); err != nil {
 		t.Fatal(err)
 	}
-	if len(rd.addrs) != 1 || rd.addrs[0] != "tcp 10.1.2.3:5480" {
-		t.Fatalf("the cancel dialed %v, want [tcp 10.1.2.3:5480]", rd.addrs)
+	if len(rd.addrs) != 1 || rd.addrs[0] != "tcp nps.example.invalid:5480" {
+		t.Fatalf("the cancel dialed %v, want [tcp nps.example.invalid:5480]", rd.addrs)
 	}
 }
 
