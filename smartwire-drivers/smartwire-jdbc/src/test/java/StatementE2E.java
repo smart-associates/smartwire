@@ -38,6 +38,7 @@ public class StatementE2E {
                     emptySql(h, c);
                     multiResults(h, c);
                     warnings(h, c);
+                    noUser(h, db);
                 } finally {
                     exec(c, "DROP TABLE SWJ_150", true);
                 }
@@ -169,6 +170,25 @@ public class StatementE2E {
             check(h, "#151 with a session setting: SHOW gives the set value", w != null && w.getMessage().contains("77"), w == null ? "null" : w.getMessage());
         } catch (SQLException e) {
             check(h, "#151 session setting connect", false, e.getMessage());
+        }
+    }
+
+    /** #141: no user: 28000 without Kerberos; with a Kerberos ticket the user comes from its principal. */
+    static void noUser(String h, String db) throws Exception {
+        String base = "jdbc:smartwire://" + h + ":5480/" + db;
+        sqlState(h, "#141 password login with no user", "28000", () -> DriverManager.getConnection(base, props).close());
+        // Kerberos: only when a ticket cache is given (KRB5CCNAME) and SMARTWIRE_TEST_KRB_USER names its user.
+        String krbUser = System.getenv("SMARTWIRE_TEST_KRB_USER");
+        if (System.getenv("KRB5CCNAME") == null || krbUser == null) {
+            System.out.println("[skip] [" + h + "] #141 Kerberos with no user: set KRB5CCNAME and SMARTWIRE_TEST_KRB_USER");
+            return;
+        }
+        try (Connection k = DriverManager.getConnection(base + "?kerberos=true", new Properties());
+             Statement s = k.createStatement(); ResultSet r = s.executeQuery("SELECT CURRENT_USER")) {
+            r.next();
+            check(h, "#141 kerberos=true with no user connects as the principal's user", krbUser.equalsIgnoreCase(r.getString(1)), r.getString(1));
+        } catch (SQLException e) {
+            check(h, "#141 kerberos=true with no user connects", false, e.getSQLState() + " " + e.getMessage());
         }
     }
 

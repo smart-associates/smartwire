@@ -487,6 +487,14 @@ public final class WireConnection {
             || "true".equalsIgnoreCase(winSsoHelper);
     }
 
+    /** #141: the principal of the Java Kerberos credential (cache or keytab), for a
+     *  connection with no user. No network I/O. */
+    public static String kerberosPrincipal(String keytab, String principal) throws IOException {
+        KerberosAuth.Options o=new KerberosAuth.Options();
+        o.keytabPath=keytab; o.principal=principal;
+        return KerberosAuth.defaultPrincipal(o);
+    }
+
     /** Set once a Kerberos exchange (sendauth or GSS) completed with a
      *  verified, mutually authenticated context. */
     boolean krbCompleted=false;

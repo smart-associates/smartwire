@@ -154,13 +154,48 @@ final class SmartWireConnection implements Connection {
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
+        String user = resolveUser(p);   // #141: before the socket opens
         try {
-            wire.connect(p.host, p.port, p.database, p.user, p.password, p.securityLevel);
+            wire.connect(p.host, p.port, p.database, user, p.password, p.securityLevel);
         } catch (Exception e) {
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
         }
         applySettings(settings);
+    }
+
+    /**
+     * #141 (owner decision 2026-12-07): the NPS user of the connection. A set
+     * user wins. With Kerberos and no user, the user is the part of the
+     * Kerberos principal before '@' (krb5Principal, else the ticket cache or
+     * keytab). Without Kerberos, a missing user is SQLSTATE 28000 before any
+     * network I/O; before this check the handshake failed with a
+     * NullPointerException text.
+     */
+    static String resolveUser(SmartWireDriver.Params p) throws SQLException {
+        if (p.user != null && !p.user.trim().isEmpty()) return p.user;
+        boolean kerberos = p.kerberos
+            || (p.krb5Keytab != null && !p.krb5Keytab.isEmpty())
+            || (p.krb5Principal != null && !p.krb5Principal.isEmpty())
+            || "true".equalsIgnoreCase(p.winSsoHelper);
+        if (!kerberos)
+            throw new SQLException("user is required: set the user property (or kerberos=true to take the user"
+                + " from the Kerberos ticket)", "28000");
+        if (p.krb5Principal != null && !p.krb5Principal.isEmpty()) return userOf(p.krb5Principal);
+        try {
+            String u = userOf(WireConnection.kerberosPrincipal(p.krb5Keytab, null));
+            LOG.fine("no user set: the user is " + u + ", from the Kerberos principal");
+            return u;
+        } catch (IOException | RuntimeException e) {
+            throw new SQLException("user is required: kerberos=true and no user is set, and there is no Kerberos"
+                + " principal to take it from (run kinit, or set the user property): " + e.getMessage(), "28000", e);
+        }
+    }
+
+    /** The part of a Kerberos principal before '@'. */
+    static String userOf(String principal) {
+        int at = principal.indexOf('@');
+        return at < 0 ? principal : principal.substring(0, at);
     }
 
     /** #102 section 6: run the active set rows in rule_order, one statement
