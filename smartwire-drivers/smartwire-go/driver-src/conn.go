@@ -1009,7 +1009,15 @@ func (cn *conn) Commit() (err error) {
 
 	_, commandTag, err := cn.simpleExec("COMMIT")
 	if err != nil {
-		if cn.isInTransaction() {
+		// F2 addendum 2: a cancel that lands during COMMIT can leave the
+		// transaction open after the answer reached 'Z'. Roll it back, with
+		// a deadline, and close the connection only if that fails.
+		if cn.isInTransaction() && !cn.bad {
+			if rerr := cn.rollbackWithin(cancelDialTimeout); rerr != nil {
+				elog.Fatalf(chopPath(funName()), "ROLLBACK after the failed COMMIT: %v", rerr)
+				cn.bad = true
+			}
+		} else if cn.isInTransaction() {
 			cn.bad = true
 		}
 		elog.Fatalf(chopPath(funName()), err.Error())
@@ -1063,6 +1071,14 @@ func (cn *conn) rollback() (err error) {
 		return err
 	}
 	return nil
+}
+
+// rollbackWithin sends ROLLBACK with a deadline of d on the socket.
+func (cn *conn) rollbackWithin(d time.Duration) error {
+	_ = cn.c.SetDeadline(time.Now().Add(d))
+	err := cn.rollback()
+	_ = cn.c.SetDeadline(time.Time{})
+	return err
 }
 
 func (cn *conn) gname() string {

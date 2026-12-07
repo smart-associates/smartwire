@@ -215,6 +215,15 @@ func (cn *conn) cancel() error {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(cancelDialTimeout))
-	_, err = c.Write(cancelRequest(cn.processID, cn.secretKey))
-	return err
+	if _, err = c.Write(cancelRequest(cn.processID, cn.secretKey)); err != nil {
+		return err
+	}
+	// F2 addendum 2: the server closes the cancel socket after it has
+	// applied the cancel. Wait for that close (as libpq does) before the
+	// caller may send its next statement, or a late cancel can stop the
+	// NEXT statement. The same deadline bounds the wait.
+	if _, err = io.Copy(io.Discard, c); err != nil {
+		return fmterrorf("the server did not close the cancel socket within %v: %v", cancelDialTimeout, err)
+	}
+	return nil
 }

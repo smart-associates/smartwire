@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,7 +88,9 @@ func TestCancelSocketThatNeverClosesDoesNotBlock182(t *testing.T) {
 		serve   func(net.Conn)
 		wantErr bool
 	}{
-		{"reads and never closes", func(c net.Conn) { io.ReadFull(c, make([]byte, 16)); select {} }, false},
+		// F2 addendum 2: cancel waits for the close; a server that never
+		// closes gives a deadline error, not a block.
+		{"reads and never closes", func(c net.Conn) { io.ReadFull(c, make([]byte, 16)); select {} }, true},
 		{"never reads", func(c net.Conn) { select {} }, true},
 	} {
 		cn := &conn{dialer: pipeDialer{serve: tc.serve}, opts: values{}, haveCancelKey: true, c: &recordConn{}}
@@ -228,4 +231,101 @@ func TestNoCancelWhenNoStatementRuns182(t *testing.T) {
 			t.Fatalf("next query read %v", got)
 		}
 	})
+}
+
+// F2 addendum 2: the context ends just as the statement ends by itself, and
+// the server applies the cancel late. The driver must wait until the server
+// closes the cancel socket, so the late cancel cannot stop the NEXT
+// statement: the next query returns its own answer.
+func TestLateCancelDoesNotHitTheNextStatement188(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	var mu sync.Mutex
+	applied := false
+	appliedCh := make(chan struct{})
+	accepted := make(chan struct{})
+	d := pipeDialer{serve: func(c net.Conn) {
+		defer c.Close()
+		io.ReadFull(c, make([]byte, 16))
+		close(accepted)
+		time.Sleep(200 * time.Millisecond) // the server applies the cancel late
+		mu.Lock()
+		applied = true
+		mu.Unlock()
+		close(appliedCh)
+	}}
+	cli, srv := net.Pipe()
+	go func() {
+		buf := make([]byte, 4096)
+		srv.Read(buf)
+		<-accepted // the statement ends by itself as the cancel arrives
+		srv.Write(wireJoin(wireSelect("A", "1"), wireReady()))
+		srv.Read(buf) // the next query
+		mu.Lock()
+		early := !applied
+		mu.Unlock()
+		if early {
+			// The cancel is applied while the next query runs.
+			<-appliedCh
+			srv.Write(wireJoin(wireError("ERROR:  Query was cancelled.\n"), wireReady()))
+			return
+		}
+		srv.Write(wireJoin(wireSelect("A", "2"), wireReady()))
+	}()
+	cn := &conn{c: cli, dialer: d, opts: values{}, processID: 1, secretKey: 2, haveCancelKey: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	r, err := cn.QueryContext(ctx, "SELECT 1", nil)
+	if err == nil {
+		dest := make([]driver.Value, 1)
+		for r.Next(dest) == nil {
+		}
+		r.Close()
+	}
+	if got := queryOne(t, cn, "SELECT 2"); len(got) != 1 || got[0] != "2" {
+		t.Fatalf("the next query read %v; the late cancel hit it", got)
+	}
+}
+
+// F2 addendum 2: a cancel that lands during COMMIT leaves the transaction
+// open after 'Z'. The driver rolls it back and keeps the connection.
+func TestCancelDuringCommitRollsBack188(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	accepted := make(chan struct{})
+	d := pipeDialer{serve: func(c net.Conn) {
+		defer c.Close()
+		io.ReadFull(c, make([]byte, 16))
+		close(accepted)
+	}}
+	cli, srv := net.Pipe()
+	go func() {
+		buf := make([]byte, 4096)
+		read := func() string { n, _ := srv.Read(buf); return string(buf[:n]) }
+		read() // BEGIN
+		srv.Write(wireTagReady("BEGIN"))
+		read() // COMMIT
+		<-accepted
+		srv.Write(wireJoin(wireError("ERROR:  Query was cancelled.\n"), wireReady()))
+		if !strings.Contains(read(), "ROLLBACK") {
+			srv.Close()
+			return
+		}
+		srv.Write(wireTagReady("ROLLBACK"))
+		read() // the next query
+		srv.Write(wireJoin(wireSelect("A", "2"), wireReady()))
+	}()
+	cn := &conn{c: cli, dialer: d, opts: values{}, processID: 1, secretKey: 2, haveCancelKey: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := cn.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	if err := cn.Commit(); err == nil {
+		t.Fatal("COMMIT succeeded although the server cancelled it")
+	}
+	if cn.bad || cn.isInTransaction() {
+		t.Fatalf("after the cancelled COMMIT: bad=%v txnStatus=%v", cn.bad, cn.txnStatus)
+	}
+	if got := queryOne(t, cn, "SELECT 2"); len(got) != 1 || got[0] != "2" {
+		t.Fatalf("next query read %v", got)
+	}
 }
