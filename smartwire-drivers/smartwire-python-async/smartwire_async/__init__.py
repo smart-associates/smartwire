@@ -1588,6 +1588,13 @@ def _warn_unverified_tls_once() -> None:
           "<data-dir>/security/server-cert.pem.", file=_sys.stderr)
 
 
+# #179: OpenSSL reasons for a protocol-version failure. An NPS 7.x rack with
+# only "ssl = true" offers SSLv3/TLS 1.0 and fails with one of these.
+_TLS_VERSION_REASONS = {"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
+                        "NO_PROTOCOLS_AVAILABLE", "WRONG_SSL_VERSION", "VERSION_TOO_LOW",
+                        "WRONG_VERSION_NUMBER"}
+
+
 def _forward_secret(protocol: str, cipher: str) -> bool:
     """#134: True when the TLS session has forward secrecy. TLS 1.3 always
     has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
@@ -1615,10 +1622,12 @@ def _build_ssl_context(ssl_verify, ssl_root_cert):
             "certificate.")
 
     ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
-    # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present (modern
-    # OpenSSL defaults reject them outright). This governs PARAMETER STRENGTH,
-    # not whether the certificate is checked — ssl_verify decides that.
-    ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+    # #179 (owner decision 2026-12-07): TLS 1.2 is the floor, and the OpenSSL
+    # security level is 1, never 0. AES256-SHA256 is named explicitly: NPS
+    # 7.2 negotiates this static-RSA suite, and a system policy may leave it
+    # out of DEFAULT. (The forward-secrecy check of #134 warns about it.)
+    ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("DEFAULT:AES256-SHA256@SECLEVEL=1")
 
     if mode == "none":
         ctx.check_hostname = False
@@ -1779,8 +1788,18 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         loop = asyncio.get_event_loop()
         transport = writer.transport
         protocol = transport.get_protocol()
-        new_transport = await loop.start_tls(transport, protocol, ctx,
-                                             server_hostname=host)
+        try:
+            new_transport = await loop.start_tls(transport, protocol, ctx,
+                                                 server_hostname=host)
+        except _ssl.SSLError as e:
+            # Never go on in cleartext: the connection is closed.
+            c._abandon()
+            reason = (getattr(e, "reason", "") or "").upper()
+            if reason in _TLS_VERSION_REASONS:
+                raise SmartWireError(
+                    f"TLS handshake failed: the server offers no TLS 1.2 or newer ({e});"
+                    " set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart") from e
+            raise SmartWireError(f"TLS handshake failed: {e}") from e
         # Python 3.9 has no StreamWriter.start_tls(); repointing the
         # transports is the documented recipe for stream-level STARTTLS.
         writer._transport = new_transport          # noqa: SLF001
