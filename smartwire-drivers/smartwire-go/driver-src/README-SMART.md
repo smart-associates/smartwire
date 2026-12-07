@@ -270,6 +270,14 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
 
+## Unreleased — transactions, result sets and notices (#152)
+
+- **Transactions.** NPS sends ReadyForQuery with no transaction status byte, so the driver keeps the state from the command tags (BEGIN, COMMIT, ROLLBACK, `*ABORT STATE*`) and from server errors. After an error in a transaction, every statement except ROLLBACK returns a `*smartwire.Error` with `Code` `25P02`, and the driver sends nothing. `Tx.Commit` (or `COMMIT` as SQL text) of such a transaction sends ROLLBACK and returns `Code` `40000`. `errors.Is(err, smartwire.ErrInFailedTransaction)` is true for both. Before, the statements and the commit returned nil and the data was lost.
+- **Empty and comment-only SQL.** `Query("-- c")` returns rows with no columns. Before, it panicked with a nil pointer.
+- **Exec of a statement that returns rows** (`Exec("SELECT 1")`) reads and discards the rows; `RowsAffected` is 0. Before, it failed with "Unknown response for simple exec: 'P'" and closed the connection.
+- **Multi-statement queries.** `Query("SELECT 1; SELECT 2")` returns each result set: use `rows.NextResultSet()`. An error in a later statement is returned after the rows of the earlier ones.
+- **Notices.** The notices of the last statement (EXPLAIN plans, SHOW answers, GROOM progress, at most 100) are available through `sql.Conn.Raw(func(dc any) error { n = dc.(smartwire.NoticeReader).Notices(); return nil })`, and `Connector.SetNoticeHandler` gets each notice. **Behaviour change:** `Query` no longer returns a notice as a one-row result set in a column named `NOTICE`; it returns no columns, and the text is in the notices.
+
 ## smart.13 (November 2026) — #122, #123
 
 - **#122:** with `localdatadir`, a write below a subdirectory opens through `os.Root` on macOS and the BSDs (Go 1.24 or later), so a swapped parent directory cannot create a file outside the root. On Windows, with an older Go, and on Linux without `/proc`, such a write is refused; a file directly in `localdatadir` always works.
