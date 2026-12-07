@@ -19,6 +19,7 @@ import struct
 import sys
 import threading
 import time
+from time import monotonic as _monotonic
 from calendar import timegm
 from collections import defaultdict, deque
 from copy import deepcopy
@@ -387,6 +388,20 @@ class QueryTimeoutError(OperationalError):
     """The query timeout (session setting query_timeout, #102) expired and
     the driver cancelled the statement. The connection stays usable."""
     pass
+
+
+class TransactionAbortedError(InternalError):
+    """A statement failed inside the open transaction (#154). NPS ignores
+    every later statement of the transaction (tag *ABORT STATE*), so the
+    driver refuses them. Call rollback() to end the transaction."""
+    sqlstate = "25P02"
+
+
+class TransactionRolledBackError(OperationalError):
+    """commit() did not commit (#154): a statement of the transaction failed,
+    or COMMIT failed, and the transaction is rolled back. COMMIT as SQL text
+    in a failed transaction raises it too."""
+    sqlstate = "40000"
 
 
 class ArrayContentNotSupportedError(NotSupportedError):
@@ -981,7 +996,22 @@ class Cursor():
         """
         try:
             self.stream = stream
+            # clear() also empties the notices of the earlier call, also
+            # when this call is refused before the send (rule F).
             self.clear()
+
+            # #154: the server ignores every statement of a failed
+            # transaction except ROLLBACK. Refuse them here, before the
+            # REMOTESOURCE version probe can run. COMMIT as SQL text acts
+            # as commit(): it rolls back and raises.
+            if getattr(self._c, "_tx_failed", False):
+                keyword = _first_keyword(operation)
+                if keyword == "COMMIT":
+                    self._c.commit()
+                    raise InternalError("commit() of a failed transaction "
+                                        "returned")  # commit() raises
+                if keyword != "ROLLBACK":
+                    raise TransactionAbortedError(_ABORTED_TEXT)
 
             # External-table portability: adapt the REMOTESOURCE literal to
             # what this server generation accepts from the announced client
@@ -991,9 +1021,17 @@ class Cursor():
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
+            # #146: the state follows the server's command tags, so after
+            # commit() or rollback() the next statement opens a new
+            # transaction.
             if not self._c.in_transaction and not self._c.autocommit:
+                self._probe_before_begin()
                 self._c.execute(self, "begin", None)
-                self._c.in_transaction = True
+                if not self._c.in_transaction:
+                    raise OperationalError(
+                        "BEGIN did not open a transaction (last transaction "
+                        "tag %r); the statement was not sent"
+                        % self._c._last_tx_tag)
             self._c.execute(self, operation, args)
         except AttributeError as e:
             if self._c is None:
@@ -1014,6 +1052,14 @@ class Cursor():
         if cached is not None:
             return cached
         major = 0
+        # #154: never inside a transaction. A failed probe there would abort
+        # the user's transaction with no visible cause. The probe runs
+        # before BEGIN (_probe_before_begin); inside, the version is unknown.
+        if getattr(self._c, "in_transaction", False):
+            self._c.log.warning(
+                "NPS version probe skipped inside a transaction; the "
+                "version is unknown")
+            return major
         try:
             probe = self._c.cursor()
             # Bypass the public execute() so the probe can never recurse
@@ -1032,6 +1078,21 @@ class Cursor():
             return major
         self._c._nps_major_version = major
         return major
+
+    def _probe_before_begin(self):
+        """#154: a session that announces a client type other than ODBC
+        needs the NPS version (REMOTESOURCE, ANALYZE). Probe it once per
+        connection before the first BEGIN, so that the probe never runs
+        inside the user's transaction."""
+        c = self._c
+        announced = getattr(c, "_announced_client_type",
+                            handshake.ANNOUNCED_CLIENT_TYPE)
+        if (announced == handshake.NPSCLIENT_TYPE_ODBC
+                or getattr(c, "_nps_major_version", None) is not None
+                or getattr(c, "_probed_before_begin", False)):
+            return
+        c._probed_before_begin = True
+        self._nps_major_version()
 
     def _adapt_remotesource(self, operation):
         """Rewrite REMOTESOURCE 'python'/'odbc'/'jdbc' to the literal the
@@ -1218,15 +1279,61 @@ CLOSE = b'C'
 
 
 MAX_NOTICES = 100
+MAX_NOTICE_BYTES = 1 << 20
+# Rule F2: the longest time to drain an interrupted answer to ReadyForQuery.
+DRAIN_SECONDS = 10
+_EXEC_LOCK_INIT = threading.Lock()
+
+
+_ABORTED_TEXT = ("the transaction is aborted because a statement in it "
+                 "failed; call rollback() before the next statement")
+
+
+def _first_keyword(sql):
+    """#154: the first keyword of the SQL text (str or bytes), after blanks
+    and comments, in upper case; "" when there is none."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    if not isinstance(sql, str):
+        return ""
+    i, n = 0, len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            i = n if e < 0 else e + 1
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0:
+                return ""
+            i = e + 2
+        else:
+            break
+    j = i
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper()
+
+
+def _is_rollback(sql):
+    """#154: True when the first keyword is ROLLBACK. It is the only
+    statement that a failed transaction accepts."""
+    return _first_keyword(sql) == "ROLLBACK"
 
 
 def _add_notice(cursor, notice):
     # s.9.7: keep the last 100 notices of one statement. cursor.notices
     # stays a list, as before.
+    # Rule F: also at most MAX_NOTICE_BYTES characters per statement; the
+    # oldest notices are dropped first. A single notice above the cap is cut.
     notices = cursor.notices
-    notices.append(notice)
+    notices.append(notice[-MAX_NOTICE_BYTES:])
     if len(notices) > MAX_NOTICES:
         del notices[:len(notices) - MAX_NOTICES]
+    total = sum(len(n) for n in notices)
+    while total > MAX_NOTICE_BYTES and len(notices) > 1:
+        total -= len(notices.pop(0))
 
 
 def _is_tls_socket(sock):
@@ -1393,6 +1500,21 @@ class Connection():
     _running_cursor = None
     _backend_key_data = None
     _query_timeout_source = None
+    # Transaction state (#146, #154), from the server's command tags, never
+    # from ReadyForQuery: NPS sends it with an empty body.
+    in_transaction = False
+    _tx_failed = False
+    _autocommit = True
+    _last_tx_tag = None
+    _tags_after_tx = 0
+    _saw_abort_state = False
+    _sent = False
+    _client_refused = False
+    _probed_before_begin = False
+    # Rule F: the last query reached its Z; the stream is at a message
+    # boundary.
+    _at_z = True
+    _pos_known = True
 
     # DBAPI Extension: supply exceptions as attributes on the connection
     Warning = property(lambda self: self._getError(Warning))
@@ -2140,21 +2262,96 @@ class Connection():
         """
         return Cursor(self)
 
+    # Transactions (#146, #154). With autocommit=True (the default) NPS
+    # runs every statement in its own transaction. With autocommit=False the
+    # driver sends BEGIN before the first statement of each transaction and
+    # COMMIT or ROLLBACK on commit() / rollback(). The state follows the
+    # command tags BEGIN, COMMIT and ROLLBACK, also when they come from SQL
+    # text. Measured on NPS 7.2 and 11.2: after an error inside a
+    # transaction the server answers later statements with the tag
+    # *ABORT STATE* and does nothing, and COMMIT answers COMMIT but rolls
+    # back. So the driver marks the transaction failed at the first error:
+    # later statements raise TransactionAbortedError, and commit() rolls
+    # back and raises TransactionRolledBackError. NPS runs every
+    # transaction as SERIALIZABLE.
+
+    @property
+    def autocommit(self):
+        """True (the default): each statement commits. False: statements
+        run in a transaction that commit() or rollback() ends. Setting True
+        while a transaction is open commits it (as JDBC setAutoCommit)."""
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value):
+        value = bool(value)
+        if value and not self._autocommit and self.in_transaction:
+            self.commit()
+        self._autocommit = value
+
+    def _check_open(self):
+        if self._sock is None:
+            raise ConnectionClosedError()
+
     def commit(self):
         """Commits the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+        With no open transaction it sends nothing. A failed transaction is
+        rolled back, and TransactionRolledBackError is raised.
         """
-        self.execute(self._cursor, "commit", None)
+        self._check_open()
+        if not self.in_transaction:
+            return
+        if self._tx_failed:
+            self._send_rollback()
+            raise TransactionRolledBackError(
+                "the transaction was rolled back, not committed: a "
+                "statement in it failed")
+        try:
+            self.execute(self._cursor, "commit", None)
+        except Exception as exc:
+            # State unknown: end it, so that the next statement starts clean.
+            if self._sock is not None and self.in_transaction:
+                try:
+                    self.execute(self._cursor, "rollback", None)
+                except Exception as rb_exc:
+                    self.log.warning("ROLLBACK after a failed COMMIT "
+                                     "failed: %s", rb_exc)
+            raise TransactionRolledBackError(
+                "COMMIT failed, the transaction is rolled back: %s"
+                % _server_text(exc)) from exc
+        # Rule F (b): only this answer's own COMMIT tag is a commit.
+        if self._last_tx_tag == b"ROLLBACK" and not self.in_transaction:
+            raise TransactionRolledBackError(
+                "COMMIT was answered with ROLLBACK: the transaction is "
+                "rolled back, not committed")
+        if self.in_transaction or self._last_tx_tag != b"COMMIT":
+            raise OperationalError(
+                "COMMIT did not end the transaction (last transaction tag "
+                "%r)" % self._last_tx_tag)
+
+    def _send_rollback(self):
+        """Send ROLLBACK; raise unless its own answer has the ROLLBACK tag
+        (rule F (b): never report success one answer behind)."""
+        self.execute(self._cursor, "rollback", None)
+        if self._last_tx_tag != b"ROLLBACK" or self.in_transaction:
+            raise OperationalError(
+                "ROLLBACK was not confirmed by the server (last transaction "
+                "tag %r); the transaction state is unknown"
+                % self._last_tx_tag)
 
     def rollback(self):
         """Rolls back the current database transaction.
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+        With no open transaction it sends nothing. It also ends a failed
+        transaction.
         """
+        self._check_open()
         if not self.in_transaction:
             return
-        self.execute(self._cursor, "rollback", None)
+        self._send_rollback()
 
     def close(self):
         """Closes the database connection.
@@ -2178,10 +2375,16 @@ class Connection():
         finally:
             self._usock.close()
             self._sock = None
+            # The server rolls back an open transaction when the session
+            # ends; close() never commits.
+            self.in_transaction = False
+            self._tx_failed = False
 
     def handle_READY_FOR_QUERY(self, data, ps):
-        # Byte1 -   Status indicator.
-        self.in_transaction = data != IDLE
+        # NPS sends ReadyForQuery with an empty body: it has no
+        # transaction-status byte (#146). The transaction state comes from
+        # the command tags (handle_COMMAND_COMPLETE, _track_tx).
+        pass
 
     def inspect_datetime(self, value):
         if value.tzinfo is None:
@@ -2371,6 +2574,193 @@ class Connection():
         return query
 
     def execute(self, cursor, query, vals):
+        """Run one SQL text on the wire. Every statement of the connection
+        goes through here, so the transaction state always follows the
+        server's command tags (#146, #154).
+
+        Rule F: after the send, the stream is in step only when the 'Z' of
+        this query was read. An exception before it drains to 'Z' when the
+        stream position is known, or closes the connection."""
+        if self._sock is None:
+            raise ConnectionClosedError()
+        lock = self._exec_lock()
+        # One connection, one statement at a time: a second thread fails
+        # at once, before it writes anything.
+        if not lock.acquire(blocking=False):
+            raise InterfaceError(
+                "connection busy: another thread runs a statement on this "
+                "connection (a connection must not be shared between "
+                "threads)")
+        try:
+            return self._execute_tracked(cursor, query, vals)
+        finally:
+            lock.release()
+
+    def _exec_lock(self):
+        lock = self.__dict__.get("_exec_rlock")
+        if lock is None:
+            with _EXEC_LOCK_INIT:
+                lock = self.__dict__.setdefault("_exec_rlock",
+                                                threading.RLock())
+        return lock
+
+    def _execute_tracked(self, cursor, query, vals):
+        self._sent = False
+        self._client_refused = False
+        self._at_z = True
+        try:
+            response = self._execute_wire(cursor, query, vals)
+        except BaseException as exc:
+            if self._sent and not self._at_z:
+                self._recover_stream(exc)
+            elif (self._sock is not None
+                  and isinstance(exc, (ConnectionClosedError, OSError))):
+                # EOF or a socket error outside an answer (for example the
+                # server ended the session): the link is dead. Close it, so
+                # that every later call raises ConnectionClosedError.
+                self.log.warning("connection lost (%r): the connection is "
+                                 "closed", exc)
+                self._close_quietly()
+            if self._sock is None:
+                # Closed: the server ends the session and rolls back.
+                self.in_transaction = False
+                self._tx_failed = False
+            elif self._client_refused:
+                # The server statement succeeded: follow its tags only.
+                self._track_tx()
+            elif self._sent:
+                # "BEGIN; bad" ends with the BEGIN applied: follow the tags,
+                # and mark an open transaction failed.
+                self._track_tx()
+                if self.in_transaction:
+                    self._tx_failed = True
+            raise
+        if self._track_tx():
+            if self.in_transaction:
+                self._tx_failed = True
+            raise TransactionAbortedError(
+                "the server ignored the statement: the transaction is "
+                "aborted because an earlier statement in it failed; call "
+                "rollback()")
+        return response
+
+    def _recover_stream(self, exc):
+        """Rule F and F2: an exception came between the send and the 'Z'.
+        When the stream is at a message boundary (a complete message was
+        read, e.g. a decode error, or an interrupt between messages), drain
+        to 'Z' for at most DRAIN_SECONDS. Otherwise, or when the drain
+        fails, close the connection."""
+        if self._sock is None:
+            return
+        drained = False
+        why = "the stream position is unknown"
+        if self._pos_known and not isinstance(
+                exc, (OSError, ConnectionClosedError)):
+            try:
+                drained = self._drain_to_z()
+                why = "the drain to ReadyForQuery did not finish"
+            except BaseException as drain_exc:
+                why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
+        if drained:
+            self.log.warning("statement interrupted by %r; the answer was "
+                             "read to its end, the connection stays usable",
+                             exc)
+            return
+        self.log.warning("statement interrupted by %r and %s: the "
+                         "connection is closed", exc, why)
+        self._close_quietly()
+        self.in_transaction = False
+        self._tx_failed = False
+
+    def _drain_to_z(self):
+        """Read and discard messages to 'Z'. Command tags are still
+        recorded, so the transaction flags follow the server. Returns False
+        for a message that has no fixed frame here (external-table
+        frames) or when DRAIN_SECONDS pass."""
+        deadline = _monotonic() + DRAIN_SECONDS
+        sock = self._usock
+        try:
+            old_timeout = sock.gettimeout()
+        except Exception:
+            old_timeout = None
+        # Rule F2: ONE absolute deadline for the whole drain. A socket
+        # timeout bounds only the wait for the next byte, so a server that
+        # trickles bytes could hold the drain without end. At the deadline
+        # a watchdog shuts the socket down: the blocked read gets EOF, the
+        # drain fails, and the caller closes the connection.
+        expired = threading.Event()
+
+        def _expire():
+            expired.set()
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                pass
+        watchdog = threading.Timer(DRAIN_SECONDS, _expire)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            while True:
+                left = deadline - _monotonic()
+                if left <= 0 or expired.is_set():
+                    return False
+                try:
+                    sock.settimeout(left)
+                except Exception:
+                    pass
+                self._pos_known = True
+                code = self._read(1)
+                self._pos_known = False
+                self._read(4)
+                if code in (READY_FOR_QUERY, b"L"):
+                    if expired.is_set():
+                        return False  # the socket is already shut down
+                    self._at_z = True
+                    self._pos_known = True
+                    return True
+                if code in (b"0", b"A"):
+                    continue
+                if code == b"Y":
+                    self._read(4)
+                    self._read(i_unpack(self._read(4))[0])
+                    continue
+                if code in (COMMAND_COMPLETE, ERROR_RESPONSE, ROW_DESCRIPTION,
+                            DATA_ROW, b"X", NOTICE_RESPONSE, b"I", b"P"):
+                    body = self._read(i_unpack(self._read(4))[0])
+                    if code == COMMAND_COMPLETE:
+                        self._record_tag(body)
+                    continue
+                return False
+        finally:
+            watchdog.cancel()
+            try:
+                sock.settimeout(old_timeout)
+            except Exception:
+                pass
+
+    def _track_tx(self):
+        """Follow the transaction tags of the last SQL text. Returns True
+        when the server ignored a statement after the last tag."""
+        tag = self._last_tx_tag
+        if tag == b"BEGIN":
+            self.in_transaction = True
+            self._tx_failed = False
+        elif tag in (b"COMMIT", b"ROLLBACK"):
+            self.in_transaction = False
+            self._tx_failed = False
+            # SQL text "INSERT a; COMMIT; INSERT b" with autocommit=False:
+            # INSERT b ran after the COMMIT, outside a transaction, and the
+            # server committed it. A later rollback() cannot undo it.
+            if not self._autocommit and self._tags_after_tx > 0:
+                msg = ("SQL text ended the transaction with %s and ran %d "
+                       "more statement(s) after it in auto-commit; "
+                       "rollback() cannot undo them"
+                       % (tag.decode(), self._tags_after_tx))
+                self.log.warning(msg)
+                warn(msg, stacklevel=4)
+        return self._saw_abort_state
+
+    def _execute_wire(self, cursor, query, vals):
 
         self.error = None
         self._extab_refused = None
@@ -2407,8 +2797,17 @@ class Connection():
             if isinstance(query, str):
                 query = query.encode('utf8')
         buf.extend(query + NULL_BYTE)
+        # The command tags of this SQL text (#146, #154).
+        self._last_tx_tag = None
+        self._tags_after_tx = 0
+        self._saw_abort_state = False
+        self._sent = True
+        self._at_z = False
+        # A partial write leaves the server waiting for the rest: unknown.
+        self._pos_known = False
         self._write(buf)
         self._flush()
+        self._pos_known = True
 
         self.log.debug("Buffer sent to nps:%s", buf)
 
@@ -2483,6 +2882,9 @@ class Connection():
 
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
+            # The server statement succeeded; only the client refused the
+            # file (#37). The transaction is intact (#154).
+            self._client_refused = True
             raise ProgrammingError(refused)
 
         return response
@@ -2493,7 +2895,11 @@ class Connection():
         fh = None
 
         while (1):
+            # Rule F: _pos_known is True only at a message boundary, or
+            # after the whole body of the message was read.
+            self._pos_known = True
             response = self._read(1)
+            self._pos_known = False
             self.log.debug("Backend response: %s", response)
             self._read(4)
 
@@ -2501,13 +2907,18 @@ class Connection():
                 #  portal query command, no tuples returned
                 length = i_unpack(self._read(4))[0]
                 data = self._read(length)
+                self._pos_known = True
                 self.handle_COMMAND_COMPLETE(data, cursor)
                 self.log.debug("Response received from "
                                "backend: %s", str(data, self._client_encoding))
                 continue
             if response == READY_FOR_QUERY:
+                self._at_z = True
+                self._pos_known = True
                 return True
             if response == b"L":
+                self._at_z = True
+                self._pos_known = True
                 return True
             if response == b"0":
                 pass
@@ -2515,31 +2926,39 @@ class Connection():
                 pass
             if response == b"P":
                 length = i_unpack(self._read(4))[0]
+                data = self._read(length)
+                self._pos_known = True
                 self.log.debug("Response received from "
-                               "backend:%s", str(self._read(length),
-                                                 self._client_encoding))
+                               "backend:%s", str(data, self._client_encoding))
                 continue
             if response == ERROR_RESPONSE:
                 length = i_unpack(self._read(4))[0]
-                self.error = str(self._read(length), self._client_encoding)
+                data = self._read(length)
+                self._pos_known = True
+                self.error = str(data, self._client_encoding)
                 self.log.debug("Response received from backend:%s", self.error)
                 continue
             if response == ROW_DESCRIPTION:
                 length = i_unpack(self._read(4))[0]
                 cursor.ps = {'row_desc': []}
-                self.handle_ROW_DESCRIPTION(self._read(length), cursor)
+                data = self._read(length)
+                self._pos_known = True
+                self.handle_ROW_DESCRIPTION(data, cursor)
                 # We've got row_desc that allows us to identify what we're
                 # going to get back from this statement.
                 cursor.ps['input_funcs'] = tuple(f['func'] for
                                                  f in cursor.ps['row_desc'])
             if response == DATA_ROW:
                 length = i_unpack(self._read(4))[0]
-                self.handle_DATA_ROW(self._read(length), cursor)
+                data = self._read(length)
+                self._pos_known = True
+                self.handle_DATA_ROW(data, cursor)
             if response == b"X":
                 length = i_unpack(self._read(4))[0]
                 self.tupdesc = DbosTupleDesc()
-                self.Res_get_dbos_column_descriptions(self._read(length),
-                                                      self.tupdesc)
+                data = self._read(length)
+                self._pos_known = True
+                self.Res_get_dbos_column_descriptions(data, self.tupdesc)
                 continue
             if response == b"Y":
                 self.Res_read_dbos_tuple(cursor, self.tupdesc)
@@ -2603,7 +3022,9 @@ class Connection():
 
             if response == NOTICE_RESPONSE:
                 length = i_unpack(self._read(4))[0]
-                notice = str(self._read(length), self._client_encoding)
+                data = self._read(length)
+                self._pos_known = True
+                notice = str(data, self._client_encoding)
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
@@ -2612,7 +3033,9 @@ class Connection():
 
             if response == b"I":
                 length = i_unpack(self._read(4))[0]
-                notice = str(self._read(length), self._client_encoding)
+                data = self._read(length)
+                self._pos_known = True
+                notice = str(data, self._client_encoding)
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
@@ -2690,6 +3113,7 @@ class Connection():
         length = i_unpack(self._read(4))[0]
         self.log.debug("Length of the message from backend:%s", length)
         data = self._read(length)
+        self._pos_known = True
         self.log.debug("Actual message is: %s", data)
 
         #  if length > tupdesc.maxRecordSize:
@@ -3457,9 +3881,23 @@ class Connection():
     def handle_NO_DATA(self, msg, ps):
         pass
 
+    def _record_tag(self, data):
+        # #146, #154: the transaction tags. BEGIN WORK, COMMIT WORK and
+        # ROLLBACK WORK also give BEGIN, COMMIT and ROLLBACK.
+        command = data[:-1].split(b' ')[0]
+        if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
+            self._last_tx_tag = command
+            self._tags_after_tx = 0
+            self._saw_abort_state = False
+        else:
+            self._tags_after_tx += 1
+            if data[:-1].strip() == b"*ABORT STATE*":
+                self._saw_abort_state = True
+
     def handle_COMMAND_COMPLETE(self, data, cursor):
         values = data[:-1].split(b' ')
         command = values[0]
+        self._record_tag(data)
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:

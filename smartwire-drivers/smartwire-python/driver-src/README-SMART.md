@@ -306,6 +306,18 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
 
+## Next release (December 2026) — transactions (#146, #154)
+
+- **#146:** with `autocommit=False`, only the first transaction was real. NPS sends ReadyForQuery with an empty body, and the driver read "in transaction" from it after every statement. So it never sent `BEGIN` again, every later statement committed at once, and `rollback()` undid nothing. The driver now follows the command tags `BEGIN`, `COMMIT` and `ROLLBACK` (also from SQL text), and sends `BEGIN` before the first statement of each transaction. `commit()` and `rollback()` send nothing when no transaction is open.
+- **#154:** after an error inside a transaction, NPS ignores later statements (tag `*ABORT STATE*`), and `COMMIT` answers `COMMIT` but rolls back. The driver reported success. Now later statements raise `TransactionAbortedError` (an `InternalError`) until `rollback()`, and `commit()` sends `ROLLBACK` and raises `TransactionRolledBackError` (an `OperationalError`). `COMMIT` or `COMMIT WORK` as SQL text in a failed transaction does the same. `ROLLBACK` as SQL text (str or bytes) ends a failed transaction. The exceptions carry `sqlstate` 25P02 and 40000, as in JDBC.
+- The NPS version probe (sessions that announce PYTHON) runs once before the first `BEGIN` and never inside a transaction, so a failed probe cannot abort the user's transaction. A client-side refusal of an external-table file (#37) does not mark the transaction failed: the server statement succeeded.
+- Setting `autocommit = True` with an open transaction commits it. If the transaction failed, the driver rolls it back, raises `TransactionRolledBackError`, and `autocommit` stays False (as JDBC). `close()` never commits. A `COMMIT` in the middle of SQL text gives a warning, because the statements after it commit at once.
+- The connection never stays out of step. An exception between the send and ReadyForQuery (an interrupt, a decode error in a row) drains the answer to ReadyForQuery for at most 10 s when the stream is at a message boundary. Otherwise (an I/O error or a timeout inside a message), or when the drain fails, the driver closes the connection and clears the transaction state; later calls raise `ConnectionClosedError`. Before, the next query read the rest of the old answer.
+- `commit()` and `rollback()` check the command tag of their own answer and raise when it is not `COMMIT` or `ROLLBACK`.
+- A second thread that uses a busy connection gets `InterfaceError("connection busy ...")` before anything is sent (`threadsafety` stays 1).
+- Notices are capped at 100 and at 1 MiB of text per statement; the oldest are dropped.
+- Tests: `test/transactions_146_test.py` (offline) and `test/transactions_146_live.py` (live, NPS 7.2 and 11.2).
+
 ## smart.20 (November 2026) — external-table name cap (#123)
 
 - A server-sent external-table file name or log directory of 65536 bytes or more is a malformed message: the connection closes and `InterfaceError` is raised. Before, the name was buffered without limit.
