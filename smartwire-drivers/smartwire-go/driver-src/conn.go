@@ -3693,6 +3693,10 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			// sslmode=verify-ca and a deliberately wrong sslrootcert.
 			upgraded, uerr := upgrade(cn.c)
 			if uerr != nil {
+				// #179: a protocol-version failure names its own fix.
+				if hint := tlsVersionHint(uerr); hint != "" {
+					return false, fmterrorf("TLS upgrade failed: %v%s", uerr, hint)
+				}
 				// And the failure must be RETURNED, not logged at debug and
 				// discarded. A certificate that does not verify is the whole
 				// point of asking for verification; swallowing it here left the
