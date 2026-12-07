@@ -444,6 +444,7 @@ class Connection:
         server rolls back an open transaction when the connection closes."""
         self._closed = True
         self._in_tx = self._tx_failed = False
+        self._ext_refused = None
         try:
             self._w.close()
         except Exception as e:   # the transport is already broken
@@ -632,6 +633,7 @@ class Connection:
         error in statement k, SmartWireError.results holds the results of
         the statements before k; the server does not run the rest."""
         if self._closed:                                   # (#29)
+            self.notices = []  # #156: no stale notices from an earlier call
             raise SmartWireError("connection closed")
         if self._busy:
             # #156 (class F): the protocol has one answer in flight. Refuse
@@ -792,7 +794,15 @@ class Connection:
                     await self._drain_to_ready(res)
                     if self._in_tx:        # #156: NPS aborts the transaction
                         self._tx_failed = True
-                    raise SmartWireError(emsg.decode("utf-8", "replace").strip(), results=results)
+                    text = emsg.decode("utf-8", "replace").strip()
+                    # #156: a containment refusal recorded during this
+                    # statement belongs to THIS error. Left set, it failed
+                    # the next statement instead (GH #5 refusal at 'Z').
+                    refused = getattr(self, "_ext_refused", None)
+                    if refused is not None:
+                        self._ext_refused = None
+                        text = f"{text}; also: {refused}"
+                    raise SmartWireError(text, results=results)
                 elif ch == "N":
                     # #156: NoticeResponse. EXPLAIN and SHOW give their answer
                     # only as a notice; it must reach the caller.
@@ -898,6 +908,10 @@ class Connection:
         return await self.query(_render_params(sql, params))
 
     async def close(self) -> None:
+        # #156: a closed connection has no transaction; the server rolls an
+        # open one back when the socket closes.
+        self._closed = True
+        self._in_tx = self._tx_failed = False
         self._w.close()
         try:
             await self._w.wait_closed()

@@ -89,6 +89,16 @@ class FakeNps:
             return error("boom") + notice("after the error") + z()
         if sql == "BIGNOTICES":   # 5 notices of 300 000 characters each
             return b"".join(notice(chr(ord("a") + i) * 300000) for i in range(5)) + tag("SELECT") + z()
+        if sql in ("UNLOADOUT", "UNLOADOUTERR"):
+            # An external-table unload to a path outside local_data_dir: the
+            # driver records a containment refusal (GH #5) and keeps the wire.
+            path = b"/etc/swy_156_outside.dat"
+            u = (b"u\xff\xff\xff\xff" + b"\0" * 26 + struct.pack(">i", len(path)) + path
+                 + b"U\xff\xff\xff\xff" + b"\xff\xff\xff\xff" + struct.pack(">ii", 1, 4) + b"DATA"
+                 + struct.pack(">i", 3))
+            if sql == "UNLOADOUTERR":
+                return u + error("unload failed on the server") + z()
+            return u + tag("INSERT 0 1") + z()
         if sql in ("SLOW", "HANGUP"):
             return select("x", "SLOW") + z()
         return None
@@ -171,6 +181,8 @@ class FakeNps:
                     break
                 writer.write(data)
                 await writer.drain()
+                if sql.startswith("UNLOADOUT"):
+                    await reader.readexactly(4)   # the driver's unload ack
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -540,8 +552,59 @@ async def t_notice_byte_cap(conn, nps):
     check(sum(len(n) for n in conn.notices) <= 1 << 20, "conn.notices is capped too")
 
 
+# ---- re-review of PR #167 -------------------------------------------------------
+
+async def t_refusal_then_error(conn, nps):
+    conn._local_data_dir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        await conn.query("UNLOADOUTERR")
+        check(False, "UNLOADOUTERR must raise")
+    except SmartWireError as e:
+        check("unload failed on the server" in str(e), f"the server error: {e}")
+        check("local_data_dir" in str(e), f"the refusal is part of this error: {e}")
+    check(await one(conn, "SELECT 42") == [["42"]], "the next statement does not get the old refusal")
+
+
+async def t_refusal_in_tx(conn, nps):
+    conn._local_data_dir = os.path.dirname(os.path.abspath(__file__))
+    await conn.begin()
+    try:
+        await conn.query("UNLOADOUT")
+        check(False, "a containment refusal must raise")
+    except SmartWireError as e:
+        check("local_data_dir" in str(e), str(e))
+    check(conn.in_transaction and not conn.transaction_failed,
+          "a refusal at 'Z' does not fail the transaction: the server statement succeeded")
+    await conn.commit()
+    check(nps.sent[-1] == "COMMIT" and not nps.in_tx, "the transaction commits")
+
+
+async def t_close_clears_state(conn, nps):
+    await conn.begin()
+    await conn.close()
+    check(conn._closed, "close() marks the connection closed")
+    check(not conn.in_transaction and not conn.transaction_failed, "close() clears the transaction flags")
+    try:
+        await conn.query("SELECT 1")
+        check(False, "a query after close() must raise")
+    except SmartWireError as e:
+        check("closed" in str(e), str(e))
+
+
+async def t_closed_resets_notices(conn, nps):
+    await conn.query("SHOW DATESTYLE")
+    check(conn.notices != [], "notices of SHOW")
+    await conn.close()
+    try:
+        await conn.query("SELECT 1")
+    except SmartWireError:
+        pass
+    check(conn.notices == [], f"the 'connection closed' refusal resets conn.notices: {conn.notices}")
+
+
 async def main():
-    tests = [t_empty, t_empty_query_response, t_comment_only, t_notices, t_tx_sql_text,
+    tests = [t_refusal_then_error, t_refusal_in_tx, t_close_clears_state, t_closed_resets_notices,
+             t_empty, t_empty_query_response, t_comment_only, t_notices, t_tx_sql_text,
              t_abort_state_tag, t_tx_api_repeatable, t_tx_context_manager, t_multi,
              t_cancel_mid_row, t_cancel_in_tx, t_cancel_begin, t_cancel_commit, t_bad_utf8,
              t_y_before_x, t_hangup, t_concurrent, t_notices_reset_on_refusal,

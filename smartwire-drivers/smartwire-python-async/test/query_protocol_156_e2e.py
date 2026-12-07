@@ -122,26 +122,16 @@ async def run(host, user, pwd, db, krb):
         check(not a.in_transaction, "the ignored COMMIT ended the transaction")
 
         # class F: a second call while one runs fails fast; the first gets its answer
-        await a.execute(f"INSERT INTO {TABLE} SELECT a + 100 FROM {TABLE}")
-        for _ in range(5):
-            await a.execute(f"INSERT INTO {TABLE} SELECT a + (SELECT MAX(a) FROM {TABLE}) FROM {TABLE}")
+        # (Light queries only. Rule F2: NPS 7.2 restarts the whole system
+        # when a client closes its socket mid-query, so this live test has no
+        # cancel or timeout case and no heavy query; the fake-server test
+        # covers those.)
         n = int((await a.query(f"SELECT COUNT(*) FROM {TABLE}")).rows[0][0])
-        big = f"SELECT x.a, y.a FROM {TABLE} x CROSS JOIN {TABLE} y"
-        t = asyncio.create_task(a.query(big))
+        t = asyncio.create_task(a.query(f"SELECT a FROM {TABLE} ORDER BY a"))
         await asyncio.sleep(0)
         check(await raises(a.query("SELECT 1"), text="busy"), "a concurrent call says busy")
-        check(len((await t).rows) == n * n, "the running call gets all its rows")
+        check(len((await t).rows) == n, "the running call gets all its rows")
         check((await a.query("SELECT 46")).rows == [["46"]], "in step after the busy refusal")
-
-        # class F: a timeout mid-answer closes the connection; it never reads stale data
-        c = await conn()
-        try:
-            await asyncio.wait_for(c.query(big), 0.05)
-            check(False, f"the timeout did not fire ({n * n} rows came first)")
-        except asyncio.TimeoutError:
-            check(c._closed, "a timeout mid-answer closes the connection")
-            check(await raises(c.query("SELECT 47"), text="closed"), "the next query says closed")
-        await c.close()
 
         # 4. multi-statement SQL
         rs = await a.query_all("SELECT 1 AS x; SELECT 2 AS y")
