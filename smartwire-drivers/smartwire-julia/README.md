@@ -29,6 +29,11 @@ n = SmartWire.execute(conn, "UPDATE customers SET active = false")  # row count
 SmartWire.close(conn)
 ```
 
+TLS floor (#179): the driver offers TLS 1.2 and later only, at OpenSSL
+security level 1. Both NPS 7.2 and NPS 11.2 refuse TLS 1.0 and 1.1. A stock
+NPS 7.x certificate (RSA 1024, MD5 signature) still connects with
+`ssl_verify="none"`.
+
 Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
 (`AES256-SHA256`). A recorded session of that kind can be decrypted later with
 the server's RSA key. The driver logs one `@warn` per such connection. Pass

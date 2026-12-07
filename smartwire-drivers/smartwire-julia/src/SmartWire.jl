@@ -494,8 +494,8 @@ end
 
 # Upgrade the socket to TLS in place via the SYSTEM libssl (direct ccall —
 # no packages). Appliances ship self-signed certificates; like every
-# reference Netezza client we encrypt without verifying the chain, and
-# security level 0 accepts the weak certs old NPS 7 racks present.
+# reference Netezza client we encrypt without verifying the chain by
+# default. configure_tls_ctx! sets the TLS 1.2 floor and security level 1.
 # The fd is taken from libuv and switched back to blocking mode — from then
 # on ALL I/O goes through SSL_read/SSL_write, never the TCPSocket.
 # Treat any certificate in the trust store as a trust ANCHOR, not only a
@@ -517,6 +517,27 @@ function warn_unverified_tls_once()
     return nothing
 end
 
+# #179: protocol floor and OpenSSL security level of every TLS context.
+# Both appliances refuse TLS 1.0 and 1.1, so the floor is TLS 1.2.
+# Security level 1 (not 0): measured in #179, both appliances connect at
+# level 1 and 2, and a stock NPS 7.x certificate (RSA 1024, MD5 signature)
+# connects at level 1 with ssl_verify="none", because the RSA key reaches the
+# level-1 minimum of 1024 bits and an unverified chain has no signature
+# check. Level 1 still refuses export suites, keys below 1024 bits and MD5
+# MACs. This governs PARAMETER STRENGTH, not whether the certificate is
+# checked: ssl_verify decides that (GH #3).
+const TLS1_2_VERSION = Clong(0x0303)
+const SSL_CTRL_SET_MIN_PROTO_VERSION = Cint(123)
+const TLS_SECURITY_LEVEL = Cint(1)
+
+function configure_tls_ctx!(ctx::Ptr{Cvoid})
+    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, TLS_SECURITY_LEVEL::Cint)::Cvoid
+    ok = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_SET_MIN_PROTO_VERSION::Cint,
+                                      TLS1_2_VERSION::Clong, C_NULL::Ptr{Cvoid})::Clong
+    ok == 1 || throw(SmartWireError("cannot set the TLS 1.2 minimum (SSL_CTX_ctrl $ok)"))
+    return ctx
+end
+
 function upgrade_tls!(c::Connection, ssl_verify::String="none",
                       ssl_root_cert::Union{String,Nothing}=nothing)
     fdr = Ref{Cint}(-1)
@@ -531,10 +552,7 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
     ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
     ctx != C_NULL || throw(SmartWireError("SSL_CTX_new failed"))
-    # security level 0 accepts the weak parameters old NPS 7 racks present.
-    # This governs PARAMETER STRENGTH, not whether the certificate is checked —
-    # ssl_verify decides that (GH #3).
-    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, 0::Cint)::Cvoid
+    configure_tls_ctx!(ctx)
 
     mode = lowercase(strip(ssl_verify))
     # Naming a certificate to trust and then not verifying against it is never

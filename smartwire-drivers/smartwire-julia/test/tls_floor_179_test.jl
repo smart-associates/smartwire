@@ -1,0 +1,32 @@
+# Test for #179: the driver's TLS context has a TLS 1.2 minimum and OpenSSL
+# security level 1, not 0. Both appliances refuse TLS 1.0 and 1.1, and
+# neither needs level 0 (measured in #179). The test reads the settings back
+# from a context that the driver's own configure_tls_ctx! configured, so it
+# does not depend on the crypto policy of the host.
+# Run: julia --project=. test/tls_floor_179_test.jl
+include("../src/SmartWire.jl")
+using .SmartWire
+
+failures = 0
+function check(ok::Bool, msg::String)
+    global failures
+    ok && return
+    failures += 1
+    println(stderr, "FAILED: $msg")
+end
+
+const SSL_CTRL_GET_MIN_PROTO_VERSION = Cint(130)
+
+method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
+ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
+check(ctx != C_NULL, "SSL_CTX_new failed")
+SmartWire.configure_tls_ctx!(ctx)
+lvl = @ccall "libssl".SSL_CTX_get_security_level(ctx::Ptr{Cvoid})::Cint
+minv = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_GET_MIN_PROTO_VERSION::Cint,
+                                    0::Clong, C_NULL::Ptr{Cvoid})::Clong
+@ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
+check(lvl == 1, "security level must be 1, got $lvl")
+check(minv == 0x0303, "minimum protocol must be TLS 1.2 (0x0303), got $(repr(minv))")
+println("ok #179 TLS context: minimum TLS 1.2, security level 1")
+
+exit(failures == 0 ? 0 : 1)
