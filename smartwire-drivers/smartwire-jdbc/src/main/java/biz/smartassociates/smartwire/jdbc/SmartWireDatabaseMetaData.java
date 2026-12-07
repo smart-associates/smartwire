@@ -320,16 +320,24 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         if (f.startsWith("ST_GEOMETRY") || f.startsWith("VARBINARY") || f.startsWith("BINARY")) return Types.VARBINARY;
         return Types.OTHER;
     }
-    /** "(p[,s])" size component of a FORMAT_TYPE, or null. */
-    private static String sizeOf(String fmt) {
+    /**
+     * "(p[,s])" size component of a FORMAT_TYPE, or null. Only digits count:
+     * NPS also writes {@code (ANY)} and {@code REFTABLE(DB.SCHEMA.T)}, and a
+     * tool reads these columns with getInt (#137).
+     */
+    static String sizeOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || c < 0) return null;
-        return fmt.substring(a + 1, b > 0 && b < c ? b : c).trim();
+        return digits(fmt.substring(a + 1, b > 0 && b < c ? b : c));
     }
-    private static String digitsOf(String fmt) {
+    static String digitsOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || b < 0 || c < 0 || b > c) return null;
-        return fmt.substring(b + 1, c).trim();
+        return digits(fmt.substring(b + 1, c));
+    }
+    private static String digits(String s) {
+        s = s.trim();
+        return s.matches("[0-9]+") ? s : null;
     }
 
     @Override
@@ -366,7 +374,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             throws SQLException {
         try {
             return catalogQuery(catalog, "_v_procedure",
-                "SELECT database, schema, procedure, description, proceduresignature, arguments, returns"
+                "SELECT database, schema, procedure, description, proceduresignature, arguments, returns, varargs"
                 + " FROM " + FROM + " WHERE 1=1"
                 + like("schema", schemaPattern) + like("procedure", procedurePattern)
                 + " ORDER BY database, schema, procedure, proceduresignature", false);
@@ -381,9 +389,14 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "REMARKS","PROCEDURE_TYPE","SPECIFIC_NAME"};
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         // Every NPS procedure has a RETURNS clause, so each one returns a result.
-        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows)
-            rows.add(new String[]{ r[0], r[1], r[2], null, null, null, r[3],
+        // A VARARGS procedure lists no arguments (ARGUMENTS is "()", live 7.2
+        // and 11.2), so REMARKS says that it takes any number.
+        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows) {
+            String remarks = r[3];
+            if (isTrue(r[7])) remarks = remarks == null ? "VARARGS" : remarks + " (VARARGS)";
+            rows.add(new String[]{ r[0], r[1], r[2], null, null, null, remarks,
                 String.valueOf(procedureReturnsResult), r[4] });
+        }
         return local(cols, rows);
     }
 
@@ -406,14 +419,20 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 if (want != null && !want.matcher(name).matches()) continue;
                 String fmt = types.get(i) == null ? "" : types.get(i);
                 String size = sizeOf(fmt), digits = digitsOf(fmt);
+                // RETURNS REFTABLE(...) returns a table: a result column, not a scalar return.
+                boolean table = i == 0 && fmt.toUpperCase().startsWith("REFTABLE");
                 rows.add(new String[]{ r[0], r[1], r[2], name,
-                    String.valueOf(i == 0 ? procedureColumnReturn : procedureColumnIn),
+                    String.valueOf(i == 0 ? (table ? procedureColumnResult : procedureColumnReturn) : procedureColumnIn),
                     String.valueOf(jdbcTypeOf(fmt)), fmt, size, size, digits, "10",
                     String.valueOf(procedureNullableUnknown), null, null, null, null, size,
                     String.valueOf(i), "", r[4] });
             }
         }
         return local(cols, rows);
+    }
+
+    private static boolean isTrue(String v) {
+        return v != null && (v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true"));
     }
 
     /**

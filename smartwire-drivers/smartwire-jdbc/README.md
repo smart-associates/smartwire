@@ -89,6 +89,15 @@ try (CallableStatement cs = conn.prepareCall("{? = call MYDB.ADMIN.ADD_DAYS(?, ?
   database you name, or of every database for a null catalog. The arguments
   have no names in NPS, so they are listed as `$1`, `$2`, ... (the NZPLSQL
   names), after the `RETURN_VALUE` row.
+- `{? = call ...}` needs a scalar RETURN value. On a `RETURNS REFTABLE(...)`
+  procedure it throws SQLSTATE 21000 after the procedure ran; use
+  `{call ...}` and read `getResultSet()`.
+- A null catalog in `getProcedures` reads `_v_procedure` of every database
+  you can see, one query each. Pass the database name to read only that one.
+- Spring `SimpleJdbcCall`: use `withFunctionName(...)` or
+  `withReturnValue()`, and `withCatalogName(...)`. With
+  `withProcedureName(...)` alone, Spring treats the `RETURN_VALUE` row as an
+  OUT argument, and the driver refuses it.
 
 ## Honest edges
 

@@ -66,6 +66,10 @@ public class CallableE2E {
         "INSERT INTO SW137_SRC VALUES (2, 'two')",
         "CREATE OR REPLACE PROCEDURE SW137_REF() RETURNS REFTABLE(SW137_SRC) LANGUAGE NZPLSQL AS BEGIN_PROC\n"
             + "BEGIN EXECUTE IMMEDIATE 'INSERT INTO ' || REFTABLENAME || ' SELECT * FROM SW137_SRC'; RETURN REFTABLE; END; END_PROC",
+        "CREATE OR REPLACE PROCEDURE SW137_VAR(VARARGS) RETURNS INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC\n"
+            + "BEGIN RETURN PROC_ARGUMENT_TYPES.count; END; END_PROC",
+        "CREATE OR REPLACE PROCEDURE SW137_ANY(CHARACTER VARYING(ANY)) RETURNS CHARACTER VARYING(ANY) LANGUAGE NZPLSQL AS BEGIN_PROC\n"
+            + "BEGIN RETURN $1; END; END_PROC",
     };
 
     static void setup(Connection c) throws SQLException {
@@ -76,7 +80,8 @@ public class CallableE2E {
     static void teardown(Connection c) {
         String[] drops = {"DROP PROCEDURE SW137_ADD(INTEGER, INTEGER)", "DROP PROCEDURE SW137_ECHO(VARCHAR(100))",
             "DROP PROCEDURE SW137_NUM(NUMERIC(10,2), DATE)", "DROP PROCEDURE SW137_NOARG()",
-            "DROP PROCEDURE SW137_FAIL()", "DROP PROCEDURE SW137_REF()", "DROP TABLE SW137_SRC"};
+            "DROP PROCEDURE SW137_FAIL()", "DROP PROCEDURE SW137_REF()", "DROP TABLE SW137_SRC",
+            "DROP PROCEDURE SW137_VAR(VARARGS)", "DROP PROCEDURE SW137_ANY(CHARACTER VARYING(ANY))"};
         for (String d : drops) {
             try (Statement s = c.createStatement()) { s.execute(d); } catch (SQLException ignored) {
                 // Absent before the first run: nothing to drop.
@@ -141,6 +146,32 @@ public class CallableE2E {
             Collections.sort(rows);
             check(h, "REFTABLE procedure returns its rows", rows.equals(List.of("1:one", "2:two")), rows.toString());
         }
+        // 5b. {? = call} on a REFTABLE procedure must not read a table cell as the return value.
+        try (CallableStatement cs = c.prepareCall("{? = call SW137_REF()}")) {
+            cs.execute();
+            fail(h, "{? = call REFTABLE} accepted, getObject(1) = " + cs.getObject(1));
+        } catch (SQLException e) {
+            check(h, "{? = call REFTABLE} refused (21000)", "21000".equals(e.getSQLState()), e.getSQLState() + " " + e.getMessage());
+        }
+        // 5c. VARARGS and (ANY) arguments.
+        try (CallableStatement cs = c.prepareCall("{? = call SW137_VAR(?, ?, ?)}")) {
+            cs.setInt(2, 1); cs.setString(3, "a"); cs.setBigDecimal(4, new java.math.BigDecimal("2.5"));
+            cs.execute();
+            check(h, "VARARGS call with 3 arguments = 3", cs.getInt(1) == 3, String.valueOf(cs.getInt(1)));
+        }
+        try (CallableStatement cs = c.prepareCall("{? = call SW137_ANY(?)}")) {
+            cs.setString(2, "abc");
+            cs.execute();
+            check(h, "VARCHAR(ANY) call returns its argument", "abc".equals(cs.getString(1)), cs.getString(1));
+            // 5d. A Statement-form execute on the same object drops the return value.
+            cs.execute("SELECT 1");
+            try { cs.getString(1); fail(h, "return value kept after execute(String)"); }
+            catch (SQLException e) { check(h, "execute(String) drops the return value", true, ""); }
+            cs.execute();
+            cs.close();
+            try { cs.getString(1); fail(h, "getter after close returned a value"); }
+            catch (SQLException e) { check(h, "getter after close throws", true, ""); }
+        }
         // 6. Errors.
         try (CallableStatement cs = c.prepareCall("{call SW137_FAIL()}")) {
             cs.execute();
@@ -169,8 +200,12 @@ public class CallableE2E {
             while (r.next()) procs.put(r.getString("PROCEDURE_NAME"), new String[]{r.getString("PROCEDURE_CAT"),
                 r.getString("PROCEDURE_SCHEM"), r.getString("PROCEDURE_TYPE"), r.getString("SPECIFIC_NAME")});
         }
-        check(h, "getProcedures lists the 6 SW137 procedures", procs.keySet().equals(new TreeSet<>(List.of(
-            "SW137_ADD", "SW137_ECHO", "SW137_NUM", "SW137_NOARG", "SW137_FAIL", "SW137_REF"))), procs.keySet().toString());
+        check(h, "getProcedures lists the 8 SW137 procedures", procs.keySet().equals(new TreeSet<>(List.of(
+            "SW137_ADD", "SW137_ECHO", "SW137_NUM", "SW137_NOARG", "SW137_FAIL", "SW137_REF", "SW137_VAR", "SW137_ANY"))),
+            procs.keySet().toString());
+        try (ResultSet r = md.getProcedures(db, null, "SW137\\_VAR")) {
+            check(h, "VARARGS procedure: REMARKS says VARARGS", r.next() && "VARARGS".equals(r.getString("REMARKS")), "");
+        }
         String[] add = procs.get("SW137_ADD");
         check(h, "SW137_ADD row: catalog, schema, returns-result, signature", add != null
             && db.equalsIgnoreCase(add[0]) && "ADMIN".equals(add[1])
@@ -192,6 +227,23 @@ public class CallableE2E {
         }
         check(h, "getProcedureColumns(SW137_ECHO, $%) = the argument only",
             cols.equals(List.of("$1/CHARACTER VARYING(100)/100")), cols.toString());
+        // Every numeric column must read with getInt, also for REFTABLE and (ANY).
+        cols.clear();
+        try (ResultSet r = md.getProcedureColumns(db, null, "SW137\\_%", null)) {
+            while (r.next()) {
+                r.getInt("PRECISION"); r.getInt("LENGTH"); r.getInt("SCALE"); r.getInt("CHAR_OCTET_LENGTH");
+                if (r.getString("PROCEDURE_NAME").equals("SW137_REF") || r.getString("PROCEDURE_NAME").equals("SW137_ANY"))
+                    cols.add(r.getString("PROCEDURE_NAME") + "/" + r.getString("COLUMN_NAME") + "/" + r.getInt("COLUMN_TYPE")
+                        + "/" + r.getString("PRECISION"));
+            }
+        } catch (RuntimeException e) {
+            fail(h, "getInt on a numeric metadata column threw " + e);
+        }
+        List<String> wantAny = List.of(
+            "SW137_ANY/RETURN_VALUE/" + DatabaseMetaData.procedureColumnReturn + "/null",
+            "SW137_ANY/$1/" + DatabaseMetaData.procedureColumnIn + "/null",
+            "SW137_REF/RETURN_VALUE/" + DatabaseMetaData.procedureColumnResult + "/null");
+        check(h, "REFTABLE is a result column; (ANY) and REFTABLE have no size", cols.equals(wantAny), cols + " vs " + wantAny);
     }
 
     /** From SYSTEM: the procedures of another database, by name and with a null catalog. */

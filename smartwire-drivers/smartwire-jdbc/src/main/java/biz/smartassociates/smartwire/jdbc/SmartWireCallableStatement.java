@@ -142,30 +142,50 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
         return r;
     }
 
-    /** Keep a separate cursor on the return row, so the caller's result set is not consumed. */
+    // The Statement forms with SQL text run other SQL: drop the last return value.
+    @Override public ResultSet executeQuery(String sql) throws SQLException { returnRow = null; return super.executeQuery(sql); }
+    @Override public int executeUpdate(String sql) throws SQLException { returnRow = null; return super.executeUpdate(sql); }
+    @Override public boolean execute(String sql) throws SQLException { returnRow = null; return super.execute(sql); }
+
+    /**
+     * Keep a separate cursor on the return row, so the caller's result set is
+     * not consumed. A scalar RETURN is exactly one row of one column. Anything
+     * else (a REFTABLE procedure) is refused: its first cell would read as a
+     * plausible but wrong return value.
+     */
     private void capture() throws SQLException {
         if (!hasReturn) return;
         ResultSet rs = getResultSet();
         if (!(rs instanceof SmartWireResultSet))
             throw new SQLException("{? = call ...} returned no result row: the statement is not a procedure call", "02000");
         SmartWireResultSet row = ((SmartWireResultSet) rs).newCursor();
-        if (!row.next()) throw new SQLException("{? = call ...} returned no result row", "02000");
+        int cols = row.getMetaData().getColumnCount();
+        int rows = 0;
+        SmartWireResultSet count = ((SmartWireResultSet) rs).newCursor();
+        while (rows < 2 && count.next()) rows++;
+        if (cols != 1 || rows != 1)
+            throw new SQLException("{? = call ...} expects one scalar RETURN value, but the procedure ran and returned "
+                + cols + " column(s) and " + (rows > 1 ? "more than one row" : rows + " row(s)")
+                + " (a RETURNS REFTABLE procedure?); use {call ...} and read getResultSet()", "21000");
+        row.next();
         returnRow = row;
     }
 
     /** The return row for getter {@code idx}. */
     private SmartWireResultSet ret(int idx) throws SQLException {
         checkOut(idx);
+        return returnRow();
+    }
+
+    private SmartWireResultSet returnRow() throws SQLException {
+        if (isClosed()) throw new SQLException("CallableStatement is closed", "HY010");
         if (returnRow == null) throw new SQLException("no return value: execute the statement first", "24000");
         return returnRow;
     }
 
     // ---- return value getters (parameter 1 of {? = call ...}) --------------
 
-    @Override public boolean wasNull() throws SQLException {
-        if (returnRow == null) throw new SQLException("no return value: execute the statement first", "24000");
-        return returnRow.wasNull();
-    }
+    @Override public boolean wasNull() throws SQLException { return returnRow().wasNull(); }
     @Override public String getString(int i) throws SQLException { return ret(i).getString(1); }
     @Override public String getNString(int i) throws SQLException { return ret(i).getString(1); }
     @Override public boolean getBoolean(int i) throws SQLException { return ret(i).getBoolean(1); }

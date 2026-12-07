@@ -71,6 +71,15 @@ public class CallableStatement137Test {
         args("(CHARACTER VARYING(ANY))", List.of("CHARACTER VARYING(ANY)"));
         args(null, List.of());
 
+        // ---- sizes are digits only: a tool reads them with getInt ----
+        expect("size NUMERIC(10,2)", String.valueOf(SmartWireDatabaseMetaData.sizeOf("NUMERIC(10,2)")), "10");
+        expect("scale NUMERIC(10,2)", String.valueOf(SmartWireDatabaseMetaData.digitsOf("NUMERIC(10,2)")), "2");
+        expect("size CHARACTER VARYING(ANY) is null",
+            String.valueOf(SmartWireDatabaseMetaData.sizeOf("CHARACTER VARYING(ANY)")), "null");
+        expect("size NUMERIC(ANY) is null", String.valueOf(SmartWireDatabaseMetaData.sizeOf("NUMERIC(ANY)")), "null");
+        expect("size REFTABLE(DB.S.T) is null", String.valueOf(SmartWireDatabaseMetaData.sizeOf("REFTABLE(DB.S.T)")), "null");
+        expect("size INTEGER is null", String.valueOf(SmartWireDatabaseMetaData.sizeOf("INTEGER")), "null");
+
         // ---- client-side column pattern ----
         expect("pattern % matches all", String.valueOf(SmartWireDatabaseMetaData.jdbcPattern("%")), "null");
         expect("pattern $_ matches $1",
