@@ -147,6 +147,15 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
     @Override public int executeUpdate(String sql) throws SQLException { returnRow = null; return super.executeUpdate(sql); }
     @Override public boolean execute(String sql) throws SQLException { returnRow = null; return super.execute(sql); }
 
+    /** Review L7: a call returns a row; executeUpdate of a call stays allowed. */
+    @Override boolean rowsAllowedInUpdate() { return true; }
+
+    // Review L6: a procedure call returns a row (the return value or a
+    // REFTABLE), which a batch refuses, so a call batch is not supported.
+    // Refuse it before anything is added or sent.
+    @Override public void addBatch() throws SQLException { throw unsupported("CallableStatement.addBatch"); }
+    @Override public int[] executeBatch() throws SQLException { throw unsupported("CallableStatement.executeBatch"); }
+
     /**
      * Keep a separate cursor on the return row, so the caller's result set is
      * not consumed. A scalar RETURN is exactly one row of one column. Anything

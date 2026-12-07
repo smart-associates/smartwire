@@ -115,6 +115,22 @@ public class Transactions140Test {
         expect("SQL ROLLBACK ends the transaction", String.valueOf(c.inTransaction()), "false");
         expect("SQL ROLLBACK: nothing committed", nps.committed, 3);
 
+        // ---- COMMIT as SQL text in a failed transaction: like commit() (coordinator rule) ----
+        for (String text : new String[]{"COMMIT", "commit work", "  /* c */ COMMIT;"}) {
+            c.statementQuery("INSERT 8");
+            try { c.statementQuery("FAIL"); } catch (IOException e) { /* expected */ }
+            nps.sent.clear();
+            state("SQL '" + text + "' in the failed transaction", "40000", () -> c.statementQuery(text));
+            expect("SQL '" + text + "' sent ROLLBACK, not COMMIT", nps.sent.toString(), "[ROLLBACK]");
+            expect("SQL '" + text + "' closed the transaction", String.valueOf(c.inTransaction()), "false");
+            expect("SQL '" + text + "': nothing committed", nps.committed, 3);
+            nps.sent.clear();
+            c.statementQuery("INSERT 9");
+            expect("SQL '" + text + "': the next statement opens a fresh transaction", nps.sent.toString(), "[BEGIN, INSERT 9]");
+            c.rollback();
+        }
+        expect("isCommit: COMMITTED is not COMMIT", String.valueOf(SmartWireConnection.isCommit("COMMITTED")), "false");
+
         // ---- the *ABORT STATE* safety net ----
         state("a statement the server ignored", "25P02", () -> c.statementQuery("IGNORED"));
         c.rollback();

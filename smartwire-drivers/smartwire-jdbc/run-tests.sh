@@ -66,6 +66,8 @@ LIVE_TESTS=(
   "KrbE2E:SMARTWIRE_TEST_KRB_HOST"
   # #102: session settings applied, SHOWn back, timeout cancel (see the class doc).
   "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
+  # #149 #150 #151 #141 #138: empty SQL, multiple results, warnings, no user, batches.
+  "StatementE2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

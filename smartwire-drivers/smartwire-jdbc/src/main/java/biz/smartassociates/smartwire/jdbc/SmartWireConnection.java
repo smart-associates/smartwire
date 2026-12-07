@@ -71,6 +71,16 @@ final class SmartWireConnection implements Connection {
         int tagsAfterTx();
         /** The server ignored a statement of the last query (*ABORT STATE*). */
         boolean abortState();
+        /** The row count of the last command tag of the last query, or -1 (a test sender has none). */
+        default int updateCount() { return -1; }
+        /** #150: the results of the last query, one per statement, or null (a test sender has none). */
+        default java.util.List<WireConnection.Step> steps() { return null; }
+        /** Rule F: false once the wire layer closed the session. */
+        default boolean open() { return true; }
+        /** #150: the results of the last query past WireConnection.MAX_STEPS (not stored). */
+        default int droppedSteps() { return 0; }
+        /** #151: the NOTICE texts of the last query, in arrival order. */
+        default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
     }
     private final Sender sender;
 
@@ -97,6 +107,11 @@ final class SmartWireConnection implements Connection {
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
             @Override public boolean abortState() { return w.sawAbortState; }
+            @Override public int updateCount() { return w.lastUpdateCount; }
+            @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
+            @Override public java.util.List<String> notices() { return w.lastNotices; }
+            @Override public int droppedSteps() { return w.lastDroppedSteps; }
+            @Override public boolean open() { return w.isOpen(); }
         };
     }
 
@@ -139,13 +154,61 @@ final class SmartWireConnection implements Connection {
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
+        String user = resolveUser(p);   // #141: before the socket opens
         try {
-            wire.connect(p.host, p.port, p.database, p.user, p.password, p.securityLevel);
+            wire.connect(p.host, p.port, p.database, user, p.password, p.securityLevel);
         } catch (Exception e) {
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
         }
         applySettings(settings);
+    }
+
+    /**
+     * #141 (owner decision 2026-12-07): the NPS user of the connection. A set
+     * user wins. With Kerberos and no user, the user is the part of the
+     * Kerberos principal before '@' (krb5Principal, else the ticket cache or
+     * keytab, else, with the Windows SSPI helper configured, the Windows
+     * logon name user.name). Without Kerberos, a missing user is SQLSTATE 28000 before any
+     * network I/O; before this check the handshake failed with a
+     * NullPointerException text.
+     */
+    static String resolveUser(SmartWireDriver.Params p) throws SQLException {
+        if (p.user != null && !p.user.trim().isEmpty()) return p.user;
+        boolean kerberos = p.kerberos
+            || (p.krb5Keytab != null && !p.krb5Keytab.isEmpty())
+            || (p.krb5Principal != null && !p.krb5Principal.isEmpty())
+            || "true".equalsIgnoreCase(p.winSsoHelper);
+        if (!kerberos)
+            throw new SQLException("user is required: set the user property (or kerberos=true to take the user"
+                + " from the Kerberos ticket)", "28000");
+        if (p.krb5Principal != null && !p.krb5Principal.isEmpty()) return userOf(p.krb5Principal);
+        try {
+            String u = userOf(WireConnection.kerberosPrincipal(p.krb5Keytab, null));
+            LOG.fine("no user set: the user is " + u + ", from the Kerberos principal");
+            return u;
+        } catch (IOException | RuntimeException e) {
+            // Review L5: the Windows SSPI helper gives no principal to Java. When the
+            // helper is configured (winSsoHelper=true or winSsoHelperPath), it logs on
+            // as the Windows logon user, whose name Java gives as user.name (the
+            // principal without the domain). Then that is the NPS user.
+            boolean helper = "true".equalsIgnoreCase(p.winSsoHelper)
+                || (p.winSsoHelperPath != null && !p.winSsoHelperPath.isEmpty() && !"false".equalsIgnoreCase(p.winSsoHelper));
+            String logon = System.getProperty("user.name");
+            if (helper && logon != null && !logon.trim().isEmpty()) {
+                LOG.fine("no user set and no Java Kerberos principal: the user is the Windows logon name " + logon
+                    + " (the SSPI helper logs on as that user)");
+                return logon.trim();
+            }
+            throw new SQLException("user is required: kerberos=true and no user is set, and there is no Kerberos"
+                + " principal to take it from (run kinit, or set the user property): " + e.getMessage(), "28000", e);
+        }
+    }
+
+    /** The part of a Kerberos principal before '@'. */
+    static String userOf(String principal) {
+        int at = principal.indexOf('@');
+        return at < 0 ? principal : principal.substring(0, at);
     }
 
     /** #102 section 6: run the active set rows in rule_order, one statement
@@ -286,7 +349,7 @@ final class SmartWireConnection implements Connection {
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
-    @Override public boolean isClosed() { return closed || (wire != null && !wire.isOpen()); }  // (#29) the server can end the session
+    @Override public boolean isClosed() { return closed || !sender.open(); }  // (#29) the server can end the session
 
     @Override
     public boolean isValid(int timeout) {
@@ -296,7 +359,9 @@ final class SmartWireConnection implements Connection {
         // transaction is still a live connection: the server answers
         // SELECT 1 there with *ABORT STATE*, which proves the socket.
         if (txFailed) {
-            try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+            synchronized (queryLock) {
+                try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+            }
         }
         try {
             WireConnection.Result r = metaQuery("SELECT 1");
@@ -315,11 +380,69 @@ final class SmartWireConnection implements Connection {
      * always follows the server.
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
+        statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
+        if (txFailed && isCommit(sql)) {
+            // A COMMIT of a failed transaction would answer "COMMIT" and roll
+            // back on the server. As SQL text it acts as commit() does: send
+            // ROLLBACK, close the transaction, throw 40000 (coordinator rule,
+            // the same in every SmartWire driver). The rest of the text is not sent.
+            txQuery("ROLLBACK");
+            throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
         if (txFailed && !isRollback(sql)) throw aborted();
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
-        if (!autoCommit && !inTx) tracked("BEGIN");
-        return tracked(sql);
+        if (!autoCommit && !inTx) connTracked("BEGIN");
+        try {
+            return tracked(sql);
+        } finally {
+            statementNotices = new java.util.ArrayList<>(sender.notices());
+        }
+    }
+
+    // ---- warnings (#151) -----------------------------------------------------
+    // NPS answers EXPLAIN, SHOW, GROOM and some transaction commands with a
+    // NOTICE, not with rows. Each notice becomes an SQLWarning (SQLSTATE
+    // 01000): the notices of a statement go to the chain of its Statement,
+    // the notices of a connection-level call (commit, rollback, the BEGIN
+    // that the driver sends) go to the chain of this Connection.
+
+    /** At most this many warnings in a chain; the oldest drop (as the wire layer does). */
+    static final int MAX_WARNINGS = 100;
+    /** The notices of the last statementQuery (empty when it sent nothing). */
+    private java.util.List<String> statementNotices = java.util.Collections.emptyList();
+    /** The notices of connection-level calls since the last clearWarnings(). */
+    private final java.util.ArrayDeque<String> connectionNotices = new java.util.ArrayDeque<>();
+    private long connectionNoticeChars;
+
+    /** #151: the notices of the last statementQuery. */
+    java.util.List<String> statementNotices() { return statementNotices; }
+
+    /** Run a connection-level query; its notices go to the Connection chain, also on failure. */
+    private WireConnection.Result connTracked(String sql) throws IOException, SQLException {
+        try {
+            return tracked(sql);
+        } finally {
+            for (String n : sender.notices()) {
+                connectionNotices.addLast(n);
+                connectionNoticeChars += n.length();
+                // Rule F: capped by count and by size, as the wire layer caps one query.
+                while (connectionNotices.size() > 1 && (connectionNotices.size() > MAX_WARNINGS
+                        || connectionNoticeChars > WireConnection.MAX_NOTICE_BYTES))
+                    connectionNoticeChars -= connectionNotices.removeFirst().length();
+            }
+        }
+    }
+
+    /** The NOTICE text as NPS sends it, "NOTICE:  text", as an SQLWarning chain (null when empty). */
+    static SQLWarning warnings(Iterable<String> notices) {
+        SQLWarning head = null;
+        for (String n : notices) {
+            String text = n.startsWith("NOTICE:") ? n.substring(7).trim() : n;
+            SQLWarning w = new SQLWarning(text, "01000");
+            if (head == null) head = w; else head.setNextWarning(w);
+        }
+        return head;
     }
 
     /**
@@ -329,14 +452,46 @@ final class SmartWireConnection implements Connection {
      * server would answer with no rows.
      */
     WireConnection.Result metaQuery(String sql) throws IOException, SQLException {
-        if (txFailed) throw aborted();
-        return tracked(sql);
+        synchronized (queryLock) {
+            if (txFailed) throw aborted();
+            try {
+                return tracked(sql);
+            } finally {
+                lastSteps();   // review M4: the caller has the Result; the wire keeps no copy
+            }
+        }
     }
 
     /** True while a transaction is open on the server. */
     boolean inTransaction() { return inTx; }
 
+    /** The row count of the last command tag of the last query, or -1. */
+    int lastUpdateCount() { return sender.updateCount(); }
+
+    /** #150: the results of the last query that the wire layer did not store (past its cap). */
+    int droppedSteps() { return sender.droppedSteps(); }
+
+    /** #150: a copy of the results of the last query, or null when the sender has none. */
+    java.util.List<WireConnection.Step> lastSteps() {
+        java.util.List<WireConnection.Step> s = sender.steps();
+        if (s == null) return null;
+        // Review M4: the caller owns the results now. The wire keeps no
+        // reference, so the rows go when the caller drops them.
+        java.util.List<WireConnection.Step> mine = new java.util.ArrayList<>(s);
+        s.clear();
+        return mine;
+    }
+
+    /** Rule F: one query of this connection at a time, with the state it
+     *  reads after the send (tags, results, notices). A cancel and close()
+     *  never take it. */
+    final Object queryLock = new Object();
+
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
+        synchronized (queryLock) { return tracked0(sql); }
+    }
+
+    private WireConnection.Result tracked0(String sql) throws IOException, SQLException {
         WireConnection.Result r;
         try {
             r = sender.send(sql);
@@ -344,6 +499,8 @@ final class SmartWireConnection implements Connection {
             if (inTx) txFailed = true;
             track();   // "BEGIN; bad" ends with the BEGIN applied
             if (inTx) txFailed = true;
+            // Rule F: a closed session has no transaction (the server rolls it back).
+            if (!sender.open()) { inTx = false; txFailed = false; }
             throw e;
         }
         if (track()) {
@@ -376,7 +533,12 @@ final class SmartWireConnection implements Connection {
     }
 
     /** First keyword ROLLBACK, after blanks and comments: allowed in a failed transaction (ends it). */
-    static boolean isRollback(String sql) {
+    static boolean isRollback(String sql) { return firstKeyword(sql, "ROLLBACK"); }
+
+    /** First keyword COMMIT (also COMMIT WORK), after blanks and comments. */
+    static boolean isCommit(String sql) { return firstKeyword(sql, "COMMIT"); }
+
+    private static boolean firstKeyword(String sql, String kw) {
         if (sql == null) return false;
         int i = 0, n = sql.length();
         while (i < n) {
@@ -386,13 +548,14 @@ final class SmartWireConnection implements Connection {
             else if (sql.startsWith("/*", i)) { int e = sql.indexOf("*/", i + 2); if (e < 0) return false; i = e + 2; }
             else break;
         }
-        return sql.regionMatches(true, i, "ROLLBACK", 0, 8)
-            && (i + 8 == n || !Character.isLetterOrDigit(sql.charAt(i + 8)));
+        int k = kw.length();
+        return sql.regionMatches(true, i, kw, 0, k)
+            && (i + k == n || !(Character.isLetterOrDigit(sql.charAt(i + k)) || sql.charAt(i + k) == '_'));
     }
 
     private void txQuery(String sql) throws SQLException {
         try {
-            tracked(sql);
+            connTracked(sql);
         } catch (IOException e) {
             throw new SQLException(sql + " failed: " + e.getMessage(), e);
         }
@@ -420,10 +583,10 @@ final class SmartWireConnection implements Connection {
             throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         try {
-            tracked("COMMIT");
+            connTracked("COMMIT");
         } catch (IOException e) {
             // State unknown: end it, so the next statement starts clean.
-            try { tracked("ROLLBACK"); } catch (IOException | SQLException re) {
+            try { connTracked("ROLLBACK"); } catch (IOException | SQLException re) {
                 LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
             }
             throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
@@ -475,8 +638,8 @@ final class SmartWireConnection implements Connection {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);
     }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() { }
+    @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
     @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setHoldability(int h) { }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }

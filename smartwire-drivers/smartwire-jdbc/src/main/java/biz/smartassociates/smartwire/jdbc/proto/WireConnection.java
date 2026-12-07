@@ -487,6 +487,14 @@ public final class WireConnection {
             || "true".equalsIgnoreCase(winSsoHelper);
     }
 
+    /** #141: the principal of the Java Kerberos credential (cache or keytab), for a
+     *  connection with no user. No network I/O. */
+    public static String kerberosPrincipal(String keytab, String principal) throws IOException {
+        KerberosAuth.Options o=new KerberosAuth.Options();
+        o.keytabPath=keytab; o.principal=principal;
+        return KerberosAuth.defaultPrincipal(o);
+    }
+
     /** Set once a Kerberos exchange (sendauth or GSS) completed with a
      *  verified, mutually authenticated context. */
     boolean krbCompleted=false;
@@ -640,6 +648,8 @@ public final class WireConnection {
 
     /** 9.7: at most this many NOTICE messages per statement; older ones drop. */
     static final int MAX_NOTICES=100;
+    /** Rule F (#151): at most this many bytes of NOTICE text per statement. */
+    public static final int MAX_NOTICE_BYTES=1<<20;
 
     public boolean isTls(){ return sock instanceof javax.net.ssl.SSLSocket; }
 
@@ -660,9 +670,38 @@ public final class WireConnection {
     public static final class Result {
         public final String[] colNames; public final int[] oids;
         public final java.util.List<String[]> rows = new java.util.ArrayList<>();
+        /** #150 review M2: rows of this set that maxRows read and dropped, and the cap then. */
+        public long droppedRows; public int cap;
         public Result(String[] n, int[] o){ colNames=n; oids=o; }
         public int cols(){ return colNames.length; }
     }
+
+    /**
+     * #150: one result of a query, in the order of the statements in the SQL
+     * text. A statement that returns rows ('T' ... 'C') gives a row set; any
+     * other statement gives the row count of its command tag (0 when the tag
+     * has no count, for example CREATE TABLE or SET).
+     */
+    public static final class Step {
+        /** The rows, or null for a statement with no row set. */
+        public final Result rows;
+        /** -1 for a row set; else the row count of the tag (0 when it has none). */
+        public final int updateCount;
+        /** The command tag, for example "INSERT 0 1" or "SELECT". */
+        public final String tag;
+        public Step(Result rows, int updateCount, String tag){ this.rows=rows; this.updateCount=updateCount; this.tag=tag; }
+    }
+
+    /** #150: the results of the last query() call, one per completed statement.
+     *  When a statement fails, the steps of the statements before it stay here. */
+    public final java.util.List<Step> lastSteps = new java.util.ArrayList<>();
+
+    /** #150 (security review): at most this many results are stored per query.
+     *  A longer script still runs to its end; the driver reads the rest of the
+     *  answer to 'Z', stores nothing more, and counts what it dropped. */
+    public static final int MAX_STEPS = 10_000;
+    /** #150: the number of results of the last query past MAX_STEPS (not stored). */
+    public int lastDroppedSteps;
 
     /** #161: Statement.setMaxRows for the running query; rows past it are read and dropped. 0 = no limit. */
     public int maxRows = 0;
@@ -957,16 +996,29 @@ public final class WireConnection {
      * their own layouts and interactive sub-protocols — see the handlers
      * below, with wire behaviour verified against IBM's published nzgo driver.
      */
-    public Result query(String sql) throws IOException {
+    public synchronized Result query(String sql) throws IOException {
+        // Rule F: synchronized, so two threads on one session never mix a
+        // send with the read of another query. A cancel uses its own socket
+        // and close() takes no lock, so neither waits for a running query.
         if(!isOpen()) throw new IOException("connection is closed");   // (#29) a load error ends the session
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
         msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;
         System.arraycopy(qb,0,msg,5,qb.length); msg[msg.length-1]=0;
-        out.write(msg); out.flush();
+        try { out.write(msg); out.flush(); }
+        catch (IOException e) { closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
         Result res=null;
+        Result cur=null;           // #150: the row set of the statement that runs now
+        // #150 (security review): maxRows counts the rows stored for the WHOLE
+        // query, over all its row sets, so a script of many SELECTs cannot
+        // store maxRows rows per statement. JDBC defines the limit per
+        // ResultSet; for one statement the two rules are the same, and for a
+        // script this rule keeps the #161 memory bound.
+        int stored=0;
         lastUpdateCount=-1;
+        lastSteps.clear();
+        lastDroppedSteps=0;
         lastCommandTags.clear();
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         lastNotices.clear();
@@ -974,6 +1026,11 @@ public final class WireConnection {
         // Unload target file: opened when the server announces it ('u'),
         // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
         java.io.OutputStream unloadFile=null;
+        // Rule F: true once the answer is read up to its 'Z' (or an 'E' was
+        // drained to 'Z'). An IOException before that leaves the read
+        // position unknown, so the socket is closed and every later call
+        // fails at once, never with the answer of another query.
+        boolean synced=false;
         try {
         while(true){
             int r=readByte();
@@ -981,24 +1038,32 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                synced=true;
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
                 return res;
             }
-            case 'I':                  // EmptyQueryResponse: no length field
-                return res;
+            case 'I': {                // EmptyQueryResponse
+                // #149: NPS 7.2 and 11.2 send 'I' with a length (1) and a NUL
+                // body, and then 'Z' (raw-wire capture, 2026-12-07). A return
+                // here left the length and the 'Z' unread, and every later
+                // query read the answer of the query before it.
+                readN(readI32());
+                break;
+            }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
                 int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n];
                 for(int i=0;i<n;i++){ nm[i]=gStr(); oids[i]=(int)gI32(); gI16(); gI32(); gByte(); }
-                res=new Result(nm,oids);
+                res=cur=new Result(nm,oids);
                 break;
             }
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
-                if(res==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
-                if(maxRows>0 && res.rows.size()>=maxRows) break;   // #161: read past, never store
-                int n=res.cols(); int bmBytes=(n+7)/8;
+                if(cur==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
+                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
+                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
+                int n=cur.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
                 // before any allocation; otherwise close and fail.
                 if(bmBytes>rbuf.length) throw malformed("'D' row null bitmap of "+bmBytes+" bytes in a "+rbuf.length+"-byte body");
@@ -1013,14 +1078,21 @@ public final class WireConnection {
                         throw malformed("'D' row value length "+inclLen+" with "+(rbuf.length-rpos)+" bytes left in the body");
                     int vlen=(int)(inclLen-4);
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
-                    row[i]= decodeText(res.oids[i], v);
+                    row[i]= decodeText(cur.oids[i], v);
                 }
-                res.rows.add(row);
+                cur.rows.add(row); stored++;
                 break;
             }
             case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
                 rbuf=readN(readI32());
-                parseCommandTag(new String(rbuf,StandardCharsets.UTF_8).trim());
+                String tag=new String(rbuf,StandardCharsets.UTF_8).trim();
+                int count=parseCommandTag(tag);
+                // #150: the tag ends one statement. Keep its result in order;
+                // the next 'T' starts the row set of the next statement.
+                if(lastSteps.size()<MAX_STEPS)
+                    lastSteps.add(cur!=null ? new Step(cur,-1,tag) : new Step(null,Math.max(count,0),tag));
+                else lastDroppedSteps++;   // read on to 'Z'; the Statement raises the loss
+                cur=null;
                 break;
             }
             case 'E': {                // server error, body is the message text
@@ -1032,11 +1104,11 @@ public final class WireConnection {
                 // the whole session desyncs (found live: a failed DROP TABLE
                 // made every subsequent query return the wrong response).
                 drainToReady();
+                synced=true;
                 throw new IOException("query error: "+emsg);
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
-                lastNotices.add(new String(readN(readI32()),StandardCharsets.UTF_8).trim());
-                if(lastNotices.size()>MAX_NOTICES) lastNotices.remove(0);
+                addNotice(readNotice(readI32()));
                 break;
             }
             case 'P': case 'L': {      // portal name / log — informational, skip body
@@ -1056,9 +1128,10 @@ public final class WireConnection {
             }
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
-                if(res==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
-                if(maxRows>0 && res.rows.size()>=maxRows) break;   // #161: read past, never store
-                res.rows.add(decodeDbosTuple(res.cols()));
+                if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
+                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
+                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
+                cur.rows.add(decodeDbosTuple(cur.cols())); stored++;
                 break;
             }
             // ---- external-table data channel (REMOTESOURCE 'jdbc') --------
@@ -1087,10 +1160,40 @@ public final class WireConnection {
                 throw new IOException("unexpected message type 0x"+Integer.toHexString(r)+" in query response");
             }
         }
+        } catch (IOException e) {
+            if(!synced) closeQuietly();
+            throw e;
         } finally {
             // Never leak the unload file handle on an error path.
             if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
         }
+    }
+
+    private void closeQuietly(){
+        try { if(sock!=null) sock.close(); } catch (IOException ignore) { }
+    }
+
+    /** Rule F (#151): read a NOTICE body of n bytes; keep at most
+     *  MAX_NOTICE_BYTES of it and skip the rest, so a huge notice costs no
+     *  memory. A cut text says so. */
+    private String readNotice(int n) throws IOException {
+        if(n<0 || n>MAX_MESSAGE_BYTES) throw malformed("notice length "+n+" out of range 0.."+MAX_MESSAGE_BYTES);
+        String marker=" [notice cut by the driver: "+n+" bytes]";
+        if(n<=MAX_NOTICE_BYTES) return new String(readN(n),StandardCharsets.UTF_8).trim();
+        int keep=MAX_NOTICE_BYTES-marker.length()-8;
+        String head=new String(readN(keep),StandardCharsets.UTF_8);
+        int rest=n-keep;
+        while(rest>0) rest-=readN(Math.min(rest, 1<<20)).length;
+        return head+marker;
+    }
+
+    /** Keep at most MAX_NOTICES notices and MAX_NOTICE_BYTES characters; the oldest drop. */
+    private int noticeChars;
+    private void addNotice(String n){
+        if(lastNotices.isEmpty()) noticeChars=0;   // query() cleared the list
+        lastNotices.add(n); noticeChars+=n.length();
+        while(lastNotices.size()>1 && (lastNotices.size()>MAX_NOTICES || noticeChars>MAX_NOTICE_BYTES))
+            noticeChars-=lastNotices.remove(0).length();
     }
 
     /** After an error, consume the rest of the response stream up to
@@ -1101,26 +1204,29 @@ public final class WireConnection {
         while(true){
             int r=readByte();
             readN(4);                          // marker
-            if(r=='I') continue;               // EmptyQueryResponse has no length
-            readN(readI32());                  // skip body
+            readN(readI32());                  // skip body ('I' too has a length: #149)
             if(r=='Z') return;
         }
     }
 
     /** Extract the affected-row count from a command tag. Tags look like
-     *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT". */
-    private void parseCommandTag(String tag){
+     *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT".
+     *  Returns the count of this tag, or -1 when it has none. */
+    private int parseCommandTag(String tag){
         lastCommandTags.add(tag);
         if(lastCommandTags.size()>MAX_NOTICES) lastCommandTags.remove(0);
         String head=tag.split("\\s+",2)[0].toUpperCase(java.util.Locale.ROOT);
         if(head.equals("BEGIN")||head.equals("COMMIT")||head.equals("ROLLBACK")){ lastTxTag=head; tagsAfterTxTag=0; }
         else { tagsAfterTxTag++; if(tag.equals("*ABORT STATE*")) sawAbortState=true; }
         String[] parts=tag.split("\\s+");
+        int count=-1;
         try {
-            if(parts.length>=3 && parts[0].equals("INSERT")) lastUpdateCount=Integer.parseInt(parts[2]);
+            if(parts.length>=3 && parts[0].equals("INSERT")) count=Integer.parseInt(parts[2]);
             else if(parts.length>=2 && (parts[0].equals("UPDATE")||parts[0].equals("DELETE")))
-                lastUpdateCount=Integer.parseInt(parts[1]);
+                count=Integer.parseInt(parts[1]);
         } catch(NumberFormatException ignore){ /* tag without a count — leave -1 */ }
+        if(count>=0) lastUpdateCount=count;
+        return count;
     }
 
     // ---- External tables (increment 3) ------------------------------------

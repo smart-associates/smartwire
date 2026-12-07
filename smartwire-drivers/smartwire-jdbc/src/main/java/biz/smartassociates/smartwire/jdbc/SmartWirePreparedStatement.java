@@ -39,6 +39,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
+        requireText(sql);   // #149: a null text gave a NullPointerException here
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
     }
@@ -191,6 +192,17 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(rendered()); }
     @Override public int executeUpdate() throws SQLException { return super.executeUpdate(rendered()); }
     @Override public boolean execute() throws SQLException { return super.execute(rendered()); }
+
+    /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
+    @Override public void addBatch() throws SQLException {
+        checkOpen();
+        addRenderedBatch(rendered());
+    }
+
+    /** JDBC: a PreparedStatement takes no SQL text in addBatch. */
+    @Override public void addBatch(String sql) throws SQLException {
+        throw new SQLException("addBatch(String) cannot be called on a PreparedStatement; use addBatch()", "HY000");
+    }
 
     private String rendered() throws SQLException {
         try { return render(); }

@@ -27,7 +27,8 @@ import java.util.Map;
 final class SmartWireResultSet extends UnsupportedResultSet {
 
     private final SmartWireStatement statement;
-    private final WireConnection.Result result;
+    /** Review M4: replaced by an empty Result on close(), so the rows can be collected. */
+    private WireConnection.Result result;
     private final SmartWireResultSetMetaData meta;
     private int rowIndex = -1;   // -1 = before first row (JDBC cursor convention)
     private boolean lastWasNull; // set by every getter, read by wasNull()
@@ -52,7 +53,11 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         return true;
     }
 
-    @Override public void close() { closed = true; }
+    @Override public void close() {
+        closed = true;
+        // Review M4: drop the rows; the column names and types stay for the metadata.
+        if (!result.rows.isEmpty()) result = new WireConnection.Result(result.colNames, result.oids);
+    }
     @Override public boolean isClosed() { return closed; }
     @Override public boolean wasNull() { return lastWasNull; }
 

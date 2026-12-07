@@ -89,6 +89,18 @@ public class TransactionsE2E {
             c.commit();
             check(h, "after the failure, the next transaction commits", rows(o).equals(List.of(1, 3, 9)), rows(o).toString());
 
+            // SQL text COMMIT of a failed transaction acts as commit(): ROLLBACK, 40000, closed.
+            for (String text : new String[]{"COMMIT", "COMMIT WORK"}) {
+                exec(c, "INSERT INTO SW140_E2E VALUES (17)", false);
+                try { exec(c, "SELECT * FROM SW140_NO_SUCH_TABLE", false); fail(h, "bad SQL did not throw"); }
+                catch (SQLException e) { /* expected */ }
+                sqlState(h, "SQL '" + text + "' of the failed transaction", "40000", () -> exec(c, text, false));
+                check(h, "SQL '" + text + "': nothing committed", rows(o).equals(List.of(1, 3, 9)), rows(o).toString());
+                exec(c, "SELECT COUNT(*) FROM SW140_E2E", false);
+                c.rollback();
+                check(h, "SQL '" + text + "': the transaction is closed, the next statement runs", true, "");
+            }
+
             // GROOM is refused inside a transaction: the transaction fails, rollback recovers.
             try { exec(c, "GROOM TABLE SW140_E2E", false); fail(h, "GROOM in a transaction did not throw"); }
             catch (SQLException e) { check(h, "GROOM in a transaction throws the server error",
