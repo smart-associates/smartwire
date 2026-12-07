@@ -1588,6 +1588,33 @@ def _warn_unverified_tls_once() -> None:
           "<data-dir>/security/server-cert.pem.", file=_sys.stderr)
 
 
+# #179: OpenSSL reasons for a protocol-version failure. An NPS 7.x rack with
+# only "ssl = true" offers SSLv3/TLS 1.0 and fails with one of these.
+_TLS_VERSION_REASONS = {"UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
+                        "NO_PROTOCOLS_AVAILABLE"}
+# Not a version refusal: the bytes after 'S' were not TLS at all (a
+# plaintext error frame, a proxy, a wrong port).
+_TLS_NOT_TLS_REASONS = {"WRONG_VERSION_NUMBER", "WRONG_SSL_VERSION", "RECORD_LAYER_FAILURE",
+                        "PACKET_LENGTH_TOO_LONG", "HTTP_REQUEST", "UNKNOWN_PROTOCOL"}
+
+
+def _ssl_reason(e):
+    """The OpenSSL reason of an SSLError as UPPER_SNAKE text.
+
+    Python leaves e.reason empty for a reason code it does not know (OpenSSL
+    3.2+ "record layer failure" gives "[SSL] record layer failure (_ssl.c:N)").
+    Then the reason comes from the message text.
+    """
+    reason = getattr(e, "reason", None)
+    if reason:
+        return reason.upper()
+    text = str(e)
+    if "]" in text:
+        text = text.split("]", 1)[1]
+    text = text.split("(", 1)[0].strip()
+    return text.upper().replace(" ", "_")
+
+
 def _forward_secret(protocol: str, cipher: str) -> bool:
     """#134: True when the TLS session has forward secrecy. TLS 1.3 always
     has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
@@ -1615,10 +1642,12 @@ def _build_ssl_context(ssl_verify, ssl_root_cert):
             "certificate.")
 
     ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
-    # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present (modern
-    # OpenSSL defaults reject them outright). This governs PARAMETER STRENGTH,
-    # not whether the certificate is checked — ssl_verify decides that.
-    ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+    # #179 (owner decision 2026-12-07): TLS 1.2 is the floor, and the OpenSSL
+    # security level is 1, never 0. AES256-SHA256 is named explicitly: NPS
+    # 7.2 negotiates this static-RSA suite, and a system policy may leave it
+    # out of DEFAULT. (The forward-secrecy check of #134 warns about it.)
+    ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("DEFAULT:AES256-SHA256@SECLEVEL=1")
 
     if mode == "none":
         ctx.check_hostname = False
@@ -1779,8 +1808,27 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         loop = asyncio.get_event_loop()
         transport = writer.transport
         protocol = transport.get_protocol()
-        new_transport = await loop.start_tls(transport, protocol, ctx,
-                                             server_hostname=host)
+        try:
+            new_transport = await loop.start_tls(transport, protocol, ctx,
+                                                 server_hostname=host)
+        except _ssl.SSLError as e:
+            # Never go on in cleartext: the connection is closed.
+            c._abandon()
+            reason = _ssl_reason(e)
+            if reason in _TLS_VERSION_REASONS:
+                raise SmartWireError(
+                    f"TLS handshake failed: the server offers no TLS 1.2 or newer ({e});"
+                    " set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart") from e
+            if reason in _TLS_NOT_TLS_REASONS:
+                raise SmartWireError(
+                    f"TLS handshake failed: the server answered with non-TLS bytes after"
+                    f" accepting TLS ({e}); check the host and port") from e
+            raise SmartWireError(f"TLS handshake failed: {e}") from e
+        except BaseException:
+            # #179 review: a reset, an EOF or a cancel in the handshake must
+            # close the transport too.
+            c._abandon()
+            raise
         # Python 3.9 has no StreamWriter.start_tls(); repointing the
         # transports is the documented recipe for stream-level STARTTLS.
         writer._transport = new_transport          # noqa: SLF001

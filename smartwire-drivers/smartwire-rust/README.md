@@ -117,6 +117,20 @@ without chain verification - the goal is wire encryption, matching every
 reference Netezza client. Without the feature the driver refuses a TLS
 request honestly instead of silently downgrading.
 
+### TLS 1.2 floor (#179)
+
+The driver offers TLS 1.2 and TLS 1.3 only, with OpenSSL security level 1
+(never 0). NPS 7.2 and NPS 11.2 both negotiate TLS 1.2 (measured). A stock
+NPS 7.x certificate (RSA 1024, MD5) still connects with `ssl_verify` none.
+
+An NPS 7.x rack that sets only `ssl = true` in `postgresql.conf` offers only
+SSLv3 and TLS 1.0, so a TLS connection to it fails with this error:
+"... Fix: set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and
+restart". To fix the rack:
+
+1. Set `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf`.
+2. Restart the NPS system.
+
 ## Query timeout and cancel (#188)
 
 ```rust

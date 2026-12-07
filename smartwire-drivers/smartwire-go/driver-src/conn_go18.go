@@ -137,11 +137,26 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 				// runs. Nothing is sent when no statement runs (a
 				// transaction context that ends between statements), so a
 				// cancel never reaches a later statement on purpose.
+				if !cn.stmtRunning.Load() {
+					finished <- struct{}{}
+					return
+				}
+				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
+				cn.sendCancel()
+				// F2 addendum 4: a cancel can be lost (sent before the
+				// backend starts the query, or ignored). If 'Z' has not
+				// come at half the drain deadline, send it once more.
+				// The connection closes only at the full deadline.
+				retry := time.NewTimer(cancelDrainTimeout / 2)
+				defer retry.Stop()
+				select {
+				case finished <- struct{}{}:
+					return
+				case <-retry.C:
+				}
 				if cn.stmtRunning.Load() {
-					_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
-					if err := cn.cancel(); err != nil {
-						elog.Fatalf(chopPath(funName()), "the cancel request failed: %v", err)
-					}
+					elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
+					cn.sendCancel()
 				}
 				finished <- struct{}{}
 			case <-finished:
@@ -198,7 +213,7 @@ func (cn *conn) cancel() error {
 		elog.Fatalf(chopPath(funName()), "this TLS session sends its cancel request in plaintext (NPS has no TLS cancel); "+
 			"an observer on the network can learn the cancel key and cancel statements of this session, but cannot read data")
 	}
-	nw, addr := network(cn.opts)
+	nw, addr := cn.cancelAddr()
 	// F2 addendum 3: ONE deadline covers the dial, the write and the EOF
 	// read, so the cancel cannot use up the drain deadline.
 	deadline := time.Now().Add(cancelDialTimeout)

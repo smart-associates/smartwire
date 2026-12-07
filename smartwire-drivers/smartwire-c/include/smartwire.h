@@ -197,6 +197,45 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  */
 char *smartwire_tls_peer_cert_pem(smartwire_conn *c);
 
+/*
+ * (#188) Statement timeout, in milliseconds; 0 (the default) = none. When a
+ * statement runs longer, the library does NOT close the socket (NPS 7.2
+ * aborts and restarts the whole system when a client closes its socket while
+ * a query runs). It:
+ *   1. sends the NPS CancelRequest on a new socket and waits (at most 5 s)
+ *      until the server closes that socket;
+ *   2. reads the rest of the answer to ReadyForQuery within ONE deadline of
+ *      10 s, and drops it; at 5 s without the end it sends the cancel once
+ *      more (a cancel can be lost);
+ *   3. closes the connection only if 1 or 2 fails.
+ * The call then fails with "query timed out after N ms and was cancelled:
+ * <server error>" and the connection stays usable. A statement that ends
+ * before the cancel takes effect returns its result. If the cancelled call
+ * itself opened a transaction ("BEGIN; ..."), the library rolls it back; a
+ * transaction the caller opened earlier stays failed until the caller's
+ * ROLLBACK. The cancel key goes in plaintext also on a TLS session (NPS has
+ * no TLS cancel).
+ */
+void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+
+/*
+ * (#188) Cancel the statement that runs on c. Thread-safe: call it from
+ * ANOTHER thread while the query thread waits. It does not touch the
+ * connection's socket and never waits for the query thread: it takes only a
+ * small internal cancel lock, sends the CancelRequest on a new socket to the
+ * address of the connection, and waits (at most 5 s) until the server closed
+ * that socket. The query call then fails with "statement cancelled by
+ * smartwire_cancel(): <server error>" after the drain of step 2 above, and
+ * the connection stays usable. If the server loses the cancel, the query
+ * thread sends it once more at half the drain deadline. Returns 0 when the
+ * request was sent, 1 when no statement runs (nothing is sent), -1 on an
+ * error (errbuf, may be NULL).
+ * smartwire_close() waits for a smartwire_cancel() in flight. Do not call
+ * smartwire_close() while another thread is inside a call on c: cancel, let
+ * that call return, then close.
+ */
+int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
 

@@ -42,6 +42,14 @@ db, err := sql.Open("smartwire", dsn)              // was: sql.Open("nzgo", dsn)
 Beyond those two lines the API is unchanged from stock nzgo, so existing code needs no
 modification.
 
+## TLS 1.2 floor
+
+The driver refuses TLS 1.0 and TLS 1.1. The driver's `tls.Config` sets
+`MinVersion` to TLS 1.2, and no option takes a user `tls.Config`. An NPS 7.x
+rack that sets only `ssl = true` offers only SSLv3/TLS 1.0, so a TLS
+connection to it fails. The error names the fix: set
+`enable_tls_v12 = true` in `postgresql.conf` (NPS 7.x) and restart.
+
 ## TLS forward secrecy
 
 After the TLS handshake, the driver reads the negotiated protocol and cipher.
