@@ -1,3 +1,6 @@
+// #180: the TLS checks run again in a child process with no system cipher list.
+if (args.Length > 0 && args[0] == "--tls-child") return Tls180.Child();
+
 Literal46.Run();
 Lexer80.Run();
 Tls39.Run();
@@ -9,6 +12,8 @@ Malformed52.Run();
 Contain51.Run();
 Swap122.Run();
 Wire155.Run();
+Tls180.Run();
+Tls180.NoTls();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

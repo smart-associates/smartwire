@@ -16,6 +16,69 @@ six defects we hit using it in production. Verified live against classic
 | Install on Python 3.9 | The `scramp==1.4.12` pin requires Python 3.10+, so pip silently backtracks to a years-old nzpy release | Relaxed to `scramp>=1.4.5` |
 | Containers under an arbitrary UID | `getpass.getuser()` raises at import where the process user has no passwd entry, which is the OpenShift default | Guarded, plus an abstime handling fix |
 | No Kerberos support | Password/MD5/SHA-256 only — `AUTH_REQ_KRB5` was a silent no-op that hung the connection | `smartwire.connect(..., kerberos=True)` authenticates from the caller's ticket cache (`kinit`), no password needed |
+| Transactions with `autocommit=False` | Only the first transaction was real: after the first `commit()` every statement committed at once and `rollback()` undid nothing. After an error in a transaction, later statements and `commit()` read as success | Each transaction starts with `BEGIN`. After an error, later statements raise `TransactionAbortedError` until `rollback()`, and `commit()` rolls back and raises `TransactionRolledBackError` |
+
+## Transactions
+
+`autocommit=True` is the default: each statement commits. With
+`conn.autocommit = False` the driver sends `BEGIN` before the first
+statement of each transaction, and `commit()` or `rollback()` ends it.
+The driver follows the server's `BEGIN`, `COMMIT` and `ROLLBACK` tags, also
+when your SQL text sends them.
+
+- With no open transaction, `commit()` and `rollback()` send nothing.
+- After a statement fails inside a transaction, NPS ignores every later
+  statement. The driver raises `TransactionAbortedError` (an
+  `InternalError`, `sqlstate` 25P02) for each one. Call `rollback()` or
+  send `ROLLBACK` as SQL to continue.
+- `commit()` of a failed transaction sends `ROLLBACK` and raises
+  `TransactionRolledBackError` (an `OperationalError`, `sqlstate` 40000).
+  Nothing is committed. `COMMIT` or `COMMIT WORK` as SQL text in a failed
+  transaction does the same.
+- `conn.autocommit = True` with an open transaction commits it. If the
+  transaction failed, the driver rolls it back, raises
+  `TransactionRolledBackError`, and `autocommit` stays False (as JDBC
+  `setAutoCommit(true)`).
+- A session that announces the PYTHON client type reads the NPS version
+  once, before the first `BEGIN`. This read never runs inside your
+  transaction.
+- `close()` with an open transaction never commits: the server rolls it
+  back.
+- A `COMMIT` in the middle of SQL text ends the transaction. The
+  statements after it commit at once, and the driver warns.
+- NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
+  runs every transaction as SERIALIZABLE.
+
+## Multi-statement SQL and `nextset()`
+
+SQL text with more than one statement gives one result set for each
+statement, in order (DB-API `nextset()`). Before, all statements shared one
+set: the description of the last statement over the rows of all of them.
+
+```python
+cur.execute("SELECT 1 AS x; INSERT INTO t VALUES (2); SELECT 'a' AS p")
+cur.fetchall()      # ([1],)        set 1, description (X)
+cur.nextset()       # True
+cur.rowcount        # 1             set 2, the INSERT, description None
+cur.nextset()       # True
+cur.fetchall()      # (['a'],)      set 3, description (P)
+cur.nextset()       # None          no more sets
+```
+
+- `execute()` makes the FIRST set current. Every statement is a set, also
+  `BEGIN`, `SET` or `INSERT`: its description is None and `fetchall()`
+  raises `ProgrammingError`. Call `nextset()` to reach the next statement.
+  Code that read the rows of a later `SELECT` directly after `execute()`
+  must call `nextset()` now.
+- `rowcount` is the update count of the current statement. Before, it was
+  the sum over all statements.
+- An error in statement k: NPS stops the statement list there, and
+  `execute()` raises. Statements 1 to k-1 stay done; with autocommit they
+  are committed. Their sets stay readable with `fetch*()` and `nextset()`.
+  The failed statement gives no set.
+- `cursor.notices` holds the notices of ALL statements of the `execute()`.
+  `nextset()` does not change it.
+- Empty or blank SQL raises `ProgrammingError` and sends nothing (#187).
 
 ## Kerberos authentication
 

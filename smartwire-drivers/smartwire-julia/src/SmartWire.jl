@@ -320,6 +320,16 @@ Open a connection. Keywords: `host`, `database`, `user` (required);
 `security_level` (0 prefer unsecured [default], 1 only unsecured, 2 prefer
 TLS, 3 only TLS).
 
+`require_forward_secrecy` (#134, default `false`): NPS 7.2 negotiates TLS 1.2
+with RSA key exchange (`AES256-SHA256`), so a recorded session can be
+decrypted later with the server's RSA key. With `false` the driver connects
+and logs one `@warn` per such connection. With `true` the driver closes the
+socket before any authentication byte and throws a `SmartWireError` that
+names the protocol and cipher. The option also needs a TLS session: with it,
+`security_level` 0 asks for TLS as level 2 does, level 1 throws before any
+network I/O, and a server that declines TLS is refused before any
+authentication byte.
+
 `kerberos=true`: authenticate from the caller's Kerberos ticket cache
 (kinit) instead of a password — `password` is ignored in this mode. An
 explicit opt-in: a caller who did not pass `kerberos=true` gets a clear
@@ -330,11 +340,21 @@ Kerberos-mapped on this appliance). Kerberos is a RUNTIME capability only
 (dlopen against the system libgssapi_krb5.so.2) — it is never required to
 install or use this driver for password auth.
 """
+const FS_NEEDS_TLS = "require_forward_secrecy needs a TLS session, but the server declined TLS " *
+    "(or the security level allows cleartext); the connection was closed before authentication."
+
 function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
-                 local_data_dir::Union{String,Nothing}=nothing)
+                 local_data_dir::Union{String,Nothing}=nothing,
+                 require_forward_secrecy::Bool=false)
+    if require_forward_secrecy
+        # #134: the option needs TLS. Level 1 (only unsecured) never asks for
+        # it: refuse before any I/O. Level 0 asks for TLS like level 2.
+        security_level == 1 && throw(SmartWireError(FS_NEEDS_TLS))
+        security_level == 0 && (security_level = 2)
+    end
     sock = Sockets.connect(host, port)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
 
@@ -364,6 +384,10 @@ function connect(; host::String, database::String, user::String,
     # upgrade the socket in place); 'N' = proceed in the clear.
     send_msg(c, vcat(pack_i16(HSV2_SSL_NEGOTIATE), pack_i32(security_level)))
     sec = read_byte(c)
+    if sec == UInt8('N') && require_forward_secrecy
+        Base.close(sock)    # (#134) cleartext has no forward secrecy
+        throw(SmartWireError(FS_NEEDS_TLS))
+    end
     # The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to 'N'
     # and strip the TLS the caller demanded. Level 3 = "only secured
     # session" -- fail closed rather than proceed in the clear.
@@ -382,6 +406,7 @@ function connect(; host::String, database::String, user::String,
     if sec == UInt8('S')
         send_msg(c, vcat(pack_i16(HSV2_SSL_CONNECT), pack_i32(0)))
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
+        check_forward_secrecy!(c, require_forward_secrecy)
     elseif sec == UInt8('E')
         throw(SmartWireError("secure_session: authentication failed: $(read_error_body(c)) (frame 'E', security_level $security_level)"))
     elseif sec != UInt8('N')
@@ -484,8 +509,8 @@ end
 
 # Upgrade the socket to TLS in place via the SYSTEM libssl (direct ccall —
 # no packages). Appliances ship self-signed certificates; like every
-# reference Netezza client we encrypt without verifying the chain, and
-# security level 0 accepts the weak certs old NPS 7 racks present.
+# reference Netezza client we encrypt without verifying the chain by
+# default. configure_tls_ctx! sets the TLS 1.2 floor and security level 1.
 # The fd is taken from libuv and switched back to blocking mode — from then
 # on ALL I/O goes through SSL_read/SSL_write, never the TCPSocket.
 # Treat any certificate in the trust store as a trust ANCHOR, not only a
@@ -507,6 +532,47 @@ function warn_unverified_tls_once()
     return nothing
 end
 
+# #179: protocol floor and OpenSSL security level of every TLS context.
+# Both appliances refuse TLS 1.0 and 1.1, so the floor is TLS 1.2.
+# Security level 1 (not 0): measured in #179, both appliances connect at
+# level 1 and 2, and a stock NPS 7.x certificate (RSA 1024, MD5 signature)
+# connects at level 1 with ssl_verify="none", because the RSA key reaches the
+# level-1 minimum of 1024 bits and an unverified chain has no signature
+# check. Level 1 still refuses export suites, keys below 1024 bits and MD5
+# MACs. This governs PARAMETER STRENGTH, not whether the certificate is
+# checked: ssl_verify decides that (GH #3).
+const TLS1_2_VERSION = Clong(0x0303)
+const SSL_CTRL_SET_MIN_PROTO_VERSION = Cint(123)
+const TLS_SECURITY_LEVEL = Cint(1)
+
+const TLS_FLOOR_FIX = "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+const TLS_VERSION_FAILURE =
+    r"protocol version|unsupported protocol|wrong version number|version too low|no protocols available"i
+
+# Drain the OpenSSL error queue of this thread into one string.
+function openssl_error_text()
+    parts = String[]
+    buf = Vector{UInt8}(undef, 256)
+    while true
+        code = @ccall "libcrypto".ERR_get_error()::Culong
+        code == 0 && break
+        @ccall "libcrypto".ERR_error_string_n(code::Culong, buf::Ptr{UInt8}, length(buf)::Csize_t)::Cvoid
+        push!(parts, unsafe_string(pointer(buf)))
+    end
+    return join(parts, "; ")
+end
+
+function configure_tls_ctx!(ctx::Ptr{Cvoid})
+    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, TLS_SECURITY_LEVEL::Cint)::Cvoid
+    ok = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_SET_MIN_PROTO_VERSION::Cint,
+                                      TLS1_2_VERSION::Clong, C_NULL::Ptr{Cvoid})::Clong
+    if ok != 1
+        @ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
+        throw(SmartWireError("cannot set the TLS 1.2 minimum (SSL_CTX_ctrl $ok)"))
+    end
+    return ctx
+end
+
 function upgrade_tls!(c::Connection, ssl_verify::String="none",
                       ssl_root_cert::Union{String,Nothing}=nothing)
     fdr = Ref{Cint}(-1)
@@ -521,10 +587,7 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
     ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
     ctx != C_NULL || throw(SmartWireError("SSL_CTX_new failed"))
-    # security level 0 accepts the weak parameters old NPS 7 racks present.
-    # This governs PARAMETER STRENGTH, not whether the certificate is checked —
-    # ssl_verify decides that (GH #3).
-    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, 0::Cint)::Cvoid
+    configure_tls_ctx!(ctx)
 
     mode = lowercase(strip(ssl_verify))
     # Naming a certificate to trust and then not verifying against it is never
@@ -582,6 +645,12 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
     if rc != 1
         err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
+        reason = openssl_error_text()
+        if occursin(TLS_VERSION_FAILURE, reason)
+            throw(SmartWireError(
+                "TLS handshake failed: the server offers no TLS 1.2 or later ($reason). " *
+                "This driver needs TLS 1.2: on the appliance, $TLS_FLOOR_FIX."))
+        end
         if mode != "none"
             vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
             reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
@@ -594,10 +663,57 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
                 "certificate has no subjectAltName and is long expired, so neither ca " *
                 "nor full can pass against one until it is rotated."))
         end
-        throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
+        throw(SmartWireError("TLS handshake failed (SSL_get_error $err" *
+                             (isempty(reason) ? ")" : ": $reason)")))
     end
     c.tls = ssl
     c.tls_ctx = ctx
+end
+
+# #134: OpenSSL key-exchange NIDs (obj_mac.h). TLS 1.3 suites report
+# NID_kx_any; the key exchange is then always ephemeral.
+const NID_KX_RSA = Cint(1037)
+const NID_KX_ECDHE = Cint(1038)
+const NID_KX_DHE = Cint(1039)
+const NID_KX_ECDHE_PSK = Cint(1040)
+const NID_KX_DHE_PSK = Cint(1041)
+const NID_KX_ANY = Cint(1063)
+
+"""
+True when a TLS session with this protocol (`SSL_get_version`) and OpenSSL
+key-exchange NID (`SSL_CIPHER_get_kx_nid`) has forward secrecy (#134). TLS
+1.3 always has it. Below TLS 1.3 only an ephemeral (EC)DHE key exchange has
+it; RSA key exchange (NPS 7.2: `AES256-SHA256`) and plain PSK do not.
+"""
+forward_secret(protocol::AbstractString, kx_nid::Integer) =
+    protocol == "TLSv1.3" ||
+    kx_nid in (NID_KX_ECDHE, NID_KX_DHE, NID_KX_ECDHE_PSK, NID_KX_DHE_PSK, NID_KX_ANY)
+
+# #134: runs after SSL_connect and before the first HSV2 user frame, so a
+# refusal sends no user name, password or Kerberos token.
+function check_forward_secrecy!(c::Connection, required::Bool)
+    vp = @ccall "libssl".SSL_get_version(c.tls::Ptr{Cvoid})::Cstring
+    protocol = vp == C_NULL ? "" : unsafe_string(vp)
+    cipher = @ccall "libssl".SSL_get_current_cipher(c.tls::Ptr{Cvoid})::Ptr{Cvoid}
+    kx = Cint(0)
+    name = ""
+    if cipher != C_NULL
+        kx = @ccall "libssl".SSL_CIPHER_get_kx_nid(cipher::Ptr{Cvoid})::Cint
+        np = @ccall "libssl".SSL_CIPHER_get_name(cipher::Ptr{Cvoid})::Cstring
+        name = np == C_NULL ? "" : unsafe_string(np)
+    end
+    forward_secret(protocol, kx) && return nothing
+    if required
+        close(c)
+        throw(SmartWireError(
+            "TLS session has no forward secrecy (protocol $protocol, cipher $name); " *
+            "require_forward_secrecy refuses it, so the connection was closed before " *
+            "authentication."))
+    end
+    @warn "smartwire: TLS session without forward secrecy ($protocol $name): a recorded " *
+          "session can be decrypted later with the server's RSA key; set " *
+          "require_forward_secrecy to refuse such sessions"
+    return nothing
 end
 
 # ---- query channel --------------------------------------------------------------
