@@ -38,8 +38,9 @@ All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
 - TLS security_level 2/3 via `:ssl`. TWO OTP gotchas solved: (1)
   `Application.ensure_all_started(:ssl)` needed in plain-script runs
   (:ssl_not_started); (2) NPS 7 answers OTP 26's default ClientHello with
-  handshake_failure — must offer legacy `versions:` [tlsv1.2/1.1/1.0] and
+  handshake_failure — must offer `versions:` [tlsv1.3/1.2/1.1/1.0] and
   `:ssl.cipher_suites(:all, ...)` explicitly. Both gens, both levels.
+  TLS 1.3 is offered since #134; both lab appliances still pick TLS 1.2.
 
 ## Test
 ```bash
