@@ -65,7 +65,7 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
     # byte (user name, password, Kerberos token) is sent. The option also
     # demands TLS: a cleartext session (the server declines TLS) is refused
     # before any login byte, and securityLevel 1 is refused before any
-    # network I/O. Strings 'true'/'false' (for example from a URL) are
+    # network I/O. At securityLevel 0 the option asks for TLS (as level 2). Strings 'true'/'false' (for example from a URL) are
     # accepted.
     # session (#102): {setting name: value}, the highest source of the
     # session settings in docs/session-settings.md.

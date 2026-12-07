@@ -9,6 +9,7 @@ from hashlib import md5
 from hashlib import sha256
 from os import environ, getpid, path
 from platform import system
+import socket
 from socket import gethostname
 from sys import argv
 from warnings import warn
@@ -109,6 +110,8 @@ ANNOUNCED_CLIENT_TYPE = _announced_client_type()
 def parse_bool_option(name, value):
     """A boolean connect option: a bool, or the strings true/false, 1/0,
     yes/no, on/off (a URL query gives strings). Anything else raises."""
+    if value is None:
+        return False  # not set
     if isinstance(value, bool):
         return value
     if isinstance(value, int) and value in (0, 1):
@@ -357,6 +360,20 @@ class Handshake():
                        self._protocol1, self._protocol2)
         return True
 
+    def close_hard(self):
+        """Close the TCP session now (#134 review). A makefile() object keeps
+        the descriptor open after socket.close(), so the session stayed open
+        until garbage collection. shutdown() ends it at once."""
+        try:
+            self._usock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        for obj in (self._sock, self._usock):
+            try:
+                obj.close()
+            except Exception:  # closing only; the caller raises the cause
+                pass
+
     def _check_forward_secrecy(self):
         """#134: run after the TLS handshake and before any login byte. A
         session without forward secrecy can be decrypted later by anyone
@@ -367,10 +384,7 @@ class Handshake():
         if forward_secret(protocol, cipher):
             return
         if self._require_forward_secrecy:
-            try:
-                self._usock.close()
-            except OSError:
-                pass
+            self.close_hard()
             raise core.InterfaceError(
                 "TLS session has no forward secrecy (protocol %s, cipher %s);"
                 " require_forward_secrecy refuses it, so the connection was "
@@ -472,6 +486,14 @@ class Handshake():
                                 "TLS setup failed (%s) and the connection is "
                                 "configured for verification/securityLevel 3; "
                                 "refusing to continue in cleartext" % ssl_err)
+                        if self._require_forward_secrecy:
+                            # #134: no cleartext fallback with the option.
+                            self.close_hard()
+                            raise core.InterfaceError(
+                                "TLS setup failed (%s); require_forward_"
+                                "secrecy refuses a cleartext fallback, so the "
+                                "connection was closed before authentication."
+                                % ssl_err)
                         if currSecLevel == 2:
                             self.log.debug("Problem establishing "
                                            "secured session")
@@ -512,10 +534,7 @@ class Handshake():
                     # #134 amendment: the option demands TLS. Cleartext is
                     # worse than a TLS session without forward secrecy.
                     if self._require_forward_secrecy and not secured:
-                        try:
-                            self._usock.close()
-                        except OSError:
-                            pass
+                        self.close_hard()
                         raise core.InterfaceError(CLEARTEXT_REFUSAL)
                     if information == HSV2_SSL_NEGOTIATE:
                         self.log.debug("Attempting unsecured session")

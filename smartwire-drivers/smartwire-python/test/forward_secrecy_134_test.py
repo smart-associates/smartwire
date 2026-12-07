@@ -80,6 +80,8 @@ class FakeNpsTls(threading.Thread):
         self.sock.listen(1)
         self.port = self.sock.getsockname()[1]
         self.after = b""
+        self.eof = False          # the client closed the TCP session
+        self.level = None         # the securityLevel the client asked for
         self.tls_info = None
         self.error = None
 
@@ -103,9 +105,16 @@ class FakeNpsTls(threading.Thread):
             while b"DUMMYUSER" not in self.after:
                 x = s.recv(4096)
                 if not x:
+                    self.eof = True
                     break
                 self.after += x
-        except (socket.timeout, ssl.SSLError, OSError):
+        except socket.timeout:
+            pass                          # still open: no EOF
+        except (ssl.SSLEOFError, ConnectionResetError):
+            self.eof = True
+        except ssl.SSLError as e:
+            self.eof = "EOF" in str(e).upper()
+        except OSError:
             pass
 
     def run(self):
@@ -115,14 +124,21 @@ class FakeNpsTls(threading.Thread):
             c.sendall(b"N")
             self.frame(c)                 # database
             c.sendall(b"N")
-            self.frame(c)                 # SSL_NEGOTIATE
-            if self.ctx is None:
+            body = self.frame(c)          # SSL_NEGOTIATE: opcode, level
+            self.level = struct.unpack(">hi", body[:6])[1]
+            # As NPS: TLS when the client asks for it (level 2 or 3).
+            if self.ctx is None or self.level < 2:
                 c.sendall(b"N")           # no TLS
                 self._record(c)
                 c.close()
                 return
             c.sendall(b"S")
-            self.frame(c)                 # SSL_CONNECT
+            try:
+                self.frame(c)             # SSL_CONNECT
+            except ConnectionError:
+                self.eof = True           # the client closed before TLS
+                c.close()
+                return
             t = self.ctx.wrap_socket(c, server_side=True)
             self.tls_info = (t.version(), t.cipher()[0])
             try:
@@ -211,6 +227,7 @@ def main():
                   and str(err) == REFUSAL, "refused: %r" % (err,))
             check(srv.after == b"",
                   "no byte after the TLS handshake: %r" % (srv.after,))
+            check(srv.eof is True, "the refused TCP session is closed")
         print("ok   require_forward_secrecy: refused, 0 bytes after TLS")
 
         srv, fs, err = attempt(rsa, require_forward_secrecy="false")
@@ -246,12 +263,54 @@ def main():
                   "level %d, server declines TLS: %r" % (level, err))
             check(srv.after == b"", "level %d: login bytes reached the "
                   "server: %r" % (level, srv.after))
+            check(srv.eof is True, "level %d: the refused TCP session is "
+                  "closed" % level)
             srv, fs, err = attempt(None, level=level)
             check(fs == [] and b"DUMMYUSER" in srv.after,
                   "level %d without the option: cleartext as before (%r)"
                   % (level, err))
         print("ok   server declines TLS: the option refuses, no login byte; "
               "without it, unchanged")
+        # Amendment 2: at "prefer unsecured" (0, the default) the option
+        # asks for TLS, so a server that offers TLS is used.
+        srv, fs, err = attempt(ecdhe, level=0, require_forward_secrecy=True)
+        check(srv.level == 2 and srv.tls_info is not None
+              and b"DUMMYUSER" in srv.after,
+              "level 0 + option: TLS requested and used (%r %r %r)"
+              % (srv.level, srv.tls_info, err))
+        srv, fs, err = attempt(ecdhe, level=0)
+        check(srv.level == 0 and srv.tls_info is None
+              and b"DUMMYUSER" in srv.after,
+              "level 0 without the option: unchanged (%r)" % (srv.level,))
+        print("ok   default level 0 + option: asks for TLS and connects over "
+              "TLS; without the option, unchanged")
+
+        # Level 2 when the TLS setup fails: the driver would fall back to
+        # cleartext. With the option it must refuse.
+        real = ssl.create_default_context
+
+        def broken(*args, **kwargs):
+            raise ssl.SSLError("test: TLS setup failed")
+        ssl.create_default_context = broken
+        try:
+            srv, fs, err = attempt(ecdhe, level=2,
+                                   require_forward_secrecy=True)
+        finally:
+            ssl.create_default_context = real
+        check(isinstance(err, core.InterfaceError)
+              and "require_forward_secrecy" in str(err),
+              "level 2 fallback with the option: %r" % (err,))
+        check(srv.after == b"" and srv.eof is True,
+              "level 2 fallback: login bytes %r, eof %r"
+              % (srv.after, srv.eof))
+        print("ok   level 2, TLS setup fails: the option refuses the "
+              "cleartext fallback; socket closed")
+
+        srv, fs, err = attempt(rsa, require_forward_secrecy=None)
+        check(len(fs) == 1 and b"DUMMYUSER" in srv.after,
+              "None means not set: %r %r" % (fs, err))
+        print("ok   require_forward_secrecy=None means not set")
+
         try:
             smartwire.connect(user="u", host="127.0.0.1", port=1,
                               database="db", password="pw", securityLevel=1,
