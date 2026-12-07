@@ -92,8 +92,31 @@ sub _warn_unverified_tls_once {
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
 
+# #134: true when a TLS session with this protocol and OpenSSL cipher name
+# has forward secrecy. TLS 1.3 always has it. Below TLS 1.3 only an ephemeral
+# (EC)DHE key exchange has it; RSA key exchange (for example AES256-SHA256,
+# which NPS 7.2 negotiates) and plain PSK do not.
+sub forward_secret {
+    my ($protocol, $cipher) = @_;
+    return 1 if ($protocol // '') eq 'TLSv1.3';
+    return (($cipher // '') =~ /^(?:ECDHE|DHE|EDH)-/) ? 1 : 0;
+}
+
+# require_forward_secrecy accepts 1/0, true/false, yes/no, on/off (any case)
+# and undef (= false). Any other value is refused, so a misspelt value never
+# drops the protection in silence.
+sub _bool_option {
+    my ($name, $v) = @_;
+    return 0 unless defined $v;
+    (my $t = lc $v) =~ s/^\s+|\s+$//g;
+    return 1 if $t =~ /^(?:1|true|yes|on)$/;
+    return 0 if $t =~ /^(?:0|false|no|off|)$/;
+    Carp::croak("$name must be 1/0, true/false, yes/no or on/off (got '$v')");
+}
+
 sub connect {
     my ($class, %o) = @_;
+    my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $self = bless {
         host     => $o{host},
         database => $o{database},
@@ -206,6 +229,24 @@ sub connect {
               . "<data-dir>/security/server-cert.pem). A stock appliance certificate has no "
               . "subjectAltName and is long expired, so neither ca nor full can pass against "
               . "one until it is rotated.");
+        }
+        # #134: read the negotiated protocol and cipher before the first
+        # HSV2 user frame, so a refusal sends no user name, password or
+        # Kerberos token. get_sslversion gives 'TLSv1_2'; show 'TLSv1.2'.
+        (my $proto = $self->{s}->get_sslversion // '') =~ tr/_/./;
+        my $cipher = $self->{s}->get_cipher // '';
+        unless (forward_secret($proto, $cipher)) {
+            if ($require_fs) {
+                $self->{s}->close(SSL_fast_shutdown => 1);
+                delete $self->{s};
+                Carp::croak("TLS session without forward secrecy ($proto $cipher) refused: "
+                  . "require_forward_secrecy is set, so the connection was closed before "
+                  . "authentication. The server chose RSA key exchange; NPS 7.2 offers no "
+                  . "forward-secret cipher suite.");
+            }
+            warn "smartwire: WARNING - TLS session without forward secrecy ($proto $cipher): "
+               . "a recorded session can be decrypted later with the server's RSA key; "
+               . "set require_forward_secrecy to refuse such sessions\n";
         }
     }
     elsif ($sec eq 'N') {
