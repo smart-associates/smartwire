@@ -436,6 +436,11 @@ class Connection:
         self._close_after_recovery = False
         self._tls = False
         self._cancel_tls_warned = False
+        # #188: the cancel dials the CONNECTED peer address, never a new DNS
+        # lookup of the host name (unbounded, and round-robin DNS can reach
+        # another server).
+        self._peer = writer.get_extra_info("peername")
+        self.cancels_sent = 0    # counts only cancel requests really sent
 
     @property
     def in_transaction(self) -> bool:
@@ -739,11 +744,14 @@ class Connection:
                          " key of this session, not its data")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _CANCEL_CONNECT_SECONDS
-        r, w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port),
+        peer = self._peer
+        addr, port = (peer[0], peer[1]) if peer else (self.host, self.port)
+        r, w = await asyncio.wait_for(asyncio.open_connection(addr, port),
                                       _CANCEL_CONNECT_SECONDS)
         try:
             w.write(struct.pack(">iiii", 16, _CANCEL_REQUEST_CODE, pid, key))
             await w.drain()
+            self.cancels_sent += 1
             # Read the cancel socket to its end, as libpq does: the server
             # closes it when it has applied the cancel. Without this wait a
             # late cancel can stop the NEXT statement of this session.
@@ -761,17 +769,35 @@ class Connection:
         _DRAIN_SECONDS. 3. Close only if that fails. The connection stays
         busy until this ends."""
         try:
-            if not work.done():
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _DRAIN_SECONDS
+
+            async def cancel_once() -> None:
+                if work.done():
+                    return
                 if self._backend_key is None:
                     _log.warning("smartwire_async: no BackendKeyData from the server, so no"
                                  " cancel request; reading the answer to its end instead")
-                else:
-                    try:
-                        await self._send_cancel()
-                    except Exception as e:   # the drain below still runs
-                        _log.warning("smartwire_async: the cancel request failed: %r", e)
+                    return
+                try:
+                    await self._send_cancel()
+                except Exception as e:   # the drain still runs
+                    _log.warning("smartwire_async: the cancel request failed: %r", e)
+
+            await cancel_once()
             try:
-                await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS)
+                # #188 (F2 addendum 4): a cancel can be lost (sent before the
+                # backend started the query, or ignored). If 'Z' has not come
+                # at half the deadline, send it once more. Close only at the
+                # full deadline: a close mid-query restarts NPS 7.2.
+                try:
+                    await asyncio.wait_for(asyncio.shield(work),
+                                           max(deadline - _DRAIN_SECONDS / 2 - loop.time(), 0))
+                except asyncio.TimeoutError:
+                    _log.warning("smartwire_async: no answer at half the drain time; sending the"
+                                 " cancel request again")
+                    await cancel_once()
+                    await asyncio.wait_for(asyncio.shield(work), max(deadline - loop.time(), 0.01))
             except asyncio.TimeoutError:
                 _log.warning("smartwire_async: the answer did not end within %.0f s after the"
                              " cancel request; closing the connection", _DRAIN_SECONDS)
