@@ -62,6 +62,7 @@ class FakeNps:
         self.events = []          # ("sql", text) / ("cancel", pid, key) / ("eof",)
         self.cancelled = asyncio.Event()
         self.ignore_cancel = False
+        self.ignore_first_cancel = False   # a lost cancel: obey only the second
         self.late_cancel = False     # apply the cancel late, as a busy server can
         self.pending_cancel = False
         self.hang_rollback = False
@@ -74,7 +75,8 @@ class FakeNps:
                 length, code, pid, key = struct.unpack(">iiii", first + rest)
                 check(length == 16 and code == 80877102, f"CancelRequest header: {length} {code}")
                 self.events.append(("cancel", pid, key))
-                if (pid, key) == (PID, KEY) and not self.ignore_cancel:
+                lost = self.ignore_first_cancel and sum(e[0] == "cancel" for e in self.events) == 1
+                if (pid, key) == (PID, KEY) and not self.ignore_cancel and not lost:
                     self.cancelled.set()
                 if self.late_cancel:
                     # The cancel is still in progress for 0.3 s; a statement
@@ -123,12 +125,12 @@ class FakeNps:
             writer.close()
 
 
-async def with_conn(fn, key=True):
+async def with_conn(fn, key=True, host="127.0.0.1"):
     nps = FakeNps()
     server = await asyncio.start_server(nps.serve, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    conn = Connection(reader, writer, "127.0.0.1", "SWTEST", "test-user")
+    conn = Connection(reader, writer, host, "SWTEST", "test-user")
     conn.port = port
     if key:
         conn._backend_key = (PID, KEY)
@@ -240,6 +242,35 @@ async def t_protocol_error_closes_at_once(conn, nps):
     check(not any(e[0] == "cancel" for e in nps.events), "no cancel request for a decode error")
 
 
+async def t_lost_cancel(conn, nps):
+    # The server ignores the first cancel (it was lost). At half the drain
+    # deadline the driver sends it again; the second is obeyed, so the
+    # connection stays open and never closes mid-query.
+    nps.ignore_first_cancel = True
+    old = smartwire_async._DRAIN_SECONDS
+    smartwire_async._DRAIN_SECONDS = 1.0
+    try:
+        await timed_out(conn, "HANG")
+        r = await conn.query("SELECT 42")
+        check(r.rows == [["42"]], f"the next query gets its own answer: {r.rows}")
+        check(sum(e[0] == "cancel" for e in nps.events) == 2, f"two cancel requests: {nps.events}")
+        check(not conn._closed, "the connection stays open")
+    finally:
+        smartwire_async._DRAIN_SECONDS = old
+
+
+async def t_cancel_dials_peer(conn, nps):
+    old = smartwire_async._DRAIN_SECONDS
+    smartwire_async._DRAIN_SECONDS = 1.0
+    try:
+        await timed_out(conn, "HANG")
+        r = await conn.query("SELECT 42")
+        check(r.rows == [["42"]], f"in step after the cancel: {r.rows}")
+        check(("cancel", PID, KEY) in nps.events, f"the cancel reached the peer address: {nps.events}")
+    finally:
+        smartwire_async._DRAIN_SECONDS = old
+
+
 async def t_late_cancel(conn, nps):
     # The timeout fires while QUICK ends by itself. The cancel request must
     # not cancel the NEXT statement: the driver reads the cancel socket to
@@ -297,7 +328,8 @@ async def t_recovery_rollback_deadline(conn, nps):
 
 
 async def main():
-    tests = [(t_late_cancel, True), (t_cancel_after_begin_completed, True),
+    tests = [(t_lost_cancel, True), (t_cancel_dials_peer, True),
+             (t_late_cancel, True), (t_cancel_after_begin_completed, True),
              (t_recovery_rollback_deadline, True),
              (t_cancel_request_then_drain, True), (t_busy_until_drained, True),
              (t_drain_timeout_closes, True), (t_no_key_drains, False),
@@ -309,7 +341,10 @@ async def main():
         if only and t.__name__ not in only:
             continue
         try:
-            await with_conn(t, key)
+            # t_cancel_dials_peer: a host name that does not resolve; the
+            # cancel must dial the connected peer address instead.
+            host = "cancel-peer.invalid" if t is t_cancel_dials_peer else "127.0.0.1"
+            await with_conn(t, key, host)
             print(f"ok {t.__name__}")
         except Exception as e:
             failed += 1
