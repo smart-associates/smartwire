@@ -1667,9 +1667,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       such a session: the driver closes the socket before the login sends
       any user name, password or Kerberos token. The option demands TLS: a
       cleartext session is worse than a TLS session without forward
-      secrecy. With security_level=1 (never TLS) connect() refuses before
-      any network I/O; when the server declines TLS ('N') it refuses before
-      any login byte.
+      secrecy. With security_level=0 (the default) the option asks for TLS
+      as level 2 does. With security_level=1 (never TLS) connect() refuses
+      before any network I/O; when the server declines TLS ('N') it refuses
+      before any login byte.
 
     kerberos=True: authenticate from the caller's Kerberos ticket cache
     (kinit) instead of a password — password is ignored in this mode. An
@@ -1684,6 +1685,11 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
+    if require_forward_secrecy and security_level == 0:
+        # #134 amendment 2: at "prefer unsecured" the server answers 'N', and
+        # the option would refuse a server that offers TLS. Ask for TLS, as
+        # level 2 ("prefer secured") does.
+        security_level = 2
     reader, writer = await asyncio.open_connection(host, port)
     sock = writer.get_extra_info("socket")
     if sock is not None:
