@@ -153,6 +153,7 @@ final class SmartWire
         int smartwire_transaction_status(const smartwire_conn *c);
         int smartwire_notice_count(const smartwire_conn *c);
         const char *smartwire_notice(const smartwire_conn *c, int i);
+        void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
         C;
 
     private function __construct($conn) { $this->conn = $conn; }
@@ -418,6 +419,34 @@ final class SmartWire
      * A closed connection is TX_IDLE (the server rolls back an open
      * transaction when the session ends).
      */
+    /**
+     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
+     * statement runs longer, libsmartwire sends the NPS cancel request on a
+     * new socket, reads the rest of the answer to the end (at most 10 s),
+     * and closes the connection only if that fails: NPS 7.2 restarts the
+     * whole system when a client closes its socket while a query runs. The
+     * call then throws "query timed out after N ms and was cancelled: ..."
+     * and the connection stays usable. A transaction that the cancelled call
+     * itself opened is rolled back; one you opened earlier stays failed
+     * (TX_FAILED) until your ROLLBACK.
+     *
+     * There is no cancel() method: PHP runs one call at a time, so no PHP
+     * code can run while a query call waits. The timeout is the way to stop
+     * a statement from PHP.
+     */
+    public function setQueryTimeout(int $milliseconds): void
+    {
+        if ($this->conn === null) {
+            throw new SmartWireException('connection closed');
+        }
+        // The C parameter is an int: FFI cuts a bigger PHP int to 32 bits,
+        // and 3000000000 becomes negative (measured).
+        if ($milliseconds < 0 || $milliseconds > 2147483647) {
+            throw new SmartWireException('the query timeout must be 0 (none) to 2147483647 milliseconds');
+        }
+        self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
+    }
+
     public function transactionStatus(): int
     {
         if ($this->conn === null) {

@@ -94,6 +94,15 @@ The driver must then close the socket while a query may still run, and it
 logs a WARNING. A protocol or decode error
 still closes the connection at once, because the stream position is unknown.
 
+## TLS version floor
+
+The driver offers TLS 1.2 and TLS 1.3 only, with OpenSSL security level 1.
+It still offers `AES256-SHA256`, the suite that NPS 7.2 negotiates. An NPS
+7.x rack that sets only `ssl = true` offers only SSLv3 or TLS 1.0, so the
+TLS connection fails with an error that names the fix: set
+`enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and restart NPS.
+The driver never goes on in cleartext after a failed TLS handshake.
+
 ## TLS forward secrecy
 
 After the TLS handshake the driver checks the session. TLS 1.3 and an
