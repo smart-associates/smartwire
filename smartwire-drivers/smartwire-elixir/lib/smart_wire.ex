@@ -480,10 +480,9 @@ defmodule SmartWire do
 
         raise Error,
           message:
-            "TLS session without forward secrecy (#{desc}) refused: " <>
-              "require_forward_secrecy is set, so the connection was closed before " <>
-              "authentication. The server chose RSA key exchange; NPS 7.2 offers no " <>
-              "forward-secret cipher suite."
+            "TLS session has no forward secrecy (protocol #{tls_protocol_name(protocol)}, " <>
+              "cipher #{suite_name(suite)}); require_forward_secrecy refuses it, so the " <>
+              "connection was closed before authentication."
       end
 
       Logger.warning(

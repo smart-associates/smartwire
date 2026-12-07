@@ -579,10 +579,9 @@ module SmartWire
           nil
         end
         @s = nil
-        raise Error, "TLS session without forward secrecy (#{protocol} #{cipher}) refused: " \
-                     'require_forward_secrecy is set, so the connection was closed before ' \
-                     'authentication. The server chose RSA key exchange; NPS 7.2 offers no ' \
-                     'forward-secret cipher suite.'
+        raise Error, "TLS session has no forward secrecy (protocol #{protocol}, cipher #{cipher}); " \
+                     'require_forward_secrecy refuses it, so the connection was closed before ' \
+                     'authentication.'
       end
       warn "smartwire: WARNING - TLS session without forward secrecy (#{protocol} #{cipher}): " \
            "a recorded session can be decrypted later with the server's RSA key; " \

@@ -79,7 +79,7 @@ my $FS = qr/TLS session without forward secrecy/;
 }
 {   # 2. RSA key exchange, require_forward_secrecy: refusal, no byte after TLS.
     my ($err, $log, $neg, $after) = run_session('AES256-SHA256', require_forward_secrecy => 1);
-    check($err =~ /forward secrecy/ && $err =~ /TLSv1\.2/ && $err =~ /AES256-SHA256/,
+    check($err =~ /forward secrecy \(protocol TLSv1\.2, cipher AES256-SHA256\)/,
           "rsa required: must refuse naming protocol and cipher, got: $err");
     check($after == 0, "rsa required: no byte may follow the TLS handshake, got $after");
     print "ok #134 rsa require_forward_secrecy: refused, 0 bytes sent after TLS\n";

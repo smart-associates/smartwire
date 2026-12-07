@@ -239,10 +239,9 @@ sub connect {
             if ($require_fs) {
                 $self->{s}->close(SSL_fast_shutdown => 1);
                 delete $self->{s};
-                Carp::croak("TLS session without forward secrecy ($proto $cipher) refused: "
-                  . "require_forward_secrecy is set, so the connection was closed before "
-                  . "authentication. The server chose RSA key exchange; NPS 7.2 offers no "
-                  . "forward-secret cipher suite.");
+                Carp::croak("TLS session has no forward secrecy (protocol $proto, cipher $cipher); "
+                  . "require_forward_secrecy refuses it, so the connection was closed before "
+                  . "authentication.");
             }
             warn "smartwire: WARNING - TLS session without forward secrecy ($proto $cipher): "
                . "a recorded session can be decrypted later with the server's RSA key; "

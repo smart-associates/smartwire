@@ -120,7 +120,7 @@ IO.puts("ok #134 rsa default: one warning, connection continues")
 {res, _logs, srv} = run.(rsa_suites, require_forward_secrecy: true)
 check.(match?({:error, msg} when is_binary(msg), res) and
          String.contains?(elem(res, 1), "forward secrecy") and
-         String.contains?(elem(res, 1), "TLSv1.2 AES256-SHA256"),
+         String.contains?(elem(res, 1), "protocol TLSv1.2, cipher AES256-SHA256"),
        "rsa required: must refuse naming protocol and cipher, got #{inspect(res)}")
 check.(match?({:ok, "AES256-SHA256", 0}, srv),
        "rsa required: no byte may follow the TLS handshake, got #{inspect(srv)}")

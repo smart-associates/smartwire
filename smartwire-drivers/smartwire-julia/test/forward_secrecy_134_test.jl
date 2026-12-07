@@ -66,7 +66,7 @@ println("ok #134 rsa default: one warning, connection continues")
 err, msgs, neg, after = run_session("AES256-SHA256"; require_forward_secrecy=true)
 emsg = err === nothing ? "" : sprint(showerror, err)
 check(err isa SmartWire.SmartWireError && occursin("forward secrecy", emsg) &&
-      occursin("TLSv1.2", emsg) && occursin("AES256-SHA256", emsg),
+      occursin("protocol TLSv1.2, cipher AES256-SHA256", emsg),
       "rsa required: must refuse naming protocol and cipher, got $emsg")
 check(neg == "AES256-SHA256" && after == 0,
       "rsa required: no byte may follow the TLS handshake, got $neg $after")

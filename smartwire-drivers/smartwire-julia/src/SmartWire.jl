@@ -534,7 +534,10 @@ function configure_tls_ctx!(ctx::Ptr{Cvoid})
     @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, TLS_SECURITY_LEVEL::Cint)::Cvoid
     ok = @ccall "libssl".SSL_CTX_ctrl(ctx::Ptr{Cvoid}, SSL_CTRL_SET_MIN_PROTO_VERSION::Cint,
                                       TLS1_2_VERSION::Clong, C_NULL::Ptr{Cvoid})::Clong
-    ok == 1 || throw(SmartWireError("cannot set the TLS 1.2 minimum (SSL_CTX_ctrl $ok)"))
+    if ok != 1
+        @ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
+        throw(SmartWireError("cannot set the TLS 1.2 minimum (SSL_CTX_ctrl $ok)"))
+    end
     return ctx
 end
 
@@ -664,10 +667,9 @@ function check_forward_secrecy!(c::Connection, required::Bool)
     if required
         close(c)
         throw(SmartWireError(
-            "TLS session without forward secrecy ($protocol $name) refused: " *
-            "require_forward_secrecy is set, so the connection was closed before " *
-            "authentication. The server chose RSA key exchange; NPS 7.2 offers no " *
-            "forward-secret cipher suite."))
+            "TLS session has no forward secrecy (protocol $protocol, cipher $name); " *
+            "require_forward_secrecy refuses it, so the connection was closed before " *
+            "authentication."))
     end
     @warn "smartwire: TLS session without forward secrecy ($protocol $name): a recorded " *
           "session can be decrypted later with the server's RSA key; set " *

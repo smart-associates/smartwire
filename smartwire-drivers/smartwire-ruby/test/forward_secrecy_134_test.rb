@@ -107,7 +107,7 @@ puts 'ok #134 rsa default: one warning, connection continues'
 # 2. RSA key exchange, require_forward_secrecy: refusal, no byte after TLS.
 err, log, res = run_session('AES256-SHA256', require_forward_secrecy: true)
 check(err.is_a?(SmartWire::Error) && err.message.include?('forward secrecy') &&
-      err.message.include?('TLSv1.2') && err.message.include?('AES256-SHA256'),
+      err.message.include?('protocol TLSv1.2, cipher AES256-SHA256'),
       "rsa required: must raise naming protocol and cipher, got #{err.inspect}")
 check(res[:after_tls] == '', "rsa required: no byte may follow the TLS handshake, got #{res[:after_tls].inspect}")
 puts 'ok #134 rsa require_forward_secrecy: refused, 0 bytes sent after TLS'
