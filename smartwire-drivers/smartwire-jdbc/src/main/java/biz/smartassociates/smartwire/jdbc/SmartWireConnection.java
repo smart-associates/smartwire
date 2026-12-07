@@ -12,12 +12,16 @@ import java.util.concurrent.Executor;
  * A live JDBC {@link Connection} to a Netezza (NPS) database, backed by the
  * pure-Java wire client {@link WireConnection}.
  *
- * <p>NPS runs every statement in its own implicit transaction and the simple
- * query channel this driver uses is effectively auto-commit; we therefore
- * report auto-commit = true and treat commit/rollback as no-ops rather than
- * pretending to offer manual transaction control we don't yet drive over the
- * wire. Transaction blocks (BEGIN/COMMIT as SQL) still work if issued
- * explicitly by the caller.
+ * <p>Transactions (#140). In auto-commit mode (the default) NPS runs every
+ * statement in its own transaction. With {@code setAutoCommit(false)} the
+ * driver sends BEGIN before the first statement and COMMIT or ROLLBACK on
+ * {@link #commit()} / {@link #rollback()}. Measured on NPS 7.2 and 11.2: after an
+ * error inside a transaction the server answers later statements with the
+ * tag {@code *ABORT STATE*} and does nothing, and COMMIT answers
+ * {@code COMMIT} but rolls back. So the driver marks the transaction failed
+ * at the first error: later statements throw SQLSTATE 25P02, and commit()
+ * rolls back and throws SQLSTATE 40000. NPS runs every transaction as
+ * SERIALIZABLE, whatever level is set (measured on NPS 7.2 and 11.2).
  *
  * <p>Only statement creation, metadata basics, and lifecycle are implemented;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
@@ -29,6 +33,14 @@ final class SmartWireConnection implements Connection {
     private final String database;
     private boolean closed;
     private boolean autoCommit = true;
+    /** #140: a transaction is open on the server (from the command tags). */
+    private boolean inTx;
+    /** #140: a statement failed inside the open transaction; the server ignores the rest. */
+    private boolean txFailed;
+    /** #140: the tag NPS gives a statement it ignored in an aborted transaction. */
+    static final String ABORT_STATE = "*ABORT STATE*";
+    /** #140: per _x view, whether its _xdb form is readable for this user (probed once). */
+    final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -45,9 +57,95 @@ final class SmartWireConnection implements Connection {
     /** Tests: runs outside the cancel lock, just before the cancel socket opens. */
     static volatile Runnable beforeCancelSendForTests;
     private boolean plainCancelWarned;
+    /** #188 (F2 addendum 3): cancel sends that have not finished their EOF
+     *  read. Guarded by cancelLock; the end of a run waits until it is 0. */
+    private int cancelsInFlight;
+    /** #188: the run that a cancel was sent for (0 = none), the run whose
+     *  drain deadline closed the session, and when that cancel started. */
+    private long cancelledRun, abortedRun, cancelStartNanos;
+    private java.util.concurrent.ScheduledFuture<?> drainTimer, resendTimer;
+    /** #188: the thread of the current run (close() from it does not wait). */
+    private Thread runThread;
+    /** #188: the SQL of the last send, to know what a cancel hit. */
+    private String lastSent;
+    /** #188 (F2): the cancel plus the drain to 'Z' end within this time from
+     *  the start of the cancel; after it the session is closed. Tests shorten it. */
+    static volatile long drainDeadlineMs = 10_000;
 
     SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
         this(p, new SessionSettings.Sources());
+    }
+
+    /** #140: how the connection sends SQL and reads the command tags; a test replaces it. */
+    interface Sender {
+        WireConnection.Result send(String sql) throws IOException;
+        /** The last BEGIN/COMMIT/ROLLBACK tag of the last query, or null. */
+        String txTag();
+        /** Tags after txTag() in the last query. */
+        int tagsAfterTx();
+        /** The server ignored a statement of the last query (*ABORT STATE*). */
+        boolean abortState();
+        /** The row count of the last command tag of the last query, or -1 (a test sender has none). */
+        default int updateCount() { return -1; }
+        /** #150: the results of the last query, one per statement, or null (a test sender has none). */
+        default java.util.List<WireConnection.Step> steps() { return null; }
+        /** Rule F: false once the wire layer closed the session. */
+        default boolean open() { return true; }
+        /** #150: the results of the last query past WireConnection.MAX_STEPS (not stored). */
+        default int droppedSteps() { return 0; }
+        /** #151: the NOTICE texts of the last query, in arrival order. */
+        default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
+    }
+    private final Sender sender;
+
+    /**
+     * #160: the wire layer threw an exception that is not an IOException
+     * (a defect, or a class that failed to load). The read position in the
+     * protocol is then unknown, and the next answer could belong to this
+     * statement, so the connection is closed. The caller gets the real
+     * cause in a SQLException, never an unchecked exception: DBeaver shows
+     * an unchecked exception only as "Internal jdbc driver error".
+     */
+    static final class InternalWireError extends IOException {
+        InternalWireError(String msg, Throwable cause) { super(msg, cause); }
+    }
+
+    /** The real Sender over a wire; a test (Guard160Test) drives it with a fake stream. */
+    static Sender wireSender(final WireConnection w) {
+        return new Sender() {
+            @Override public WireConnection.Result send(String sql) throws IOException {
+                try { return w.query(sql); }
+                // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
+                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
+            }
+            @Override public String txTag() { return w.lastTxTag; }
+            @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
+            @Override public boolean abortState() { return w.sawAbortState; }
+            @Override public int updateCount() { return w.lastUpdateCount; }
+            @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
+            @Override public java.util.List<String> notices() { return w.lastNotices; }
+            @Override public int droppedSteps() { return w.lastDroppedSteps; }
+            @Override public boolean open() { return w.isOpen(); }
+        };
+    }
+
+    static InternalWireError internalWireError(WireConnection w, Throwable e) {
+        LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error; the connection is closed", e);
+        try { w.close(); } catch (IOException | RuntimeException ce) {
+            LOG.warning("close after the internal error failed: " + ce);
+        }
+        String why = e instanceof OutOfMemoryError
+            ? "the result does not fit in the Java heap (use LIMIT or Statement.setMaxRows)"
+            : "netezza-jdbc internal error";
+        return new InternalWireError(why + "; the connection is closed because its protocol position is unknown: " + e, e);
+    }
+
+    /** Tests (#140): a connection with no socket, whose SQL goes to {@code sender}. */
+    SmartWireConnection(Sender sender) {
+        this.database = "TEST";
+        this.defaultQueryTimeout = 0;
+        this.wire = null;
+        this.sender = sender;
     }
 
     SmartWireConnection(SmartWireDriver.Params p, SessionSettings.Sources sources) throws SQLException {
@@ -57,6 +155,7 @@ final class SmartWireConnection implements Connection {
         SessionSettings.Resolved settings = SessionSettings.resolve(sources, p.session, p.host, p.port, p.database);
         this.defaultQueryTimeout = settings.queryTimeoutSeconds;
         this.wire = new WireConnection();
+        this.sender = wireSender(this.wire);
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
         // be populated ahead of the call, not after.
@@ -66,16 +165,67 @@ final class SmartWireConnection implements Connection {
         this.wire.localDataDir = p.localDataDir;
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
+        this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
+        String user = resolveUser(p);   // #141: before the socket opens
         try {
-            wire.connect(p.host, p.port, p.database, p.user, p.password, p.securityLevel);
+            wire.connect(p.host, p.port, p.database, user, p.password, p.securityLevel);
         } catch (Exception e) {
+            // A failed handshake must not leave its socket open (#134 review: assert EOF).
+            try { wire.close(); } catch (IOException | RuntimeException ce) { LOG.warning("close after the failed connect: " + ce); }
             throw new SQLException("Connection to " + p.host + ":" + p.port
                 + "/" + p.database + " failed: " + describe(e), e);
         }
         applySettings(settings);
+    }
+
+    /**
+     * #141 (owner decision 2026-12-07): the NPS user of the connection. A set
+     * user wins. With Kerberos and no user, the user is the part of the
+     * Kerberos principal before '@' (krb5Principal, else the ticket cache or
+     * keytab, else, with the Windows SSPI helper configured, the Windows
+     * logon name user.name). Without Kerberos, a missing user is SQLSTATE 28000 before any
+     * network I/O; before this check the handshake failed with a
+     * NullPointerException text.
+     */
+    static String resolveUser(SmartWireDriver.Params p) throws SQLException {
+        if (p.user != null && !p.user.trim().isEmpty()) return p.user;
+        boolean kerberos = p.kerberos
+            || (p.krb5Keytab != null && !p.krb5Keytab.isEmpty())
+            || (p.krb5Principal != null && !p.krb5Principal.isEmpty())
+            || "true".equalsIgnoreCase(p.winSsoHelper);
+        if (!kerberos)
+            throw new SQLException("user is required: set the user property (or kerberos=true to take the user"
+                + " from the Kerberos ticket)", "28000");
+        if (p.krb5Principal != null && !p.krb5Principal.isEmpty()) return userOf(p.krb5Principal);
+        try {
+            String u = userOf(WireConnection.kerberosPrincipal(p.krb5Keytab, null));
+            LOG.fine("no user set: the user is " + u + ", from the Kerberos principal");
+            return u;
+        } catch (IOException | RuntimeException e) {
+            // Review L5: the Windows SSPI helper gives no principal to Java. When the
+            // helper is configured (winSsoHelper=true or winSsoHelperPath), it logs on
+            // as the Windows logon user, whose name Java gives as user.name (the
+            // principal without the domain). Then that is the NPS user.
+            boolean helper = "true".equalsIgnoreCase(p.winSsoHelper)
+                || (p.winSsoHelperPath != null && !p.winSsoHelperPath.isEmpty() && !"false".equalsIgnoreCase(p.winSsoHelper));
+            String logon = System.getProperty("user.name");
+            if (helper && logon != null && !logon.trim().isEmpty()) {
+                LOG.fine("no user set and no Java Kerberos principal: the user is the Windows logon name " + logon
+                    + " (the SSPI helper logs on as that user)");
+                return logon.trim();
+            }
+            throw new SQLException("user is required: kerberos=true and no user is set, and there is no Kerberos"
+                + " principal to take it from (run kinit, or set the user property): " + e.getMessage(), "28000", e);
+        }
+    }
+
+    /** The part of a Kerberos principal before '@'. */
+    static String userOf(String principal) {
+        int at = principal.indexOf('@');
+        return at < 0 ? principal : principal.substring(0, at);
     }
 
     /** #102 section 6: run the active set rows in rule_order, one statement
@@ -130,42 +280,228 @@ final class SmartWireConnection implements Connection {
 
     /** Mark st as the running statement; returns the new run id (9.6.2). */
     long beginRun(SmartWireStatement st) {
-        synchronized (cancelLock) { running = st; runId = ++runSeq; return runId; }
+        synchronized (cancelLock) { running = st; runThread = Thread.currentThread(); runId = ++runSeq; return runId; }
     }
 
+    /** End run id. The drain timers of the run are cancelled under the
+     *  cancel lock; a timer task that already started checks the run id. */
     void endRun(long id) {
-        synchronized (cancelLock) { if (runId == id) { running = null; runId = 0; } }
+        synchronized (cancelLock) {
+            if (runId == id) { running = null; runThread = null; runId = 0; }
+            if (cancelledRun == id) {
+                cancelledRun = 0;
+                if (drainTimer != null) { drainTimer.cancel(false); drainTimer = null; }
+                if (resendTimer != null) { resendTimer.cancel(false); resendTimer = null; }
+            }
+            cancelLock.notifyAll();   // close() waits for the end of a run
+        }
+    }
+
+    /**
+     * #188 (F2 addendum 3): the end of a call waits until every cancel send
+     * has read its socket to EOF (at most the cancel deadline), so a late
+     * cancel cannot reach the next statement of this session.
+     */
+    void awaitCancels() {
+        long until = System.nanoTime() + WireConnection.cancelDeadlineMs * 1_000_000L;
+        synchronized (cancelLock) {
+            while (cancelsInFlight > 0) {
+                long left = (until - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    LOG.warning("a cancel request of this session did not finish within "
+                        + WireConnection.cancelDeadlineMs + " ms; the next statement goes out anyway");
+                    return;
+                }
+                try { cancelLock.wait(left); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
+        }
+    }
+
+    /** #188: true when a cancel request for run id was really sent (EOF read). */
+    boolean wasCancelled(long id) {
+        synchronized (cancelLock) { return id != 0 && cancelledRun == id; }
+    }
+
+    /** #188: true when the drain deadline of run id closed the session. */
+    boolean drainAborted(long id) {
+        synchronized (cancelLock) { return id != 0 && abortedRun == id; }
     }
 
     /** 9.6.2: cancel run id only, never a later run. */
     boolean cancelRun(long id) throws SQLException {
         synchronized (cancelLock) {
-            if (id == 0 || runId != id || isClosed()) return false;
+            if (id == 0 || runId != id || closed || !sender.open()) return false;
+            cancelsInFlight++;
         }
-        return send();
+        return send(id);
     }
 
     /** 9.6.4: cancel the current run of st; nothing when st does not run. */
     boolean cancelRunning(SmartWireStatement st) throws SQLException {
+        long id;
         synchronized (cancelLock) {
-            if (st == null || running != st || isClosed()) return false;   // 9.9.4: nothing runs
+            if (st == null || running != st || closed || !sender.open()) return false;   // 9.9.4: nothing runs
+            if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
+            id = runId;
+            cancelsInFlight++;
         }
-        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
-        return send();
+        return send(id);
     }
 
-    /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. */
-    private boolean send() throws SQLException {
-        warnPlainCancelOnce(wire.isTls());
-        Runnable hook = beforeCancelSendForTests;
+    /**
+     * Under cancelLock, after a cancel request of run id was really sent
+     * (F2 addendum 4: a failed send arms nothing, and the statement runs
+     * on). The first one starts the drain deadline: at half of it, if the
+     * query still waits for 'Z', the request goes once more (a cancel can
+     * be lost); at the full deadline the session is closed.
+     */
+    private void noteSent(long id) {
+        if (runId != id || cancelledRun == id) return;
+        cancelledRun = id;
+        cancelStartNanos = System.nanoTime();
+        resendTimer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> resendCancel(id)), drainDeadlineMs / 2);
+        drainTimer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> drainExpired(id)), drainDeadlineMs);
+    }
+
+    /** #188 (F2 addendum 4): the first cancel can be lost; send it once more. */
+    private void resendCancel(long id) {
+        synchronized (cancelLock) {
+            if (runId != id || cancelledRun != id || wire == null || !wire.isBusy()) return;
+            cancelsInFlight++;
+        }
+        LOG.warning("the cancelled statement has not ended after " + drainDeadlineMs / 2
+            + " ms; the driver sends the cancel request once more");
+        try { send(id); }
+        catch (SQLException | RuntimeException e) { LOG.warning("the second cancel request failed: " + e.getMessage()); }
+    }
+
+    /**
+     * #188 (F2): the cancel and the drain did not end run id in time. Close
+     * the session only while its query still waits for 'Z': a run that has
+     * read its 'Z' keeps a healthy socket. Runs on a cancel thread, and the
+     * close is outside the cancel lock (review L6: an SSL close can block).
+     */
+    private void drainExpired(long id) {
+        long gen;
+        synchronized (cancelLock) {
+            // Decide under the lock that beginRun takes: run id is still the
+            // current run, and the number of its query binds the close to it
+            // (security review: a run that starts later is never closed).
+            if (runId != id || cancelledRun != id || wire == null) return;
+            gen = wire.busyGeneration();
+            if (gen < 0) return;   // between two queries, or the 'Z' was read
+            abortedRun = id;   // before the close: the run reads it after its read fails
+        }
+        Runnable hook = beforeDrainCloseForTests;
         if (hook != null) hook.run();
+        if (!wire.abortIfBusy(gen)) {
+            synchronized (cancelLock) { if (abortedRun == id) abortedRun = 0; }
+            return;
+        }
+        LOG.warning("the cancelled statement did not end within " + drainDeadlineMs
+            + " ms after the cancel request; the driver closed the connection");
+    }
+
+    /** Tests: runs on the drain thread just before the drain close. */
+    static volatile Runnable beforeDrainCloseForTests;
+
+    /** Tests: true when the calling thread holds the cancel lock. */
+    boolean holdsCancelLockForTests() { return Thread.holdsLock(cancelLock); }
+
+    /** True when the drain deadline of the cancel of the current run has passed. */
+    private boolean pastDrainDeadline() {
+        synchronized (cancelLock) {
+            return cancelledRun != 0 && System.nanoTime() - cancelStartNanos > drainDeadlineMs * 1_000_000L;
+        }
+    }
+
+    /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. The caller counted it in cancelsInFlight. */
+    private boolean send(long id) throws SQLException {
+        boolean sent = false;
         try {
+            warnPlainCancelOnce(wire.isTls());
+            Runnable hook = beforeCancelSendForTests;
+            if (hook != null) hook.run();
             wire.sendCancel();
+            sent = true;
         } catch (IOException e) {
             throw new SQLException("cancel failed: " + e.getMessage(), e);
+        } finally {
+            synchronized (cancelLock) {
+                if (sent) noteSent(id);
+                cancelsInFlight--;
+                cancelLock.notifyAll();
+            }
         }
         LOG.fine("sent a cancel request for the running statement");
         return true;
+    }
+
+    /**
+     * #188: a cancel that hits a transaction-control statement leaves the
+     * transaction state of the server unknown: the #140 tags of that
+     * statement never arrived. Send ROLLBACK (after the cancel socket
+     * closed, within the drain deadline), so that no transaction is open,
+     * and return a note for the error. Empty when the cancelled text has no
+     * transaction-control statement: then the #140 state (inTx, txFailed) is exact, and a failed manual
+     * transaction still gives 25P02 and 40000 (review L7).
+     */
+    String settleAfterCancel() {
+        String q = lastSent;
+        // The driver's own BEGIN is the SQL "BEGIN", so the same rule covers it.
+        String kw = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControl(q);
+        if (kw == null || !sender.open()) return "";
+        awaitCancels();
+        String unknown = "COMMIT".equals(kw) || "END".equals(kw) ? "; whether the COMMIT took effect is not known" : "";
+        if (pastDrainDeadline()) {
+            // Between two queries: no query runs, so the close is safe for the server.
+            try { wire.close(); } catch (IOException | RuntimeException e) { LOG.warning("close failed: " + e); }
+            inTx = false; txFailed = false;
+            return "; the cancel hit " + kw + " and the drain deadline has passed, so the driver closed the connection" + unknown;
+        }
+        try {
+            sender.send("ROLLBACK");
+        } catch (IOException e) {
+            if (!sender.open()) { inTx = false; txFailed = false; }
+            LOG.warning("ROLLBACK after a cancel of " + kw + " failed: " + e.getMessage());
+            return "; the cancel hit " + kw + " and the ROLLBACK after it failed: " + e.getMessage();
+        }
+        inTx = false; txFailed = false;
+        return "; the cancel hit " + kw + ", so the driver sent ROLLBACK and no transaction is open" + unknown;
+    }
+
+    /**
+     * #188 (F2 addendum 4): close() and abort() while a statement of this
+     * connection runs on another thread. Closing the socket under a running
+     * query restarts NPS 7.2, so cancel it, wait for its end within the
+     * cancel and drain deadlines, and only then close.
+     */
+    private void cancelRunBeforeClose() {
+        SmartWireStatement st;
+        long id;
+        synchronized (cancelLock) {
+            st = running; id = runId;
+            if (id == 0 || runThread == Thread.currentThread()) return;
+        }
+        try {
+            if (wire.hasBackendKey()) cancelRunning(st);
+        } catch (SQLException | RuntimeException e) {
+            LOG.warning("close(): the cancel of the running statement failed: " + e.getMessage());
+        }
+        long until = System.nanoTime() + (WireConnection.cancelDeadlineMs + drainDeadlineMs) * 1_000_000L;
+        synchronized (cancelLock) {
+            while (runId == id) {
+                long left = (until - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    LOG.warning("close(): the running statement did not end within the cancel and drain deadlines;"
+                        + " the driver closes the connection");
+                    return;
+                }
+                try { cancelLock.wait(left); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
+        }
     }
 
     /** A human-readable reason for a connect failure, never the string "null".
@@ -211,31 +547,301 @@ final class SmartWireConnection implements Connection {
     @Override
     public void close() throws SQLException {
         if (closed) return;
+        if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
+        if (wire == null) return;   // test connection (#140)
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
-    @Override public boolean isClosed() { return closed || !wire.isOpen(); }  // (#29) the server can end the session
+    @Override public boolean isClosed() { return closed || !sender.open(); }  // (#29) the server can end the session
 
     @Override
     public boolean isValid(int timeout) {
         // Cheap liveness check: run SELECT 1 and confirm we get a row back.
         if (isClosed()) return false;
-        try (Statement s = createStatement(); ResultSet rs = s.executeQuery("SELECT 1")) {
-            return rs.next();
-        } catch (SQLException e) {
+        // #140: never open a transaction for a liveness check. A failed
+        // transaction is still a live connection: the server answers
+        // SELECT 1 there with *ABORT STATE*, which proves the socket.
+        if (txFailed) {
+            synchronized (queryLock) {
+                try { sender.send("SELECT 1"); return true; } catch (IOException e) { return false; }
+            }
+        }
+        try {
+            WireConnection.Result r = metaQuery("SELECT 1");
+            return r != null && !r.rows.isEmpty();
+        } catch (IOException | SQLException e) {
             return false;
         }
     }
 
-    // ---- transaction control (auto-commit; see class doc) ------------------
+    // ---- transaction control (#140; see class doc) --------------------------
 
-    @Override public void setAutoCommit(boolean v) { this.autoCommit = v; }
-    @Override public boolean getAutoCommit() { return autoCommit; }
-    @Override public void commit() { /* auto-commit channel: no-op */ }
-    @Override public void rollback() { /* auto-commit channel: no-op */ }
-    @Override public void setTransactionIsolation(int level) { }
-    @Override public int getTransactionIsolation() { return TRANSACTION_READ_COMMITTED; }
+    /**
+     * Run one statement for a {@link SmartWireStatement}: in manual-commit
+     * mode, open the transaction first. Every SQL path of the connection
+     * goes through here or {@link #metaQuery}, so the transaction state
+     * always follows the server.
+     */
+    WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
+        statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
+        if (txFailed && isCommit(sql)) {
+            // A COMMIT of a failed transaction would answer "COMMIT" and roll
+            // back on the server. As SQL text it acts as commit() does: send
+            // ROLLBACK, close the transaction, throw 40000 (coordinator rule,
+            // the same in every SmartWire driver). The rest of the text is not sent.
+            txQuery("ROLLBACK");
+            throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
+        if (txFailed && !isRollback(sql)) throw aborted();
+        // BEGIN runs inside the caller's timed run; an IOException (also a
+        // cancel) stays an IOException, so a timeout still reads as one.
+        if (!autoCommit && !inTx) connTracked("BEGIN");
+        try {
+            return tracked(sql);
+        } finally {
+            statementNotices = new java.util.ArrayList<>(sender.notices());
+        }
+    }
+
+    // ---- warnings (#151) -----------------------------------------------------
+    // NPS answers EXPLAIN, SHOW, GROOM and some transaction commands with a
+    // NOTICE, not with rows. Each notice becomes an SQLWarning (SQLSTATE
+    // 01000): the notices of a statement go to the chain of its Statement,
+    // the notices of a connection-level call (commit, rollback, the BEGIN
+    // that the driver sends) go to the chain of this Connection.
+
+    /** At most this many warnings in a chain; the oldest drop (as the wire layer does). */
+    static final int MAX_WARNINGS = 100;
+    /** The notices of the last statementQuery (empty when it sent nothing). */
+    private java.util.List<String> statementNotices = java.util.Collections.emptyList();
+    /** The notices of connection-level calls since the last clearWarnings(). */
+    private final java.util.ArrayDeque<String> connectionNotices = new java.util.ArrayDeque<>();
+    private long connectionNoticeChars;
+
+    /** #151: the notices of the last statementQuery. */
+    java.util.List<String> statementNotices() { return statementNotices; }
+
+    /** Run a connection-level query; its notices go to the Connection chain, also on failure. */
+    private WireConnection.Result connTracked(String sql) throws IOException, SQLException {
+        try {
+            return tracked(sql);
+        } finally {
+            for (String n : sender.notices()) {
+                connectionNotices.addLast(n);
+                connectionNoticeChars += n.length();
+                // Rule F: capped by count and by size, as the wire layer caps one query.
+                while (connectionNotices.size() > 1 && (connectionNotices.size() > MAX_WARNINGS
+                        || connectionNoticeChars > WireConnection.MAX_NOTICE_BYTES))
+                    connectionNoticeChars -= connectionNotices.removeFirst().length();
+            }
+        }
+    }
+
+    /** The NOTICE text as NPS sends it, "NOTICE:  text", as an SQLWarning chain (null when empty). */
+    static SQLWarning warnings(Iterable<String> notices) {
+        SQLWarning head = null;
+        for (String n : notices) {
+            String text = n.startsWith("NOTICE:") ? n.substring(7).trim() : n;
+            SQLWarning w = new SQLWarning(text, "01000");
+            if (head == null) head = w; else head.setNextWarning(w);
+        }
+        return head;
+    }
+
+    /**
+     * Run one driver-internal query (metadata, isValid). It never opens a
+     * transaction, but inside one it is part of it: a failure marks the
+     * transaction failed, and an aborted transaction refuses it, because the
+     * server would answer with no rows.
+     */
+    WireConnection.Result metaQuery(String sql) throws IOException, SQLException {
+        synchronized (queryLock) {
+            if (txFailed) throw aborted();
+            try {
+                return tracked(sql);
+            } finally {
+                lastSteps();   // review M4: the caller has the Result; the wire keeps no copy
+            }
+        }
+    }
+
+    /** True while a transaction is open on the server. */
+    boolean inTransaction() { return inTx; }
+
+    /** The row count of the last command tag of the last query, or -1. */
+    int lastUpdateCount() { return sender.updateCount(); }
+
+    /** #150: the results of the last query that the wire layer did not store (past its cap). */
+    int droppedSteps() { return sender.droppedSteps(); }
+
+    /** #150: a copy of the results of the last query, or null when the sender has none. */
+    java.util.List<WireConnection.Step> lastSteps() {
+        java.util.List<WireConnection.Step> s = sender.steps();
+        if (s == null) return null;
+        // Review M4: the caller owns the results now. The wire keeps no
+        // reference, so the rows go when the caller drops them.
+        java.util.List<WireConnection.Step> mine = new java.util.ArrayList<>(s);
+        s.clear();
+        return mine;
+    }
+
+    /** Rule F: one query of this connection at a time, with the state it
+     *  reads after the send (tags, results, notices). A cancel and close()
+     *  never take it. */
+    final Object queryLock = new Object();
+
+    private WireConnection.Result tracked(String sql) throws IOException, SQLException {
+        synchronized (queryLock) { return tracked0(sql); }
+    }
+
+    private WireConnection.Result tracked0(String sql) throws IOException, SQLException {
+        // #188: after a cancel of this run, nothing more of it goes out (the
+        // cancel can have reached the server between two of its queries).
+        if (cancelledCurrentRun())
+            throw new IOException("query error: ERROR:  " + SmartWireStatement.QUERY_CANCELLED
+                + ". (the call was cancelled before this statement; the driver did not send it)");
+        lastSent = sql;
+        WireConnection.Result r;
+        try {
+            r = sender.send(sql);
+        } catch (IOException e) {
+            if (inTx) txFailed = true;
+            track();   // "BEGIN; bad" ends with the BEGIN applied
+            if (inTx) txFailed = true;
+            // Rule F: a closed session has no transaction (the server rolls it back).
+            if (!sender.open()) { inTx = false; txFailed = false; }
+            throw e;
+        }
+        if (track()) {
+            txFailed = true;
+            throw new SQLException("the server ignored the statement: the transaction is aborted because an"
+                + " earlier statement in it failed; call rollback()", "25P02");
+        }
+        return r;
+    }
+
+    private boolean cancelledCurrentRun() {
+        synchronized (cancelLock) { return runId != 0 && cancelledRun == runId; }
+    }
+
+    /** Follow the command tags of the last query; true when the server ignored a statement. */
+    private boolean track() {
+        String tx = sender.txTag();
+        if ("BEGIN".equals(tx)) { inTx = true; txFailed = false; }
+        else if ("COMMIT".equals(tx) || "ROLLBACK".equals(tx)) {
+            inTx = false; txFailed = false;
+            // SQL text "INSERT a; COMMIT; INSERT b" in manual-commit mode:
+            // INSERT b ran after the COMMIT, outside any transaction, and the
+            // server committed it. A later rollback() cannot undo it.
+            if (!autoCommit && sender.tagsAfterTx() > 0)
+                LOG.warning("SQL text ended the transaction with " + tx + " and ran " + sender.tagsAfterTx()
+                    + " more statement(s) after it in auto-commit; rollback() cannot undo them");
+        }
+        return sender.abortState();
+    }
+
+    private static SQLException aborted() {
+        return new SQLException("the transaction is aborted because a statement in it failed;"
+            + " call rollback() before the next statement", "25P02");
+    }
+
+    /** First keyword ROLLBACK, after blanks and comments: allowed in a failed transaction (ends it). */
+    static boolean isRollback(String sql) { return firstKeyword(sql, "ROLLBACK"); }
+
+    /** First keyword COMMIT (also COMMIT WORK), after blanks and comments. */
+    static boolean isCommit(String sql) { return firstKeyword(sql, "COMMIT"); }
+
+    private static boolean firstKeyword(String sql, String kw) {
+        if (sql == null) return false;
+        int i = 0, n = sql.length();
+        while (i < n) {
+            char ch = sql.charAt(i);
+            if (Character.isWhitespace(ch)) i++;
+            else if (sql.startsWith("--", i)) { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (sql.startsWith("/*", i)) {   // #185: block comments nest
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
+                if (i < 0) return false;
+            }
+            else break;
+        }
+        int k = kw.length();
+        return sql.regionMatches(true, i, kw, 0, k)
+            && (i + k == n || !(Character.isLetterOrDigit(sql.charAt(i + k)) || sql.charAt(i + k) == '_'));
+    }
+
+    private void txQuery(String sql) throws SQLException {
+        try {
+            connTracked(sql);
+        } catch (IOException e) {
+            throw new SQLException(sql + " failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void setAutoCommit(boolean v) throws SQLException {
+        checkOpen();
+        if (v == autoCommit) return;
+        // JDBC: switching auto-commit on commits the open transaction.
+        if (v && inTx) commit();
+        autoCommit = v;
+    }
+
+    @Override public boolean getAutoCommit() throws SQLException { checkOpen(); return autoCommit; }
+
+    @Override
+    public void commit() throws SQLException {
+        checkOpen();
+        // In auto-commit mode only a transaction that SQL text opened (BEGIN) can be committed.
+        if (autoCommit && !inTx) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        if (!inTx) return;   // nothing ran since the last commit or rollback
+        if (txFailed) {
+            txQuery("ROLLBACK");
+            throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
+        try {
+            connTracked("COMMIT");
+        } catch (IOException e) {
+            // State unknown: end it, so the next statement starts clean.
+            try { connTracked("ROLLBACK"); } catch (IOException | SQLException re) {
+                LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
+            }
+            throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
+        }
+        if (inTx) throw new SQLException("COMMIT did not end the transaction (last transaction tag " + sender.txTag() + ")", "40000");
+    }
+
+    @Override
+    public void rollback() throws SQLException {
+        checkOpen();
+        if (autoCommit && !inTx) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        if (!inTx) return;
+        txQuery("ROLLBACK");
+    }
+
+    /**
+     * NPS runs every transaction as SERIALIZABLE. It accepts SET ... ISOLATION
+     * LEVEL for every level and changes nothing (measured with two sessions
+     * on NPS 11.2). JDBC lets a driver use a stricter level than the one
+     * asked for, so every level except NONE is accepted as SERIALIZABLE.
+     */
+    @Override
+    public void setTransactionIsolation(int level) throws SQLException {
+        checkOpen();
+        switch (level) {
+            case TRANSACTION_READ_UNCOMMITTED: case TRANSACTION_READ_COMMITTED:
+            case TRANSACTION_REPEATABLE_READ: case TRANSACTION_SERIALIZABLE:
+                if (level != TRANSACTION_SERIALIZABLE && LOG.isLoggable(java.util.logging.Level.FINE))
+                    LOG.fine("isolation level " + level + " runs as SERIALIZABLE: NPS has no other level");
+                return;
+            case TRANSACTION_NONE:
+                throw new SQLException("TRANSACTION_NONE is not supported: NPS always runs statements in a transaction", "HY024");
+            default:
+                throw new SQLException("unknown transaction isolation level " + level, "HY024");
+        }
+    }
+
+    @Override public int getTransactionIsolation() throws SQLException { checkOpen(); return TRANSACTION_SERIALIZABLE; }
 
     // ---- catalog / metadata ------------------------------------------------
 
@@ -249,8 +855,8 @@ final class SmartWireConnection implements Connection {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);
     }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() { }
+    @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
     @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setHoldability(int h) { }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }
@@ -262,7 +868,15 @@ final class SmartWireConnection implements Connection {
     @Override public Properties getClientInfo() { return new Properties(); }
     @Override public int getNetworkTimeout() { return 0; }
     @Override public void setNetworkTimeout(Executor executor, int milliseconds) { }
-    @Override public void abort(Executor executor) throws SQLException { close(); }
+    /** #188: JDBC abort() returns at once; the close (cancel, drain, close) runs on the executor. */
+    @Override public void abort(Executor executor) throws SQLException {
+        if (executor == null) throw new SQLException("abort: the executor is null", "HY000");
+        if (closed) return;
+        executor.execute(() -> {
+            try { close(); }
+            catch (SQLException | RuntimeException e) { LOG.warning("abort(): the close failed: " + e.getMessage()); }
+        });
+    }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {
         if (iface.isInstance(this)) return iface.cast(this);
@@ -283,7 +897,7 @@ final class SmartWireConnection implements Connection {
         return new SmartWirePreparedStatement(this, wire, sql);
     }
     // Result-set type/concurrency/holdability and generated-key hints are
-    // accepted and ignored (we are forward-only, read-only, auto-commit).
+    // accepted and ignored (result sets are forward-only and read-only).
     @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException { return prepareStatement(sql); }
     @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException { return prepareStatement(sql); }
     @Override public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException { return prepareStatement(sql); }
@@ -291,9 +905,14 @@ final class SmartWireConnection implements Connection {
     @Override public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException { return prepareStatement(sql); }
 
     // ---- not-yet-supported surface ----------------------------------------
-    @Override public CallableStatement prepareCall(String sql) throws SQLException { throw unsupported("prepareCall"); }
-    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { throw unsupported("prepareCall"); }
-    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { throw unsupported("prepareCall"); }
+    // #137: {call p(?)} and {? = call p(?)} run as NPS CALL; type,
+    // concurrency and holdability hints are ignored as for prepareStatement.
+    @Override public CallableStatement prepareCall(String sql) throws SQLException {
+        checkOpen();
+        return new SmartWireCallableStatement(this, wire, sql);
+    }
+    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { return prepareCall(sql); }
+    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { return prepareCall(sql); }
     @Override public Savepoint setSavepoint() throws SQLException { throw unsupported("setSavepoint"); }
     @Override public Savepoint setSavepoint(String name) throws SQLException { throw unsupported("setSavepoint"); }
     @Override public void rollback(Savepoint savepoint) throws SQLException { throw unsupported("rollback(savepoint)"); }

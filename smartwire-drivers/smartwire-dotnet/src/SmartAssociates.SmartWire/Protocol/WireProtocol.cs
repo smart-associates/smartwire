@@ -29,6 +29,13 @@ public sealed class NpsResult
 }
 
 /// <summary>
+/// #155: the answer to one statement of a (multi-statement) query text, in
+/// server order: its result set (null when it has none), its affected-row
+/// count (-1 when the tag has none) and its command tag.
+/// </summary>
+public sealed record NpsStatementResult(NpsResult? ResultSet, long UpdateCount, string Tag);
+
+/// <summary>
 /// The low-level wire client. One in-flight statement per connection (the
 /// protocol is strictly request/response). The public ADO.NET surface
 /// (SmartWireConnection/Command/DataReader) wraps this class.
@@ -69,6 +76,10 @@ public sealed class WireProtocol : IDisposable
     private const int EXTAB_SOCK_DATA = 1, EXTAB_SOCK_ERROR = 2, EXTAB_SOCK_DONE = 3;
 
     private TcpClient? _tcp;
+    private System.Net.IPEndPoint? _peer;
+    /// <summary>The connected peer address that the cancel dials. Settable
+    /// for tests.</summary>
+    internal System.Net.IPEndPoint? Peer { get { lock (_runLock) return _peer; } set { lock (_runLock) _peer = value; } }
     private Stream _s = Stream.Null;
     public string Host = "", Database = "", User = "";
 
@@ -222,16 +233,29 @@ public sealed class WireProtocol : IDisposable
         var options = new SslClientAuthenticationOptions
         {
             TargetHost = host,
-            // Old NPS 7 racks negotiate legacy protocol versions; let the OS
-            // policy decide rather than pinning, but allow the range.
+            // The OS policy chooses the protocol versions. On Linux the suite
+            // list below has TLS 1.2 and 1.3 suites only, so a rack that
+            // speaks only TLS 1.0 or 1.1 fails there (SHA-1 suites wait for
+            // the owner decision in #179). Such a rack needs enable_tls_v12
+            // in its postgresql.conf (TLS-CERTIFICATES.md, section 5).
             EnabledSslProtocols = System.Security.Authentication.SslProtocols.None,
         };
+        // #180: on Linux the offered suites come from the host OpenSSL
+        // configuration. With no system cipher list, .NET offers only ECDHE
+        // and DHE suites, and NPS 7.2 (static RSA only) ends the handshake.
+        // Offer the forward-secret suites first and the static RSA suites
+        // that NPS 7.2 needs last. Windows and macOS keep the OS defaults.
+        if (OperatingSystem.IsLinux()) options.CipherSuitesPolicy = LinuxSuites;
 
+        // #180: the certificate callback runs only when the handshake got as
+        // far as the certificate, so it tells a certificate failure from a
+        // handshake failure (no shared protocol or cipher suite).
+        bool certSeen = false, certRejected = false;
         SslStream ssl;
         if (SslVerify == "none")
         {
             WarnUnverifiedTlsOnce();
-            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, _, _, _) => true);
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, _, _, _) => { certSeen = true; return true; });
         }
         else
         {
@@ -239,13 +263,32 @@ public sealed class WireProtocol : IDisposable
             // from the callback: a callback that returns true IS NOT
             // verification, and that mistake is invisible because everything
             // still connects.
-            ssl = new SslStream(_s!, leaveInnerStreamOpen: false,
-                (_, cert, chain, errors) => ValidateCertificate(host, cert, errors));
+            ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, cert, chain, errors) =>
+            {
+                certSeen = true;
+                bool ok = ValidateCertificate(host, cert, errors);
+                certRejected = !ok;
+                return ok;
+            });
         }
 
         try
         {
             ssl.AuthenticateAsClient(options);
+        }
+        catch (System.Security.Authentication.AuthenticationException e) when (!certRejected)
+        {
+            string cause = InnerMessages(e);
+            throw new SmartWireException(certSeen
+                ? $"TLS handshake with {host} failed after the server certificate was accepted: {cause}"
+                : $"TLS handshake with {host} failed before the server certificate: no shared TLS protocol "
+                + $"version or cipher suite, or the server ended the handshake: {cause}. NPS 7.2 needs TLS 1.2 "
+                + "with TLS_RSA_WITH_AES_256_CBC_SHA256; NPS 11.2 uses ECDHE suites.", e);
+        }
+        catch (IOException e) when (!certRejected)
+        {
+            throw new SmartWireException(
+                $"the server closed the connection during the TLS handshake with {host}: {InnerMessages(e)}", e);
         }
         catch (System.Security.Authentication.AuthenticationException e)
         {
@@ -257,7 +300,95 @@ public sealed class WireProtocol : IDisposable
               + "appliance certificate has no subjectAltName and is long expired, so "
               + "neither ca nor full can pass against one until it is rotated.", e);
         }
+        CheckForwardSecrecy(ssl, host);
         return ssl;
+    }
+
+    /// <summary>#180: the suites offered on Linux, forward-secret first.</summary>
+    private static readonly CipherSuitesPolicy? LinuxSuites = OperatingSystem.IsLinux() ? new(new[]
+    {
+        TlsCipherSuite.TLS_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+        // Static RSA key exchange: no forward secrecy (see #134), but
+        // NPS 7.2 accepts nothing else.
+        TlsCipherSuite.TLS_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_RSA_WITH_AES_256_CBC_SHA256,
+        TlsCipherSuite.TLS_RSA_WITH_AES_128_CBC_SHA256,
+    }) : null;
+
+    private static string InnerMessages(Exception e)
+    {
+        var parts = new List<string>();
+        for (Exception? x = e; x is not null; x = x.InnerException)
+            if (!string.IsNullOrWhiteSpace(x.Message) && !parts.Contains(x.Message)) parts.Add(x.Message.TrimEnd('.'));
+        return string.Join(": ", parts);
+    }
+
+    /// <summary>#134: refuse a non-forward-secret session before any
+    /// authentication byte. Set before <see cref="Connect"/>.</summary>
+    public bool RequireForwardSecrecy { get; set; }
+
+    /// <summary>#134 amendment: the error when RequireForwardSecrecy meets a
+    /// cleartext session (the same text in every SmartWire driver).</summary>
+    internal const string NoTlsForForwardSecrecy =
+        "require_forward_secrecy needs a TLS session, but the server declined TLS (or the security level allows cleartext); "
+      + "the connection was closed before authentication.";
+
+    internal static string TlsProtocolName(System.Security.Authentication.SslProtocols p) => p switch
+    {
+#pragma warning disable SYSLIB0039 // names only, nothing is enabled here
+        System.Security.Authentication.SslProtocols.Tls => "TLSv1.0",
+        System.Security.Authentication.SslProtocols.Tls11 => "TLSv1.1",
+#pragma warning restore SYSLIB0039
+        System.Security.Authentication.SslProtocols.Tls12 => "TLSv1.2",
+        System.Security.Authentication.SslProtocols.Tls13 => "TLSv1.3",
+        _ => p.ToString(),
+    };
+
+    /// <summary>#134: TLS 1.3 is always forward secret; below it only the
+    /// ephemeral key exchanges (ECDHE, DHE) are.</summary>
+    internal static bool IsForwardSecret(System.Security.Authentication.SslProtocols p, TlsCipherSuite cs)
+    {
+        if (p == System.Security.Authentication.SslProtocols.Tls13) return true;
+        string n = cs.ToString();
+        return n.StartsWith("TLS_ECDHE_", StringComparison.Ordinal) || n.StartsWith("TLS_DHE_", StringComparison.Ordinal);
+    }
+
+    private void CheckForwardSecrecy(SslStream ssl, string host)
+    {
+        var p = ssl.SslProtocol;
+        var cs = ssl.NegotiatedCipherSuite;
+        if (IsForwardSecret(p, cs)) return;
+        string what = $"{TlsProtocolName(p)} {cs}";
+        if (RequireForwardSecrecy)
+        {
+            // Nothing after the TLS handshake has been sent: no user name,
+            // no password, no Kerberos token.
+            try { ssl.Dispose(); } catch (Exception) { /* closing */ }
+            Dispose();
+            throw new SmartWireException(
+                $"TLS session without forward secrecy ({what}) with {host} refused: RequireForwardSecrecy=true. "
+              + "The server chose static RSA key exchange; nothing was sent after the TLS handshake.");
+        }
+        // One WARNING per connection.
+        string w = $"smartwire: WARNING - TLS session without forward secrecy ({what}): a recorded session can be "
+                 + "decrypted later with the server's RSA key; set RequireForwardSecrecy=true to refuse such sessions";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
     }
 
     /// <summary>Chain + optional hostname validation against either a pinned
@@ -374,6 +505,25 @@ public sealed class WireProtocol : IDisposable
                         string? krb5Username = null, string? krb5Password = null, string? krb5Domain = null,
                         string? sslVerify = null, string? sslRootCert = null)
     {
+        // PR #194 review: every refusal and failure in the handshake closes
+        // the socket at once, not at garbage collection.
+        try
+        {
+            ConnectCore(host, port, database, user, password, securityLevel,
+                        krb5Username, krb5Password, krb5Domain, sslVerify, sslRootCert);
+        }
+        catch (Exception)
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    private void ConnectCore(string host, int port, string database, string user,
+                             string? password, int securityLevel,
+                             string? krb5Username, string? krb5Password, string? krb5Domain,
+                             string? sslVerify, string? sslRootCert)
+    {
         SslVerify = NormaliseSslVerify(sslVerify, sslRootCert);
         SslRootCert = sslRootCert;
         _krbCompleted = false;
@@ -381,8 +531,15 @@ public sealed class WireProtocol : IDisposable
         Host = host; Database = database; User = user; Port = port;
         HasBackendKey = false;
         _cancelTlsWarned = false;
+        // #134 amendment: RequireForwardSecrecy demands TLS. SecurityLevel 1
+        // (only unsecured) never tries TLS, so fail before any network I/O.
+        if (RequireForwardSecrecy && securityLevel == 1)
+            throw new SmartWireException(NoTlsForForwardSecrecy
+                + " SecurityLevel=1 (only unsecured) never tries TLS; use SecurityLevel=2 or 3.");
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
+        // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
+        _peer = _tcp.Client.RemoteEndPoint as System.Net.IPEndPoint;
         _tcp.NoDelay = true;
         _s = _tcp.GetStream();
 
@@ -414,8 +571,18 @@ public sealed class WireProtocol : IDisposable
 
         // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
         // upgrade the stream in place; 'N' = proceed in the clear.
+        // #134 amendment 2: with RequireForwardSecrecy, "prefer unsecured"
+        // (0, the default) asks for TLS like "prefer secured" (2); NPS
+        // answers 'N' to level 0 even when it offers TLS.
+        if (RequireForwardSecrecy && securityLevel == 0) securityLevel = 2;
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
+        // #134 amendment: cleartext is worse than a TLS session without
+        // forward secrecy. Close before the USER frame (no login byte). This
+        // check comes first, so the key always gives its own text.
+        if (sec == 'N' && RequireForwardSecrecy)
+            throw new SmartWireException(NoTlsForForwardSecrecy
+                + $" RequireForwardSecrecy=true, requested SecurityLevel={securityLevel}.");
         // The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
         // 'N' and strip the TLS the caller demanded. Level 3 means "only
         // secured session". A certificate check (SslVerify ca/full or
@@ -719,12 +886,97 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     public NpsResult? Query(string sql)
     {
-        // (#29) a load error ends the session and closes the connection
-        if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-        lock (_runLock) { _runId++; _running = true; }
-        try { return QueryCore(sql); }
-        finally { lock (_runLock) _running = false; }
+        // #155 rule F: one statement at a time. A second caller fails before
+        // its write, so two replies never interleave on the stream.
+        if (!Monitor.TryEnter(_ioLock)) throw new SmartWireException(BusyError);
+        try
+        {
+            // #155 rule G: reset before any refusal, so a refusal never
+            // replays the tags of the statement before it.
+            LastSent = false;
+            LastRefusedInStep = false;
+            // (#29) a load error ends the session and closes the connection
+            if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
+            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _cancelSent = false; }
+            _inStep = false;
+            NpsResult? result;
+            bool late;
+            try
+            {
+                result = QueryCore(sql);
+                // PR #194 review: the drain watchdog can close the socket
+                // after the 'Z' read but before the in-step mark. End the run
+                // under the lock (the watchdog checks it there), and report a
+                // close that happened before.
+                late = EndRunClosedByWatchdog();
+            }
+            catch (Exception e) when (LastSent && !_inStep)
+            {
+                // #155 rule F: the reply was not read to its 'Z', so the next
+                // statement would read the rest of this one. Close.
+                bool drainTimedOut;
+                lock (_runLock) drainTimedOut = _drainTimedOut;
+                Dispose();
+                if (drainTimedOut)
+                    throw new SmartWireException(
+                        $"the server did not end the cancelled statement within {CancelDrainBound.TotalSeconds:0} s "
+                      + "after the cancel request; the connection is closed", e);
+                if (e is SmartWireException && e.Message.Contains("connection is closed", StringComparison.Ordinal)) throw;
+                throw new SmartWireException(
+                    $"{e.Message}; the connection is closed, because the reply was not read to its end", e);
+            }
+            catch (Exception e) when (EndRunClosedByWatchdog())
+            {
+                Dispose();
+                throw new SmartWireException(LateDrainClose + ": " + e.Message, e);
+            }
+            finally
+            {
+                lock (_runLock)
+                {
+                    _running = false;
+                    _drainTimer?.Dispose();
+                    _drainTimer = null;
+                    _resendTimer?.Dispose();
+                    _resendTimer = null;
+                    // F2 addendum 2: return only after any cancel of this
+                    // statement is applied by the server.
+                    WaitForCancels();
+                }
+            }
+            if (late)
+            {
+                Dispose();
+                throw new SmartWireException(LateDrainClose);
+            }
+            return result;
+        }
+        finally { Monitor.Exit(_ioLock); }
     }
+
+    private const string LateDrainClose =
+        "the drain deadline closed the connection just as the cancelled statement ended; the connection is closed";
+
+    /// <summary>Mark the run as ended (under _runLock, so the watchdog can no
+    /// longer fire) and tell whether the watchdog already closed the socket.</summary>
+    private bool EndRunClosedByWatchdog()
+    {
+        lock (_runLock) { _running = false; return _drainTimedOut; }
+    }
+
+    private readonly object _ioLock = new();
+    /// <summary>Held for one send-and-read; the connection holds it around
+    /// its transaction tracking too.</summary>
+    internal object IoLock => _ioLock;
+    internal const string BusyError =
+        "connection busy: another statement runs on this connection; use one connection per thread";
+    /// <summary>The last query's reply was read (or drained) to its 'Z'.</summary>
+    private bool _inStep = true;
+    /// <summary>Test seam: runs after the 'Z' read, before the in-step mark.</summary>
+    internal Action? AfterZHook;
+
+    /// <summary>True after Dispose (or a close on an out-of-step reply).</summary>
+    internal bool IsClosed => _tcp is null && !_streamOnly;
 
     // ---- #102: cancel ---------------------------------------------------------
 
@@ -767,10 +1019,25 @@ public sealed class WireProtocol : IDisposable
         {
             if (!_running || runId != _runId) return false;
             if (!HasBackendKey) throw new SmartWireException(NoKeyError);
-            host = Host; port = Port;
+            // F2 addendum 4: the connected peer address (no DNS lookup;
+            // round-robin DNS could reach another server).
+            if (_peer is { } peer)
+            {
+                var ip = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
+                host = ip.ToString(); port = peer.Port;
+            }
+            else { host = Host; port = Port; }
             packet = CancelPacket(BackendPid, BackendKey);
             if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
+            // F2 addendum 2: Query() does not return until this cancel is
+            // applied, so a late cancel cannot hit the next statement.
+            _cancelsInFlight++;
+            // Set before the send: the server error can arrive, and an
+            // exception filter (first pass, before Query's finally) can read
+            // the flag, before the send returns.
+            _cancelSent = true;
         }
+        try
         {
             if (warn)
             {
@@ -784,11 +1051,160 @@ public sealed class WireProtocol : IDisposable
                 SessionSettings.Debug?.Invoke(w);
             }
             try { CancelSender(host, port, packet); }
-            catch (Exception e) when (e is not SmartWireException)
+            catch (Exception e)
             {
+                lock (_runLock) if (runId == _runId) _cancelSent = false;
+                if (e is SmartWireException) throw;
                 throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
             }
+            StartDrainWatchdog(runId);
             return true;
+        }
+        finally
+        {
+            lock (_runLock) { _cancelsInFlight--; Monitor.PulseAll(_runLock); }
+        }
+    }
+
+    /// <summary>
+    /// F2 addendum 4: Close or Dispose while a statement runs on another
+    /// thread. Cancel it, let that thread drain to 'Z' (the drain deadline
+    /// still applies), and close only then. NPS 7.2 restarts when a client
+    /// closes its socket under a running statement.
+    /// </summary>
+    public void CloseAfterDrain()
+    {
+        ClosePending = true;
+        long runId = 0;
+        lock (_runLock) if (_running) runId = _runId;
+        if (runId != 0)
+        {
+            try { CancelRunning(runId); }
+            catch (Exception e)
+            {
+                string w = $"smartwire: WARNING - close during a statement: the cancel request failed: {e.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+        }
+        // The run ends within the cancel deadline plus the drain deadline
+        // (the drain watchdog closes at worst); wait for that.
+        bool got = Monitor.TryEnter(_ioLock, CancelDrainBound + CancelConnectTimeout + TimeSpan.FromSeconds(2));
+        if (!got)
+        {
+            string w = "smartwire: WARNING - close: the running statement did not end after the cancel and the drain deadline; closing under it";
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
+        try { Dispose(); }
+        finally { if (got) Monitor.Exit(_ioLock); }
+    }
+
+    /// <summary>PR #194 review: Close() runs. The server rolls back an open
+    /// transaction when the session ends, so no ROLLBACK is sent then.</summary>
+    internal volatile bool ClosePending;
+
+    /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
+    private int _cancelsInFlight;
+    private bool _cancelSent;
+
+    /// <summary>True when the driver sent a CancelRequest during the last
+    /// Query() call.</summary>
+    internal bool LastCancelled { get { lock (_runLock) return _cancelSent; } }
+
+    /// <summary>F2 addendum 2 and 3: wait (with _runLock held) until no
+    /// cancel request is in progress, at most 5 s. Each cancel request has
+    /// one 5 s deadline for its dial, write and EOF read.</summary>
+    private void WaitForCancels()
+    {
+        var end = DateTime.UtcNow + CancelConnectTimeout;
+        while (_cancelsInFlight > 0)
+        {
+            var left = end - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero || !Monitor.Wait(_runLock, left))
+            {
+                if (_cancelsInFlight == 0) break;
+                string w = "smartwire: WARNING - a cancel request did not end in time; it can still reach the next statement";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                break;
+            }
+        }
+    }
+
+    /// <summary>Run <paramref name="sql"/> and cancel it when it runs longer
+    /// than <paramref name="deadline"/> (the cancel drain then bounds it).
+    /// The driver uses it for the ROLLBACK after a cancelled BEGIN or COMMIT.</summary>
+    internal NpsResult? QueryWithDeadline(string sql, TimeSpan deadline)
+    {
+        long runId = NextRunId;
+        using var t = new Timer(_ =>
+        {
+            try { CancelRunning(runId); }
+            catch (Exception e)
+            {
+                string w = $"smartwire: WARNING - the deadline of '{sql}' expired but the cancel could not be sent: {e.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+        }, null, deadline, Timeout.InfiniteTimeSpan);
+        return Query(sql);
+    }
+
+    /// <summary>#188: how long the driver reads to 'Z' after a cancel before
+    /// it closes the connection. Settable for tests.</summary>
+    internal static TimeSpan CancelDrainBound = TimeSpan.FromSeconds(10);
+
+    private Timer? _drainTimer;
+    private Timer? _resendTimer;
+    private bool _drainTimedOut;
+
+    /// <summary>
+    /// #188: after the CancelRequest the running Query() reads on to 'Z'
+    /// (the server ends the statement with "Query was cancelled"), so the
+    /// connection stays usable. NPS 7.2 aborts and restarts when a client
+    /// closes its socket while a query runs, so the socket is closed only
+    /// when that drain does not end within CancelDrainBound. Closing the
+    /// socket ends the blocked read; Query() then reports the closed
+    /// connection.
+    /// </summary>
+    private void StartDrainWatchdog(long runId)
+    {
+        lock (_runLock)
+        {
+            if (!_running || runId != _runId || _drainTimer is not null) return;
+            // F2 addendum 4: a cancel can be lost (sent before the backend
+            // starts the statement, or ignored). At half the deadline, send
+            // it once more; close only at the full deadline.
+            _resendTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                    if (!_running || runId != _runId || _inStep) return;
+                string w = "smartwire: WARNING - the server has not ended the cancelled statement after "
+                    + $"{CancelDrainBound.TotalSeconds / 2:0.#} s; sending the cancel request once more";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                try { CancelRunning(runId); }
+                catch (Exception e)
+                {
+                    string w2 = $"smartwire: WARNING - the second cancel request failed: {e.Message}";
+                    Console.Error.WriteLine(w2);
+                    SessionSettings.Debug?.Invoke(w2);
+                }
+            }, null, CancelDrainBound / 2, Timeout.InfiniteTimeSpan);
+            _drainTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                {
+                    if (!_running || runId != _runId || _inStep) return;
+                    _drainTimedOut = true;
+                    try { _s.Dispose(); } catch (Exception) { /* closing */ }
+                    try { _tcp?.Dispose(); } catch (Exception) { /* closing */ }
+                }
+                string w = $"smartwire: WARNING - the server did not end the cancelled statement within {CancelDrainBound.TotalSeconds:0} s; closing the connection";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }, null, CancelDrainBound, Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -801,27 +1217,99 @@ public sealed class WireProtocol : IDisposable
     {
         // 9.9.3: every failure is a SmartWireException, and the socket is
         // closed on every path (using).
-        using var tcp = new TcpClient();
+        // F2 addendum 3: ONE deadline for the dial, the write and the EOF
+        // read, so the cancel cannot use up the drain deadline.
+        var end = DateTime.UtcNow + CancelConnectTimeout;
+        bool literal = System.Net.IPAddress.TryParse(host, out var addr);
+        using var tcp = literal ? new TcpClient(addr!.AddressFamily) : new TcpClient();
         try
         {
-            if (!tcp.ConnectAsync(host, port).Wait(CancelConnectTimeout))
+            var dial = literal ? tcp.ConnectAsync(addr!, port) : tcp.ConnectAsync(host, port);
+            if (!dial.Wait(CancelConnectTimeout))
                 throw new SmartWireException($"cancel: connect to {host}:{port} timed out after {CancelConnectTimeout.TotalSeconds:0} s");
             tcp.NoDelay = true;
             var s = tcp.GetStream();
+            s.WriteTimeout = Math.Max(1, (int)Math.Ceiling((end - DateTime.UtcNow).TotalMilliseconds));
             s.Write(packet);
             s.Flush();
+            // F2 addendum 2 (as libpq): the server closes the cancel socket
+            // after it has applied the cancel. Read to EOF within the same
+            // deadline, so the caller cannot send its next statement before
+            // the cancel lands (a late cancel would fail that statement).
+            var buf = new byte[64];
+            while (true)
+            {
+                int left = (int)Math.Ceiling((end - DateTime.UtcNow).TotalMilliseconds);
+                if (left <= 0) { CancelEofTimeout(host, port); break; }
+                s.ReadTimeout = left;
+                int n;
+                try { n = s.Read(buf, 0, buf.Length); }
+                catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut })
+                { CancelEofTimeout(host, port); break; }
+                catch (IOException) { break; }  // a reset also ends the request
+                if (n == 0) break;
+            }
         }
         catch (Exception e) when (e is not SmartWireException)
         {
             var cause = e is AggregateException ae ? ae.InnerException ?? e : e;
             throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {cause.Message}", cause);
         }
-        // The server sends no reply; closing the socket ends the request.
+    }
+
+    private static void CancelEofTimeout(string host, int port)
+    {
+        string w = $"smartwire: WARNING - the server at {host}:{port} did not close the cancel socket within {CancelConnectTimeout.TotalSeconds:0} s";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
     }
 
     /// <summary>NOTICE texts of the last statement (SHOW answers with one).</summary>
     public List<string> LastNotices { get; } = new();
+
+    /// <summary>#155: one entry per statement of the last query text, in
+    /// server order ("SELECT 1; SELECT 2" gives two result sets, and
+    /// "INSERT ...; SELECT ..." keeps the INSERT count).</summary>
+    public List<NpsStatementResult> LastResults { get; } = new();
+
+    /// <summary>#155: every command tag of the last query text, in order.
+    /// 'Z' has no transaction-status byte on NPS, so the connection follows
+    /// the transaction state from these tags (BEGIN, COMMIT, ROLLBACK).</summary>
+    public List<string> LastTags { get; } = new();
+
+    /// <summary>#155: true when a statement of the last query text got the
+    /// tag "*ABORT STATE*": the server ignored it, because an earlier
+    /// statement of the transaction failed.</summary>
+    public bool SawAbortState { get; private set; }
+
+    /// <summary>#155: true once the last Query() wrote its SQL to the
+    /// server. False after a client-side refusal: the server state did not
+    /// change, so the transaction state must not change either.</summary>
+    internal bool LastSent { get; private set; }
+
+    /// <summary>#155: the last Query() failed with a client-side refusal
+    /// (LocalDataDir) at 'Z': the stream is in step, and the server did not
+    /// fail the statement, so a transaction is not failed by it.</summary>
+    internal bool LastRefusedInStep { get; private set; }
     internal const int MaxNotices = 100;
+    /// <summary>#155: at most this many characters of notices per statement.</summary>
+    internal const int MaxNoticeChars = 1024 * 1024;
+    private long _noticeChars;
+
+    /// <summary>9.7 and #155: keep the newest notices of one statement, at
+    /// most MaxNotices and MaxNoticeChars; drop the oldest.</summary>
+    private void AddNotice(byte[] body)
+    {
+        string n = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
+        if (n.Length > MaxNoticeChars) n = n[^MaxNoticeChars..];
+        LastNotices.Add(n);
+        _noticeChars += n.Length;
+        while (LastNotices.Count > MaxNotices || _noticeChars > MaxNoticeChars)
+        {
+            _noticeChars -= LastNotices[0].Length;
+            LastNotices.RemoveAt(0);
+        }
+    }
 
     private NpsResult? QueryCore(string sql)
     {
@@ -832,12 +1320,20 @@ public sealed class WireProtocol : IDisposable
         msg[0] = (byte)'P';
         msg[1] = msg[2] = msg[3] = msg[4] = 0xFF;
         q.CopyTo(msg, 5);
+        // Set before the write: a part of a failed write can reach the server.
+        LastSent = true;
         _s.Write(msg);
         _s.Flush();
 
-        NpsResult? res = null;
+        NpsResult? res = null;      // the result set of the current statement
+        NpsResult? lastSet = null;  // the return value: the last result set
         LastUpdateCount = -1;
         LastNotices.Clear();
+        _noticeChars = 0;
+        LastResults.Clear();
+        LastTags.Clear();
+        SawAbortState = false;
+        _extRefused = null; // a refusal belongs to one statement only
         _dbos = null; // descriptor is per-statement
         Stream? unloadFile = null;
         try
@@ -850,6 +1346,10 @@ public sealed class WireProtocol : IDisposable
                 {
                     case 'Z': // ReadyForQuery: length (always 0) + empty body
                         ReadN(ReadI32());
+                        // A result set with no 'C' tag still belongs to the caller.
+                        if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
+                        AfterZHook?.Invoke();
+                        _inStep = true;
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
                         // be surfaced as this statement's failure.
@@ -857,15 +1357,26 @@ public sealed class WireProtocol : IDisposable
                         {
                             string why = _extRefused;
                             _extRefused = null;
+                            // #155: a client-side refusal with the stream in
+                            // step; the server statement did not fail.
+                            LastRefusedInStep = true;
                             throw new SmartWireException(why);
                         }
-                        return res;
-                    case 'I': // EmptyQueryResponse: no length field
-                        return res;
+                        return lastSet;
+                    case 'I':
+                        // EmptyQueryResponse. Measured on NPS 7.2 and 11.2
+                        // (#155): 'I' + marker + int32 length 1 + NUL, then
+                        // 'Z'. Read the body and go on to 'Z'. A return here
+                        // left 'Z' in the stream, so every later statement
+                        // read the answer of the statement before it.
+                        ReadN(ReadI32());
+                        break;
                     case 'T': // row descriptor
                     {
                         var body = ReadN(ReadI32());
-                        res = Malformed("'T' row descriptor", () =>
+                        // A 'T' with no 'C' before it: keep the earlier set.
+                        if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
+                        res = lastSet = Malformed("'T' row descriptor", () =>
                         {
                             var p = new Cursor(body);
                             int n = p.I16();
@@ -921,8 +1432,16 @@ public sealed class WireProtocol : IDisposable
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
-                        ParseCommandTag(Encoding.UTF8.GetString(ReadN(ReadI32())));
+                    {
+                        // #155: 'C' ends one statement of the query text.
+                        string tag = Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+                        ParseCommandTag(tag);
+                        LastTags.Add(tag);
+                        if (tag == "*ABORT STATE*") SawAbortState = true;
+                        LastResults.Add(new NpsStatementResult(res, LastUpdateCount, tag));
+                        res = null;
                         break;
+                    }
                     case 'E':
                     {
                         // Server error. Drain to ReadyForQuery BEFORE throwing
@@ -930,12 +1449,17 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         string emsg = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
                         DrainToReady();
+                        // #155: a containment refusal of this statement goes
+                        // into this error; it must not fail the next statement.
+                        if (_extRefused is not null)
+                        {
+                            emsg += "; the driver also refused: " + _extRefused;
+                            _extRefused = null;
+                        }
                         throw new SmartWireException(emsg);
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)
-                        // 9.7: keep only the last MaxNotices of one statement
-                        if (LastNotices.Count >= MaxNotices) LastNotices.RemoveAt(0);
-                        LastNotices.Add(Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim());
+                        AddNotice(ReadN(ReadI32()));
                         break;
                     case 'P': case 'L': // portal / log
                         ReadN(ReadI32());
@@ -990,9 +1514,10 @@ public sealed class WireProtocol : IDisposable
         {
             byte r = ReadByte();
             ReadN(4);
-            if (r == 'I') continue;
-            ReadN(ReadI32());
-            if (r == 'Z') return;
+            // Every message here has a length, 'I' too (#155, measured).
+            var body = ReadN(ReadI32());
+            if (r == 'N') AddNotice(body); // #155: keep a notice after the error
+            if (r == 'Z') { _inStep = true; return; }
         }
     }
 
@@ -1603,6 +2128,7 @@ public sealed class WireProtocol : IDisposable
         try { _s.Dispose(); } catch { /* closing */ }
         _tcp?.Dispose();
         _tcp = null;
+        _streamOnly = false; // a test stream is closed too
     }
 
     // ---- helpers -------------------------------------------------------------

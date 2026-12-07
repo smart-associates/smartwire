@@ -7,6 +7,11 @@ wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+Requirements: Elixir 1.14 or later and Erlang/OTP 23 or later. Elixir 1.14
+needs OTP 23. The TLS client offers TLS 1.3 (#134), which OTP supports from
+OTP 22. We test on OTP 26 (CI and the live tests). We did not test OTP 27
+or OTP 28.
+
 ## Quick start
 
 ```elixir
@@ -24,6 +29,36 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 :ok = SmartWire.close(conn)
 ```
+
+Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
+(connect option, default 30 000). When a statement runs longer, the driver
+does not close the socket, because NPS 7.2 restarts when a client closes
+mid-query. It sends the NPS cancel request on a new connection (in
+plaintext, as NPS requires; it carries only the session key), reads the
+answer to its end within 10 s, rolls back a transaction that a cancelled
+`BEGIN` or `COMMIT` left open, and returns `{:error, "timeout: ..."}`. Only
+if that fails does it close the connection. `SmartWire.cancel(conn)` stops
+a running statement from another process. If the statement has not ended
+5 s after the cancel request, the driver sends it once more, because a first
+cancel can be lost. The cancel request goes to the connected peer address,
+not to a new DNS lookup. `SmartWire.close(conn)` from another process while
+a statement runs cancels and drains that statement first.
+
+Limit: the socket belongs to the process that called `connect/1`. If that
+process, or a process that runs a statement, is killed while the statement
+runs (`Task.shutdown`, a supervisor kill, a linked crash), the socket closes
+under the running query, and an NPS 7.2 system restarts. Do not kill a
+process that runs a statement. Call `SmartWire.cancel(conn)` or
+`SmartWire.close(conn)` from another process, and let the statement end.
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver logs one `Logger.warning` per such
+connection. Pass `require_forward_secrecy: true` to refuse the session: the
+driver closes the socket before any authentication byte and returns
+`{:error, message}` with the protocol and cipher. The option also needs a TLS session. With it, `security_level:` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

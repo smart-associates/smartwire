@@ -10,6 +10,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use crate::cancel::{self, CancelHandle, CancelTarget};
 use crate::extopen::{self, OpenFail};
 use crate::hash;
 use crate::kerberos;
@@ -91,6 +92,17 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// (#158) The SQLSTATE of a driver error that has one, for example
+    /// `"25P02"` (statement refused in an aborted transaction) or `"40000"`
+    /// (COMMIT of a failed transaction rolled back). The message starts with
+    /// the code in brackets: `"[25P02] ..."`. Server errors give `None`.
+    pub fn sqlstate(&self) -> Option<&str> {
+        let s = self.0.strip_prefix('[')?;
+        let code = s.get(..5)?;
+        (s[5..].starts_with("] ") && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+    }
+}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self { Error(format!("io: {e}")) }
 }
@@ -117,6 +129,74 @@ impl Rows {
     /// upper case on NPS, so case-insensitive lookup is what users expect).
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// (#134) The negotiated TLS session of a connection; see
+/// [`Connection::tls_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The protocol as OpenSSL names it, for example `"TLSv1.2"`.
+    pub protocol: String,
+    /// The cipher suite as OpenSSL names it, for example `"AES256-SHA256"`.
+    pub cipher: String,
+    /// False when the key exchange is RSA (TLS 1.2 suites without ECDHE or
+    /// DHE): a recorded session can then be decrypted later with the
+    /// server's RSA key. TLS 1.3 is always forward secret.
+    pub forward_secret: bool,
+}
+
+/// (#158) The result of ONE statement of the SQL text that
+/// [`Connection::query_all`] ran, in statement order.
+#[derive(Debug, Default)]
+pub struct StatementResult {
+    /// The result set, for a row-returning statement; `None` otherwise.
+    pub rows: Option<Rows>,
+    /// The command tag, for example `"INSERT 0 5"`, `"SELECT"` or `"CREATE TABLE"`.
+    /// Empty when the server sent rows but no tag.
+    pub tag: String,
+    /// The affected-row count from the tag (INSERT, UPDATE, DELETE); -1 when
+    /// the tag has no count.
+    pub update_count: i64,
+}
+
+/// (#158) An open transaction, from [`Connection::transaction`]. It
+/// dereferences to the [`Connection`], so run statements through it. Drop
+/// without [`Transaction::commit`] rolls back. If that ROLLBACK fails, the
+/// drop closes the connection, so no later statement runs in a transaction
+/// of unknown state; every later call then fails with "connection closed".
+pub struct Transaction<'a> {
+    conn: &'a mut Connection,
+    done: bool,
+}
+
+impl Transaction<'_> {
+    /// Commit; see [`Connection::commit`] for the failed-transaction case.
+    pub fn commit(mut self) -> Result<()> {
+        self.done = true;
+        self.conn.commit()
+    }
+    /// Roll back.
+    pub fn rollback(mut self) -> Result<()> {
+        self.done = true;
+        self.conn.rollback()
+    }
+}
+
+impl std::ops::Deref for Transaction<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection { self.conn }
+}
+impl std::ops::DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Connection { self.conn }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.done || !self.conn.in_tx || self.conn.closed { return; }
+        if self.conn.rollback().is_err() {
+            self.conn.close_stream();
+        }
     }
 }
 
@@ -221,6 +301,27 @@ pub struct ConnectOpts {
     /// ticket cache should see a Kerberos error, not a confusing password
     /// rejection using a `password` field they never set.
     pub kerberos: bool,
+    /// (#134) Refuse a TLS session without forward secrecy (RSA key
+    /// exchange, as NPS 7.2 negotiates). The driver closes the socket after
+    /// the TLS handshake, BEFORE any authentication message, and the error
+    /// names the protocol and the cipher. Default false: such a session
+    /// connects with one warning on stderr.
+    ///
+    /// The option demands TLS: a cleartext session is worse than a TLS
+    /// session without forward secrecy. With `security_level` 0 (prefer
+    /// unsecured, the default) the driver asks for TLS as level 2 does.
+    /// When the server declines TLS, the driver refuses before any login
+    /// byte. With `security_level` 1 (only unsecured) it refuses before any
+    /// network I/O. Each refusal closes the socket. Needs the `tls` feature.
+    pub require_forward_secrecy: bool,
+}
+
+/// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
+/// database, user and password. Build options with
+/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
+/// field added in a later release does not break your code.
+impl Default for ConnectOpts {
+    fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
 
 impl ConnectOpts {
@@ -236,6 +337,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: false,
+            require_forward_secrecy: false,
         }
     }
 
@@ -256,6 +358,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: true,
+            require_forward_secrecy: false,
         }
     }
 }
@@ -295,6 +398,40 @@ pub struct Connection {
     /// `closed` makes every later call fail at once.
     ext_load_error: Option<String>,
     closed: bool,
+    /// (#158) NoticeResponse texts of the last statement, oldest first.
+    notices: Vec<String>,
+    /// (#158) The statement results of the running (or the last failed)
+    /// query; see [`Connection::take_partial_results`].
+    results: Vec<StatementResult>,
+    /// (#158) A transaction is open on the server. NPS sends no transaction
+    /// status in ReadyForQuery, so the driver follows the command tags:
+    /// BEGIN opens, COMMIT and ROLLBACK close.
+    in_tx: bool,
+    /// (#158) A statement failed inside the open transaction. The server
+    /// now ignores every statement (tag *ABORT STATE*) and turns COMMIT
+    /// into a rollback, so the driver refuses all but ROLLBACK.
+    tx_failed: bool,
+    /// (#134) The TLS session, when the connection uses TLS.
+    tls_info: Option<TlsInfo>,
+    /// (#188) Address, pid and key for a CancelRequest ('K' at login).
+    pub(crate) cancel_target: Option<CancelTarget>,
+    /// (#188) The deadline state that the query stream ([`cancel::Timed`])
+    /// shares. `None` before the login ends and after the close.
+    pub(crate) timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+    /// (#188) The query timeout of every call; `None` = no limit.
+    query_timeout: Option<std::time::Duration>,
+    /// (#188) The running call, shared with every [`CancelHandle`].
+    run_state: std::sync::Arc<cancel::RunState>,
+    /// (#158) The last BEGIN/COMMIT/ROLLBACK tag of the running query.
+    last_tx_tag: Option<&'static str>,
+    /// (#158) The running query got the tag *ABORT STATE*.
+    saw_abort_state: bool,
+    /// (#158) The running query got a server ErrorResponse 'E'. Only such an
+    /// error fails a transaction: a client-side refusal sends nothing.
+    server_error: bool,
+    /// (#158) The running query read its ReadyForQuery 'Z', so the stream is
+    /// in step. An error before 'Z' closes the connection.
+    reached_ready: bool,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -321,6 +458,47 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#134) Shuts the socket down when `connect` fails, so a refusal never
+/// leaves the session open at the server. `connect` disarms it on success.
+struct ShutdownOnError(Option<TcpStream>);
+impl Drop for ShutdownOnError {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() { let _ = s.shutdown(std::net::Shutdown::Both); }
+    }
+}
+
+/// (#134) require_forward_secrecy and a session that would be cleartext.
+const FS_NEEDS_TLS: &str = "require_forward_secrecy needs a TLS session, but the server declined TLS \
+    (or the security level allows cleartext); the connection was closed before authentication.";
+
+/// (#158) The tag NPS gives a statement that it ignored in an aborted transaction.
+const ABORT_STATE: &str = "*ABORT STATE*";
+/// (#158) The error for a statement refused in an aborted transaction.
+const TX_ABORTED: &str = "[25P02] the transaction is aborted because an earlier statement failed; roll back";
+
+/// (#158) True when the first keyword of `sql`, after blanks and comments,
+/// is `kw` (ASCII, any case).
+fn first_keyword_is(sql: &str, kw: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; }
+        else if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+        } else if b[i..].starts_with(b"/*") {
+            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+        } else { break; }
+    }
+    let end = i + kw.len();
+    end <= b.len() && b[i..end].eq_ignore_ascii_case(kw.as_bytes())
+        && b.get(end).map_or(true, |c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+}
+
+/// (#158) At most this many notices are kept per statement; older ones drop.
+/// GROOM and long EXPLAIN plans can send many, and memory must stay bounded.
+pub const MAX_NOTICES: usize = 100;
+/// (#158) Notices keep at most this many bytes per call; older ones drop.
+pub const MAX_NOTICE_BYTES: usize = 1 << 20;
 fn malformed(what: impl std::fmt::Display) -> Error { Error(format!("{MALFORMED}{what}")) }
 /// Bounds-checked sub-slice b[o..o+n].
 fn sl(b: &[u8], o: usize, n: usize) -> Result<&[u8]> {
@@ -633,9 +811,30 @@ impl Connection {
     /// HSV2 handshake (announcing ODBC, the master key) → authentication →
     /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
     pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        // (#134) security_level 1 never attempts TLS: refuse at once.
+        if opts.require_forward_secrecy && opts.security_level == 1 {
+            return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
+        }
         let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
             .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
         tcp.set_nodelay(true).ok();
+        // (#188) The cancel request goes to the same address, and a clone of
+        // the socket sets its receive timeout (also under TLS: same socket).
+        let peer = tcp.peer_addr().ok();
+        // A connection without the clone could not enforce a query timeout,
+        // so the failure is an error, not a silent loss of the timeout.
+        let ctl = tcp.try_clone()
+            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
+                                       opts.host, opts.port)))?;
+        // (#134) Every refusal and every other failure below closes the
+        // socket: the guard shuts it down unless the connect succeeds. (A
+        // TLS session that drops its stream must not leave the fd open.)
+        let mut guard = ShutdownOnError(Some(tcp.try_clone()
+            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket: {e}", opts.host, opts.port)))?));
+        // (#134) require_forward_secrecy ASKS for TLS: "prefer unsecured" (0)
+        // is sent as "prefer secured" (2), or the server answers 'N' to the
+        // unsecured preference and the option refuses a server with TLS.
+        let level = if opts.require_forward_secrecy && opts.security_level == 0 { 2 } else { opts.security_level };
         #[cfg(unix)]
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
@@ -643,7 +842,11 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
-            ext_load_error: None, closed: false,
+            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
+            server_error: false, reached_ready: false, tls_info: None,
+            cancel_target: None, timer: None, query_timeout: None,
+            run_state: Default::default(),
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -670,9 +873,14 @@ impl Connection {
 
         // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
         // upgrade the socket in place; 'N' = proceed in the clear.
-        c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &opts.security_level.to_be_bytes()[..]].concat())?;
+        c.send(&[&HSV2_SSL_NEGOTIATE.to_be_bytes()[..], &level.to_be_bytes()[..]].concat())?;
         match c.read_byte()? {
             b'N' => {
+                // (#134) The caller asked for forward secrecy, and cleartext
+                // has none: refuse before the USER message.
+                if opts.require_forward_secrecy {
+                    return Err(Error(FS_NEEDS_TLS.into()));
+                }
                 // The answer arrives in CLEARTEXT, before any TLS exists: an
                 // on-path attacker can flip 'S' to 'N' and strip the
                 // encryption the caller demanded. Level 3 means "only secured
@@ -690,13 +898,15 @@ impl Connection {
             }
             b'S' => {
                 c.send(&[&HSV2_SSL_CONNECT.to_be_bytes()[..], &0i32.to_be_bytes()[..]].concat())?;
-                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref())?;
+                // (#134) A refused session (require_forward_secrecy) returns
+                // here, before the USER message: no auth bytes are sent.
+                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref(),
+                              opts.require_forward_secrecy)?;
             }
             b'E' => {
                 let msg = c.read_error_body()?;
                 return Err(Error(format!(
-                    "secure_session: authentication failed: {msg} (frame 'E', securityLevel {})",
-                    opts.security_level)));
+                    "secure_session: authentication failed: {msg} (frame 'E', securityLevel {level})")));
             }
             other => return Err(Error(format!("secure_session: bad byte 0x{other:02x}"))),
         }
@@ -788,7 +998,12 @@ impl Connection {
             }
             match r {
                 b'R' => { c.read_n(4)?; }
-                b'K' => { c.read_n(8)?; }
+                b'K' => { // BackendKeyData: pid, secret key (#188: for the cancel)
+                    let b = c.read_n(8)?;
+                    let pid = i32::from_be_bytes(b[0..4].try_into().unwrap());
+                    let key = i32::from_be_bytes(b[4..8].try_into().unwrap());
+                    c.cancel_target = peer.map(|addr| CancelTarget { addr, pid, key });
+                }
                 b'Z' => break,
                 b'E' => {
                     let e = c.read_up_to(500);
@@ -803,18 +1018,21 @@ impl Connection {
         // tuples keep the stored encoding — see decode paths) + ISO dates.
         c.query("set nz_encoding to 'utf8'")?;
         c.query("set DateStyle to 'ISO'")?;
+        // (#188) From now on every read goes through the deadline stream.
+        c.install_timer(Some(Box::new(ctl)));
+        guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
 
     /// Placeholder that the `tls` feature replaces; without it, refuse
     /// honestly rather than silently continue unencrypted.
     #[cfg(not(feature = "tls"))]
-    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>, _require_fs: bool) -> Result<()> {
         Err(Error("server requires TLS: rebuild with the 'tls' feature (OpenSSL)".into()))
     }
 
     #[cfg(feature = "tls")]
-    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>, require_fs: bool) -> Result<()> {
         // Swap a dummy in so we can move the TcpStream box into the TLS
         // session (which must keep it alive — dropping it would close the
         // socket OpenSSL is now driving via the raw fd).
@@ -833,7 +1051,8 @@ impl Connection {
         let plain: Box<dyn Stream> = std::mem::replace(&mut self.s, Box::new(Closed));
         let mode = crate::tls::SslVerify::parse(verify)?;
         let tls = crate::tls::SslStream::connect_verified(
-            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root)?;
+            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root, require_fs)?;
+        self.tls_info = Some(tls.info.clone());
         self.s = Box::new(tls);
         Ok(())
     }
@@ -842,29 +1061,350 @@ impl Connection {
 
     /// Run a SQL statement. Returns `Some(Rows)` for row-returning statements,
     /// `None` for DDL/DML (check [`Connection::last_update_count`]).
+    ///
+    /// (#158) `query` returns ONE result set. When the SQL text gives two or
+    /// more (for example `SELECT 1; SELECT 2`), it returns an error and the
+    /// connection stays usable: use [`Connection::query_all`] for such SQL.
+    /// Statements without rows may come with it (`INSERT ...; SELECT ...`).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
-        if self.closed { return Err(Error("connection closed".into())); } // (#29)
-        let result = self.query_inner(sql);
-        // (#65) After a malformed message the stream position is unknown.
-        if matches!(&result, Err(e) if e.0.starts_with(MALFORMED)) {
-            self.closed = true;
-            self.s = Box::new(ClosedStream);
-            self.ext_load_error = None;
-            return result;
+        let results = self.run(sql)?;
+        let sets = results.iter().filter(|r| r.rows.is_some()).count();
+        if sets > 1 {
+            // The count is known only after the server ran the SQL (a
+            // client-side count of statements is not reliable: comments,
+            // literals, procedure bodies). So the statements DID run: say so,
+            // and keep every result for take_partial_results().
+            self.results = results;
+            return Err(Error(format!(
+                "query: the SQL returned {sets} result sets and query() returns one; all its \
+                 statements were executed (their changes took effect as usual). Read every \
+                 result with take_partial_results(), and use query_all() for such SQL")));
         }
+        Ok(results.into_iter().find_map(|r| r.rows))
+    }
+
+    /// (#158) Run SQL text that can hold more than one statement and return
+    /// the result of EVERY statement, in order: each result set and each
+    /// update count. [`Connection::last_update_count`] holds the count of the
+    /// last statement.
+    ///
+    /// The server stops at the first statement that fails and runs none
+    /// after it. Then this returns the error, and
+    /// [`Connection::take_partial_results`] gives the results of the
+    /// statements before it.
+    ///
+    /// Measured on NPS 7.2 and 11.2: outside a transaction, each statement
+    /// commits on its own, so the statements before the failed one STAY
+    /// committed (`INSERT ...; SELECT 1/0` keeps the row). Inside a
+    /// transaction (see [`Connection::transaction_failed`]), the failure
+    /// aborts it, and their changes are lost at the rollback.
+    pub fn query_all(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        self.run(sql)
+    }
+
+    /// (#158) After [`Connection::query_all`] (or `query`) failed: the
+    /// results of the statements that completed before the failure, or every
+    /// result when `query` refused SQL with more than one result set. Empty
+    /// after a call that succeeded. Each call takes the results out. When
+    /// [`Connection::transaction_failed`] is true, these statements ran in a
+    /// failed transaction and their changes will not be committed.
+    pub fn take_partial_results(&mut self) -> Vec<StatementResult> {
+        std::mem::take(&mut self.results)
+    }
+
+    // ---- transactions (#158) ------------------------------------------------
+    //
+    // Measured on NPS 7.2 and 11.2: after an error inside a transaction the
+    // server answers every later statement with the tag *ABORT STATE* and
+    // no error, and answers COMMIT with "COMMIT" but rolls back. Its
+    // ReadyForQuery has no transaction-status byte. So the driver keeps the
+    // state itself, from the command tags, for the API below AND for
+    // BEGIN/COMMIT/ROLLBACK in SQL text.
+
+    /// Open a transaction (sends BEGIN). Errors: `25001` when one is
+    /// already open, `25P02` when the open one failed (roll it back first).
+    pub fn begin(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when refused
+        if self.tx_failed { return Err(Error(TX_ABORTED.into())); }
+        if self.in_tx {
+            return Err(Error("[25001] begin: a transaction is already open; nothing was sent".into()));
+        }
+        self.run("BEGIN")?;
+        if !self.in_tx {
+            return Err(Error("[25000] begin: the server did not answer BEGIN; no transaction is open".into()));
+        }
+        Ok(())
+    }
+
+    /// Commit the open transaction. When a statement in it failed, the
+    /// driver sends ROLLBACK and returns `40000`: nothing is committed.
+    /// Without an open transaction it returns `25000` and sends nothing.
+    pub fn commit(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when refused
+        if !self.in_tx {
+            return Err(Error("[25000] commit: no transaction is open; nothing was sent".into()));
+        }
+        if self.tx_failed { return Err(self.roll_back_failed_tx()); }
+        match self.run("COMMIT") {
+            Err(e) => {
+                // The state is unknown: end it, so the next statement starts clean.
+                if self.in_tx {
+                    if let Err(re) = self.run("ROLLBACK") {
+                        return Err(Error(format!("[40000] COMMIT failed: {e}; the ROLLBACK after it failed too: {re}")));
+                    }
+                }
+                Err(Error(format!("[40000] COMMIT failed, the transaction is rolled back: {e}")))
+            }
+            Ok(_) if self.in_tx => Err(Error(
+                "[40000] COMMIT did not end the transaction: the server sent no COMMIT tag".into())),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Roll back the open transaction (sends ROLLBACK). Without an open
+    /// transaction this does nothing and sends nothing.
+    pub fn rollback(&mut self) -> Result<()> {
+        self.notices.clear();   // per call, also when nothing is sent
+        if !self.in_tx { return Ok(()); }
+        self.run("ROLLBACK")?;
+        if self.in_tx {
+            return Err(Error("[25000] ROLLBACK did not end the transaction: the server sent no ROLLBACK tag".into()));
+        }
+        Ok(())
+    }
+
+    /// True while a transaction is open on the server (from the API or from
+    /// BEGIN in SQL text).
+    pub fn in_transaction(&self) -> bool { self.in_tx }
+
+    /// True when a statement failed inside the open transaction. Every
+    /// statement except ROLLBACK then fails with `25P02` and is not sent.
+    pub fn transaction_failed(&self) -> bool { self.tx_failed }
+
+    /// Open a transaction and return a guard. Run statements through the
+    /// guard (it dereferences to the connection), then call
+    /// [`Transaction::commit`]. A guard dropped without commit or rollback
+    /// rolls back.
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.begin()?;
+        Ok(Transaction { conn: self, done: false })
+    }
+
+    /// (#158) Run `sql` and follow the transaction state from its tags.
+    fn run(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        // (#158) Notices belong to one call: clear them before any refusal,
+        // or a refused call shows the notices of the call before it.
+        self.notices.clear();
+        if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
+            self.results.clear();
+            if first_keyword_is(sql, "COMMIT") {
+                return Err(self.roll_back_failed_tx());
+            }
+            // Do not send it: the server would ignore it and answer with
+            // no error, so any answer would read as success.
+            return Err(Error(TX_ABORTED.into()));
+        }
+        self.server_error = false;
+        self.last_tx_tag = None;
+        self.saw_abort_state = false;
+        // (#188) A CancelHandle sends only while this call runs.
+        let call = self.run_state.begin();
+        // A local handle: a close inside the call drops self.timer.
+        let timer = self.timer.clone();
+        if let Some(t) = &timer { t.borrow_mut().start(self.query_timeout); }
+        let mut result = self.run_untracked(sql);
+        let (timed_out, cancel_sent, cancel_error) = match &timer {
+            Some(t) => t.borrow_mut().finish(),
+            None => (false, false, None),
+        };
+        // end() waits for a cancel in flight, so it cannot hit the next call.
+        let handle_hit = self.run_state.end(call);
+        // Only a cancel request that was really sent counts.
+        let cancelled = cancel_sent || handle_hit;
+        if timed_out {
+            if let Err(e) = &result {
+                let how = match &cancel_error {
+                    Some(c) => format!("the cancel request failed ({c})"),
+                    None => "the driver cancelled the query".to_string(),
+                };
+                let end = if self.closed {
+                    "; the answer did not end in time, so the driver closed the connection"
+                } else { "; the connection is usable" };
+                result = Err(Error(format!("[57014] query timeout after {:?}: {how}{end}. Server: {}",
+                                           self.query_timeout.unwrap_or_default(), e.0)));
+            }
+        }
+        // A closed connection has no transaction: the server rolls it back,
+        // and close_stream() cleared the state.
+        if self.closed { return result; }
+        // The tags first: "BEGIN; <bad>" opens a transaction before the
+        // error, "COMMIT; <bad>" ends it before the error.
+        let began_here = self.last_tx_tag == Some("BEGIN");
+        match self.last_tx_tag.take() {
+            Some("BEGIN") => { self.in_tx = true; self.tx_failed = false; }
+            Some(_) => { self.in_tx = false; self.tx_failed = false; }
+            None => {}
+        }
+        // Only a SERVER error aborts the transaction. A client-side refusal
+        // (empty SQL) sent nothing, and a refused external-table path with no
+        // server error left the server statement successful.
+        if self.server_error && self.in_tx { self.tx_failed = true; }
+        // (#188) The cancel hit this call after its BEGIN, or hit a COMMIT:
+        // a transaction is open that the caller did not keep. Roll it back
+        // within the SAME drain deadline: the ROLLBACK, its cancel and its
+        // drain all end by it (no new query timeout).
+        if cancelled && result.is_err() && self.in_tx && (began_here || first_keyword_is(sql, "COMMIT")) {
+            if let Some(t) = &timer {
+                let mut t = t.borrow_mut();
+                let cap = t.drain_end.unwrap_or_else(|| std::time::Instant::now() + t.drain);
+                t.next_cap = Some(cap);
+            }
+            let rb = self.run("ROLLBACK");
+            if let Err(e) = result {
+                return Err(Error(match rb {
+                    Ok(_) => format!("{}. The open transaction was rolled back.", e.0),
+                    Err(re) => format!("{}. The ROLLBACK of the open transaction failed: {}", e.0, re.0),
+                }));
+            }
+        }
+        if std::mem::take(&mut self.saw_abort_state) && result.is_ok() {
+            if self.in_tx { self.tx_failed = true; }
+            self.results.clear();
+            return Err(Error(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
+        }
+        result
+    }
+
+    /// COMMIT of a failed transaction: send ROLLBACK, because the server
+    /// would answer COMMIT with "COMMIT" and roll back in silence. The
+    /// returned error says that nothing was committed.
+    fn roll_back_failed_tx(&mut self) -> Error {
+        match self.run("ROLLBACK") {
+            Ok(_) => Error("[40000] the transaction was rolled back, not committed: a statement in it failed".into()),
+            Err(e) => Error(format!(
+                "[40000] the transaction was not committed (a statement in it failed), and the ROLLBACK failed: {e}")),
+        }
+    }
+
+    fn run_untracked(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        self.results.clear();
+        if self.closed { return Err(Error("connection closed".into())); } // (#29)
+        // (#158) Refuse empty or blank SQL on the client and send nothing.
+        // There is nothing to run, and an empty query is almost always a
+        // caller defect (an unset variable, a failed template), so it must
+        // not read as a successful statement.
+        if sql.trim().is_empty() {
+            return Err(Error("empty SQL: the statement is empty or only blanks; nothing was sent".into()));
+        }
+        // (#158) The simple-query message ends the SQL text at the first NUL,
+        // so the server would run only the part before it ("\0" alone gives
+        // an EmptyQueryResponse). Refuse instead of running a different
+        // statement than the caller wrote.
+        if sql.contains('\0') {
+            return Err(Error("SQL contains a NUL byte: the server would ignore the text after it; \
+                              nothing was sent".into()));
+        }
+        self.reached_ready = false;
+        let result = self.query_inner(sql).map(|()| std::mem::take(&mut self.results));
         // (#29) The load could not read its client file. The server ends the
         // session after our ERROR frame, so the result of the statement is
         // its "rolled back" error or the closed socket; the file error is the
         // cause. Close the stream so the next call fails at once.
         if let Some(why) = self.ext_load_error.take() {
-            self.closed = true;
-            self.s = Box::new(ClosedStream);
+            self.close_stream();
             return Err(Error(why));
+        }
+        // (#65, #158) An error before 'Z' (a malformed message, an unknown
+        // message type, 'D' before 'T', a server cancel, an I/O error) leaves
+        // the stream position unknown: later queries would read old answers
+        // and old tags. Close the connection.
+        if result.is_err() && !self.reached_ready {
+            self.close_stream();
         }
         result
     }
 
-    fn query_inner(&mut self, sql: &str) -> Result<Option<Rows>> {
+    /// End the connection on the client: every later call fails with
+    /// "connection closed". The server rolls back an open transaction when
+    /// the socket closes, so the transaction state is cleared too.
+    fn close_stream(&mut self) {
+        self.closed = true;
+        self.s = Box::new(ClosedStream);
+        // (#188) The timer holds a clone of the socket: drop it too, or the
+        // socket stays open.
+        self.timer = None;
+        self.in_tx = false;
+        self.tx_failed = false;
+        self.ext_refused = None;
+        self.ext_load_error = None;
+    }
+
+    /// (#158) The NoticeResponse texts of the last call (`query`,
+    /// `query_all`, `execute`, ...), oldest first, for all statements of
+    /// its SQL text together. At most [`MAX_NOTICES`] notices and
+    /// [`MAX_NOTICE_BYTES`] bytes are kept; the oldest drop first. NPS gives
+    /// EXPLAIN plans, SHOW answers, GROOM progress and warnings such as a
+    /// nested BEGIN only as notices. A failed call keeps the notices that
+    /// came before its error.
+    pub fn notices(&self) -> &[String] { &self.notices }
+
+    /// (#134) The negotiated TLS protocol and cipher, and whether the session
+    /// is forward secret. `None` when the connection does not use TLS.
+    pub fn tls_info(&self) -> Option<&TlsInfo> { self.tls_info.as_ref() }
+
+    /// (#188) Limit the time of every later call; `None` (or zero) removes
+    /// the limit. NPS has no statement timeout of its own (measured).
+    ///
+    /// When the time is up, the driver does NOT close the socket: on NPS 7.2
+    /// a socket closed under a running query aborts the backend and restarts
+    /// the system. It sends a cancel request on a new socket and waits up to
+    /// 5 s for the server to confirm it, then reads the answer of the query
+    /// to its end within ONE 10 s deadline. The call then fails with
+    /// SQLSTATE `57014`, and the connection stays usable. Only when that
+    /// drain does not end in time does the driver close the connection.
+    /// If the cancel lands after a BEGIN of the same call, or on a COMMIT,
+    /// the driver rolls the open transaction back. The ROLLBACK must end by
+    /// the same drain deadline, so the worst case is the timeout + 5 s for
+    /// the cancel + 10 s.
+    /// A query that ended on its own just as the time ran out returns its
+    /// normal result.
+    pub fn set_query_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.query_timeout = timeout.filter(|t| !t.is_zero());
+    }
+
+    /// (#188) The query timeout; see [`Connection::set_query_timeout`].
+    pub fn query_timeout(&self) -> Option<std::time::Duration> { self.query_timeout }
+
+    /// (#188) A handle that cancels the running query from another thread;
+    /// see [`CancelHandle`]. `None` when the server sent no BackendKeyData.
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
+        self.cancel_target.map(|target| CancelHandle { target, run: self.run_state.clone() })
+    }
+
+    /// (#188) Put the deadline stream around the query stream.
+    pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
+        let st = std::rc::Rc::new(std::cell::RefCell::new(cancel::TimerState::new(self.cancel_target, ctl)));
+        let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
+        self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
+        self.timer = Some(st);
+    }
+
+    /// Keep a notice within the count and byte caps, dropping the oldest.
+    fn push_notice(&mut self, mut text: String) {
+        if text.len() > MAX_NOTICE_BYTES {
+            let mut cut = MAX_NOTICE_BYTES;
+            while !text.is_char_boundary(cut) { cut -= 1; }
+            text.truncate(cut);
+        }
+        self.notices.push(text);
+        let mut total: usize = self.notices.iter().map(String::len).sum();
+        while self.notices.len() > MAX_NOTICES || total > MAX_NOTICE_BYTES {
+            total -= self.notices.remove(0).len();
+        }
+    }
+
+    /// Send `sql` and read every answer up to 'Z' into `self.results`.
+    fn query_inner(&mut self, sql: &str) -> Result<()> {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -874,6 +1414,7 @@ impl Connection {
         self.s.write_all(&msg)?;
         self.s.flush()?;
 
+        // The result set of the statement being read ('T' seen, 'C' not yet).
         let mut rows: Option<Rows> = None;
         self.last_update_count = -1;
         self.dbos = None; // descriptor is per-statement
@@ -888,13 +1429,25 @@ impl Connection {
                     // in sync and a recorded refusal can now be surfaced.
                     if let Some(why) = self.ext_refused.take() {
                         self.read_body()?;
+                        self.reached_ready = true;
                         return Err(Error(why));
                     }
                     let len = self.read_i32()? as usize;
                     self.read_n(len)?;
-                    return Ok(rows);
+                    self.reached_ready = true;
+                    // Rows with no 'C' tag still belong to the caller.
+                    if let Some(rs) = rows.take() {
+                        self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
+                    }
+                    return Ok(());
                 }
-                b'I' => return Ok(rows), // EmptyQueryResponse: no length field
+                // EmptyQueryResponse, for SQL that is empty for the server.
+                // Measured on NPS 7.2 and 11.2: the marker, an int32 length
+                // (1) and a body (one NUL), then 'Z'. (#158) Read the body,
+                // and do NOT return here: returning left the 'Z' in the
+                // stream, so every later query read the answer of the query
+                // before it.
+                b'I' => { self.read_body()?; }
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
                     let mut p = Cursor::new(&body);
@@ -907,6 +1460,12 @@ impl Connection {
                         let oid = p.i32()?;
                         p.i16()?; p.i32()?; p.u8()?; // typlen, atttypmod, format
                         cols.push(Column { name, oid });
+                    }
+                    // (#158) Each 'T' starts the result set of a new
+                    // statement. Overwriting `rows` dropped the earlier sets
+                    // of multi-statement SQL in silence.
+                    if let Some(rs) = rows.take() {
+                        self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
                     rows = Some(Rows { columns: cols, rows: Vec::new() });
                 }
@@ -942,17 +1501,35 @@ impl Connection {
                 }
                 b'C' => { // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
                     let body = self.read_body()?;
-                    self.parse_command_tag(&String::from_utf8_lossy(&body));
+                    let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    self.parse_command_tag(&tag);
+                    // (#158) The tag ends one statement: keep its result.
+                    self.results.push(StatementResult {
+                        rows: rows.take(), tag, update_count: self.last_update_count });
+                    self.dbos = None; // the next statement sends its own descriptor
                 }
                 b'E' => { // server error. Drain to ReadyForQuery BEFORE
                           // returning, or the connection desyncs one message
                           // per statement (found live on the JDBC port).
                     let body = self.read_body()?;
-                    let msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    let mut msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    self.server_error = true;
+                    // (#158) A path refusal recorded earlier in this statement
+                    // belongs to it. Left set, it failed the NEXT query.
+                    if let Some(why) = self.ext_refused.take() {
+                        msg = format!("{msg} (the client also refused an external-table path: {why})");
+                    }
                     self.drain_to_ready()?;
+                    self.reached_ready = true;
                     return Err(Error(msg));
                 }
-                b'N' | b'P' | b'L' => { // notice / portal / log: skip body
+                b'N' => { // (#158) notice: keep the text. EXPLAIN and SHOW
+                          // answer ONLY with notices, so skipping them lost
+                          // the whole answer.
+                    let body = self.read_body()?;
+                    self.push_notice(String::from_utf8_lossy(&body).trim_matches('\0').trim_end().to_string());
+                }
+                b'P' | b'L' => { // portal / log: skip body
                     self.read_body()?;
                 }
                 // ---- external-table data channel (REMOTESOURCE 'odbc') ----
@@ -981,12 +1558,12 @@ impl Connection {
     }
 
     /// After a server error: consume messages up to ReadyForQuery so the
-    /// connection stays usable. Only length-framed messages follow an error.
+    /// connection stays usable. Every message here is length-framed, 'I'
+    /// too (measured on NPS 7.2 and 11.2).
     fn drain_to_ready(&mut self) -> Result<()> {
         loop {
             let r = self.read_byte()?;
             self.read_n(4)?;
-            if r == b'I' { continue; }
             self.read_body()?;
             if r == b'Z' { return Ok(()); }
         }
@@ -994,6 +1571,13 @@ impl Connection {
 
     fn parse_command_tag(&mut self, tag: &str) {
         let parts: Vec<&str> = tag.trim_matches('\0').split_whitespace().collect();
+        // (#158) BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags.
+        match parts.first().map(|h| h.to_ascii_uppercase()).as_deref() {
+            Some("BEGIN") => self.last_tx_tag = Some("BEGIN"),
+            Some("COMMIT") => self.last_tx_tag = Some("COMMIT"),
+            Some("ROLLBACK") => self.last_tx_tag = Some("ROLLBACK"),
+            _ => if tag.trim_matches('\0').trim() == ABORT_STATE { self.saw_abort_state = true; },
+        }
         self.last_update_count = match parts.as_slice() {
             ["INSERT", _oid, n, ..] => n.parse().unwrap_or(-1),
             ["UPDATE", n, ..] | ["DELETE", n, ..] => n.parse().unwrap_or(-1),
@@ -1755,7 +2339,11 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, ext_refused: None,
-            ext_load_error: None, closed: false,
+            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
+            server_error: false, reached_ready: false, tls_info: None,
+            cancel_target: None, timer: None, query_timeout: None,
+            run_state: Default::default(),
         }
     }
 
@@ -2341,6 +2929,1292 @@ mod tests {
             let p_len = 5 + "SELECT 1".len() + 1;
             assert_eq!(&got[p_len + 4..p_len + 8], &2i32.to_be_bytes(), "{bs}: EXTAB_SOCK_ERROR");
         }
+    }
+
+    // ---- (#158) scripted-server helpers ------------------------------------
+
+    /// A connection whose server already wrote `input` (the answers to every
+    /// query of the test, in order). The server side stays open, so the
+    /// test can read what the client sent.
+    fn scripted(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A thread writes, so a script larger than the socket buffer cannot block.
+        let mut w = server.try_clone().unwrap();
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = w.write_all(&input);
+            let _ = w.shutdown(std::net::Shutdown::Write);
+        });
+        (server, fake_conn(client))
+    }
+    /// Every query the client sent, as text, after the connection is dropped.
+    fn sent_queries(mut server: std::os::unix::net::UnixStream, c: Connection) -> Vec<String> {
+        use std::io::Read;
+        drop(c);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).unwrap();
+        got.split(|b| *b == 0).filter(|s| s.len() > 5 && s[0] == b'P')
+            .map(|s| String::from_utf8_lossy(&s[5..]).into_owned()).collect()
+    }
+    fn ready() -> Vec<u8> { frame(b'Z', &[]) }
+    /// EmptyQueryResponse as measured on NPS 7.2 and 11.2 (SQL "\0"): the
+    /// marker, an int32 length 1 and a 1-byte body. 'Z' follows.
+    fn empty_query() -> Vec<u8> { vec![b'I', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0] }
+    fn measured_ready() -> Vec<u8> { vec![b'Z', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0] }
+    fn tag(t: &str) -> Vec<u8> { frame(b'C', format!("{t}\0").as_bytes()) }
+    fn notice(t: &str) -> Vec<u8> { frame(b'N', format!("{t}\0").as_bytes()) }
+    fn error(t: &str) -> Vec<u8> { frame(b'E', format!("{t}\0").as_bytes()) }
+    /// The full answer to `SELECT <v>`: one int column, one row, tag, ready.
+    fn select_answer(v: &str) -> Vec<u8> {
+        let mut f = one_int_column();
+        f.extend(select_rows(&[v]));
+        f.extend(tag("SELECT"));
+        f.extend(ready());
+        f
+    }
+    fn select_rows(vals: &[&str]) -> Vec<u8> {
+        let mut f = Vec::new();
+        for v in vals {
+            let mut body = vec![0x80];
+            body.extend_from_slice(&((v.len() + 4) as i32).to_be_bytes());
+            body.extend_from_slice(v.as_bytes());
+            f.extend(frame(b'D', &body));
+        }
+        f
+    }
+    fn first_value(r: Result<Option<Rows>>) -> String {
+        let rows = r.expect("query must succeed").expect("query must return rows");
+        rows.rows[0][0].clone().expect("not NULL")
+    }
+
+    // ---- (#158 A) empty, blank and comment-only SQL ------------------------
+
+    /// NPS answers SQL that is empty for the server with 'I' and THEN 'Z'.
+    /// Returning at 'I' left the 'Z' in the stream: the next query read it
+    /// as its answer, and every later query read the answer of the one
+    /// before.
+    #[test]
+    fn comment_only_sql_keeps_the_connection_in_step() {
+        let mut input = empty_query();
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        input.extend(select_answer("43"));
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("-- c").expect("comment-only SQL is no error").is_none());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+    }
+
+    // ---- (#158 C) notices --------------------------------------------------
+
+    /// EXPLAIN and SHOW answer only with NoticeResponse 'N'. The driver
+    /// skipped every 'N', so both returned Ok(None) with no text.
+    #[test]
+    fn notices_are_kept_per_statement() {
+        let mut input = notice("NOTICE:  QUERY PLAN:");
+        input.extend(notice("NOTICE:  Node 1. [SPU Sequential Scan]"));
+        input.extend(tag("EXPLAIN"));
+        input.extend(ready());
+        input.extend(notice("NOTICE:  DATESTYLE is ISO with US (NonEuropean) conventions"));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        input.extend(select_answer("1"));
+        input.extend(notice("NOTICE:  before the error"));
+        input.extend(error("ERROR:  boom"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("EXPLAIN SELECT 1").unwrap().is_none());
+        assert_eq!(c.notices(), ["NOTICE:  QUERY PLAN:", "NOTICE:  Node 1. [SPU Sequential Scan]"]);
+        assert!(c.query("SHOW DATESTYLE").unwrap().is_none());
+        assert_eq!(c.notices(), ["NOTICE:  DATESTYLE is ISO with US (NonEuropean) conventions"]);
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert!(c.notices().is_empty(), "notices are per statement");
+        assert!(c.query("SELECT boom").is_err());
+        assert_eq!(c.notices(), ["NOTICE:  before the error"], "a failed statement keeps its notices");
+    }
+
+    /// At most MAX_NOTICES notices per statement; the oldest ones drop.
+    #[test]
+    fn notices_are_capped_and_keep_the_newest() {
+        let mut input = Vec::new();
+        for i in 0..150 { input.extend(notice(&format!("n{i}"))); }
+        input.extend(tag("GROOM"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query("GROOM TABLE t").unwrap();
+        assert_eq!(c.notices().len(), MAX_NOTICES);
+        assert_eq!(c.notices()[0], "n50");
+        assert_eq!(c.notices()[MAX_NOTICES - 1], "n149");
+    }
+
+    // ---- (#158 D) multi-statement SQL ---------------------------------------
+
+    fn two_selects() -> Vec<u8> {
+        let mut f = one_int_column();
+        f.extend(select_rows(&["1"]));
+        f.extend(tag("SELECT"));
+        f.extend(one_int_column());
+        f.extend(select_rows(&["2", "22"]));
+        f.extend(tag("SELECT"));
+        f.extend(ready());
+        f
+    }
+
+    /// `query` returns ONE result set. For SQL that gives two or more, it
+    /// returned the last one only and dropped the others in silence. It
+    /// must refuse, name query_all, and keep the connection in step.
+    #[test]
+    fn query_refuses_more_than_one_result_set() {
+        let mut input = two_selects();
+        input.extend(select_answer("3"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("SELECT 1; SELECT 2").expect_err("two result sets must not read as one");
+        assert!(e.0.contains("query_all"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 3")), "3");
+    }
+
+    /// query_all returns every result set and every update count, in order.
+    #[test]
+    fn query_all_returns_every_result_in_order() {
+        let mut input = two_selects();
+        input.extend(tag("INSERT 0 5"));
+        input.extend(one_int_column());
+        input.extend(select_rows(&["3"]));
+        input.extend(tag("SELECT"));
+        input.extend(tag("UPDATE 2"));
+        input.extend(ready());
+        input.extend(tag("INSERT 0 5"));
+        input.extend(select_answer("4"));
+        let (_server, mut c) = scripted(&input);
+        let r = c.query_all("SELECT 1; SELECT 2").unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].rows.as_ref().unwrap().rows, vec![vec![Some("1".to_string())]]);
+        assert_eq!(r[1].rows.as_ref().unwrap().rows,
+                   vec![vec![Some("2".to_string())], vec![Some("22".to_string())]]);
+        let r = c.query_all("INSERT ...; SELECT 3; UPDATE ...").unwrap();
+        assert_eq!(r.len(), 3);
+        assert!(r[0].rows.is_none());
+        assert_eq!((r[0].tag.as_str(), r[0].update_count), ("INSERT 0 5", 5));
+        assert_eq!(r[1].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("3"));
+        assert_eq!((r[2].tag.as_str(), r[2].update_count), ("UPDATE 2", 2));
+        assert_eq!(c.last_update_count, 2, "the count of the last statement");
+        // query() accepts one result set among statements without rows
+        assert_eq!(first_value(c.query("INSERT ...; SELECT 4")), "4");
+        assert!(c.take_partial_results().is_empty());
+    }
+
+    /// An error in statement k: the error is returned, the results of the
+    /// statements before it stay readable, and the connection stays in step.
+    #[test]
+    fn query_all_error_keeps_earlier_results() {
+        let mut input = one_int_column();
+        input.extend(select_rows(&["1"]));
+        input.extend(tag("SELECT"));
+        input.extend(tag("INSERT 0 1"));
+        input.extend(error("ERROR:  Divide by 0"));
+        input.extend(ready());
+        input.extend(select_answer("5"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query_all("SELECT 1; INSERT ...; SELECT 1/0; SELECT 9").expect_err("must fail");
+        assert!(e.0.contains("Divide by 0"), "{}", e.0);
+        let part = c.take_partial_results();
+        assert_eq!(part.len(), 2);
+        assert_eq!(part[0].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("1"));
+        assert_eq!(part[1].update_count, 1);
+        assert!(c.take_partial_results().is_empty(), "taken once");
+        assert_eq!(first_value(c.query("SELECT 5")), "5");
+    }
+
+    // ---- (#158 B) transactions ---------------------------------------------
+
+    fn answer(tags: &[&str]) -> Vec<u8> {
+        let mut f = Vec::new();
+        for t in tags { f.extend(tag(t)); }
+        f.extend(ready());
+        f
+    }
+    fn failed_answer(msg: &str) -> Vec<u8> {
+        let mut f = error(msg);
+        f.extend(ready());
+        f
+    }
+
+    /// After an error in a transaction NPS ignores every statement (tag
+    /// *ABORT STATE*, no error) and answers COMMIT with "COMMIT" but rolls
+    /// back. The driver must refuse the statements (25P02, not sent) and
+    /// turn COMMIT into ROLLBACK plus an error (40000).
+    #[test]
+    fn statements_after_a_transaction_error_are_refused() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(answer(&["ROLLBACK"]));      // the answer to the ROLLBACK the driver sends
+        input.extend(select_answer("6"));
+        let (server, mut c) = scripted(&input);
+        c.execute("BEGIN").unwrap();
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(c.query("SELECT 1/0").is_err());
+        for sql in ["SELECT 5", "INSERT INTO t VALUES (2)", " /* c */ select 7"] {
+            let e = c.query(sql).expect_err("a statement in an aborted transaction must fail");
+            assert!(e.0.starts_with("[25P02]"), "{sql}: {}", e.0);
+        }
+        let e = c.execute("COMMIT").expect_err("COMMIT of a failed transaction must fail");
+        assert!(e.0.starts_with("[40000]"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 6")), "6", "the rollback ended the failed state");
+        assert_eq!(sent_queries(server, c),
+                   ["BEGIN", "INSERT INTO t VALUES (1)", "SELECT 1/0", "ROLLBACK", "SELECT 6"]);
+    }
+
+    /// A statement that comes back with the *ABORT STATE* tag was ignored
+    /// by the server: it must be an error, never Ok.
+    #[test]
+    fn abort_state_tag_is_an_error() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["*ABORT STATE*"]));
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        c.execute("BEGIN").unwrap();
+        let e = c.query("SELECT 5").expect_err("*ABORT STATE* must not read as success");
+        assert!(e.0.starts_with("[25P02]"), "{}", e.0);
+        c.execute("ROLLBACK").expect("ROLLBACK is allowed in a failed transaction");
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+    }
+
+    /// "BEGIN; <bad>" in one call: BEGIN applied, then the error. The
+    /// transaction is open AND failed.
+    #[test]
+    fn begin_then_error_in_one_call_leaves_a_failed_transaction() {
+        let mut input = tag("BEGIN");
+        input.extend(failed_answer("ERROR:  bad"));
+        let (server, mut c) = scripted(&input);
+        assert!(c.query("BEGIN; SELECT bad").is_err());
+        assert!(c.query("SELECT 1").unwrap_err().0.starts_with("[25P02]"));
+        assert_eq!(sent_queries(server, c), ["BEGIN; SELECT bad"]);
+    }
+
+    /// begin/commit/rollback are real and repeatable on one connection: the
+    /// second and third transaction after a commit are real too (#146).
+    #[test]
+    fn transaction_api_is_repeatable() {
+        let mut input = Vec::new();
+        for end in ["COMMIT", "ROLLBACK", "COMMIT"] {
+            input.extend(answer(&["BEGIN"]));
+            input.extend(answer(&["INSERT 0 1"]));
+            input.extend(answer(&[end]));
+        }
+        let (server, mut c) = scripted(&input);
+        for (i, end) in ["COMMIT", "ROLLBACK", "COMMIT"].iter().enumerate() {
+            assert!(!c.in_transaction());
+            c.begin().unwrap();
+            assert!(c.in_transaction(), "transaction {i}");
+            assert_eq!(c.execute("INSERT INTO t VALUES (1)").unwrap(), 1);
+            if *end == "COMMIT" { c.commit().unwrap() } else { c.rollback().unwrap() }
+            assert!(!c.in_transaction() && !c.transaction_failed());
+        }
+        // commit with no open transaction is an error; rollback is a no-op
+        assert_eq!(c.commit().unwrap_err().sqlstate(), Some("25000"));
+        c.rollback().unwrap();
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES (1)", "COMMIT",
+            "BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK",
+            "BEGIN", "INSERT INTO t VALUES (1)", "COMMIT"]);
+    }
+
+    /// commit() of a failed transaction sends ROLLBACK and returns 40000.
+    #[test]
+    fn commit_of_a_failed_transaction_rolls_back() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        assert!(c.query("SELECT 1/0").is_err());
+        assert!(c.transaction_failed());
+        assert_eq!(c.query("SELECT 5").unwrap_err().sqlstate(), Some("25P02"));
+        assert_eq!(c.begin().unwrap_err().sqlstate(), Some("25P02"));
+        assert_eq!(c.commit().unwrap_err().sqlstate(), Some("40000"));
+        assert!(!c.in_transaction() && !c.transaction_failed());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "SELECT 1/0", "ROLLBACK"]);
+    }
+
+    /// A nested begin() is refused and sends nothing.
+    #[test]
+    fn nested_begin_is_refused() {
+        let (server, mut c) = scripted(&answer(&["BEGIN"]));
+        c.begin().unwrap();
+        assert_eq!(c.begin().unwrap_err().sqlstate(), Some("25001"));
+        assert!(c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN"]);
+    }
+
+    /// The Transaction guard rolls back when it is dropped without commit,
+    /// and commit() through the guard commits.
+    #[test]
+    fn transaction_guard_rolls_back_on_drop() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(answer(&["BEGIN"]));
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        {
+            let mut tx = c.transaction().unwrap();
+            tx.execute("INSERT INTO t VALUES (1)").unwrap();
+            // dropped here: no commit
+        }
+        assert!(!c.in_transaction());
+        let mut tx = c.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (2)").unwrap();
+        tx.commit().unwrap();
+        assert!(!c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK",
+            "BEGIN", "INSERT INTO t VALUES (2)", "COMMIT"]);
+    }
+
+    #[test]
+    fn first_keyword_detection() {
+        for (sql, kw, want) in [("ROLLBACK", "ROLLBACK", true), ("  rollback work", "ROLLBACK", true),
+            ("-- x\n/* y */ Rollback;", "ROLLBACK", true), ("ROLLBACKX", "ROLLBACK", false),
+            ("/* open", "ROLLBACK", false), ("SELECT 1; ROLLBACK", "ROLLBACK", false),
+            ("commit", "COMMIT", true), ("COMMIT_X", "COMMIT", false), ("", "COMMIT", false)] {
+            assert_eq!(first_keyword_is(sql, kw), want, "{sql:?}");
+        }
+    }
+
+    // ---- (#158 review) ------------------------------------------------------
+
+    /// A client-side refusal sends nothing, so it must not fail the
+    /// server transaction (review item 1).
+    #[test]
+    fn client_refusal_does_not_fail_the_transaction() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        assert!(c.query("   ").is_err());
+        assert!(!c.transaction_failed(), "nothing was sent, the transaction is healthy");
+        c.commit().expect("the healthy transaction commits");
+        assert_eq!(sent_queries(server, c), ["BEGIN", "COMMIT"]);
+    }
+
+    fn refused_unload(path: &str) -> Vec<u8> {
+        let mut f = vec![b'u', 0, 0, 0, 0];
+        f.extend_from_slice(&[0u8; 26]);
+        f.extend_from_slice(&(path.len() as i32).to_be_bytes());
+        f.extend_from_slice(path.as_bytes());
+        f
+    }
+    fn contained(c: &mut Connection) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sw158_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&d).unwrap();
+        c.local_data_dir = Some(d.to_string_lossy().into_owned());
+        d
+    }
+
+    /// A refused unload: the server statement succeeded, so the transaction
+    /// stays healthy and commits.
+    #[test]
+    fn ext_refusal_in_a_transaction_keeps_it_healthy() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(refused_unload("/etc/swr158_out.dat"));
+        input.extend(answer(&["INSERT 0 0"]));
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        let d = contained(&mut c);
+        c.begin().unwrap();
+        let e = c.execute("CREATE EXTERNAL TABLE '/etc/swr158_out.dat' ...").expect_err("refused");
+        assert!(e.0.contains("refused"), "{}", e.0);
+        assert!(!c.transaction_failed());
+        c.commit().expect("the server statement succeeded, the transaction commits");
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(sent_queries(server, c).last().map(String::as_str), Some("COMMIT"));
+    }
+
+    /// A refused unload whose server statement then fails: the server error
+    /// is returned, the transaction fails, and the refusal does not leak
+    /// into the next query.
+    #[test]
+    fn ext_refusal_then_server_error_does_not_leak() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(refused_unload("/etc/swr158_out.dat"));
+        input.extend(failed_answer("ERROR:  unload failed"));
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        let d = contained(&mut c);
+        c.begin().unwrap();
+        let e = c.execute("CREATE EXTERNAL TABLE ...").expect_err("must fail");
+        assert!(e.0.contains("unload failed"), "{}", e.0);
+        assert!(c.transaction_failed());
+        c.rollback().expect("ROLLBACK must not get the old refusal");
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// query() refusing multi-set SQL: the statements ran, so the error
+    /// says so and the results stay readable (review item 2).
+    #[test]
+    fn query_refusal_of_many_sets_keeps_the_results() {
+        let mut input = tag("INSERT 0 1");
+        input.extend(two_selects());
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("INSERT ...; SELECT 1; SELECT 2").expect_err("two sets");
+        assert!(e.0.contains("executed"), "{}", e.0);
+        let r = c.take_partial_results();
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].update_count, 1);
+    }
+
+    /// Every error that leaves the stream before 'Z' closes the connection
+    /// and clears the transaction state (review items 3 and 7).
+    #[test]
+    fn error_before_ready_closes_and_clears_the_transaction() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("'D' before 'T'", frame(b'D', &[0x80, 0, 0, 0, 5, b'1'])),
+            ("unexpected message type", vec![0x01, 0, 0, 0, 0]),
+            ("cancelled by server", vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("io:", Vec::new()),                                  // EOF
+            (MALFORMED, { let mut f = vec![b'N', 0, 0, 0, 0]; f.extend_from_slice(&i32::MAX.to_be_bytes()); f }),
+        ];
+        for (want, tail) in cases {
+            let mut input = answer(&["BEGIN"]);
+            let eof = tail.is_empty();
+            input.extend(tail);
+            if !eof { input.extend(select_answer("1")); }   // must never be read as the next answer
+            let (_server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            let e = c.query("SELECT 1").expect_err(want);
+            assert!(e.0.contains(want), "want {want:?}: {}", e.0);
+            assert!(c.closed, "{want}: the connection must close");
+            assert!(!c.in_transaction() && !c.transaction_failed(), "{want}: tx state cleared");
+            assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed", "{want}");
+        }
+    }
+
+    /// Guard drop when the ROLLBACK fails: the connection closes.
+    #[test]
+    fn guard_drop_with_failed_rollback_closes_the_connection() {
+        let (_server, mut c) = scripted(&answer(&["BEGIN"]));   // then EOF
+        {
+            let _tx = c.transaction().unwrap();
+        }
+        assert!(c.closed);
+        assert!(!c.in_transaction());
+        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+    }
+
+    /// Guard drop in a failed transaction sends ROLLBACK.
+    #[test]
+    fn guard_drop_in_a_failed_transaction_rolls_back() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        {
+            let mut tx = c.transaction().unwrap();
+            assert!(tx.query("SELECT 1/0").is_err());
+            assert!(tx.transaction_failed());
+        }
+        assert!(!c.in_transaction() && !c.transaction_failed());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "SELECT 1/0", "ROLLBACK"]);
+    }
+
+    /// commit() when the server answers COMMIT with 'E': ROLLBACK, 40000.
+    #[test]
+    fn commit_with_server_error_rolls_back() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  commit refused"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.commit().unwrap_err();
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert!(e.0.contains("commit refused"), "{}", e.0);
+        assert!(!c.in_transaction() && !c.transaction_failed());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "COMMIT", "ROLLBACK"]);
+    }
+
+    /// Notices also have a byte cap per call (review item 6).
+    #[test]
+    fn notices_have_a_byte_cap() {
+        let big = "a".repeat(600 << 10);
+        let mut input = notice(&format!("1{big}"));
+        input.extend(notice(&format!("2{big}")));
+        input.extend(notice(&format!("3{big}")));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        input.extend(notice(&"b".repeat(3 << 20)));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query("SHOW X").unwrap();
+        let total: usize = c.notices().iter().map(String::len).sum();
+        assert!(total <= MAX_NOTICE_BYTES, "{total}");
+        assert!(c.notices().last().unwrap().starts_with('3'), "the newest is kept");
+        c.query("SHOW Y").unwrap();
+        assert_eq!(c.notices().len(), 1);
+        assert!(c.notices()[0].len() <= MAX_NOTICE_BYTES);
+    }
+
+    // ---- (#158 re-review) ---------------------------------------------------
+
+    /// The measured 'I' frame has a length and a body. Reading no length
+    /// left "00 00 00 01 00" in the stream: "unexpected message type 0x00".
+    #[test]
+    fn empty_query_response_with_measured_bytes() {
+        let mut input = empty_query();
+        input.extend(measured_ready());
+        input.extend(select_answer("42"));
+        input.extend(error("ERROR:  x"));          // an error, then 'I' while draining
+        input.extend(empty_query());
+        input.extend(measured_ready());
+        input.extend(select_answer("43"));
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("SELECT ''").expect("'I' is no error").is_none());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert!(c.query("SELECT x").unwrap_err().0.contains("ERROR:  x"));
+        assert!(!c.closed, "the drain read the 'I' frame");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+    }
+
+    /// The server ends the SQL text at a NUL byte, so "SELECT 1\0; DROP .."
+    /// would run only a part of what the caller wrote. Refuse, send nothing.
+    #[test]
+    fn sql_with_a_nul_byte_is_refused_and_not_sent() {
+        let (server, mut c) = scripted(&select_answer("1"));
+        for sql in ["\0", "SELECT 1\0; SELECT 2"] {
+            let e = c.query(sql).expect_err("NUL must be refused");
+            assert!(e.0.contains("NUL"), "{sql:?}: {}", e.0);
+        }
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert_eq!(sent_queries(server, c), ["SELECT 1"]);
+    }
+
+    /// Every public call starts with no notices, also when it is refused
+    /// before anything is sent.
+    #[test]
+    fn refused_calls_do_not_keep_old_notices() {
+        let mut input = Vec::new();
+        for _ in 0..4 {
+            input.extend(notice("NOTICE:  old"));
+            input.extend(tag("SHOW"));
+            input.extend(ready());
+        }
+        input.extend(answer(&["BEGIN"]));
+        input.extend(notice("NOTICE:  old"));
+        input.extend(tag("SHOW"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query("SHOW A").unwrap();
+        assert!(c.commit().is_err(), "no transaction");
+        assert!(c.notices().is_empty(), "commit() refusal");
+        c.query("SHOW A").unwrap();
+        assert!(c.query("  ").is_err());
+        assert!(c.notices().is_empty(), "empty SQL refusal");
+        c.query("SHOW A").unwrap();
+        c.rollback().unwrap();
+        assert!(c.notices().is_empty(), "rollback() with nothing to do");
+        c.query("SHOW A").unwrap();
+        c.begin().unwrap();
+        c.query("SHOW A").unwrap();
+        assert!(c.begin().is_err(), "nested begin");
+        assert!(c.notices().is_empty(), "begin() refusal");
+        c.closed = true;
+        c.notices.push("NOTICE:  old".into());
+        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+        assert!(c.notices().is_empty(), "connection closed refusal");
+    }
+
+    /// Guard drop: the ROLLBACK fails with a server error while the
+    /// connection is still open. The drop must close the connection.
+    #[test]
+    fn guard_drop_closes_when_rollback_gets_a_server_error() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(failed_answer("ERROR:  rollback refused"));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        {
+            let _tx = c.transaction().unwrap();
+        }
+        assert!(c.closed, "the drop must close after a failed ROLLBACK");
+        assert!(!c.in_transaction());
+        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+    }
+
+    // ---- (#134) require_forward_secrecy: nothing after the handshake ----------
+
+    /// A fake appliance: it answers the plaintext steps up to SSL_CONNECT,
+    /// then relays the TLS bytes to `openssl s_server` and records the TLS
+    /// records the client sends. Returns the number of application-data
+    /// records (type 23) the client sent after the handshake: the USER
+    /// message and every later message travel in them.
+    #[cfg(feature = "tls")]
+    fn app_records_after_tls(server_args: &[&str], require_fs: bool) -> (Result<Connection>, usize) {
+        let (r, app, _, _) = app_records_after_tls_at(server_args, require_fs, 3);
+        (r, app)
+    }
+
+    /// As `app_records_after_tls`, at a given security level. Also returns
+    /// the level the client asked for and whether the client closed the
+    /// socket (EOF at the relay within 5 s).
+    #[cfg(feature = "tls")]
+    fn app_records_after_tls_at(server_args: &[&str], require_fs: bool, level: i32)
+                                -> (Result<Connection>, usize, i32, bool) {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let args: Vec<String> = server_args.iter().map(|s| s.to_string()).collect();
+        let relay = std::thread::spawn(move || -> (usize, i32, bool) {
+            let (mut cli, _) = l.accept().unwrap();
+            cli.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            // CLIENT_BEGIN, database and SSL_NEGOTIATE get 'N', 'N', 'S';
+            // SSL_CONNECT gets no answer: TLS starts.
+            let mut asked = -1;
+            for (i, answer) in [&b"N"[..], b"N", b"S", b""].into_iter().enumerate() {
+                let f = read_frame(&mut cli).expect("handshake frame");
+                if i == 2 { asked = i32::from_be_bytes(f[f.len() - 4..].try_into().unwrap()); }
+                cli.write_all(answer).unwrap();
+            }
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (mut srv, up) = crate::tls::tests::s_server(&a);
+            let (mut up_r, mut cli_w) = (up.try_clone().unwrap(), cli.try_clone().unwrap());
+            let down = std::thread::spawn(move || { let _ = std::io::copy(&mut up_r, &mut cli_w); });
+            // client -> server: copy and parse the TLS records
+            let mut up_w = up;
+            let (mut buf, mut app, mut eof) = (Vec::new(), 0usize, false);
+            let mut chunk = [0u8; 16384];
+            'outer: loop {
+                let k = match cli.read(&mut chunk) {
+                    Ok(0) => { eof = true; break }
+                    Err(_) => break,
+                    Ok(k) => k,
+                };
+                if up_w.write_all(&chunk[..k]).is_err() { break; }
+                buf.extend_from_slice(&chunk[..k]);
+                while buf.len() >= 5 {
+                    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if buf.len() < 5 + len { break; }
+                    if buf[0] == 23 {
+                        app += 1;
+                        break 'outer;   // auth bytes left the client: stop here
+                    }
+                    buf.drain(..5 + len);
+                }
+            }
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            let _ = up_w.shutdown(std::net::Shutdown::Both);
+            let _ = down.join();
+            let _ = srv.kill();
+            let _ = srv.wait();
+            (app, asked, eof)
+        });
+        let mut o = ConnectOpts::new("127.0.0.1", "SWTEST", "SWPW", "not-a-real-password");
+        o.port = port;
+        o.security_level = level;
+        o.require_forward_secrecy = require_fs;
+        let r = Connection::connect(&o);
+        let (app, asked, eof) = relay.join().unwrap();
+        (r, app, asked, eof)
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn require_forward_secrecy_refuses_before_any_auth_bytes() {
+        if std::process::Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("SKIP: no openssl CLI"); return;
+        }
+        let (dir, key, cert) = crate::tls::tests::make_cert("fsc", 2048, "sha256");
+        let rsa = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "AES256-SHA256"];
+        let ecdhe = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"];
+        // RSA key exchange + option: refused, and NO application data left the client
+        let (r, app) = app_records_after_tls(&rsa, true);
+        let e = r.err().expect("must be refused");
+        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256"), "{}", e.0);
+        assert_eq!(app, 0, "no authentication message may be sent");
+        // control: without the option the client goes on and sends USER
+        let (_r, app) = app_records_after_tls(&rsa, false);
+        assert!(app > 0, "the test must see the auth bytes when they are sent");
+        // ECDHE + option: the session is accepted and the client goes on
+        let (_r, app) = app_records_after_tls(&ecdhe, true);
+        assert!(app > 0, "a forward-secret session is not refused");
+        // (AMENDMENT 2) the default level 0 + option asks for TLS (level 2)
+        // and connects over TLS to a server that offers it
+        let (_r, app, asked, _) = app_records_after_tls_at(&ecdhe, true, 0);
+        assert_eq!(asked, 2, "prefer unsecured + option must ask for TLS");
+        assert!(app > 0, "the session is TLS and the client goes on");
+        // a refusal (RSA key exchange) closes the socket: EOF at the server
+        for level in [0, 2, 3] {
+            let (r, app, _, eof) = app_records_after_tls_at(&rsa, true, level);
+            assert!(r.is_err() && app == 0, "{level}: refused before any auth byte");
+            assert!(eof, "{level}: the refusal must close the socket");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- (#188) cancel and drain, never a socket close mid-query ------------
+
+    /// The connection of a cancel test: `cli` is the query channel, and
+    /// cancel requests go to `cancel_addr` with pid 77 and key 4242. The
+    /// drain deadline is 1 s, so the trickle test is short.
+    fn fake_timed(cli: std::os::unix::net::UnixStream, cancel_addr: std::net::SocketAddr) -> Connection {
+        let ctl = cli.try_clone().unwrap();
+        let mut c = fake_conn(cli);
+        c.cancel_target = Some(crate::cancel::CancelTarget { addr: cancel_addr, pid: 77, key: 4242 });
+        c.install_timer(Some(Box::new(ctl)));
+        c.timer.as_ref().unwrap().borrow_mut().drain = std::time::Duration::from_secs(1);
+        c
+    }
+    /// Read one simple-query message from the client: 'P', marker, SQL, NUL.
+    fn read_p(srv: &mut std::os::unix::net::UnixStream) -> String {
+        use std::io::Read;
+        let mut head = [0u8; 5];
+        srv.read_exact(&mut head).unwrap();
+        assert_eq!(head[0], b'P');
+        let mut sql = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            srv.read_exact(&mut b).unwrap();
+            if b[0] == 0 { break; }
+            sql.push(b[0]);
+        }
+        String::from_utf8(sql).unwrap()
+    }
+    /// Accept one cancel request and return its 16 bytes as 4 integers.
+    fn accept_cancel(l: &std::net::TcpListener) -> (std::net::TcpStream, [i32; 4]) {
+        use std::io::Read;
+        let (mut cs, _) = l.accept().unwrap();
+        let mut req = [0u8; 16];
+        cs.read_exact(&mut req).unwrap();
+        let f = |i: usize| i32::from_be_bytes(req[i..i + 4].try_into().unwrap());
+        (cs, [f(0), f(4), f(8), f(12)])
+    }
+    const CANCEL_REQ: [i32; 4] = [16, 80877102, 77, 4242];
+
+    /// A query timeout sends the CancelRequest on a new socket, then drains
+    /// the cancelled query to 'Z'. The connection stays open and in step.
+    #[test]
+    fn timeout_cancels_and_drains_mid_query() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let p1 = read_p(&mut srv);
+            let (cs, req) = accept_cancel(&l);
+            drop(cs);                                   // the server applied the cancel
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            (p1, p2, req)
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("CALL SWR_SPIN()").expect_err("the timeout must fail the query");
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert!(!c.closed, "cancel and drain, never close");
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let (p1, p2, req) = h.join().unwrap();
+        assert_eq!((p1.as_str(), p2.as_str()), ("CALL SWR_SPIN()", "SELECT 42"));
+        assert_eq!(req, CANCEL_REQ, "length, cancel code, pid, key");
+    }
+
+    /// The second server answer is accepted too.
+    #[test]
+    fn timeout_accepts_the_aborted_block_answer() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            let mut f = notice("NOTICE:  Error occurred while executing PL/pgSQL function SWR_SPIN");
+            f.extend(failed_answer("ERROR:  Current transaction block is aborted. Must issue ROLLBACK to continue."));
+            srv.write_all(&f).unwrap();
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("CALL SWR_SPIN()").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(!c.closed && !c.in_transaction());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        h.join().unwrap();
+    }
+
+    /// A late cancel: the query ends on its own just as the timeout fires,
+    /// and the server applies the cancel late. The driver waits for the
+    /// server to close the cancel socket, so the cancel cannot hit the next
+    /// statement: the next statement gets its own answer.
+    #[test]
+    fn late_cancel_does_not_hit_the_next_statement() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, req) = accept_cancel(&l);
+            srv.write_all(&select_answer("1")).unwrap();     // the query ended on its own
+            let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let a2 = applied.clone();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                a2.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(cs);                                     // applied, then closed
+            });
+            let p2 = read_p(&mut srv);
+            if applied.load(std::sync::atomic::Ordering::SeqCst) {
+                srv.write_all(&select_answer("42")).unwrap();
+            } else {
+                srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            }
+            late.join().unwrap();
+            (p2, req)
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        let r = c.query("SELECT slow()");
+        assert!(matches!(&r, Ok(Some(_))), "the query completed on its own: {r:?}");
+        assert_eq!(first_value(c.query("SELECT 42")), "42", "the next statement gets its own answer");
+        let (p2, req) = h.join().unwrap();
+        assert_eq!(p2, "SELECT 42");
+        assert_eq!(req, CANCEL_REQ);
+    }
+
+    /// A trickling server: the drain has ONE absolute deadline. It ends at
+    /// the deadline although bytes keep arriving, and only then the driver
+    /// closes the connection.
+    #[test]
+    fn trickling_drain_ends_at_the_deadline_and_closes() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            for _ in 0..40 {                                   // 8 s of notices, one each 200 ms
+                if srv.write_all(&notice("NOTICE:  still running")).is_err() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        let t = std::time::Instant::now();
+        let e = c.query("CALL SWR_SPIN()").expect_err("the drain must give up");
+        let took = t.elapsed();
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(e.0.contains("closed"), "{}", e.0);
+        assert!(c.closed, "the drain failed, so the connection closes");
+        assert!(took >= std::time::Duration::from_millis(1100) && took < std::time::Duration::from_secs(3),
+                "timeout 0.2 s + drain deadline 1 s, got {took:?}");
+        drop(c);
+        h.join().unwrap();
+    }
+
+    /// A cancel that lands after BEGIN of the same call: after the drain a
+    /// transaction is open, so the driver rolls it back.
+    #[test]
+    fn cancel_after_begin_rolls_the_transaction_back() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&answer(&["ROLLBACK"])).unwrap();
+            let p3 = read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            (p2, p3)
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(e.0.contains("rolled back"), "{}", e.0);
+        assert!(!c.in_transaction() && !c.transaction_failed());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(h.join().unwrap(), ("ROLLBACK".to_string(), "SELECT 42".to_string()));
+    }
+
+    /// CancelHandle cancels from another thread; the query gets the server
+    /// error, and the connection stays open.
+    #[test]
+    fn cancel_handle_from_another_thread() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, req) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            req
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            handle.cancel()
+        });
+        let e = c.query("CALL SWR_SPIN()").unwrap_err();
+        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert!(!c.closed);
+        assert!(canceller.join().unwrap().expect("the cancel request was sent and confirmed"));
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(h.join().unwrap(), CANCEL_REQ);
+    }
+
+    /// (#199 review) A CancelHandle that fires when no statement runs sends
+    /// nothing, so it cannot stop the next statement.
+    #[test]
+    fn idle_cancel_sends_nothing() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let sent = handle.cancel();
+        assert!(matches!(sent, Ok(false)), "{sent:?}");
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "no cancel request may be sent when no statement runs: {sent:?}");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+        });
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        h.join().unwrap();
+    }
+
+    /// (#199 review) Two threads: a CancelHandle cancel is in flight when
+    /// the query ends on its own, and the server applies it late. The end of
+    /// the call waits for the server to close the cancel socket, so the
+    /// cancel cannot hit the next statement.
+    #[test]
+    fn handle_cancel_in_flight_does_not_hit_the_next_statement() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, req) = accept_cancel(&l);               // the cancel is in flight
+            srv.write_all(&select_answer("1")).unwrap();     // the query ended on its own
+            let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let a2 = applied.clone();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                a2.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(cs);                                     // applied, then closed
+            });
+            let p2 = read_p(&mut srv);
+            if applied.load(std::sync::atomic::Ordering::SeqCst) {
+                srv.write_all(&select_answer("42")).unwrap();
+            } else {
+                srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            }
+            late.join().unwrap();
+            (p2, req)
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            handle.cancel()
+        });
+        let r = c.query("SELECT slow()");
+        assert!(matches!(&r, Ok(Some(_))), "the query completed on its own: {r:?}");
+        assert_eq!(first_value(c.query("SELECT 42")), "42", "the next statement gets its own answer");
+        assert!(matches!(canceller.join().unwrap(), Ok(true)));
+        let (p2, req) = h.join().unwrap();
+        assert_eq!(p2, "SELECT 42");
+        assert_eq!(req, CANCEL_REQ);
+    }
+
+    /// (#199 review) A CancelHandle cancel after BEGIN of the same call also
+    /// rolls the open transaction back.
+    #[test]
+    fn handle_cancel_after_begin_rolls_back() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&answer(&["ROLLBACK"])).unwrap();
+            p2
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            handle.cancel()
+        });
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        assert!(e.0.contains("rolled back"), "{}", e.0);
+        assert!(!c.in_transaction());
+        assert!(matches!(canceller.join().unwrap(), Ok(true)));
+        assert_eq!(h.join().unwrap(), "ROLLBACK");
+    }
+
+    /// (#199 review) The ROLLBACK after a cancel fits the one drain deadline
+    /// of the cancelled call: a ROLLBACK that never answers does not get a
+    /// new query timeout plus a new drain.
+    #[test]
+    fn rollback_after_cancel_fits_the_drain_deadline() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);                         // ROLLBACK: no answer
+            let _second = l.accept();                          // its cancel: never closed
+            let mut b = [0u8; 64];
+            use std::io::Read;
+            while srv.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
+            p2
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let t = std::time::Instant::now();
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        let took = t.elapsed();
+        assert!(e.0.contains("ROLLBACK of the open transaction failed"), "{}", e.0);
+        assert!(took < std::time::Duration::from_millis(2000),
+                "timeout 0.3 s + one drain deadline of 1 s, got {took:?}");
+        drop(c);
+        assert_eq!(h.join().unwrap(), "ROLLBACK");
+    }
+
+    /// (#199 review) Dial, write and the EOF read of one cancel request share
+    /// ONE deadline.
+    #[test]
+    fn send_cancel_has_one_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = crate::cancel::CancelTarget { addr: l.local_addr().unwrap(), pid: 1, key: 2 };
+        let keep = std::thread::spawn(move || { let s = l.accept(); std::thread::sleep(std::time::Duration::from_secs(2)); drop(s); });
+        let start = std::time::Instant::now();
+        let e = crate::cancel::send_cancel(&t, std::time::Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_millis(700), "{:?}", start.elapsed());
+        keep.join().unwrap();
+    }
+
+    /// Accept one cancel request within `wait`; `None` when none came.
+    fn accept_cancel_within(l: &std::net::TcpListener, wait: std::time::Duration)
+                            -> Option<(std::net::TcpStream, [i32; 4])> {
+        l.set_nonblocking(true).unwrap();
+        let end = std::time::Instant::now() + wait;
+        loop {
+            match l.accept() {
+                Ok((cs, _)) => {
+                    use std::io::Read;
+                    cs.set_nonblocking(false).unwrap();
+                    let mut cs = cs;
+                    let mut req = [0u8; 16];
+                    cs.read_exact(&mut req).unwrap();
+                    let f = |i: usize| i32::from_be_bytes(req[i..i + 4].try_into().unwrap());
+                    return Some((cs, [f(0), f(4), f(8), f(12)]));
+                }
+                Err(_) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// (F2 addendum 4) A LOST cancel: the server ignores the first cancel
+    /// request, and the query runs on. At about half the drain deadline the
+    /// driver sends the cancel once more; the server obeys it. The call ends
+    /// with the cancel error, and the connection stays open: no close under
+    /// a running query.
+    #[test]
+    fn lost_cancel_is_sent_again_before_the_drain_deadline() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let wait = std::time::Duration::from_secs(3);
+            let (cs1, req1) = accept_cancel_within(&l, wait).expect("the first cancel");
+            drop(cs1);                                        // ignored: the query runs on
+            let t1 = std::time::Instant::now();
+            let second = accept_cancel_within(&l, wait);
+            let gap = t1.elapsed();
+            let Some((cs2, req2)) = second else { return (None, gap, req1, None) };
+            drop(cs2);                                        // obeyed
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            let p2 = read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            (Some(p2), gap, req1, Some(req2))
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("CALL SWR_SPIN()").expect_err("the call ends with the cancel error");
+        assert!(!c.closed, "a lost cancel must not close the connection mid-query: {}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let (p2, gap, req1, req2) = h.join().unwrap();
+        assert_eq!(p2.as_deref(), Some("SELECT 42"));
+        assert_eq!((req1, req2), (CANCEL_REQ, Some(CANCEL_REQ)), "same pid and key");
+        assert!(gap >= std::time::Duration::from_millis(300) && gap < std::time::Duration::from_millis(900),
+                "the second cancel comes at about half the 1 s drain deadline: {gap:?}");
+    }
+
+    /// (F2 addendum 4) Only a cancel that was really sent counts: a
+    /// CancelHandle whose request fails does not mark the call cancelled,
+    /// so the driver does not roll back a transaction on its own.
+    #[test]
+    fn failed_handle_cancel_does_not_count() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap() };
+        let mut c = fake_timed(cli, dead);                    // nothing listens there
+        let handle = c.cancel_handle().expect("a cancel handle");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            srv.write_all(&tag("BEGIN")).unwrap();
+            rx.recv().unwrap();                               // the cancel attempt ended
+            srv.write_all(&failed_answer("ERROR:  boom")).unwrap();
+            srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+            let mut b = [0u8; 1];
+            use std::io::Read;
+            matches!(srv.read(&mut b), Ok(n) if n > 0)        // did a ROLLBACK arrive?
+        });
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let r = handle.cancel();
+            tx.send(()).unwrap();
+            r
+        });
+        let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
+        assert!(canceller.join().unwrap().is_err(), "the cancel request failed");
+        assert!(!e.0.contains("rolled back"), "{}", e.0);
+        assert!(c.in_transaction() && c.transaction_failed(), "the caller keeps the failed transaction");
+        assert!(!h.join().unwrap(), "no ROLLBACK may be sent for a cancel that was not sent");
+    }
+
+    /// (F2 addendum 4) A close or drop of the connection cannot happen while
+    /// a query runs on another thread: a call holds `&mut Connection`, and
+    /// the connection is not `Send`. This fails to compile if `Connection`
+    /// becomes `Send`; that change must add cancel-and-drain on close first.
+    #[test]
+    fn connection_is_not_send() {
+        trait AmbiguousIfSend<A> { fn check() {} }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        <Connection as AmbiguousIfSend<_>>::check();
+    }
+
+    /// The pid and key of BackendKeyData 'K' are kept at connect.
+    #[test]
+    fn backend_key_data_is_kept() {
+        let mut tail = Vec::new();
+        tail.push(b'R'); tail.extend_from_slice(&0i32.to_be_bytes());           // AUTH_REQ_OK
+        tail.extend_from_slice(&[b'K', 0, 0, 0, 0]); tail.extend_from_slice(&8i32.to_be_bytes());
+        tail.extend_from_slice(&1234i32.to_be_bytes()); tail.extend_from_slice(&987654i32.to_be_bytes());
+        tail.extend_from_slice(&[b'Z', 0, 0, 0, 0]); tail.extend_from_slice(&0i32.to_be_bytes());
+        for _ in 0..2 { tail.extend(answer(&["SET VARIABLE"])); }               // the session bootstrap
+        let port = serve_auth(tail);
+        let c = Connection::connect(&opts_for(port)).expect("connect");
+        let t = c.cancel_target.expect("BackendKeyData kept");
+        assert_eq!((t.pid, t.key, t.addr.port()), (1234, 987654, port));
+    }
+
+    // ---- (#134 amendment) require_forward_secrecy demands TLS ----------------
+
+    /// Serve the handshake up to an 'N' answer to SSL_NEGOTIATE. Returns the
+    /// security level the client asked for, the bytes it sent after the
+    /// answer, and whether the client closed the socket (EOF) within 3 s.
+    fn serve_ssl_answer_eof() -> (u16, std::thread::JoinHandle<(i32, Vec<u8>, bool)>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut level = -1;
+            for i in 0..3 {               // CLIENT_BEGIN, DB, SSL_NEGOTIATE
+                let f = read_frame(&mut s).unwrap();
+                if i == 2 { level = i32::from_be_bytes(f[f.len() - 4..].try_into().unwrap()); }
+                s.write_all(b"N").unwrap();
+            }
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut rest = Vec::new();
+            let eof = s.read_to_end(&mut rest).is_ok();
+            (level, rest, eof)
+        });
+        (port, h)
+    }
+
+    /// The server declines TLS ('N'): with the option, the connect fails, no
+    /// login byte (USER and later) reaches the server, and the client closes
+    /// the socket (EOF at the server). With the option, "prefer unsecured"
+    /// (0) ASKS for TLS like "prefer secured" (2). Without the option, the
+    /// client asks as configured and goes on in cleartext as before.
+    #[test]
+    fn require_forward_secrecy_refuses_a_cleartext_session() {
+        for level in [0, 2] {
+            let (port, h) = serve_ssl_answer_eof();
+            let mut o = opts_for(port);
+            o.security_level = level;
+            o.require_forward_secrecy = true;
+            let e = Connection::connect(&o).err().expect("cleartext must be refused");
+            assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{level}: {}", e.0);
+            let (asked, rest, eof) = h.join().unwrap();
+            assert_eq!(asked, 2, "{level}: the option asks for TLS (prefer secured)");
+            assert!(rest.is_empty(), "{level}: no login byte may reach the server");
+            assert!(eof, "{level}: the refusal must close the socket");
+        }
+        let (port, h) = serve_ssl_answer_eof();
+        let _ = Connection::connect(&opts_for(port));
+        let (asked, rest, _) = h.join().unwrap();
+        assert_eq!(asked, 0, "without the option the level is sent as configured");
+        assert!(!rest.is_empty(), "without the option the client carries on");
+    }
+
+    /// security_level 1 never attempts TLS: refuse before any network I/O.
+    #[test]
+    fn require_forward_secrecy_with_level_1_refuses_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut o = opts_for(l.local_addr().unwrap().port());
+        o.security_level = 1;
+        o.require_forward_secrecy = true;
+        let e = Connection::connect(&o).err().expect("refused");
+        assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
+        assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
+    /// so a new field does not break them; the defaults equal new().
+    #[test]
+    fn connect_opts_default_matches_new() {
+        let o = ConnectOpts { host: "h".into(), database: "d".into(), user: "u".into(),
+                              password: "p".into(), ..Default::default() };
+        let n = ConnectOpts::new("h", "d", "u", "p");
+        assert_eq!(format!("{o:?}"), format!("{n:?}"));
+        assert_eq!((o.port, o.security_level, o.ssl_verify.as_str(), o.require_forward_secrecy),
+                   (5480, 0, "none", false));
+    }
+
+    /// Empty or blank SQL is refused on the client and nothing is sent.
+    #[test]
+    fn empty_and_blank_sql_are_refused_and_not_sent() {
+        let mut input = select_answer("42");
+        input.extend(select_answer("43"));
+        let (server, mut c) = scripted(&input);
+        for sql in ["", "   ", "\n\t "] {
+            let e = c.query(sql).expect_err("empty SQL must be refused");
+            assert!(e.0.contains("empty"), "{sql:?}: {}", e.0);
+            assert!(c.execute(sql).is_err(), "{sql:?}: execute");
+        }
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+        assert_eq!(sent_queries(server, c), ["SELECT 42", "SELECT 43"]);
     }
 }
 

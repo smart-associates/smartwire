@@ -197,10 +197,55 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  */
 char *smartwire_tls_peer_cert_pem(smartwire_conn *c);
 
+/*
+ * (#188) Statement timeout, in milliseconds; 0 (the default) = none. When a
+ * statement runs longer, the library does NOT close the socket (NPS 7.2
+ * aborts and restarts the whole system when a client closes its socket while
+ * a query runs). It:
+ *   1. sends the NPS CancelRequest on a new socket and waits (at most 5 s)
+ *      until the server closes that socket;
+ *   2. reads the rest of the answer to ReadyForQuery within ONE deadline of
+ *      10 s, and drops it; at 5 s without the end it sends the cancel once
+ *      more (a cancel can be lost);
+ *   3. closes the connection only if 1 or 2 fails.
+ * The call then fails with "query timed out after N ms and was cancelled:
+ * <server error>" and the connection stays usable. A statement that ends
+ * before the cancel takes effect returns its result. If the cancelled call
+ * itself opened a transaction ("BEGIN; ..."), the library rolls it back; a
+ * transaction the caller opened earlier stays failed until the caller's
+ * ROLLBACK. The cancel key goes in plaintext also on a TLS session (NPS has
+ * no TLS cancel).
+ */
+void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+
+/*
+ * (#188) Cancel the statement that runs on c. Thread-safe: call it from
+ * ANOTHER thread while the query thread waits. It does not touch the
+ * connection's socket and never waits for the query thread: it takes only a
+ * small internal cancel lock, sends the CancelRequest on a new socket to the
+ * address of the connection, and waits (at most 5 s) until the server closed
+ * that socket. The query call then fails with "statement cancelled by
+ * smartwire_cancel(): <server error>" after the drain of step 2 above, and
+ * the connection stays usable. If the server loses the cancel, the query
+ * thread sends it once more at half the drain deadline. Returns 0 when the
+ * request was sent, 1 when no statement runs (nothing is sent), -1 on an
+ * error (errbuf, may be NULL).
+ * smartwire_close() waits for a smartwire_cancel() in flight. Do not call
+ * smartwire_close() while another thread is inside a call on c: cancel, let
+ * that call return, then close.
+ */
+int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
 
-/* Close and free the connection. Safe on NULL. */
+/* Close and free the connection. Safe on NULL. A second call on the same
+ * handle is undefined (the handle is freed).
+ * (#153) Called from a notice callback, it closes the socket and marks the
+ * connection closed but does NOT free the handle: the running call returns
+ * its value, smartwire_error() stays readable, and every later call fails
+ * with "connection closed". The caller must still call smartwire_close()
+ * once more, outside the callback, to free the handle. */
 void smartwire_close(smartwire_conn *c);
 
 /*
@@ -209,8 +254,123 @@ void smartwire_close(smartwire_conn *c);
  * DDL/DML give an EMPTY result set (0 columns) — read smartwire_update_count().
  * Returns NULL on server or I/O error — read smartwire_error(c); the connection
  * remains usable after a server error (the driver drains to ready).
+ * (#153) An I/O error, or a message that cannot be decoded, before the server
+ * is ready again CLOSES the connection: the error ends with "; connection
+ * closed", and every later call fails with "connection closed". Before, the
+ * next calls read the rest of the broken answer as their own. The server
+ * rolls back an open transaction when the session ends.
+ *
+ * Changed in 0.2.8 (#153). Each of these returned success before and now
+ * returns NULL with an error:
+ *   - Empty or blank SQL ("" or only white space): refused, nothing is sent.
+ *     Before, it succeeded and left the connection one answer out of step.
+ *     Comment-only SQL ("-- c") is still sent and gives an empty result.
+ *   - Any statement after a statement error inside a transaction (BEGIN ...):
+ *     refused, not sent, error text with "SQLSTATE 25P02". NPS ignores such
+ *     statements and answered them with a success tag. Only ROLLBACK is sent.
+ *   - COMMIT of such a failed transaction: the library sends ROLLBACK in its
+ *     place and returns NULL with "SQLSTATE 40000". NPS answers COMMIT with a
+ *     success tag there, but commits nothing.
+ *   - A statement that NPS answers with the tag "*ABORT STATE*".
+ * A multi-statement string gives ONE result, by this rule:
+ *   - the result of the LAST statement that returns rows (a SELECT, also
+ *     with 0 rows); if no statement returns rows, the result of the last
+ *     statement. "SELECT 7; COMMIT" gives the row 7.
+ *   - smartwire_update_count() is the LAST non-negative row count of any
+ *     statement. "INSERT ... (1 row); SELECT ..." gives 1.
+ * This is what the library did before 0.2.8 whenever the call worked
+ * (measured live). The change: two row-returning statements ("SELECT 1;
+ * SELECT 2") failed before with "row descriptor 'T' after 1 row(s)" and left
+ * the connection out of step; now the call gives the rows of the LAST
+ * SELECT, and the rows of the earlier SELECTs are not returned. Use
+ * smartwire_query_multi() to read the result of every statement.
+ * If any statement fails, the call returns NULL with the first error.
+ * sql = NULL is refused with an error; c = NULL returns NULL.
  */
 smartwire_result *smartwire_query(smartwire_conn *c, const char *sql);
+
+/*
+ * (#153) Run a SQL string and read one result per statement, in order.
+ * Returns the result of the FIRST statement; smartwire_next_result() returns
+ * the next one each time, and NULL after the last. The caller frees each
+ * result. The rules of smartwire_query() for empty SQL and failed
+ * transactions also apply here.
+ *
+ * When statement k fails (k > 1), this call and smartwire_next_result() first
+ * return the results of statements 1 .. k-1, then smartwire_next_result()
+ * returns NULL and smartwire_error() gives the error. So always read to the
+ * NULL and then check smartwire_error():
+ *
+ *   smartwire_result *r = smartwire_query_multi(c, "SELECT 1; SELECT 2");
+ *   for (; r; r = smartwire_next_result(c)) {
+ *       ... smartwire_nrows(r), smartwire_result_tag(r) ...
+ *       smartwire_result_free(r);
+ *   }
+ *   if (*smartwire_error(c)) fprintf(stderr, "%s\n", smartwire_error(c));
+ *
+ * smartwire_update_count() follows the result most recently returned. The
+ * next query call frees the results that were not read.
+ */
+smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql);
+
+/* (#153) The next result of the last smartwire_query_multi() call, or NULL
+ * when there are no more (then smartwire_error() is empty, or holds the error
+ * of the statement that failed). */
+smartwire_result *smartwire_next_result(smartwire_conn *c);
+
+/* (#153) The command tag of the statement that gave this result ("SELECT",
+ * "INSERT 0 5", "CREATE TABLE", "EXPLAIN", ...), or NULL when the server sent
+ * none (comment-only SQL). Owned by the result. */
+const char *smartwire_result_tag(const smartwire_result *r);
+
+/* (#153) The affected-row count of the statement that gave this result; -1
+ * when its tag carries none. */
+long long smartwire_result_update_count(const smartwire_result *r);
+
+/*
+ * (#153) Transaction state. NPS sends no transaction status, so the library
+ * keeps it from the command tags (BEGIN opens; COMMIT or ROLLBACK closes) and
+ * from errors.
+ *   SMARTWIRE_TX_IDLE    no transaction open (every statement commits itself)
+ *   SMARTWIRE_TX_ACTIVE  a BEGIN is open
+ *   SMARTWIRE_TX_FAILED  a statement failed inside the open transaction; the
+ *                        library refuses every statement but ROLLBACK
+ */
+#define SMARTWIRE_TX_IDLE   0
+#define SMARTWIRE_TX_ACTIVE 1
+#define SMARTWIRE_TX_FAILED 2
+int smartwire_transaction_status(const smartwire_conn *c);
+
+/*
+ * (#153) Notices. NPS sends EXPLAIN plans, SHOW answers ("SHOW DATESTYLE"),
+ * GROOM progress and warnings such as "already a transaction in progress" as
+ * NoticeResponse messages, not as rows. The library keeps the newest 100
+ * notices of the last query call, at most 1 MiB of text in total (a longer
+ * notice keeps its first 1 MiB). Every query call clears them first, also a
+ * call that the library refuses before it sends anything. Each text is
+ * the server text verbatim, for example "NOTICE:  Output style is ISO, ...\n".
+ */
+int smartwire_notice_count(const smartwire_conn *c);
+/* (#153) The number of notices of the last call that are NOT in the list:
+ * dropped by the limits above or for lack of memory. 0 = the list is complete. */
+int smartwire_notices_dropped(const smartwire_conn *c);
+/* Notice i (0 = oldest kept), or NULL when i is out of range. Owned by the
+ * connection, valid until the next query call or smartwire_close(). */
+const char *smartwire_notice(const smartwire_conn *c, int i);
+
+/* (#153) Optional: call fn(arg, text) once for each notice that the call
+ * kept (the same newest 100, at most 1 MiB, as smartwire_notice()). The
+ * callbacks run at the END of each query call, after the library has read the
+ * whole answer and updated the transaction state. The text is valid only
+ * during the callback.
+ * fn must not call back into the library with this connection. The library
+ * refuses such a call: smartwire_query(), smartwire_query_params(),
+ * smartwire_query_multi() and smartwire_next_result() return NULL and do NOT
+ * change smartwire_error(), which still belongs to the running call.
+ * fn must not longjmp out: the connection then stays marked busy and refuses
+ * every later call. fn = NULL removes the callback. */
+typedef void (*smartwire_notice_fn)(void *arg, const char *message);
+void smartwire_set_notice_callback(smartwire_conn *c, smartwire_notice_fn fn, void *arg);
 
 /*
  * Run a query with '?' placeholders bound by injection-safe client-side

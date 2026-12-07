@@ -121,8 +121,11 @@ func TestDbosDescriptorHugeFieldCount(t *testing.T) {
 }
 
 // dbosRow is a 'Y' message holding rec.
+// dbosRow is one 'Y' message as NPS frames it: type, 4-byte marker, int32
+// length, then the body (the record length and the record).
 func dbosRow(rec []byte) []byte {
-	m := append([]byte{'Y'}, make([]byte, 8)...)
+	m := append([]byte{'Y'}, make([]byte, 4)...)
+	m = append(m, be32(4+len(rec))...)
 	m = append(m, be32(len(rec))...)
 	return append(m, rec...)
 }
@@ -134,7 +137,7 @@ func oneField(typ, size, offset, phys, fixed int) DbosTupleDesc {
 
 func readRow(t *testing.T, name string, d DbosTupleDesc, rec []byte, dest []driver.Value) (*conn, error) {
 	t.Helper()
-	cn := &conn{c: newFeedConn(dbosRow(rec))}
+	cn := &conn{c: newFeedConn(dbosRow(rec)), respOpen: true}
 	res := &rows{cn: cn, dbosTupleDescriptor: d}
 	return cn, guarded(t, name, cn, func() error { return res.Next(dest) })
 }

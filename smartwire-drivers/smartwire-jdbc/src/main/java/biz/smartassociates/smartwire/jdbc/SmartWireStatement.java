@@ -12,7 +12,13 @@ import java.sql.*;
  *
  * <p>Only the simple-query path is implemented here. Parameterised
  * {@link PreparedStatement} with injection-safe client-side interpolation is a
- * later increment; batch execution and multiple result sets are out of scope.
+ * later increment.
+ *
+ * <p>#150: a SQL text with several statements gives one result per
+ * statement, in order: a row set or an update count. execute() exposes the
+ * first; getMoreResults() moves to the next. When statement k fails, the
+ * SQLException says how many statements before it ran: in auto-commit mode
+ * NPS has committed them (measured on NPS 7.2 and 11.2).
  */
 class SmartWireStatement implements Statement {
 
@@ -20,6 +26,12 @@ class SmartWireStatement implements Statement {
     private final WireConnection wire;
     private SmartWireResultSet currentResultSet;
     private int updateCount = -1;
+    /** #150: the results after the current one, in order. */
+    private final java.util.ArrayDeque<WireConnection.Step> moreResults = new java.util.ArrayDeque<>();
+    /** #151: the notices of the last execute, as SQLWarnings; cleared at the next execute. */
+    private java.util.List<String> notices = java.util.Collections.emptyList();
+    /** #150: row sets kept open by getMoreResults(KEEP_CURRENT_RESULT). */
+    private final java.util.List<SmartWireResultSet> keptResultSets = new java.util.ArrayList<>();
     private boolean closed;
     /** #102: seconds; 0 = no limit. The session setting query_timeout gives
      *  the default, setQueryTimeout replaces it. */
@@ -27,6 +39,8 @@ class SmartWireStatement implements Statement {
 
     /** Tests: runs at the start of a timer task, before the run-id check. */
     static volatile Runnable timerHookForTests;
+    /** Tests (review L8): runs after the query of a run, before the run reads its results. */
+    static volatile Runnable afterQueryForTests;
 
     /** One daemon timer for all statements. It never blocks: when a timer
      *  fires, it hands the cancel to CANCELLER. A cancel can block in its
@@ -39,6 +53,7 @@ class SmartWireStatement implements Statement {
         TIMER = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "smartwire-query-timeout");
             t.setDaemon(true);
+            t.setContextClassLoader(null);   // review L5: a static thread must not pin an application class loader
             return t;
         });
         TIMER.setRemoveOnCancelPolicy(true);
@@ -47,6 +62,7 @@ class SmartWireStatement implements Statement {
             new java.util.concurrent.SynchronousQueue<>(), r -> {
                 Thread t = new Thread(r, "smartwire-query-cancel");
                 t.setDaemon(true);
+                t.setContextClassLoader(null);   // review L5
                 return t;
             });
         CANCELLER = c;
@@ -61,12 +77,40 @@ class SmartWireStatement implements Statement {
 
     /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
     static final String QUERY_CANCELLED = "Query was cancelled";
+    /** #188 (F2 addendum): the server text when the cancel lands inside an NZPLSQL statement. */
+    static final String BLOCK_ABORTED = "Current transaction block is aborted";
+
+    /** #188: run r on the timer thread after ms milliseconds (the drain deadline). */
+    static java.util.concurrent.ScheduledFuture<?> schedule(Runnable r, long ms) {
+        return TIMER.schedule(r, ms, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /** #188: run r on a cancel thread (a send or a close can block; the timer thread never does). */
+    static void async(Runnable r) { CANCELLER.execute(r); }
+
+    /** #188 review L4: the batch that runs now, its cancel flag and its one timeout deadline. */
+    private volatile boolean batchActive, batchCancelled;
+    private volatile long batchDeadlineNanos;
 
     /** Run one statement with the timeout and cancel guard of section 7. */
+    /** #150: the results of the last run, read under the query lock. */
+    private java.util.List<WireConnection.Step> runSteps;
+
+    /** Rule F: a second thread on the same connection waits here until the
+     *  first has read its whole answer and its results. */
     private WireConnection.Result run(String sql, String failPrefix) throws SQLException {
+        requireText(sql);
+        synchronized (connection.queryLock) { return run0(sql, failPrefix); }
+    }
+
+    private WireConnection.Result run0(String sql, String failPrefix) throws SQLException {
+        runSteps = null;
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
         connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
+        // Review L4: in a batch, one deadline for the whole executeBatch.
+        final long deadline = batchDeadlineNanos;
+        final long timeoutMs = deadline != 0 ? Math.max(1, (deadline - System.nanoTime()) / 1_000_000L) : timeout * 1000L;
         final long run = connection.beginRun(this);
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
@@ -84,29 +128,143 @@ class SmartWireStatement implements Statement {
                             + " s expired but the cancel failed, the statement runs on: " + e.getMessage()
                             + (e.getCause() != null ? " (cause: " + e.getCause() + ")" : ""));
                     }
-                }), timeout, java.util.concurrent.TimeUnit.SECONDS);
+                }), timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
-            return wire.query(sql);
+            // #161: a limit goes to the server as LIMIT n when the SQL allows it;
+            // the wire layer stores at most n rows of any statement.
+            if (wire != null) wire.maxRows = maxRows;
+            WireConnection.Result r;
+            try {
+                r = connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
+                Runnable hook = afterQueryForTests;
+                if (hook != null) hook.run();
+            } finally {
+                notices = connection.statementNotices();   // #151: also the notices before an error
+            }
+            runSteps = connection.lastSteps();
+            notices = withCapWarnings(notices, runSteps);
+            // #150 (security review): the wire layer stores at most MAX_STEPS
+            // results. The statements past it ran on the server (the server
+            // did not fail, so the transaction state is not touched), but
+            // their results are gone: never let that read as success.
+            int dropped = connection.droppedSteps();
+            if (dropped > 0)
+                throw new SQLException("the SQL text gave more than " + WireConnection.MAX_STEPS
+                    + " results; every statement ran on the server, but the driver dropped the results of the last "
+                    + dropped + " statement(s). Send at most " + WireConnection.MAX_STEPS + " statements per execute.", "54000");
+            return r;
         } catch (IOException e) {
+            // #188 (F2): the cancel and the drain did not end the statement in
+            // time, so the drain deadline closed the session.
+            if (connection.drainAborted(run))
+                throw new SQLNonTransientConnectionException(failPrefix + "the statement did not end within "
+                    + SmartWireConnection.drainDeadlineMs / 1000.0 + " s after the cancel request, so the driver closed"
+                    + " the connection (" + e.getMessage() + ")", "08006", e);
+            connection.awaitCancels();   // a cancel counts once its send ended (addendum 4)
+            boolean cancelled = connection.wasCancelled(run);
+            // #188: a cancel that hit BEGIN or COMMIT: the driver rolls back, so the transaction state is certain.
+            String settled = cancelled ? connection.settleAfterCancel() : "";
+            String m = String.valueOf(e.getMessage());
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is
             // set, and an unrelated error of the statement must stay itself
-            // (9.9.3; found by a CI run under load).
-            if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
+            // (9.9.3; found by a CI run under load). NPS gives one of two texts (F2 addendum).
+            if (fired.get() && cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
                 throw new SQLTimeoutException("the query timeout of " + timeout
-                    + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
-            throw new SQLException(failPrefix + e.getMessage(), e);
+                    + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
+            if (cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
+                throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
+            if (e instanceof SmartWireConnection.InternalWireError)
+                throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
+            // Rule F: the wire layer closed the session (its read position was unknown).
+            if (connection.isClosed())
+                throw new SQLNonTransientConnectionException(failPrefix + e.getMessage()
+                    + "; the connection is closed", "08006", e);
+            throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);
+            if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
+            // #188 (F2 addendum 3): a cancel in flight must finish (EOF) before the caller sends more.
+            connection.awaitCancels();
         }
+    }
+
+    /**
+     * #150: after a failed query, the statements of the same SQL text that ran
+     * before the failure. NPS keeps their effect in auto-commit mode (measured:
+     * "INSERT ...; SELECT * FROM no_such_table" inserts the row), so the
+     * caller must know. Empty when the first statement failed.
+     */
+    private String ranBefore() {
+        java.util.List<WireConnection.Step> done = connection.lastSteps();
+        if (done == null || done.isEmpty()) return "";
+        return " (statement " + (done.size() + 1) + " of the SQL text failed; the " + done.size()
+            + " statement(s) before it ran" + (connection.inTransaction() ? ")" : " and are committed)");
+    }
+
+    /**
+     * #150 review M2: maxRows counts the rows of the whole SQL text, so a
+     * later row set can lose rows or come back empty. Say so in a warning,
+     * so an empty set never reads as a set with no rows on the server.
+     * The first set is the normal JDBC case and gets no warning.
+     */
+    private static java.util.List<String> withCapWarnings(java.util.List<String> notices,
+                                                         java.util.List<WireConnection.Step> steps) {
+        if (steps == null) return notices;
+        java.util.List<String> out = null;
+        for (int i = 1; i < steps.size(); i++) {
+            WireConnection.Result r = steps.get(i).rows;
+            if (r == null || r.droppedRows == 0) continue;
+            if (out == null) out = new java.util.ArrayList<>(notices);
+            out.add("maxRows " + r.cap + " counts the rows of all result sets of the SQL text: result set " + (i + 1)
+                + " kept " + r.rows.size() + " row(s) and dropped " + r.droppedRows + " row(s)");
+        }
+        return out == null ? notices : out;
+    }
+
+    /**
+     * #149: an empty or blank SQL text is refused before anything is sent.
+     * NPS answers it with EmptyQueryResponse, which has no result and no
+     * row count; a caller that sends it has a defect (for example a script
+     * splitter that gives an empty last statement), so it gets a clear error.
+     */
+    static void requireText(String sql) throws SQLException {
+        if (sql == null || sql.trim().isEmpty())
+            throw new SQLException("the SQL text is " + (sql == null ? "null" : "empty or only blanks")
+                + "; nothing was sent to the server", "42601");
+    }
+
+    /**
+     * #160: a client-side defect (not on the wire: {@link #run} handles that)
+     * reaches the caller as a SQLException with the real cause, never as an
+     * unchecked exception.
+     */
+    static SQLException internal(Throwable e) {
+        SmartWireConnection.LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error", e);
+        return new SQLException("netezza-jdbc internal error: " + e, "XX000", e);
     }
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
+        try { return executeQueryImpl(sql); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    private ResultSet executeQueryImpl(String sql) throws SQLException {
         checkOpen();
+        clearResults();
         WireConnection.Result r = run(sql, "Query failed: ");
-        if (r == null) throw new SQLException("Query returned no result set: " + sql);
+        java.util.List<WireConnection.Step> steps = runSteps;
+        runSteps = null;   // review M4: the results move to moreResults; keep no second reference
+        if (steps != null) {
+            // #150: the first row set; the results after it stay for getMoreResults().
+            while (!steps.isEmpty() && steps.get(0).rows == null) steps.remove(0);
+            if (steps.isEmpty()) throw new SQLException("Query returned no result set: " + sql, "02000");   // review L7: no data
+            r = steps.remove(0).rows;
+            moreResults.addAll(steps);
+        }
+        if (r == null) throw new SQLException("Query returned no result set: " + sql, "02000");   // review L7: no data
         currentResultSet = new SmartWireResultSet(this, r);
         updateCount = -1;
         return currentResultSet;
@@ -114,9 +272,29 @@ class SmartWireStatement implements Statement {
 
     @Override
     public boolean execute(String sql) throws SQLException {
+        try { return executeImpl(sql); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    private boolean executeImpl(String sql) throws SQLException {
         checkOpen();
+        clearResults();
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
+            java.util.List<WireConnection.Step> steps = runSteps;
+            runSteps = null;   // review M4: the results move to moreResults; keep no second reference
+            if (steps != null && !steps.isEmpty()) {
+                // #150: the first result now, the others through getMoreResults().
+                WireConnection.Step first = steps.remove(0);
+                moreResults.addAll(steps);
+                return show(first);
+            }
+            if (steps != null) {
+                // No statement at all (comment-only SQL): no row set, count 0.
+                currentResultSet = null;
+                updateCount = 0;
+                return false;
+            }
             if (r != null) {
                 // Row-returning statement: expose it via getResultSet().
                 currentResultSet = new SmartWireResultSet(this, r);
@@ -127,7 +305,7 @@ class SmartWireStatement implements Statement {
             // the command tag ("INSERT 0 5" / "UPDATE 3"); tags without a
             // count (CREATE, DROP, SET ...) report 0 (not -1 = "no more results").
             currentResultSet = null;
-            updateCount = Math.max(wire.lastUpdateCount, 0);
+            updateCount = Math.max(connection.lastUpdateCount(), 0);
             return false;
         }
     }
@@ -135,21 +313,82 @@ class SmartWireStatement implements Statement {
     @Override
     public int executeUpdate(String sql) throws SQLException {
         execute(sql);
+        // Review L7: JDBC executeUpdate takes no statement that returns rows.
+        // The text ran on the server; say so, never return 0 for rows.
+        if (!rowsAllowedInUpdate() && (currentResultSet != null || moreRowSets())) {
+            clearResults();
+            throw new SQLException("executeUpdate: a statement of the SQL text returned a result set (the text ran);"
+                + " use execute() or executeQuery() for statements that return rows", "07000");
+        }
         return updateCount < 0 ? 0 : updateCount;
+    }
+
+    /** A procedure call returns a row and still allows executeUpdate (CallableStatement). */
+    boolean rowsAllowedInUpdate() { return false; }
+
+    private boolean moreRowSets() {
+        for (WireConnection.Step s : moreResults) if (s.rows != null) return true;
+        return false;
+    }
+
+    /** #150: make one result the current one; true for a row set. */
+    private boolean show(WireConnection.Step step) {
+        if (step.rows != null) {
+            currentResultSet = new SmartWireResultSet(this, step.rows);
+            updateCount = -1;
+            return true;
+        }
+        currentResultSet = null;
+        updateCount = step.updateCount;
+        return false;
+    }
+
+    /** #150: a new execute closes every result of the last one (JDBC). */
+    private void clearResults() {
+        notices = java.util.Collections.emptyList();   // #151: JDBC clears the chain at each execute
+        if (currentResultSet != null) currentResultSet.close();
+        for (SmartWireResultSet r : keptResultSets) r.close();
+        keptResultSets.clear();
+        moreResults.clear();
+        currentResultSet = null;
+        updateCount = -1;
     }
 
     @Override public ResultSet getResultSet() { return currentResultSet; }
     @Override public int getUpdateCount() { return updateCount; }
-    @Override public boolean getMoreResults() { currentResultSet = null; updateCount = -1; return false; }
-    @Override public boolean getMoreResults(int current) { return getMoreResults(); }
+    @Override public boolean getMoreResults() throws SQLException { return getMoreResults(CLOSE_CURRENT_RESULT); }
 
-    @Override public void close() { closed = true; if (currentResultSet != null) currentResultSet.close(); }
+    /** #150: move to the next result of the SQL text. */
+    @Override public boolean getMoreResults(int current) throws SQLException {
+        checkOpen();
+        if (current != CLOSE_CURRENT_RESULT && current != KEEP_CURRENT_RESULT && current != CLOSE_ALL_RESULTS)
+            throw new SQLException("getMoreResults: unknown value " + current, "HY024");
+        if (currentResultSet != null) {
+            if (current == KEEP_CURRENT_RESULT) keptResultSets.add(currentResultSet);
+            else currentResultSet.close();
+        }
+        if (current == CLOSE_ALL_RESULTS) {
+            for (SmartWireResultSet r : keptResultSets) r.close();
+            keptResultSets.clear();
+        }
+        WireConnection.Step next = moreResults.poll();
+        if (next == null) { currentResultSet = null; updateCount = -1; return false; }
+        return show(next);
+    }
+
+    @Override public void close() { closed = true; clearResults(); }
     @Override public boolean isClosed() { return closed; }
     @Override public Connection getConnection() { return connection; }
 
     // Reasonable no-op/default behaviour for the common tuning knobs.
-    @Override public int getMaxRows() { return 0; }
-    @Override public void setMaxRows(int max) { }
+    /** #161: 0 = no limit. */
+    private int maxRows;
+    @Override public int getMaxRows() throws SQLException { checkOpen(); return maxRows; }
+    @Override public void setMaxRows(int max) throws SQLException {
+        checkOpen();
+        if (max < 0) throw new SQLException("max rows must be 0 (no limit) or more, got " + max, "HY024");
+        maxRows = max;
+    }
     @Override public int getMaxFieldSize() { return 0; }
     @Override public void setMaxFieldSize(int max) { }
     @Override public int getQueryTimeout() { return queryTimeout; }
@@ -169,13 +408,14 @@ class SmartWireStatement implements Statement {
     @Override public boolean isPoolable() { return false; }
     @Override public void closeOnCompletion() { }
     @Override public boolean isCloseOnCompletion() { return false; }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() { }
+    @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return SmartWireConnection.warnings(notices); }
+    @Override public void clearWarnings() throws SQLException { checkOpen(); notices = java.util.Collections.emptyList(); }
     @Override public void setCursorName(String name) { }
     /** #102: a real cancel. It does nothing when no statement of this
      *  Statement runs, so it never reaches another session or statement. */
     @Override public void cancel() throws SQLException {
         if (closed) throw new SQLException("Statement is closed");
+        if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
         connection.cancelRunning(this);
     }
 
@@ -193,10 +433,106 @@ class SmartWireStatement implements Statement {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");
     }
 
-    // ---- batch / generated keys: not supported in this increment ----------
-    @Override public void addBatch(String sql) throws SQLException { throw unsupported("addBatch"); }
-    @Override public void clearBatch() throws SQLException { throw unsupported("clearBatch"); }
-    @Override public int[] executeBatch() throws SQLException { throw unsupported("executeBatch"); }
+    // ---- batches (#138) ------------------------------------------------------
+    // The owner approved a client-side loop: each statement runs in order
+    // through execute(), so the #140 transaction state, the timeout and the
+    // warnings act as for one statement. In auto-commit mode each statement
+    // commits on its own; for all-or-nothing, call setAutoCommit(false).
+    // The external-table fast path of the issue is not in this change.
+
+    /** The SQL texts of the batch, in order. */
+    private final java.util.List<String> batch = new java.util.ArrayList<>();
+
+    @Override public void addBatch(String sql) throws SQLException {
+        checkOpen();
+        requireText(sql);
+        batch.add(sql);
+    }
+
+    /** #138: a PreparedStatement adds its rendered text here. */
+    final void addRenderedBatch(String sql) { batch.add(sql); }
+
+    @Override public void clearBatch() throws SQLException { checkOpen(); batch.clear(); }
+
+    @Override public int[] executeBatch() throws SQLException {
+        try { return executeBatchImpl(); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    private int[] executeBatchImpl() throws SQLException {
+        checkOpen();
+        java.util.List<String> todo = new java.util.ArrayList<>(batch);
+        batch.clear();   // JDBC: the batch is empty after executeBatch, also after a failure
+        int[] counts = new int[todo.size()];
+        // Review M3: each execute clears the chain, so keep the notices of
+        // every batch statement here and show them all at the end.
+        java.util.ArrayDeque<String> kept = new java.util.ArrayDeque<>();
+        long[] keptChars = {0};
+        batchCancelled = false;
+        batchDeadlineNanos = queryTimeout > 0 ? System.nanoTime() + queryTimeout * 1_000_000_000L : 0;
+        batchActive = true;
+        try {
+        for (int i = 0; i < todo.size(); i++) {
+            // Review L4: cancel() between two statements stops the batch, and
+            // the query timeout counts for the whole batch.
+            if (batchCancelled)
+                throw new BatchUpdateException("the batch was cancelled before statement " + (i + 1) + " of " + todo.size()
+                    + ranNote(i), "57014", 0, java.util.Arrays.copyOf(counts, i));
+            if (batchDeadlineNanos != 0 && System.nanoTime() >= batchDeadlineNanos)
+                throw new BatchUpdateException("the query timeout of " + queryTimeout + " s of the batch expired before statement "
+                    + (i + 1) + " of " + todo.size() + ranNote(i), "57014", 0, java.util.Arrays.copyOf(counts, i),
+                    new SQLTimeoutException("query timeout of " + queryTimeout + " s expired", "57014"));
+            boolean rows;
+            try {
+                rows = executeImpl(todo.get(i));
+            } catch (SQLException e) {
+                notices = keep(kept, keptChars, notices);
+                throw new BatchUpdateException("batch statement " + (i + 1) + " of " + todo.size() + " failed: "
+                    + e.getMessage() + ranNote(i), e.getSQLState(), e.getErrorCode(),
+                    java.util.Arrays.copyOf(counts, i), e);
+            }
+            if (rows) {
+                // Review L7: the statement ran. In manual-commit mode it ran in the
+                // transaction, which stays open and not failed; the caller decides
+                // to commit or roll back.
+                java.util.List<String> all = keep(kept, keptChars, notices);
+                clearResults();
+                notices = all;
+                throw new BatchUpdateException("batch statement " + (i + 1) + " of " + todo.size()
+                    + " returned a result set; a batch takes only statements that return an update count"
+                    + " (the statement ran)" + ranNote(i), "0A000", 0, java.util.Arrays.copyOf(counts, i));
+            }
+            counts[i] = Math.max(updateCount, 0);
+            keep(kept, keptChars, notices);
+        }
+        } finally {
+            batchActive = false;
+            batchDeadlineNanos = 0;
+        }
+        java.util.List<String> all = new java.util.ArrayList<>(kept);
+        clearResults();
+        notices = all;
+        return counts;
+    }
+
+    /** Add notices to the batch chain with the cap of one chain (count and size); returns the chain. */
+    private static java.util.List<String> keep(java.util.ArrayDeque<String> kept, long[] chars, java.util.List<String> add) {
+        for (String n : add) {
+            kept.addLast(n);
+            chars[0] += n.length();
+            while (kept.size() > 1 && (kept.size() > SmartWireConnection.MAX_WARNINGS
+                    || chars[0] > WireConnection.MAX_NOTICE_BYTES))
+                chars[0] -= kept.removeFirst().length();
+        }
+        return new java.util.ArrayList<>(kept);
+    }
+
+    /** What happened to the statements before a failed batch statement. */
+    private String ranNote(int done) throws SQLException {
+        if (done == 0) return "";
+        return connection.getAutoCommit() ? "; the " + done + " statement(s) before it ran and are committed"
+            : "; the " + done + " statement(s) before it ran in the transaction";
+    }
     @Override public ResultSet getGeneratedKeys() throws SQLException { throw unsupported("getGeneratedKeys"); }
     @Override public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException { throw unsupported("executeUpdate(autoGeneratedKeys)"); }
     @Override public int executeUpdate(String sql, int[] columnIndexes) throws SQLException { throw unsupported("executeUpdate(columnIndexes)"); }

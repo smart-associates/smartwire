@@ -4,8 +4,9 @@
 
 from . import processors
 from .base import NetezzaExecutionContext, NetezzaDialect, log
-from sqlalchemy import types as sqltypes, util
+from sqlalchemy import exc, types as sqltypes, util
 import decimal
+import socket
 from .base import DATETIME
 
 class _netezzaNumeric_smartwire(sqltypes.Numeric):
@@ -90,20 +91,165 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             return connection.connection
         return connection
 
+    # Transactions (#157). The smartwire driver (#146, #154) owns the
+    # transaction: with autocommit=False it sends BEGIN before the first
+    # statement of each transaction, and commit() / rollback() end it. The
+    # dialect only chooses the mode: AUTOCOMMIT sets autocommit=True, every
+    # other level sets autocommit=False. NPS runs every transaction as
+    # SERIALIZABLE, so the other level names are accepted and all give the
+    # same behaviour.
+    _isolation_levels = ("AUTOCOMMIT", "READ COMMITTED", "READ UNCOMMITTED",
+                         "REPEATABLE READ", "SERIALIZABLE")
+
+    def __init__(self, isolation_level=None, **kwargs):
+        # The base dialect dropped create_engine(isolation_level=...), so
+        # AUTOCOMMIT on the engine did nothing and uncommitted work was lost
+        # (#157). on_connect() applies it to every new connection.
+        super(NetezzaDialect_smartwire, self).__init__(**kwargs)
+        if isolation_level is not None:
+            self.isolation_level = isolation_level
+
+    def get_isolation_level_values(self, dbapi_connection):
+        return list(self._isolation_levels)
+
     def do_begin(self, connection):
-        connection = self._raw(connection)
-        connection.autocommit = False
+        # Send nothing and keep the mode. SQLAlchemy calls do_begin also in
+        # AUTOCOMMIT; setting autocommit=False here undid
+        # execution_options(isolation_level="AUTOCOMMIT"), and the pool
+        # return then rolled the work back (#157). The driver sends BEGIN
+        # itself before the first statement.
+        pass
 
     def set_isolation_level(self, connection, level):
-        level = level.replace("_", " ")
+        level = level.replace("_", " ").upper()
+        if level not in self._isolation_levels:
+            raise exc.ArgumentError(
+                "Invalid value '%s' for isolation_level. Valid isolation "
+                "levels for %s are %s"
+                % (level, self.name, ", ".join(self._isolation_levels)))
         # adjust for ConnectionFairy possibly being present
         connection = self._raw(connection)
+        # Never send "BEGIN" here: it opened a transaction on connect and on
+        # every pool return, and the next user of the pooled connection got
+        # it (#157). Setting autocommit=True commits an open transaction
+        # (the driver's rule, as JDBC setAutoCommit).
+        connection.autocommit = level == "AUTOCOMMIT"
 
-        if level == "AUTOCOMMIT":
-            connection.autocommit = True
-        else:
-            cursor = connection.cursor()
-            cursor.execute("BEGIN")
-            cursor.close
+    # #186: the InterfaceError texts of the driver that mean "the socket is
+    # gone". Other InterfaceErrors ("Cursor closed", a bad parameter) leave
+    # the connection usable.
+    _disconnect_texts = ("connection is closed", "closed the connection",
+                         "communication error", "malformed server message",
+                         "connection closed")
+
+    # #186: the socket errors that mean the link to the server is gone.
+    # The driver can raise one of them raw, before it marks the connection
+    # closed. Other OSErrors (a local_data_dir file that is missing or not
+    # readable) leave the connection usable and are not disconnects.
+    _socket_errors = (ConnectionError, socket.timeout)
+
+    def _dbapi_module(self):
+        return self.loaded_dbapi if hasattr(self, "loaded_dbapi") \
+            else self.dbapi
+
+    def _lost_socket(self, e, connection=None):
+        if isinstance(e, self._socket_errors):
+            return True
+        # Any OSError after which the driver closed the connection.
+        raw = self._raw(connection) if connection is not None else None
+        return (isinstance(e, OSError) and raw is not None
+                and getattr(raw, "_sock", True) is None)
+
+    def is_disconnect(self, e, connection, cursor):
+        # #186: without this, SQLAlchemy kept a dead connection in the pool
+        # and gave it out again. A failed transaction (TransactionAborted,
+        # TransactionRolledBack) is not a disconnect: rollback() ends it and
+        # the connection stays in the pool. "connection busy" (two threads
+        # on one connection) is not a disconnect either.
+        dbapi = self._dbapi_module()
+        core = getattr(dbapi, "core", None)
+        closed_cls = getattr(core, "ConnectionClosedError", None)
+        if closed_cls is not None and isinstance(e, closed_cls):
+            return True
+        if isinstance(e, OSError):
+            return self._lost_socket(e, connection)
+        if isinstance(e, dbapi.InterfaceError):
+            text = str(e).lower()
+            return any(t in text for t in self._disconnect_texts)
+        return False
+
+    def _wrap_lost_socket(self, e, connection):
+        """SQLAlchemy asks is_disconnect() only for DBAPI errors, so a raw
+        socket OSError from the driver left the dead connection in the pool
+        (#186). Raise it as the driver's ConnectionClosedError instead."""
+        if isinstance(e, OSError) and self._lost_socket(e, connection):
+            closed = getattr(getattr(self._dbapi_module(), "core", None),
+                             "ConnectionClosedError", None)
+            if closed is not None:
+                raise closed("connection lost: %r" % (e,)) from e
+
+    def do_execute(self, cursor, statement, parameters, context=None):
+        try:
+            cursor.execute(statement, parameters)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_execute_no_params(self, cursor, statement, context=None):
+        try:
+            cursor.execute(statement)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_executemany(self, cursor, statement, parameters, context=None):
+        try:
+            cursor.executemany(statement, parameters)
+        except OSError as e:
+            self._wrap_lost_socket(e, getattr(cursor, "_c", None))
+            raise
+
+    def do_commit(self, dbapi_connection):
+        try:
+            dbapi_connection.commit()
+        except OSError as e:
+            self._wrap_lost_socket(e, dbapi_connection)
+            raise
+        except Exception as e:
+            # #186: when the link breaks during COMMIT, the driver raises
+            # TransactionRolledBackError and closes the connection. That is
+            # true (the server ends the session and rolls back), but it is
+            # not a disconnect, so the pool kept the dead connection. Raise
+            # ConnectionClosedError when the driver closed the connection.
+            closed = getattr(getattr(self._dbapi_module(), "core", None),
+                             "ConnectionClosedError", None)
+            if (closed is not None and not isinstance(e, closed)
+                    and getattr(dbapi_connection, "_sock", True) is None):
+                raise closed("connection lost during COMMIT; the server "
+                             "rolls back the transaction: %s" % (e,)) from e
+            raise
+
+    def do_rollback(self, dbapi_connection):
+        try:
+            dbapi_connection.rollback()
+        except OSError as e:
+            self._wrap_lost_socket(e, dbapi_connection)
+            raise
+
+    def do_close(self, dbapi_connection):
+        # The driver raises ConnectionClosedError on close() of a closed
+        # connection (DBAPI rule). After a disconnect (#186) the driver has
+        # closed it already: SQLAlchemy would log that as an error on every
+        # invalidation. Skip close() then.
+        if getattr(dbapi_connection, "_sock", True) is None:
+            return
+        dbapi_connection.close()
+
+    def get_isolation_level(self, connection):
+        # Read the connection, not the engine setting: SQLAlchemy restores
+        # this level when a connection returns to the pool.
+        if self._raw(connection).autocommit:
+            return "AUTOCOMMIT"
+        return "SERIALIZABLE"
 
 dialect = NetezzaDialect_smartwire
