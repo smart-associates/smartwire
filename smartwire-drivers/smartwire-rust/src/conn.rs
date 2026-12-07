@@ -844,6 +844,13 @@ impl Connection {
     /// `None` for DDL/DML (check [`Connection::last_update_count`]).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
+        // (#158) Refuse empty or blank SQL on the client and send nothing.
+        // There is nothing to run, and an empty query is almost always a
+        // caller defect (an unset variable, a failed template), so it must
+        // not read as a successful statement.
+        if sql.trim().is_empty() {
+            return Err(Error("empty SQL: the statement is empty or only blanks; nothing was sent".into()));
+        }
         let result = self.query_inner(sql);
         // (#65) After a malformed message the stream position is unknown.
         if matches!(&result, Err(e) if e.0.starts_with(MALFORMED)) {
@@ -894,7 +901,11 @@ impl Connection {
                     self.read_n(len)?;
                     return Ok(rows);
                 }
-                b'I' => return Ok(rows), // EmptyQueryResponse: no length field
+                // EmptyQueryResponse (comment-only SQL): no length field.
+                // (#158) Do NOT return here: the server sends 'Z' after it.
+                // Returning left that 'Z' in the stream, so every later
+                // query read the answer of the query before it.
+                b'I' => {}
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
                     let mut p = Cursor::new(&body);
@@ -2341,6 +2352,88 @@ mod tests {
             let p_len = 5 + "SELECT 1".len() + 1;
             assert_eq!(&got[p_len + 4..p_len + 8], &2i32.to_be_bytes(), "{bs}: EXTAB_SOCK_ERROR");
         }
+    }
+
+    // ---- (#158) scripted-server helpers ------------------------------------
+
+    /// A connection whose server already wrote `input` (the answers to every
+    /// query of the test, in order). The server side stays open, so the
+    /// test can read what the client sent.
+    fn scripted(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.write_all(input).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        (server, fake_conn(client))
+    }
+    /// Every query the client sent, as text, after the connection is dropped.
+    fn sent_queries(mut server: std::os::unix::net::UnixStream, c: Connection) -> Vec<String> {
+        use std::io::Read;
+        drop(c);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).unwrap();
+        got.split(|b| *b == 0).filter(|s| s.len() > 5 && s[0] == b'P')
+            .map(|s| String::from_utf8_lossy(&s[5..]).into_owned()).collect()
+    }
+    fn ready() -> Vec<u8> { frame(b'Z', &[]) }
+    fn empty_query() -> Vec<u8> { vec![b'I', 0, 0, 0, 0] }
+    fn tag(t: &str) -> Vec<u8> { frame(b'C', format!("{t}\0").as_bytes()) }
+    fn notice(t: &str) -> Vec<u8> { frame(b'N', format!("{t}\0").as_bytes()) }
+    fn error(t: &str) -> Vec<u8> { frame(b'E', format!("{t}\0").as_bytes()) }
+    /// The full answer to `SELECT <v>`: one int column, one row, tag, ready.
+    fn select_answer(v: &str) -> Vec<u8> {
+        let mut f = one_int_column();
+        f.extend(select_rows(&[v]));
+        f.extend(tag("SELECT"));
+        f.extend(ready());
+        f
+    }
+    fn select_rows(vals: &[&str]) -> Vec<u8> {
+        let mut f = Vec::new();
+        for v in vals {
+            let mut body = vec![0x80];
+            body.extend_from_slice(&((v.len() + 4) as i32).to_be_bytes());
+            body.extend_from_slice(v.as_bytes());
+            f.extend(frame(b'D', &body));
+        }
+        f
+    }
+    fn first_value(r: Result<Option<Rows>>) -> String {
+        let rows = r.expect("query must succeed").expect("query must return rows");
+        rows.rows[0][0].clone().expect("not NULL")
+    }
+
+    // ---- (#158 A) empty, blank and comment-only SQL ------------------------
+
+    /// NPS answers comment-only SQL with 'I' (no length field) and THEN 'Z'.
+    /// Returning at 'I' left the 'Z' in the stream: the next query read it
+    /// as its answer, and every later query read the answer of the one
+    /// before.
+    #[test]
+    fn comment_only_sql_keeps_the_connection_in_step() {
+        let mut input = empty_query();
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        input.extend(select_answer("43"));
+        let (_server, mut c) = scripted(&input);
+        assert!(c.query("-- c").expect("comment-only SQL is no error").is_none());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+    }
+
+    /// Empty or blank SQL is refused on the client and nothing is sent.
+    #[test]
+    fn empty_and_blank_sql_are_refused_and_not_sent() {
+        let mut input = select_answer("42");
+        input.extend(select_answer("43"));
+        let (server, mut c) = scripted(&input);
+        for sql in ["", "   ", "\n\t "] {
+            let e = c.query(sql).expect_err("empty SQL must be refused");
+            assert!(e.0.contains("empty"), "{sql:?}: {}", e.0);
+            assert!(c.execute(sql).is_err(), "{sql:?}: execute");
+        }
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(first_value(c.query("SELECT 43")), "43");
+        assert_eq!(sent_queries(server, c), ["SELECT 42", "SELECT 43"]);
     }
 }
 
