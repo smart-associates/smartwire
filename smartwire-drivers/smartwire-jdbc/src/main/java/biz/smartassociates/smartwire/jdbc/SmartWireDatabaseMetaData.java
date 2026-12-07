@@ -42,7 +42,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     @Override public String getDatabaseProductName() { return "IBM Netezza (Smart Associates JDBC)"; }
     @Override public String getDatabaseProductVersion() throws SQLException {
-        try { return wire.query("SELECT version()").rows.get(0)[0]; }
+        try { return connection.metaQuery("SELECT version()").rows.get(0)[0]; }
         catch (IOException e) { throw new SQLException(e.getMessage(), e); }
     }
     @Override public String getDriverName() { return "Smart Associates Netezza JDBC Driver"; }
@@ -103,10 +103,15 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public boolean supportsResultSetConcurrency(int type, int c) {
         return type == ResultSet.TYPE_FORWARD_ONLY && c == ResultSet.CONCUR_READ_ONLY;
     }
-    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_READ_COMMITTED; }
+    // #140: NPS runs every transaction as SERIALIZABLE (measured, NPS 11.2);
+    // the driver accepts the lower levels as SERIALIZABLE, as JDBC allows.
+    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_SERIALIZABLE; }
     @Override public boolean supportsTransactionIsolationLevel(int level) {
-        return level == Connection.TRANSACTION_READ_COMMITTED || level == Connection.TRANSACTION_SERIALIZABLE;
+        return level == Connection.TRANSACTION_SERIALIZABLE;
     }
+    @Override public boolean supportsMultipleTransactions() { return true; }
+    // DDL is transactional: CREATE TABLE inside BEGIN ... ROLLBACK leaves no table (NPS 11.2).
+    @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return true; }
     @Override public int getMaxColumnNameLength() { return 128; }
     @Override public int getMaxTableNameLength() { return 128; }
     @Override public int getMaxSchemaNameLength() { return 128; }
@@ -133,7 +138,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     private ResultSet mapped(String sql, String[] outCols,
                              java.util.function.Function<String[], String[]> mapper) throws SQLException {
         try {
-            WireConnection.Result in = wire.query(sql);
+            WireConnection.Result in = connection.metaQuery(sql);
             java.util.List<String[]> rows = new java.util.ArrayList<>();
             if (in != null) for (String[] r : in.rows) rows.add(mapper.apply(r));
             return local(outCols, rows);
@@ -167,30 +172,42 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * Both paths return the same rows; duplicate rows (the SYSTEM built-in
      * views that every database shows) are removed.
      */
-    private WireConnection.Result catalogQuery(String catalog, String view, String sql) throws IOException {
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql) throws IOException, SQLException {
         return catalogQuery(catalog, view, sql, true);
     }
 
     /** {@code xdb} false: the view has no _xdb form (_v_procedure, live 7.2 and 11.2). */
-    private WireConnection.Result catalogQuery(String catalog, String view, String sql, boolean xdb) throws IOException {
-        if (catalog != null) return wire.query(sql.replace(FROM, view(catalog, view)));
-        if (xdb) try {
-            return wire.query(sql.replace(FROM, view + "_xdb"));
-        } catch (IOException e) {
-            String m = String.valueOf(e.getMessage());
-            java.util.logging.Level lvl = m.contains("Permission denied")
-                ? java.util.logging.Level.FINE : java.util.logging.Level.WARNING;
-            SmartWireConnection.LOG.log(lvl, "DatabaseMetaData: " + view + "_xdb not readable ("
-                + m + "); reading " + view + " of each database");
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql, boolean xdb)
+            throws IOException, SQLException {
+        if (catalog != null) return connection.metaQuery(sql.replace(FROM, view(catalog, view)));
+        // #140: the probe of an _xdb view runs once per connection, and never
+        // inside a transaction: its expected "Permission denied" would abort
+        // the caller's transaction. Inside one, an unknown view takes the
+        // per-database path, which gives the same rows.
+        Boolean readable = xdb ? connection.xdbReadable.get(view) : Boolean.FALSE;
+        if (Boolean.TRUE.equals(readable)) return connection.metaQuery(sql.replace(FROM, view + "_xdb"));
+        if (readable == null && !connection.inTransaction()) {
+            try {
+                WireConnection.Result r = connection.metaQuery(sql.replace(FROM, view + "_xdb"));
+                connection.xdbReadable.put(view, Boolean.TRUE);
+                return r;
+            } catch (IOException e) {
+                connection.xdbReadable.put(view, Boolean.FALSE);
+                String m = String.valueOf(e.getMessage());
+                java.util.logging.Level lvl = m.contains("Permission denied")
+                    ? java.util.logging.Level.FINE : java.util.logging.Level.WARNING;
+                SmartWireConnection.LOG.log(lvl, "DatabaseMetaData: " + view + "_xdb not readable ("
+                    + m + "); reading " + view + " of each database for this connection");
+            }
         }
         WireConnection.Result all = null;
         java.util.Set<java.util.List<String>> seen = new java.util.HashSet<>();
-        for (String[] db : wire.query("SELECT database FROM _v_database ORDER BY database").rows) {
-            WireConnection.Result r = wire.query(sql.replace(FROM, catalogView(db[0], wire.database, view)));
+        for (String[] db : connection.metaQuery("SELECT database FROM _v_database ORDER BY database").rows) {
+            WireConnection.Result r = connection.metaQuery(sql.replace(FROM, catalogView(db[0], wire.database, view)));
             if (all == null) all = new WireConnection.Result(r.colNames, r.oids);
             for (String[] row : r.rows) if (seen.add(java.util.Arrays.asList(row))) all.rows.add(row);
         }
-        return all != null ? all : wire.query(sql.replace(FROM, view));
+        return all != null ? all : connection.metaQuery(sql.replace(FROM, view));
     }
 
     /** {@link #mapped} over {@link #catalogQuery}. */

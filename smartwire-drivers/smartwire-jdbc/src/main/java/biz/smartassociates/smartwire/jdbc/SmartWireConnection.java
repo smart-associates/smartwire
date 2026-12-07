@@ -12,12 +12,16 @@ import java.util.concurrent.Executor;
  * A live JDBC {@link Connection} to a Netezza (NPS) database, backed by the
  * pure-Java wire client {@link WireConnection}.
  *
- * <p>NPS runs every statement in its own implicit transaction and the simple
- * query channel this driver uses is effectively auto-commit; we therefore
- * report auto-commit = true and treat commit/rollback as no-ops rather than
- * pretending to offer manual transaction control we don't yet drive over the
- * wire. Transaction blocks (BEGIN/COMMIT as SQL) still work if issued
- * explicitly by the caller.
+ * <p>Transactions (#140). In auto-commit mode (the default) NPS runs every
+ * statement in its own transaction. With {@code setAutoCommit(false)} the
+ * driver sends BEGIN before the first statement and COMMIT or ROLLBACK on
+ * {@link #commit()} / {@link #rollback()}. Measured on NPS 11.2: after an
+ * error inside a transaction the server answers later statements with the
+ * tag {@code *ABORT STATE*} and does nothing, and COMMIT answers
+ * {@code COMMIT} but rolls back. So the driver marks the transaction failed
+ * at the first error: later statements throw SQLSTATE 25P02, and commit()
+ * rolls back and throws SQLSTATE 40000. NPS runs every transaction as
+ * SERIALIZABLE, whatever level is set.
  *
  * <p>Only statement creation, metadata basics, and lifecycle are implemented;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
@@ -29,6 +33,14 @@ final class SmartWireConnection implements Connection {
     private final String database;
     private boolean closed;
     private boolean autoCommit = true;
+    /** #140: a transaction is open on the server (from the command tags). */
+    private boolean inTx;
+    /** #140: a statement failed inside the open transaction; the server ignores the rest. */
+    private boolean txFailed;
+    /** #140: the tag NPS gives a statement it ignored in an aborted transaction. */
+    static final String ABORT_STATE = "*ABORT STATE*";
+    /** #140: per _x view, whether its _xdb form is readable for this user (probed once). */
+    final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -50,6 +62,21 @@ final class SmartWireConnection implements Connection {
         this(p, new SessionSettings.Sources());
     }
 
+    /** #140: how the connection sends SQL and reads the command tags; a test replaces it. */
+    interface Sender {
+        WireConnection.Result send(String sql) throws IOException;
+        java.util.List<String> tags();
+    }
+    private final Sender sender;
+
+    /** Tests (#140): a connection with no socket, whose SQL goes to {@code sender}. */
+    SmartWireConnection(Sender sender) {
+        this.database = "TEST";
+        this.defaultQueryTimeout = 0;
+        this.wire = null;
+        this.sender = sender;
+    }
+
     SmartWireConnection(SmartWireDriver.Params p, SessionSettings.Sources sources) throws SQLException {
         this.database = p.database;
         // #102: resolve and check every setting BEFORE the socket opens, so a
@@ -57,6 +84,11 @@ final class SmartWireConnection implements Connection {
         SessionSettings.Resolved settings = SessionSettings.resolve(sources, p.session, p.host, p.port, p.database);
         this.defaultQueryTimeout = settings.queryTimeoutSeconds;
         this.wire = new WireConnection();
+        final WireConnection w = this.wire;
+        this.sender = new Sender() {
+            @Override public WireConnection.Result send(String sql) throws IOException { return w.query(sql); }
+            @Override public java.util.List<String> tags() { return w.lastCommandTags; }
+        };
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
         // be populated ahead of the call, not after.
@@ -212,30 +244,166 @@ final class SmartWireConnection implements Connection {
     public void close() throws SQLException {
         if (closed) return;
         closed = true;
+        if (wire == null) return;   // test connection (#140)
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
-    @Override public boolean isClosed() { return closed || !wire.isOpen(); }  // (#29) the server can end the session
+    @Override public boolean isClosed() { return closed || (wire != null && !wire.isOpen()); }  // (#29) the server can end the session
 
     @Override
     public boolean isValid(int timeout) {
         // Cheap liveness check: run SELECT 1 and confirm we get a row back.
         if (isClosed()) return false;
-        try (Statement s = createStatement(); ResultSet rs = s.executeQuery("SELECT 1")) {
-            return rs.next();
-        } catch (SQLException e) {
+        // #140: never open a transaction for a liveness check. A failed
+        // transaction is still a live connection.
+        if (txFailed) return true;
+        try {
+            WireConnection.Result r = metaQuery("SELECT 1");
+            return r != null && !r.rows.isEmpty();
+        } catch (IOException | SQLException e) {
             return false;
         }
     }
 
-    // ---- transaction control (auto-commit; see class doc) ------------------
+    // ---- transaction control (#140; see class doc) --------------------------
 
-    @Override public void setAutoCommit(boolean v) { this.autoCommit = v; }
-    @Override public boolean getAutoCommit() { return autoCommit; }
-    @Override public void commit() { /* auto-commit channel: no-op */ }
-    @Override public void rollback() { /* auto-commit channel: no-op */ }
-    @Override public void setTransactionIsolation(int level) { }
-    @Override public int getTransactionIsolation() { return TRANSACTION_READ_COMMITTED; }
+    /**
+     * Run one statement for a {@link SmartWireStatement}: in manual-commit
+     * mode, open the transaction first. Every SQL path of the connection
+     * goes through here or {@link #metaQuery}, so the transaction state
+     * always follows the server.
+     */
+    WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
+        if (txFailed && !isRollback(sql)) throw aborted();
+        if (!autoCommit && !inTx) txQuery("BEGIN");
+        return tracked(sql);
+    }
+
+    /**
+     * Run one driver-internal query (metadata, isValid). It never opens a
+     * transaction, but inside one it is part of it: a failure marks the
+     * transaction failed, and an aborted transaction refuses it, because the
+     * server would answer with no rows.
+     */
+    WireConnection.Result metaQuery(String sql) throws IOException, SQLException {
+        if (txFailed) throw aborted();
+        return tracked(sql);
+    }
+
+    /** True while a transaction is open on the server. */
+    boolean inTransaction() { return inTx; }
+
+    private WireConnection.Result tracked(String sql) throws IOException, SQLException {
+        WireConnection.Result r;
+        try {
+            r = sender.send(sql);
+        } catch (IOException e) {
+            if (inTx) txFailed = true;
+            track();   // "BEGIN; bad" ends with the BEGIN applied
+            if (inTx) txFailed = true;
+            throw e;
+        }
+        if (track()) {
+            txFailed = true;
+            throw new SQLException("the server ignored the statement: the transaction is aborted because an"
+                + " earlier statement in it failed; call rollback()", "25P02");
+        }
+        return r;
+    }
+
+    /** Follow the command tags of the last query; true when the server ignored a statement. */
+    private boolean track() {
+        boolean ignored = false;
+        for (String t : sender.tags()) {
+            String head = t.split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT);
+            if (head.equals("BEGIN")) { inTx = true; txFailed = false; }
+            else if (head.equals("COMMIT") || head.equals("ROLLBACK")) { inTx = false; txFailed = false; }
+            else if (t.equals(ABORT_STATE)) ignored = true;
+        }
+        return ignored;
+    }
+
+    private static SQLException aborted() {
+        return new SQLException("the transaction is aborted because a statement in it failed;"
+            + " call rollback() before the next statement", "25P02");
+    }
+
+    /** First keyword ROLLBACK: allowed in a failed transaction (ends it). */
+    private static boolean isRollback(String sql) {
+        return sql != null && sql.trim().regionMatches(true, 0, "ROLLBACK", 0, 8);
+    }
+
+    private void txQuery(String sql) throws SQLException {
+        try {
+            tracked(sql);
+        } catch (IOException e) {
+            throw new SQLException(sql + " failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void setAutoCommit(boolean v) throws SQLException {
+        checkOpen();
+        if (v == autoCommit) return;
+        // JDBC: switching auto-commit on commits the open transaction.
+        if (v && inTx) commit();
+        autoCommit = v;
+    }
+
+    @Override public boolean getAutoCommit() throws SQLException { checkOpen(); return autoCommit; }
+
+    @Override
+    public void commit() throws SQLException {
+        checkOpen();
+        if (autoCommit) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        if (!inTx) return;   // nothing ran since the last commit or rollback
+        if (txFailed) {
+            txQuery("ROLLBACK");
+            throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
+        try {
+            tracked("COMMIT");
+        } catch (IOException e) {
+            // State unknown: end it, so the next statement starts clean.
+            try { tracked("ROLLBACK"); } catch (IOException | SQLException re) {
+                LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
+            }
+            throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
+        }
+        if (inTx) throw new SQLException("COMMIT did not end the transaction (tags " + sender.tags() + ")", "40000");
+    }
+
+    @Override
+    public void rollback() throws SQLException {
+        checkOpen();
+        if (autoCommit) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
+        if (!inTx) return;
+        txQuery("ROLLBACK");
+    }
+
+    /**
+     * NPS runs every transaction as SERIALIZABLE. It accepts SET ... ISOLATION
+     * LEVEL for every level and changes nothing (measured with two sessions
+     * on NPS 11.2). JDBC lets a driver use a stricter level than the one
+     * asked for, so every level except NONE is accepted as SERIALIZABLE.
+     */
+    @Override
+    public void setTransactionIsolation(int level) throws SQLException {
+        checkOpen();
+        switch (level) {
+            case TRANSACTION_READ_UNCOMMITTED: case TRANSACTION_READ_COMMITTED:
+            case TRANSACTION_REPEATABLE_READ: case TRANSACTION_SERIALIZABLE:
+                if (level != TRANSACTION_SERIALIZABLE && LOG.isLoggable(java.util.logging.Level.FINE))
+                    LOG.fine("isolation level " + level + " runs as SERIALIZABLE: NPS has no other level");
+                return;
+            case TRANSACTION_NONE:
+                throw new SQLException("TRANSACTION_NONE is not supported: NPS always runs statements in a transaction", "HY024");
+            default:
+                throw new SQLException("unknown transaction isolation level " + level, "HY024");
+        }
+    }
+
+    @Override public int getTransactionIsolation() throws SQLException { checkOpen(); return TRANSACTION_SERIALIZABLE; }
 
     // ---- catalog / metadata ------------------------------------------------
 

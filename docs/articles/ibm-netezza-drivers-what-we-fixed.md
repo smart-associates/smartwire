@@ -368,6 +368,17 @@ parameter 1. A REFTABLE procedure returns its rows as the result set.
 database you name. NPS procedures have no OUT arguments, so
 `registerOutParameter` on an argument throws.
 
+**Real transactions.** `setAutoCommit(false)` used to be accepted while
+`commit()` and `rollback()` did nothing, so a rollback undid nothing. Now the
+driver sends BEGIN before the first statement and COMMIT or ROLLBACK when
+you call them. NPS has a trap here: after an error inside a transaction, it
+ignores every later statement and answers COMMIT with "COMMIT" while it
+rolls back. The driver therefore marks the transaction failed at the first
+error. Later statements throw SQLSTATE 25P02, and `commit()` rolls back and
+throws SQLSTATE 40000, so lost work never reads as committed. NPS runs every
+transaction as SERIALIZABLE, whatever level you set (measured on 7.2 and
+11.2), and `getTransactionIsolation()` now says so.
+
 **What it does not do yet.** Scrollable cursors, updatable result sets and
 batch execution. Each throws an exception that names the method, so you
 never get a silent wrong answer.

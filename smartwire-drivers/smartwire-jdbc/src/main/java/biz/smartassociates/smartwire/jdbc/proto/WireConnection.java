@@ -667,6 +667,8 @@ public final class WireConnection {
     /** Affected-row count parsed from the last command tag ('C' message),
      *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
     public int lastUpdateCount = -1;
+    /** #140: every command tag of the last query, in order ("BEGIN", "INSERT 0 1", "COMMIT" ...). */
+    public final java.util.List<String> lastCommandTags = new java.util.ArrayList<>();
 
     // True once the session is switched to UTF-8 (see connect() bootstrap).
     // Governs how text column bytes are turned into Java Strings.
@@ -955,6 +957,7 @@ public final class WireConnection {
         out.write(msg); out.flush();
         Result res=null;
         lastUpdateCount=-1;
+        lastCommandTags.clear();
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
@@ -1092,6 +1095,8 @@ public final class WireConnection {
     /** Extract the affected-row count from a command tag. Tags look like
      *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT". */
     private void parseCommandTag(String tag){
+        lastCommandTags.add(tag);   // keep the LAST tags: a script can end with COMMIT
+        if(lastCommandTags.size()>MAX_NOTICES) lastCommandTags.remove(0);
         String[] parts=tag.split("\\s+");
         try {
             if(parts.length>=3 && parts[0].equals("INSERT")) lastUpdateCount=Integer.parseInt(parts[2]);
