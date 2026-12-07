@@ -13,6 +13,7 @@ public class Review178Test {
         metadataFlags();
         maxRowsWarning();
         batchWarnings();
+        releaseRows();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -64,6 +65,29 @@ public class Review178Test {
             w = st.getWarnings();
             expect("M3 failed batch: the notices before and of the failure", w != null && "third notice".equals(w.getMessage())
                 && w.getNextWarning() != null && "fourth notice".equals(w.getNextWarning().getMessage()), w == null ? "null" : w.getMessage());
+        }
+    }
+
+    /** M4: the rows of a query are owned by its Statement; a closed ResultSet keeps no reference to them. */
+    static void releaseRows() throws Exception {
+        FakeWire f = new FakeWire();
+        f.P().T("A").D("1").D("2").C("SELECT").Z().select("B", "3").select("C", "4").Z();
+        SmartWireConnection c = f.connection();
+        try (Statement st = c.createStatement()) {
+            ResultSet rs = st.executeQuery("SELECT a FROM t");
+            expect("M4 the wire keeps no results after the Statement took them", f.wire.lastSteps.isEmpty(), String.valueOf(f.wire.lastSteps.size()));
+            java.lang.reflect.Field rf = SmartWireResultSet.class.getDeclaredField("result");
+            rf.setAccessible(true);
+            java.lang.ref.WeakReference<Object> rows = new java.lang.ref.WeakReference<>(
+                ((biz.smartassociates.smartwire.jdbc.proto.WireConnection.Result) rf.get(rs)).rows);
+            rs.close();
+            expect("M4 a closed ResultSet holds no rows", ((biz.smartassociates.smartwire.jdbc.proto.WireConnection.Result) rf.get(rs)).rows.isEmpty(), "");
+            for (int i = 0; i < 50 && rows.get() != null; i++) { System.gc(); Thread.sleep(20); }
+            expect("M4 the rows of the closed ResultSet are collectable", rows.get() == null, "still reachable");
+            java.lang.reflect.Field sf = SmartWireStatement.class.getDeclaredField("runSteps");
+            sf.setAccessible(true);
+            st.execute("SELECT 3; SELECT 4");
+            expect("M4 the Statement keeps no copy of the steps it has shown", sf.get(st) == null, "");
         }
     }
 

@@ -218,6 +218,7 @@ class SmartWireStatement implements Statement {
         clearResults();
         WireConnection.Result r = run(sql, "Query failed: ");
         java.util.List<WireConnection.Step> steps = runSteps;
+        runSteps = null;   // review M4: the results move to moreResults; keep no second reference
         if (steps != null) {
             // #150: the first row set; the results after it stay for getMoreResults().
             while (!steps.isEmpty() && steps.get(0).rows == null) steps.remove(0);
@@ -243,6 +244,7 @@ class SmartWireStatement implements Statement {
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
             java.util.List<WireConnection.Step> steps = runSteps;
+            runSteps = null;   // review M4: the results move to moreResults; keep no second reference
             if (steps != null && !steps.isEmpty()) {
                 // #150: the first result now, the others through getMoreResults().
                 WireConnection.Step first = steps.remove(0);

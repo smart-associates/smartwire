@@ -439,8 +439,14 @@ final class SmartWireConnection implements Connection {
      * server would answer with no rows.
      */
     WireConnection.Result metaQuery(String sql) throws IOException, SQLException {
-        if (txFailed) throw aborted();
-        return tracked(sql);
+        synchronized (queryLock) {
+            if (txFailed) throw aborted();
+            try {
+                return tracked(sql);
+            } finally {
+                lastSteps();   // review M4: the caller has the Result; the wire keeps no copy
+            }
+        }
     }
 
     /** True while a transaction is open on the server. */
@@ -455,7 +461,12 @@ final class SmartWireConnection implements Connection {
     /** #150: a copy of the results of the last query, or null when the sender has none. */
     java.util.List<WireConnection.Step> lastSteps() {
         java.util.List<WireConnection.Step> s = sender.steps();
-        return s == null ? null : new java.util.ArrayList<>(s);
+        if (s == null) return null;
+        // Review M4: the caller owns the results now. The wire keeps no
+        // reference, so the rows go when the caller drops them.
+        java.util.List<WireConnection.Step> mine = new java.util.ArrayList<>(s);
+        s.clear();
+        return mine;
     }
 
     /** Rule F: one query of this connection at a time, with the state it
