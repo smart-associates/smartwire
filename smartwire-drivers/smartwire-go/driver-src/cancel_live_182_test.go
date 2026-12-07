@@ -10,6 +10,7 @@ package smartwire
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -42,23 +43,60 @@ func TestLive182Cancel(t *testing.T) {
 					t.Errorf("drop: %v", err)
 				}
 			}()
-			cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			t0 := time.Now()
-			var v int
-			err = conn.QueryRowContext(cctx, "CALL SWG_182_SPIN(100000)").Scan(&v)
-			cancel()
-			took := time.Since(t0)
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("CALL with a 1.5 s timeout: v=%d err=%v", v, err)
-			}
-			if took > 3*time.Second {
-				t.Fatalf("the cancel took %v; the server did not stop the statement", took)
-			}
-			t.Logf("cancelled after %v: %v", took, err)
-			var one int
-			if err := conn.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
-				t.Fatalf("SELECT 1 on the same connection: %d %v", one, err)
-			}
+			t.Run("autocommit", func(t *testing.T) {
+				live182CancelSpin(t, func(c context.Context) error {
+					var v int
+					return conn.QueryRowContext(c, "CALL SWG_182_SPIN(100000)").Scan(&v)
+				})
+				var one int
+				if err := conn.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+					t.Fatalf("SELECT 1 on the same connection: %d %v", one, err)
+				}
+			})
+			t.Run("inside a transaction", func(t *testing.T) {
+				tx, err := conn.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				live182CancelSpin(t, func(c context.Context) error {
+					var v int
+					return tx.QueryRowContext(c, "CALL SWG_182_SPIN(100000)").Scan(&v)
+				})
+				var x int
+				liveWantCode(t, "SELECT after the cancel", tx.QueryRowContext(ctx, "SELECT 5").Scan(&x), "25P02")
+				if err := tx.Rollback(); err != nil {
+					t.Fatalf("ROLLBACK after the cancel: %v", err)
+				}
+				var one int
+				if err := conn.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil || one != 1 {
+					t.Fatalf("SELECT 1 after the ROLLBACK: %d %v", one, err)
+				}
+			})
 		})
 	}
+}
+
+// live182CancelSpin runs call with a 1.5 s timeout and checks that the
+// server stopped the statement. NPS answers a cancel with "Query was
+// cancelled." or, when the cancel lands while an NZPLSQL statement runs
+// inside the procedure, with "Current transaction block is aborted". Both
+// are a successful cancel (a timing race on the server).
+func live182CancelSpin(t *testing.T, call func(context.Context) error) {
+	t.Helper()
+	cctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	err := call(cctx)
+	took := time.Since(t0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CALL with a 1.5 s timeout: err=%v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "Query was cancelled") &&
+		!strings.Contains(msg, "Current transaction block is aborted") {
+		t.Fatalf("the CALL did not end with a cancel error from the server: %v", err)
+	}
+	if took > 3*time.Second {
+		t.Fatalf("the cancel took %v; the server did not stop the statement", took)
+	}
+	t.Logf("cancelled after %v: %v", took, err)
 }
