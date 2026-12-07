@@ -23,6 +23,10 @@
 #     res = await conn.query_params(
 #         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
 #     n = await conn.execute("UPDATE customers SET active = false")
+#     async with conn.transaction():     # #156: commit, or roll back on error
+#         await conn.execute("DELETE FROM customers WHERE active = false")
+#     plans = (await conn.query("EXPLAIN SELECT * FROM customers")).notices
+#     results = await conn.query_all("SELECT 1; SELECT 2")   # one Result each
 #     await conn.close()
 #
 # One in-flight statement per connection (the protocol is strictly
