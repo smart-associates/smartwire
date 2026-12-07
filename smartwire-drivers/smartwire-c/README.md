@@ -54,9 +54,20 @@ smartwire_close(c);
 | Injection-safe `?` parameters | ✅ |
 | Affected-row counts (`smartwire_update_count`) | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
-| TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
+| TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ TLS 1.2 or later, OpenSSL security level 1 (#179) |
 | UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
+
+## TLS floor (#179)
+
+The library offers TLS 1.2 and later only, at OpenSSL security level 1. Both
+lab appliances (NPS 7.2 and NPS 11.2) negotiate TLS 1.2 and refuse TLS 1.0
+and 1.1. Level 1 still accepts the stock NPS 7.x certificate (RSA 1024, MD5
+signature), unverified or pinned with `ssl_verify="ca"`. It refuses a
+verified key below 1024 bits and the anonymous (aNULL) suites, also with
+`ssl_verify="none"`. An appliance that offers only TLS 1.0/1.1 now fails the
+connect with "TLS handshake failed": set `enable_tls_v12 = true` in its
+`postgresql.conf` (see `../TLS-CERTIFICATES.md`, section 5).
 
 ## TLS forward secrecy (#134)
 

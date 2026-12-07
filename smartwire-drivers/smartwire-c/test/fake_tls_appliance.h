@@ -229,7 +229,7 @@ static fake_report fake_finish(fake_srv *s)
 static int cap_saved = -1;
 static const char *cap_path;
 
-static void capture_stderr_begin(const char *path)
+static inline void capture_stderr_begin(const char *path)
 {
     fflush(stderr);
     cap_path = path;
@@ -241,7 +241,7 @@ static void capture_stderr_begin(const char *path)
 }
 
 /* Restores stderr; returns how often needle occurs in what was written. */
-static int capture_stderr_end(const char *needle, char *out, size_t outlen)
+static inline int capture_stderr_end(const char *needle, char *out, size_t outlen)
 {
     fflush(stderr);
     dup2(cap_saved, 2);

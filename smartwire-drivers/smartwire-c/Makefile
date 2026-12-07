@@ -115,6 +115,10 @@ build/forward_secrecy_test: test/forward_secrecy_test.c test/fake_tls_appliance.
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/forward_secrecy_test.c $(LDLIBS)
 
+build/tls_floor_test: test/tls_floor_test.c test/fake_tls_appliance.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/tls_floor_test.c $(LDLIBS)
+
 build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/krb_mutual_test.c -ldl
@@ -181,12 +185,13 @@ build/protocol_sync_e2e: test/protocol_sync_e2e.c build/libsmartwire.a
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
-       build/forward_secrecy_test
+       build/forward_secrecy_test build/tls_floor_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
-	./build/protocol_sync_test
+	./build/protocol_sync_test && ./build/forward_secrecy_test && \
+	./build/tls_floor_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

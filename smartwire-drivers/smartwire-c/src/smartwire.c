@@ -2882,8 +2882,8 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         /* GH #3. Verification is OPT-IN, and the reason is compatibility rather
          * than preference: appliances ship SELF-SIGNED certificates, so
          * verifying by default would break every existing security_level 2/3
-         * connection the moment someone upgraded the library. Security level 0
-         * accepts the weak certs old NPS 7 racks present. */
+         * connection the moment someone upgraded the library. Security level 1
+         * still accepts the RSA-1024/MD5 certificate of a stock NPS 7 rack (#179). */
         int verify_mode = tls_verify_mode(ssl_verify, ssl_root_cert);
         if (verify_mode < 0)
             FAIL("ssl_verify must be \"none\", \"ca\" or \"full\" (got \"%s\"). "
@@ -2893,36 +2893,33 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                  ssl_verify);
         c->ssl_ctx = SSL_CTX_new(TLS_client_method());
         if (!c->ssl_ctx) FAIL("SSL_CTX_new failed");
-        /* Talk to appliances as they actually are, not as a modern default
-         * assumes. Measured live: one 7.2 rack offers a protocol version that
-         * OpenSSL 3 declines outright ("unsupported protocol") before any
-         * certificate is even considered, so the connection failed at
-         * securityLevel 2/3 and the caller's only remaining option was
-         * PLAINTEXT. Refusing legacy TLS here does not produce a more secure
-         * connection, it produces an unencrypted one.
+        /* (#179) The floor is TLS 1.2 and OpenSSL security level 1.
+         * Measured 2026-12-07 on both lab appliances (NPS 7.2 and 11.2):
+         * both negotiate TLS 1.2, both REFUSE TLS 1.0 and 1.1, and both
+         * connect at security level 1 and 2. Level 0 and TLS 1.0 were set
+         * for an old 7.2 rack that offered nothing better; that rack had no
+         * enable_tls_v12 in postgresql.conf (TLS-CERTIFICATES.md section 5
+         * gives the fix on the server side).
          *
-         * security level 0 permits the small RSA/DH parameters and MD5/SHA-1
-         * signatures these racks use; the explicit minimum version re-enables
-         * the older protocol versions that OpenSSL 3 and distribution crypto
-         * policies disable by default. Both are deliberate compatibility
-         * choices, and neither weakens VERIFICATION: ssl_verify still decides
-         * whether the certificate is checked. What they buy is that the
-         * encrypted path is available at all on every generation. */
-        SSL_CTX_set_security_level(c->ssl_ctx, 0);
-        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_VERSION);
-        /* @SECLEVEL=0 in the cipher string is also required: on distributions
-         * whose default cipher list has the level baked in, set_security_level()
-         * alone leaves no acceptable ciphersuite for these servers. */
+         * Level 1 still accepts the stock NPS 7.x certificate (RSA 1024 with
+         * an MD5 signature), with ssl_verify "none" and with the certificate
+         * pinned ("ca"); tls_floor_test proves both. It refuses RSA keys
+         * below 1024 bits, suites below 80 bits and the anonymous (aNULL)
+         * suites. None of these choices changes VERIFICATION: ssl_verify
+         * still decides whether the certificate is checked. */
+        SSL_CTX_set_security_level(c->ssl_ctx, 1);
+        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION);
+        /* @SECLEVEL=1 in the cipher string as well: on distributions whose
+         * default cipher list has a level baked in, set_security_level()
+         * alone does not decide the level. */
         /* (#40) "ALL" alone includes the anonymous (aNULL) suites. An
          * anonymous suite sends no Certificate message, so SSL_VERIFY_PEER has
-         * nothing to reject and ssl_verify was silently bypassed. SECLEVEL=0
-         * relaxes key, hash and protocol strength only, never authentication.
-         * ssl_verify=none asks for encryption without authentication, so it
-         * keeps the anonymous suites an old appliance may need; !eNULL keeps
-         * encryption mandatory in every mode. */
+         * nothing to reject and ssl_verify was silently bypassed. The cipher
+         * list therefore excludes aNULL whenever verification is requested;
+         * !eNULL keeps encryption mandatory in every mode. */
         SSL_CTX_set_cipher_list(c->ssl_ctx, verify_mode == TLS_VERIFY_NONE
-                                ? "ALL:!eNULL:@SECLEVEL=0"
-                                : "ALL:!aNULL:!eNULL:@SECLEVEL=0");
+                                ? "ALL:!eNULL:@SECLEVEL=1"
+                                : "ALL:!aNULL:!eNULL:@SECLEVEL=1");
         if (verify_mode == TLS_VERIFY_NONE) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
             warn_unverified_tls_once();
@@ -3008,11 +3005,12 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 unsigned long ec = ERR_peek_last_error();
                 char ebuf[256] = "";
                 if (ec) ERR_error_string_n(ec, ebuf, sizeof ebuf);
-                FAIL("TLS handshake failed with %s%s%s. Old appliances offer "
-                     "legacy protocol versions and weak DH/RSA parameters that "
-                     "modern OpenSSL declines by default; if this reports an "
-                     "unsupported protocol or a key/DH size, the client policy "
-                     "is refusing the server rather than the server refusing us.",
+                FAIL("TLS handshake failed with %s%s%s. This library needs TLS "
+                     "1.2 or later and OpenSSL security level 1 (#179). If this "
+                     "reports an unsupported protocol, the appliance offers only "
+                     "TLS 1.0/1.1: set enable_tls_v12 = true in its "
+                     "postgresql.conf (see TLS-CERTIFICATES.md). If it reports a "
+                     "key or DH size, the appliance key is below 1024 bits.",
                      host, ec ? ": " : "", ebuf);
             }
         }
