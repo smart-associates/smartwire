@@ -76,6 +76,8 @@ public class SmartWireDriver implements Driver {
         /** #42: kerberos=true requires Kerberos. The driver then refuses a
          *  bare AUTH_OK that has no completed mutual-auth exchange. */
         public boolean kerberos;
+        /** #134: refuse a TLS session without forward secrecy, and cleartext. */
+        public boolean requireForwardSecrecy;
         // Controls the optional Windows SSPI helper (proto.SspiHelperClient),
         // tried only after existing Java credentials (ticket cache/keytab)
         // come up empty, and only on Windows. Three states, not a boolean:
@@ -180,6 +182,11 @@ public class SmartWireDriver implements Driver {
                 else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
                 else throw new IllegalArgumentException("kerberos must be true or false (got \"" + v + "\")");
                 break;
+            case "requireForwardSecrecy":
+                if ("true".equalsIgnoreCase(v)) p.requireForwardSecrecy = true;
+                else if ("false".equalsIgnoreCase(v)) p.requireForwardSecrecy = false;
+                else throw new IllegalArgumentException("requireForwardSecrecy must be true or false (got \"" + v + "\")");
+                break;
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
             default: /* ignore unknown */
@@ -189,13 +196,19 @@ public class SmartWireDriver implements Driver {
     @Override
     public Connection connect(String url, Properties info) throws SQLException {
         if (!acceptsURL(url)) return null; // per JDBC contract: not our URL
-        Params p = parse(url, info);
+        Params p;
+        // #160: a bad property value is a SQLException for the caller, with the real message.
+        try { p = parse(url, info); }
+        catch (IllegalArgumentException e) { throw new SQLException("invalid connection property: " + e.getMessage(), "HY024", e); }
         // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_ODBC (#107)
         // (the universal client type), authenticate (MD5 on NPS 7.2 / SHA256 on NPS 11.2),
         // bootstrap the session to UTF-8, and return a live connection.
         // Validated against devnz (NPS 7.2, CP_VERSION 3) and devcp4d
         // (NPS 11.2, CP_VERSION 5). See ../smartwire-drivers-program/PROTOCOL.md.
-        return new SmartWireConnection(p);
+        try { return new SmartWireConnection(p); }
+        catch (RuntimeException | LinkageError e) {
+            throw new java.sql.SQLNonTransientConnectionException("netezza-jdbc internal error while connecting: " + e, "08001", e);
+        }
     }
 
     @Override public int getMajorVersion() { return 0; }

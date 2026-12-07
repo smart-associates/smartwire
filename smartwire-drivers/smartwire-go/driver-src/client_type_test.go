@@ -99,6 +99,7 @@ type recordConn struct {
 
 func (r *recordConn) Read(p []byte) (int, error)  { return 0, io.EOF }
 func (r *recordConn) Write(p []byte) (int, error) { return r.written.Write(p) }
+func (r *recordConn) RemoteAddr() net.Addr        { return nil }
 
 func sendsAnalyze(t *testing.T, announced, maj int) bool {
 	t.Helper()

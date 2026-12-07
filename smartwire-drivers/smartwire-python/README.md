@@ -49,6 +49,37 @@ when your SQL text sends them.
 - NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
   runs every transaction as SERIALIZABLE.
 
+## Multi-statement SQL and `nextset()`
+
+SQL text with more than one statement gives one result set for each
+statement, in order (DB-API `nextset()`). Before, all statements shared one
+set: the description of the last statement over the rows of all of them.
+
+```python
+cur.execute("SELECT 1 AS x; INSERT INTO t VALUES (2); SELECT 'a' AS p")
+cur.fetchall()      # ([1],)        set 1, description (X)
+cur.nextset()       # True
+cur.rowcount        # 1             set 2, the INSERT, description None
+cur.nextset()       # True
+cur.fetchall()      # (['a'],)      set 3, description (P)
+cur.nextset()       # None          no more sets
+```
+
+- `execute()` makes the FIRST set current. Every statement is a set, also
+  `BEGIN`, `SET` or `INSERT`: its description is None and `fetchall()`
+  raises `ProgrammingError`. Call `nextset()` to reach the next statement.
+  Code that read the rows of a later `SELECT` directly after `execute()`
+  must call `nextset()` now.
+- `rowcount` is the update count of the current statement. Before, it was
+  the sum over all statements.
+- An error in statement k: NPS stops the statement list there, and
+  `execute()` raises. Statements 1 to k-1 stay done; with autocommit they
+  are committed. Their sets stay readable with `fetch*()` and `nextset()`.
+  The failed statement gives no set.
+- `cursor.notices` holds the notices of ALL statements of the `execute()`.
+  `nextset()` does not change it.
+- Empty or blank SQL raises `ProgrammingError` and sends nothing (#187).
+
 ## TLS forward secrecy (#134)
 
 NPS 7.2 negotiates TLS 1.2 with RSA key exchange (`AES256-SHA256`). Such a
