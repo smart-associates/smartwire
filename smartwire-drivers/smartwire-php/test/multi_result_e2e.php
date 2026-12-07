@@ -67,6 +67,13 @@ foreach ($hosts as $host) {
                      && $r[2]->getUpdateCount() === 1 && $r[3]->getRows() === [['A' => '1'], ['A' => '2']],
               'tags, update counts and rows per statement');
 
+        // query() of a multi-statement text: the last result with rows, the last row count
+        $rows = $nz->query('INSERT INTO SWP175_T SELECT a FROM SWP175_T WHERE a < 0; SELECT 7 AS S');
+        check($host, $rows === [['S' => '7']] && $nz->updateCount() === 0,
+              'query() of INSERT; SELECT gives the SELECT rows and the INSERT count');
+        check($host, $nz->query('SELECT 8 AS S; SELECT a FROM SWP175_T WHERE a < 0') === [],
+              'query() gives the last SELECT, also with 0 rows');
+
         $e = raises(fn() => $nz->queryMulti('SELECT 1 AS A; SELECT 1/0; SELECT 3'));
         check($host, $e !== null && count($e->getResults()) === 1
                      && $e->getResults()[0]->getRows() === [['A' => '1']],

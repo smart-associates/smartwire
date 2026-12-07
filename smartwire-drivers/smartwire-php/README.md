@@ -113,10 +113,16 @@ messages.
 
 Behaviour changes that came with libsmartwire 0.2.8 (#153):
 
-- `query()` of a multi-statement text returns the rows of the LAST
-  statement, and `updateCount()` is the count of that statement. Before, it
-  failed with "row descriptor 'T' after 1 row(s)" and left the connection out
-  of step.
+- `query()` of a multi-statement text returns the rows of the LAST statement
+  that returns rows (a SELECT, also with 0 rows). If no statement returns
+  rows, it returns the result of the last statement. `updateCount()` is the
+  last non-negative row count of any statement: `INSERT ... (1 row); SELECT
+  ...` gives the SELECT rows and `updateCount() === 1`. This is the old
+  behaviour for every text that worked before. The change: two
+  row-returning statements (`SELECT 1; SELECT 2`) failed before with "row
+  descriptor 'T' after 1 row(s)" and left the connection out of step. Now
+  `query()` returns the rows of the last SELECT only. Use `queryMulti()` to
+  get every result.
 - `query('')` and SQL of only white space throw. Nothing is sent.
 - A statement in a failed transaction, and `COMMIT` of a failed
   transaction, throw (see above). Before, they returned success.

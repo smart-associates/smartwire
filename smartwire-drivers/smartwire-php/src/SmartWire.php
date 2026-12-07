@@ -332,7 +332,9 @@ final class SmartWire
      * Run a SQL statement.
      * @return list<array<string,?string>> rows keyed by column name
      *         (values are strings; null = SQL NULL). Empty for DDL/DML —
-     *         see updateCount().
+     *         see updateCount(). For a multi-statement text: the rows of the
+     *         last statement that returns rows, else the last result; use
+     *         queryMulti() for every result.
      * @throws SmartWireException on a server error: smartwire reads the
      *         answer to ReadyForQuery, so the connection stays usable. On an
      *         I/O error, or an answer that smartwire cannot decode, smartwire
@@ -351,7 +353,7 @@ final class SmartWire
     /**
      * (#175) Run a SQL text that may hold several statements and return one
      * SmartWireResult per statement, in order ("SELECT 1; SELECT 2" gives
-     * two). query() of the same text gives only the rows of the last one.
+     * two). query() of the same text gives only one result.
      * @return list<SmartWireResult>
      * @throws SmartWireException when a statement fails. NPS runs no
      *         statement after the failed one. getResults() on the exception

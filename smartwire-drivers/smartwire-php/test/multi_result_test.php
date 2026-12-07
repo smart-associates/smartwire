@@ -71,6 +71,9 @@ function script(): array
         'CREATE TABLE SWP175_T (a int); INSERT INTO SWP175_T VALUES (1)' =>
             fr_s('C', 'CREATE TABLE') . fr_s('C', 'INSERT 0 1') . fr_z(),
         '-- c' => fr_z(),
+        'SELECT 7 AS s; COMMIT' => fr_select('S', '7') . fr_s('C', 'COMMIT') . fr_z(),
+        'INSERT INTO SWP175_T VALUES (1); SELECT 8 AS s' => fr_s('C', 'INSERT 0 1')
+            . fr_select('S', '8') . fr_z(),
         'BEGIN' => fr_s('C', 'BEGIN') . fr_z(),
         'SELECT 1/0' => fr_s('E', "ERROR:  Divide by 0\n") . fr_z(),
         // a server error whose text carries user data that looks like a driver SQLSTATE
@@ -200,7 +203,12 @@ try {
 
     // existing query(): a multi-statement text gives the LAST result (C #153)
     check($nz->query('SELECT 1 AS x; SELECT 2 AS y') === [['Y' => '2']],
-          'query() of a multi-statement text gives the last result');
+          'query() of a multi-statement text gives the last result with rows');
+    check($nz->query('SELECT 7 AS s; COMMIT') === [['S' => '7']],
+          'query() gives the SELECT rows, not the later COMMIT');
+    $rows = $nz->query('INSERT INTO SWP175_T VALUES (1); SELECT 8 AS s');
+    check($rows === [['S' => '8']] && $nz->updateCount() === 1,
+          'query() of INSERT; SELECT gives the rows and the INSERT count');
 
     $m = mark($log);
     $e = raises(fn() => $nz->queryMulti('   '));
