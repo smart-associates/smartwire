@@ -1618,6 +1618,15 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 }
 
 func (cn *conn) Close() (err error) {
+	// #188 F2 addendum 4: a statement runs on another goroutine. Closing
+	// the socket under a running query restarts NPS 7.2, so cancel it and
+	// wait for its answer to 'Z' first; close at once only after the drain
+	// deadline.
+	if cn.stmtRunning.Load() && cn.haveCancelKey {
+		if !cn.cancelAndDrain() {
+			elog.Fatalf(chopPath(funName()), "the running statement did not end within %v after the cancel; closing the connection", cancelDrainTimeout)
+		}
+	}
 	// Skip cn.bad return here because we always want to close a connection.
 	defer cn.errRecover(&err)
 	// Ensure that cn.c.Close is always run. Since error handling is done with
