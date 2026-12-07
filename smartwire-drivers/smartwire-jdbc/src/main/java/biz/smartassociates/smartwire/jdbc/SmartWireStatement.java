@@ -86,7 +86,10 @@ class SmartWireStatement implements Statement {
                     }
                 }), timeout, java.util.concurrent.TimeUnit.SECONDS);
             }
-            return connection.statementQuery(sql);   // #140: BEGIN first in manual-commit mode
+            // #161: a limit goes to the server as LIMIT n when the SQL allows it;
+            // the wire layer stores at most n rows of any statement.
+            if (wire != null) wire.maxRows = maxRows;
+            return connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
         } catch (IOException e) {
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is
@@ -100,6 +103,7 @@ class SmartWireStatement implements Statement {
             throw new SQLException(failPrefix + e.getMessage(), e);
         } finally {
             if (timer != null) timer.cancel(false);
+            if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
         }
     }
@@ -170,8 +174,14 @@ class SmartWireStatement implements Statement {
     @Override public Connection getConnection() { return connection; }
 
     // Reasonable no-op/default behaviour for the common tuning knobs.
-    @Override public int getMaxRows() { return 0; }
-    @Override public void setMaxRows(int max) { }
+    /** #161: 0 = no limit. */
+    private int maxRows;
+    @Override public int getMaxRows() throws SQLException { checkOpen(); return maxRows; }
+    @Override public void setMaxRows(int max) throws SQLException {
+        checkOpen();
+        if (max < 0) throw new SQLException("max rows must be 0 (no limit) or more, got " + max, "HY024");
+        maxRows = max;
+    }
     @Override public int getMaxFieldSize() { return 0; }
     @Override public void setMaxFieldSize(int max) { }
     @Override public int getQueryTimeout() { return queryTimeout; }
