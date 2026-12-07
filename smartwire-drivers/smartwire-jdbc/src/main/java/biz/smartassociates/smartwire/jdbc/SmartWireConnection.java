@@ -291,9 +291,14 @@ final class SmartWireConnection implements Connection {
     @Override public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException { return prepareStatement(sql); }
 
     // ---- not-yet-supported surface ----------------------------------------
-    @Override public CallableStatement prepareCall(String sql) throws SQLException { throw unsupported("prepareCall"); }
-    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { throw unsupported("prepareCall"); }
-    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { throw unsupported("prepareCall"); }
+    // #137: {call p(?)} and {? = call p(?)} run as NPS CALL; type,
+    // concurrency and holdability hints are ignored as for prepareStatement.
+    @Override public CallableStatement prepareCall(String sql) throws SQLException {
+        checkOpen();
+        return new SmartWireCallableStatement(this, wire, sql);
+    }
+    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { return prepareCall(sql); }
+    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { return prepareCall(sql); }
     @Override public Savepoint setSavepoint() throws SQLException { throw unsupported("setSavepoint"); }
     @Override public Savepoint setSavepoint(String name) throws SQLException { throw unsupported("setSavepoint"); }
     @Override public void rollback(Savepoint savepoint) throws SQLException { throw unsupported("rollback(savepoint)"); }

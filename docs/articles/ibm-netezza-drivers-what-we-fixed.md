@@ -361,9 +361,16 @@ three audits as the forks, and got the same fixes:
 - The CI build checks that the committed jar matches a clean build of the
   source, entry for entry.
 
-**What it does not do yet.** Scrollable cursors, updatable result sets, batch
-execution and stored-procedure calls. Each throws an exception that names the
-method, so you never get a silent wrong answer.
+**Stored procedures.** `prepareCall("{? = call p(?, ?)}")` runs an NZPLSQL
+procedure with NPS `CALL` and returns the procedure's RETURN value as
+parameter 1. A REFTABLE procedure returns its rows as the result set.
+`getProcedures` and `getProcedureColumns` read `_v_procedure` of the
+database you name. NPS procedures have no OUT arguments, so
+`registerOutParameter` on an argument throws.
+
+**What it does not do yet.** Scrollable cursors, updatable result sets and
+batch execution. Each throws an exception that names the method, so you
+never get a silent wrong answer.
 
 ## How we found them
 

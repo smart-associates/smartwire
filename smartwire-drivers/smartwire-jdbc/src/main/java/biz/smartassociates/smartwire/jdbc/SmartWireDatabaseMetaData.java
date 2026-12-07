@@ -65,6 +65,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public String getCatalogTerm() { return "database"; }
     @Override public String getSchemaTerm() { return "schema"; }
     @Override public String getProcedureTerm() { return "procedure"; }
+    // #137: CALL p(...), CALL SCHEMA.p(...) and CALL DB..p(...) run (live 7.2, 11.2).
+    @Override public boolean supportsStoredProcedures() { return true; }
+    @Override public boolean supportsSchemasInProcedureCalls() { return true; }
+    @Override public boolean supportsCatalogsInProcedureCalls() { return true; }
+    @Override public int getMaxProcedureNameLength() { return 128; }
     @Override public boolean isCatalogAtStart() { return true; }
     @Override public String getCatalogSeparator() { return "."; }
     @Override public boolean supportsCatalogsInDataManipulation() { return true; }
@@ -163,8 +168,13 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * views that every database shows) are removed.
      */
     private WireConnection.Result catalogQuery(String catalog, String view, String sql) throws IOException {
+        return catalogQuery(catalog, view, sql, true);
+    }
+
+    /** {@code xdb} false: the view has no _xdb form (_v_procedure, live 7.2 and 11.2). */
+    private WireConnection.Result catalogQuery(String catalog, String view, String sql, boolean xdb) throws IOException {
         if (catalog != null) return wire.query(sql.replace(FROM, view(catalog, view)));
-        try {
+        if (xdb) try {
             return wire.query(sql.replace(FROM, view + "_xdb"));
         } catch (IOException e) {
             String m = String.valueOf(e.getMessage());
@@ -310,16 +320,24 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         if (f.startsWith("ST_GEOMETRY") || f.startsWith("VARBINARY") || f.startsWith("BINARY")) return Types.VARBINARY;
         return Types.OTHER;
     }
-    /** "(p[,s])" size component of a FORMAT_TYPE, or null. */
-    private static String sizeOf(String fmt) {
+    /**
+     * "(p[,s])" size component of a FORMAT_TYPE, or null. Only digits count:
+     * NPS also writes {@code (ANY)} and {@code REFTABLE(DB.SCHEMA.T)}, and a
+     * tool reads these columns with getInt (#137).
+     */
+    static String sizeOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || c < 0) return null;
-        return fmt.substring(a + 1, b > 0 && b < c ? b : c).trim();
+        return digits(fmt.substring(a + 1, b > 0 && b < c ? b : c));
     }
-    private static String digitsOf(String fmt) {
+    static String digitsOf(String fmt) {
         int a = fmt.indexOf('('), b = fmt.indexOf(',', a), c = fmt.indexOf(')', a);
         if (a < 0 || b < 0 || c < 0 || b > c) return null;
-        return fmt.substring(b + 1, c).trim();
+        return digits(fmt.substring(b + 1, c));
+    }
+    private static String digits(String s) {
+        s = s.trim();
+        return s.matches("[0-9]+") ? s : null;
     }
 
     @Override
@@ -349,9 +367,112 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "INDEX_NAME","TYPE","ORDINAL_POSITION","COLUMN_NAME","ASC_OR_DESC","CARDINALITY","PAGES",
             "FILTER_CONDITION"}, java.util.Collections.emptyList());
     }
-    @Override public ResultSet getProcedures(String c, String s, String p) {
-        return local(new String[]{"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","R1","R2","R3",
-            "REMARKS","PROCEDURE_TYPE","SPECIFIC_NAME"}, java.util.Collections.emptyList());
+    // ---- stored procedures (#137) ------------------------------------------
+
+    /** The _v_procedure columns that getProcedures and getProcedureColumns read. */
+    private WireConnection.Result procedures(String catalog, String schemaPattern, String procedurePattern)
+            throws SQLException {
+        try {
+            return catalogQuery(catalog, "_v_procedure",
+                "SELECT database, schema, procedure, description, proceduresignature, arguments, returns, varargs"
+                + " FROM " + FROM + " WHERE 1=1"
+                + like("schema", schemaPattern) + like("procedure", procedurePattern)
+                + " ORDER BY database, schema, procedure, proceduresignature", false);
+        } catch (IOException e) {
+            throw new SQLException("procedure catalog query failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public ResultSet getProcedures(String catalog, String schemaPattern, String procedurePattern) throws SQLException {
+        String[] cols = {"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","R1","R2","R3",
+            "REMARKS","PROCEDURE_TYPE","SPECIFIC_NAME"};
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        // Every NPS procedure has a RETURNS clause, so each one returns a result.
+        // A VARARGS procedure lists no arguments (ARGUMENTS is "()", live 7.2
+        // and 11.2), so REMARKS says that it takes any number.
+        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows) {
+            String remarks = r[3];
+            if (isTrue(r[7])) remarks = remarks == null ? "VARARGS" : remarks + " (VARARGS)";
+            rows.add(new String[]{ r[0], r[1], r[2], null, null, null, remarks,
+                String.valueOf(procedureReturnsResult), r[4] });
+        }
+        return local(cols, rows);
+    }
+
+    @Override
+    public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedurePattern,
+                                         String columnPattern) throws SQLException {
+        String[] cols = {"PROCEDURE_CAT","PROCEDURE_SCHEM","PROCEDURE_NAME","COLUMN_NAME","COLUMN_TYPE",
+            "DATA_TYPE","TYPE_NAME","PRECISION","LENGTH","SCALE","RADIX","NULLABLE","REMARKS","COLUMN_DEF",
+            "SQL_DATA_TYPE","SQL_DATETIME_SUB","CHAR_OCTET_LENGTH","ORDINAL_POSITION","IS_NULLABLE","SPECIFIC_NAME"};
+        java.util.regex.Pattern want = jdbcPattern(columnPattern);
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        for (String[] r : procedures(catalog, schemaPattern, procedurePattern).rows) {
+            // The RETURNS value is ordinal 0. NPS arguments have no names: NZPLSQL
+            // reads them as $1, $2, ..., so those are the column names.
+            java.util.List<String> types = new java.util.ArrayList<>();
+            types.add(r[6]);
+            types.addAll(splitArgs(r[5]));
+            for (int i = 0; i < types.size(); i++) {
+                String name = i == 0 ? "RETURN_VALUE" : "$" + i;
+                if (want != null && !want.matcher(name).matches()) continue;
+                String fmt = types.get(i) == null ? "" : types.get(i);
+                String size = sizeOf(fmt), digits = digitsOf(fmt);
+                // RETURNS REFTABLE(...) returns a table: a result column, not a scalar return.
+                boolean table = i == 0 && fmt.toUpperCase().startsWith("REFTABLE");
+                rows.add(new String[]{ r[0], r[1], r[2], name,
+                    String.valueOf(i == 0 ? (table ? procedureColumnResult : procedureColumnReturn) : procedureColumnIn),
+                    String.valueOf(jdbcTypeOf(fmt)), fmt, size, size, digits, "10",
+                    String.valueOf(procedureNullableUnknown), null, null, null, null, size,
+                    String.valueOf(i), "", r[4] });
+            }
+        }
+        return local(cols, rows);
+    }
+
+    private static boolean isTrue(String v) {
+        return v != null && (v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true"));
+    }
+
+    /**
+     * Split _v_procedure.ARGUMENTS, for example
+     * {@code (INTEGER, NUMERIC(10,2), CHARACTER VARYING(100))}, at the commas
+     * outside parentheses. {@code ()} gives an empty list.
+     */
+    static java.util.List<String> splitArgs(String arguments) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (arguments == null) return out;
+        String a = arguments.trim();
+        if (a.startsWith("(") && a.endsWith(")")) a = a.substring(1, a.length() - 1);
+        int depth = 0, start = 0;
+        for (int i = 0; i < a.length(); i++) {
+            char ch = a.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth--;
+            else if (ch == ',' && depth == 0) { out.add(a.substring(start, i).trim()); start = i + 1; }
+        }
+        String last = a.substring(start).trim();
+        if (!last.isEmpty() || !out.isEmpty()) out.add(last);
+        return out;
+    }
+
+    /**
+     * A JDBC search pattern ({@code %}, {@code _}, escape {@code \}) as a
+     * case-insensitive regex, or null for "match all". Used where the match
+     * is client-side (procedure argument names are not stored on the server).
+     */
+    static java.util.regex.Pattern jdbcPattern(String pattern) {
+        if (pattern == null || pattern.isEmpty() || pattern.equals("%")) return null;
+        StringBuilder re = new StringBuilder();
+        for (int i = 0; i < pattern.length(); i++) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\' && i + 1 < pattern.length()) re.append(java.util.regex.Pattern.quote(String.valueOf(pattern.charAt(++i))));
+            else if (ch == '%') re.append(".*");
+            else if (ch == '_') re.append('.');
+            else re.append(java.util.regex.Pattern.quote(String.valueOf(ch)));
+        }
+        return java.util.regex.Pattern.compile(re.toString(), java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
     }
     @Override public ResultSet getUDTs(String c, String s, String t, int[] types) {
         return local(new String[]{"TYPE_CAT","TYPE_SCHEM","TYPE_NAME","CLASS_NAME","DATA_TYPE",

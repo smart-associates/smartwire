@@ -39,6 +39,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         this.meta = new SmartWireResultSetMetaData(result);
     }
 
+    /** A second, independent cursor over the same rows (#137: the CallableStatement return row). */
+    SmartWireResultSet newCursor() { return new SmartWireResultSet(statement, result); }
+
     // ---- navigation --------------------------------------------------------
 
     @Override
