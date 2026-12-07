@@ -1598,6 +1598,23 @@ _TLS_NOT_TLS_REASONS = {"WRONG_VERSION_NUMBER", "WRONG_SSL_VERSION", "RECORD_LAY
                         "PACKET_LENGTH_TOO_LONG", "HTTP_REQUEST", "UNKNOWN_PROTOCOL"}
 
 
+def _ssl_reason(e):
+    """The OpenSSL reason of an SSLError as UPPER_SNAKE text.
+
+    Python leaves e.reason empty for a reason code it does not know (OpenSSL
+    3.2+ "record layer failure" gives "[SSL] record layer failure (_ssl.c:N)").
+    Then the reason comes from the message text.
+    """
+    reason = getattr(e, "reason", None)
+    if reason:
+        return reason.upper()
+    text = str(e)
+    if "]" in text:
+        text = text.split("]", 1)[1]
+    text = text.split("(", 1)[0].strip()
+    return text.upper().replace(" ", "_")
+
+
 def _forward_secret(protocol: str, cipher: str) -> bool:
     """#134: True when the TLS session has forward secrecy. TLS 1.3 always
     has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
@@ -1797,7 +1814,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         except _ssl.SSLError as e:
             # Never go on in cleartext: the connection is closed.
             c._abandon()
-            reason = (getattr(e, "reason", "") or "").upper()
+            reason = _ssl_reason(e)
             if reason in _TLS_VERSION_REASONS:
                 raise SmartWireError(
                     f"TLS handshake failed: the server offers no TLS 1.2 or newer ({e});"

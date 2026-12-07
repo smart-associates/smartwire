@@ -181,6 +181,15 @@ async def main():
                   f"{name}: no session, nothing of the login sent")
             print(f"ok   {name}-only server refused: {err}")
 
+    # OpenSSL 3.2+ (CI Ubuntu) gives no e.reason for "record layer failure";
+    # the reason must come from the message text.
+    bare = ssl.SSLError(1, "[SSL] record layer failure (_ssl.c:1018)")
+    check(smartwire_async._ssl_reason(bare) in smartwire_async._TLS_NOT_TLS_REASONS,
+          f"reason from message text: {smartwire_async._ssl_reason(bare)!r}")
+    bare = ssl.SSLError(1, "[SSL] tlsv1 alert protocol version (_ssl.c:1018)")
+    check(smartwire_async._ssl_reason(bare) in smartwire_async._TLS_VERSION_REASONS,
+          f"version reason from message text: {smartwire_async._ssl_reason(bare)!r}")
+
     # A non-TLS answer after 'S' is not a protocol-version refusal.
     srv = NonTlsServer()
     srv.start()
