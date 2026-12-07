@@ -35,16 +35,27 @@ public sealed class SmartWireTransaction : DbTransaction
     /// <summary>The connection saw the end of this transaction in SQL text or at Close.</summary>
     internal void Ended(string how) => _endedBy ??= how;
 
+    /// <summary>Take the connection for one Commit or Rollback. #155: a
+    /// busy connection (another thread runs a statement) is refused BEFORE
+    /// any state change: nothing is sent, and the transaction stays usable.</summary>
     private void Use(string op)
     {
         if (_done)
             throw new InvalidOperationException($"{op}: this transaction has already ended; begin a new one");
+        if (!Monitor.TryEnter(_conn.Wire.IoLock))
+            throw new SmartWireException(Protocol.WireProtocol.BusyError);
         _done = true;
     }
 
     public override void Commit()
     {
         Use("Commit");
+        try { CommitCore(); }
+        finally { Monitor.Exit(_conn.Wire.IoLock); }
+    }
+
+    private void CommitCore()
+    {
         switch (_endedBy)
         {
             case "COMMIT": return; // COMMIT SQL text already committed it
@@ -61,6 +72,12 @@ public sealed class SmartWireTransaction : DbTransaction
     public override void Rollback()
     {
         Use("Rollback");
+        try { RollbackCore(); }
+        finally { Monitor.Exit(_conn.Wire.IoLock); }
+    }
+
+    private void RollbackCore()
+    {
         switch (_endedBy)
         {
             case "ROLLBACK" or "CLOSED": return; // already rolled back
@@ -80,6 +97,16 @@ public sealed class SmartWireTransaction : DbTransaction
             // ADO.NET: a transaction disposed without Commit rolls back.
             // Dispose must not throw, so a failure goes to stderr.
             try { Rollback(); }
+            catch (SmartWireException e) when (e.Message == Protocol.WireProtocol.BusyError)
+            {
+                // Another thread runs a statement: nothing is sent, and the
+                // transaction stays open and usable (Commit or Rollback later).
+                string w = "smartwire: WARNING - a disposed transaction was not rolled back: the connection is busy; it stays open";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                base.Dispose(disposing);
+                return;
+            }
             catch (Exception e)
             {
                 // #155: any type (an I/O error too); Dispose often runs while

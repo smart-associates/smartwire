@@ -27,6 +27,7 @@ internal static class Wire155
         private readonly List<int> _pending = new();  // rows of the open transaction
         private bool _inTx, _failed;
         public int Port => ((IPEndPoint)_l.LocalEndpoint).Port;
+        public bool VersionError, UnloadThenError;
 
         public Nps()
         {
@@ -78,6 +79,8 @@ internal static class Wire155
                     if (sql == "SLOW") Thread.Sleep(1500);
                     ns.Write(Answer(sql));
                     ns.Flush();
+                    // The client acks an unload ('u') with 4 bytes.
+                    if (sql.StartsWith("UNLOAD ")) Read(ns, 4);
                 }
             }
             catch (Exception) { /* client closed */ }
@@ -98,6 +101,8 @@ internal static class Wire155
                 if (st.Length == 0 || st.StartsWith("--")) continue;
                 string u = st.ToUpperInvariant();
                 if (u == "EMPTYQ") { o.Add(EmptyQuery); continue; }
+                if (u == "SELECT VERSION()" && VersionError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  version refused\n\0"))); break; }
+                if (u.StartsWith("UNLOAD ")) { o.Add(UnloadFrames(st[7..], "x")); if (UnloadThenError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  unload failed on the server\n\0"))); break; } o.Add(Tag("UNLOAD")); continue; }
                 if (u == "SLOW") { o.Add(RowDesc("S", 23)); o.Add(Row("1")); o.Add(Tag("SELECT")); continue; }
                 if (u == "BADROW") { o.Add(Row("1")); o.Add(Tag("SELECT")); continue; } // 'D' before 'T'
                 if (u == "BADUTF8") { o.Add(RowDesc("B", 25)); o.Add(Frame('D', Cat(new byte[] { 0x80 }, BE(6), new byte[] { 0xC3, 0x28 }))); o.Add(Tag("SELECT")); continue; }
@@ -194,6 +199,12 @@ internal static class Wire155
     internal static readonly byte[] Z = Frame('Z', Array.Empty<byte>());
     // Measured on NPS 7.2 and 11.2: 'I' + marker + length 1 + NUL.
     internal static readonly byte[] EmptyQuery = Frame('I', new byte[] { 0 });
+    /// <summary>The unload messages of an external table to a client path.</summary>
+    internal static byte[] UnloadFrames(string path, string data) => Cat(
+        new[] { (byte)'u', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[26],
+        BE(Encoding.UTF8.GetByteCount(path)), Encoding.UTF8.GetBytes(path),
+        new[] { (byte)'U', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
+        BE(1), BE(data.Length), Encoding.UTF8.GetBytes(data), BE(3));
     internal static byte[] Tag(string t) => Frame('C', Encoding.UTF8.GetBytes(t + "\0"));
     internal static byte[] Notice(string t) => Frame('N', Encoding.UTF8.GetBytes(t + "\n\0"));
     internal static byte[] RowDesc(string name, int oid) =>
@@ -217,9 +228,9 @@ internal static class Wire155
     }
 
     // ---- helpers ---------------------------------------------------------
-    private static SmartWireConnection Open(Nps f)
+    private static SmartWireConnection Open(Nps f, string extra = "")
     {
-        var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p");
+        var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p{extra}");
         c.Open();
         return c;
     }
@@ -263,6 +274,83 @@ internal static class Wire155
         Notices();
         MultiStatement();
         Review169();
+        Rereview169();
+    }
+
+    // ---- PR #169 re-review ------------------------------------------------
+    static void Rereview169()
+    {
+        // 1. Commit, Rollback and Dispose while another thread runs a query:
+        // "connection busy", nothing sent, no state change.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            NonQuery(c, "INSERT INTO T VALUES (1)");
+            foreach (var op in new[] { "Commit", "Rollback", "Dispose" })
+            {
+                var slow = Task.Run(() => Scalar(c, "SLOW"));
+                Thread.Sleep(400);
+                int n0 = f.Count;
+                string e = Err(op switch { "Commit" => tx.Commit, "Rollback" => tx.Rollback, _ => tx.Dispose });
+                T.Check(op == "Dispose" ? e == "OK" : e.Contains("busy") && !e.StartsWith("[40000]"), $"busy {op}: {e}");
+                T.Check(slow.Wait(10000) && slow.Result == "1", $"busy {op}: the running query gets its answer");
+                T.Check(f.Count == n0 + 0 || f.SeenAfter(n0).All(x => x == "SLOW"), $"busy {op}: nothing sent: {string.Join("|", f.SeenAfter(n0))}");
+                T.Check(c.InTransaction, $"busy {op}: the transaction stays open");
+            }
+            T.Check(Err(tx.Commit) == "OK" && f.Table.Contains(1), "busy: the transaction stays usable and commits");
+        }
+        // 2. A refusal during an unload, then a server 'E': the refusal goes
+        // into this error and is not left for the next statement.
+        {
+            string root = Path.Combine(Path.GetTempPath(), $"sw155_{Environment.ProcessId}");
+            Directory.CreateDirectory(root);
+            try
+            {
+                using var f = new Nps { UnloadThenError = true };
+                using var c = Open(f, $";LocalDataDir={root}");
+                string e = NonQuery(c, "UNLOAD /etc/sw155_outside.dat");
+                T.Check(e.Contains("unload failed on the server") && e.Contains("LocalDataDir"), $"_extRefused: the error has both texts: {e}");
+                string s42 = Scalar(c, "SELECT 42");
+                T.Check(s42 == "42", $"_extRefused: the next statement is not failed by the old refusal: {s42}");
+                // 3. A refusal at 'Z' (stream in step) does not fail the transaction.
+                f.UnloadThenError = false;
+                var tx = c.BeginTransaction();
+                string r = NonQuery(c, "UNLOAD /etc/sw155_outside.dat");
+                T.Check(r.Contains("LocalDataDir"), $"refusal at 'Z' is an error: {r}");
+                string i5 = NonQuery(c, "INSERT INTO T VALUES (5)");
+                T.Check(i5 == "1", $"refusal at 'Z' does not fail the transaction: {i5}");
+                T.Check(Err(tx.Commit) == "OK" && f.Table.Contains(5), "refusal at 'Z': the transaction commits");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+        // 4. A server error in the version query at Open: Open fails and
+        // the connection is closed.
+        {
+            using var f = new Nps { VersionError = true };
+            var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p");
+            string e = Err(c.Open);
+            T.Check(e.Contains("version refused"), $"Open with a version error fails: {e}");
+            T.Check(c.State == ConnectionState.Closed, $"Open with a version error leaves the connection closed: {c.State}");
+        }
+        // 5. A non-driver exception in Commit and in Dispose.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            NonQuery(c, "INSERT INTO T VALUES (9)");
+            c.TxSendHook = sql => { if (sql == "COMMIT") throw new InvalidOperationException("wire boom"); };
+            string e = Err(tx.Commit);
+            T.Check(e.StartsWith("[40000]") && e.Contains("wire boom"), $"non-driver exception in Commit gives 40000: {e}");
+            T.Check(!c.InTransaction, "non-driver exception in Commit: the transaction is ended (ROLLBACK sent)");
+            c.TxSendHook = null;
+            T.Check(!f.Table.Contains(9) && f.Seen().Last() == "ROLLBACK", "non-driver exception in Commit: ROLLBACK reached the server");
+            var tx2 = c.BeginTransaction();
+            c.TxSendHook = sql => throw new IOException("socket boom");
+            string d = Err(tx2.Dispose);
+            T.Check(d == "OK", $"non-driver exception in Dispose does not escape: {d}");
+            c.TxSendHook = null;
+        }
     }
 
     // ---- PR #169 review: rules F and G -----------------------------------

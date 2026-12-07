@@ -734,6 +734,7 @@ public sealed class WireProtocol : IDisposable
             // #155 rule G: reset before any refusal, so a refusal never
             // replays the tags of the statement before it.
             LastSent = false;
+            LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
             lock (_runLock) { _runId++; _running = true; }
@@ -880,6 +881,11 @@ public sealed class WireProtocol : IDisposable
     /// server. False after a client-side refusal: the server state did not
     /// change, so the transaction state must not change either.</summary>
     internal bool LastSent { get; private set; }
+
+    /// <summary>#155: the last Query() failed with a client-side refusal
+    /// (LocalDataDir) at 'Z': the stream is in step, and the server did not
+    /// fail the statement, so a transaction is not failed by it.</summary>
+    internal bool LastRefusedInStep { get; private set; }
     internal const int MaxNotices = 100;
     /// <summary>#155: at most this many characters of notices per statement.</summary>
     internal const int MaxNoticeChars = 1024 * 1024;
@@ -922,6 +928,7 @@ public sealed class WireProtocol : IDisposable
         LastResults.Clear();
         LastTags.Clear();
         SawAbortState = false;
+        _extRefused = null; // a refusal belongs to one statement only
         _dbos = null; // descriptor is per-statement
         Stream? unloadFile = null;
         try
@@ -944,6 +951,9 @@ public sealed class WireProtocol : IDisposable
                         {
                             string why = _extRefused;
                             _extRefused = null;
+                            // #155: a client-side refusal with the stream in
+                            // step; the server statement did not fail.
+                            LastRefusedInStep = true;
                             throw new SmartWireException(why);
                         }
                         return lastSet;
@@ -1033,6 +1043,13 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         string emsg = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
                         DrainToReady();
+                        // #155: a containment refusal of this statement goes
+                        // into this error; it must not fail the next statement.
+                        if (_extRefused is not null)
+                        {
+                            emsg += "; the driver also refused: " + _extRefused;
+                            _extRefused = null;
+                        }
                         throw new SmartWireException(emsg);
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)

@@ -158,11 +158,20 @@ public sealed class SmartWireConnection : DbConnection
             // GH #5: external-table local path allowlist. Unset = unchanged.
             Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
             ApplySession(session);
-            _state = ConnectionState.Open;
             // #155: read once here, so ServerVersion works in a failed transaction.
             // A reply with no row leaves it null; ServerVersion then asks again.
-            var v = Tracked("SELECT version()", Wire.Query);
-            _serverVersion = v is { Rows.Count: > 0 } ? v.Rows[0][0] ?? "" : null;
+            // The connection is Open only after this succeeds.
+            try
+            {
+                var v = Tracked("SELECT version()", Wire.Query);
+                _serverVersion = v is { Rows.Count: > 0 } ? v.Rows[0][0] ?? "" : null;
+            }
+            catch
+            {
+                Close();
+                throw;
+            }
+            _state = ConnectionState.Open;
         }
         catch (Exception e) when (e is not SmartWireException)
         {
@@ -299,7 +308,7 @@ public sealed class SmartWireConnection : DbConnection
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
-                    Tracked("ROLLBACK", Wire.Query);
+                    Tracked("ROLLBACK", TxSend);
                     throw new SmartWireException(
                         "the transaction was rolled back, not committed: a statement in it failed", "40000");
                 }
@@ -314,6 +323,9 @@ public sealed class SmartWireConnection : DbConnection
             {
                 // #155 rule G: the state first, then the user's handler.
                 if (Wire.IsClosed) WireClosed();
+                // A client-side refusal at 'Z': the server statement ran, so
+                // follow its tags, but the transaction did not fail.
+                else if (Wire.LastRefusedInStep) Track();
                 else
                 {
                     // "BEGIN; bad" ends with the BEGIN applied, and then failed.
@@ -422,10 +434,20 @@ public sealed class SmartWireConnection : DbConnection
         if (_inTx)
             throw new InvalidOperationException(
                 "BeginTransaction: a transaction is already in progress on this connection, and NPS has no nested transactions; commit or roll it back first");
-        Tracked("BEGIN", Wire.Query);
+        Tracked("BEGIN", TxSend);
         if (!_inTx)
             throw new SmartWireException($"BEGIN did not open a transaction (tags: {string.Join(", ", Wire.LastTags)})");
         return _apiTx = new SmartWireTransaction(this);
+    }
+
+    /// <summary>Test seam: runs before each BEGIN, COMMIT or ROLLBACK that
+    /// the transaction code sends; a test throws from it.</summary>
+    internal Action<string>? TxSendHook;
+
+    private NpsResult? TxSend(string sql)
+    {
+        TxSendHook?.Invoke(sql);
+        return Wire.Query(sql);
     }
 
     internal void CommitTransaction()
@@ -434,13 +456,17 @@ public sealed class SmartWireConnection : DbConnection
             throw new SmartWireException("Commit: no transaction is open on the server; nothing was committed", "40000");
         if (_txFailed)
         {
-            Tracked("ROLLBACK", Wire.Query);
+            Tracked("ROLLBACK", TxSend);
             throw new SmartWireException(
                 "the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         try
         {
-            Tracked("COMMIT", Wire.Query);
+            Tracked("COMMIT", TxSend);
+        }
+        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError)
+        {
+            throw; // refused before the send: no state changed
         }
         catch (Exception e)
         {
@@ -448,7 +474,7 @@ public sealed class SmartWireConnection : DbConnection
             // statement starts clean, and never report a commit.
             if (_inTx && !Wire.IsClosed)
             {
-                try { Tracked("ROLLBACK", Wire.Query); }
+                try { Tracked("ROLLBACK", TxSend); }
                 catch (Exception re)
                 {
                     string w = $"smartwire: WARNING - ROLLBACK after a failed COMMIT failed: {re.Message}";
@@ -466,7 +492,7 @@ public sealed class SmartWireConnection : DbConnection
     internal void RollbackTransaction()
     {
         if (!_inTx) return;
-        Tracked("ROLLBACK", Wire.Query);
+        Tracked("ROLLBACK", TxSend);
         if (_inTx)
             throw new SmartWireException($"ROLLBACK did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})");
     }
