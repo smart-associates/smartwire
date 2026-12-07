@@ -30,6 +30,18 @@ them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them.
 
+Two changes matter more than the rest:
+
+- **Transactions are real.** In nzpy, and so in nzalchemy and nzpyida, only
+  the first transaction of a connection was real: after the first commit,
+  every statement committed at once and `rollback()` undid nothing. In nzpy
+  and nzgo, a transaction that failed on the server still read as committed.
+  Section 3 has the details.
+- **Kerberos single sign-on.** nzpy could not log in with Kerberos at all.
+  It now can, and so can nzalchemy and nzpyida. Our JDBC driver adds Windows
+  single sign-on that works under Credential Guard. Sections 1 and 5 have
+  the details.
+
 ## 1. The changes that make the drivers usable at all
 
 Some fixes are not about security or speed. Without them, the drivers simply
@@ -58,6 +70,13 @@ client type`. A hung Python or Go session could not be ended by an
 administrator. Our builds announce ODBC, which both generations understand.
 The old behaviour is one environment variable away for anyone who filters
 sessions by type.
+
+**Kerberos single sign-on (nzpy, nzalchemy and nzpyida).** Many sites allow
+only Kerberos logins to the appliance. nzpy gave no answer to the server's
+Kerberos request (`AUTH_REQ_KRB5`), so the connection hung. Now
+`kerberos=True` logs in from the caller's ticket cache with no password.
+nzalchemy and nzpyida pass the option to the driver, so they get it too. The
+security rules for this login are in section 2.
 
 **nzalchemy does not load on SQLAlchemy 2.0.** Reflection used 1.x-only calls:
 bare SQL strings passed to `execute()`, keyword-style bind parameters, and an
@@ -212,6 +231,19 @@ middle can impersonate that server.
 ## 3. Bugs that return wrong data
 
 Wrong data is worse than an error, because nothing tells you about it.
+
+**Transactions that were not real (all four drivers).** NPS ends each answer
+with a ReadyForQuery message that has an empty body: it carries no
+transaction status. nzpy read the empty body as "in a transaction", so after
+the first commit it never sent BEGIN again. Every later statement committed at
+once, and `rollback()` undid nothing. nzalchemy and nzpyida run on nzpy and
+had the same defect. nzalchemy also sent BEGIN on every pool checkout and
+dropped the AUTOCOMMIT setting. NPS has a second trap: after an error inside a
+transaction, it ignores every later statement and answers COMMIT with
+"COMMIT" while it rolls back. nzpy and nzgo reported that COMMIT as a
+success, so lost work read as committed. All four drivers now follow the
+transaction from the command tags. After an error, later statements raise
+SQLSTATE 25P02, and a commit rolls back and raises SQLSTATE 40000.
 
 **Character corruption on every read (nzpy and nzgo).** Netezza stores CHAR
 and VARCHAR as LATIN9 (ISO 8859-15), and it sends those bytes even when the
