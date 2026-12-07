@@ -53,6 +53,7 @@ class SmartWireStatement implements Statement {
         TIMER = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "smartwire-query-timeout");
             t.setDaemon(true);
+            t.setContextClassLoader(null);   // review L5: a static thread must not pin an application class loader
             return t;
         });
         TIMER.setRemoveOnCancelPolicy(true);
@@ -61,6 +62,7 @@ class SmartWireStatement implements Statement {
             new java.util.concurrent.SynchronousQueue<>(), r -> {
                 Thread t = new Thread(r, "smartwire-query-cancel");
                 t.setDaemon(true);
+                t.setContextClassLoader(null);   // review L5
                 return t;
             });
         CANCELLER = c;
@@ -75,6 +77,20 @@ class SmartWireStatement implements Statement {
 
     /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
     static final String QUERY_CANCELLED = "Query was cancelled";
+    /** #188 (F2 addendum): the server text when the cancel lands inside an NZPLSQL statement. */
+    static final String BLOCK_ABORTED = "Current transaction block is aborted";
+
+    /** #188: run r on the timer thread after ms milliseconds (the drain deadline). */
+    static java.util.concurrent.ScheduledFuture<?> schedule(Runnable r, long ms) {
+        return TIMER.schedule(r, ms, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /** #188: run r on a cancel thread (a send or a close can block; the timer thread never does). */
+    static void async(Runnable r) { CANCELLER.execute(r); }
+
+    /** #188 review L4: the batch that runs now, its cancel flag and its one timeout deadline. */
+    private volatile boolean batchActive, batchCancelled;
+    private volatile long batchDeadlineNanos;
 
     /** Run one statement with the timeout and cancel guard of section 7. */
     /** #150: the results of the last run, read under the query lock. */
@@ -92,6 +108,9 @@ class SmartWireStatement implements Statement {
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
         connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
+        // Review L4: in a batch, one deadline for the whole executeBatch.
+        final long deadline = batchDeadlineNanos;
+        final long timeoutMs = deadline != 0 ? Math.max(1, (deadline - System.nanoTime()) / 1_000_000L) : timeout * 1000L;
         final long run = connection.beginRun(this);
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
@@ -109,7 +128,7 @@ class SmartWireStatement implements Statement {
                             + " s expired but the cancel failed, the statement runs on: " + e.getMessage()
                             + (e.getCause() != null ? " (cause: " + e.getCause() + ")" : ""));
                     }
-                }), timeout, java.util.concurrent.TimeUnit.SECONDS);
+                }), timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
             // #161: a limit goes to the server as LIMIT n when the SQL allows it;
             // the wire layer stores at most n rows of any statement.
@@ -135,13 +154,26 @@ class SmartWireStatement implements Statement {
                     + dropped + " statement(s). Send at most " + WireConnection.MAX_STEPS + " statements per execute.", "54000");
             return r;
         } catch (IOException e) {
+            // #188 (F2): the cancel and the drain did not end the statement in
+            // time, so the drain deadline closed the session.
+            if (connection.drainAborted(run))
+                throw new SQLNonTransientConnectionException(failPrefix + "the statement did not end within "
+                    + SmartWireConnection.drainDeadlineMs / 1000.0 + " s after the cancel request, so the driver closed"
+                    + " the connection (" + e.getMessage() + ")", "08006", e);
+            connection.awaitCancels();   // a cancel counts once its send ended (addendum 4)
+            boolean cancelled = connection.wasCancelled(run);
+            // #188: a cancel that hit BEGIN or COMMIT: the driver rolls back, so the transaction state is certain.
+            String settled = cancelled ? connection.settleAfterCancel() : "";
+            String m = String.valueOf(e.getMessage());
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is
             // set, and an unrelated error of the statement must stay itself
-            // (9.9.3; found by a CI run under load).
-            if (fired.get() && String.valueOf(e.getMessage()).contains(QUERY_CANCELLED))
+            // (9.9.3; found by a CI run under load). NPS gives one of two texts (F2 addendum).
+            if (fired.get() && cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
                 throw new SQLTimeoutException("the query timeout of " + timeout
-                    + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
+                    + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
+            if (cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
+                throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             // Rule F: the wire layer closed the session (its read position was unknown).
@@ -153,6 +185,8 @@ class SmartWireStatement implements Statement {
             if (timer != null) timer.cancel(false);
             if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
+            // #188 (F2 addendum 3): a cancel in flight must finish (EOF) before the caller sends more.
+            connection.awaitCancels();
         }
     }
 
@@ -381,6 +415,7 @@ class SmartWireStatement implements Statement {
      *  Statement runs, so it never reaches another session or statement. */
     @Override public void cancel() throws SQLException {
         if (closed) throw new SQLException("Statement is closed");
+        if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
         connection.cancelRunning(this);
     }
 
@@ -433,7 +468,20 @@ class SmartWireStatement implements Statement {
         // every batch statement here and show them all at the end.
         java.util.ArrayDeque<String> kept = new java.util.ArrayDeque<>();
         long[] keptChars = {0};
+        batchCancelled = false;
+        batchDeadlineNanos = queryTimeout > 0 ? System.nanoTime() + queryTimeout * 1_000_000_000L : 0;
+        batchActive = true;
+        try {
         for (int i = 0; i < todo.size(); i++) {
+            // Review L4: cancel() between two statements stops the batch, and
+            // the query timeout counts for the whole batch.
+            if (batchCancelled)
+                throw new BatchUpdateException("the batch was cancelled before statement " + (i + 1) + " of " + todo.size()
+                    + ranNote(i), "57014", 0, java.util.Arrays.copyOf(counts, i));
+            if (batchDeadlineNanos != 0 && System.nanoTime() >= batchDeadlineNanos)
+                throw new BatchUpdateException("the query timeout of " + queryTimeout + " s of the batch expired before statement "
+                    + (i + 1) + " of " + todo.size() + ranNote(i), "57014", 0, java.util.Arrays.copyOf(counts, i),
+                    new SQLTimeoutException("query timeout of " + queryTimeout + " s expired", "57014"));
             boolean rows;
             try {
                 rows = executeImpl(todo.get(i));
@@ -456,6 +504,10 @@ class SmartWireStatement implements Statement {
             }
             counts[i] = Math.max(updateCount, 0);
             keep(kept, keptChars, notices);
+        }
+        } finally {
+            batchActive = false;
+            batchDeadlineNanos = 0;
         }
         java.util.List<String> all = new java.util.ArrayList<>(kept);
         clearResults();

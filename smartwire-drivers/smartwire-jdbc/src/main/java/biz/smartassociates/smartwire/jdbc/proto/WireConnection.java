@@ -42,6 +42,19 @@ public final class WireConnection {
     int port;
     volatile int backendPid, backendKey;
     volatile boolean haveBackendKey;
+    /** #188: true from the send of a query until its 'Z' is read. Guarded by
+     *  abortLock, so the drain deadline closes only a session that still
+     *  waits for its 'Z', never a healthy one that has read it. */
+    private final Object abortLock = new Object();
+    private boolean reading;
+    /** #188 (security review): the number of the current query; a close is bound to it. */
+    private long queryGen;
+    /** #188 (F2 addendum 4): the connected peer of the session socket. The
+     *  cancel dials it, never a new DNS lookup of the host name. */
+    private volatile java.net.InetAddress peerAddr;
+    private volatile int peerPort;
+    /** #188 (F2 addendum 3): ONE deadline for the cancel dial, write and EOF read. */
+    public static volatile int cancelDeadlineMs = 5000;
     /** #102: the NOTICE bodies of the last query() call, in arrival order.
      *  NPS answers SHOW with a NOTICE "X is Y". */
     public final java.util.List<String> lastNotices = new java.util.ArrayList<>();
@@ -514,6 +527,7 @@ public final class WireConnection {
     public void connect(String host, int port, String db, String user, String pw, int securityLevel) throws Exception {
         this.host=host; this.database=db; this.user=user; this.port=port;
         sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
 
         // 1. version negotiation
@@ -655,13 +669,55 @@ public final class WireConnection {
 
     public void sendCancel() throws IOException {
         if(!haveBackendKey) throw new IOException("cancel: the server sent no BackendKeyData ('K') in the handshake");
+        // #188 (F2 addenda 2 and 3): one deadline for the dial, the write and
+        // the read to EOF. The server closes the cancel socket after it has
+        // applied the cancel (as libpq waits for it); before that, a cancel
+        // can still hit the NEXT statement of this session.
+        final int total=cancelDeadlineMs;
+        final long deadline=System.nanoTime()+total*1_000_000L;
+        java.net.InetAddress peer=peerAddr;
+        if(peer==null) throw new IOException("cancel: the session has no connected peer address");
         try(Socket c=new Socket()){
-            c.connect(new java.net.InetSocketAddress(host,port), 5000);   // 9.6.3
+            // #188 (F2 addendum 4): the connected peer, not a new lookup of the host name.
+            c.connect(new java.net.InetSocketAddress(peer,peerPort), total);   // 9.6.3
             c.setTcpNoDelay(true);
             OutputStream o=c.getOutputStream();
             o.write(cancelRequest(backendPid, backendKey)); o.flush();
+            InputStream ci=c.getInputStream();
+            byte[] skip=new byte[64];
+            while(true){
+                long left=(deadline-System.nanoTime())/1_000_000L;
+                if(left<=0) throw new java.net.SocketTimeoutException("cancel: the server did not close the cancel socket within "
+                    +total+" ms, so it is not certain that the cancel was applied");
+                c.setSoTimeout((int)Math.min(Integer.MAX_VALUE,left));
+                try { if(ci.read(skip)<0) return; }
+                catch(java.net.SocketTimeoutException e){ /* the loop reports the deadline */ }
+            }
         }
     }
+
+    /**
+     * #188: the last step of a cancel. Close the session socket only while
+     * the query with number gen (from busyGeneration) still waits for its
+     * 'Z'. A later query has another number, so a late drain deadline never
+     * closes it (security review of PR #208). Takes no query lock. Returns
+     * true when it closed.
+     */
+    public boolean abortIfBusy(long gen){
+        synchronized(abortLock){
+            if(!reading || queryGen!=gen) return false;
+            closeQuietly();
+            return true;
+        }
+    }
+
+    /** #188: the number of the query that waits for its 'Z' now, or -1 when none does. */
+    public long busyGeneration(){ synchronized(abortLock){ return reading ? queryGen : -1; } }
+
+    private void setReading(boolean v){ synchronized(abortLock){ if(v) queryGen++; reading=v; } }
+
+    /** #188: true while a query waits for its 'Z'. */
+    public boolean isBusy(){ synchronized(abortLock){ return reading; } }
     public void close() throws IOException { if(sock!=null) sock.close(); }
 
     // ---- Query + result decoding (increment 1b) --------------------------
@@ -1006,8 +1062,9 @@ public final class WireConnection {
         byte[] msg=new byte[6+qb.length];
         msg[0]='P'; msg[1]=(byte)0xFF; msg[2]=(byte)0xFF; msg[3]=(byte)0xFF; msg[4]=(byte)0xFF;
         System.arraycopy(qb,0,msg,5,qb.length); msg[msg.length-1]=0;
+        setReading(true);   // #188: from the send until the 'Z'
         try { out.write(msg); out.flush(); }
-        catch (IOException e) { closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
+        catch (IOException e) { setReading(false); closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
         Result res=null;
         Result cur=null;           // #150: the row set of the statement that runs now
         // #150 (security review): maxRows counts the rows stored for the WHOLE
@@ -1038,6 +1095,7 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
@@ -1104,6 +1162,7 @@ public final class WireConnection {
                 // the whole session desyncs (found live: a failed DROP TABLE
                 // made every subsequent query return the wrong response).
                 drainToReady();
+                setReading(false);    // #188
                 synced=true;
                 throw new IOException("query error: "+emsg);
             }
@@ -1164,6 +1223,7 @@ public final class WireConnection {
             if(!synced) closeQuietly();
             throw e;
         } finally {
+            setReading(false);
             // Never leak the unload file handle on an error path.
             if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
         }
