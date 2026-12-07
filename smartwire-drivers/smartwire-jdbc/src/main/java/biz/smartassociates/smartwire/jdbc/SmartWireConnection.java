@@ -168,7 +168,8 @@ final class SmartWireConnection implements Connection {
      * #141 (owner decision 2026-12-07): the NPS user of the connection. A set
      * user wins. With Kerberos and no user, the user is the part of the
      * Kerberos principal before '@' (krb5Principal, else the ticket cache or
-     * keytab). Without Kerberos, a missing user is SQLSTATE 28000 before any
+     * keytab, else, with the Windows SSPI helper configured, the Windows
+     * logon name user.name). Without Kerberos, a missing user is SQLSTATE 28000 before any
      * network I/O; before this check the handshake failed with a
      * NullPointerException text.
      */
@@ -187,6 +188,18 @@ final class SmartWireConnection implements Connection {
             LOG.fine("no user set: the user is " + u + ", from the Kerberos principal");
             return u;
         } catch (IOException | RuntimeException e) {
+            // Review L5: the Windows SSPI helper gives no principal to Java. When the
+            // helper is configured (winSsoHelper=true or winSsoHelperPath), it logs on
+            // as the Windows logon user, whose name Java gives as user.name (the
+            // principal without the domain). Then that is the NPS user.
+            boolean helper = "true".equalsIgnoreCase(p.winSsoHelper)
+                || (p.winSsoHelperPath != null && !p.winSsoHelperPath.isEmpty() && !"false".equalsIgnoreCase(p.winSsoHelper));
+            String logon = System.getProperty("user.name");
+            if (helper && logon != null && !logon.trim().isEmpty()) {
+                LOG.fine("no user set and no Java Kerberos principal: the user is the Windows logon name " + logon
+                    + " (the SSPI helper logs on as that user)");
+                return logon.trim();
+            }
             throw new SQLException("user is required: kerberos=true and no user is set, and there is no Kerberos"
                 + " principal to take it from (run kinit, or set the user property): " + e.getMessage(), "28000", e);
         }

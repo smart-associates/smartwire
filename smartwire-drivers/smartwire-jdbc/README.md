@@ -51,6 +51,13 @@ the KRB5 sendauth exchange (code 2), and the driver verifies the server's
 AP-REP. `kerberos=true` passes on both generations, from Linux (JGSS) and
 from Windows (`winSsoHelper=true`).
 
+With Kerberos and no `user`, the driver takes the user from the Kerberos
+principal, the part before `@` (#141). The principal comes from
+`krb5Principal`, else from the ticket cache or keytab. With the Windows
+SSPI helper (`winSsoHelper=true` or `winSsoHelperPath`) and no Java ticket,
+the user is the Windows logon name (`user.name`). Without Kerberos, a
+connection with no user fails with SQLSTATE 28000 before any network I/O.
+
 An ODBC session refuses `REMOTESOURCE 'jdbc'`. The driver therefore rewrites
 the external-table option value `jdbc` or `dotnet` to `odbc` before it sends
 the SQL. It changes only that option value; text in string literals, quoted

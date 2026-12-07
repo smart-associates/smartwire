@@ -14,6 +14,7 @@ public class Review178Test {
         maxRowsWarning();
         batchWarnings();
         releaseRows();
+        sspiUser();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -88,6 +89,28 @@ public class Review178Test {
             sf.setAccessible(true);
             st.execute("SELECT 3; SELECT 4");
             expect("M4 the Statement keeps no copy of the steps it has shown", sf.get(st) == null, "");
+        }
+    }
+
+    /** L5: with the Windows SSPI helper and no Java credential, the user is the logon name (user.name). */
+    static void sspiUser() throws Exception {
+        String old = System.getProperty("user.name");
+        System.setProperty("user.name", "winuser");
+        try {
+            // A keytab that does not exist: the Java login fails, as on a Credential Guard machine.
+            SmartWireDriver.Params p = SmartWireDriver.parse(
+                "jdbc:smartwire://h:5480/DB?winSsoHelper=true&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            expect("L5 winSsoHelper=true, no Java ticket: the user is user.name", "winuser".equals(SmartWireConnection.resolveUser(p)), "");
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelperPath=C:/x/helper.exe&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            expect("L5 winSsoHelperPath set: the user is user.name", "winuser".equals(SmartWireConnection.resolveUser(p)), "");
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            try { SmartWireConnection.resolveUser(p); fail("L5 no helper: no exception"); }
+            catch (SQLException e) { expect("L5 no helper and no ticket: still 28000", "28000".equals(e.getSQLState()), e.getSQLState()); }
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelper=false&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            try { SmartWireConnection.resolveUser(p); fail("L5 helper off: no exception"); }
+            catch (SQLException e) { expect("L5 winSsoHelper=false: 28000", "28000".equals(e.getSQLState()), e.getSQLState()); }
+        } finally {
+            System.setProperty("user.name", old);
         }
     }
 
