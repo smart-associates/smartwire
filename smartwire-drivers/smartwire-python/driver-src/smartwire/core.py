@@ -2868,8 +2868,13 @@ class Connection():
                 timer.start()
         try:
             response = self.connNextResultSet(cursor)
-        except Exception as exc:
-            if self._extab_load_error is None:
+        except BaseException as exc:
+            if (self._extab_load_error is None
+                    or not isinstance(exc, Exception)):
+                # #154 with rule F: the interrupted statement gives no set
+                # (no description, no partial rows); the complete sets
+                # before it stay readable.
+                self._finish_result_sets(cursor, failed=True)
                 raise
             server = exc
         else:

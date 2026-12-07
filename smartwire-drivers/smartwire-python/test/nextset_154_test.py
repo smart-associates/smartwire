@@ -107,7 +107,9 @@ class FakeNps:
                 values.append(None)
             elif lit.startswith("'"):
                 cols.append((name, VARCHAR))
-                values.append(lit[1:-1].encode())
+                # 'BAD' sends bytes that are not UTF-8 (a decode error).
+                values.append(b"\xff\xfe" if lit == "'BAD'"
+                              else lit[1:-1].encode())
             else:
                 cols.append((name, INT4))
                 values.append(lit.encode())
@@ -463,6 +465,28 @@ def test_param_executemany_select():
     assert srv.committed == [6, 7], srv.committed
     assert cur.rowcount == 2, cur.rowcount
     print("ok   executemany with parameters: no phantom rows")
+
+
+def test_decode_error_in_statement_k_leaves_no_partial_set():
+    """Rule F with #154: a client-side error while the rows of statement
+    k arrive. The answer is read to its end, the connection stays in
+    step, the sets before k stay readable, and statement k gives no
+    set (no description, no partial rows)."""
+    c = _connection(FakeNps())
+    cur = c.cursor()
+    try:
+        cur.execute("SELECT 1 AS x; SELECT 'BAD' AS p")
+    except UnicodeDecodeError:
+        pass
+    else:
+        raise AssertionError("the bad bytes did not raise")
+    assert _names(cur) == ["X"], _names(cur)
+    assert _rows(cur) == [[1]], "set 1"
+    assert cur.nextset() is None, "a set of the failed statement"
+    cur.execute("SELECT 42")
+    assert _rows(cur) == [[42]], "the connection is out of step"
+    print("ok   decode error in statement 2: set 1 readable, no partial "
+          "set, in step")
 
 
 def test_new_execute_drops_pending_sets():
