@@ -370,7 +370,10 @@ defmodule SmartWire do
     # appliance answers the default ClientHello with handshake_failure.
     # Offer the full range explicitly; verify_none also skips the
     # signature-strength checks their weak self-signed certs would fail.
-    versions = [:"tlsv1.2", :"tlsv1.1", :tlsv1]
+    # TLS 1.3 is offered first (#134): an appliance that supports it gets it,
+    # and an appliance that does not (NPS 7.2 and 11.2 today) still picks
+    # TLS 1.2. The TLS 1.3 suites come in through the same cipher list.
+    versions = [:"tlsv1.3", :"tlsv1.2", :"tlsv1.1", :tlsv1]
     ciphers = Enum.flat_map(versions, &:ssl.cipher_suites(:all, &1)) |> Enum.uniq()
     mode =
       connect_opts

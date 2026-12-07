@@ -14,8 +14,10 @@ necessary. Run: python3 test/transactions_146_test.py
 import logging
 import os
 import re
+import socket
 import struct
 import sys
+import threading
 import warnings
 from unittest import mock
 
@@ -50,6 +52,10 @@ class FakeNps:
         # The length word (0) of the ReadyForQuery of the login: the driver
         # reads it at the start of the next statement.
         self.out = bytearray(4)
+        # Tests: called before every read with (server, n); it can raise.
+        self.on_read = None
+        # The answer of the ROLLBACK statement (tests replace it).
+        self.rollback_tag = "ROLLBACK"
 
     # -- frames --------------------------------------------------------
     def _frame(self, code, body=None):
@@ -62,6 +68,14 @@ class FakeNps:
 
     def _notice(self, text):
         self._frame(b"N", ("NOTICE:  " + text + "\n\x00").encode())
+
+    def _row_desc(self, name, oid):
+        body = struct.pack("!h", 1) + name + b"\x00" + struct.pack(
+            "!ihic", oid, 4, -1, b"\x00")
+        self._frame(b"T", body)
+
+    def _data_row(self, value):
+        self._frame(b"D", b"\x80" + struct.pack("!i", len(value) + 4) + value)
 
     def _error(self, text):
         self._frame(b"E", ("ERROR:  " + text + "\n\x00").encode())
@@ -84,6 +98,8 @@ class FakeNps:
         pass
 
     def read(self, n):
+        if self.on_read is not None:
+            self.on_read(self, n)
         assert len(self.out) >= n, "driver reads past the server answer"
         data = bytes(self.out[:n])
         del self.out[:n]
@@ -114,7 +130,7 @@ class FakeNps:
             if not self.in_tx:
                 self._notice("there is no transaction in progress")
             self._end()
-            self._tag("ROLLBACK")
+            self._tag(self.rollback_tag)
             return True
         if self.in_tx and self.aborted:
             self._notice(ABORTED_NOTICE)
@@ -146,6 +162,24 @@ class FakeNps:
             (self.ddl_pending if self.in_tx else self.ddl_committed).add(
                 m.group(1))
             self._tag("CREATE TABLE")
+            return True
+        m = re.match(r"select (-?\d+)$", s)
+        if m:
+            # One INTEGER column, one row.
+            self._row_desc(b"x", 23)
+            self._data_row(m.group(1).encode())
+            self._tag("SELECT 1")
+            return True
+        if s == "select bad":
+            # One TEXT column whose value is invalid UTF-8.
+            self._row_desc(b"t", 25)
+            self._data_row(b"\xff\xfe")
+            self._tag("SELECT 1")
+            return True
+        if s == "show big":
+            for k in range(3):
+                self._notice(("n%d " % k) + "x" * 600000)
+            self._tag("SHOW")
             return True
         if head in ("select", "set", "show"):
             self._tag(head.upper())
@@ -181,6 +215,10 @@ def _connection(server, autocommit=True):
     conn._caches = {}
     conn.commandNumber = 0
     conn.status = core.CONN_EXECUTING
+    conn.pg_types = {
+        23: (core.FC_TEXT, lambda d, o, n: int(d[o:o + n])),
+        25: (core.FC_TEXT, lambda d, o, n: d[o:o + n].decode("utf8")),
+    }
     conn._cursor = core.Cursor(conn)
     # What Connection.__init__ does after the login.
     conn.in_transaction = False
@@ -713,7 +751,8 @@ def test_probe_never_runs_inside_user_transaction():
     sql = _sql(srv)
     begin = sql.index("begin")
     probes = [i for i, s in enumerate(sql) if "_v_system_info" in s]
-    assert all(i < begin for i in probes), sql
+    # The probe ran (before BEGIN), and never inside the transaction.
+    assert probes and all(i < begin for i in probes), sql
     c.commit()
     assert srv.committed == [1, 99], srv.committed
     print("ok   the version probe runs before BEGIN, never inside the "
@@ -747,6 +786,278 @@ def test_client_side_refusal_does_not_fail_transaction():
     c.commit()
     assert srv.committed == [1, 2], srv.committed
     print("ok   a client-side #37 refusal does not fail the transaction")
+
+
+def _raise_on_nth_type_read(srv, nth, exc):
+    """Raise exc at the nth one-byte read (a message type byte) after the
+    next statement is sent: the stream is between two messages."""
+    state = {"n": 0}
+
+    def on_read(s, n):
+        if n == 1:
+            state["n"] += 1
+            if state["n"] == nth:
+                s.on_read = None
+                raise exc
+    srv.on_read = on_read
+
+
+def _select(c, n):
+    cur = c.cursor()
+    cur.execute("SELECT %d" % n)
+    return [list(r) for r in cur.fetchall()]
+
+
+def test_interrupt_between_messages_drains_to_z():
+    """Rule F: KeyboardInterrupt after the 'D' and before the 'C': the
+    driver drains to 'Z'. The next query gets its own answer."""
+    srv = FakeNps()
+    c = _connection(srv)
+    assert _select(c, 6) == [[6]]
+    # One-byte reads of the next statement: T, D, then C (the 3rd).
+    _raise_on_nth_type_read(srv, 3, KeyboardInterrupt())
+    try:
+        _select(c, 7)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("no KeyboardInterrupt")
+    assert c._sock is not None, "the connection was closed"
+    assert _select(c, 8) == [[8]], "the next query read a stale answer"
+    print("ok   interrupt between messages: drained, SELECT 8 returns 8")
+
+
+def test_bad_utf8_in_row_drains_to_z():
+    srv = FakeNps()
+    c = _connection(srv)
+    try:
+        c.cursor().execute("SELECT bad")
+    except UnicodeDecodeError:
+        pass
+    else:
+        raise AssertionError("invalid UTF-8 did not raise")
+    assert c._sock is not None
+    assert _select(c, 8) == [[8]]
+    print("ok   invalid UTF-8 in a row: drained, the next query is in step")
+
+
+def test_timeout_inside_message_closes():
+    """Rule F: the stream position is unknown: close, clear the flags, and
+    every later call raises ConnectionClosedError."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    state = {"seen_d": False}
+
+    def on_read(s, n):
+        # The first 4-byte read after the 'D' type byte: inside a message.
+        if n == 1 and s.out[:1] == b"D":
+            state["seen_d"] = True
+        elif state["seen_d"] and n == 4:
+            s.on_read = None
+            raise socket.timeout("timed out")
+    srv.on_read = on_read
+    try:
+        _select(c, 7)
+    except socket.timeout:
+        pass
+    else:
+        raise AssertionError("no timeout")
+    assert c._sock is None, "the connection stayed open out of step"
+    assert not c.in_transaction and not c._tx_failed
+    for fn in (lambda: _select(c, 8), c.commit, c.rollback):
+        try:
+            fn()
+        except core.ConnectionClosedError:
+            pass
+        else:
+            raise AssertionError("a call after the close did not raise")
+    print("ok   timeout inside a message: closed, flags cleared, later "
+          "calls raise ConnectionClosedError")
+
+
+def test_interrupt_in_transaction_then_rollback():
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    _raise_on_nth_type_read(srv, 3, KeyboardInterrupt())
+    try:
+        _select(c, 7)
+    except KeyboardInterrupt:
+        pass
+    c.rollback()
+    assert not c.in_transaction and not c._tx_failed
+    assert srv.committed == [] and not srv.in_tx
+    assert _sql(srv)[-1] == "rollback"
+    c.cursor().execute("INSERT INTO t VALUES (2)")
+    c.commit()
+    assert srv.committed == [2], srv.committed
+    print("ok   interrupt in a transaction: rollback() reads its own answer")
+
+
+def test_rollback_and_commit_check_their_own_tag():
+    """Rule F (b): never return success one answer behind."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    srv.rollback_tag = "SELECT 1"
+    try:
+        c.rollback()
+    except core.OperationalError as exc:
+        assert "ROLLBACK" in str(exc), exc
+    else:
+        raise AssertionError("rollback() with no ROLLBACK tag returned")
+    srv2 = FakeNps()
+    c2 = _connection(srv2, autocommit=False)
+    c2.cursor().execute("INSERT INTO t VALUES (1)")
+
+    def rolled_back(s):
+        s._end()
+        s._tag("ROLLBACK")
+        return True
+    _commit_answers(srv2, rolled_back)
+    try:
+        c2.commit()
+    except core.TransactionRolledBackError:
+        pass
+    else:
+        raise AssertionError("commit() answered ROLLBACK returned success")
+    assert not c2.in_transaction
+    print("ok   rollback() and commit() check their own tag")
+
+
+def test_second_thread_gets_busy_and_sends_nothing():
+    srv = FakeNps()
+    c = _connection(srv)
+    entered, release = threading.Event(), threading.Event()
+    armed = {"on": False}
+
+    def on_read(s, n):
+        if armed["on"] and n == 1:
+            armed["on"] = False
+            entered.set()
+            release.wait(10)
+    srv.on_read = on_read
+    result = {}
+
+    def first():
+        armed["on"] = True
+        result["a"] = _select(c, 7)
+    t = threading.Thread(target=first)
+    t.start()
+    assert entered.wait(10)
+    n = len(srv.sent)
+    try:
+        _select(c, 8)
+    except core.InterfaceError as exc:
+        assert "busy" in str(exc), exc
+    else:
+        raise AssertionError("a second thread ran on a busy connection")
+    assert len(srv.sent) == n, srv.sent[n:]
+    release.set()
+    t.join(10)
+    assert result.get("a") == [[7]], result
+    assert _select(c, 9) == [[9]]
+    print("ok   a second thread gets 'connection busy' and sends nothing")
+
+
+def test_notices_byte_cap():
+    """Rule F: notices are capped by count and by bytes (1 MiB per call);
+    the oldest are dropped."""
+    srv = FakeNps()
+    c = _connection(srv)
+    cur = c.cursor()
+    cur.execute("SHOW big")  # 3 notices of 600 KB
+    total = sum(len(n) for n in cur.notices)
+    assert total <= core.MAX_NOTICE_BYTES == 1 << 20, total
+    assert [n[:3] for n in cur.notices] == ["n2 "], \
+        [n[:3] for n in cur.notices]
+    print("ok   notices capped at 1 MiB per call, oldest dropped")
+
+
+def test_notices_reset_when_refused_before_send():
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("BEGIN")  # nested BEGIN: one notice
+    assert cur.notices, cur.notices
+    try:
+        cur.execute("SELECT 1/0")
+    except core.ProgrammingError:
+        pass
+    cur.notices = ["stale"]
+    try:
+        cur.execute("INSERT INTO t VALUES (1)")
+    except core.TransactionAbortedError:
+        pass
+    assert cur.notices == [], cur.notices
+    c.rollback()
+    print("ok   notices are reset when a call is refused before the send")
+
+
+def _dead(srv):
+    """The server ended the session: every read gets EOF."""
+    def on_read(s, n):
+        raise core.ConnectionClosedError()
+    srv.on_read = on_read
+
+
+def _expect_closed_everywhere(c, what):
+    assert c._sock is None, what + ": _sock is still set"
+    assert not c.in_transaction and not c._tx_failed, what
+    for name, fn in (("execute", lambda: c.cursor().execute("SELECT 1")),
+                     ("commit", c.commit), ("rollback", c.rollback)):
+        try:
+            fn()
+        except core.TransactionAbortedError as exc:
+            raise AssertionError("%s: %s() reports a dead link as an "
+                                 "aborted transaction: %s" % (what, name, exc))
+        except core.ConnectionClosedError:
+            pass
+        else:
+            raise AssertionError("%s: %s() did not raise" % (what, name))
+
+
+def test_session_ended_after_send_closes():
+    """The server ends the session (DROP SESSION) while a transaction is
+    open: the next statement reads EOF after its send."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    real_write = c._write
+
+    def write_then_dead(buf):
+        real_write(buf)
+        _dead(srv)
+    c._write = write_then_dead
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (2)")
+    except core.ConnectionClosedError:
+        pass
+    else:
+        raise AssertionError("no ConnectionClosedError")
+    _expect_closed_everywhere(c, "EOF after the send")
+    print("ok   session ended (EOF after the send): closed, flags clear")
+
+
+def test_session_ended_before_send_closes():
+    """EOF at the read of the previous answer's last word (before the
+    send): the connection is closed too."""
+    srv = FakeNps()
+    c = _connection(srv, autocommit=False)
+    c.cursor().execute("INSERT INTO t VALUES (1)")
+    n = len(srv.sent)
+    _dead(srv)
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (2)")
+    except core.ConnectionClosedError:
+        pass
+    else:
+        raise AssertionError("no ConnectionClosedError")
+    # The fake raises at the first read, which is before the send.
+    assert len(srv.sent) == n, srv.sent[n:]
+    _expect_closed_everywhere(c, "EOF before the send")
+    print("ok   session ended (EOF before the send): closed, flags clear")
 
 
 if __name__ == "__main__":
