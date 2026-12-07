@@ -187,9 +187,15 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     // ---- execution (render, then run through the simple-query path) --------
 
-    @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(render()); }
-    @Override public int executeUpdate() throws SQLException { return super.executeUpdate(render()); }
-    @Override public boolean execute() throws SQLException { return super.execute(render()); }
+    // #160: render() runs before the Statement guard; it needs its own.
+    @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(rendered()); }
+    @Override public int executeUpdate() throws SQLException { return super.executeUpdate(rendered()); }
+    @Override public boolean execute() throws SQLException { return super.execute(rendered()); }
+
+    private String rendered() throws SQLException {
+        try { return render(); }
+        catch (RuntimeException | LinkageError e) { throw internal(e); }
+    }
 
     /** Number of '?' placeholders in the SQL that is sent. */
     final int placeholderCount() { return params.length; }

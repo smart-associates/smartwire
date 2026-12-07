@@ -993,6 +993,7 @@ public final class WireConnection {
             }
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
+                if(res==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
                 int n=res.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
                 // before any allocation; otherwise close and fail.
@@ -1051,6 +1052,7 @@ public final class WireConnection {
             }
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
+                if(res==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
                 res.rows.add(decodeDbosTuple(res.cols()));
                 break;
             }

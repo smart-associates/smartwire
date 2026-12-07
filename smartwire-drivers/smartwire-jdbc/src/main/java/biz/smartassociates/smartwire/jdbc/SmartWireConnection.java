@@ -74,6 +74,29 @@ final class SmartWireConnection implements Connection {
     }
     private final Sender sender;
 
+    /**
+     * #160: the wire layer threw an exception that is not an IOException
+     * (a defect, or a class that failed to load). The read position in the
+     * protocol is then unknown, and the next answer could belong to this
+     * statement, so the connection is closed. The caller gets the real
+     * cause in a SQLException, never an unchecked exception: DBeaver shows
+     * an unchecked exception only as "Internal jdbc driver error".
+     */
+    static final class InternalWireError extends IOException {
+        InternalWireError(String msg, Throwable cause) { super(msg, cause); }
+    }
+
+    static InternalWireError internalWireError(WireConnection w, Throwable e) {
+        LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error; the connection is closed", e);
+        try { w.close(); } catch (IOException | RuntimeException ce) {
+            LOG.warning("close after the internal error failed: " + ce);
+        }
+        String why = e instanceof OutOfMemoryError
+            ? "the result does not fit in the Java heap (use LIMIT or Statement.setMaxRows)"
+            : "netezza-jdbc internal error";
+        return new InternalWireError(why + "; the connection is closed because its protocol position is unknown: " + e, e);
+    }
+
     /** Tests (#140): a connection with no socket, whose SQL goes to {@code sender}. */
     SmartWireConnection(Sender sender) {
         this.database = "TEST";
@@ -91,7 +114,11 @@ final class SmartWireConnection implements Connection {
         this.wire = new WireConnection();
         final WireConnection w = this.wire;
         this.sender = new Sender() {
-            @Override public WireConnection.Result send(String sql) throws IOException { return w.query(sql); }
+            @Override public WireConnection.Result send(String sql) throws IOException {
+                try { return w.query(sql); }
+                // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
+                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
+            }
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
             @Override public boolean abortState() { return w.sawAbortState; }
