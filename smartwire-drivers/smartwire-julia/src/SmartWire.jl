@@ -727,8 +727,13 @@ const SSL_CTRL_SET_MIN_PROTO_VERSION = Cint(123)
 const TLS_SECURITY_LEVEL = Cint(1)
 
 const TLS_FLOOR_FIX = "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+# Only a real version refusal names the fix. "wrong version number" and
+# "record layer failure" mean the server sent non-TLS bytes after 'S' (a
+# plaintext 'E' frame, a proxy, the wrong port), not an old TLS version.
 const TLS_VERSION_FAILURE =
-    r"protocol version|unsupported protocol|wrong version number|version too low|no protocols available"i
+    r"protocol version|unsupported protocol|version too low|no protocols available"i
+const TLS_NOT_TLS = r"wrong version number|record layer failure|packet length too long|http request"i
+const TLS_NOT_TLS_TEXT = "the server answered with non-TLS bytes after accepting TLS; check the host and port"
 
 # Drain the OpenSSL error queue of this thread into one string.
 function openssl_error_text()
@@ -832,6 +837,8 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
         if rc != 1
             err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
             reason = openssl_error_text()
+            occursin(TLS_NOT_TLS, reason) &&
+                throw(SmartWireError("TLS handshake failed: $TLS_NOT_TLS_TEXT ($reason)."))
             if occursin(TLS_VERSION_FAILURE, reason)
                 throw(SmartWireError(
                     "TLS handshake failed: the server offers no TLS 1.2 or later ($reason). " *
