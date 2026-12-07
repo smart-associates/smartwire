@@ -98,8 +98,15 @@ use constant TLS_VERSIONS => 'SSLv23:!SSLv2:!SSLv3:!TLSv1:!TLSv1_1';    # TLS 1.
 use constant TLS_CIPHERS  => 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:'
                            . 'AES128-SHA256:AES256-SHA:AES128-SHA@SECLEVEL=1';
 use constant TLS_FLOOR_FIX => 'set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart';
+# Only a real version refusal names the fix. "wrong version number" and
+# "record layer failure" mean the server sent non-TLS bytes after 'S' (a
+# plaintext 'E' frame, a proxy, the wrong port), not an old TLS version.
 use constant TLS_VERSION_FAILURE =>
-    qr/protocol version|unsupported protocol|wrong version number|version too low|no protocols available/i;
+    qr/protocol version|unsupported protocol|version too low|no protocols available/i;
+use constant TLS_NOT_TLS =>
+    qr/wrong version number|record layer failure|packet length too long|http request/i;
+use constant TLS_NOT_TLS_TEXT =>
+    'the server answered with non-TLS bytes after accepting TLS; check the host and port';
 
 # #134: true when a TLS session with this protocol and OpenSSL cipher name
 # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3 only an ephemeral
@@ -249,6 +256,8 @@ sub connect {
         }
         unless (IO::Socket::SSL->start_SSL($self->{s}, %ssl)) {
             my $err = IO::Socket::SSL::errstr();
+            Carp::croak("TLS handshake failed: " . TLS_NOT_TLS_TEXT . " ($err).")
+                if $err =~ TLS_NOT_TLS;
             Carp::croak("TLS handshake failed: the server offers no TLS 1.2 or later ($err). "
                 . "This driver needs TLS 1.2: on the appliance, " . TLS_FLOOR_FIX . '.')
                 if $err =~ TLS_VERSION_FAILURE;
