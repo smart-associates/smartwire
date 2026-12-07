@@ -49,6 +49,21 @@ when your SQL text sends them.
 - NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
   runs every transaction as SERIALIZABLE.
 
+## TLS forward secrecy (#134)
+
+NPS 7.2 negotiates TLS 1.2 with RSA key exchange (`AES256-SHA256`). Such a
+session has no forward secrecy: anyone who records it and later gets the
+server's RSA private key can decrypt it. NPS 11.2 negotiates ECDHE.
+
+- By default the driver connects and logs one WARNING per connection on the
+  `smartwire` logger. The WARNING names the protocol and the cipher.
+- `require_forward_secrecy=True` refuses such a session. The driver closes
+  the socket after the TLS handshake and before it sends the user name, the
+  password or a Kerberos token, and raises `InterfaceError`.
+- The option needs TLS (`securityLevel` 2 or 3). On a cleartext session it
+  does nothing. The strings `true` and `false` are accepted, so the option
+  also works in a SQLAlchemy URL query and in a smartwire-pyida dsn dict.
+
 ## Kerberos authentication
 
 ```python

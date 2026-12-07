@@ -1560,7 +1560,10 @@ class Connection():
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None,
-            session=None):
+            session=None, require_forward_secrecy=False):
+        # #134: checked before any network I/O, as the session settings.
+        self._require_forward_secrecy = handshake.parse_bool_option(
+            "require_forward_secrecy", require_forward_secrecy)
         # Session settings (#102, docs/session-settings.md). Resolved and
         # checked before any network I/O: a bad name, value or file fails
         # here, and no socket is opened.
@@ -1998,8 +2001,10 @@ class Connection():
             COPY_OUT_RESPONSE: self.handle_COPY_OUT_RESPONSE}
 
         self._announced_client_type = handshake.ANNOUNCED_CLIENT_TYPE
-        hs = handshake.Handshake(self._usock, self._sock, ssl, self.log,
-                                 host=self.host, kerberos=self._kerberos)
+        hs = handshake.Handshake(
+            self._usock, self._sock, ssl, self.log, host=self.host,
+            kerberos=self._kerberos,
+            require_forward_secrecy=self._require_forward_secrecy)
         response = hs.startup(database, securityLevel,
                               user, password, pgOptions)
 

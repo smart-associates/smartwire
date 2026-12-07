@@ -106,9 +106,38 @@ def _announced_client_type(env=None):
 ANNOUNCED_CLIENT_TYPE = _announced_client_type()
 
 
+def parse_bool_option(name, value):
+    """A boolean connect option: a bool, or the strings true/false, 1/0,
+    yes/no, on/off (a URL query gives strings). Anything else raises."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off", ""):
+            return False
+    raise core.ProgrammingError(
+        "%s must be true or false (got %r)" % (name, value))
+
+
+def forward_secret(protocol, cipher):
+    """#134: True when the TLS session has forward secrecy. TLS 1.3 always
+    has it. Below TLS 1.3 only an ephemeral Diffie-Hellman key exchange
+    has it: OpenSSL names ECDHE-*, DHE-* and the old EDH-*. Another name
+    (for example AES256-SHA256, which NPS 7.2 negotiates) is static RSA
+    key transport."""
+    if protocol == "TLSv1.3":
+        return True
+    return (cipher or "").upper().startswith(("ECDHE-", "DHE-", "EDH-"))
+
+
 class Handshake():
 
-    def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False):
+    def __init__(self, _usock, _sock, ssl, log, host=None, kerberos=False,
+                 require_forward_secrecy=False):
         #  The server's own reason for a refused connection, for the caller.
         self.server_error = ""
         self._hsVersion = None
@@ -121,6 +150,7 @@ class Handshake():
         # explicitly opted in (see conn_authenticate).
         self._krb_host = host
         self._krb_requested = kerberos
+        self._require_forward_secrecy = require_forward_secrecy
         self.ssl_params = ssl
         self.log = log
 
@@ -318,6 +348,30 @@ class Handshake():
                        self._protocol1, self._protocol2)
         return True
 
+    def _check_forward_secrecy(self):
+        """#134: run after the TLS handshake and before any login byte. A
+        session without forward secrecy can be decrypted later by anyone
+        who gets the server's RSA key. Warn once for this connection, or
+        refuse when require_forward_secrecy is set."""
+        protocol = self._usock.version()
+        cipher = (self._usock.cipher() or (None,))[0]
+        if forward_secret(protocol, cipher):
+            return
+        if self._require_forward_secrecy:
+            try:
+                self._usock.close()
+            except OSError:
+                pass
+            raise core.InterfaceError(
+                "TLS session has no forward secrecy (protocol %s, cipher %s);"
+                " require_forward_secrecy refuses it, so the connection was "
+                "closed before authentication." % (protocol, cipher))
+        self.log.warning(
+            "TLS session without forward secrecy (%s %s): a recorded session "
+            "can be decrypted later with the server's RSA key; set "
+            "require_forward_secrecy to refuse such sessions",
+            protocol, cipher)
+
     def conn_secure_session(self, securityLevel):
         information = HSV2_SSL_NEGOTIATE
         currSecLevel = securityLevel
@@ -360,6 +414,7 @@ class Handshake():
                     self.log.warning("Problem establishing "
                                      "secured session")
                     return False
+                self._check_forward_secrecy()
 
             if information != 0:
                 beresp = self._sock.read(1)
