@@ -262,6 +262,15 @@ async def t_abort_state_tag(conn, nps):
     check(conn.in_transaction, "the driver knows that a transaction is open")
     await conn.rollback()
     check(nps.sent[-1] == "ROLLBACK" and not nps.in_tx, "rollback() sends ROLLBACK")
+    # A COMMIT that the server ignored (it rolled back) must raise, even
+    # when the driver did not know that the transaction had failed.
+    nps.in_tx = nps.aborted = True
+    try:
+        await conn.query("COMMIT")
+        check(False, "an ignored COMMIT must raise")
+    except SmartWireError as e:
+        check(e.sqlstate == "40000", f"40000 on an ignored COMMIT: {e.sqlstate}")
+    check(not conn.in_transaction, "the ignored COMMIT ended the transaction")
 
 
 async def t_tx_api_repeatable(conn, nps):
