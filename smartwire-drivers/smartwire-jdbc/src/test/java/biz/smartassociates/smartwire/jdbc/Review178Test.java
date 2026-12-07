@@ -16,6 +16,7 @@ public class Review178Test {
         releaseRows();
         sspiUser();
         callableBatch();
+        updateAndQueryStates();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -127,6 +128,33 @@ public class Review178Test {
             catch (SQLFeatureNotSupportedException e) { expect("L6 CallableStatement.executeBatch() throws SQLFeatureNotSupportedException", true, ""); }
         }
         expect("L6 nothing was sent", f.queries().isEmpty(), f.queries().toString());
+    }
+
+    /** L7: executeUpdate of rows and executeQuery of no rows give clear SQLSTATEs. */
+    static void updateAndQueryStates() throws Exception {
+        FakeWire f = new FakeWire();
+        f.select("A", "1").C("INSERT 0 1").Z()   // executeUpdate("SELECT 1; INSERT ...")
+         .C("INSERT 0 1").Z()                    // executeQuery("INSERT ...")
+         .C("UPDATE 2").Z();                     // executeUpdate("UPDATE ...") still works
+        try (Statement st = f.connection().createStatement()) {
+            try { st.executeUpdate("SELECT 1; INSERT INTO t VALUES (1)"); fail("L7 executeUpdate of rows did not throw"); }
+            catch (SQLException e) {
+                expect("L7 executeUpdate of rows: SQLSTATE 07000 and the reason",
+                    "07000".equals(e.getSQLState()) && e.getMessage().contains("returned a result set"), e.getSQLState() + " " + e.getMessage());
+            }
+            try { st.executeQuery("INSERT INTO t VALUES (1)"); fail("L7 executeQuery of no rows did not throw"); }
+            catch (SQLException e) {
+                expect("L7 executeQuery of no rows: SQLSTATE 02000", "02000".equals(e.getSQLState()), e.getSQLState() + " " + e.getMessage());
+            }
+            expect("L7 executeUpdate of an UPDATE returns 2", st.executeUpdate("UPDATE t SET a = 1") == 2, "");
+        }
+        // A procedure call returns a row: CallableStatement.executeUpdate stays allowed (CallableE2E).
+        FakeWire g = new FakeWire();
+        g.select("P", "7").Z();
+        try (CallableStatement cs = g.connection().prepareCall("{? = call p()}")) {
+            cs.registerOutParameter(1, Types.INTEGER);
+            expect("L7 CallableStatement.executeUpdate of a call is allowed", cs.executeUpdate() >= 0 && cs.getInt(1) == 7, "");
+        }
     }
 
     static void expect(String what, boolean ok, String detail) {

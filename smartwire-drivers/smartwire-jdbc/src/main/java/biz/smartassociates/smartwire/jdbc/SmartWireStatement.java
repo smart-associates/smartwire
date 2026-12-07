@@ -222,11 +222,11 @@ class SmartWireStatement implements Statement {
         if (steps != null) {
             // #150: the first row set; the results after it stay for getMoreResults().
             while (!steps.isEmpty() && steps.get(0).rows == null) steps.remove(0);
-            if (steps.isEmpty()) throw new SQLException("Query returned no result set: " + sql);
+            if (steps.isEmpty()) throw new SQLException("Query returned no result set: " + sql, "02000");   // review L7: no data
             r = steps.remove(0).rows;
             moreResults.addAll(steps);
         }
-        if (r == null) throw new SQLException("Query returned no result set: " + sql);
+        if (r == null) throw new SQLException("Query returned no result set: " + sql, "02000");   // review L7: no data
         currentResultSet = new SmartWireResultSet(this, r);
         updateCount = -1;
         return currentResultSet;
@@ -275,7 +275,22 @@ class SmartWireStatement implements Statement {
     @Override
     public int executeUpdate(String sql) throws SQLException {
         execute(sql);
+        // Review L7: JDBC executeUpdate takes no statement that returns rows.
+        // The text ran on the server; say so, never return 0 for rows.
+        if (!rowsAllowedInUpdate() && (currentResultSet != null || moreRowSets())) {
+            clearResults();
+            throw new SQLException("executeUpdate: a statement of the SQL text returned a result set (the text ran);"
+                + " use execute() or executeQuery() for statements that return rows", "07000");
+        }
         return updateCount < 0 ? 0 : updateCount;
+    }
+
+    /** A procedure call returns a row and still allows executeUpdate (CallableStatement). */
+    boolean rowsAllowedInUpdate() { return false; }
+
+    private boolean moreRowSets() {
+        for (WireConnection.Step s : moreResults) if (s.rows != null) return true;
+        return false;
     }
 
     /** #150: make one result the current one; true for a row set. */
@@ -425,6 +440,9 @@ class SmartWireStatement implements Statement {
                     java.util.Arrays.copyOf(counts, i), e);
             }
             if (rows) {
+                // Review L7: the statement ran. In manual-commit mode it ran in the
+                // transaction, which stays open and not failed; the caller decides
+                // to commit or roll back.
                 java.util.List<String> all = keep(kept, keptChars, notices);
                 clearResults();
                 notices = all;

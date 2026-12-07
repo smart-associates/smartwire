@@ -147,6 +147,9 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
     @Override public int executeUpdate(String sql) throws SQLException { returnRow = null; return super.executeUpdate(sql); }
     @Override public boolean execute(String sql) throws SQLException { returnRow = null; return super.execute(sql); }
 
+    /** Review L7: a call returns a row; executeUpdate of a call stays allowed. */
+    @Override boolean rowsAllowedInUpdate() { return true; }
+
     // Review L6: a procedure call returns a row (the return value or a
     // REFTABLE), which a batch refuses, so a call batch is not supported.
     // Refuse it before anything is added or sent.
