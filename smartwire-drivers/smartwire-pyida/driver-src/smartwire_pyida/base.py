@@ -35,6 +35,7 @@ import sys
 import math
 import random
 from time import time
+import logging
 import warnings
 from copy import deepcopy
 
@@ -52,6 +53,8 @@ import smartwire_pyida
 from smartwire_pyida import sql
 from smartwire_pyida.utils import timed, set_verbose, set_autocommit
 from smartwire_pyida.exceptions import IdaDataBaseError, PrimaryKeyError
+
+_log = logging.getLogger(__name__)
 
 
 _JDBC_DRIVER_JARS = ("smartwirejdbc.jar", "nzjdbc3.jar", "db2jcc4.jar", "db2jcc.jar")
@@ -272,8 +275,9 @@ class IdaDataBase(object):
               self._con_type = "jdbc"
               if dsn.startswith('jdbc:netezza:'):
                   self._database_system = 'netezza'
-                  # for Netezza the internal connection is always in autocommit mode
-                  # to allow explicit commits
+                  # Smart Associates (#159): the URL option sets the mode of
+                  # the IBM driver; with autocommit=False its connection is in
+                  # manual-commit mode (live: getAutoCommit() is False).
                   if not autocommit:
                     dsn += ';autocommit=false'
                   url_1stparam_del = ';'
@@ -1093,6 +1097,10 @@ class IdaDataBase(object):
         the query is composed of several rows, only the first row will be 
         returned.
         """
+        # Smart Associates (#159): check the SQL text and the transaction
+        # state before the probe, which sends "select 1".
+        sql._check_sql_statement(query)
+        sql._refuse_if_aborted(self)
         self._check_connection()
         return sql.ida_query(self, query, silent, first_row_only, autocommit)
 
@@ -1125,6 +1133,10 @@ class IdaDataBase(object):
         Even if the actual result of the query is composed of several columns
         and several rows, only the first element (top-left) will be returned.
         """
+        # Smart Associates (#159): check the SQL text and the transaction
+        # state before the probe, which sends "select 1".
+        sql._check_sql_statement(query)
+        sql._refuse_if_aborted(self)
         self._check_connection()
         return sql.ida_scalar_query(self, query, silent, autocommit)
 
@@ -1462,6 +1474,11 @@ class IdaDataBase(object):
         try:
             self._prepare_and_execute(query)
         except:
+            # Smart Associates (#159): in manual-commit mode the failed
+            # statement aborted the transaction; a retry cannot succeed and
+            # would replace the first error.
+            if self._manual_commit():
+                raise
             print("Failed ! Trying again in 5 seconds")
             #query2 = "REORG TABLE %s"%idadf._name
             #print(query2)
@@ -1485,6 +1502,11 @@ class IdaDataBase(object):
         try:
             self._prepare_and_execute(query)
         except:
+            # Smart Associates (#159): in manual-commit mode the failed
+            # statement aborted the transaction; a retry cannot succeed and
+            # would replace the first error.
+            if self._manual_commit():
+                raise
             print("Failed ! Trying again in 5 seconds")
             import time
             time.sleep(5)
@@ -1772,6 +1794,18 @@ class IdaDataBase(object):
         If the environment variable ‘VERBOSE’ is set to True, the commit 
         operations are notified in the console.
         """
+        if getattr(self, '_tx_failed', False):
+            # Smart Associates (#159): a statement of this transaction failed.
+            # NPS would answer COMMIT with the tag COMMIT and roll back, so
+            # roll back here and say so.
+            try:
+                self._con.rollback()
+            finally:
+                self._tx_failed = False
+                self._reset_attributes("cache_show_tables")
+            raise IdaDataBaseError("commit() did not commit: a statement of the "
+                                   "transaction failed, and the transaction is "
+                                   "rolled back.")
         self._check_connection()  # Important
         if not self._jdbc_autocommit_on():
             self._con.commit()
@@ -1797,9 +1831,30 @@ class IdaDataBase(object):
         # connection.
         if not self._jdbc_autocommit_on():
             self._con.rollback()
+        self._tx_failed = False
         if os.getenv('VERBOSE') == 'True':
             print("<< ROLLBACK >>")
         self._reset_attributes("cache_show_tables")
+
+    def _manual_commit(self):
+        """
+        Smart Associates (#159): True when the connection runs in
+        manual-commit mode, so a failed statement can leave an open
+        transaction. The one source is the driver connection itself
+        (jconn.getAutoCommit() for JDBC, .autocommit for smartwire and
+        pyodbc); _autocommit_setting only tells reconnect() what to restore.
+        If the driver cannot answer, the constructor setting is used.
+        """
+        try:
+            if self._con_type == 'jdbc':
+                return not self._jdbc_autocommit_on()
+            return not bool(self._con.autocommit)
+        except Exception as e:
+            _log.warning("smartwire_pyida: cannot read the autocommit mode of "
+                         "the connection (%s: %s); the constructor setting "
+                         "autocommit=%s is used", type(e).__name__, e,
+                         self._autocommit_setting)
+            return not self._autocommit_setting
 
     def _jdbc_autocommit_on(self):
         """Smart Associates (#139): True for a JDBC connection in auto-commit
@@ -1822,12 +1877,28 @@ class IdaDataBase(object):
         discarded.
 
         """
-        if os.getenv('AUTOCOMMIT') == 'True':
-            self.commit()
-        else:
-            self.rollback()
+        # Smart Associates (#159): the connection closes even when the
+        # commit or rollback fails (a failed transaction makes commit()
+        # raise); the first error still reaches the caller.
+        error = None
+        try:
+            if os.getenv('AUTOCOMMIT') == 'True':
+                self.commit()
+            else:
+                self.rollback()
+        except Exception as e:
+            error = e
         self._reset_attributes("cache_show_tables")
-        self._con.close()
+        try:
+            self._con.close()
+        except Exception as e:
+            if error is None:
+                raise
+            _log.warning("smartwire_pyida: close() after a failed commit or "
+                         "rollback: the driver close also failed: %s: %s",
+                         type(e).__name__, e)
+        if error is not None:
+            raise error
         print("Connection closed.")
 
     def reconnect(self):
@@ -1839,6 +1910,14 @@ class IdaDataBase(object):
         except IdaDataBaseError:
             # Smart Associates: a reconnected session keeps the autocommit
             # setting (and, for ODBC, the UTF-8 setup) of the first one.
+            # (#159) Close the old session first: an open one keeps its
+            # transaction and its locks. Its uncommitted work is lost.
+            try:
+                self._con.close()
+            except Exception as e:
+                _log.warning("smartwire_pyida: reconnect(): the old connection "
+                             "did not close: %s: %s", type(e).__name__, e)
+            self._tx_failed = False
             if self._con_type == 'odbc':
                 try:
                     self._con = self._connect_odbc()
@@ -2349,6 +2428,10 @@ class IdaDataBase(object):
         silent: bool, default: False
             If True, the SQL statement is not printed.
         """
+        # Smart Associates (#159): check the SQL text and the transaction
+        # state before the probe, which sends "select 1".
+        sql._check_sql_statement(query)
+        sql._refuse_if_aborted(self)
         self._check_connection()
         return sql._prepare_and_execute(self, query, autocommit, silent)
 
@@ -2510,6 +2593,12 @@ class IdaDataBase(object):
             try:
                 self._con.cursor().execute("select 1")
             except Exception as e:
+                # Smart Associates (#159): smartwire-python (#146) raises
+                # TransactionAbortedError (25P02) for every statement in a
+                # failed transaction. The session is alive: a reconnect would
+                # hide the failed transaction and leak the old session.
+                if _is_aborted_transaction_error(e):
+                    return
                 raise IdaDataBaseError(e)
         elif self._con_type == "jdbc":
             # This avoids infinite recursions on Netezza due to reconnect calls in
@@ -2520,6 +2609,9 @@ class IdaDataBase(object):
                 # Avoid infinite recursion
                 if self._is_netezza_system():
                     # On Netezza no result sets are returned after the first database error
+                    # (#159: with IBM nzjdbc3.jar in manual-commit mode, live,
+                    # the probe gets an empty result and passes; pyida refuses
+                    # the statements of a failed transaction itself.)
                     if read_sql("SELECT OBJID FROM _V_TABLE LIMIT 1", self._con) is None:
                         raise IdaDataBaseError("The connection is closed")
                 else:
@@ -2642,3 +2734,15 @@ def _column_datatype(series):
         return "SMALLINT"
     return "VARCHAR(255)"
 
+
+def _is_aborted_transaction_error(e):
+    """Smart Associates (#159): True for the error of a statement in a failed
+    transaction (smartwire.TransactionAbortedError, SQLSTATE 25P02)."""
+    try:
+        import smartwire
+        cls = getattr(smartwire, 'TransactionAbortedError', None)
+    except ImportError:
+        cls = None
+    if cls is not None and isinstance(e, cls):
+        return True
+    return '25P02' in str(e)

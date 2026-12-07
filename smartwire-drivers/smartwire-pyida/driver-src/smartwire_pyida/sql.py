@@ -24,9 +24,12 @@ _log = logging.getLogger(__name__)
 def _has_sql_statement(query):
     """
     Smart Associates (#159): True if the text has more than white space,
-    ';' and comments ('-- ...' to the end of the line, '/* ... */', nested
-    as on NPS). The scan stops at the first other character, so a '--' in a
-    string literal after it does not matter.
+    ';' and comments. The scan follows the NPS lexer (checked live on 7.2
+    and 11.2): a '--' comment ends at LF or CR; '/* ... */' comments nest.
+    An unterminated '/*' comment counts as a statement, so that the server
+    gives its own error ("Unterminated /* comment"). The scan stops at the
+    first other character, so a '--' in a string literal after it does not
+    matter.
     """
     i, n = 0, len(query)
     while i < n:
@@ -34,8 +37,9 @@ def _has_sql_statement(query):
         if c.isspace() or c == ';':
             i += 1
         elif query.startswith('--', i):
-            end = query.find('\n', i)
-            i = n if end < 0 else end + 1
+            i += 2
+            while i < n and query[i] not in '\n\r':
+                i += 1
         elif query.startswith('/*', i):
             depth, i = 1, i + 2
             while i < n and depth:
@@ -45,6 +49,8 @@ def _has_sql_statement(query):
                     depth, i = depth - 1, i + 2
                 else:
                     i += 1
+            if depth:
+                return True
         else:
             return True
     return False
@@ -65,6 +71,36 @@ def _check_sql_statement(query):
                          "contains only comments: %r" % query[:80])
 
 
+_ABORTED_TEXT = ("the transaction is aborted because an earlier statement "
+                 "failed; call rollback(). The statement was not sent.")
+
+
+def _refuse_if_aborted(idadb):
+    """
+    Smart Associates (#159): in manual-commit mode, after a failed statement
+    NPS ignores every later statement of the transaction (tag *ABORT
+    STATE*), and COMMIT rolls back. IBM nzjdbc3.jar and smartwire-python
+    before #146 report no error for them: a SELECT read as an empty result
+    and commit() as a success (live). So pyida refuses them until
+    rollback().
+    """
+    if getattr(idadb, '_tx_failed', False):
+        from smartwire_pyida.exceptions import IdaDataBaseError
+        raise IdaDataBaseError(_ABORTED_TEXT)
+
+
+def _execute(idadb, cursor, query):
+    """Send one statement; in manual-commit mode, a failure marks the
+    transaction as failed (#159)."""
+    _refuse_if_aborted(idadb)
+    try:
+        cursor.execute(query)
+    except Exception:
+        if idadb._manual_commit():
+            idadb._tx_failed = True
+        raise
+
+
 def _reconnect_after_error(idadb):
     """
     Reopen the session of a Netezza system after a failed statement, as
@@ -79,7 +115,7 @@ def _reconnect_after_error(idadb):
     """
     if not idadb._is_netezza_system():
         return
-    if not getattr(idadb, '_autocommit_setting', True):
+    if idadb._manual_commit():
         _log.warning("smartwire_pyida: a statement failed in manual-commit "
                      "mode; the session is kept, so that the open transaction "
                      "is not lost in silence. Call rollback() before the next "
@@ -119,7 +155,7 @@ def _prepare_and_execute(idaobject, query, autocommit = True, silent = False):
     try:
         query = _prepare_query(query, silent)
         #print(query)
-        cursor.execute(query)
+        _execute(idaobject, cursor, query)
         if autocommit is True:
             idaobject._autocommit()
     except:
@@ -206,41 +242,42 @@ def _ida_query_ODBC(idadb, query, silent, first_row_only, autocommit):
     cursor = idadb._con.cursor()
     try:
         query = _prepare_query(query, silent)
-        cursor.execute(query)
+        _execute(idadb, cursor, query)
 
         if autocommit is True:
             idadb._autocommit()            
-        try:
-            firstRow = cursor.fetchone()
-        except:
+        # Smart Associates (#159): a statement with no result set has no
+        # description. Upstream took any fetchone() error for "no result
+        # set" and returned None, so a failed fetch read as success.
+        if cursor.description is None:
             return None #non-SELECT query, didn't return anything
-        else:
-            #query with SELECT statement, mind that resultset might be empty
-            if first_row_only is True:
-                if firstRow is not None:
-                    #this following processing was proposed by Edouard
-                    tuple_as_list = list(tuple(firstRow))
-                    for index, element in enumerate(tuple_as_list):
-                        if element is None:
-                            tuple_as_list[index] = np.nan
-                        if isinstance(element, decimal.Decimal):
-                            tuple_as_list[index] = int(element)
-                    result = tuple(tuple_as_list)
-                else:
-                    #first_row_only is True but the query retuned nothing
-                    return tuple()
+        firstRow = cursor.fetchone()
+        #query with SELECT statement, mind that resultset might be empty
+        if first_row_only is True:
+            if firstRow is not None:
+                #this following processing was proposed by Edouard
+                tuple_as_list = list(tuple(firstRow))
+                for index, element in enumerate(tuple_as_list):
+                    if element is None:
+                        tuple_as_list[index] = np.nan
+                    if isinstance(element, decimal.Decimal):
+                        tuple_as_list[index] = int(element)
+                result = tuple(tuple_as_list)
             else:
-                result = read_sql(query, idadb._con) 
-                #convert to Series if only one column   
-                
-                # Note: This may solve problem in case the interface does not
-                # get properly the column names. This is just a suggestion. 
-                # Uncomment it if you feel you need it, but so far it worked well without
-                # result.columns = [column[0] for column in cursor.description]
-                
-                if len(result.columns) == 1:
-                    result = result[result.columns[0]]                        
-            return result
+                #first_row_only is True but the query retuned nothing
+                return tuple()
+        else:
+            result = read_sql(query, idadb._con) 
+            #convert to Series if only one column   
+            
+            # Note: This may solve problem in case the interface does not
+            # get properly the column names. This is just a suggestion. 
+            # Uncomment it if you feel you need it, but so far it worked well without
+            # result.columns = [column[0] for column in cursor.description]
+            
+            if len(result.columns) == 1:
+                result = result[result.columns[0]]                        
+        return result
     except:
         raise
     finally:
@@ -252,45 +289,46 @@ def _ida_query_NZPY(idadb, query, silent, first_row_only, autocommit):
     cursor = idadb._con.cursor()
     try:
         query = _prepare_query(query, silent)
-        cursor.execute(query)
+        _execute(idadb, cursor, query)
 
         if autocommit is True:
             idadb._autocommit()
-        try:
-            firstRow = cursor.fetchone()
-        except:
+        # Smart Associates (#159): a statement with no result set has no
+        # description. Upstream took any fetchone() error for "no result
+        # set" and returned None, so a failed fetch read as success.
+        if cursor.description is None:
             return None #non-SELECT query, didn't return anything
-        else:
-            #query with SELECT statement, mind that resultset might be empty
-            if first_row_only is True:
-                if firstRow is not None:
-                    #this following processing was proposed by Edouard
-                    tuple_as_list = list(tuple(firstRow))
-                    for index, element in enumerate(tuple_as_list):
-                        if element is None:
-                            tuple_as_list[index] = np.nan
-                        if isinstance(element, decimal.Decimal):
-                            tuple_as_list[index] = int(element)
-                    result = tuple(tuple_as_list)
-                else:
-                    #first_row_only is True but the query retuned nothing
-                    return tuple()
+        firstRow = cursor.fetchone()
+        #query with SELECT statement, mind that resultset might be empty
+        if first_row_only is True:
+            if firstRow is not None:
+                #this following processing was proposed by Edouard
+                tuple_as_list = list(tuple(firstRow))
+                for index, element in enumerate(tuple_as_list):
+                    if element is None:
+                        tuple_as_list[index] = np.nan
+                    if isinstance(element, decimal.Decimal):
+                        tuple_as_list[index] = int(element)
+                result = tuple(tuple_as_list)
             else:
-                colnames=[]
-                if type(cursor.description[0][0]) == bytes:
-                    colnames = [column[0].decode() for column in cursor.description]
-                else:
-                    colnames = [column[0] for column in cursor.description]
-                if firstRow is None:
-                    result = pd.DataFrame([], columns= colnames)
-                else:
-                    data = [firstRow]
-                    data.extend(cursor.fetchall())
-                    result = pd.DataFrame(data, columns= colnames)
-                #convert to Series if only one column
-                if len(result.columns) == 1:
-                    result = result[result.columns[0]]
-            return result
+                #first_row_only is True but the query retuned nothing
+                return tuple()
+        else:
+            colnames=[]
+            if type(cursor.description[0][0]) == bytes:
+                colnames = [column[0].decode() for column in cursor.description]
+            else:
+                colnames = [column[0] for column in cursor.description]
+            if firstRow is None:
+                result = pd.DataFrame([], columns= colnames)
+            else:
+                data = [firstRow]
+                data.extend(cursor.fetchall())
+                result = pd.DataFrame(data, columns= colnames)
+            #convert to Series if only one column
+            if len(result.columns) == 1:
+                result = result[result.columns[0]]
+        return result
     except:
         raise
     finally:
@@ -316,75 +354,76 @@ def _ida_query_JDBC(idadb, query, silent, first_row_only, autocommit):
     cursor = idadb._con.cursor()
     try:
         query = _prepare_query(query, silent)
-        cursor.execute(query)
+        _execute(idadb, cursor, query)
         if autocommit is True:
             idadb._autocommit()
-        try:
-            firstRow = cursor.fetchone()
-        except:
+        # Smart Associates (#159): a statement with no result set has no
+        # description. Upstream took any fetchone() error for "no result
+        # set" and returned None, so a failed fetch read as success.
+        if cursor.description is None:
             return None #non-SELECT query, didn't return anything
-        else:        
-            #query with SELECT statement, mind that resultset might be empty
-            colNumbersWithCLOBs = []
-            if firstRow is not None:
-               #identify CLOB columns               
-               for index, col in enumerate(firstRow):
-                   if hasattr(col, "getSubString") and hasattr(col, "length"):
-                       colNumbersWithCLOBs.append(index)
-               
-               firstRow = list(firstRow)
-               #replace CLOB's (if any) in the first row
-               if colNumbersWithCLOBs:
-                   for colNum in colNumbersWithCLOBs:
-                       firstRow[colNum] = firstRow[colNum].getSubString(1, firstRow[colNum].length())
-            if first_row_only is True:
-                if firstRow is None:
-                    return tuple()
-                else:
-                    #this following processing was proposed by Edouard
-                    for index, element in enumerate(firstRow):
-                        if element is None:
-                            firstRow[index] = np.nan
-                        if isinstance(element, decimal.Decimal):
-                            firstRow[index] = int(element)
-                    result = tuple(firstRow)
+        firstRow = cursor.fetchone()
+        #query with SELECT statement, mind that resultset might be empty
+        colNumbersWithCLOBs = []
+        if firstRow is not None:
+           #identify CLOB columns               
+           for index, col in enumerate(firstRow):
+               if hasattr(col, "getSubString") and hasattr(col, "length"):
+                   colNumbersWithCLOBs.append(index)
+           
+           firstRow = list(firstRow)
+           #replace CLOB's (if any) in the first row
+           if colNumbersWithCLOBs:
+               for colNum in colNumbersWithCLOBs:
+                   firstRow[colNum] = firstRow[colNum].getSubString(1, firstRow[colNum].length())
+        if first_row_only is True:
+            if firstRow is None:
+                return tuple()
             else:
-                #first_row_only is False
-                #get the column names for the DataFrame
-                colNames = [column[0] for column in cursor.description]
-                data = [firstRow]
-                if firstRow is None:
-                    # return an empty data frame
-                    result = pd.DataFrame(columns=colNames)
-                elif colNumbersWithCLOBs:
-                    #use the already retrieved row and retrieve the remaining
-                    data = []
-                    row = firstRow
-                    while row is not None:
-                        data.append(row)
-                        row = cursor.fetchone() #this returns a tuple
-                        if row is not None:
-                            row = list(row)
-                            for colNum in colNumbersWithCLOBs:
-                                try:
-                                    # Check needed because some DB2GSE functions
-                                    # return Null, which is then interpreted as
-                                    # None, which doesn't have getSubString method
-                                    row[colNum] = row[colNum].getSubString(
-                                                        1, row[colNum].length())
-                                except:
-                                    pass
-                    result = pd.DataFrame(data, columns = colNames)
-                else:
-                    # fetch the remaining rows
-                    data.extend(cursor.fetchall())
-                    result = pd.DataFrame(data, columns= colNames)
+                #this following processing was proposed by Edouard
+                for index, element in enumerate(firstRow):
+                    if element is None:
+                        firstRow[index] = np.nan
+                    if isinstance(element, decimal.Decimal):
+                        firstRow[index] = int(element)
+                result = tuple(firstRow)
+        else:
+            #first_row_only is False
+            #get the column names for the DataFrame
+            colNames = [column[0] for column in cursor.description]
+            data = [firstRow]
+            if firstRow is None:
+                # return an empty data frame
+                result = pd.DataFrame(columns=colNames)
+            elif colNumbersWithCLOBs:
+                #use the already retrieved row and retrieve the remaining
+                data = []
+                row = firstRow
+                while row is not None:
+                    data.append(row)
+                    row = cursor.fetchone() #this returns a tuple
+                    if row is not None:
+                        row = list(row)
+                        for colNum in colNumbersWithCLOBs:
+                            try:
+                                # Check needed because some DB2GSE functions
+                                # return Null, which is then interpreted as
+                                # None, which doesn't have getSubString method
+                                row[colNum] = row[colNum].getSubString(
+                                                    1, row[colNum].length())
+                            except:
+                                pass
+                result = pd.DataFrame(data, columns = colNames)
+            else:
+                # fetch the remaining rows
+                data.extend(cursor.fetchall())
+                result = pd.DataFrame(data, columns= colNames)
 
-                #convert to Series if only one column
-                if len(result.columns) == 1:
-                    result = result[result.columns[0]]
-            return result                       
-            
+            #convert to Series if only one column
+            if len(result.columns) == 1:
+                result = result[result.columns[0]]
+        return result                       
+        
     except:
         _reconnect_after_error(idadb)
         raise
@@ -401,7 +440,7 @@ def ida_scalar_query(idadb, query, silent = False, autocommit = False):
 
     try:
         query = _prepare_query(query, silent)
-        cursor.execute(query)
+        _execute(idadb, cursor, query)
         
         if autocommit is True:
             idadb._autocommit()
