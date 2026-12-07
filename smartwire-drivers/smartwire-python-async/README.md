@@ -69,6 +69,26 @@ answers `COMMIT` with a rollback, with no error. The driver therefore:
 - answers `COMMIT` (API or SQL text) with a `ROLLBACK` and raises with
   `sqlstate` `40000`.
 
+## Cancel and timeout
+
+`asyncio.wait_for(conn.query(sql), timeout)` and a task cancel stop the
+caller at once. The driver then does these steps in a background task:
+
+1. It sends the NPS cancel request for the running statement (a new
+   plaintext connection to the same port, with the session key from the
+   login). NPS ends the statement with `Query was cancelled.`
+2. It reads the rest of the answer, for at most 10 s.
+3. It closes the connection only if step 2 fails.
+
+The connection stays busy until these steps end. The next call on it waits
+for them and then runs. If a `transaction()` block was cancelled, the driver
+rolls the transaction back after the drain. `close()` during a running
+statement also cancels and drains first.
+
+The reason: NPS 7.2 aborts the backend and restarts the whole system when a
+client closes its socket while a query runs. A protocol or decode error
+still closes the connection at once, because the stream position is unknown.
+
 ## Kerberos authentication
 
 ```python
