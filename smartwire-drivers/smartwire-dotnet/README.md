@@ -39,6 +39,30 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`SecurityLevel` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| `BeginTransaction` / `Commit` / `Rollback`, and BEGIN/COMMIT/ROLLBACK SQL | ✅ |
+| Notices (EXPLAIN plans, SHOW answers): `Notices`, `InfoMessage` | ✅ |
+| Multi-statement text: `NextResult`, `RecordsAffected` | ✅ |
+
+## Transactions, notices and multi-statement text (#155)
+
+- Outside a transaction, each statement commits on its own.
+  `conn.BeginTransaction()` opens a real transaction. `Commit()` and
+  `Rollback()` end it, and the connection can then begin the next one.
+  `Dispose()` without `Commit()` rolls back. NPS runs every transaction as
+  SERIALIZABLE, so `IsolationLevel` is always `Serializable`.
+- NPS sends no transaction status. The driver follows the command tags.
+  After a failed statement in a transaction, every statement except
+  ROLLBACK throws `SmartWireException` with `SqlState` 25P02 and is not
+  sent. A COMMIT (API or SQL text) of such a transaction sends ROLLBACK and
+  throws with `SqlState` 40000.
+- `cmd.Notices`, `conn.Notices` and the reader's `Notices` hold the NOTICE
+  texts of the last statement (at most 100). `conn.InfoMessage` fires for
+  each statement that has notices. `ExecuteReader` of EXPLAIN or SHOW gives
+  a reader with `FieldCount` 0.
+- `SELECT 1; SELECT 2` gives two result sets: call `NextResult()`.
+  `ExecuteNonQuery` and `RecordsAffected` add up the INSERT, UPDATE and
+  DELETE counts of all statements. An error in any statement throws.
+- An empty or blank `CommandText` throws, and nothing goes to the server.
 
 ## Client type and REMOTESOURCE (#107)
 

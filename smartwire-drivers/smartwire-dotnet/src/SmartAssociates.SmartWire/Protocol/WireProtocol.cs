@@ -29,6 +29,13 @@ public sealed class NpsResult
 }
 
 /// <summary>
+/// #155: the answer to one statement of a (multi-statement) query text, in
+/// server order: its result set (null when it has none), its affected-row
+/// count (-1 when the tag has none) and its command tag.
+/// </summary>
+public sealed record NpsStatementResult(NpsResult? ResultSet, long UpdateCount, string Tag);
+
+/// <summary>
 /// The low-level wire client. One in-flight statement per connection (the
 /// protocol is strictly request/response). The public ADO.NET surface
 /// (SmartWireConnection/Command/DataReader) wraps this class.
@@ -722,6 +729,7 @@ public sealed class WireProtocol : IDisposable
         // (#29) a load error ends the session and closes the connection
         if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
         lock (_runLock) { _runId++; _running = true; }
+        LastSent = false;
         try { return QueryCore(sql); }
         finally { lock (_runLock) _running = false; }
     }
@@ -821,6 +829,26 @@ public sealed class WireProtocol : IDisposable
 
     /// <summary>NOTICE texts of the last statement (SHOW answers with one).</summary>
     public List<string> LastNotices { get; } = new();
+
+    /// <summary>#155: one entry per statement of the last query text, in
+    /// server order ("SELECT 1; SELECT 2" gives two result sets, and
+    /// "INSERT ...; SELECT ..." keeps the INSERT count).</summary>
+    public List<NpsStatementResult> LastResults { get; } = new();
+
+    /// <summary>#155: every command tag of the last query text, in order.
+    /// 'Z' has no transaction-status byte on NPS, so the connection follows
+    /// the transaction state from these tags (BEGIN, COMMIT, ROLLBACK).</summary>
+    public List<string> LastTags { get; } = new();
+
+    /// <summary>#155: true when a statement of the last query text got the
+    /// tag "*ABORT STATE*": the server ignored it, because an earlier
+    /// statement of the transaction failed.</summary>
+    public bool SawAbortState { get; private set; }
+
+    /// <summary>#155: true once the last Query() wrote its SQL to the
+    /// server. False after a client-side refusal: the server state did not
+    /// change, so the transaction state must not change either.</summary>
+    internal bool LastSent { get; private set; }
     internal const int MaxNotices = 100;
 
     private NpsResult? QueryCore(string sql)
@@ -834,10 +862,15 @@ public sealed class WireProtocol : IDisposable
         q.CopyTo(msg, 5);
         _s.Write(msg);
         _s.Flush();
+        LastSent = true;
 
-        NpsResult? res = null;
+        NpsResult? res = null;      // the result set of the current statement
+        NpsResult? lastSet = null;  // the return value: the last result set
         LastUpdateCount = -1;
         LastNotices.Clear();
+        LastResults.Clear();
+        LastTags.Clear();
+        SawAbortState = false;
         _dbos = null; // descriptor is per-statement
         Stream? unloadFile = null;
         try
@@ -850,6 +883,8 @@ public sealed class WireProtocol : IDisposable
                 {
                     case 'Z': // ReadyForQuery: length (always 0) + empty body
                         ReadN(ReadI32());
+                        // A result set with no 'C' tag still belongs to the caller.
+                        if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
                         // be surfaced as this statement's failure.
@@ -859,13 +894,21 @@ public sealed class WireProtocol : IDisposable
                             _extRefused = null;
                             throw new SmartWireException(why);
                         }
-                        return res;
-                    case 'I': // EmptyQueryResponse: no length field
-                        return res;
+                        return lastSet;
+                    case 'I':
+                        // EmptyQueryResponse. Measured on NPS 7.2 and 11.2
+                        // (#155): 'I' + marker + int32 length 1 + NUL, then
+                        // 'Z'. Read the body and go on to 'Z'. A return here
+                        // left 'Z' in the stream, so every later statement
+                        // read the answer of the statement before it.
+                        ReadN(ReadI32());
+                        break;
                     case 'T': // row descriptor
                     {
                         var body = ReadN(ReadI32());
-                        res = Malformed("'T' row descriptor", () =>
+                        // A 'T' with no 'C' before it: keep the earlier set.
+                        if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
+                        res = lastSet = Malformed("'T' row descriptor", () =>
                         {
                             var p = new Cursor(body);
                             int n = p.I16();
@@ -921,8 +964,16 @@ public sealed class WireProtocol : IDisposable
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
-                        ParseCommandTag(Encoding.UTF8.GetString(ReadN(ReadI32())));
+                    {
+                        // #155: 'C' ends one statement of the query text.
+                        string tag = Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+                        ParseCommandTag(tag);
+                        LastTags.Add(tag);
+                        if (tag == "*ABORT STATE*") SawAbortState = true;
+                        LastResults.Add(new NpsStatementResult(res, LastUpdateCount, tag));
+                        res = null;
                         break;
+                    }
                     case 'E':
                     {
                         // Server error. Drain to ReadyForQuery BEFORE throwing
@@ -990,7 +1041,7 @@ public sealed class WireProtocol : IDisposable
         {
             byte r = ReadByte();
             ReadN(4);
-            if (r == 'I') continue;
+            // Every message here has a length, 'I' too (#155, measured).
             ReadN(ReadI32());
             if (r == 'Z') return;
         }

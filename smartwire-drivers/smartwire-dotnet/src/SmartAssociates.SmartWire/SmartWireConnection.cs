@@ -55,9 +55,20 @@ namespace SmartAssociates.SmartWire;
 /// while (rdr.Read()) Console.WriteLine($"{rdr.GetInt32(0)} {rdr.GetString(1)}");
 /// </code>
 ///
-/// NPS runs each statement in its own implicit transaction on this channel
-/// (auto-commit); BeginTransaction is not supported yet — issue explicit
-/// BEGIN/COMMIT SQL if you need a block.
+/// Transactions (#155): outside a transaction each statement commits on
+/// its own (auto-commit). <see cref="DbConnection.BeginTransaction()"/> opens
+/// a real transaction (BEGIN); Commit and Rollback end it, and the
+/// connection can run any number of transactions, one at a time. Explicit
+/// BEGIN / COMMIT / ROLLBACK SQL works too. NPS sends no transaction status,
+/// so the connection follows the command tags. After a failed statement in a
+/// transaction, every statement except ROLLBACK fails with SQLSTATE 25P02
+/// and is not sent, and a COMMIT (API or SQL) sends ROLLBACK and fails with
+/// SQLSTATE 40000. NPS runs every transaction as SERIALIZABLE.
+///
+/// Notices (#155): the server's NOTICE messages of the last statement (the
+/// EXPLAIN plan, a SHOW answer, GROOM progress) are in <see cref="Notices"/>
+/// and <see cref="SmartWireCommand.Notices"/>, and each statement that has
+/// notices raises <see cref="InfoMessage"/>.
 /// </summary>
 public sealed class SmartWireConnection : DbConnection
 {
@@ -88,7 +99,7 @@ public sealed class SmartWireConnection : DbConnection
     {
         get
         {
-            var r = Wire.Query("SELECT version()")
+            var r = Tracked("SELECT version()", Wire.Query)
                 ?? throw new SmartWireException("version() returned nothing");
             return r.Rows[0][0] ?? "";
         }
@@ -191,6 +202,10 @@ public sealed class SmartWireConnection : DbConnection
     {
         Wire.Dispose();
         _state = ConnectionState.Closed;
+        // The server rolls back an open transaction when the session ends.
+        _apiTx?.Ended("CLOSED");
+        _apiTx = null;
+        _inTx = _txFailed = false;
     }
 
     protected override void Dispose(bool disposing)
@@ -200,6 +215,10 @@ public sealed class SmartWireConnection : DbConnection
     }
 
     protected override DbCommand CreateDbCommand() => new SmartWireCommand(this);
+
+    /// <summary>A command on this connection, typed, so that
+    /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
+    public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
     /// <summary>Parse "Key=Value;Key=Value" into a case-insensitive map.</summary>
     private static Dictionary<string, string> Parse(string cs)
@@ -222,6 +241,210 @@ public sealed class SmartWireConnection : DbConnection
     // ---- not supported in this increment (honest throws) -------------------
     public override void ChangeDatabase(string databaseName)
         => throw new NotSupportedException("netezza: ChangeDatabase not supported — open a new connection");
+
+    // ---- #155: notices --------------------------------------------------------
+
+    private IReadOnlyList<string> _notices = Array.Empty<string>();
+
+    /// <summary>The NOTICE texts of the last statement on this connection
+    /// (at most 100; the oldest are dropped).</summary>
+    public IReadOnlyList<string> Notices => _notices;
+
+    /// <summary>Raised after each statement that got NOTICE messages, also
+    /// when the statement then failed.</summary>
+    public event EventHandler<SmartWireNoticeEventArgs>? InfoMessage;
+
+    // ---- #155: transactions ---------------------------------------------------
+
+    /// <summary>A transaction is open on the server (BEGIN seen, no COMMIT
+    /// or ROLLBACK after it).</summary>
+    private bool _inTx;
+    /// <summary>A statement of the open transaction failed: the server
+    /// ignores every statement until ROLLBACK.</summary>
+    private bool _txFailed;
+    /// <summary>The transaction that BeginTransaction opened, while open.</summary>
+    private SmartWireTransaction? _apiTx;
+
+    /// <summary>True while a transaction is open on this connection.</summary>
+    public bool InTransaction => _inTx;
+
+    internal const string AbortedText =
+        "the transaction is aborted because an earlier statement failed; roll back";
+
+    /// <summary>
+    /// Run one SQL text and follow the transaction state from its command
+    /// tags. Every SQL path of the connection goes through here. NPS sends
+    /// no transaction status in 'Z', and after an error in a transaction it
+    /// answers each later statement with the tag "*ABORT STATE*" and no
+    /// error (and COMMIT with the tag COMMIT, but it rolls back). Without
+    /// this check those statements read as success.
+    /// </summary>
+    internal T Tracked<T>(string sql, Func<string, T> send)
+    {
+        _notices = Array.Empty<string>();
+        if (_txFailed)
+        {
+            string kw = FirstKeyword(sql);
+            if (kw == "COMMIT")
+            {
+                // A COMMIT of a failed transaction rolls back on the server.
+                // Say so: send ROLLBACK and fail, so nothing reads as committed.
+                Tracked("ROLLBACK", Wire.Query);
+                throw new SmartWireException(
+                    "the transaction was rolled back, not committed: a statement in it failed", "40000");
+            }
+            if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
+        }
+        T r;
+        try
+        {
+            r = send(sql);
+        }
+        catch (SmartWireException) when (Wire.LastSent)
+        {
+            PublishNotices();
+            // "BEGIN; bad" ends with the BEGIN applied, and then failed.
+            if (_inTx) _txFailed = true;
+            Track();
+            if (_inTx) _txFailed = true;
+            throw;
+        }
+        PublishNotices();
+        if (Track())
+        {
+            _inTx = true;
+            _txFailed = true;
+            throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
+        }
+        return r;
+    }
+
+    /// <summary>Follow the command tags of the last query text in order;
+    /// true when the server ignored a statement (*ABORT STATE*).</summary>
+    private bool Track()
+    {
+        foreach (var tag in Wire.LastTags)
+        {
+            if (tag == "BEGIN")
+            {
+                // A nested BEGIN only gets a NOTICE: the transaction stays.
+                _inTx = true;
+                _txFailed = false;
+            }
+            else if (tag == "COMMIT" || tag == "ROLLBACK")
+            {
+                if (_inTx) { _apiTx?.Ended(tag); _apiTx = null; }
+                _inTx = false;
+                _txFailed = false;
+            }
+        }
+        return Wire.SawAbortState;
+    }
+
+    private void PublishNotices()
+    {
+        _notices = Wire.LastNotices.ToArray();
+        if (_notices.Count > 0) InfoMessage?.Invoke(this, new SmartWireNoticeEventArgs(_notices));
+    }
+
+    /// <summary>The first keyword after blanks and comments, upper case.</summary>
+    internal static string FirstKeyword(string sql)
+    {
+        int i = 0, n = sql.Length;
+        while (i < n)
+        {
+            if (char.IsWhiteSpace(sql[i])) i++;
+            else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
+            {
+                int e = sql.IndexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+            }
+            else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
+            {
+                int e = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (e < 0) return "";
+                i = e + 2;
+            }
+            else break;
+        }
+        int j = i;
+        while (j < n && char.IsLetter(sql[j])) j++;
+        return sql[i..j].ToUpperInvariant();
+    }
+
+    /// <summary>
+    /// Open a transaction (BEGIN). NPS runs every transaction as
+    /// SERIALIZABLE and has no other level, so every level is accepted and
+    /// the transaction reports Serializable (a stricter level than asked for
+    /// is allowed). Chaos is refused: NPS cannot give it.
+    /// </summary>
     protected override DbTransaction BeginDbTransaction(IsolationLevel il)
-        => throw new NotSupportedException("netezza: transactions are auto-commit on this channel; issue BEGIN/COMMIT SQL explicitly");
+    {
+        if (State != ConnectionState.Open)
+            throw new InvalidOperationException("BeginTransaction: the connection is not open");
+        if (il == IsolationLevel.Chaos)
+            throw new NotSupportedException("netezza: isolation level Chaos is not supported; NPS runs every transaction as Serializable");
+        if (_inTx)
+            throw new InvalidOperationException(
+                "BeginTransaction: a transaction is already in progress on this connection, and NPS has no nested transactions; commit or roll it back first");
+        Tracked("BEGIN", Wire.Query);
+        if (!_inTx)
+            throw new SmartWireException($"BEGIN did not open a transaction (tags: {string.Join(", ", Wire.LastTags)})");
+        return _apiTx = new SmartWireTransaction(this);
+    }
+
+    internal void CommitTransaction()
+    {
+        if (!_inTx)
+            throw new SmartWireException("Commit: no transaction is open on the server; nothing was committed", "40000");
+        if (_txFailed)
+        {
+            Tracked("ROLLBACK", Wire.Query);
+            throw new SmartWireException(
+                "the transaction was rolled back, not committed: a statement in it failed", "40000");
+        }
+        try
+        {
+            Tracked("COMMIT", Wire.Query);
+        }
+        catch (SmartWireException e)
+        {
+            // The outcome is not known: end the transaction, so the next
+            // statement starts clean, and never report a commit.
+            if (_inTx)
+            {
+                try { Tracked("ROLLBACK", Wire.Query); }
+                catch (SmartWireException re)
+                {
+                    string w = $"smartwire: WARNING - ROLLBACK after a failed COMMIT failed: {re.Message}";
+                    Console.Error.WriteLine(w);
+                    SessionSettings.Debug?.Invoke(w);
+                }
+            }
+            throw new SmartWireException("COMMIT failed, the transaction is rolled back: " + e.Message, "40000", e);
+        }
+        if (_inTx)
+            throw new SmartWireException(
+                $"COMMIT did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})", "40000");
+    }
+
+    internal void RollbackTransaction()
+    {
+        if (!_inTx) return;
+        Tracked("ROLLBACK", Wire.Query);
+        if (_inTx)
+            throw new SmartWireException($"ROLLBACK did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})");
+    }
+}
+
+/// <summary>The NOTICE messages of one statement (#155).</summary>
+public sealed class SmartWireNoticeEventArgs : EventArgs
+{
+    internal SmartWireNoticeEventArgs(IReadOnlyList<string> notices) => Notices = notices;
+
+    /// <summary>The NOTICE texts, in server order.</summary>
+    public IReadOnlyList<string> Notices { get; }
+
+    /// <summary>The NOTICE texts joined by new lines.</summary>
+    public string Message => string.Join("\n", Notices);
 }
