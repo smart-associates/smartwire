@@ -31,6 +31,7 @@
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import os as _os
 import ssl as _ssl
@@ -100,11 +101,28 @@ class SmartWireError(Exception):
     """The server's error text (or a clear client-side message), verbatim.
 
     `results` holds the results of the statements that completed before
-    the error, in order (#156: multi-statement SQL, see query_all)."""
+    the error, in order (#156: multi-statement SQL, see query_all).
+    `sqlstate` is set for the driver's transaction errors (#156): "25P02"
+    (the transaction is aborted), "40000" (rolled back, not committed),
+    "25001" (a transaction is already open). Otherwise it is None: the
+    NPS ErrorResponse carries no SQLSTATE."""
 
-    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None):
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None,
+                 sqlstate: Optional[str] = None):
         super().__init__(message)
         self.results: List[Result] = results if results is not None else []
+        self.sqlstate = sqlstate
+
+
+# #156: NPS answers every statement after an error in a transaction with the
+# tag "*ABORT STATE*" and NO error, and answers COMMIT with the tag "COMMIT"
+# while it rolls back. ReadyForQuery has no transaction-status byte. So the
+# driver follows the command tags itself and refuses to let either read as
+# success.
+_ABORT_STATE = "*ABORT STATE*"
+_TX_ABORTED = ("the transaction is aborted because an earlier statement failed; roll back"
+               " (rollback() or ROLLBACK) before the next statement")
+_TX_ROLLED_BACK = "the transaction was rolled back, not committed: a statement in it failed"
 
 
 @dataclass
@@ -265,6 +283,28 @@ class _Dbos:
         return self._varying(rec, p).decode("utf-8", "replace")
 
 
+def _first_keyword(sql: str) -> str:
+    """#156: the first SQL word, upper case, after blanks and comments."""
+    i, n = 0, len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            i = n if e < 0 else e + 1
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0:
+                return ""
+            i = e + 2
+        else:
+            break
+    j = i
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper()
+
+
 def _notice_text(body: bytes) -> str:
     """#156: a NoticeResponse body as text: no NUL, no "NOTICE:" prefix
     (as smartwire-python)."""
@@ -345,6 +385,20 @@ class Connection:
         # #156: the notices of the last query()/query_all() call, at most 100
         # (the oldest dropped), as cursor.notices in smartwire-python.
         self.notices: List[str] = []
+        # #156: transaction state, from the command tags (see _ABORT_STATE).
+        self._in_tx = False
+        self._tx_failed = False
+
+    @property
+    def in_transaction(self) -> bool:
+        """True while a transaction (BEGIN) is open on the server."""
+        return self._in_tx
+
+    @property
+    def transaction_failed(self) -> bool:
+        """True when a statement of the open transaction failed: only
+        ROLLBACK can run until the transaction ends."""
+        return self._tx_failed
 
     # ---- transport (message envelope is BIG-endian) ------------------------
 
@@ -554,9 +608,23 @@ class Connection:
         # can run, and the caller almost always has a bug upstream.
         if not sql or not sql.strip():
             raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
+        if self._tx_failed:
+            # #156: the server would ignore the statement (*ABORT STATE*), and
+            # a COMMIT would roll back. Send nothing that can read as success.
+            kw = _first_keyword(sql)
+            if kw == "COMMIT":
+                await self.query_all("ROLLBACK")
+                raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
+            if kw != "ROLLBACK":
+                raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
         try:
             return await self._query_inner(sql)
         except Exception:
+            # #156: any failure inside a transaction fails the transaction.
+            # The server aborts it on an error; on a client-side failure the
+            # state is unknown, so only ROLLBACK may follow.
+            if self._in_tx:
+                self._tx_failed = True
             if self._ext_load_error is None:
                 raise
             # (#29) The server answers our load ERROR frame with "rolled back"
@@ -577,6 +645,8 @@ class Connection:
         results: List[Result] = []
         res = Result()
         self.notices = []
+        abort_state = False      # #156: the server ignored a statement
+        commit_ignored = False   # #156: COMMIT of an aborted transaction
         self._dbos = None            # descriptor is per-statement
         unload = None
         try:
@@ -600,6 +670,12 @@ class Connection:
                             _add_notices(results[-1].notices, res.notices)
                         else:                      # no statement result at all
                             results.append(res)
+                    if commit_ignored:
+                        raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                                             sqlstate="40000", results=results)
+                    if abort_state:
+                        raise SmartWireError("the server ignored the statement: " + _TX_ABORTED,
+                                             sqlstate="25P02", results=results)
                     return results
                 if ch == "I":
                     # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
@@ -648,6 +724,18 @@ class Connection:
                         res.update_count = int(tag[2])
                     elif len(tag) >= 2 and tag[0] in ("UPDATE", "DELETE"):
                         res.update_count = int(tag[1])
+                    # #156: follow the transaction state. BEGIN WORK, COMMIT
+                    # WORK and ROLLBACK WORK give the plain tags.
+                    head = tag[0].upper() if tag else ""
+                    if res.command_tag == _ABORT_STATE:
+                        abort_state = True
+                        self._in_tx = self._tx_failed = True
+                    elif head == "BEGIN":
+                        self._in_tx, self._tx_failed = True, False
+                    elif head in ("COMMIT", "ROLLBACK"):
+                        if head == "COMMIT" and any("COMMIT ignored" in n for n in res.notices):
+                            commit_ignored = True
+                        self._in_tx = self._tx_failed = False
                     results.append(res)        # #156: this statement is complete
                     res = Result()
                     self._dbos = None
@@ -656,6 +744,8 @@ class Connection:
                     # the connection desyncs one message per statement.
                     emsg = (await self._read_body()).split(b"\0")[0]
                     await self._drain_to_ready()
+                    if self._in_tx:        # #156: NPS aborts the transaction
+                        self._tx_failed = True
                     raise SmartWireError(emsg.decode("utf-8", "replace").strip(), results=results)
                 elif ch == "N":
                     # #156: NoticeResponse. EXPLAIN and SHOW give their answer
@@ -688,6 +778,68 @@ class Connection:
         finally:
             if unload is not None:
                 unload.close()         # never leak the handle on an error path
+
+    # ---- transactions (#156) --------------------------------------------
+    # Without begin() every statement commits on its own (NPS auto-commit).
+    # SQL text BEGIN / COMMIT / ROLLBACK works too: the driver follows the
+    # command tags, so the API and the SQL text share one state.
+
+    async def begin(self) -> None:
+        """Open a transaction. Raises if one is already open."""
+        if self._in_tx:
+            raise SmartWireError("a transaction is already open: commit() or rollback() it first",
+                                 sqlstate="25001")
+        await self.query_all("BEGIN")
+        if not self._in_tx:
+            raise SmartWireError("BEGIN did not open a transaction")
+
+    async def commit(self) -> None:
+        """Commit the open transaction. If a statement in it failed, send
+        ROLLBACK and raise (sqlstate 40000): nothing reads as committed.
+        With no open transaction, do nothing (auto-commit already ran)."""
+        if not self._in_tx:
+            return
+        if self._tx_failed:
+            await self.query_all("ROLLBACK")
+            raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
+        try:
+            await self.query_all("COMMIT")
+        except SmartWireError as e:
+            if e.sqlstate == "40000":
+                raise
+            if self._in_tx and not self._closed:
+                await self.query_all("ROLLBACK")
+            raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
+                                 sqlstate="40000") from e
+        if self._in_tx:
+            raise SmartWireError("COMMIT did not end the transaction", sqlstate="40000")
+
+    async def rollback(self) -> None:
+        """Roll back the open transaction. With none open, do nothing."""
+        if not self._in_tx:
+            return
+        await self.query_all("ROLLBACK")
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        """`async with conn.transaction():` runs the block in a transaction.
+        It commits when the block ends normally, and rolls back when the
+        block raises. A block that swallowed a failed statement does not
+        commit: commit() rolls back and raises (sqlstate 40000)."""
+        await self.begin()
+        try:
+            yield self
+        except asyncio.CancelledError:
+            # A cancel can stop a statement mid-answer, so the stream state
+            # is unknown. Close the connection: the server rolls back.
+            self._closed = True
+            self._w.close()
+            raise
+        except BaseException:
+            if self._in_tx and not self._closed:
+                await self.rollback()   # a failure here raises, chained to the original
+            raise
+        await self.commit()
 
     async def execute(self, sql: str) -> int:
         """DDL/DML helper: the affected-row count (0 when the tag has none)."""
