@@ -153,7 +153,15 @@ final class SmartWire
         int smartwire_transaction_status(const smartwire_conn *c);
         int smartwire_notice_count(const smartwire_conn *c);
         const char *smartwire_notice(const smartwire_conn *c, int i);
+        smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
+                            unsigned int flags, char *errbuf, size_t errlen);
+        const char *smartwire_tls_protocol(const smartwire_conn *c);
+        const char *smartwire_tls_cipher(const smartwire_conn *c);
+        int smartwire_tls_forward_secret(const smartwire_conn *c);
         C;
+
+    /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
+    private const FLAG_REQUIRE_FORWARD_SECRECY = 0x1;
 
     private function __construct($conn) { $this->conn = $conn; }
 
@@ -177,6 +185,16 @@ final class SmartWire
      *        TLS: a cleartext answer to the TLS request fails the connect.
      * @param string|null $sslRootCert PEM file with the appliance certificate
      *        or its issuing CA. Setting it implies 'ca'.
+     * @param bool $requireForwardSecrecy (#134) refuse a TLS session without
+     *        forward secrecy. NPS 7.2 picks TLS 1.2 AES256-SHA256, a static
+     *        RSA key exchange: a recorded session can be decrypted later with
+     *        the server's RSA key. When true, smartwire closes such a session
+     *        before it sends the user name or the password, and connect()
+     *        throws an error that names the protocol and the cipher. It needs
+     *        TLS: on a cleartext session it has no effect, so use it with
+     *        $securityLevel 3 or $sslVerify. When false (default), smartwire
+     *        connects and writes one WARNING per connection to stderr;
+     *        tlsInfo() gives the same fact.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
@@ -184,7 +202,8 @@ final class SmartWire
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
-                                   ?string $sslRootCert = null): self
+                                   ?string $sslRootCert = null,
+                                   bool $requireForwardSecrecy = false): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -192,6 +211,7 @@ final class SmartWire
             'security_level' => $securityLevel, 'kerberos' => 0,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
+            'require_forward_secrecy' => $requireForwardSecrecy,
         ], $libPath, 'connect failed');
     }
 
@@ -236,7 +256,8 @@ final class SmartWire
             $opts->kerberos = $o['kerberos'];
             // errbuf is written by smartwire on failure — 512 bytes matches its cap.
             $errbuf = $ffi->new('char[512]');
-            $conn = $ffi->smartwire_connect_opts(\FFI::addr($opts), $errbuf, 512);
+            $flags = empty($o['require_forward_secrecy']) ? 0 : self::FLAG_REQUIRE_FORWARD_SECRECY;
+            $conn = $ffi->smartwire_connect_opts_flags(\FFI::addr($opts), $flags, $errbuf, 512);
             if ($conn === null || \FFI::isNull($conn)) {
                 // Surface smartwire's own message verbatim — never swallow it or
                 // substitute a generic message, since the specific reason
@@ -280,6 +301,8 @@ final class SmartWire
      * @param string|null $localDataDir external-table containment; see connect().
      * @param string|null $sslVerify see connect().
      * @param string|null $sslRootCert see connect().
+     * @param bool $requireForwardSecrecy see connect(). With it, no Kerberos
+     *        token leaves the client on a non-forward-secret session.
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -287,7 +310,8 @@ final class SmartWire
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
-                                   ?string $sslRootCert = null): self
+                                   ?string $sslRootCert = null,
+                                   bool $requireForwardSecrecy = false): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -298,6 +322,7 @@ final class SmartWire
             'security_level' => $securityLevel, 'kerberos' => 1,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
+            'require_forward_secrecy' => $requireForwardSecrecy,
         ], $libPath, 'kerberos connect failed');
     }
 
@@ -490,6 +515,31 @@ final class SmartWire
     {
         $this->query($sql);
         return max(0, $this->updateCount());
+    }
+
+    /**
+     * (#134) The TLS session of this connection, or null when it is not TLS
+     * (or the connection is closed):
+     * ['protocol' => 'TLSv1.2', 'cipher' => 'AES256-SHA256',
+     *  'forward_secret' => false]. forward_secret is true for TLS 1.3 and
+     * TLS 1.2 ECDHE/DHE, false for a static RSA key exchange.
+     * @return array{protocol: string, cipher: string, forward_secret: bool}|null
+     */
+    public function tlsInfo(): ?array
+    {
+        if ($this->conn === null) {
+            return null;
+        }
+        $ffi = self::$ffi;
+        $fs = (int) $ffi->smartwire_tls_forward_secret($this->conn);
+        if ($fs < 0) {
+            return null;
+        }
+        return [
+            'protocol' => (string) self::cstr($ffi->smartwire_tls_protocol($this->conn)),
+            'cipher' => (string) self::cstr($ffi->smartwire_tls_cipher($this->conn)),
+            'forward_secret' => $fs === 1,
+        ];
     }
 
     /** Affected-row count from the last statement's command tag (-1 if none). */

@@ -328,6 +328,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
+      # (#134, #179) forward-secrecy warning and refusal, TLS 1.2 floor
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites
