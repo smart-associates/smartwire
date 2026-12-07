@@ -1229,6 +1229,17 @@ def _add_notice(cursor, notice):
         del notices[:len(notices) - MAX_NOTICES]
 
 
+class _DiscardFile(object):
+    """#195: the sink of an unload whose file could not be opened. It reads
+    nothing back and keeps no byte; the statement fails after 'Z'."""
+
+    def write(self, data):
+        return len(data)
+
+    def close(self):
+        pass
+
+
 def _is_tls_socket(sock):
     import ssl
     return isinstance(sock, ssl.SSLSocket)
@@ -2571,11 +2582,31 @@ class Connection():
                     buf = bytearray(i_pack(0))
                     self._write(buf)
                     self._flush()
-                except Exception:
-                    self.log.warning("Error while opening file")
+                except Exception as exc:
+                    # #195: the server waits for this status before it
+                    # sends the data. Before, a failed open sent nothing (a
+                    # hang) and a later 'U' used an unset file handle. Every
+                    # reference port (Go, JDBC, C, .NET) knows only status
+                    # 0, so do as for a refused path (#37): ack 0, send the
+                    # data to nowhere, and raise after 'Z' with the file
+                    # name and the OS error.
+                    self.log.warning("unload: cannot open the file %r: %s",
+                                     fname, exc)
+                    self._ext_refuse("unload: cannot open the file %r: %s"
+                                     % (fname, exc))
+                    fh = _DiscardFile()
+                    self._write(bytearray(i_pack(0)))
+                    self._flush()
 
             if response == b"U":  # handle unload data
+                if fh is None:
+                    # 'U' without an open from 'u': read the data to keep
+                    # the stream in step, keep nothing, and fail at 'Z'.
+                    self._ext_refuse("unload: the server sent data without "
+                                     "naming a file first")
+                    fh = _DiscardFile()
                 self.receiveAndWriteDatatoExternal(fname, fh)
+                fh = None
 
             if response == b"l":
                 self.xferTable()
