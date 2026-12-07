@@ -39,6 +39,8 @@ class SmartWireStatement implements Statement {
 
     /** Tests: runs at the start of a timer task, before the run-id check. */
     static volatile Runnable timerHookForTests;
+    /** Tests (review L8): runs after the query of a run, before the run reads its results. */
+    static volatile Runnable afterQueryForTests;
 
     /** One daemon timer for all statements. It never blocks: when a timer
      *  fires, it hands the cancel to CANCELLER. A cancel can block in its
@@ -115,6 +117,8 @@ class SmartWireStatement implements Statement {
             WireConnection.Result r;
             try {
                 r = connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
+                Runnable hook = afterQueryForTests;
+                if (hook != null) hook.run();
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }

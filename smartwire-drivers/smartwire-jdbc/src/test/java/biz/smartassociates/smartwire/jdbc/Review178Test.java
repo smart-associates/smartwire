@@ -17,6 +17,7 @@ public class Review178Test {
         sspiUser();
         callableBatch();
         updateAndQueryStates();
+        runLock();
         System.out.println("Review178Test: " + checks + " checks passed");
     }
 
@@ -155,6 +156,35 @@ public class Review178Test {
             cs.registerOutParameter(1, Types.INTEGER);
             expect("L7 CallableStatement.executeUpdate of a call is allowed", cs.executeUpdate() >= 0 && cs.getInt(1) == 7, "");
         }
+    }
+
+    /** L8: a metadata query from another thread waits until a Statement run has read its own results. */
+    static void runLock() throws Exception {
+        FakeWire f = new FakeWire();
+        f.N("statement notice").select("A", "1").Z()   // the statement
+         .select("B", "2").Z();                        // the metadata query of thread 2
+        SmartWireConnection c = f.connection();
+        final String[] meta = new String[1];
+        Thread[] t2 = new Thread[1];
+        SmartWireStatement.afterQueryForTests = () -> {
+            SmartWireStatement.afterQueryForTests = null;
+            t2[0] = new Thread(() -> {
+                try { meta[0] = c.metaQuery("SELECT 2").rows.get(0)[0]; } catch (Exception e) { meta[0] = e.toString(); }
+            });
+            t2[0].start();
+            try { t2[0].join(500); } catch (InterruptedException e) { throw new RuntimeException(e); }
+        };
+        try (Statement st = c.createStatement()) {
+            boolean rows = st.execute("SELECT 1");
+            ResultSet r = st.getResultSet();
+            expect("L8 the run reads its own row set while another thread waits", rows && r != null && r.next() && r.getInt(1) == 1, String.valueOf(rows));
+            SQLWarning w = st.getWarnings();
+            expect("L8 the run keeps its own notice", w != null && "statement notice".equals(w.getMessage()), w == null ? "null" : w.getMessage());
+        } finally {
+            SmartWireStatement.afterQueryForTests = null;
+        }
+        t2[0].join(10000);
+        expect("L8 the other thread then reads its own answer", "2".equals(meta[0]), String.valueOf(meta[0]));
     }
 
     static void expect(String what, boolean ok, String detail) {
