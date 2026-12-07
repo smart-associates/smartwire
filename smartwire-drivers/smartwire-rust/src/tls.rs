@@ -53,6 +53,7 @@ extern "C" {
     fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
     // --- (#179) the reason of a failed handshake ---------------------------
     fn ERR_get_error() -> c_ulong;
+    fn ERR_clear_error();
     fn ERR_error_string_n(e: c_ulong, buf: *mut i8, len: usize);
     fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
@@ -293,6 +294,8 @@ impl SslStream {
                 SSL_free(ssl); SSL_CTX_free(ctx);
                 return Err(Error("SSL_set_fd failed".into()));
             }
+            // (#179) The error queue must hold only this handshake's reasons.
+            ERR_clear_error();
             let rc = SSL_connect(ssl);
             if rc != 1 {
                 let code = SSL_get_error(ssl, rc);
@@ -301,6 +304,8 @@ impl SslStream {
                 // server offers only TLS 1.0 or 1.1, below the driver's floor.
                 let detail = if is_protocol_version_failure(&reasons) {
                     format!("{TLS_VERSION_FIX} (OpenSSL: {})", reasons.join("; "))
+                } else if is_non_tls_reply(&reasons) {
+                    format!("{NON_TLS_REPLY} (OpenSSL: {})", reasons.join("; "))
                 // Report the VERIFICATION reason when we asked to verify: the bare
                 // SSL_get_error code sends people hunting the wrong thing.
                 } else if effective != SslVerify::None {
@@ -369,6 +374,11 @@ pub(crate) const TLS_VERSION_FIX: &str = "TLS handshake failed: the server offer
     and the driver requires TLS 1.2 or higher. Fix: set enable_tls_v12 = true in postgresql.conf \
     (NPS 7.x) and restart";
 
+/// (#214 review) The server answered the ClientHello with bytes that are
+/// not TLS: no protocol-version advice applies.
+pub(crate) const NON_TLS_REPLY: &str = "TLS handshake failed: the server answered with non-TLS bytes \
+    (for example a plaintext error frame, a proxy or a wrong port), not with a TLS record";
+
 /// Take the OpenSSL error queue as text, oldest first (it also clears it).
 unsafe fn take_err_reasons() -> Vec<String> {
     let mut out = Vec::new();
@@ -382,14 +392,23 @@ unsafe fn take_err_reasons() -> Vec<String> {
     out
 }
 
-/// (#179) The OpenSSL reasons of a protocol-version failure: the client
-/// floor ("unsupported protocol", "no protocols available") or the server
-/// alert ("tlsv1 alert protocol version", "wrong version number").
+/// (#179) The OpenSSL reasons of a real protocol-version refusal: the
+/// client floor ("unsupported protocol", "no protocols available") or the
+/// server alert ("tlsv1 alert protocol version"). "wrong version number"
+/// is NOT one: OpenSSL gives it for any non-TLS reply.
 fn is_protocol_version_failure(reasons: &[String]) -> bool {
     reasons.iter().any(|r| {
         let r = r.to_ascii_lowercase();
-        ["unsupported protocol", "protocol version", "no protocols available",
-         "wrong version number", "version too low"].iter().any(|k| r.contains(k))
+        ["unsupported protocol", "alert protocol version", "no protocols available"]
+            .iter().any(|k| r.contains(k))
+    })
+}
+
+/// (#214 review) The OpenSSL reasons of a reply that is not TLS.
+fn is_non_tls_reply(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        ["wrong version number", "packet length too long", "http request"].iter().any(|k| r.contains(k))
     })
 }
 
@@ -572,7 +591,47 @@ pub(crate) mod tests {
         assert!(is_protocol_version_failure(&r("error:0A000102:SSL routines::unsupported protocol")));
         assert!(is_protocol_version_failure(&r("error:0A00042E:SSL routines::tlsv1 alert protocol version")));
         assert!(!is_protocol_version_failure(&r("error:0A000086:SSL routines::certificate verify failed")));
+        assert!(!is_protocol_version_failure(&r("error:0A00010B:SSL routines::wrong version number")));
+        assert!(is_non_tls_reply(&r("error:0A00010B:SSL routines::wrong version number")));
         assert!(!is_protocol_version_failure(&[]));
+    }
+
+    /// (#214 review) A non-TLS reply (a plaintext 'E' frame, a proxy, a
+    /// wrong port) is not a protocol-version refusal: no enable_tls_v12
+    /// advice, and the error says the server answered with non-TLS bytes.
+    #[test]
+    fn non_tls_reply_gets_no_enable_tls_v12_advice() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 512];
+            let _ = s.read(&mut b);                      // the ClientHello
+            let _ = s.write_all(b"EFATAL:  no pg_hba.conf entry for host\0");
+        });
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        let fd = tcp.as_raw_fd();
+        let e = SslStream::connect_verified(fd, "localhost", Box::new(tcp), &SslVerify::None, None, false)
+            .err().expect("a non-TLS reply must fail the handshake");
+        h.join().unwrap();
+        assert!(!e.0.contains("enable_tls_v12"), "{}", e.0);
+        assert!(e.0.contains("non-TLS"), "{}", e.0);
+    }
+
+    /// (#214 review) The context itself carries the TLS 1.2 minimum. (On
+    /// OpenSSL 3 security level 1 alone refuses TLS 1.0 and 1.1, so a
+    /// handshake test cannot show that the minimum-version call works.)
+    #[test]
+    fn context_minimum_protocol_is_tls_1_2() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("min", 2048, "sha256");
+        let s = tls_to(&["-key", &key, "-cert", &cert, "-tls1_2"], &SslVerify::None, None).expect("TLS 1.2 connects");
+        const SSL_CTRL_GET_MIN_PROTO_VERSION: c_int = 130;
+        let v = unsafe { SSL_CTX_ctrl(s.ctx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, std::ptr::null_mut()) };
+        assert_eq!(v, 0x0303, "the minimum protocol version of the context must be TLS 1.2");
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The cipher lists use security level 1, never 0.
