@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>   /* strncasecmp */
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -121,7 +122,33 @@ struct smartwire_conn {
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
     int closed;
+
+    /* (#153) Transaction state, kept from the command tags. NPS sends
+     * ReadyForQuery with an EMPTY body (no transaction-status byte), and after
+     * an error inside a transaction it answers every later statement with the
+     * tag "*ABORT STATE*" and no error, and COMMIT with the tag "COMMIT" while
+     * it rolls back. Only the client can know that the transaction failed. */
+    int in_tx;
+    int tx_failed;
+
+    /* (#153) One result per statement of the last call, in order. A multi-
+     * statement string gives several; smartwire_next_result() hands them out. */
+    smartwire_result **results;
+    int nresults, result_pos;
+    /* (#153) The error of statement k in a multi-statement string, held back
+     * by smartwire_query_multi() until the caller has read results 1..k-1. */
+    char deferred_err[512];
+    int has_deferred_err;
+
+    /* (#153) NoticeResponse texts of the last call (EXPLAIN plans, SHOW
+     * answers, "already a transaction in progress", ...): a ring of the
+     * newest SW_MAX_NOTICES, plus an optional callback for every notice. */
+    char *notices[100];
+    int notice_start, nnotices;
+    smartwire_notice_fn notice_fn;
+    void *notice_arg;
 };
+#define SW_MAX_NOTICES 100
 
 /* Record an external-table containment refusal without disturbing the wire. */
 static void ext_refuse(smartwire_conn *c)
@@ -137,6 +164,8 @@ struct smartwire_result {
     char **names;
     int32_t *oids;
     char ***rows;  /* rows[r][c] — malloc'd UTF-8, NULL = SQL NULL */
+    char *tag;     /* (#153) command tag of this statement, NULL if none */
+    long long update_count;   /* (#153) from the tag; -1 when it has none */
 };
 
 /* ---- small helpers ------------------------------------------------------- */
@@ -748,7 +777,9 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
 
 static smartwire_result *result_new(void)
 {
-    return calloc(1, sizeof(smartwire_result));
+    smartwire_result *r = calloc(1, sizeof(smartwire_result));
+    if (r) r->update_count = -1;
+    return r;
 }
 
 static int result_add_row(smartwire_result *r, char **row)
@@ -774,6 +805,7 @@ void smartwire_result_free(smartwire_result *r)
     for (int c = 0; c < r->ncols; c++) free(r->names[c]);
     free(r->names);
     free(r->oids);
+    free(r->tag);
     free(r);
 }
 
@@ -784,6 +816,55 @@ int smartwire_col_oid(const smartwire_result *r, int col) { return (int)r->oids[
 const char *smartwire_value(const smartwire_result *r, int row, int col) { return r->rows[row][col]; }
 long long smartwire_update_count(const smartwire_conn *c) { return c->update_count; }
 const char *smartwire_error(const smartwire_conn *c) { return c->err; }
+const char *smartwire_result_tag(const smartwire_result *r) { return r ? r->tag : NULL; }
+long long smartwire_result_update_count(const smartwire_result *r) { return r ? r->update_count : -1; }
+
+int smartwire_transaction_status(const smartwire_conn *c)
+{
+    if (!c) return SMARTWIRE_TX_IDLE;
+    return c->tx_failed ? SMARTWIRE_TX_FAILED
+         : c->in_tx     ? SMARTWIRE_TX_ACTIVE : SMARTWIRE_TX_IDLE;
+}
+
+/* ---- notices (#153) ---------------------------------------------------------- */
+
+static void notices_clear(smartwire_conn *c)
+{
+    for (int i = 0; i < c->nnotices; i++)
+        free(c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
+    c->notice_start = c->nnotices = 0;
+}
+
+/* Keep the newest SW_MAX_NOTICES: GROOM and long scripts can send thousands,
+ * and the caller wants the end of the stream (the plan, the summary). */
+static void notice_add(smartwire_conn *c, const char *text)
+{
+    if (c->notice_fn) c->notice_fn(c->notice_arg, text);
+    char *copy = strdup(text);
+    if (!copy) return;                     /* out of memory: the callback saw it */
+    if (c->nnotices == SW_MAX_NOTICES) {
+        free(c->notices[c->notice_start]);
+        c->notices[c->notice_start] = copy;
+        c->notice_start = (c->notice_start + 1) % SW_MAX_NOTICES;
+    } else {
+        c->notices[(c->notice_start + c->nnotices++) % SW_MAX_NOTICES] = copy;
+    }
+}
+
+int smartwire_notice_count(const smartwire_conn *c) { return c ? c->nnotices : 0; }
+
+const char *smartwire_notice(const smartwire_conn *c, int i)
+{
+    if (!c || i < 0 || i >= c->nnotices) return NULL;
+    return c->notices[(c->notice_start + i) % SW_MAX_NOTICES];
+}
+
+void smartwire_set_notice_callback(smartwire_conn *c, smartwire_notice_fn fn, void *arg)
+{
+    if (!c) return;
+    c->notice_fn = fn;
+    c->notice_arg = arg;
+}
 
 /* ---- external tables ---------------------------------------------------------
  * The appliance streams table data over THIS socket; the client reads/writes
@@ -1318,45 +1399,135 @@ static int ext_receive_log(smartwire_conn *c)
 
 /* ---- query channel ------------------------------------------------------------ */
 
-/* After a server error: consume the stream up to ReadyForQuery so the
- * connection stays usable for the next statement. */
-static int drain_to_ready(smartwire_conn *c)
+/* (#153) Free the results of the previous call that the caller did not take. */
+static void results_clear(smartwire_conn *c)
 {
-    for (;;) {
-        int r = read_byte(c);
-        if (r < 0) return -1;
-        unsigned char marker[4];
-        if (read_n(c, marker, 4)) return -1;
-        if (r == 'I') continue;
-        int32_t len;
-        unsigned char *body = read_body(c, &len);
-        if (!body) return -1;
-        free(body);
-        if (r == 'Z') return 0;
-    }
+    for (int i = c->result_pos; i < c->nresults; i++) smartwire_result_free(c->results[i]);
+    free(c->results);
+    c->results = NULL;
+    c->nresults = c->result_pos = 0;
+    c->has_deferred_err = 0;
+    c->deferred_err[0] = 0;
 }
 
-smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
+static int results_push(smartwire_conn *c, smartwire_result *r)
+{
+    smartwire_result **nr = realloc(c->results, sizeof *nr * (size_t)(c->nresults + 1));
+    if (!nr) return -1;
+    c->results = nr;
+    c->results[c->nresults++] = r;
+    return 0;
+}
+
+/* (#153) The first keyword of the SQL text, after blanks, -- comments and
+ * slash-star comments, matched without regard to case. Used only to let
+ * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+ * transaction: the server decides everything else. */
+static int sw_first_keyword_is(const char *s, const char *kw)
+{
+    for (;;) {
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
+        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
+        if (s[0] == '/' && s[1] == '*') {
+            const char *e = strstr(s + 2, "*/");
+            if (!e) return 0;
+            s = e + 2;
+            continue;
+        }
+        break;
+    }
+    size_t n = strlen(kw);
+    if (strncasecmp(s, kw, n) != 0) return 0;
+    char nx = s[n];
+    return !(nx == '_' || (nx >= '0' && nx <= '9') ||
+             (nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z'));
+}
+
+static int sw_blank(const char *s)
+{
+    for (; *s; s++)
+        if (!(*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v'))
+            return 0;
+    return 1;
+}
+
+#define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
+                       "failed; roll back (SQLSTATE 25P02)"
+
+/* Record the FIRST statement error of a call; later ones are consequences. */
+static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, const char *arg)
+{
+    if (*have_err) return;
+    *have_err = 1;
+    nz_set_err(c, fmt, arg);
+}
+
+/*
+ * (#153) Run one SQL string and collect one result per statement into
+ * c->results, in order. Returns 0, or -1 with c->err set. On a server error in
+ * statement k the results of statements 1..k-1 stay in c->results, and the
+ * stream is read to ReadyForQuery, so the connection stays in step.
+ */
+static int sw_run(smartwire_conn *c, const char *sql)
 {
     c->err[0] = 0;
     c->update_count = -1;
-    if (c->closed) { nz_set_err(c, "connection closed"); return NULL; }   /* (#29) */
+    results_clear(c);
+    notices_clear(c);
+    if (c->closed) { nz_set_err(c, "connection closed"); return -1; }   /* (#29) */
+
+    /* (#153) NPS answers an empty or blank string with EmptyQueryResponse.
+     * That is never what the caller meant (an empty variable, a bad split),
+     * so refuse it here and send nothing. */
+    if (sw_blank(sql)) {
+        nz_set_err(c, "empty SQL statement: nothing was sent to the server");
+        return -1;
+    }
+
+    /* (#153) In a failed transaction the server ignores every statement and
+     * still answers with a tag, and it answers COMMIT with "COMMIT" while it
+     * rolls back. So refuse the statement here, and make COMMIT a ROLLBACK
+     * that reports a failure: nothing may read as committed. */
+    if (c->tx_failed && !sw_first_keyword_is(sql, "ROLLBACK")) {
+        if (sw_first_keyword_is(sql, "COMMIT")) {
+            int rc = sw_run(c, "ROLLBACK");
+            results_clear(c);
+            if (rc) {
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                nz_set_err(c, "COMMIT refused: the transaction failed, and the "
+                              "ROLLBACK sent in its place failed too: %s", why);
+            } else {
+                nz_set_err(c, "the transaction was rolled back, not committed: "
+                              "a statement in it failed (SQLSTATE 40000)");
+            }
+            return -1;
+        }
+        nz_set_err(c, "%s", SW_ABORTED_MSG);
+        return -1;
+    }
     dbos_free(&c->dbos);                                /* per-statement */
 
     /* ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message */
     size_t slen = strlen(sql);
     unsigned char *msg = malloc(slen + 6);
-    if (!msg) { nz_set_err(c, "out of memory"); return NULL; }
+    if (!msg) { nz_set_err(c, "out of memory"); return -1; }
     msg[0] = 'P'; memset(msg + 1, 0xFF, 4);
     memcpy(msg + 5, sql, slen);
     msg[slen + 5] = 0;
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
-    if (werr) return NULL;
+    if (werr) return -1;
 
-    smartwire_result *res = result_new();
+    /* res = the result of the statement being read; NULL between statements.
+     * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
+     * "SELECT 1; SELECT 2" gives P T D C P T D C Z). */
+    smartwire_result *res = NULL;
     FILE *unload = NULL;
-    if (!res) { nz_set_err(c, "out of memory"); return NULL; }
+    int have_err = 0;          /* a statement error is recorded in c->err */
+
+#define SW_CUR() do { if (!res && !(res = result_new())) { \
+        nz_set_err(c, "out of memory"); goto fail; } } while (0)
 
     for (;;) {
         int r = read_byte(c);
@@ -1369,21 +1540,42 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             free(body);
+            if (unload) { fclose(unload); unload = NULL; }
+            /* A statement with rows but no tag still counts (not seen live). */
+            if (res) {
+                if (have_err) smartwire_result_free(res);
+                else if (results_push(c, res)) {
+                    smartwire_result_free(res); res = NULL;
+                    nz_set_err(c, "out of memory"); return -1;
+                }
+                res = NULL;
+            }
             /* GH #5: the server is ready again, so the connection is back in
              * sync and a recorded containment refusal can now be surfaced as
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
                 nz_set_err(c, "%s", c->ext_refused_err);
-                goto fail;
+                return -1;
             }
-            return res;
-        } else if (r == 'I') {                          /* EmptyQuery: no length */
-            return res;
+            return have_err ? -1 : 0;
+        } else if (r == 'I') {
+            /* (#153) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
+             * every other message: marker, int32 length 1, one NUL byte, and
+             * then 'Z' follows. The old code returned here and left the body
+             * and the 'Z' in the stream, so every later call read the answer
+             * of the call before it. It gives no result. */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
         } else if (r == 'T') {                          /* row descriptor */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
+            if (!res && !(res = result_new())) {
+                free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             /* (#36) Every count, name and fixed field comes from the wire and
              * is checked against the body length before it is read. Rows that
              * already exist were allocated for the current ncols, and
@@ -1431,6 +1623,7 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             }
             free(body);
         } else if (r == 'D') {                          /* PG-style row */
+            SW_CUR();
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1485,6 +1678,7 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
         } else if (r == 'Y') {                          /* dbos data tuple */
+            SW_CUR();
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1548,29 +1742,65 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
+            const char *tag = (const char *)body;
+            /* (#153) Transaction state follows the tags, in stream order, so
+             * "BEGIN; SELECT 1/0" ends with an open, failed transaction.
+             * BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags. */
+            if (strcmp(tag, "BEGIN") == 0) { c->in_tx = 1; c->tx_failed = 0; }
+            else if (strcmp(tag, "COMMIT") == 0 || strcmp(tag, "ROLLBACK") == 0) {
+                c->in_tx = 0; c->tx_failed = 0;
+            }
+            if (strcmp(tag, "*ABORT STATE*") == 0) {
+                /* The server ignored this statement: it must never read as
+                 * success. Normally refused before the send (tx_failed); this
+                 * catches a failed transaction the client did not see. */
+                c->in_tx = 1; c->tx_failed = 1;
+                sw_stmt_error(c, &have_err, "the server ignored the statement: %s",
+                              SW_ABORTED_MSG);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                continue;
+            }
+            if (!res && !(res = result_new())) {
+                free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             long long v;
-            if (sscanf((const char *)body, "INSERT %*d %lld", &v) == 1)
-                c->update_count = v;
-            else if (sscanf((const char *)body, "UPDATE %lld", &v) == 1 ||
-                     sscanf((const char *)body, "DELETE %lld", &v) == 1)
-                c->update_count = v;
-            free(body);
+            if (sscanf(tag, "INSERT %*d %lld", &v) == 1)
+                res->update_count = v;
+            else if (sscanf(tag, "UPDATE %lld", &v) == 1 ||
+                     sscanf(tag, "DELETE %lld", &v) == 1)
+                res->update_count = v;
+            res->tag = (char *)body;                    /* the result owns it */
+            /* After a statement error the server runs nothing more (live: "SELECT
+             * 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a
+             * later result pass as part of a failed call. */
+            if (have_err) smartwire_result_free(res);
+            else if (results_push(c, res)) {
+                smartwire_result_free(res); res = NULL;
+                nz_set_err(c, "out of memory"); goto fail;
+            }
+            res = NULL;
         } else if (r == 'E') {
-            /* Server error. Drain to ReadyForQuery BEFORE returning, or the
-             * connection desyncs one message per statement (found live). */
+            /* Server error. Keep reading to ReadyForQuery BEFORE returning, or
+             * the connection desyncs one message per statement (found live).
+             * The loop does that, and it keeps the notices on the way. */
             int32_t len;
             unsigned char *body = read_body(c, &len);
-            if (body) {
-                char *nl = (char *)body;
-                nl[strcspn(nl, "\r\n")] = 0;
-                nz_set_err(c, "%s", nl);
-                free(body);
-            }
-            drain_to_ready(c);
-            smartwire_result_free(res);
-            if (unload) fclose(unload);
-            return NULL;
-        } else if (r == 'N' || r == 'P' || r == 'L') {  /* notice/portal/log */
+            if (!body) goto fail;
+            char *nl = (char *)body;
+            nl[strcspn(nl, "\r\n")] = 0;
+            sw_stmt_error(c, &have_err, "%s", nl);
+            free(body);
+            if (c->in_tx) c->tx_failed = 1;             /* (#153) */
+            /* The failed statement's partial rows are not a result. */
+            smartwire_result_free(res); res = NULL;
+        } else if (r == 'N') {                          /* (#153) NoticeResponse */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            notice_add(c, (const char *)body);          /* text up to its NUL */
+            free(body);
+        } else if (r == 'P' || r == 'L') {              /* portal/log */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1600,8 +1830,79 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
     }
 
 fail:
+    /* An I/O or protocol failure: the stream position is unknown, so no
+     * result of this call is trustworthy. */
     if (unload) fclose(unload);
     smartwire_result_free(res);
+    results_clear(c);
+    return -1;
+#undef SW_CUR
+}
+
+/* The result a caller gets when the SQL ran but produced no statement result
+ * (comment-only SQL): an empty result, as before #153. */
+static smartwire_result *sw_take(smartwire_conn *c, int i)
+{
+    smartwire_result *r = c->results[i];
+    c->results[i] = NULL;
+    c->update_count = r->update_count;
+    return r;
+}
+
+smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
+{
+    if (sw_run(c, sql)) {
+        results_clear(c);
+        c->update_count = -1;
+        return NULL;
+    }
+    /* (#153) A multi-statement string: return the LAST statement's result,
+     * like libpq's PQexec. Before #153 "CREATE ...; SELECT ..." returned the
+     * SELECT rows, so this keeps those callers working. The earlier results
+     * are freed here; smartwire_query_multi() returns every one. */
+    if (c->nresults == 0) {
+        smartwire_result *r = result_new();
+        if (!r) nz_set_err(c, "out of memory");
+        return r;
+    }
+    smartwire_result *r = sw_take(c, c->nresults - 1);
+    results_clear(c);
+    return r;
+}
+
+smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
+{
+    int rc = sw_run(c, sql);
+    if (rc && c->nresults == 0) { c->update_count = -1; return NULL; }
+    if (rc) {
+        /* Statement k failed: hand out 1..k-1 first, then the error. */
+        snprintf(c->deferred_err, sizeof c->deferred_err, "%s", c->err);
+        c->has_deferred_err = 1;
+        c->err[0] = 0;
+    }
+    if (c->nresults == 0) {
+        smartwire_result *r = result_new();
+        if (!r) nz_set_err(c, "out of memory");
+        return r;
+    }
+    c->result_pos = 1;
+    return sw_take(c, 0);
+}
+
+smartwire_result *smartwire_next_result(smartwire_conn *c)
+{
+    if (!c) return NULL;
+    if (c->result_pos < c->nresults) {
+        smartwire_result *r = sw_take(c, c->result_pos);
+        c->result_pos++;
+        return r;
+    }
+    c->update_count = -1;
+    if (c->has_deferred_err) {
+        nz_set_err(c, "%s", c->deferred_err);
+        c->has_deferred_err = 0;
+        c->deferred_err[0] = 0;
+    }
     return NULL;
 }
 
@@ -2731,6 +3032,8 @@ void smartwire_close(smartwire_conn *c)
 #endif
     if (c->fd >= 0) close(c->fd);
     dbos_free(&c->dbos);
+    results_clear(c);                                   /* (#153) */
+    notices_clear(c);
     free(c->local_data_dir);
     free(c);
 }
