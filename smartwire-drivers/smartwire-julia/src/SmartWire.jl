@@ -644,89 +644,99 @@ function upgrade_tls!(c::Connection, ssl_verify::String="none",
     method = @ccall "libssl".TLS_client_method()::Ptr{Cvoid}
     ctx = @ccall "libssl".SSL_CTX_new(method::Ptr{Cvoid})::Ptr{Cvoid}
     ctx != C_NULL || throw(SmartWireError("SSL_CTX_new failed"))
-    # security level 0 accepts the weak parameters old NPS 7 racks present.
-    # This governs PARAMETER STRENGTH, not whether the certificate is checked —
-    # ssl_verify decides that (GH #3).
-    @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, 0::Cint)::Cvoid
+    # #196: every error after SSL_CTX_new frees what this call created and
+    # gives the socket back its non-blocking mode, then rethrows.
+    ssl = C_NULL
+    try
+        # security level 0 accepts the weak parameters old NPS 7 racks present.
+        # This governs PARAMETER STRENGTH, not whether the certificate is checked —
+        # ssl_verify decides that (GH #3).
+        @ccall "libssl".SSL_CTX_set_security_level(ctx::Ptr{Cvoid}, 0::Cint)::Cvoid
 
-    mode = lowercase(strip(ssl_verify))
-    # Naming a certificate to trust and then not verifying against it is never
-    # what anyone means, so a root cert on its own implies "ca".
-    if mode == "none" && ssl_root_cert !== nothing
-        mode = "ca"
-    end
-    mode in ("none", "ca", "full") || throw(SmartWireError(
-        "ssl_verify must be none, ca or full (got \"$ssl_verify\"). Use \"ca\" with " *
-        "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " *
-        "the hostname and cannot pass against a stock appliance certificate."))
-
-    if mode == "none"
-        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 0::Cint, C_NULL::Ptr{Cvoid})::Cvoid
-        warn_unverified_tls_once()
-    else
-        @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 1::Cint, C_NULL::Ptr{Cvoid})::Cvoid
-        if ssl_root_cert !== nothing
-            ok = @ccall "libssl".SSL_CTX_load_verify_locations(
-                ctx::Ptr{Cvoid}, ssl_root_cert::Cstring, C_NULL::Ptr{Cvoid})::Cint
-            ok == 1 || throw(SmartWireError(
-                "ssl_root_cert=\"$ssl_root_cert\" could not be loaded as a PEM " *
-                "certificate (check the path is readable and holds a PEM-encoded " *
-                "X.509 certificate)"))
-            # Treat the pinned certificate as a trust ANCHOR in its own right.
-            # Appliance certificates are not necessarily self-signed (one measured
-            # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
-            # without this the chain cannot be built to anything trusted.
-            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-            if param != C_NULL
-                @ccall "libssl".X509_VERIFY_PARAM_set_flags(
-                    param::Ptr{Cvoid}, X509_V_FLAG_PARTIAL_CHAIN::Culong)::Cint
-            end
-        else
-            @ccall "libssl".SSL_CTX_set_default_verify_paths(ctx::Ptr{Cvoid})::Cint
+        mode = lowercase(strip(ssl_verify))
+        # Naming a certificate to trust and then not verifying against it is never
+        # what anyone means, so a root cert on its own implies "ca".
+        if mode == "none" && ssl_root_cert !== nothing
+            mode = "ca"
         end
-        if mode == "full"
-            param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-            if param != C_NULL
-                # An IP must be matched against the iPAddress SAN, a DIFFERENT
-                # call: set1_host only ever compares DNS names.
-                ipok = @ccall "libssl".X509_VERIFY_PARAM_set1_ip_asc(
-                    param::Ptr{Cvoid}, c.host::Cstring)::Cint
-                if ipok != 1
-                    @ccall "libssl".X509_VERIFY_PARAM_set1_host(
-                        param::Ptr{Cvoid}, c.host::Cstring, 0::Csize_t)::Cint
+        mode in ("none", "ca", "full") || throw(SmartWireError(
+            "ssl_verify must be none, ca or full (got \"$ssl_verify\"). Use \"ca\" with " *
+            "ssl_root_cert for a self-signed appliance certificate; \"full\" also checks " *
+            "the hostname and cannot pass against a stock appliance certificate."))
+
+        if mode == "none"
+            @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 0::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+            warn_unverified_tls_once()
+        else
+            @ccall "libssl".SSL_CTX_set_verify(ctx::Ptr{Cvoid}, 1::Cint, C_NULL::Ptr{Cvoid})::Cvoid
+            if ssl_root_cert !== nothing
+                ok = @ccall "libssl".SSL_CTX_load_verify_locations(
+                    ctx::Ptr{Cvoid}, ssl_root_cert::Cstring, C_NULL::Ptr{Cvoid})::Cint
+                ok == 1 || throw(SmartWireError(
+                    "ssl_root_cert=\"$ssl_root_cert\" could not be loaded as a PEM " *
+                    "certificate (check the path is readable and holds a PEM-encoded " *
+                    "X.509 certificate)"))
+                # Treat the pinned certificate as a trust ANCHOR in its own right.
+                # Appliance certificates are not necessarily self-signed (one measured
+                # is a leaf CN=PSPL issued by CN=NTZA, sent with no intermediate), so
+                # without this the chain cannot be built to anything trusted.
+                param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+                if param != C_NULL
+                    @ccall "libssl".X509_VERIFY_PARAM_set_flags(
+                        param::Ptr{Cvoid}, X509_V_FLAG_PARTIAL_CHAIN::Culong)::Cint
+                end
+            else
+                @ccall "libssl".SSL_CTX_set_default_verify_paths(ctx::Ptr{Cvoid})::Cint
+            end
+            if mode == "full"
+                param = @ccall "libssl".SSL_CTX_get0_param(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+                if param != C_NULL
+                    # An IP must be matched against the iPAddress SAN, a DIFFERENT
+                    # call: set1_host only ever compares DNS names.
+                    ipok = @ccall "libssl".X509_VERIFY_PARAM_set1_ip_asc(
+                        param::Ptr{Cvoid}, c.host::Cstring)::Cint
+                    if ipok != 1
+                        @ccall "libssl".X509_VERIFY_PARAM_set1_host(
+                            param::Ptr{Cvoid}, c.host::Cstring, 0::Csize_t)::Cint
+                    end
                 end
             end
         end
-    end
 
-    ssl = @ccall "libssl".SSL_new(ctx::Ptr{Cvoid})::Ptr{Cvoid}
-    ssl != C_NULL || throw(SmartWireError("SSL_new failed"))
-    @ccall "libssl".SSL_set_fd(ssl::Ptr{Cvoid}, fd::Cint)::Cint
-    rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
-    if rc != 1
-        err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
-        if mode != "none"
-            vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
-            reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
-            reason = reasonp == C_NULL ? "" : unsafe_string(reasonp)
-            throw(SmartWireError(
-                "TLS certificate verification failed for $(c.host) (ssl_verify=$mode): " *
-                "$reason. Appliances ship certificates that no system trust store " *
-                "contains — pass ssl_root_cert pointing at the appliance certificate " *
-                "(copy it from <data-dir>/security/server-cert.pem). A stock appliance " *
-                "certificate has no subjectAltName and is long expired, so neither ca " *
-                "nor full can pass against one until it is rotated."))
+        ssl = @ccall "libssl".SSL_new(ctx::Ptr{Cvoid})::Ptr{Cvoid}
+        ssl != C_NULL || throw(SmartWireError("SSL_new failed"))
+        @ccall "libssl".SSL_set_fd(ssl::Ptr{Cvoid}, fd::Cint)::Cint
+        rc = @ccall "libssl".SSL_connect(ssl::Ptr{Cvoid})::Cint
+        if rc != 1
+            err = @ccall "libssl".SSL_get_error(ssl::Ptr{Cvoid}, rc::Cint)::Cint
+            if mode != "none"
+                vr = @ccall "libssl".SSL_get_verify_result(ssl::Ptr{Cvoid})::Clong
+                reasonp = @ccall "libssl".X509_verify_cert_error_string(vr::Clong)::Cstring
+                reason = reasonp == C_NULL ? "" : unsafe_string(reasonp)
+                throw(SmartWireError(
+                    "TLS certificate verification failed for $(c.host) (ssl_verify=$mode): " *
+                    "$reason. Appliances ship certificates that no system trust store " *
+                    "contains — pass ssl_root_cert pointing at the appliance certificate " *
+                    "(copy it from <data-dir>/security/server-cert.pem). A stock appliance " *
+                    "certificate has no subjectAltName and is long expired, so neither ca " *
+                    "nor full can pass against one until it is rotated."))
+            end
+            throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
         end
-        throw(SmartWireError("TLS handshake failed (SSL_get_error $err)"))
+        # #188: from now on the fd is non-blocking, and a TLS wait polls a dup of
+        # it, so a wait yields to other tasks and obeys the drain deadline.
+        dupfd = ccall(:dup, Cint, (Cint,), fd)
+        dupfd >= 0 || throw(SmartWireError("cannot duplicate the socket fd for TLS"))
+        ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags | Cint(O_NONBLOCK))
+        c.tls_fd = dupfd
+        c.tls = ssl
+        c.tls_ctx = ctx
+    catch
+        ssl != C_NULL && @ccall "libssl".SSL_free(ssl::Ptr{Cvoid})::Cvoid
+        @ccall "libssl".SSL_CTX_free(ctx::Ptr{Cvoid})::Cvoid
+        ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags)
+        rethrow()
     end
-    # #188: from now on the fd is non-blocking, and a TLS wait polls a dup of
-    # it, so a wait yields to other tasks and obeys the drain deadline.
-    dupfd = ccall(:dup, Cint, (Cint,), fd)
-    dupfd >= 0 || throw(SmartWireError("cannot duplicate the socket fd for TLS"))
-    ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, flags | Cint(O_NONBLOCK))
-    c.tls_fd = dupfd
-    c.tls = ssl
-    c.tls_ctx = ctx
 end
 
 # ---- query channel --------------------------------------------------------------
