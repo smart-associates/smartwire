@@ -54,6 +54,7 @@
 //! cargo feature (links the system OpenSSL); without it the driver refuses
 //! honestly instead of silently downgrading.
 
+mod cancel;
 mod conn;
 mod extopen;
 mod hash;
@@ -62,4 +63,5 @@ mod latin9;
 #[cfg(feature = "tls")]
 mod tls;
 
+pub use cancel::CancelHandle;
 pub use conn::{Column, ConnectOpts, Connection, Error, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};

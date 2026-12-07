@@ -117,6 +117,35 @@ without chain verification - the goal is wire encryption, matching every
 reference Netezza client. Without the feature the driver refuses a TLS
 request honestly instead of silently downgrading.
 
+## Query timeout and cancel (#188)
+
+```rust
+conn.set_query_timeout(Some(std::time::Duration::from_secs(30)));
+let handle = conn.cancel_handle().unwrap();   // Send + Clone, for another thread
+std::thread::spawn(move || { let _ = handle.cancel(); });
+```
+
+On NPS 7.2 a socket that closes under a running query aborts the backend,
+and the whole system restarts (measured). So the driver never closes the
+socket first:
+
+1. It sends the CancelRequest (pid and key from the login) on a new socket
+   and waits up to 5 s until the server confirms it.
+2. It reads the answer of the cancelled query to its end, within one 10 s
+   deadline.
+3. Only when that drain does not end in time does it close the connection.
+
+A timed-out call fails with SQLSTATE `57014`, and the connection stays
+usable. When the cancel lands after a BEGIN of the same call, or on a
+COMMIT, the driver rolls the open transaction back. The ROLLBACK must end
+by the same 10 s drain deadline, so a call ends at the latest after the
+timeout + 5 s + 10 s. The crate is synchronous: a running call cannot be
+dropped half-way, so cancel it from another thread with the `CancelHandle`.
+
+`CancelHandle::cancel()` returns `Ok(false)` and sends nothing when no
+statement runs. The end of each call waits for a cancel request in flight,
+so a cancel never stops the next statement.
+
 ### Forward secrecy (#134)
 
 After the TLS handshake the driver reads the negotiated protocol and cipher.
