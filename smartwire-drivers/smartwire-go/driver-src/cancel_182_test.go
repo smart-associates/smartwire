@@ -329,3 +329,37 @@ func TestCancelDuringCommitRollsBack188(t *testing.T) {
 		t.Fatalf("next query read %v", got)
 	}
 }
+
+// F2 addendum 3: ONE deadline covers the cancel dial and the EOF read, so a
+// slow dial plus a server that never closes cannot use up the 10 s drain.
+func TestCancelHasOneDeadline188(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	saved := cancelDialTimeout
+	cancelDialTimeout = 300 * time.Millisecond
+	defer func() { cancelDialTimeout = saved }()
+	d := slowDialer{delay: 200 * time.Millisecond, d: pipeDialer{serve: func(c net.Conn) {
+		io.ReadFull(c, make([]byte, 16))
+		select {} // never closes
+	}}}
+	cn := &conn{dialer: d, opts: values{}, haveCancelKey: true, c: &recordConn{}}
+	t0 := time.Now()
+	err := cn.cancel()
+	took := time.Since(t0)
+	if err == nil {
+		t.Fatal("a cancel socket that never closes gave no error")
+	}
+	// One deadline: about 300 ms. Two deadlines: about 500 ms.
+	if took > 420*time.Millisecond {
+		t.Fatalf("the cancel took %v; the dial and the read have separate deadlines", took)
+	}
+}
+
+type slowDialer struct {
+	delay time.Duration
+	d     pipeDialer
+}
+
+func (s slowDialer) Dial(n, a string) (net.Conn, error) { time.Sleep(s.delay); return s.d.Dial(n, a) }
+func (s slowDialer) DialTimeout(n, a string, _ time.Duration) (net.Conn, error) {
+	return s.Dial(n, a)
+}

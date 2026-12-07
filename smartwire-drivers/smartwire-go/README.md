@@ -50,10 +50,14 @@ secrecy: whoever records the session and later gets the server's RSA key can
 decrypt it. NPS 7.2 negotiates `TLS_RSA_WITH_AES_128_CBC_SHA256` with this
 driver. NPS 11.2 negotiates ECDHE, which is forward secret.
 
-- By default the driver connects and logs one line per connection that starts
-  with `WARNING: TLS session without forward secrecy`. The logger has no
-  warning level, so the line uses the `[FATAL]` (error) level. You see it only
-  when `logLevel` is `Fatal`, `Info` or `Debug`; the default `logLevel` is off.
+- By default the driver connects and writes one line per connection that
+  starts with `WARNING: TLS session without forward secrecy`. The line goes
+  to `smartwire.SecurityWarnings`, a standard library `*log.Logger` that
+  writes to stderr, also when `logLevel` is off. When `logLevel` is `Info` or
+  `Debug`, the driver log gets the line too.
+- To silence the warning, call
+  `smartwire.SecurityWarnings.SetOutput(io.Discard)`. To route it, give
+  `SetOutput` any `io.Writer`.
 - With `require_forward_secrecy=true` in the DSN, the driver refuses such a
   session before it sends any authentication data. The error names the
   protocol and the cipher.
@@ -65,8 +69,11 @@ driver. NPS 11.2 negotiates ECDHE, which is forward secret.
 ## Cancel
 
 A context cancel or timeout sends the NPS cancel request (a new plaintext
-socket, also on a TLS connection) while a statement runs. The driver then
-reads the answer to the end for 10 s at most and keeps the connection. It
+socket, also on a TLS connection) while a statement runs. The driver waits
+until the server closes the cancel socket, so a late cancel cannot stop the
+next statement. One 5 s deadline covers the whole cancel exchange. The
+driver then reads the answer to the end for 10 s at most and keeps the
+connection. It
 closes the connection only when that read fails.
 
 ## Kerberos

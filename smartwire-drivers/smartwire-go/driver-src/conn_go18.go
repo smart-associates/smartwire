@@ -199,22 +199,25 @@ func (cn *conn) cancel() error {
 			"an observer on the network can learn the cancel key and cancel statements of this session, but cannot read data")
 	}
 	nw, addr := network(cn.opts)
+	// F2 addendum 3: ONE deadline covers the dial, the write and the EOF
+	// read, so the cancel cannot use up the drain deadline.
+	deadline := time.Now().Add(cancelDialTimeout)
 	var c net.Conn
 	var err error
 	if cn.dialer == nil {
-		c, err = net.DialTimeout(nw, addr, cancelDialTimeout)
+		c, err = net.DialTimeout(nw, addr, time.Until(deadline))
 	} else if d, ok := cn.dialer.(DialerContext); ok {
-		ctx, stop := context.WithTimeout(context.Background(), cancelDialTimeout)
+		ctx, stop := context.WithDeadline(context.Background(), deadline)
 		defer stop()
 		c, err = d.DialContext(ctx, nw, addr)
 	} else {
-		c, err = cn.dialer.DialTimeout(nw, addr, cancelDialTimeout)
+		c, err = cn.dialer.DialTimeout(nw, addr, time.Until(deadline))
 	}
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(cancelDialTimeout))
+	_ = c.SetDeadline(deadline)
 	if _, err = c.Write(cancelRequest(cn.processID, cn.secretKey)); err != nil {
 		return err
 	}

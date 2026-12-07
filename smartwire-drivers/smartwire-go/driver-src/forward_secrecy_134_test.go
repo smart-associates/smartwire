@@ -76,7 +76,7 @@ func fakeTLSNPS(t *testing.T, cfg *tls.Config) (net.Conn, <-chan int) {
 
 func fsLog(t *testing.T) (dir string, read func() string) {
 	dir = t.TempDir() + string(os.PathSeparator)
-	if err := elog.Initialize("FATAL", dir, ""); err != nil {
+	if err := elog.Initialize("INFO", dir, ""); err != nil {
 		t.Fatal(err)
 	}
 	return dir, func() string {
@@ -92,6 +92,9 @@ func fsLog(t *testing.T) (dir string, read func() string) {
 
 func TestForwardSecrecy134(t *testing.T) {
 	defer elog.Initialize("OFF", "", "")
+	saved := SecurityWarnings.Writer()
+	SecurityWarnings.SetOutput(io.Discard)
+	defer SecurityWarnings.SetOutput(saved)
 	cert := rsaTestCert(t)
 	rsaKx := &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12,
 		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_256_GCM_SHA384}}
@@ -212,4 +215,41 @@ func (c countDialer) Dial(nw, a string) (net.Conn, error) { *c.n++; return c.d.D
 func (c countDialer) DialTimeout(nw, a string, t time.Duration) (net.Conn, error) {
 	*c.n++
 	return c.d.DialTimeout(nw, a, t)
+}
+
+// Review finding: the WARNING goes through the standard library log package
+// (SecurityWarnings, stderr by default) even when the driver logger is off,
+// which is its default.
+func TestForwardSecrecyWarningOnStandardLog134(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	var buf strings.Builder
+	saved := SecurityWarnings.Writer()
+	SecurityWarnings.SetOutput(&buf)
+	defer SecurityWarnings.SetOutput(saved)
+	cert := rsaTestCert(t)
+	for _, tc := range []struct {
+		name  string
+		suite uint16
+		want  int
+	}{
+		{"RSA key exchange", tls.TLS_RSA_WITH_AES_256_GCM_SHA384, 1},
+		{"ECDHE", tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, 0},
+	} {
+		buf.Reset()
+		c, got := fakeTLSNPS(t, &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{tc.suite}})
+		cn := &conn{c: c, opts: values{"securityLevel": "3", "sslmode": "require"}}
+		if ok, err := cn.Conn_secure_session(); !ok || err != nil {
+			t.Fatalf("%s: ok=%v err=%v", tc.name, ok, err)
+		}
+		cn.c.Close()
+		<-got
+		out := buf.String()
+		if n := strings.Count(out, "WARNING: TLS session without forward secrecy (TLS 1.2 TLS_RSA_WITH_AES_256_GCM_SHA384)"); n != tc.want {
+			t.Fatalf("%s: %d WARNING lines on the standard log, want %d: %q", tc.name, n, tc.want, out)
+		}
+		if strings.Contains(out, "FATAL") {
+			t.Fatalf("%s: the warning carries a FATAL label: %q", tc.name, out)
+		}
+	}
 }

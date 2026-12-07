@@ -2,17 +2,27 @@ package smartwire
 
 import (
 	"crypto/tls"
+	"fmt"
+	"log"
+	"os"
 	"strconv"
 	"strings"
 )
+
+// SecurityWarnings receives the security warnings of the driver, such as a
+// TLS session without forward secrecy. It writes to stderr by default, even
+// when the driver logger (logLevel) is off. To silence it, call
+// smartwire.SecurityWarnings.SetOutput(io.Discard); to route it, give it any
+// io.Writer.
+var SecurityWarnings = log.New(os.Stderr, "smartwire: ", log.LstdFlags)
 
 // #134 phase 2: forward secrecy of the TLS session.
 //
 // TLS 1.3 is always forward secret. A TLS 1.2 session whose cipher suite uses
 // the RSA key exchange (IANA names TLS_RSA_*) is not: whoever records the
 // session and later gets the server's RSA key can decrypt it. NPS 7.2 offers
-// such suites. By default the driver connects and logs one WARNING per
-// connection. With the DSN key require_forward_secrecy=true it refuses the
+// such suites. By default the driver connects and writes one WARNING per
+// connection to SecurityWarnings. With the DSN key require_forward_secrecy=true it refuses the
 // session before any authentication message leaves the client. The key also
 // demands TLS: it refuses a cleartext session.
 
@@ -80,10 +90,13 @@ func (cn *conn) checkForwardSecrecy() error {
 		return fmterrorf("TLS session without forward secrecy (%s %s) refused: "+
 			"require_forward_secrecy=true; no authentication data was sent", proto, cipher)
 	}
-	// The logger has no warning level; error level is the closest level that
-	// the default configuration writes.
-	elog.Fatalf(chopPath(funName()), "WARNING: TLS session without forward secrecy (%s %s): "+
+	// The driver logger is off by default and has no warning level, so this
+	// security line goes to the standard library log (stderr by default),
+	// and to the driver log at INFO when that is on.
+	msg := fmt.Sprintf("WARNING: TLS session without forward secrecy (%s %s): "+
 		"a recorded session can be decrypted later with the server's RSA key; "+
 		"set require_forward_secrecy to refuse such sessions", proto, cipher)
+	SecurityWarnings.Print(msg)
+	elog.Infoln(chopPath(funName()), msg)
 	return nil
 }
