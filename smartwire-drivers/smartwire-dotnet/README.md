@@ -80,6 +80,14 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   timeout and to `Cancel()` from another thread. `Cancel()` with no
   statement running sends nothing. A timeout can therefore take up to
   5 s longer when the server is slow to apply the cancel.
+- A cancel can be lost (sent before the statement starts, or ignored).
+  If the server has not ended the statement at half the drain deadline
+  (5 s), the driver sends the cancel request once more. It closes only at
+  the full deadline.
+- The cancel request dials the connected address of the session socket,
+  not a new DNS lookup of the host name.
+- `Close()` or `Dispose()` while a statement runs on another thread
+  cancels the statement, waits for the drain, and closes only then.
 - A cancel that lands during `BEGIN` or `COMMIT` leaves the transaction
   state unknown. The driver then sends `ROLLBACK` with a 5 s deadline and
   writes a WARNING, so the connection is in autocommit again.

@@ -43,7 +43,13 @@ internal static class Wire155
         public int BeginDelayMs, CommitDelayMs;
         private readonly object _lk = new();
         private bool _busy, _cancelHit;
-        public int CancelsApplied, CancelsDropped;
+        public int CancelsApplied, CancelsDropped, CancelsIgnored;
+        /// <summary>F2 addendum 4: ignore this many cancels (a lost cancel).</summary>
+        public int IgnoreCancels;
+        /// <summary>"cancel" when a cancel arrives, "eof" when the client
+        /// closes the session socket, in order.</summary>
+        public readonly List<string> Events = new();
+        public List<string> EventList() { lock (Events) return new List<string>(Events); }
         public bool ServerInTx { get { lock (_lk) return _inTx; } }
 
         private void CancelLoop()
@@ -58,6 +64,8 @@ internal static class Wire155
                         using var cns = new NetworkStream(cs, true);
                         var p = Read(cns, 16);
                         if (((p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7]) != 80877102) return;
+                        lock (Events) Events.Add("cancel");
+                        lock (_lk) if (CancelsIgnored < IgnoreCancels) { CancelsIgnored++; return; }
                         Thread.Sleep(LateCancelMs);
                         lock (_lk) { if (_busy) { _cancelHit = true; CancelsApplied++; } else CancelsDropped++; }
                     });
@@ -101,7 +109,7 @@ internal static class Wire155
                 while (true)
                 {
                     int t = ns.ReadByte();
-                    if (t < 0) return;
+                    if (t < 0) { lock (Events) Events.Add("eof"); return; }
                     Read(ns, 4);
                     var q = new List<byte>();
                     int c;
@@ -119,6 +127,8 @@ internal static class Wire155
                     lock (_lk) _busy = true;
                     if (sql == "SLOW") Thread.Sleep(1500);
                     if (sql == "SLOWISH") Thread.Sleep(1200);
+                    if (sql == "LONG")
+                        for (int k = 0; k < 400; k++) { lock (_lk) if (_cancelHit) break; Thread.Sleep(50); }
                     if (sql == "BEGIN") Thread.Sleep(BeginDelayMs);
                     if (sql == "COMMIT") Thread.Sleep(CommitDelayMs);
                     if (sql == "NEVERZ") { Thread.Sleep(20000); return; } // no answer, even after a cancel
@@ -384,6 +394,71 @@ internal static class Wire155
             Thread.Sleep(1700);
             T.Check(f.CancelsDropped == before && f.CancelsApplied == 0, $"two threads #{i}: Cancel() when idle sends nothing");
         }
+        // 1c. F2 addendum 4: the server ignores the first cancel. At half the
+        // drain deadline the driver sends it once more; the server obeys,
+        // and the connection stays open.
+        {
+            var oldBound = SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound;
+            SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = TimeSpan.FromSeconds(4);
+            try
+            {
+                using var f = new Nps { LateCancelMs = 0, IgnoreCancels = 1 };
+                using var c = Open(f);
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "LONG";
+                cmd.CommandTimeout = 1;
+                var sw = Stopwatch.StartNew();
+                string e = Time(() => Err(() => cmd.ExecuteNonQuery()));
+                sw.Stop();
+                T.Check(e.Contains("query timeout expired") && e.Contains("Query was cancelled"), $"lost cancel: the second cancel ends the statement: {e}");
+                T.Check(f.CancelsIgnored == 1 && f.CancelsApplied == 1, $"lost cancel: two cancels, the second applied: ignored {f.CancelsIgnored}, applied {f.CancelsApplied}");
+                T.Check(sw.Elapsed > TimeSpan.FromSeconds(2.5) && sw.Elapsed < TimeSpan.FromSeconds(4.5), $"lost cancel: the resend comes at half the drain deadline ({sw.Elapsed.TotalSeconds:0.0} s)");
+                T.Check(c.State == ConnectionState.Open && Scalar(c, "SELECT 42") == "42", $"lost cancel: the connection stays open and usable: {c.State}");
+                T.Check(!f.EventList().Contains("eof"), "lost cancel: the driver did not close the socket");
+            }
+            finally { SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = oldBound; }
+        }
+        // 1d. F2 addendum 4: the cancel dials the connected peer address,
+        // not a new DNS lookup of the host name.
+        {
+            var oldBound = SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound;
+            SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = TimeSpan.FromSeconds(1);
+            try
+            {
+                using var f = new Nps();
+                var c = new SmartWireConnection($"Host=localhost;Port={f.Port};Database=SWTEST;Username=u;Password=p");
+                c.Open();
+                var hosts = new List<string>();
+                c.Wire.CancelSender = (h, _, _) => { lock (hosts) hosts.Add(h); };
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "LONG";
+                cmd.CommandTimeout = 1;
+                Time(() => Err(() => cmd.ExecuteNonQuery()));
+                T.Check(hosts.Count >= 1 && hosts.All(h => h == "127.0.0.1"), $"peer address: the cancel dials 127.0.0.1, not 'localhost': [{string.Join(",", hosts)}]");
+                c.Dispose();
+            }
+            finally { SmartAssociates.SmartWire.Protocol.WireProtocol.CancelDrainBound = oldBound; }
+        }
+        // 1e. F2 addendum 4: Close() while a statement runs on another thread
+        // cancels and drains first; the socket closes only after 'Z'.
+        {
+            using var f = new Nps { LateCancelMs = 0 };
+            var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "LONG";
+            var run = Task.Run(() => Err(() => cmd.ExecuteNonQuery()));
+            Thread.Sleep(500);
+            var sw = Stopwatch.StartNew();
+            string ce = Err(c.Close);
+            sw.Stop();
+            string re = run.Wait(10000) ? run.Result : "BAD hang";
+            Thread.Sleep(200);
+            var ev = f.EventList();
+            T.Check(ce == "OK" && sw.Elapsed < TimeSpan.FromSeconds(5), $"close during a statement: Close returns after the drain ({sw.Elapsed.TotalSeconds:0.0} s): {ce}");
+            T.Check(re.Contains("Query was cancelled"), $"close during a statement: the statement ends with the cancel error: {re}");
+            T.Check(ev.IndexOf("cancel") >= 0 && ev.IndexOf("eof") > ev.IndexOf("cancel"), $"close during a statement: cancel first, then the close: [{string.Join(",", ev)}]");
+            T.Check(c.State == ConnectionState.Closed, $"close during a statement: the connection is closed: {c.State}");
+        }
         // 2. A cancel during BEGIN (the server applied the BEGIN) and during
         // COMMIT (the transaction stays open): the driver rolls back.
         foreach (var kw in new[] { "BEGIN", "COMMIT" })
@@ -423,7 +498,8 @@ internal static class Wire155
             sw.Stop();
             T.Check(sw.Elapsed < TimeSpan.FromSeconds(8), $"#188 a server that never ends the cancelled statement: the drain is bounded ({sw.Elapsed.TotalSeconds:0.0} s): {e}");
             T.Check(e.Contains("timeout") && e.Contains("closed"), $"#188 the error says timeout and closed: {e}");
-            T.Check(cancels.Count == 1 && cancels[0].Length == 16, $"#188 one CancelRequest was sent first: {cancels.Count}");
+            // F2 addendum 4: the second request goes at half the deadline.
+            T.Check(cancels.Count == 2 && cancels.All(x => x.Length == 16), $"#188 two CancelRequests were sent before the close: {cancels.Count}");
             T.Check(c.State == ConnectionState.Closed && !c.InTransaction, $"#188 the connection is closed, no transaction: {c.State} {c.InTransaction}");
             T.Check(Err(tx.Commit).StartsWith("[40000]"), "#188 Commit after the close gives 40000");
         }

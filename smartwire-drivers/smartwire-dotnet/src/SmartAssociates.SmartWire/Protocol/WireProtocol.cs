@@ -76,6 +76,10 @@ public sealed class WireProtocol : IDisposable
     private const int EXTAB_SOCK_DATA = 1, EXTAB_SOCK_ERROR = 2, EXTAB_SOCK_DONE = 3;
 
     private TcpClient? _tcp;
+    private System.Net.IPEndPoint? _peer;
+    /// <summary>The connected peer address that the cancel dials. Settable
+    /// for tests.</summary>
+    internal System.Net.IPEndPoint? Peer { get { lock (_runLock) return _peer; } set { lock (_runLock) _peer = value; } }
     private Stream _s = Stream.Null;
     public string Host = "", Database = "", User = "";
 
@@ -507,6 +511,8 @@ public sealed class WireProtocol : IDisposable
                 + " SecurityLevel=1 (only unsecured) never tries TLS; use SecurityLevel=2 or 3.");
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
+        // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
+        _peer = _tcp.Client.RemoteEndPoint as System.Net.IPEndPoint;
         _tcp.NoDelay = true;
         _s = _tcp.GetStream();
 
@@ -891,6 +897,8 @@ public sealed class WireProtocol : IDisposable
                     _running = false;
                     _drainTimer?.Dispose();
                     _drainTimer = null;
+                    _resendTimer?.Dispose();
+                    _resendTimer = null;
                     // F2 addendum 2: return only after any cancel of this
                     // statement is applied by the server.
                     WaitForCancels();
@@ -953,7 +961,14 @@ public sealed class WireProtocol : IDisposable
         {
             if (!_running || runId != _runId) return false;
             if (!HasBackendKey) throw new SmartWireException(NoKeyError);
-            host = Host; port = Port;
+            // F2 addendum 4: the connected peer address (no DNS lookup;
+            // round-robin DNS could reach another server).
+            if (_peer is { } peer)
+            {
+                var ip = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
+                host = ip.ToString(); port = peer.Port;
+            }
+            else { host = Host; port = Port; }
             packet = CancelPacket(BackendPid, BackendKey);
             if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
             // F2 addendum 2: Query() does not return until this cancel is
@@ -991,6 +1006,31 @@ public sealed class WireProtocol : IDisposable
         {
             lock (_runLock) { _cancelsInFlight--; Monitor.PulseAll(_runLock); }
         }
+    }
+
+    /// <summary>
+    /// F2 addendum 4: Close or Dispose while a statement runs on another
+    /// thread. Cancel it, let that thread drain to 'Z' (the drain deadline
+    /// still applies), and close only then. NPS 7.2 restarts when a client
+    /// closes its socket under a running statement.
+    /// </summary>
+    public void CloseAfterDrain()
+    {
+        long runId = 0;
+        lock (_runLock) if (_running) runId = _runId;
+        if (runId != 0)
+        {
+            try { CancelRunning(runId); }
+            catch (Exception e)
+            {
+                string w = $"smartwire: WARNING - close during a statement: the cancel request failed: {e.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+        }
+        bool got = Monitor.TryEnter(_ioLock, CancelDrainBound + CancelConnectTimeout + TimeSpan.FromSeconds(2));
+        try { Dispose(); }
+        finally { if (got) Monitor.Exit(_ioLock); }
     }
 
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
@@ -1045,6 +1085,7 @@ public sealed class WireProtocol : IDisposable
     internal static TimeSpan CancelDrainBound = TimeSpan.FromSeconds(10);
 
     private Timer? _drainTimer;
+    private Timer? _resendTimer;
     private bool _drainTimedOut;
 
     /// <summary>
@@ -1061,6 +1102,25 @@ public sealed class WireProtocol : IDisposable
         lock (_runLock)
         {
             if (!_running || runId != _runId || _drainTimer is not null) return;
+            // F2 addendum 4: a cancel can be lost (sent before the backend
+            // starts the statement, or ignored). At half the deadline, send
+            // it once more; close only at the full deadline.
+            _resendTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                    if (!_running || runId != _runId || _inStep) return;
+                string w = "smartwire: WARNING - the server has not ended the cancelled statement after "
+                    + $"{CancelDrainBound.TotalSeconds / 2:0.#} s; sending the cancel request once more";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                try { CancelRunning(runId); }
+                catch (Exception e)
+                {
+                    string w2 = $"smartwire: WARNING - the second cancel request failed: {e.Message}";
+                    Console.Error.WriteLine(w2);
+                    SessionSettings.Debug?.Invoke(w2);
+                }
+            }, null, CancelDrainBound / 2, Timeout.InfiniteTimeSpan);
             _drainTimer = new Timer(_ =>
             {
                 lock (_runLock)
@@ -1089,10 +1149,12 @@ public sealed class WireProtocol : IDisposable
         // F2 addendum 3: ONE deadline for the dial, the write and the EOF
         // read, so the cancel cannot use up the drain deadline.
         var end = DateTime.UtcNow + CancelConnectTimeout;
-        using var tcp = new TcpClient();
+        bool literal = System.Net.IPAddress.TryParse(host, out var addr);
+        using var tcp = literal ? new TcpClient(addr!.AddressFamily) : new TcpClient();
         try
         {
-            if (!tcp.ConnectAsync(host, port).Wait(CancelConnectTimeout))
+            var dial = literal ? tcp.ConnectAsync(addr!, port) : tcp.ConnectAsync(host, port);
+            if (!dial.Wait(CancelConnectTimeout))
                 throw new SmartWireException($"cancel: connect to {host}:{port} timed out after {CancelConnectTimeout.TotalSeconds:0} s");
             tcp.NoDelay = true;
             var s = tcp.GetStream();

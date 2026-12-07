@@ -290,6 +290,7 @@ internal static class Review9
             int deadPort = ((System.Net.IPEndPoint)closed.LocalEndpoint).Port;
             closed.Stop();
             c.Wire.Port = deadPort; // real sender, refused connect
+            c.Wire.Peer = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, deadPort); // the cancel dials the peer address
             using var cmd = c.CreateCommand();
             cmd.CommandText = "slow";
             var t = Task.Run(() => T.Err(() => cmd.ExecuteNonQuery()));

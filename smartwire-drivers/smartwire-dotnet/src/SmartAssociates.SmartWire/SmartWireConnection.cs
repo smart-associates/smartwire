@@ -227,7 +227,9 @@ public sealed class SmartWireConnection : DbConnection
 
     public override void Close()
     {
-        Wire.Dispose();
+        // F2 addendum 4: a statement on another thread is cancelled and
+        // drained first; the socket is never closed under it at once.
+        Wire.CloseAfterDrain();
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
         WireClosed();
