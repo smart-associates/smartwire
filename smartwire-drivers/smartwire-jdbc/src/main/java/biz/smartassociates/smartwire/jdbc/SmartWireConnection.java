@@ -75,6 +75,8 @@ final class SmartWireConnection implements Connection {
         default int updateCount() { return -1; }
         /** #150: the results of the last query, one per statement, or null (a test sender has none). */
         default java.util.List<WireConnection.Step> steps() { return null; }
+        /** #150: the results of the last query past WireConnection.MAX_STEPS (not stored). */
+        default int droppedSteps() { return 0; }
         /** #151: the NOTICE texts of the last query, in arrival order. */
         default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
     }
@@ -106,6 +108,7 @@ final class SmartWireConnection implements Connection {
             @Override public int updateCount() { return w.lastUpdateCount; }
             @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
             @Override public java.util.List<String> notices() { return w.lastNotices; }
+            @Override public int droppedSteps() { return w.lastDroppedSteps; }
         };
     }
 
@@ -392,6 +395,9 @@ final class SmartWireConnection implements Connection {
 
     /** The row count of the last command tag of the last query, or -1. */
     int lastUpdateCount() { return sender.updateCount(); }
+
+    /** #150: the results of the last query that the wire layer did not store (past its cap). */
+    int droppedSteps() { return sender.droppedSteps(); }
 
     /** #150: a copy of the results of the last query, or null when the sender has none. */
     java.util.List<WireConnection.Step> lastSteps() {

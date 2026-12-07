@@ -103,13 +103,13 @@ public class StatementE2E {
             check(h, "#150 scan;count: first row set [1, 2]", r1.equals(List.of(1, 2)), r1.toString());
             check(h, "#150 scan;count: second row set 2", s.getMoreResults() && first(s.getResultSet()) == 2, "");
 
-            // maxRows applies to each row set (#161).
+            // maxRows counts the rows of the whole query, over all row sets (#161, security review).
             s.setMaxRows(1);
             s.execute("SELECT a FROM SWJ_150 ORDER BY a; SELECT a FROM SWJ_150 ORDER BY a DESC");
             List<Integer> m1 = all(s.getResultSet());
             boolean more = s.getMoreResults();
             List<Integer> m2 = all(s.getResultSet());
-            check(h, "#150 maxRows 1 limits each row set", m1.equals(List.of(1)) && more && m2.equals(List.of(2)), m1 + " " + m2);
+            check(h, "#150 maxRows 1 limits the rows of the whole query", m1.equals(List.of(1)) && more && m2.isEmpty(), m1 + " " + m2);
             s.setMaxRows(0);
 
             // An error in statement 2: raised, and statement 1 is committed (auto-commit).
@@ -121,6 +121,11 @@ public class StatementE2E {
             }
             check(h, "#150 error in statement 2: the row of statement 1 is committed", one(s, "SELECT COUNT(*) FROM SWJ_150 WHERE a = 3") == 1, "");
             check(h, "#150 error in statement 2: the connection stays in step", one(s, "SELECT 44") == 44, "");
+
+            // More results than the driver stores: 54000, never a silent loss; the connection stays in step.
+            int cap = biz.smartassociates.smartwire.jdbc.proto.WireConnection.MAX_STEPS;
+            sqlState(h, "#150 " + (cap + 2) + " statements in one text", "54000", () -> s.execute("SELECT 1;".repeat(cap + 2)));
+            check(h, "#150 after the cap error: the connection stays in step", one(s, "SELECT 45") == 45, "");
         }
         // #140: in a transaction, an error in statement 2 fails the transaction; rollback removes statement 1.
         try (Connection t = DriverManager.getConnection(url, props)) {

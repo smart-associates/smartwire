@@ -684,6 +684,13 @@ public final class WireConnection {
      *  When a statement fails, the steps of the statements before it stay here. */
     public final java.util.List<Step> lastSteps = new java.util.ArrayList<>();
 
+    /** #150 (security review): at most this many results are stored per query.
+     *  A longer script still runs to its end; the driver reads the rest of the
+     *  answer to 'Z', stores nothing more, and counts what it dropped. */
+    public static final int MAX_STEPS = 10_000;
+    /** #150: the number of results of the last query past MAX_STEPS (not stored). */
+    public int lastDroppedSteps;
+
     /** #161: Statement.setMaxRows for the running query; rows past it are read and dropped. 0 = no limit. */
     public int maxRows = 0;
 
@@ -987,8 +994,15 @@ public final class WireConnection {
         out.write(msg); out.flush();
         Result res=null;
         Result cur=null;           // #150: the row set of the statement that runs now
+        // #150 (security review): maxRows counts the rows stored for the WHOLE
+        // query, over all its row sets, so a script of many SELECTs cannot
+        // store maxRows rows per statement. JDBC defines the limit per
+        // ResultSet; for one statement the two rules are the same, and for a
+        // script this rule keeps the #161 memory bound.
+        int stored=0;
         lastUpdateCount=-1;
         lastSteps.clear();
+        lastDroppedSteps=0;
         lastCommandTags.clear();
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         lastNotices.clear();
@@ -1025,7 +1039,8 @@ public final class WireConnection {
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
-                if(maxRows>0 && cur.rows.size()>=maxRows) break;   // #161: read past, never store (per row set)
+                if(maxRows>0 && stored>=maxRows) break;   // #161: read past, never store
+                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
                 int n=cur.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
                 // before any allocation; otherwise close and fail.
@@ -1043,7 +1058,7 @@ public final class WireConnection {
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
                     row[i]= decodeText(cur.oids[i], v);
                 }
-                cur.rows.add(row);
+                cur.rows.add(row); stored++;
                 break;
             }
             case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
@@ -1052,7 +1067,9 @@ public final class WireConnection {
                 int count=parseCommandTag(tag);
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
-                lastSteps.add(cur!=null ? new Step(cur,-1,tag) : new Step(null,Math.max(count,0),tag));
+                if(lastSteps.size()<MAX_STEPS)
+                    lastSteps.add(cur!=null ? new Step(cur,-1,tag) : new Step(null,Math.max(count,0),tag));
+                else lastDroppedSteps++;   // read on to 'Z'; the Statement raises the loss
                 cur=null;
                 break;
             }
@@ -1090,8 +1107,9 @@ public final class WireConnection {
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
-                if(maxRows>0 && cur.rows.size()>=maxRows) break;   // #161: read past, never store (per row set)
-                cur.rows.add(decodeDbosTuple(cur.cols()));
+                if(maxRows>0 && stored>=maxRows) break;   // #161: read past, never store
+                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
+                cur.rows.add(decodeDbosTuple(cur.cols())); stored++;
                 break;
             }
             // ---- external-table data channel (REMOTESOURCE 'jdbc') --------

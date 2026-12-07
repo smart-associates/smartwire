@@ -102,11 +102,22 @@ class SmartWireStatement implements Statement {
             // #161: a limit goes to the server as LIMIT n when the SQL allows it;
             // the wire layer stores at most n rows of any statement.
             if (wire != null) wire.maxRows = maxRows;
+            WireConnection.Result r;
             try {
-                return connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
+                r = connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
+            // #150 (security review): the wire layer stores at most MAX_STEPS
+            // results. The statements past it ran on the server (the server
+            // did not fail, so the transaction state is not touched), but
+            // their results are gone: never let that read as success.
+            int dropped = connection.droppedSteps();
+            if (dropped > 0)
+                throw new SQLException("the SQL text gave more than " + WireConnection.MAX_STEPS
+                    + " results; every statement ran on the server, but the driver dropped the results of the last "
+                    + dropped + " statement(s). Send at most " + WireConnection.MAX_STEPS + " statements per execute.", "54000");
+            return r;
         } catch (IOException e) {
             // A timeout only when the timer fired AND the server reports the
             // cancel: while a failed cancel is still in progress, the flag is

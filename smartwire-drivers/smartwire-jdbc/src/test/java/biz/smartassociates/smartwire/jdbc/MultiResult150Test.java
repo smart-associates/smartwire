@@ -77,7 +77,7 @@ public class MultiResult150Test {
             expect("CLOSE_ALL_RESULTS: both row sets are closed", a.isClosed() && b.isClosed(), "");
         }
 
-        // 6. maxRows applies to each row set (#161).
+        // 6. maxRows counts the rows of the whole query, over all row sets (#161, security review).
         FakeWire n = new FakeWire();
         n.P().T("X").D("1").D("2").D("3").C("SELECT").P().T("Y").D("4").D("5").C("SELECT").Z();
         try (Statement st = n.connection().createStatement()) {
@@ -86,8 +86,24 @@ public class MultiResult150Test {
             n.wire.maxRows = 2;
             st.execute("SELECT x FROM a; SELECT y FROM b");
             expect("maxRows 2: first row set has 2 rows", rows(st.getResultSet()) == 2, "");
-            st.getMoreResults();
-            expect("maxRows 2: second row set has 2 rows", rows(st.getResultSet()) == 2, "");
+            expect("maxRows 2: the second row set is reported", st.getMoreResults(), "");
+            expect("maxRows 2: the second row set has 0 rows (total cap)", rows(st.getResultSet()) == 0, "");
+        }
+
+        // 10. More than MAX_STEPS results: an SQLException 54000 names the loss; the connection stays in step.
+        FakeWire big = new FakeWire();
+        for (int i = 0; i < biz.smartassociates.smartwire.jdbc.proto.WireConnection.MAX_STEPS + 3; i++) big.C("INSERT 0 1");
+        big.Z().select("A", "42").Z();
+        SmartWireConnection bc = big.connection();
+        bc.setAutoCommit(true);
+        try (Statement st = bc.createStatement()) {
+            try { st.execute("INSERT ...; (10003 statements)"); fail("MAX_STEPS: no exception"); }
+            catch (SQLException x) {
+                expect("MAX_STEPS: SQLSTATE 54000 and the dropped count", "54000".equals(x.getSQLState()) && x.getMessage().contains("dropped the results of the last 3"),
+                    x.getSQLState() + " " + x.getMessage());
+            }
+            ResultSet r = st.executeQuery("SELECT 42");
+            expect("MAX_STEPS: the next query reads its own answer", r.next() && r.getInt(1) == 42, "");
         }
 
         // 7. An error in statement 2: the error is raised, it says that statement 1 ran,
