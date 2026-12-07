@@ -12,7 +12,13 @@ import java.sql.*;
  *
  * <p>Only the simple-query path is implemented here. Parameterised
  * {@link PreparedStatement} with injection-safe client-side interpolation is a
- * later increment; batch execution and multiple result sets are out of scope.
+ * later increment.
+ *
+ * <p>#150: a SQL text with several statements gives one result per
+ * statement, in order: a row set or an update count. execute() exposes the
+ * first; getMoreResults() moves to the next. When statement k fails, the
+ * SQLException says how many statements before it ran: in auto-commit mode
+ * NPS has committed them (measured on NPS 7.2 and 11.2).
  */
 class SmartWireStatement implements Statement {
 
@@ -20,6 +26,10 @@ class SmartWireStatement implements Statement {
     private final WireConnection wire;
     private SmartWireResultSet currentResultSet;
     private int updateCount = -1;
+    /** #150: the results after the current one, in order. */
+    private final java.util.ArrayDeque<WireConnection.Step> moreResults = new java.util.ArrayDeque<>();
+    /** #150: row sets kept open by getMoreResults(KEEP_CURRENT_RESULT). */
+    private final java.util.List<SmartWireResultSet> keptResultSets = new java.util.ArrayList<>();
     private boolean closed;
     /** #102: seconds; 0 = no limit. The session setting query_timeout gives
      *  the default, setQueryTimeout replaces it. */
@@ -101,12 +111,25 @@ class SmartWireStatement implements Statement {
                     + " s expired; the driver cancelled the statement (server: " + e.getMessage() + ")", "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
-            throw new SQLException(failPrefix + e.getMessage(), e);
+            throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);
             if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
             connection.endRun(run);
         }
+    }
+
+    /**
+     * #150: after a failed query, the statements of the same SQL text that ran
+     * before the failure. NPS keeps their effect in auto-commit mode (measured:
+     * "INSERT ...; SELECT * FROM no_such_table" inserts the row), so the
+     * caller must know. Empty when the first statement failed.
+     */
+    private String ranBefore() {
+        java.util.List<WireConnection.Step> done = connection.lastSteps();
+        if (done == null || done.isEmpty()) return "";
+        return " (statement " + (done.size() + 1) + " of the SQL text failed; the " + done.size()
+            + " statement(s) before it ran" + (connection.inTransaction() ? ")" : " and are committed)");
     }
 
     /**
@@ -139,7 +162,16 @@ class SmartWireStatement implements Statement {
 
     private ResultSet executeQueryImpl(String sql) throws SQLException {
         checkOpen();
+        clearResults();
         WireConnection.Result r = run(sql, "Query failed: ");
+        java.util.List<WireConnection.Step> steps = connection.lastSteps();
+        if (steps != null) {
+            // #150: the first row set; the results after it stay for getMoreResults().
+            while (!steps.isEmpty() && steps.get(0).rows == null) steps.remove(0);
+            if (steps.isEmpty()) throw new SQLException("Query returned no result set: " + sql);
+            r = steps.remove(0).rows;
+            moreResults.addAll(steps);
+        }
         if (r == null) throw new SQLException("Query returned no result set: " + sql);
         currentResultSet = new SmartWireResultSet(this, r);
         updateCount = -1;
@@ -154,8 +186,22 @@ class SmartWireStatement implements Statement {
 
     private boolean executeImpl(String sql) throws SQLException {
         checkOpen();
+        clearResults();
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
+            java.util.List<WireConnection.Step> steps = connection.lastSteps();
+            if (steps != null && !steps.isEmpty()) {
+                // #150: the first result now, the others through getMoreResults().
+                WireConnection.Step first = steps.remove(0);
+                moreResults.addAll(steps);
+                return show(first);
+            }
+            if (steps != null) {
+                // No statement at all (comment-only SQL): no row set, count 0.
+                currentResultSet = null;
+                updateCount = 0;
+                return false;
+            }
             if (r != null) {
                 // Row-returning statement: expose it via getResultSet().
                 currentResultSet = new SmartWireResultSet(this, r);
@@ -177,12 +223,51 @@ class SmartWireStatement implements Statement {
         return updateCount < 0 ? 0 : updateCount;
     }
 
+    /** #150: make one result the current one; true for a row set. */
+    private boolean show(WireConnection.Step step) {
+        if (step.rows != null) {
+            currentResultSet = new SmartWireResultSet(this, step.rows);
+            updateCount = -1;
+            return true;
+        }
+        currentResultSet = null;
+        updateCount = step.updateCount;
+        return false;
+    }
+
+    /** #150: a new execute closes every result of the last one (JDBC). */
+    private void clearResults() {
+        if (currentResultSet != null) currentResultSet.close();
+        for (SmartWireResultSet r : keptResultSets) r.close();
+        keptResultSets.clear();
+        moreResults.clear();
+        currentResultSet = null;
+        updateCount = -1;
+    }
+
     @Override public ResultSet getResultSet() { return currentResultSet; }
     @Override public int getUpdateCount() { return updateCount; }
-    @Override public boolean getMoreResults() { currentResultSet = null; updateCount = -1; return false; }
-    @Override public boolean getMoreResults(int current) { return getMoreResults(); }
+    @Override public boolean getMoreResults() throws SQLException { return getMoreResults(CLOSE_CURRENT_RESULT); }
 
-    @Override public void close() { closed = true; if (currentResultSet != null) currentResultSet.close(); }
+    /** #150: move to the next result of the SQL text. */
+    @Override public boolean getMoreResults(int current) throws SQLException {
+        checkOpen();
+        if (current != CLOSE_CURRENT_RESULT && current != KEEP_CURRENT_RESULT && current != CLOSE_ALL_RESULTS)
+            throw new SQLException("getMoreResults: unknown value " + current, "HY024");
+        if (currentResultSet != null) {
+            if (current == KEEP_CURRENT_RESULT) keptResultSets.add(currentResultSet);
+            else currentResultSet.close();
+        }
+        if (current == CLOSE_ALL_RESULTS) {
+            for (SmartWireResultSet r : keptResultSets) r.close();
+            keptResultSets.clear();
+        }
+        WireConnection.Step next = moreResults.poll();
+        if (next == null) { currentResultSet = null; updateCount = -1; return false; }
+        return show(next);
+    }
+
+    @Override public void close() { closed = true; clearResults(); }
     @Override public boolean isClosed() { return closed; }
     @Override public Connection getConnection() { return connection; }
 

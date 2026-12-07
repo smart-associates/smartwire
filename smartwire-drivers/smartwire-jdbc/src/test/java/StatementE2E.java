@@ -33,7 +33,13 @@ public class StatementE2E {
         for (String h : hosts.split(",")) {
             url = "jdbc:smartwire://" + h + ":5480/" + db + "?user=" + user + (krb ? "&kerberos=true" : "");
             try (Connection c = DriverManager.getConnection(url, props)) {
-                emptySql(h, c);
+                exec(c, "DROP TABLE SWJ_150", true);
+                try {
+                    emptySql(h, c);
+                    multiResults(h, c);
+                } finally {
+                    exec(c, "DROP TABLE SWJ_150", true);
+                }
             } catch (Exception e) {
                 fail(h, "connection or unexpected error: " + e);
             }
@@ -71,6 +77,70 @@ public class StatementE2E {
             r = w.query("SELECT 43");
             check(h, "#149 wire: SELECT 43 returns 43", r != null && "43".equals(r.rows.get(0)[0]), "");
         } finally { w.close(); }
+    }
+
+    /** #150: every row set and every update count, in order. */
+    static void multiResults(String h, Connection c) throws Exception {
+        exec(c, "CREATE TABLE SWJ_150 (a INTEGER)", false);
+        try (Statement s = c.createStatement()) {
+            check(h, "#150 SELECT;SELECT: execute() = true", s.execute("SELECT 1 AS x; SELECT 2 AS y"), "");
+            check(h, "#150 first row set x = 1", "X".equalsIgnoreCase(s.getResultSet().getMetaData().getColumnName(1)) && first(s.getResultSet()) == 1, "");
+            check(h, "#150 getMoreResults() = true", s.getMoreResults(), "");
+            check(h, "#150 second row set y = 2", "Y".equalsIgnoreCase(s.getResultSet().getMetaData().getColumnName(1)) && first(s.getResultSet()) == 2, "");
+            check(h, "#150 then no more results", !s.getMoreResults() && s.getUpdateCount() == -1, "");
+
+            check(h, "#150 INSERT;INSERT;SELECT: execute() = false",
+                !s.execute("INSERT INTO SWJ_150 VALUES (1); INSERT INTO SWJ_150 VALUES (2); SELECT COUNT(*) FROM SWJ_150"), "");
+            check(h, "#150 first update count = 1", s.getUpdateCount() == 1, String.valueOf(s.getUpdateCount()));
+            check(h, "#150 second update count = 1", !s.getMoreResults() && s.getUpdateCount() == 1, String.valueOf(s.getUpdateCount()));
+            check(h, "#150 then the COUNT row set = 2", s.getMoreResults() && first(s.getResultSet()) == 2, "");
+            check(h, "#150 then no more results", !s.getMoreResults() && s.getUpdateCount() == -1, "");
+
+            // Table scans: the rows come as dbos tuples.
+            s.execute("SELECT a FROM SWJ_150 ORDER BY a; SELECT COUNT(*) FROM SWJ_150");
+            List<Integer> r1 = all(s.getResultSet());
+            check(h, "#150 scan;count: first row set [1, 2]", r1.equals(List.of(1, 2)), r1.toString());
+            check(h, "#150 scan;count: second row set 2", s.getMoreResults() && first(s.getResultSet()) == 2, "");
+
+            // maxRows applies to each row set (#161).
+            s.setMaxRows(1);
+            s.execute("SELECT a FROM SWJ_150 ORDER BY a; SELECT a FROM SWJ_150 ORDER BY a DESC");
+            List<Integer> m1 = all(s.getResultSet());
+            boolean more = s.getMoreResults();
+            List<Integer> m2 = all(s.getResultSet());
+            check(h, "#150 maxRows 1 limits each row set", m1.equals(List.of(1)) && more && m2.equals(List.of(2)), m1 + " " + m2);
+            s.setMaxRows(0);
+
+            // An error in statement 2: raised, and statement 1 is committed (auto-commit).
+            try { s.execute("INSERT INTO SWJ_150 VALUES (3); SELECT * FROM SWJ_NOSUCH"); fail(h, "#150 error in statement 2: no exception"); }
+            catch (SQLException e) {
+                check(h, "#150 error in statement 2: the message names it and the 1 statement that ran",
+                    e.getMessage().contains("SWJ_NOSUCH") && e.getMessage().contains("statement 2 of the SQL text failed")
+                        && e.getMessage().contains("1 statement(s) before it ran and are committed"), e.getMessage());
+            }
+            check(h, "#150 error in statement 2: the row of statement 1 is committed", one(s, "SELECT COUNT(*) FROM SWJ_150 WHERE a = 3") == 1, "");
+            check(h, "#150 error in statement 2: the connection stays in step", one(s, "SELECT 44") == 44, "");
+        }
+        // #140: in a transaction, an error in statement 2 fails the transaction; rollback removes statement 1.
+        try (Connection t = DriverManager.getConnection(url, props)) {
+            t.setAutoCommit(false);
+            try (Statement s = t.createStatement()) {
+                try { s.execute("INSERT INTO SWJ_150 VALUES (4); SELECT * FROM SWJ_NOSUCH"); fail(h, "#150 tx: no exception"); }
+                catch (SQLException e) { check(h, "#150 tx: the error of statement 2 is raised", e.getMessage().contains("SWJ_NOSUCH"), e.getMessage()); }
+                sqlState(h, "#150 tx: the next statement", "25P02", () -> s.execute("SELECT 1"));
+                t.rollback();
+                check(h, "#150 tx: after rollback the row of statement 1 is gone", one(s, "SELECT COUNT(*) FROM SWJ_150 WHERE a = 4") == 0, "");
+                t.commit();
+            }
+        }
+    }
+
+    static int first(ResultSet r) throws SQLException { r.next(); return r.getInt(1); }
+
+    static List<Integer> all(ResultSet r) throws SQLException {
+        List<Integer> out = new ArrayList<>();
+        while (r.next()) out.add(r.getInt(1));
+        return out;
     }
 
     static int one(Statement s, String sql) throws SQLException {

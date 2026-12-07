@@ -73,6 +73,8 @@ final class SmartWireConnection implements Connection {
         boolean abortState();
         /** The row count of the last command tag of the last query, or -1 (a test sender has none). */
         default int updateCount() { return -1; }
+        /** #150: the results of the last query, one per statement, or null (a test sender has none). */
+        default java.util.List<WireConnection.Step> steps() { return null; }
     }
     private final Sender sender;
 
@@ -100,6 +102,7 @@ final class SmartWireConnection implements Connection {
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
             @Override public boolean abortState() { return w.sawAbortState; }
             @Override public int updateCount() { return w.lastUpdateCount; }
+            @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
         };
     }
 
@@ -341,6 +344,12 @@ final class SmartWireConnection implements Connection {
 
     /** The row count of the last command tag of the last query, or -1. */
     int lastUpdateCount() { return sender.updateCount(); }
+
+    /** #150: a copy of the results of the last query, or null when the sender has none. */
+    java.util.List<WireConnection.Step> lastSteps() {
+        java.util.List<WireConnection.Step> s = sender.steps();
+        return s == null ? null : new java.util.ArrayList<>(s);
+    }
 
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
         WireConnection.Result r;
