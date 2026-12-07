@@ -209,6 +209,11 @@ void smartwire_close(smartwire_conn *c);
  * DDL/DML give an EMPTY result set (0 columns) — read smartwire_update_count().
  * Returns NULL on server or I/O error — read smartwire_error(c); the connection
  * remains usable after a server error (the driver drains to ready).
+ * (#153) An I/O error, or a message that cannot be decoded, before the server
+ * is ready again CLOSES the connection: the error ends with "; connection
+ * closed", and every later call fails with "connection closed". Before, the
+ * next calls read the rest of the broken answer as their own. The server
+ * rolls back an open transaction when the session ends.
  *
  * Changed in 0.2.8 (#153). Each of these returned success before and now
  * returns NULL with an error:
@@ -287,7 +292,9 @@ int smartwire_transaction_status(const smartwire_conn *c);
  * (#153) Notices. NPS sends EXPLAIN plans, SHOW answers ("SHOW DATESTYLE"),
  * GROOM progress and warnings such as "already a transaction in progress" as
  * NoticeResponse messages, not as rows. The library keeps the newest 100
- * notices of the last query call (the next call clears them). Each text is
+ * notices of the last query call, at most 1 MiB of text in total (a longer
+ * notice keeps its first 1 MiB). Every query call clears them first, also a
+ * call that the library refuses before it sends anything. Each text is
  * the server text verbatim, for example "NOTICE:  Output style is ISO, ...\n".
  */
 int smartwire_notice_count(const smartwire_conn *c);
@@ -295,9 +302,17 @@ int smartwire_notice_count(const smartwire_conn *c);
  * connection, valid until the next query call or smartwire_close(). */
 const char *smartwire_notice(const smartwire_conn *c, int i);
 
-/* (#153) Optional: call fn(arg, text) for EVERY notice as it arrives (no
- * limit of 100). The text is valid only during the call. fn must not call
- * back into the library with this connection. fn = NULL removes it. */
+/* (#153) Optional: call fn(arg, text) once for each notice that the call
+ * kept (the same newest 100, at most 1 MiB, as smartwire_notice()). The
+ * callbacks run at the END of each query call, after the library has read the
+ * whole answer and updated the transaction state. The text is valid only
+ * during the callback.
+ * fn must not call back into the library with this connection. The library
+ * refuses such a call: smartwire_query(), smartwire_query_params(),
+ * smartwire_query_multi() and smartwire_next_result() return NULL and do NOT
+ * change smartwire_error(), which still belongs to the running call.
+ * fn must not longjmp out: the connection then stays marked busy and refuses
+ * every later call. fn = NULL removes the callback. */
 typedef void (*smartwire_notice_fn)(void *arg, const char *message);
 void smartwire_set_notice_callback(smartwire_conn *c, smartwire_notice_fn fn, void *arg);
 

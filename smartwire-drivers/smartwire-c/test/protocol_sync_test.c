@@ -112,6 +112,19 @@ static void build_script(void)
     f = answer("SHOW DATESTYLE");
         fr_s(f, 'N', "NOTICE:  Output style is ISO, substyle is US\n");
         fr_s(f, 'C', "SHOW VARIABLE"); fr_Z(f);
+    f = answer("BEGIN; NOTICE THEN ERROR");
+        fr_s(f, 'C', "BEGIN"); fr_s(f, 'N', "NOTICE:  before the error\n");
+        fr_s(f, 'E', "ERROR:  Divide by 0\n"); fr_Z(f);
+    /* rule F: a row that cannot be decoded, then the rest of the answer */
+    f = answer("BAD ROW");
+        fr_s(f, 'P', "blank");
+        { unsigned char tt[] = {0, 1, 'A', 0, 0,0,0,23, 0,4, 0xff,0xff,0xff,0xff, 0};
+          fr(f, 'T', tt, sizeof tt); }
+        { unsigned char d[] = {0x80, 0, 0, 0, 2, 'x'}; fr(f, 'D', d, sizeof d); }
+        fr_s(f, 'C', "SELECT"); fr_Z(f);
+    /* rule F: a message type the protocol does not have */
+    f = answer("UNKNOWN MSG");
+        fr_s(f, 'q', "junk"); fr_s(f, 'C', "SELECT"); fr_Z(f);
     f = answer("NOTICE FLOOD");
         for (int i = 0; i < 105; i++) { char m[32]; sprintf(m, "NOTICE:  n%d\n", i); fr_s(f, 'N', m); }
         fr_s(f, 'C', "GROOM"); fr_Z(f);
@@ -257,6 +270,21 @@ static void old_api_cases(void)
     smartwire_result_free(r);
     stop();
 
+    /* F: a decode failure before 'Z' closes the connection; the next call
+     * gets a clear closed error, never the rest of the broken answer */
+    const char *broken[] = { "BAD ROW", "UNKNOWN MSG" };
+    for (int i = 0; i < 2; i++) {
+        start();
+        r = smartwire_query(C, broken[i]);
+        CHECK(!r && strstr(smartwire_error(C), "connection closed"), "F_%s_closes [%s]",
+              broken[i], smartwire_error(C));
+        r = smartwire_query(C, "SELECT 42");
+        CHECK(!r && strcmp(smartwire_error(C), "connection closed") == 0,
+              "F_%s_next_call_closed_error", broken[i]);
+        smartwire_result_free(r);
+        stop();
+    }
+
     /* B: after an error in a transaction nothing reads as success */
     start();
     smartwire_result_free(smartwire_query(C, "BEGIN"));
@@ -287,6 +315,22 @@ static void old_api_cases(void)
 
 #ifndef SW_TEST_OLD_API_ONLY
 static void notice_cb(void *arg, const char *m) { (void)m; (*(int *)arg)++; }
+
+/* A callback that calls back into the connection (rule G): it must be
+ * refused, and it must see the final transaction state of the outer call. */
+static int reentry_refused, reentry_status;
+static void reentrant_cb(void *arg, const char *m)
+{
+    (void)arg; (void)m;
+    const char *before = smartwire_error(C);
+    char saved[512];
+    snprintf(saved, sizeof saved, "%s", before);
+    smartwire_result *r = smartwire_query(C, "SELECT 43");
+    reentry_refused = !r && strcmp(smartwire_error(C), saved) == 0 &&
+                      !smartwire_next_result(C) && !smartwire_query_multi(C, "SELECT 43");
+    smartwire_result_free(r);
+    reentry_status = smartwire_transaction_status(C);
+}
 
 static void new_api_cases(void)
 {
@@ -360,10 +404,26 @@ static void new_api_cases(void)
     CHECK(!smartwire_notice(C, 1) && !smartwire_notice(C, -1), "C_out_of_range_null");
     seen = 0;
     r = smartwire_query(C, "NOTICE FLOOD");
-    CHECK(r && smartwire_notice_count(C) == 100 && seen == 105 &&
+    CHECK(r && smartwire_notice_count(C) == 100 && seen == 100 &&
           strcmp(smartwire_notice(C, 0), "NOTICE:  n5\n") == 0 &&
           strcmp(smartwire_notice(C, 99), "NOTICE:  n104\n") == 0, "C_keep_newest_100");
     smartwire_result_free(r);
+    /* re-entry from the callback is refused; the outer call keeps its answer */
+    smartwire_set_notice_callback(C, reentrant_cb, NULL);
+    r = smartwire_query(C, "SHOW DATESTYLE");
+    CHECK(r && reentry_refused && smartwire_notice_count(C) == 1, "G_reentrant_callback_refused");
+    smartwire_result_free(r);
+    CHECK(q_value("SELECT 42", "42"), "G_after_reentry_in_step");
+    /* The notice arrives BEFORE the error on the wire. A callback run at
+     * the notice would see an active transaction; run after 'Z' it sees the
+     * final, failed state. */
+    reentry_status = -1;
+    r = smartwire_query(C, "BEGIN; NOTICE THEN ERROR");
+    CHECK(!r && reentry_status == SMARTWIRE_TX_FAILED && reentry_refused,
+          "G_callback_sees_final_tx_state");
+    smartwire_result_free(smartwire_query(C, "/* x */ rollback"));
+    CHECK(q_value("SELECT 42", "42") && smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE,
+          "G_state_correct_after_callbacks");
     smartwire_set_notice_callback(C, NULL, NULL);
     smartwire_result_free(smartwire_query(C, "BEGIN"));
     smartwire_query(C, "SELECT 1/0");

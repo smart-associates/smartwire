@@ -145,10 +145,16 @@ struct smartwire_conn {
      * newest SW_MAX_NOTICES, plus an optional callback for every notice. */
     char *notices[100];
     int notice_start, nnotices;
+    size_t notice_bytes;       /* total text kept, at most SW_MAX_NOTICE_BYTES */
     smartwire_notice_fn notice_fn;
     void *notice_arg;
+    /* (#153) Set while a query call runs, including its notice callbacks. A
+     * callback that calls back into this connection is refused, so it cannot
+     * read or change the state of the call that is still running. */
+    int busy;
 };
 #define SW_MAX_NOTICES 100
+#define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
 /* Record an external-table containment refusal without disturbing the wire. */
 static void ext_refuse(smartwire_conn *c)
@@ -833,22 +839,35 @@ static void notices_clear(smartwire_conn *c)
     for (int i = 0; i < c->nnotices; i++)
         free(c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
     c->notice_start = c->nnotices = 0;
+    c->notice_bytes = 0;
 }
 
 /* Keep the newest SW_MAX_NOTICES: GROOM and long scripts can send thousands,
  * and the caller wants the end of the stream (the plan, the summary). */
+static void notice_drop_oldest(smartwire_conn *c)
+{
+    char *old = c->notices[c->notice_start];
+    c->notice_bytes -= strlen(old);
+    free(old);
+    c->notices[c->notice_start] = NULL;
+    c->notice_start = (c->notice_start + 1) % SW_MAX_NOTICES;
+    c->nnotices--;
+}
+
+/* Bounded by count AND by bytes: a server can send many large notices. */
 static void notice_add(smartwire_conn *c, const char *text)
 {
-    if (c->notice_fn) c->notice_fn(c->notice_arg, text);
-    char *copy = strdup(text);
+    size_t len = strlen(text);
+    if (len > SW_MAX_NOTICE_BYTES) len = SW_MAX_NOTICE_BYTES;   /* keep the head */
+    char *copy = malloc(len + 1);
     if (!copy) return;                     /* out of memory: the callback saw it */
-    if (c->nnotices == SW_MAX_NOTICES) {
-        free(c->notices[c->notice_start]);
-        c->notices[c->notice_start] = copy;
-        c->notice_start = (c->notice_start + 1) % SW_MAX_NOTICES;
-    } else {
-        c->notices[(c->notice_start + c->nnotices++) % SW_MAX_NOTICES] = copy;
-    }
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    while (c->nnotices && (c->nnotices == SW_MAX_NOTICES ||
+                           c->notice_bytes + len > SW_MAX_NOTICE_BYTES))
+        notice_drop_oldest(c);
+    c->notices[(c->notice_start + c->nnotices++) % SW_MAX_NOTICES] = copy;
+    c->notice_bytes += len;
 }
 
 int smartwire_notice_count(const smartwire_conn *c) { return c ? c->nnotices : 0; }
@@ -1399,6 +1418,21 @@ static int ext_receive_log(smartwire_conn *c)
 
 /* ---- query channel ------------------------------------------------------------ */
 
+/* (#153) After the SQL is sent, a failure before 'Z' (I/O, a frame that cannot
+ * be decoded, an unknown message, an external-table abort) leaves the stream
+ * at an unknown position. Every later call fails with "connection closed"
+ * instead of reading an old answer. The server rolls back an open
+ * transaction when the session ends, so the transaction flags are cleared. */
+static void sw_close_broken(smartwire_conn *c)
+{
+    c->closed = 1;
+    c->in_tx = 0;
+    c->tx_failed = 0;
+    size_t n = strlen(c->err);
+    if (n + 1 < sizeof c->err)
+        snprintf(c->err + n, sizeof c->err - n, "; connection closed");
+}
+
 /* (#153) Free the results of the previous call that the caller did not take. */
 static void results_clear(smartwire_conn *c)
 {
@@ -1517,7 +1551,7 @@ static int sw_run(smartwire_conn *c, const char *sql)
     msg[slen + 5] = 0;
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
-    if (werr) return -1;
+    if (werr) { sw_close_broken(c); return -1; }       /* part may be sent */
 
     /* res = the result of the statement being read; NULL between statements.
      * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
@@ -1830,13 +1864,33 @@ static int sw_run(smartwire_conn *c, const char *sql)
     }
 
 fail:
-    /* An I/O or protocol failure: the stream position is unknown, so no
-     * result of this call is trustworthy. */
+    /* An I/O or protocol failure before 'Z': the stream position is unknown,
+     * so no result of this call is trustworthy, and the next call would read
+     * the rest of this answer as its own. Close the connection (#153). */
     if (unload) fclose(unload);
     smartwire_result_free(res);
     results_clear(c);
+    sw_close_broken(c);
     return -1;
 #undef SW_CUR
+}
+
+/* (#153) Run sql under the re-entry guard, then give each kept notice to the
+ * callback. The callbacks run only AFTER the answer was read to 'Z' (or the
+ * connection was closed) and the transaction state is final, so a callback
+ * sees the finished state and cannot interrupt the stream. Returns 0, -1 with
+ * c->err set, or -2 for a re-entrant call (c->err NOT changed: it belongs to
+ * the call that is still running). */
+static int sw_exec(smartwire_conn *c, const char *sql)
+{
+    if (c->busy) return -2;
+    c->busy = 1;
+    int rc = sw_run(c, sql);
+    if (c->notice_fn)
+        for (int i = 0; i < c->nnotices; i++)
+            c->notice_fn(c->notice_arg, c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
+    c->busy = 0;
+    return rc;
 }
 
 /* The result a caller gets when the SQL ran but produced no statement result
@@ -1851,7 +1905,9 @@ static smartwire_result *sw_take(smartwire_conn *c, int i)
 
 smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
 {
-    if (sw_run(c, sql)) {
+    int rc = sw_exec(c, sql);
+    if (rc == -2) return NULL;                          /* re-entrant: refused */
+    if (rc) {
         results_clear(c);
         c->update_count = -1;
         return NULL;
@@ -1872,7 +1928,8 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
 
 smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
 {
-    int rc = sw_run(c, sql);
+    int rc = sw_exec(c, sql);
+    if (rc == -2) return NULL;                          /* re-entrant: refused */
     if (rc && c->nresults == 0) { c->update_count = -1; return NULL; }
     if (rc) {
         /* Statement k failed: hand out 1..k-1 first, then the error. */
@@ -1891,7 +1948,7 @@ smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
 
 smartwire_result *smartwire_next_result(smartwire_conn *c)
 {
-    if (!c) return NULL;
+    if (!c || c->busy) return NULL;                     /* re-entrant: refused */
     if (c->result_pos < c->nresults) {
         smartwire_result *r = sw_take(c, c->result_pos);
         c->result_pos++;
@@ -1999,6 +2056,7 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
                            int nparams, const char *const *params)
 {
     nz_buf out = {0};
+    if (c->busy) return NULL;                           /* (#153) re-entrant: refused */
     if (sw_render_params(c, sql, nparams, params, &out) != 0) {
         free(out.p);
         return NULL;
