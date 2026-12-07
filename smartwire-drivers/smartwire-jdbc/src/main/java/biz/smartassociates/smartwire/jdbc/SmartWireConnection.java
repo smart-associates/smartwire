@@ -86,6 +86,20 @@ final class SmartWireConnection implements Connection {
         InternalWireError(String msg, Throwable cause) { super(msg, cause); }
     }
 
+    /** The real Sender over a wire; a test (Guard160Test) drives it with a fake stream. */
+    static Sender wireSender(final WireConnection w) {
+        return new Sender() {
+            @Override public WireConnection.Result send(String sql) throws IOException {
+                try { return w.query(sql); }
+                // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
+                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
+            }
+            @Override public String txTag() { return w.lastTxTag; }
+            @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
+            @Override public boolean abortState() { return w.sawAbortState; }
+        };
+    }
+
     static InternalWireError internalWireError(WireConnection w, Throwable e) {
         LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error; the connection is closed", e);
         try { w.close(); } catch (IOException | RuntimeException ce) {
@@ -112,17 +126,7 @@ final class SmartWireConnection implements Connection {
         SessionSettings.Resolved settings = SessionSettings.resolve(sources, p.session, p.host, p.port, p.database);
         this.defaultQueryTimeout = settings.queryTimeoutSeconds;
         this.wire = new WireConnection();
-        final WireConnection w = this.wire;
-        this.sender = new Sender() {
-            @Override public WireConnection.Result send(String sql) throws IOException {
-                try { return w.query(sql); }
-                // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
-                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
-            }
-            @Override public String txTag() { return w.lastTxTag; }
-            @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
-            @Override public boolean abortState() { return w.sawAbortState; }
-        };
+        this.sender = wireSender(this.wire);
         // Set before connect(): the KRB5 branch inside connect() reads these
         // fields the moment the server asks for AUTH_REQ_KRB5, so they must
         // be populated ahead of the call, not after.

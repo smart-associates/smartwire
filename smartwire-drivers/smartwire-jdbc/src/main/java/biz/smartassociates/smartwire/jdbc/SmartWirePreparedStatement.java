@@ -194,7 +194,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private String rendered() throws SQLException {
         try { return render(); }
-        catch (RuntimeException | LinkageError e) { throw internal(e); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
     /** Number of '?' placeholders in the SQL that is sent. */

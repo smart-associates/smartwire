@@ -117,7 +117,7 @@ class SmartWireStatement implements Statement {
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
         try { return executeQueryImpl(sql); }
-        catch (RuntimeException | LinkageError e) { throw internal(e); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
     private ResultSet executeQueryImpl(String sql) throws SQLException {
@@ -132,7 +132,7 @@ class SmartWireStatement implements Statement {
     @Override
     public boolean execute(String sql) throws SQLException {
         try { return executeImpl(sql); }
-        catch (RuntimeException | LinkageError e) { throw internal(e); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
     private boolean executeImpl(String sql) throws SQLException {

@@ -169,8 +169,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
 
     /** yyyy-mm-dd, also the date part of a timestamp. */
     private static final java.util.regex.Pattern DATE = java.util.regex.Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})(?:[ T].*)?$");
-    /** hh:mm:ss, alone or after the date of a timestamp; a fraction or a zone offset may follow. */
-    private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:[.+-].*)?$");
+    /** hh:mm:ss, alone or after the date of a timestamp; a fraction may follow. A zone
+     *  offset (TIMETZ) does not match: dropping it would return a wrong time (review). */
+    private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?$");
 
     @Override public Date getDate(int c) throws SQLException {
         String v = cell(c);
