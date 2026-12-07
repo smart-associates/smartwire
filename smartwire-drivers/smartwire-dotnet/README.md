@@ -72,10 +72,12 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   connection. NPS 7.2 restarts when a client closes its socket while a
   query runs, so the driver never closes first.
 - After it sends the cancel request, the driver reads the cancel socket
-  until the server closes it (at most 5 s), as libpq does. The statement
-  call returns only after that, so a late cancel cannot fail the next
-  statement. A timeout can therefore take up to 5 s longer when the
-  server is slow to apply the cancel.
+  until the server closes it, as libpq does. One 5 s deadline covers the
+  dial and the read. The statement call returns only after that, so a
+  late cancel cannot fail the next statement. This applies to the query
+  timeout and to `Cancel()` from another thread. `Cancel()` with no
+  statement running sends nothing. A timeout can therefore take up to
+  5 s longer when the server is slow to apply the cancel.
 - A cancel that lands during `BEGIN` or `COMMIT` leaves the transaction
   state unknown. The driver then sends `ROLLBACK` with a 5 s deadline and
   writes a WARNING, so the connection is in autocommit again.

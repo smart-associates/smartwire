@@ -360,6 +360,27 @@ internal static class Wire155
             T.Check(f.CancelsDropped == 1 && f.CancelsApplied == 0, $"late cancel: the cancel reached an idle server: dropped {f.CancelsDropped}, applied {f.CancelsApplied}");
             T.Check(c.State == ConnectionState.Open, $"late cancel: the connection stays open: {c.State}");
         }
+        // 1b. F2 addendum 3: Cancel() from a second thread just as the
+        // statement ends by itself. The next statement gets its own answer.
+        for (int i = 0; i < 3; i++)
+        {
+            using var f = new Nps { LateCancelMs = 1500 };
+            using var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOWISH";
+            var other = Task.Run(() => { Thread.Sleep(1150 + 20 * i); cmd.Cancel(); });
+            string first = Time(() => { string r = "?"; string e = Err(() => r = Convert.ToString(cmd.ExecuteScalar())!); return e == "OK" ? r : e; });
+            other.Wait(10000);
+            string next = Time(() => Scalar(c, "SLOW"));
+            T.Check(first == "7", $"two threads #{i}: the statement that ended on its own keeps its answer: {first}");
+            T.Check(next == "1", $"two threads #{i}: the next statement returns its own answer, not 'Query was cancelled.': {next}");
+            T.Check(f.CancelsApplied == 0 && f.CancelsDropped <= 1, $"two threads #{i}: no cancel hit a statement: applied {f.CancelsApplied}, dropped {f.CancelsDropped}");
+            // Cancel() when idle sends nothing.
+            int before = f.CancelsDropped;
+            cmd.Cancel();
+            Thread.Sleep(1700);
+            T.Check(f.CancelsDropped == before && f.CancelsApplied == 0, $"two threads #{i}: Cancel() when idle sends nothing");
+        }
         // 2. A cancel during BEGIN (the server applied the BEGIN) and during
         // COMMIT (the transaction stays open): the driver rolls back.
         foreach (var kw in new[] { "BEGIN", "COMMIT" })

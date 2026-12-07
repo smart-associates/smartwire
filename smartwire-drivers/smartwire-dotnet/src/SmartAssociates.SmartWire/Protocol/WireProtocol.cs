@@ -992,12 +992,12 @@ public sealed class WireProtocol : IDisposable
     /// Query() call.</summary>
     internal bool LastCancelled { get { lock (_runLock) return _cancelSent; } }
 
-    /// <summary>F2 addendum 2: wait (with _runLock held) until no cancel
-    /// request is in progress. The cancel itself is bounded by
-    /// CancelConnectTimeout, so the wait has the same bound plus a margin.</summary>
+    /// <summary>F2 addendum 2 and 3: wait (with _runLock held) until no
+    /// cancel request is in progress, at most 5 s. Each cancel request has
+    /// one 5 s deadline for its dial, write and EOF read.</summary>
     private void WaitForCancels()
     {
-        var end = DateTime.UtcNow + CancelConnectTimeout + TimeSpan.FromSeconds(1);
+        var end = DateTime.UtcNow + CancelConnectTimeout;
         while (_cancelsInFlight > 0)
         {
             var left = end - DateTime.UtcNow;
@@ -1077,6 +1077,9 @@ public sealed class WireProtocol : IDisposable
     {
         // 9.9.3: every failure is a SmartWireException, and the socket is
         // closed on every path (using).
+        // F2 addendum 3: ONE deadline for the dial, the write and the EOF
+        // read, so the cancel cannot use up the drain deadline.
+        var end = DateTime.UtcNow + CancelConnectTimeout;
         using var tcp = new TcpClient();
         try
         {
@@ -1084,6 +1087,7 @@ public sealed class WireProtocol : IDisposable
                 throw new SmartWireException($"cancel: connect to {host}:{port} timed out after {CancelConnectTimeout.TotalSeconds:0} s");
             tcp.NoDelay = true;
             var s = tcp.GetStream();
+            s.WriteTimeout = Math.Max(1, (int)Math.Ceiling((end - DateTime.UtcNow).TotalMilliseconds));
             s.Write(packet);
             s.Flush();
             // F2 addendum 2 (as libpq): the server closes the cancel socket
@@ -1091,7 +1095,6 @@ public sealed class WireProtocol : IDisposable
             // deadline, so the caller cannot send its next statement before
             // the cancel lands (a late cancel would fail that statement).
             var buf = new byte[64];
-            var end = DateTime.UtcNow + CancelConnectTimeout;
             while (true)
             {
                 int left = (int)Math.Ceiling((end - DateTime.UtcNow).TotalMilliseconds);
