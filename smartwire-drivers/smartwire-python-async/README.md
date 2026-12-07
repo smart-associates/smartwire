@@ -86,7 +86,12 @@ rolls the transaction back after the drain. `close()` during a running
 statement also cancels and drains first.
 
 The reason: NPS 7.2 aborts the backend and restarts the whole system when a
-client closes its socket while a query runs. A protocol or decode error
+client closes its socket while a query runs.
+
+Run `await conn.close()` before the event loop ends. At the end of
+`asyncio.run()` the loop cancels every task that still runs, also a drain.
+The driver must then close the socket while a query may still run, and it
+logs a WARNING. A protocol or decode error
 still closes the connection at once, because the stream position is unknown.
 
 ## TLS forward secrecy

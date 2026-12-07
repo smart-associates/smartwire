@@ -62,6 +62,9 @@ class FakeNps:
         self.events = []          # ("sql", text) / ("cancel", pid, key) / ("eof",)
         self.cancelled = asyncio.Event()
         self.ignore_cancel = False
+        self.late_cancel = False     # apply the cancel late, as a busy server can
+        self.pending_cancel = False
+        self.hang_rollback = False
 
     async def serve(self, reader, writer):
         try:
@@ -73,13 +76,28 @@ class FakeNps:
                 self.events.append(("cancel", pid, key))
                 if (pid, key) == (PID, KEY) and not self.ignore_cancel:
                     self.cancelled.set()
+                if self.late_cancel:
+                    # The cancel is still in progress for 0.3 s; a statement
+                    # that arrives in that time is cancelled. The server
+                    # closes the cancel socket when it is done.
+                    self.pending_cancel = True
+                    await asyncio.sleep(0.3)
+                    self.pending_cancel = False
+                    self.events.append(("cancel done",))
                 return
             await reader.readexactly(4)
             while True:
                 sql = (await reader.readuntil(b"\0"))[:-1].decode()
                 self.events.append(("sql", sql))
                 u = sql.upper()
-                if u == "HANG":
+                if self.pending_cancel:
+                    writer.write(frame("E", b"ERROR:  Query was cancelled.\n\0") + z())
+                elif u == "QUICK":   # ends by itself just after the caller's timeout
+                    await asyncio.sleep(0.15)
+                    writer.write(select("quick") + z())
+                elif u == "ROLLBACK" and self.hang_rollback:
+                    await asyncio.sleep(30)
+                elif u == "HANG":
                     self.cancelled.clear()
                     try:
                         await asyncio.wait_for(self.cancelled.wait(), 30)
@@ -222,13 +240,74 @@ async def t_protocol_error_closes_at_once(conn, nps):
     check(not any(e[0] == "cancel" for e in nps.events), "no cancel request for a decode error")
 
 
+async def t_late_cancel(conn, nps):
+    # The timeout fires while QUICK ends by itself. The cancel request must
+    # not cancel the NEXT statement: the driver reads the cancel socket to
+    # its end (the server is done) before the next statement may run.
+    nps.late_cancel = True
+    await timed_out(conn, "QUICK", 0.1)
+    r = await conn.query("SELECT 42")
+    check(r.rows == [["42"]], f"the next statement gets its own answer: {r.rows}")
+    check(nps.events.index(("cancel done",)) < nps.events.index(("sql", "SELECT 42")),
+          f"the next statement waits for the cancel to end: {nps.events}")
+
+
+async def t_cancel_after_begin_completed(conn, nps):
+    # A cancel that lands in the same step as BEGIN's 'Z': no drain runs,
+    # but the transaction is open. transaction() must roll it back.
+    real_begin = conn.begin
+
+    async def begin_then_cancelled():
+        await real_begin()
+        raise asyncio.CancelledError()
+    conn.begin = begin_then_cancelled
+    try:
+        async with conn.transaction():
+            check(False, "the block must not run")
+    except asyncio.CancelledError:
+        pass
+    sqls = [e[1] for e in nps.events if e[0] == "sql"]
+    check(sqls == ["BEGIN", "ROLLBACK"] and not conn.in_transaction, f"rolled back: {sqls}")
+
+
+async def t_recovery_rollback_deadline(conn, nps):
+    # The ROLLBACK after a cancelled transaction() block has a deadline.
+    nps.hang_rollback = True
+    old = smartwire_async._DRAIN_SECONDS
+    smartwire_async._DRAIN_SECONDS = 0.5
+
+    async def body():
+        async with conn.transaction():
+            await conn.query("HANG")
+    try:
+        try:
+            await asyncio.wait_for(body(), 0.2)
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await asyncio.wait_for(conn.query("SELECT 1"), 5)
+            check(False, "a ROLLBACK that does not end closes the connection")
+        except SmartWireError as e:
+            check("closed" in str(e), str(e))
+        except asyncio.TimeoutError:
+            check(False, "the recovery ROLLBACK has no deadline")
+        check(not conn.in_transaction, "flags cleared")
+    finally:
+        smartwire_async._DRAIN_SECONDS = old
+
+
 async def main():
-    tests = [(t_cancel_request_then_drain, True), (t_busy_until_drained, True),
+    tests = [(t_late_cancel, True), (t_cancel_after_begin_completed, True),
+             (t_recovery_rollback_deadline, True),
+             (t_cancel_request_then_drain, True), (t_busy_until_drained, True),
              (t_drain_timeout_closes, True), (t_no_key_drains, False),
              (t_close_during_query, True), (t_transaction_block_cancel, True),
              (t_protocol_error_closes_at_once, True)]
     failed = 0
+    only = sys.argv[1:]
     for t, key in tests:
+        if only and t.__name__ not in only:
+            continue
         try:
             await with_conn(t, key)
             print(f"ok {t.__name__}")

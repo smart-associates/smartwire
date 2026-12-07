@@ -466,6 +466,12 @@ class Connection:
         """#156 (class F): the stream is out of step. Close the connection so
         that no later call reads the rest of this answer as its own. The
         server rolls back an open transaction when the connection closes."""
+        if not getattr(self, "_in_step", True) and not getattr(self, "_closed", False):
+            # #188: NPS 7.2 aborts the backend and restarts the system when a
+            # socket closes while a query runs. Say so in the log.
+            _log.warning("smartwire_async: closing the connection to %s while a query still runs"
+                         " (NPS 7.2 restarts in this case); call 'await conn.close()' before the"
+                         " event loop ends", self.host)
         self._closed = True
         self._in_tx = self._tx_failed = False
         self._ext_refused = None
@@ -728,11 +734,21 @@ class Connection:
             _log.warning("smartwire_async: the cancel request of a TLS session goes in plaintext"
                          " (NPS has no TLS on a cancel socket); an observer can learn the cancel"
                          " key of this session, not its data")
-        _r, w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port),
-                                       _CANCEL_CONNECT_SECONDS)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _CANCEL_CONNECT_SECONDS
+        r, w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port),
+                                      _CANCEL_CONNECT_SECONDS)
         try:
             w.write(struct.pack(">iiii", 16, _CANCEL_REQUEST_CODE, pid, key))
             await w.drain()
+            # Read the cancel socket to its end, as libpq does: the server
+            # closes it when it has applied the cancel. Without this wait a
+            # late cancel can stop the NEXT statement of this session.
+            try:
+                await asyncio.wait_for(r.read(), max(deadline - loop.time(), 0.1))
+            except asyncio.TimeoutError:
+                _log.warning("smartwire_async: the server did not close the cancel socket within"
+                             " %.0f s", _CANCEL_CONNECT_SECONDS)
         finally:
             w.close()
 
@@ -768,7 +784,14 @@ class Connection:
             if not self._closed and not self._in_step:
                 self._abandon()
             if self._rollback_after_recovery and self._in_tx and not self._closed:
-                await self._exec("ROLLBACK")   # the transaction() block was cancelled
+                # The transaction() block was cancelled. A ROLLBACK that does
+                # not end in time closes the connection (the server rolls back).
+                try:
+                    await asyncio.wait_for(self._exec("ROLLBACK"), _DRAIN_SECONDS)
+                except asyncio.TimeoutError:
+                    _log.warning("smartwire_async: ROLLBACK after the cancel did not end within"
+                                 " %.0f s; closing the connection", _DRAIN_SECONDS)
+                    self._abandon()
         except asyncio.CancelledError:
             # The event loop stops this task (for example at shutdown).
             work.cancel()
@@ -1008,8 +1031,13 @@ class Connection:
         try:
             await self.begin()
         except asyncio.CancelledError:
-            # #188: BEGIN may still complete while the driver drains it.
-            self._rollback_after_drain()
+            # #188: BEGIN may still complete while the driver drains it. If
+            # the cancel came in the same step as BEGIN's 'Z', no drain runs
+            # and the transaction is already open: roll it back here.
+            if self._recovery is not None and not self._recovery.done():
+                self._rollback_after_drain()
+            elif self._in_tx and not self._closed:
+                await self.rollback()
             raise
         try:
             yield self
