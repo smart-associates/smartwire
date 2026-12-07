@@ -538,6 +538,10 @@ public sealed class WireProtocol : IDisposable
 
         // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
         // upgrade the stream in place; 'N' = proceed in the clear.
+        // #134 amendment 2: with RequireForwardSecrecy, "prefer unsecured"
+        // (0, the default) asks for TLS like "prefer secured" (2); NPS
+        // answers 'N' to level 0 even when it offers TLS.
+        if (RequireForwardSecrecy && securityLevel == 0) securityLevel = 2;
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
         // The answer byte is CLEARTEXT: an on-path attacker can flip 'S' to
@@ -557,7 +561,7 @@ public sealed class WireProtocol : IDisposable
         {
             Dispose();
             throw new SmartWireException(NoTlsForForwardSecrecy
-                + $" RequireForwardSecrecy=true, SecurityLevel={securityLevel}; use SecurityLevel=3 to demand TLS.");
+                + $" RequireForwardSecrecy=true, requested SecurityLevel={securityLevel}.");
         }
         if (sec == 'S')
         {

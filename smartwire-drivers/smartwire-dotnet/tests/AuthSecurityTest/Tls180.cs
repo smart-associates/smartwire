@@ -58,8 +58,15 @@ internal static class Tls180
                 Stream ns = new NetworkStream(s, true);
                 while (true)
                 {
-                    var (op, _) = Frame(ns);
-                    if (op == 11) { ns.WriteByte((byte)'S'); ns.Flush(); continue; }
+                    var (op, body) = Frame(ns);
+                    if (op == 11)
+                    {
+                        // Like NPS: TLS only when the client prefers or demands it.
+                        RequestedLevel = (body[2] << 24) | (body[3] << 16) | (body[4] << 8) | body[5];
+                        ns.WriteByte((byte)(RequestedLevel >= 2 ? 'S' : 'N'));
+                        ns.Flush();
+                        continue;
+                    }
                     if (op == 12) break;
                     ns.WriteByte((byte)'N');
                     ns.Flush();
@@ -107,8 +114,14 @@ internal static class Tls180
                     ssl.Flush();
                 }
             }
+            catch (EndOfStreamException) { SawEof = true; }
             catch (Exception) { /* client closed */ }
         }
+
+        /// <summary>The level in the client's TLS negotiation frame.</summary>
+        public volatile int RequestedLevel = -1;
+        /// <summary>The client closed the socket (EOF at the server).</summary>
+        public volatile bool SawEof;
 
         private static (int op, byte[] body) Frame(Stream s)
         {
@@ -195,6 +208,8 @@ internal static class Tls180
             lock (f.HsOps) ops = new List<int>(f.HsOps);
             T.Check(e.Contains(Want), $"#134 RequireForwardSecrecy=true{level}: a server that declines TLS is refused: {e}");
             T.Check(!ops.Contains(3) && ops.LastOrDefault() == 11, $"#134 RequireForwardSecrecy=true{level}: no login byte reaches the server: [{string.Join(",", ops)}]");
+            Thread.Sleep(300);
+            T.Check(f.SawEof, $"#134 RequireForwardSecrecy=true{level}: the refusal closes the socket: EOF at the server");
         }
         {
             using var f = new Wire155.Nps();
@@ -236,6 +251,16 @@ internal static class Tls180
                 $"#134 RequireForwardSecrecy=true refuses a static RSA session, naming protocol and cipher: {e}");
             var ops = f.Ops();
             C(ops.Count == 0, $"#134 the refusal sends nothing after TLS (no USER, no password): [{string.Join(",", ops)}]");
+            C(f.SawEof, "#134 the refusal closes the socket: EOF at the server");
+        }
+        // #134 amendment 2: with the key, "prefer unsecured" (0, the default)
+        // ASKS for TLS like "prefer secured", so a server that offers TLS
+        // connects over TLS.
+        foreach (var lvl in new[] { ";SecurityLevel=0", ";SecurityLevel=2" })
+        {
+            using var f = new TlsNps(Mode.Ecdhe);
+            string e = Open(f, lvl + ";RequireForwardSecrecy=true");
+            C(e == "OK" && f.RequestedLevel == 2, $"#134 RequireForwardSecrecy=true{lvl} asks for TLS (level {f.RequestedLevel}) and connects over ECDHE: {e}; server: {f.ServerError}");
         }
         foreach (var mode in new[] { Mode.Ecdhe, Mode.Tls13 })
         {

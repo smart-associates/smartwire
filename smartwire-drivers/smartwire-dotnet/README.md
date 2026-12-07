@@ -64,8 +64,10 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   the driver closes the socket before the USER frame and fails with
   "require_forward_secrecy needs a TLS session, but the server declined
   TLS (or the security level allows cleartext); the connection was closed
-  before authentication.". With `SecurityLevel=1` (only unsecured) the
-  driver fails at once, with no network I/O. Use `SecurityLevel=3`.
+  before authentication.". With the key, `SecurityLevel=0` (prefer
+  unsecured, the default) asks the server for TLS, as `SecurityLevel=2`
+  does. With `SecurityLevel=1` (only unsecured) the driver fails at once,
+  with no network I/O. Every refusal closes the socket.
 - Cancel and query timeout: the driver sends the NPS cancel request and
   reads the reply to its end, so the connection stays usable. If the
   server does not end the statement within 10 s, the driver closes the

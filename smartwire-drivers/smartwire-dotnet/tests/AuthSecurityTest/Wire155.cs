@@ -33,6 +33,8 @@ internal static class Wire155
         /// (1 begin, 2 database, 11 TLS negotiation, 3 USER, ...).</summary>
         public readonly List<int> HsOps = new();
         public bool Accepted;
+        /// <summary>The client closed the socket during the handshake.</summary>
+        public volatile bool SawEof;
         /// <summary>F2 addendum 2: when 0 or more, the fake accepts cancel
         /// sockets and applies each cancel this many ms after it arrives, to
         /// the statement that runs THEN (none: the cancel is dropped), and
@@ -141,6 +143,7 @@ internal static class Wire155
                     if (sql.StartsWith("UNLOAD ")) Read(ns, 4);
                 }
             }
+            catch (EndOfStreamException) { SawEof = true; }
             catch (Exception) { /* client closed */ }
         }
 
