@@ -51,6 +51,9 @@ extern "C" {
     fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
     fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
     fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
+    // --- (#179) the reason of a failed handshake ---------------------------
+    fn ERR_get_error() -> c_ulong;
+    fn ERR_error_string_n(e: c_ulong, buf: *mut i8, len: usize);
     fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     fn SSL_CTX_set_cipher_list(ctx: *mut SSL_CTX, list: *const i8) -> c_int;
@@ -293,9 +296,14 @@ impl SslStream {
             let rc = SSL_connect(ssl);
             if rc != 1 {
                 let code = SSL_get_error(ssl, rc);
+                let reasons = take_err_reasons();
+                // (#179) A protocol-version failure first, in every mode: the
+                // server offers only TLS 1.0 or 1.1, below the driver's floor.
+                let detail = if is_protocol_version_failure(&reasons) {
+                    format!("{TLS_VERSION_FIX} (OpenSSL: {})", reasons.join("; "))
                 // Report the VERIFICATION reason when we asked to verify: the bare
                 // SSL_get_error code sends people hunting the wrong thing.
-                let detail = if effective != SslVerify::None {
+                } else if effective != SslVerify::None {
                     let vr = SSL_get_verify_result(ssl);
                     let s = X509_verify_cert_error_string(vr);
                     let reason = if s.is_null() { String::new() }
@@ -308,7 +316,7 @@ impl SslStream {
                          certificate has no subjectAltName and is long expired, so neither \
                          ca nor full can pass against one until it is rotated.")
                 } else {
-                    format!("TLS handshake failed (SSL_get_error {code})")
+                    format!("TLS handshake failed (SSL_get_error {code}; OpenSSL: {})", reasons.join("; "))
                 };
                 SSL_free(ssl); SSL_CTX_free(ctx);
                 return Err(Error(detail));
@@ -354,6 +362,35 @@ unsafe fn peer_verified(ssl: *mut SSL) -> bool {
     if cert.is_null() { return false; }
     X509_free(cert);
     SSL_get_verify_result(ssl) == 0
+}
+
+/// (#179) The error of a protocol-version failure names the fix.
+pub(crate) const TLS_VERSION_FIX: &str = "TLS handshake failed: the server offers only TLS 1.0 or 1.1, \
+    and the driver requires TLS 1.2 or higher. Fix: set enable_tls_v12 = true in postgresql.conf \
+    (NPS 7.x) and restart";
+
+/// Take the OpenSSL error queue as text, oldest first (it also clears it).
+unsafe fn take_err_reasons() -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let e = ERR_get_error();
+        if e == 0 { break; }
+        let mut buf = [0i8; 256];
+        ERR_error_string_n(e, buf.as_mut_ptr(), buf.len());
+        out.push(std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+    }
+    out
+}
+
+/// (#179) The OpenSSL reasons of a protocol-version failure: the client
+/// floor ("unsupported protocol", "no protocols available") or the server
+/// alert ("tlsv1 alert protocol version", "wrong version number").
+fn is_protocol_version_failure(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        ["unsupported protocol", "protocol version", "no protocols available",
+         "wrong version number", "version too low"].iter().any(|k| r.contains(k))
+    })
 }
 
 /// The cipher list for ca and full modes. `!aNULL:!eNULL` keep
@@ -517,10 +554,25 @@ pub(crate) mod tests {
         for args in [["-tls1", "-cipher", "AES256-SHA:@SECLEVEL=0"], ["-tls1_1", "-cipher", "AES256-SHA:@SECLEVEL=0"]] {
             let mut a = vec!["-key", &key, "-cert", &cert];
             a.extend(args);
-            let r = tls_to(&a, &SslVerify::None, None);
-            assert!(r.is_err(), "{args:?}: a session below TLS 1.2 must be refused");
+            // (#179 owner decision) The error names the fix, in every mode.
+            for mode in [SslVerify::None, SslVerify::Ca] {
+                let root = if mode == SslVerify::Ca { Some(cert.as_str()) } else { None };
+                let e = tls_to(&a, &mode, root).err().expect("a session below TLS 1.2 must be refused");
+                assert!(e.0.contains("set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"),
+                        "{args:?} {mode:?}: {}", e.0);
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (#179) Only a protocol-version reason gives the enable_tls_v12 advice.
+    #[test]
+    fn protocol_version_failure_is_told_apart() {
+        let r = |s: &str| vec![s.to_string()];
+        assert!(is_protocol_version_failure(&r("error:0A000102:SSL routines::unsupported protocol")));
+        assert!(is_protocol_version_failure(&r("error:0A00042E:SSL routines::tlsv1 alert protocol version")));
+        assert!(!is_protocol_version_failure(&r("error:0A000086:SSL routines::certificate verify failed")));
+        assert!(!is_protocol_version_failure(&[]));
     }
 
     /// The cipher lists use security level 1, never 0.
