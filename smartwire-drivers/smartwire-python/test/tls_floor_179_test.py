@@ -12,7 +12,10 @@ OpenSSL security level 0) and checks:
   securityLevel 3 and 2 (no cleartext fallback);
 - an ssl={'ciphers': ...} override that permits old suites does not lower
   the protocol floor;
-- a TLS 1.2 server still connects.
+- a TLS 1.2 server still connects;
+- a server that answers 'S' and then sends non-TLS bytes (a plaintext
+  error, a proxy, the wrong port) does NOT get the enable_tls_v12 text:
+  OpenSSL reports WRONG_VERSION_NUMBER for it (#205 review).
 
 Uses the fake NPS TLS server of forward_secrecy_134_test.py.
 Run: python3 test/tls_floor_179_test.py
@@ -102,6 +105,67 @@ def _reexec_if_needed(crt, key):
              + sys.argv[1:])
 
 
+class NonTlsAfterS(fs.FakeNpsTls):
+    """Answers SSL_NEGOTIATE with 'S', then sends a plaintext error frame
+    instead of a TLS ServerHello."""
+    REPLY = b"EFATAL:  no pg_hba.conf entry for host 127.0.0.1\x00"
+
+    def __init__(self):
+        super().__init__(None)
+
+    def run(self):
+        c, _ = self.sock.accept()
+        try:
+            self.frame(c)                 # handshake version
+            c.sendall(b"N")
+            self.frame(c)                 # database
+            c.sendall(b"N")
+            body = self.frame(c)          # SSL_NEGOTIATE
+            self.level = fs.struct.unpack(">hi", body[:6])[1]
+            c.sendall(b"S")
+            self.frame(c)                 # SSL_CONNECT
+            c.recv(4096)                  # the ClientHello
+            c.sendall(self.REPLY)
+            self._record(c)
+        except Exception as e:            # reported by the test
+            self.error = e
+        finally:
+            c.close()
+            self.sock.close()
+
+
+def non_tls(level):
+    srv = NonTlsAfterS()
+    srv.start()
+    err = None
+    try:
+        fs.smartwire.connect(user="DUMMYUSER", host="127.0.0.1",
+                             port=srv.port, database="db", password="pw",
+                             timeout=10, securityLevel=level)
+    except Exception as e:
+        err = e
+    srv.join(10)
+    return srv, err
+
+
+def check_non_tls():
+    for level in (3, 2):
+        srv, err = non_tls(level)
+        text = str(err)
+        check(isinstance(err, core.InterfaceError)
+              and "enable_tls_v12" not in text
+              and "non-TLS bytes" in text,
+              "non-TLS server, level %d: no enable_tls_v12 advice: %r"
+              % (level, err))
+        check("pg_hba.conf" in text, "non-TLS server, level %d: the error "
+              "shows the server's bytes: %r" % (level, err))
+        check(b"DUMMYUSER" not in srv.after and srv.eof is True,
+              "non-TLS server, level %d: no login byte, closed: %r eof=%r"
+              % (level, srv.after, srv.eof))
+    print("ok   non-TLS bytes after 'S': no enable_tls_v12 advice, the "
+          "bytes are shown: %s" % err)
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         _reexec_if_needed(*fs.make_cert(d))
@@ -143,6 +207,8 @@ def main():
             print("ok   a TLS 1.2 server still connects")
     finally:
         ssl.create_default_context = _orig
+
+    check_non_tls()
 
     from smartwire import handshake
     check(handshake.TLS_MIN_VERSION == ssl.TLSVersion.TLSv1_2,

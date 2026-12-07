@@ -3,6 +3,7 @@
 # under the Apache License 2.0 (see LICENSE).
 
 import base64
+import logging
 import ssl
 from getpass import getuser
 from hashlib import md5
@@ -145,9 +146,15 @@ TLS_CIPHERS = ("ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:ECDHE+AES:DHE+AES:"
 
 _NO_CIPHER = ("NO_SHARED_CIPHER", "NO_CIPHERS_AVAILABLE",
               "NO_SUITABLE_SIGNATURE_ALGORITHM")
-_NO_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
-                "WRONG_VERSION_NUMBER", "NO_PROTOCOLS_AVAILABLE",
-                "VERSION_TOO_LOW", "VERSION_TOO_HIGH")
+# #179: a real protocol-version refusal. The server (alert) or the client
+# (ServerHello below the TLS 1.2 minimum) refused the version.
+_OLD_PROTOCOL = ("UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION",
+                 "NO_PROTOCOLS_AVAILABLE", "VERSION_TOO_LOW")
+# #205 review: OpenSSL reports WRONG_VERSION_NUMBER when the first bytes
+# after 'S' are not a TLS record at all (a plaintext error frame, a proxy,
+# the wrong port). enable_tls_v12 does not fix that.
+_NOT_TLS = ("WRONG_VERSION_NUMBER", "PACKET_LENGTH_TOO_LONG",
+            "HTTP_REQUEST", "RECORD_LAYER_FAILURE")
 
 
 # #179 (owner decision): every driver refuses TLS 1.0 and TLS 1.1. Python
@@ -168,8 +175,9 @@ def tls_floor(ssl_context):
         ssl_context.minimum_version = TLS_MIN_VERSION
 
 
-def tls_failure_cause(err):
-    """#202: the cause of a failed TLS handshake, in words."""
+def tls_failure_cause(err, peer_bytes=b""):
+    """#202: the cause of a failed TLS handshake, in words. peer_bytes are
+    server bytes that OpenSSL did not read, for a non-TLS answer."""
     reason = (getattr(err, "reason", None) or "").upper()
     if (isinstance(err, ssl.SSLCertVerificationError)
             or "CERTIFICATE_VERIFY_FAILED" in reason):
@@ -180,9 +188,40 @@ def tls_failure_cause(err):
         # The server's alert does not say which parameter failed.
         return ("no shared cipher or other handshake parameter with the "
                 "server")
-    if reason in _NO_PROTOCOL:
+    if reason in _OLD_PROTOCOL:
         return TLS_VERSION_HINT
+    if reason in _NOT_TLS:
+        text = ("the server answered with non-TLS bytes (wrong port, a "
+                "proxy, or a plaintext error message)")
+        if peer_bytes:
+            # OpenSSL has read the first record header (5 bytes).
+            text += ("; the server bytes after the first 5: %r"
+                     % peer_bytes)
+        return text
+    if reason == "VERSION_TOO_HIGH":
+        return "no shared TLS protocol version with the server"
     return "TLS error " + (reason or type(err).__name__)
+
+
+def _dup_or_none(sock):
+    """A second descriptor for sock, or None (a test double has none)."""
+    try:
+        return sock.dup()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _unread_bytes(peek, limit=80):
+    """Server bytes that OpenSSL did not read, for an error message only.
+    A short wait: the server sent them before the handshake failed."""
+    if peek is None:
+        return b""
+    try:
+        peek.settimeout(0.2)
+        return peek.recv(limit, socket.MSG_PEEK)
+    except (OSError, ValueError) as e:
+        logging.getLogger(__name__).debug("no server bytes to show: %s", e)
+        return b""
 
 
 def forward_secret(protocol, cipher):
@@ -474,6 +513,10 @@ class Handshake():
             self._sock.flush()
 
             if information == HSV2_SSL_CONNECT:
+                # #205 review: a second descriptor for the TCP session, so
+                # that a failed handshake can show the server's non-TLS
+                # bytes. wrap_socket closes its own descriptor on failure.
+                peek = _dup_or_none(self._usock)
                 try:
                     # #74: in full mode bind the verified chain to the host
                     # the caller dialled; before, no name was ever checked.
@@ -490,11 +533,16 @@ class Handshake():
                     # #202: name the cause. Before, this read only "Error in
                     # handshake". The handshake has started, so there is no
                     # fallback to cleartext at any securityLevel.
+                    peer_bytes = _unread_bytes(peek)
                     self.close_hard()
                     raise core.InterfaceError(
                         "TLS handshake failed: %s (%s); the connection was "
                         "closed before authentication"
-                        % (tls_failure_cause(tls_err), tls_err)) from tls_err
+                        % (tls_failure_cause(tls_err, peer_bytes), tls_err)
+                    ) from tls_err
+                finally:
+                    if peek is not None:
+                        peek.close()
                 self._check_forward_secrecy()
 
             if information != 0:
