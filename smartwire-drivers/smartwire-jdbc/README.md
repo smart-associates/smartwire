@@ -71,6 +71,22 @@ The driver offers only TLS 1.3 and TLS 1.2, even when the JVM's
 TLS 1.0 or 1.1 fails the connect before any login byte. The error names the
 fix: set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart.
 
+## JVM requirement for NPS 7.x over TLS (#216)
+
+NPS 7.x offers only static-RSA key exchange (`TLS_RSA_*`). Upstream JDK
+builds, such as Temurin, disable `TLS_RSA_*` in `jdk.tls.disabledAlgorithms`,
+so a TLS connection to NPS 7.x fails. RHEL OpenJDK follows the system crypto
+policy, which allows it. NPS 11.x uses ECDHE and works with every JVM.
+
+- The driver does not change `jdk.tls.disabledAlgorithms`: it applies to the
+  whole JVM.
+- When the handshake fails and the JVM disables `TLS_RSA_*`, the error names
+  this cause and the fix. No login byte is sent, and there is no cleartext
+  fallback.
+- Fix: start the JVM with `-Djava.security.properties=<file>`. The file sets
+  `jdk.tls.disabledAlgorithms` to the JVM's list without `TLS_RSA_*`.
+  `smartwire-drivers/TLS-CERTIFICATES.md` section 5 gives the steps.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other

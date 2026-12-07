@@ -72,6 +72,8 @@ LIVE_TESTS=(
   "CancelDrainE2E:SMARTWIRE_TEST_HOSTS"
   # #134: forward-secrecy WARNING, and requireForwardSecrecy refusal (NPS 7.2) or connect (NPS 11.2).
   "biz.smartassociates.smartwire.jdbc.ForwardSecrecyE2E:SMARTWIRE_TEST_HOSTS"
+  # #216: TLS connect and SELECT 1; refusal names the fix when the JVM disables TLS_RSA_* (NPS 7.x).
+  "biz.smartassociates.smartwire.jdbc.StaticRsaE2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

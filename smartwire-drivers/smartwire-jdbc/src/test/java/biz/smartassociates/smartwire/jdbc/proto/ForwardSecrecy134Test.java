@@ -21,6 +21,8 @@ public class ForwardSecrecy134Test {
     static final String RSA = "TLS_RSA_WITH_AES_256_CBC_SHA256";
     static final String ECDHE = "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384";
     static javax.net.ssl.SSLContext serverCtx;
+    /** Fake cipher list value: answer the ClientHello with handshake_failure (#216). */
+    static final String NO_COMMON_SUITE = "no-common-suite";
     static final List<String> warnings = Collections.synchronizedList(new ArrayList<>());
 
     /**
@@ -242,6 +244,15 @@ public class ForwardSecrecy134Test {
                         if (op == Wire.HSV2_SSL_NEGOTIATE) {
                             level = ((body[2] & 0xFF) << 24) | ((body[3] & 0xFF) << 16) | ((body[4] & 0xFF) << 8) | (body[5] & 0xFF);
                             out.write(answer); out.flush();
+                        } else if (op == Wire.HSV2_SSL_CONNECT && ciphers != null && NO_COMMON_SUITE.equals(ciphers[0])) {
+                            // #216: as NPS 7.x when the client offers no static-RSA
+                            // suite: read the ClientHello record, answer with the
+                            // fatal handshake_failure alert (40), and stop.
+                            byte[] hdr = in.readNBytes(5);
+                            in.readNBytes(((hdr[3] & 0xFF) << 8) | (hdr[4] & 0xFF));
+                            out.write(new byte[]{21, 3, 3, 0, 2, 2, 40});
+                            out.flush();
+                            tls = true;
                         } else if (op == Wire.HSV2_SSL_CONNECT) {
                             javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket) serverCtx.getSocketFactory()
                                 .createSocket(s, null, s.getPort(), false);
