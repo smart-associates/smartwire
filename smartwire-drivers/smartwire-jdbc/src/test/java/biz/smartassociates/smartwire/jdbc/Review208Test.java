@@ -32,6 +32,7 @@ public class Review208Test {
         batchHasOneTimeout();
         threadsHaveNoContextLoader();
         drainCloseOffTheTimerThread();
+        drainDeadlineDoesNotHitTheNextRun();
         cancelHitsALaterCommit();
         cancelInsideAManualTransaction();
         System.out.println("Review208Test: " + checks + " checks passed");
@@ -225,6 +226,38 @@ public class Review208Test {
             try { s.execute("TRICKLE"); fail("TRICKLE returned"); } catch (SQLException e) { /* closed by the deadline */ }
             expect("drain close: on a cancel thread, outside the cancel lock",
                 "smartwire-query-cancel lock=false".equals(where.get()), String.valueOf(where.get()));
+        } finally {
+            SmartWireConnection.beforeDrainCloseForTests = null;
+            SmartWireConnection.drainDeadlineMs = old;
+        }
+    }
+
+    /**
+     * Security review of #208 (race): the drain deadline of run 1 fires, and
+     * between its check and its close run 1 ends and run 2 starts. The close
+     * is bound to run 1's query, so run 2 must not be aborted.
+     */
+    static void drainDeadlineDoesNotHitTheNextRun() throws Exception {
+        long old = SmartWireConnection.drainDeadlineMs;
+        SmartWireConnection.drainDeadlineMs = 1500;
+        try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
+            f.ignoreCancels = 2;   // the first cancel and the second one at half the deadline
+            SmartWireConnection.beforeDrainCloseForTests = () -> {
+                SmartWireConnection.beforeDrainCloseForTests = null;
+                f.trickleEnd.countDown();   // run 1 ends by itself now
+                long until = System.currentTimeMillis() + 5000;
+                while (!(f.running && f.queries.contains("WAIT1500")) && System.currentTimeMillis() < until) {
+                    try { Thread.sleep(10); } catch (InterruptedException e) { return; }
+                }
+            };
+            s.setQueryTimeout(1);
+            try { s.execute("TRICKLEEND"); } catch (SQLException e) { System.out.println("run 1: " + e.getMessage()); }
+            s.setQueryTimeout(0);
+            try {
+                s.execute("WAIT1500");   // run 2 starts while the drain task of run 1 waits in the hook
+                expect("drain race: run 2 ends normally", true, "");
+            } catch (SQLException e) { fail("drain race: the drain deadline of run 1 aborted run 2: " + e); }
+            expect("drain race: the session stays open", !c.isClosed(), "");
         } finally {
             SmartWireConnection.beforeDrainCloseForTests = null;
             SmartWireConnection.drainDeadlineMs = old;
