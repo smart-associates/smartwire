@@ -30,6 +30,22 @@ or OTP 28.
 :ok = SmartWire.close(conn)
 ```
 
+Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
+(connect option, default 30 000). When a statement runs longer, the driver
+does not close the socket, because NPS 7.2 restarts when a client closes
+mid-query. It sends the NPS cancel request on a new connection (in
+plaintext, as NPS requires; it carries only the session key), reads the
+answer to its end within 10 s, rolls back a transaction that a cancelled
+`BEGIN` or `COMMIT` left open, and returns `{:error, "timeout: ..."}`. Only
+if that fails does it close the connection. `SmartWire.cancel(conn)` stops
+a running statement from another process. If the statement has not ended
+5 s after the cancel request, the driver sends it once more, because a first
+cancel can be lost. The cancel request goes to the connected peer address,
+not to a new DNS lookup. `SmartWire.close(conn)` from another process while
+a statement runs cancels and drains that statement first. A process that is
+killed while its statement runs still closes the socket (the socket belongs
+to it).
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
