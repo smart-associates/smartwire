@@ -377,16 +377,22 @@ module SmartWire
           raise Error, format('unexpected message type 0x%02x', r.ord)
         end
       end
-    rescue StandardError
+    rescue *DRIVER_ERRORS
       driver_error = true
       raise
     ensure
       unload_file&.close # never leak the handle on an error path
-      # #188: an interrupt at a position that is not a message boundary (an
-      # external-table exchange, a partial write): the stream is out of step.
-      if @busy && !driver_error && @s
-        warn 'smartwire: WARNING - interrupted inside an external-table exchange; ' \
-             'closing the connection'
+      # #188: the statement did not reach 'Z' and was not drained. Either a
+      # driver or transport error (the stream is broken: rule F), or an
+      # interrupt at a position that is not a message boundary (an
+      # external-table exchange, a partial write). The stream is out of step.
+      if @busy && @s
+        warn(if driver_error
+               'smartwire: WARNING - driver error during the statement; closing the connection'
+             else
+               'smartwire: WARNING - interrupted inside an external-table exchange; ' \
+               'closing the connection'
+             end)
         close_quietly
       end
     end
@@ -400,6 +406,9 @@ module SmartWire
     # timeout gem 0.1 unwinds with throw, which no rescue clause sees.
     # Driver and transport errors propagate unchanged.
     STANDARD_TYPES = 'ZCTDXYNPLEIK'
+    # The exceptions that the driver and its transport raise. Every other
+    # exception during a statement is treated as an interrupt (#188).
+    DRIVER_ERRORS = [Error, IOError, SystemCallError, OpenSSL::SSL::SSLError].freeze
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
       done = false
@@ -411,7 +420,10 @@ module SmartWire
       end
       done = true
       read_byte # buffered: does not block
-    rescue StandardError
+    rescue *DRIVER_ERRORS
+      # Only the driver's own errors (and transport errors) skip the drain.
+      # Any other exception, also a StandardError such as Timeout::Error or
+      # a custom Timeout.timeout class, is an interrupt: cancel and drain.
       done = true
       raise
     ensure

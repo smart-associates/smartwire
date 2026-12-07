@@ -16,7 +16,7 @@ require 'timeout'
 $stdout.sync = true
 $failures = 0
 # A hung driver must fail the test, not hang CI.
-Thread.new { sleep 120; warn 'FAILED: watchdog: the test did not end in 120 s'; exit!(1) }
+Thread.new { sleep 180; warn 'FAILED: watchdog: the test did not end in 180 s'; exit!(1) }
 def check(cond, msg)
   return if cond
 
@@ -319,6 +319,41 @@ check(fake.cancels.size == 1, "close: one CancelRequest expected, got #{fake.can
 sleep 0.3
 check(fake.main_eof, 'close: the socket must be closed after the drain')
 puts 'ok #188 close from another thread: cancelled and drained before the close'
+fake.close
+
+# 9. A timeout whose class is a StandardError (Timeout.timeout(n, klass)) is
+# an interrupt too: cancel and drain, not a driver error.
+MyTimeout = Class.new(StandardError)
+[MyTimeout, Timeout::Error].each do |klass|
+  fake = FakeNps.new(on_query: lambda { |sql, c2, f|
+    if sql == 'SLOW'
+      c2.write(CANCELLED) if f.wait_cancel
+    else
+      default_answer(sql, c2)
+    end
+  })
+  c = connect(fake)
+  err = begin; Timeout.timeout(0.5, klass) { c.query('SLOW') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+  check(err.is_a?(klass), "#{klass}: the caller must get its #{klass}, got #{err.inspect}")
+  check(fake.cancels == [[PID, KEY]], "#{klass}: one CancelRequest expected, got #{fake.cancels}")
+  r = begin; c.query('SELECT 42'); rescue StandardError => e; e; end
+  check(r.respond_to?(:rows) && r.rows == [['42']], "#{klass}: the next query must return 42, got #{r.inspect}")
+  puts "ok #188 Timeout.timeout(n, #{klass}): cancelled and drained, next query = 42"
+  c.close
+  fake.close
+end
+
+# 10. Rule F: a driver error while a statement runs closes the connection.
+fake = FakeNps.new(on_query: lambda { |sql, c2, _f|
+  sql == 'BAD' ? c2.write("?\0\0\0\0\0\0\0\0") : default_answer(sql, c2)
+})
+c = connect(fake)
+err = begin; c.query('BAD'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::Error), "driver error: SmartWire::Error expected, got #{err.inspect}")
+r = begin; c.query('SELECT 42'); rescue StandardError => e; e; end
+check(r.is_a?(SmartWire::Error) && r.message.include?('closed'), "driver error: the connection must be closed, got #{r.inspect}")
+puts 'ok #188 driver error mid-statement: the connection is closed'
+c.close
 fake.close
 
 exit($failures.zero? ? 0 : 1)
