@@ -24,7 +24,7 @@
 use std::io::{Read, Write};
 use std::os::raw::{c_int, c_long, c_ulong, c_void};
 
-use crate::conn::{Error, Result};
+use crate::conn::{Error, Result, TlsInfo};
 
 // ---- minimal libssl FFI surface --------------------------------------------
 
@@ -64,6 +64,42 @@ extern "C" {
     fn SSL_get1_peer_certificate(ssl: *const SSL) -> *mut c_void;
     fn X509_free(x: *mut c_void);
     fn X509_verify_cert_error_string(n: c_long) -> *const i8;
+    // --- negotiated session (#134) -----------------------------------------
+    fn SSL_get_version(ssl: *const SSL) -> *const i8;
+    fn SSL_get_current_cipher(ssl: *const SSL) -> *const c_void;
+    fn SSL_CIPHER_get_name(cipher: *const c_void) -> *const i8;
+    fn SSL_CIPHER_get_kx_nid(cipher: *const c_void) -> c_int;
+}
+
+// (#134) Key-exchange NIDs from <openssl/obj_mac.h>.
+const NID_KX_RSA: c_int = 1037;
+const NID_KX_ECDHE: c_int = 1038;
+const NID_KX_DHE: c_int = 1039;
+const NID_KX_ECDHE_PSK: c_int = 1040;
+const NID_KX_DHE_PSK: c_int = 1041;
+/// TLS 1.3 suites: the key exchange is always (EC)DHE.
+const NID_KX_ANY: c_int = 1063;
+
+/// (#134) Forward secret: an ephemeral (EC)DHE key exchange, or TLS 1.3.
+/// RSA, PSK, RSA-PSK, SRP and GOST key exchanges are not.
+fn kx_forward_secret(nid: c_int) -> bool {
+    match nid {
+        NID_KX_ECDHE | NID_KX_DHE | NID_KX_ECDHE_PSK | NID_KX_DHE_PSK | NID_KX_ANY => true,
+        NID_KX_RSA => false,   // the NPS 7.2 case: TLS 1.2 AES256-SHA256
+        _ => false,
+    }
+}
+
+unsafe fn c_text(p: *const i8) -> String {
+    if p.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+}
+
+/// (#134) Read the negotiated protocol and cipher of an established session.
+unsafe fn session_info(ssl: *mut SSL) -> TlsInfo {
+    let c = SSL_get_current_cipher(ssl);
+    let (cipher, kx) = if c.is_null() { ("unknown".to_string(), 0) }
+                       else { (c_text(SSL_CIPHER_get_name(c)), SSL_CIPHER_get_kx_nid(c)) };
+    TlsInfo { protocol: c_text(SSL_get_version(ssl)), cipher, forward_secret: kx_forward_secret(kx) }
 }
 
 const SSL_VERIFY_NONE: c_int = 0;
@@ -136,6 +172,12 @@ pub struct SslStream {
     ssl: *mut SSL,
     /// Keeps the underlying TcpStream (and its fd) alive.
     _keep: Box<dyn ReadWriteAny>,
+    /// (#134) The negotiated protocol and cipher.
+    pub(crate) info: TlsInfo,
+    /// (#134) This connection logged the no-forward-secrecy warning (read by
+    /// the tests: one warning per connection).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fs_warned: bool,
 }
 
 /// Object-safe Read+Write bound so the stream box can be held generically.
@@ -148,9 +190,10 @@ unsafe impl Send for SslStream {}
 
 impl SslStream {
     /// Perform the TLS client handshake on `fd`, verifying the certificate as
-    /// `verify` requires (GH #3).
+    /// `verify` requires (GH #3). (#134) A session without forward secrecy
+    /// is refused when `require_fs` is set, and warned about otherwise.
     pub fn connect_verified(fd: c_int, host: &str, keep: Box<dyn ReadWriteAny>,
-                            verify: &SslVerify, root_cert: Option<&str>)
+                            verify: &SslVerify, root_cert: Option<&str>, require_fs: bool)
                             -> Result<SslStream> {
         unsafe {
             let ctx = SSL_CTX_new(TLS_client_method());
@@ -271,7 +314,28 @@ impl SslStream {
                     "TLS peer {host} presented no verifiable certificate; refusing an \
                      unauthenticated session")));
             }
-            Ok(SslStream { ctx, ssl, _keep: keep })
+            // (#134) Forward secrecy. NPS 7.2 negotiates TLS 1.2 AES256-SHA256
+            // (RSA key exchange): whoever records the session and later gets
+            // the server's RSA key can decrypt it, passwords included. This
+            // runs before the caller sends any authentication message.
+            let info = session_info(ssl);
+            let mut fs_warned = false;
+            if !info.forward_secret {
+                if require_fs {
+                    SSL_free(ssl); SSL_CTX_free(ctx);
+                    return Err(Error(format!(
+                        "TLS session without forward secrecy ({} {}) refused because \
+                         require_forward_secrecy is set: a recorded session could be decrypted \
+                         later with the server's RSA key. The connection is closed; no \
+                         authentication message was sent.", info.protocol, info.cipher)));
+                }
+                eprintln!(
+                    "smartwire: WARNING - TLS session without forward secrecy ({} {}): a recorded \
+                     session can be decrypted later with the server's RSA key; set \
+                     require_forward_secrecy to refuse such sessions", info.protocol, info.cipher);
+                fs_warned = true;
+            }
+            Ok(SslStream { ctx, ssl, _keep: keep, info, fs_warned })
         }
     }
 }
@@ -329,7 +393,7 @@ impl Drop for SslStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -368,10 +432,140 @@ mod tests {
             }
             let tcp = tcp.expect("openssl s_server did not start");
             let fd = tcp.as_raw_fd();
-            let r = SslStream::connect_verified(fd, "127.0.0.1", Box::new(tcp), &mode, None);
+            let r = SslStream::connect_verified(fd, "127.0.0.1", Box::new(tcp), &mode, None, false);
             let _ = srv.kill();
             let _ = srv.wait();
             assert!(r.is_err(), "{label}: anonymous handshake must be refused");
         }
+    }
+
+    // ---- (#134) fixtures ------------------------------------------------
+
+    fn have_openssl() -> bool {
+        std::process::Command::new("openssl").arg("version").output().is_ok()
+    }
+
+    /// A key and a self-signed certificate made by the openssl CLI in a fresh
+    /// directory. `bits` and `md` give the shape (1024/md5 = stock NPS 7.x).
+    pub(crate) fn make_cert(tag: &str, bits: u32, md: &str) -> (std::path::PathBuf, String, String) {
+        let dir = std::env::temp_dir().join(format!("sw_tls_{tag}_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key.pem").to_string_lossy().into_owned();
+        let cert = dir.join("cert.pem").to_string_lossy().into_owned();
+        let st = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", &format!("rsa:{bits}"), &format!("-{md}"), "-nodes",
+                   "-keyout", &key, "-out", &cert, "-days", "2", "-subj", "/CN=localhost"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().unwrap();
+        assert!(st.success(), "openssl req {bits} {md} failed");
+        (dir, key, cert)
+    }
+
+    /// Start `openssl s_server` with `args` on a free port and return it with
+    /// the first TCP connection to it.
+    pub(crate) fn s_server(args: &[&str]) -> (std::process::Child, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let mut a = vec!["s_server".to_string(), "-accept".into(), format!("127.0.0.1:{port}"),
+                         "-naccept".into(), "1".into(), "-quiet".into()];
+        a.extend(args.iter().map(|s| s.to_string()));
+        let srv = std::process::Command::new("openssl").args(&a)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+        for _ in 0..50 {
+            if let Ok(t) = std::net::TcpStream::connect(("127.0.0.1", port)) { return (srv, t); }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("openssl s_server did not start: {a:?}");
+    }
+
+    fn tls_to(args: &[&str], mode: &SslVerify, root: Option<&str>) -> Result<SslStream> {
+        tls_to_fs(args, mode, root, false)
+    }
+    fn tls_to_fs(args: &[&str], mode: &SslVerify, root: Option<&str>, require_fs: bool) -> Result<SslStream> {
+        let (mut srv, tcp) = s_server(args);
+        let fd = tcp.as_raw_fd();
+        let r = SslStream::connect_verified(fd, "localhost", Box::new(tcp), mode, root, require_fs);
+        let _ = srv.kill();
+        let _ = srv.wait();
+        r
+    }
+
+    // ---- TLS regression: stock certificate and verified modes ------------------
+
+    /// The stock NPS 7.x certificate shape (RSA 1024, MD5) still connects
+    /// with verification off at TLS 1.2 (the NPS 7.2 suite AES256-SHA256),
+    /// and a pinned modern certificate still verifies (ca and full).
+    #[test]
+    fn stock_certificate_and_verified_modes_still_connect() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (d1, key, cert) = make_cert("stock", 1024, "md5");
+        let r = tls_to(&["-key", &key, "-cert", &cert, "-tls1_2", "-cipher", "AES256-SHA256:@SECLEVEL=0"],
+                       &SslVerify::None, None);
+        assert!(r.is_ok(), "stock-shaped certificate, verification off: {:?}", r.err());
+        let (d2, key, cert) = make_cert("pin", 2048, "sha256");
+        for mode in [SslVerify::Ca, SslVerify::Full] {
+            for args in [["-tls1_2", "-cipher", "AES256-SHA256"], ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"]] {
+                let mut a = vec!["-key", &key, "-cert", &cert];
+                a.extend(args);
+                let r = tls_to(&a, &mode, Some(&cert));
+                assert!(r.is_ok(), "{mode:?} {args:?}: {:?}", r.err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(d1);
+        let _ = std::fs::remove_dir_all(d2);
+    }
+
+    // ---- (#134) forward secrecy ------------------------------------------------
+
+    #[test]
+    fn key_exchange_classification() {
+        assert!(!kx_forward_secret(NID_KX_RSA));
+        for nid in [1038, 1039, 1040, 1041, NID_KX_ANY] { assert!(kx_forward_secret(nid), "{nid}"); }
+        for nid in [1042, 1043, 1044, 1045, 1218, 0] { assert!(!kx_forward_secret(nid), "{nid}"); }
+    }
+
+    /// NPS 7.2 negotiates TLS 1.2 AES256-SHA256 (RSA key exchange): the
+    /// session connects with ONE warning; with require_forward_secrecy it is
+    /// refused, and the error names the protocol and the cipher.
+    #[test]
+    fn rsa_key_exchange_warns_or_is_refused() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("fs1", 2048, "sha256");
+        let a = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "AES256-SHA256"];
+        let st = tls_to_fs(&a, &SslVerify::None, None, false).expect("connects by default");
+        assert_eq!((st.info.protocol.as_str(), st.info.cipher.as_str(), st.info.forward_secret),
+                   ("TLSv1.2", "AES256-SHA256", false));
+        assert!(st.fs_warned, "one warning for this connection");
+        let e = tls_to_fs(&a, &SslVerify::None, None, true).err().expect("refused with the option");
+        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256") && e.0.contains("forward secrecy"), "{}", e.0);
+        // a verified (pinned) session follows the same rule
+        let e = tls_to_fs(&a, &SslVerify::Ca, Some(&cert), true).err().expect("refused in ca mode too");
+        assert!(e.0.contains("AES256-SHA256"), "{}", e.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// NPS 11.2 negotiates ECDHE; TLS 1.3 is always forward secret. No
+    /// warning, and the option connects.
+    #[test]
+    fn ecdhe_and_tls13_are_forward_secret() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("fs2", 2048, "sha256");
+        for (args, proto) in [(["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"], "TLSv1.2"),
+                              (["-tls1_3", "-cipher", "ALL"], "TLSv1.3")] {
+            let mut a = vec!["-key", key.as_str(), "-cert", cert.as_str()];
+            a.extend(args);
+            for require in [false, true] {
+                let st = tls_to_fs(&a, &SslVerify::None, None, require)
+                    .unwrap_or_else(|e| panic!("{args:?} require={require}: {}", e.0));
+                assert_eq!(st.info.protocol, proto);
+                assert!(st.info.forward_secret, "{args:?}: {}", st.info.cipher);
+                assert!(!st.fs_warned, "{args:?}: no warning");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

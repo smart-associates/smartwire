@@ -131,6 +131,20 @@ impl Rows {
     }
 }
 
+/// (#134) The negotiated TLS session of a connection; see
+/// [`Connection::tls_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The protocol as OpenSSL names it, for example `"TLSv1.2"`.
+    pub protocol: String,
+    /// The cipher suite as OpenSSL names it, for example `"AES256-SHA256"`.
+    pub cipher: String,
+    /// False when the key exchange is RSA (TLS 1.2 suites without ECDHE or
+    /// DHE): a recorded session can then be decrypted later with the
+    /// server's RSA key. TLS 1.3 is always forward secret.
+    pub forward_secret: bool,
+}
+
 /// (#158) The result of ONE statement of the SQL text that
 /// [`Connection::query_all`] ran, in statement order.
 #[derive(Debug, Default)]
@@ -286,6 +300,13 @@ pub struct ConnectOpts {
     /// ticket cache should see a Kerberos error, not a confusing password
     /// rejection using a `password` field they never set.
     pub kerberos: bool,
+    /// (#134) Refuse a TLS session without forward secrecy (RSA key
+    /// exchange, as NPS 7.2 negotiates). The driver closes the socket after
+    /// the TLS handshake, BEFORE any authentication message, and the error
+    /// names the protocol and the cipher. Default false: such a session
+    /// connects with one warning on stderr. Needs TLS (`security_level` 2 or
+    /// 3 and the `tls` feature); without a TLS session it has no effect.
+    pub require_forward_secrecy: bool,
 }
 
 impl ConnectOpts {
@@ -301,6 +322,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: false,
+            require_forward_secrecy: false,
         }
     }
 
@@ -321,6 +343,7 @@ impl ConnectOpts {
             ssl_root_cert: None,
             local_data_dir: None,
             kerberos: true,
+            require_forward_secrecy: false,
         }
     }
 }
@@ -373,6 +396,8 @@ pub struct Connection {
     /// now ignores every statement (tag *ABORT STATE*) and turns COMMIT
     /// into a rollback, so the driver refuses all but ROLLBACK.
     tx_failed: bool,
+    /// (#134) The TLS session, when the connection uses TLS.
+    tls_info: Option<TlsInfo>,
     /// (#158) The last BEGIN/COMMIT/ROLLBACK tag of the running query.
     last_tx_tag: Option<&'static str>,
     /// (#158) The running query got the tag *ABORT STATE*.
@@ -761,7 +786,7 @@ impl Connection {
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
-            server_error: false, reached_ready: false,
+            server_error: false, reached_ready: false, tls_info: None,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -808,7 +833,10 @@ impl Connection {
             }
             b'S' => {
                 c.send(&[&HSV2_SSL_CONNECT.to_be_bytes()[..], &0i32.to_be_bytes()[..]].concat())?;
-                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref())?;
+                // (#134) A refused session (require_forward_secrecy) returns
+                // here, before the USER message: no auth bytes are sent.
+                c.upgrade_tls(&opts.host, &opts.ssl_verify, opts.ssl_root_cert.as_deref(),
+                              opts.require_forward_secrecy)?;
             }
             b'E' => {
                 let msg = c.read_error_body()?;
@@ -927,12 +955,12 @@ impl Connection {
     /// Placeholder that the `tls` feature replaces; without it, refuse
     /// honestly rather than silently continue unencrypted.
     #[cfg(not(feature = "tls"))]
-    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>, _require_fs: bool) -> Result<()> {
         Err(Error("server requires TLS: rebuild with the 'tls' feature (OpenSSL)".into()))
     }
 
     #[cfg(feature = "tls")]
-    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>) -> Result<()> {
+    fn upgrade_tls(&mut self, host: &str, verify: &str, root: Option<&str>, require_fs: bool) -> Result<()> {
         // Swap a dummy in so we can move the TcpStream box into the TLS
         // session (which must keep it alive — dropping it would close the
         // socket OpenSSL is now driving via the raw fd).
@@ -951,7 +979,8 @@ impl Connection {
         let plain: Box<dyn Stream> = std::mem::replace(&mut self.s, Box::new(Closed));
         let mode = crate::tls::SslVerify::parse(verify)?;
         let tls = crate::tls::SslStream::connect_verified(
-            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root)?;
+            self.fd, host, Box::new(BoxKeeper(plain)), &mode, root, require_fs)?;
+        self.tls_info = Some(tls.info.clone());
         self.s = Box::new(tls);
         Ok(())
     }
@@ -1198,6 +1227,10 @@ impl Connection {
     /// nested BEGIN only as notices. A failed call keeps the notices that
     /// came before its error.
     pub fn notices(&self) -> &[String] { &self.notices }
+
+    /// (#134) The negotiated TLS protocol and cipher, and whether the session
+    /// is forward secret. `None` when the connection does not use TLS.
+    pub fn tls_info(&self) -> Option<&TlsInfo> { self.tls_info.as_ref() }
 
     /// Keep a notice within the count and byte caps, dropping the oldest.
     fn push_notice(&mut self, mut text: String) {
@@ -2151,7 +2184,7 @@ mod tests {
             local_data_dir: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
-            server_error: false, reached_ready: false,
+            server_error: false, reached_ready: false, tls_info: None,
         }
     }
 
@@ -3349,6 +3382,87 @@ mod tests {
         assert!(c.closed, "the drop must close after a failed ROLLBACK");
         assert!(!c.in_transaction());
         assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+    }
+
+    // ---- (#134) require_forward_secrecy: nothing after the handshake ----------
+
+    /// A fake appliance: it answers the plaintext steps up to SSL_CONNECT,
+    /// then relays the TLS bytes to `openssl s_server` and records the TLS
+    /// records the client sends. Returns the number of application-data
+    /// records (type 23) the client sent after the handshake: the USER
+    /// message and every later message travel in them.
+    #[cfg(feature = "tls")]
+    fn app_records_after_tls(server_args: &[&str], require_fs: bool) -> (Result<Connection>, usize) {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let args: Vec<String> = server_args.iter().map(|s| s.to_string()).collect();
+        let relay = std::thread::spawn(move || -> usize {
+            let (mut cli, _) = l.accept().unwrap();
+            // CLIENT_BEGIN, database and SSL_NEGOTIATE get 'N', 'N', 'S';
+            // SSL_CONNECT gets no answer: TLS starts.
+            for answer in [&b"N"[..], b"N", b"S", b""] {
+                read_frame(&mut cli).expect("handshake frame");
+                cli.write_all(answer).unwrap();
+            }
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (mut srv, up) = crate::tls::tests::s_server(&a);
+            let (mut up_r, mut cli_w) = (up.try_clone().unwrap(), cli.try_clone().unwrap());
+            let down = std::thread::spawn(move || { let _ = std::io::copy(&mut up_r, &mut cli_w); });
+            // client -> server: copy and parse the TLS records
+            let mut up_w = up;
+            let (mut buf, mut app) = (Vec::new(), 0usize);
+            let mut chunk = [0u8; 16384];
+            'outer: loop {
+                let k = match cli.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(k) => k };
+                if up_w.write_all(&chunk[..k]).is_err() { break; }
+                buf.extend_from_slice(&chunk[..k]);
+                while buf.len() >= 5 {
+                    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if buf.len() < 5 + len { break; }
+                    if buf[0] == 23 {
+                        app += 1;
+                        break 'outer;   // auth bytes left the client: stop here
+                    }
+                    buf.drain(..5 + len);
+                }
+            }
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            let _ = up_w.shutdown(std::net::Shutdown::Both);
+            let _ = down.join();
+            let _ = srv.kill();
+            let _ = srv.wait();
+            app
+        });
+        let mut o = ConnectOpts::new("127.0.0.1", "SWTEST", "SWPW", "not-a-real-password");
+        o.port = port;
+        o.security_level = 3;
+        o.require_forward_secrecy = require_fs;
+        let r = Connection::connect(&o);
+        (r, relay.join().unwrap())
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn require_forward_secrecy_refuses_before_any_auth_bytes() {
+        if std::process::Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("SKIP: no openssl CLI"); return;
+        }
+        let (dir, key, cert) = crate::tls::tests::make_cert("fsc", 2048, "sha256");
+        let rsa = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "AES256-SHA256"];
+        let ecdhe = ["-key", key.as_str(), "-cert", cert.as_str(), "-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"];
+        // RSA key exchange + option: refused, and NO application data left the client
+        let (r, app) = app_records_after_tls(&rsa, true);
+        let e = r.err().expect("must be refused");
+        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256"), "{}", e.0);
+        assert_eq!(app, 0, "no authentication message may be sent");
+        // control: without the option the client goes on and sends USER
+        let (_r, app) = app_records_after_tls(&rsa, false);
+        assert!(app > 0, "the test must see the auth bytes when they are sent");
+        // ECDHE + option: the session is accepted and the client goes on
+        let (_r, app) = app_records_after_tls(&ecdhe, true);
+        assert!(app > 0, "a forward-secret session is not refused");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
