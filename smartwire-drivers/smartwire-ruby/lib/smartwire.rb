@@ -344,12 +344,28 @@ module SmartWire
     # security_level 0 (prefer unsecured) asks for TLS as level 2 does, level
     # 1 (only unsecured) is refused before any network I/O, and a server that
     # declines TLS ('N') is refused before any authentication byte.
+    #
+    # connect_timeout (#271): seconds for the whole handshake (TCP connect,
+    # TLS, login, authentication), default 30. nil means no deadline. A
+    # server that stops in the middle of the handshake then fails the connect
+    # instead of blocking it for ever. The deadline ends with connect: the
+    # statements later follow the timeout and cancel rules of #query.
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
-                     local_data_dir: nil, require_forward_secrecy: false)
+                     local_data_dir: nil, require_forward_secrecy: false,
+                     connect_timeout: DEFAULT_CONNECT_TIMEOUT)
+      unless connect_timeout.nil? || (connect_timeout.is_a?(Numeric) && connect_timeout.positive?)
+        raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
+      end
+
       new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
-               ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
+               ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
     end
+
+    DEFAULT_CONNECT_TIMEOUT = 30
+    # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
+    # and later raise IO::TimeoutError.
+    TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
 
     private_class_method :new
 
@@ -494,6 +510,12 @@ module SmartWire
       # That is never what the caller meant (an empty variable, a bad split),
       # so refuse it here and send nothing, as the C driver does.
       raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+
+      # (#271) An external-table refusal belongs to the statement that made
+      # it. When that statement ended with a server error, the refusal stayed
+      # set, and the NEXT statement (which ran, and in autocommit committed)
+      # raised it. A caller that retried then stored the row twice.
+      @ext_refused = nil
 
       # (#237) In a failed transaction the server ignores every statement and
       # still answers with a tag, and it answers COMMIT with "COMMIT" while it
@@ -1132,7 +1154,18 @@ module SmartWire
 
     def do_connect(host, port, database, user, password, security_level, kerberos,
                    ssl_verify = 'none', ssl_root_cert = nil, local_data_dir = nil,
-                   require_forward_secrecy = false)
+                   require_forward_secrecy = false, connect_timeout = nil)
+      # (#271) One deadline for every read of the handshake (see fill).
+      @connect_timeout = connect_timeout
+      @io_deadline = connect_timeout && (mono + connect_timeout)
+      connect_handshake(host, port, database, user, password, security_level, kerberos,
+                        ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
+    ensure
+      @io_deadline = nil
+    end
+
+    def connect_handshake(host, port, database, user, password, security_level, kerberos,
+                          ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
       @ssl_verify = ssl_verify
       @require_forward_secrecy = require_forward_secrecy ? true : false
       @ssl_root_cert = ssl_root_cert
@@ -1159,7 +1192,16 @@ module SmartWire
 
         security_level = 2 if security_level.zero?
       end
-      @s = TCPSocket.new(host, port)
+      begin
+        @s = if @io_deadline
+               TCPSocket.new(host, port, connect_timeout: [@io_deadline - mono, 0.001].max)
+             else
+               TCPSocket.new(host, port)
+             end
+      rescue *TCP_TIMEOUT_ERRORS => e
+        raise Error, "connect: no TCP connection to #{host}:#{port} within connect_timeout " \
+                     "#{@connect_timeout} s (#{e.message})"
+      end
       @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
       @peer = [@s.remote_address.ip_address, @s.remote_address.ip_port] # #188
 
@@ -1294,7 +1336,9 @@ module SmartWire
       end
 
       # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-      # keep the stored encoding — see decode paths) + ISO dates.
+      # keep the stored encoding — see decode paths) + ISO dates. (#271) These
+      # are statements: the #188 rules apply, not the handshake deadline.
+      @io_deadline = nil
       query("set nz_encoding to 'utf8'")
       query("set DateStyle to 'ISO'")
       self
@@ -1364,7 +1408,7 @@ module SmartWire
       ssl.hostname = @host # SNI, harmless and helps middleboxes
       ssl.sync_close = true
       begin
-        ssl.connect
+        tls_connect(ssl)
       rescue OpenSSL::SSL::SSLError => e
         raise Error, "TLS handshake failed: #{TLS_NOT_TLS_TEXT} (#{e.message})." if e.message.match?(TLS_NOT_TLS)
         if e.message.match?(TLS_VERSION_FAILURE)
@@ -1383,6 +1427,36 @@ module SmartWire
       end
       check_forward_secrecy(ssl)
       @s = ssl
+    end
+
+    # (#271) The TLS handshake under the connect deadline: a server that
+    # stops in the middle of it fails the connect.
+    def tls_connect(ssl)
+      return ssl.connect unless @io_deadline
+
+      loop do
+        case ssl.connect_nonblock(exception: false)
+        when :wait_readable then wait_io(ssl, :read)
+        when :wait_writable then wait_io(ssl, :write)
+        else return ssl
+        end
+      end
+    end
+
+    # (#271) Wait until io is ready, at most until the connect deadline.
+    def wait_io(io, dir)
+      left = @io_deadline - mono
+      ready = left.positive? && (dir == :read ? IO.select([io], nil, nil, left) : IO.select(nil, [io], nil, left))
+      return if ready
+
+      sock = @s
+      @s = nil
+      begin
+        sock&.close # nothing runs on the server yet: no statement, no #188 risk
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+        nil
+      end
+      raise Error, "connect: the server did not complete the handshake within connect_timeout #{@connect_timeout} s"
     end
 
     # #134: TLS 1.3 is always forward secret; TLS 1.2 is not when the key
@@ -1449,7 +1523,20 @@ module SmartWire
         end
         begin
           # Ask only for the missing bytes: never read past what is needed.
-          @rbuf << @s.readpartial(n - (@rbuf.bytesize - @rpos))
+          want = n - (@rbuf.bytesize - @rpos)
+          if @io_deadline
+            # (#271) Handshake: read without a block past the deadline. Try
+            # the read first: a TLS socket can hold decrypted bytes that
+            # IO.select does not see.
+            case (chunk = @s.read_nonblock(want, exception: false))
+            when :wait_readable then wait_io(@s, :read)
+            when :wait_writable then wait_io(@s, :write)
+            when nil then raise EOFError
+            else @rbuf << chunk
+            end
+          else
+            @rbuf << @s.readpartial(want)
+          end
         rescue EOFError
           # (#252) ConnectionLostError: the link is lost, not a protocol error.
           raise ConnectionLostError, (@rbuf.bytesize == @rpos ? 'connection closed by server' : 'connection closed mid-message')
@@ -1628,13 +1715,16 @@ module SmartWire
     end
 
     def read_handshake_error
+      # (#271) Peek ONE byte. A raw text starts with a printable byte; the
+      # two framed forms start with 0x00 (marker or int32 length) or 0xFF
+      # (marker). The old code read 4 bytes first, so a raw "Ex\0" on a
+      # socket that stays open blocked for ever.
       begin
-        fill(4)
-      rescue Error
-        nil # a short raw text and then EOF: read what is there
+        fill(1)
+      rescue ConnectionLostError
+        return +''.b # EOF right after 'E': no reason
       end
-      head = @rbuf.byteslice(@rpos, 4).to_s
-      return read_raw_error_text if head.bytesize < 4 || !head.start_with?("\0".b, "\xFF".b)
+      return read_raw_error_text unless [0, 0xFF].include?(@rbuf.getbyte(@rpos))
 
       len = read_i32
       len = read_i32 if [0, -1].include?(len) # that was the marker
