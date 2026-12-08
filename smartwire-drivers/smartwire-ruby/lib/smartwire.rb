@@ -2520,7 +2520,7 @@ module SmartWire
           when C::SW_INT then rec[pos, 4].unpack1('l<').to_s
           when C::SW_INT8 then rec[pos, 8].unpack1('q<').to_s
           when C::SW_DOUBLE then trim_float(rec[pos, 8].unpack1('E'))
-          when C::SW_FLOAT then trim_float(rec[pos, 4].unpack1('e'))
+          when C::SW_FLOAT then fmt_real(rec[pos, 4].unpack1('e'))
           when C::SW_BOOL then rec.getbyte(pos).zero? ? 'false' : 'true'
           when C::SW_CHAR then latin9(rec[pos, flen])
           when C::SW_VARCHAR, C::SW_VARFIXEDCHAR
@@ -2531,29 +2531,23 @@ module SmartWire
           when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
             len = rec[pos, 2].unpack1('v') - 2
             s = rec[pos + 2, len].force_encoding('UTF-8')
-            s = s.ljust(flen / 4) if @type[i] == C::SW_NCHAR # size = bytes, 4/char
+            # (#486) The dbos size of NCHAR(n) is n, the character count
+            # (live 7.2 and 11.2), not a byte count: pad to n characters.
+            s = s.ljust(flen) if @type[i] == C::SW_NCHAR
             s
           when C::SW_BINARY, C::SW_VARBINARY, C::SW_GEOMETRY
             len = rec[pos, 2].unpack1('v') - 2
             rec[pos + 2, len] # raw bytes, unmodified
           when C::SW_DATE # int32 days since 2000-01-01
             jd = rec[pos, 4].unpack1('l<') + date2j(2000, 1, 1)
-            format('%04d-%02d-%02d', *j2date(jd))
+            fmt_date(*j2date(jd))
           when C::SW_TIME then fmt_time(rec[pos, 8].unpack1('q<'))
           when C::SW_TIMESTAMP # int64 µs since 2000-01-01
             us = rec[pos, 8].unpack1('q<')
             days, rem = us.divmod(86_400_000_000) # Ruby divmod floors: rem >= 0
-            format('%04d-%02d-%02d %s', *j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
+            fmt_date(*j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
           when C::SW_INTERVAL # int64 µs + int32 months
-            us = rec[pos, 8].unpack1('q<')
-            months = rec[pos + 8, 4].unpack1('l<')
-            s = +''
-            s << "#{months / 12} years #{months % 12} mons " unless months.zero?
-            days = us / 86_400_000_000
-            rem = us % 86_400_000_000
-            s << "#{days} days " unless days.zero?
-            s << fmt_time(rem.abs)
-            s
+            fmt_interval(rec[pos, 8].unpack1('q<'), rec[pos + 8, 4].unpack1('l<'))
           when C::SW_TIMETZ # int64 µs + int32 zone seconds (west positive)
             us = rec[pos, 8].unpack1('q<')
             zone = rec[pos + 8, 4].unpack1('l<')
@@ -2594,6 +2588,54 @@ module SmartWire
     def trim_float(f)
       s = f.to_s
       s.end_with?('.0') ? s[0..-3] : s
+    end
+
+    # (#486) REAL is a float4. Float#to_s prints the float8 that holds it
+    # (0.1 gave 0.10000000149011612). Print the shortest text that reads
+    # back as the same float4, as the server and the other drivers do.
+    def fmt_real(f)
+      return trim_float(f) unless f.finite?
+
+      (1..9).each do |digits|
+        t = Float(format("%.#{digits}g", f))
+        return trim_float(t) if [t].pack('e').unpack1('e') == f
+      end
+      trim_float(f)
+    end
+
+    # (#486) Year 0 and below of the proleptic calendar are years BC: year 0
+    # is 1 BC. The server writes "0044-03-15 BC"; a minus year such as
+    # "-043-03-15" is not the server text and is one year off.
+    def fmt_date(year, month, day, time = nil)
+      bc = year <= 0
+      s = format('%04d-%02d-%02d', bc ? 1 - year : year, month, day)
+      s << ' ' << time if time
+      bc ? "#{s} BC" : s
+    end
+
+    # (#486) The server text of an INTERVAL (the "postgres" style of NPS):
+    # years, months and days each with their own sign, truncated toward
+    # zero; a "+" marks a positive part after a negative one; the time part
+    # comes last, and alone when every other part is zero. The old text
+    # floored the parts ("-1 hour" gave "-1 days 23:00:00"), so the caller
+    # had to add the parts up and could not parse it as the server text.
+    def fmt_interval(us, months)
+      day_us = 86_400_000_000
+      parts = []
+      before = false
+      [[months.abs / 12 * (months <=> 0), 'year'], [months.abs % 12 * (months <=> 0), 'mon'],
+       [us.abs / day_us * (us <=> 0), 'day']].each do |v, unit|
+        next if v.zero?
+
+        parts << "#{before && v.positive? ? '+' : ''}#{v} #{unit}#{v.abs == 1 ? '' : 's'}"
+        before = v.negative?
+      end
+      rem = us.abs % day_us * (us <=> 0)
+      if parts.empty? || !rem.zero?
+        sign = rem.negative? ? '-' : (before ? '+' : '')
+        parts << sign + fmt_time(rem.abs)
+      end
+      parts.join(' ')
     end
 
     def fmt_decimal(v, scale)
