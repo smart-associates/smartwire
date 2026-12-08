@@ -289,8 +289,18 @@ module SmartWire
     EXTAB_SOCK_DATA  = 1
     EXTAB_SOCK_ERROR = 2
     EXTAB_SOCK_DONE  = 3
-    # The only text a refused load puts on the wire (#51): no path, no root, no errno.
-    EXT_POLICY_MSG = 'external table path refused by client policy'
+    # (#292) The EXTAB_ERROR answer to a load request: exactly 12 bytes, the
+    # int32 status and two strings of 2 bytes, each with an int16 length.
+    # Live NPS 11.2 and 7.2 (raw wire capture): the server reads exactly 8
+    # bytes after the status. A longer frame (the old status + message + file
+    # name) made the server read byte 13 as a new command ("FATAL 1:  Socket
+    # command type g unknown") and end the session. With these 12 bytes the
+    # server sends 'x', the log-file exchange 'e', 'E' "Transaction rolled
+    # back by client" and 'Z', and the session stays usable. The server never
+    # shows the two strings, so the local reason (the file, errno, a policy
+    # refusal) stays in the local error and nothing about the client file
+    # system goes on the wire (#51).
+    EXT_LOAD_ERROR_FRAME = [EXTAB_SOCK_ERROR, 2].pack('Nn') + 'ER' + [2].pack('n') + 'OR'
 
     # dbos field type codes (the DBOS engine enum, not PG OIDs)
     SW_DOUBLE = 2; SW_INT = 3; SW_FLOAT = 4; SW_DATE = 6; SW_NUMERIC = 7
@@ -351,6 +361,14 @@ module SmartWire
     # 1 (only unsecured) is refused before any network I/O, and a server that
     # declines TLS ('N') is refused before any authentication byte.
     #
+    # tcp_keepalive (#257): true (default) turns on TCP keepalive. NPS sends
+    # no signal when a connection dies, and the OS default waits 2 hours
+    # (Linux) before the first probe. tcp_keepalive_idle (default 60 s),
+    # tcp_keepalive_interval (15 s) and tcp_keepalive_count (4) find a dead
+    # peer in about 2 minutes. false leaves the socket at the OS defaults.
+    # Ruby sets only what the platform has: TCP_KEEPIDLE (TCP_KEEPALIVE on
+    # macOS), TCP_KEEPINTVL, TCP_KEEPCNT. A missing option gives one WARNING.
+    #
     # connect_timeout (#271): seconds for the whole handshake (TCP connect,
     # TLS, login, authentication), default 30. nil means no deadline. A
     # server that stops in the middle of the handshake then fails the connect
@@ -359,12 +377,26 @@ module SmartWire
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
                      local_data_dir: nil, require_forward_secrecy: false,
-                     connect_timeout: DEFAULT_CONNECT_TIMEOUT)
+                     connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
+                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+      # (#257) Refuse a bad value before any network I/O.
+      [[:tcp_keepalive_idle, tcp_keepalive_idle, 32_767], [:tcp_keepalive_interval, tcp_keepalive_interval, 32_767],
+       [:tcp_keepalive_count, tcp_keepalive_count, 127]].each do |name, v, top|
+        next if v.is_a?(Integer) && v.between?(1, top)
+
+        raise Error, "#{name} must be an Integer from 1 to #{top}, got #{v.inspect}"
+      end
+      unless [true, false].include?(tcp_keepalive)
+        raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
+      end
       unless connect_timeout.nil? || (connect_timeout.is_a?(Numeric) && connect_timeout.positive?)
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
 
-      new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
+      client = new
+      client.instance_variable_set(:@keepalive,
+                                   tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
+      client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
                ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
     end
 
@@ -522,6 +554,9 @@ module SmartWire
       # set, and the NEXT statement (which ran, and in autocommit committed)
       # raised it. A caller that retried then stored the row twice.
       @ext_refused = nil
+      stop_load_guard
+      @ext_load_failed = false
+      @load_expired = nil
 
       # (#237) In a failed transaction the server ignores every statement and
       # still answers with a tag, and it answers COMMIT with "COMMIT" while it
@@ -689,7 +724,14 @@ module SmartWire
             raise verdict
           end
           end_failed_commit(sql, emsg) # raises when this was a COMMIT in a transaction
-          err = Error.new(emsg)
+          if @ext_load_failed && @ext_refused
+            # (#292) The server ended the statement we failed on purpose: give
+            # the local reason first and the server text after it.
+            err = Error.new("#{@ext_refused}; server: #{emsg}")
+            @ext_refused = nil
+          else
+            err = Error.new(emsg)
+          end
           err.results = results
           raise err
         when 'N' # notice
@@ -710,7 +752,10 @@ module SmartWire
           ext_load_file
         when 'x'
           read_n(4)
-          raise Error, 'external table: cancelled by server (parser abort)'
+          # (#292) After our EXTAB_ERROR frame the server answers 'x', the log
+          # exchange 'e', 'E' and 'Z'. That 'x' is the answer to OUR failure,
+          # not a server abort: read on, and report the local reason at the end.
+          raise Error, 'external table: cancelled by server (parser abort)' unless @ext_load_failed
         when 'e'
           ext_receive_log_file
         else
@@ -730,6 +775,24 @@ module SmartWire
         verdict.results = results
         raise verdict
       end
+      if @load_expired && @ext_refused
+        # (#292) The load guard closed the socket: say why.
+        why = @ext_refused
+        @ext_refused = nil
+        err = Error.new("#{why}; the server did not end the statement within #{@load_expired} s " \
+                        'after two cancels; the connection is closed')
+        err.results = results
+        raise err
+      end
+      if @ext_load_failed && @ext_refused && link_lost?(e)
+        # (#292) The link was lost after our EXTAB_ERROR frame (a server that
+        # closes, or a reset): never lose the local reason.
+        why = @ext_refused
+        @ext_refused = nil
+        err = Error.new("#{why}; the connection was lost before the server answered (#{e.message})")
+        err.results = results
+        raise err
+      end
       return results if sent && !e_seen && link_lost?(e) && commit_outcome_after_loss(sql, e, ends, tx_tags, ntags)
 
       # (#252) The statements before the break ran: a COMMIT among them is
@@ -737,6 +800,7 @@ module SmartWire
       e.results ||= results if sent && e.is_a?(Error) && results
       raise
     ensure
+      stop_load_guard
       unload_file&.close # never leak the handle on an error path
       # #188: the statement did not reach 'Z' and was not drained. Either a
       # driver or transport error (the stream is broken: rule F), or an
@@ -1165,6 +1229,38 @@ module SmartWire
     # ---- connect ------------------------------------------------------------
 
     # True when the caller asked for certificate verification (#63).
+    # (#257) Turn on TCP keepalive and set idle, interval and count. A
+    # failure here never fails the connect: the link works without tuning.
+    # It logs one WARNING that names each option the platform cannot set.
+    KEEPALIVE_OPTIONS = [[:tcp_keepalive_idle, %i[TCP_KEEPIDLE TCP_KEEPALIVE]],
+                         [:tcp_keepalive_interval, %i[TCP_KEEPINTVL]],
+                         [:tcp_keepalive_count, %i[TCP_KEEPCNT]]].freeze
+
+    def apply_keepalive(sock)
+      return unless @keepalive
+
+      sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, true)
+      missing = []
+      KEEPALIVE_OPTIONS.zip(@keepalive).each do |(name, consts), value|
+        const = consts.find { |k| Socket.const_defined?(k) }
+        if const.nil?
+          missing << name
+          next
+        end
+        begin
+          sock.setsockopt(Socket::IPPROTO_TCP, Socket.const_get(const), value)
+        rescue SystemCallError, IOError => e
+          warn "smartwire: WARNING - TCP keepalive: cannot set #{name} (#{e.message})"
+        end
+      end
+      return if missing.empty?
+
+      warn "smartwire: WARNING - TCP keepalive: this platform cannot set #{missing.join(', ')}; " \
+           'the OS default applies'
+    rescue SystemCallError, IOError => e
+      warn "smartwire: WARNING - TCP keepalive: cannot turn it on (#{e.message})"
+    end
+
     def tls_verification_requested?
       mode = (@ssl_verify || 'none').to_s.strip.downcase
       mode != 'none' || !@ssl_root_cert.nil?
@@ -1230,6 +1326,7 @@ module SmartWire
                      "#{@connect_timeout} s (#{e.message})"
       end
       @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+      apply_keepalive(@s)
       @peer = [@s.remote_address.ip_address, @s.remote_address.ip_port] # #188
 
       # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
@@ -2149,8 +2246,8 @@ module SmartWire
       # huge one drives a huge read. Same range as the C driver: 1..16 MiB.
       # The version exchange is done, so answer with EXTAB_SOCK_ERROR.
       unless block_size.between?(1, EXT_MAX_BLOCK_SIZE)
-        ext_load_failed(name, Error.new("invalid block size #{block_size} from the server " \
-                                        "(must be 1..#{EXT_MAX_BLOCK_SIZE})"))
+        return ext_load_failed(name, Error.new("invalid block size #{block_size} from the server " \
+                                               "(must be 1..#{EXT_MAX_BLOCK_SIZE})"))
       end
       load_from = checked_ext_path(name)
       if load_from.nil?
@@ -2160,25 +2257,25 @@ module SmartWire
         # file system). The detail stays in the local error.
         detail = @ext_refused
         @ext_refused = nil
-        ext_load_failed(name, Error.new(detail), EXT_POLICY_MSG)
+        return ext_load_failed(name, Error.new(detail))
       end
       # A file that cannot be opened or read (#29) is answered with
       # EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
-      # then ends the session, so ext_load_failed closes the connection.
+      # then ends the statement (#292) and the connection stays open.
       # Socket errors are NOT file errors: only the file calls are rescued.
       f = begin
         open_ext_file(load_from, false, true)
+      rescue SystemCallError, IOError => e # ExtPathRefused is a StandardError
+        return ext_load_failed(name, e)
       rescue ExtPathRefused => e
-        ext_load_failed(name, e, EXT_POLICY_MSG)
-      rescue SystemCallError, IOError => e
-        ext_load_failed(name, e)
+        return ext_load_failed(name, e)
       end
       begin
         loop do
           data = begin
             f.read(block_size) || ''
           rescue SystemCallError, IOError => e
-            ext_load_failed(name, e)
+            return ext_load_failed(name, e)
           end
           unless data.empty?
             @s.write([EXTAB_SOCK_DATA, data.bytesize].pack('N N') + data)
@@ -2192,28 +2289,74 @@ module SmartWire
       @s.flush
     end
 
-    # (#29) The client file cannot be opened or read. Send EXTAB_SOCK_ERROR:
-    # int32 status, then the message and the object (the file name), each as
-    # int16 length + bytes (capped at 32767). The server answers with an ERROR
-    # and ends the session, so read to the end of the stream, close the
-    # connection (every later call fails at once with "connection is closed")
-    # and raise the file error. Always raises.
-    def ext_load_failed(name, cause, wire_msg = nil)
-      msg = (wire_msg || cause.message).b[0, 32_767]
-      obj = name.b[0, 32_767]
-      @s.write([EXTAB_SOCK_ERROR].pack('N') + [msg.bytesize].pack('n') + msg +
-               [obj.bytesize].pack('n') + obj)
+    # (#29, #292) The client file cannot be opened or read. Send the 12-byte
+    # EXTAB_SOCK_ERROR frame (see EXT_LOAD_ERROR_FRAME) and return. Never send
+    # DONE: that reads as an empty file. The local reason is kept in
+    # @ext_refused and is raised when the statement ends, with the server text.
+    # run_query reads the rest of the answer with the normal framing ('x', the
+    # log exchange 'e', 'E', 'Z'), so the connection stays in step and open.
+    # A close here would come while the server still runs the statement, and
+    # that restarts NPS 7.2 (#188). The guard ends a server that never answers.
+    def ext_load_failed(name, cause)
+      @ext_refused = "external table load failed: #{cause.message} (file '#{name}')"
+      @ext_load_failed = true
+      @s.write(EXT_LOAD_ERROR_FRAME)
       @s.flush
-      begin
-        # Let the server read the frame and answer before the close, so a
-        # reset cannot drop it. It ends the session: EOF ends the loop.
-        Timeout.timeout(5) { nil while @s.read(512) }
-      rescue Timeout::Error, SystemCallError, IOError, OpenSSL::SSL::SSLError
-        nil # reset or timeout: the connection is closed below either way
+      start_load_guard
+      nil
+    end
+
+    # (#292) After the frame the server must end the statement itself. When
+    # it does not, escalate as the drain of #188 does: a CancelRequest at half
+    # of the drain deadline, another at the full deadline, and only then the
+    # close. Every step is for statement `seq` only: when the statement
+    # ended, the late thread sends nothing and closes nothing (#265).
+    def start_load_guard
+      stop_load_guard
+      seq = @running
+      return if seq.nil? || seq.zero?
+
+      secs = self.class.drain_seconds
+      @load_guard = Thread.new do
+        sleep secs / 2.0
+        cancel_statement(seq)
+        sleep secs / 2.0
+        cancel_statement(seq)
+        @cancel_mutex.synchronize do
+          # No yield between this check and the close.
+          if @running == seq && @s
+            @load_expired = secs
+            warn 'smartwire: WARNING - the server did not end the failed external-table load ' \
+                 "within #{secs} s after two cancels; closing the connection"
+            (@s.respond_to?(:io) ? @s.io : @s).close rescue nil
+          end
+        end
       end
-      close
-      raise Error, "external table load failed: #{cause.message} (file '#{name}'); " \
-                   'the server ended the session, the connection is closed'
+    end
+
+    def stop_load_guard
+      g = @load_guard
+      @load_guard = nil
+      g&.kill unless g.nil? || g == Thread.current
+    end
+
+    # A cancel for statement seq only.
+    def cancel_statement(seq)
+      return unless @backend_pid && @backend_key && @peer
+
+      @cancel_mutex.synchronize do
+        return unless @running == seq
+
+        @cancel_inflight += 1
+      end
+      begin
+        send_cancel_request
+      ensure
+        @cancel_mutex.synchronize do
+          @cancel_inflight -= 1
+          @cancel_cv.broadcast
+        end
+      end
     end
 
     def ext_receive_log_file

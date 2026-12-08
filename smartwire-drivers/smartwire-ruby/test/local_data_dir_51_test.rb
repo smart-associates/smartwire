@@ -82,7 +82,7 @@ def load(dir, path)
     elsif status == 2
       seen[:msg] = conn.read(conn.read(2).unpack1('n'))
       seen[:obj] = conn.read(conn.read(2).unpack1('n'))
-      conn.read(1) # the client closes the connection after the frame
+      # (#292) The client keeps the connection now; the fake ends the session.
     end
   end
 end
@@ -160,16 +160,17 @@ Dir.mktmpdir('sw51') do |base|
   end
 
   # ---- the wire frame of a refused load: fixed message, the server's file name ----
-  policy = 'external table path refused by client policy'
+  # (#292) The frame is the fixed 12 bytes: the strings are "ER" and "OR". No
+  # message, no file name and no detail go on the wire.
+  policy = 'ER'
   refused = [['final symlink', link], ['outside the root', secret],
              ['..-traversal', File.join(root, '..', 'outside', 'secret.txt')],
              ['missing parent', File.join(root, 'nodir', 'x.dat')]]
   refused << ['hard link', hard] if hard
   refused.each do |label, path|
     err, seen = load(root, path)
-    check(err.is_a?(SmartWire::Error) && seen[:status] == 2 && seen[:msg] == policy && seen[:obj] == path,
-          "#{label}: the refused load must send EXTAB_ERROR, message #{policy.inspect} and the " \
-          "server's file name, got #{seen.inspect}")
+    check(err.is_a?(SmartWire::Error) && seen[:status] == 2 && seen[:msg] == policy && seen[:obj] == 'OR',
+          "#{label}: the refused load must send the fixed EXTAB_ERROR frame (ER, OR), got #{seen.inspect}")
     check(!seen[:msg].to_s.include?(root) && !seen[:msg].to_s.include?('No such file') &&
           !seen[:msg].to_s.include?('Too many'), "#{label}: no detail on the wire")
     check(err.message.include?('refused'), "#{label}: the local error keeps the detail, got #{err.message}")

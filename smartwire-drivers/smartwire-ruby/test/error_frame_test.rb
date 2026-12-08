@@ -134,9 +134,7 @@ begin
     conn.read(4)                       # client version
     conn.write([1, 65_536].pack('N N')) # format, block size
     conn.flush
-    got << conn.read(4)
-    ml = conn.read(2); got << ml; got << conn.read(ml.unpack1('n'))
-    ol = conn.read(2); got << ol; got << conn.read(ol.unpack1('n'))
+    got << conn.read(12)               # (#292) NPS reads exactly 12 bytes
     conn.close # NPS ends the session after the ERROR
   end
 
@@ -160,15 +158,10 @@ begin
   end
   server_thread.join
 
-  status, ml = got.unpack('N n')
-  fmsg = got[6, ml]
-  ol = got[6 + ml, 2].unpack1('n')
-  fobj = got[8 + ml, ol]
+  # (#292) The frame is the fixed 12 bytes: status 2, then "ER" and "OR". The
+  # local reason (OS text, file name) stays in the local error.
   checks = {
-    'frame starts with EXTAB_SOCK_ERROR (2)' => status == 2,
-    'no bytes after the frame (no DONE)' => got.bytesize == 8 + ml + ol,
-    "frame message has the OS error text: #{fmsg}" => fmsg.include?('No such file or directory'),
-    "frame object is the file name: #{fobj}" => fobj == missing,
+    'frame is the fixed 12-byte EXTAB_ERROR frame' => got == ["000000020002455200024f52"].pack('H*'),
     'connection is marked closed' => client.instance_variable_get(:@s).nil?
   }
   checks.each do |label, ok|
