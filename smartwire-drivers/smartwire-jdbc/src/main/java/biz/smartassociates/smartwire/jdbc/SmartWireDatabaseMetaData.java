@@ -179,7 +179,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     }
 
     /** The connected database (a test connection has no wire client). */
-    private String connectedDb() { return wire != null ? wire.database : connection.getCatalog(); }
+    // #349: setCatalog runs SET CATALOG, so the unqualified catalog views are
+    // those of the current catalog, not of the database of the login.
+    private String connectedDb() { return connection.getCatalog(); }
 
     private String view(String catalog, String view) {
         return catalogView(catalog, connectedDb(), view);

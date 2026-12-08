@@ -203,6 +203,11 @@ class SmartWireStatement implements Statement {
                 throw new SQLException(failPrefix + "the transaction was not committed: the server answered with an"
                     + " error before the COMMIT ended (" + e.getMessage() + ")" + ran, "40000", e);
             }
+            // #349: the server answered with an error text: give it a SQLSTATE,
+            // so a caller (Spring, a tool) can classify it. A failure with no
+            // server answer keeps the old form.
+            if (SmartWireConnection.serverAnswered(e))
+                throw SqlStates.exception(failPrefix + e.getMessage() + ranBefore(), e.getMessage(), e);
             throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);
@@ -379,8 +384,11 @@ class SmartWireStatement implements Statement {
     /** #150: a new execute closes every result of the last one (JDBC). */
     private void clearResults() {
         notices = java.util.Collections.emptyList();   // #151: JDBC clears the chain at each execute
-        if (currentResultSet != null) currentResultSet.close();
-        for (SmartWireResultSet r : keptResultSets) r.close();
+        internalClose = true;   // #349: the close of the old results does not complete the statement
+        try {
+            if (currentResultSet != null) currentResultSet.close();
+            for (SmartWireResultSet r : keptResultSets) r.close();
+        } finally { internalClose = false; }
         keptResultSets.clear();
         moreResults.clear();
         currentResultSet = null;
@@ -396,14 +404,17 @@ class SmartWireStatement implements Statement {
         checkOpen();
         if (current != CLOSE_CURRENT_RESULT && current != KEEP_CURRENT_RESULT && current != CLOSE_ALL_RESULTS)
             throw new SQLException("getMoreResults: unknown value " + current, "HY024");
-        if (currentResultSet != null) {
-            if (current == KEEP_CURRENT_RESULT) keptResultSets.add(currentResultSet);
-            else currentResultSet.close();
-        }
-        if (current == CLOSE_ALL_RESULTS) {
-            for (SmartWireResultSet r : keptResultSets) r.close();
-            keptResultSets.clear();
-        }
+        internalClose = true;   // #349: a move to the next result does not complete the statement
+        try {
+            if (currentResultSet != null) {
+                if (current == KEEP_CURRENT_RESULT) keptResultSets.add(currentResultSet);
+                else currentResultSet.close();
+            }
+            if (current == CLOSE_ALL_RESULTS) {
+                for (SmartWireResultSet r : keptResultSets) r.close();
+                keptResultSets.clear();
+            }
+        } finally { internalClose = false; }
         WireConnection.Step next = moreResults.poll();
         if (next == null) { currentResultSet = null; updateCount = -1; return false; }
         return show(next);
@@ -457,8 +468,20 @@ class SmartWireStatement implements Statement {
     @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public void setPoolable(boolean poolable) { }
     @Override public boolean isPoolable() { return false; }
-    @Override public void closeOnCompletion() { }
-    @Override public boolean isCloseOnCompletion() { return false; }
+    /** #349: JDBC: close the statement when all its result sets are closed. Before, the call did nothing. */
+    private boolean closeOnCompletion;
+    /** True while the driver itself closes result sets (a new execute, getMoreResults). */
+    private boolean internalClose;
+    @Override public void closeOnCompletion() throws SQLException { checkOpen(); closeOnCompletion = true; }
+    @Override public boolean isCloseOnCompletion() throws SQLException { checkOpen(); return closeOnCompletion; }
+
+    /** #349: a caller closed rs; with closeOnCompletion, close the statement when no result set is open. */
+    void resultSetClosed(SmartWireResultSet rs) {
+        if (!closeOnCompletion || internalClose || closed) return;
+        if (currentResultSet != null && !currentResultSet.isClosed()) return;
+        for (SmartWireResultSet k : keptResultSets) if (!k.isClosed()) return;
+        close();
+    }
     @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return SmartWireConnection.warnings(notices); }
     @Override public void clearWarnings() throws SQLException { checkOpen(); notices = java.util.Collections.emptyList(); }
     @Override public void setCursorName(String name) { }
@@ -629,13 +652,24 @@ class SmartWireStatement implements Statement {
             throw new SQLException("max rows must be at most " + Integer.MAX_VALUE + ", got " + max, "HY024");
         setMaxRows((int) max);   // a negative value fails there, with the same message as setMaxRows
     }
-    @Override public long executeLargeUpdate(String sql, int autoGeneratedKeys) throws SQLException { throw unsupported("executeLargeUpdate(autoGeneratedKeys)"); }
+    /**
+     * #349: NO_GENERATED_KEYS asks for nothing, so the call runs as the call
+     * without the flag (before, it threw). A request for keys is refused:
+     * NPS has no generated keys. Any other value is an error.
+     */
+    static void checkKeys(int autoGeneratedKeys) throws SQLException {
+        if (autoGeneratedKeys == NO_GENERATED_KEYS) return;
+        if (autoGeneratedKeys == RETURN_GENERATED_KEYS)
+            throw new SQLFeatureNotSupportedException("netezza-jdbc: generated keys not supported (NPS has none)", "0A000");
+        throw new SQLException("autoGeneratedKeys must be NO_GENERATED_KEYS or RETURN_GENERATED_KEYS, got " + autoGeneratedKeys, "HY024");
+    }
+    @Override public long executeLargeUpdate(String sql, int autoGeneratedKeys) throws SQLException { checkKeys(autoGeneratedKeys); return executeLargeUpdate(sql); }
     @Override public long executeLargeUpdate(String sql, int[] columnIndexes) throws SQLException { throw unsupported("executeLargeUpdate(columnIndexes)"); }
     @Override public long executeLargeUpdate(String sql, String[] columnNames) throws SQLException { throw unsupported("executeLargeUpdate(columnNames)"); }
-    @Override public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException { throw unsupported("executeUpdate(autoGeneratedKeys)"); }
+    @Override public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException { checkKeys(autoGeneratedKeys); return executeUpdate(sql); }
     @Override public int executeUpdate(String sql, int[] columnIndexes) throws SQLException { throw unsupported("executeUpdate(columnIndexes)"); }
     @Override public int executeUpdate(String sql, String[] columnNames) throws SQLException { throw unsupported("executeUpdate(columnNames)"); }
-    @Override public boolean execute(String sql, int autoGeneratedKeys) throws SQLException { throw unsupported("execute(autoGeneratedKeys)"); }
+    @Override public boolean execute(String sql, int autoGeneratedKeys) throws SQLException { checkKeys(autoGeneratedKeys); return execute(sql); }
     @Override public boolean execute(String sql, int[] columnIndexes) throws SQLException { throw unsupported("execute(columnIndexes)"); }
     @Override public boolean execute(String sql, String[] columnNames) throws SQLException { throw unsupported("execute(columnNames)"); }
 }
