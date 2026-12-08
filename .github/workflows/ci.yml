@@ -386,6 +386,7 @@ jobs:
       - run: ruby smartwire-ruby/test/security_44_42_test.rb
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
+      - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb

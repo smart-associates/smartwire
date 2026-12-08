@@ -106,6 +106,13 @@ module SmartWire
   # unterminated literal or comment, a body with no END_PROC, or BEGIN_PROC
   # in any other statement. The caller then uses a smaller rule.
   def self.statement_heads(sql)
+    words = statement_words(sql)
+    words&.map(&:first)
+  end
+
+  # (#488) The first words (at most 4, upper case; '' for a literal) of each
+  # statement, with the split rules of statement_heads. nil when unsure.
+  def self.statement_words(sql)
     s = sql.to_s.b
     n = s.bytesize
     heads = []
@@ -135,7 +142,7 @@ module SmartWire
         i = skip_block_comment(s, i) or return nil
       elsif c == 59 # ;
         unless in_proc
-          heads << words.first unless words.empty?
+          heads << words unless words.empty?
           words = []
         end
         i += 1
@@ -162,8 +169,27 @@ module SmartWire
     end
     return nil if in_proc
 
-    heads << words.first unless words.empty?
+    heads << words unless words.empty?
     heads
+  end
+
+  # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+  # only. A SQL SET DATESTYLE changes the text of every later DATE and
+  # TIMESTAMP. The driver refuses it before the send.
+  DATESTYLE_REFUSED = 'SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in the ISO ' \
+                      'style only, and another DateStyle makes it decode dates wrongly (#488); format ' \
+                      'a date in SQL with TO_CHAR'
+
+  # (#488) True when a statement of sql is SET [SESSION | LOCAL] DATESTYLE.
+  # When the split is not sure, any such text counts: the check can only
+  # refuse too much, never too little.
+  def self.sets_datestyle?(sql)
+    words = statement_words(sql)
+    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i) if words.nil?
+
+    words.any? do |w|
+      w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
+    end
   end
 
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
@@ -389,9 +415,13 @@ module SmartWire
 
         raise Error, "#{name} must be an Integer from 1 to #{top}, got #{v.inspect}"
       end
-      unless [true, false].include?(tcp_keepalive)
-        raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
-      end
+      # (#450) A URL or a config file gives a string. Accept the same words
+      # as every driver, in any case, and refuse anything else.
+      tcp_keepalive = case tcp_keepalive.is_a?(String) ? tcp_keepalive.strip.downcase : tcp_keepalive
+                      when true, 'true', '1', 'yes', 'on' then true
+                      when false, 'false', '0', 'no', 'off' then false
+                      else raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
+                      end
       unless connect_timeout.nil? || (connect_timeout.is_a?(Numeric) && connect_timeout.positive?)
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
@@ -469,6 +499,8 @@ module SmartWire
     # the connection. In an external-table exchange the position is not
     # known, so there the driver closes at once.
     def query(sql)
+      raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
+
       execute(sql).reverse.find(&:row_set?)
     end
 
@@ -480,6 +512,8 @@ module SmartWire
     # statements before it (with autocommit, those are committed). The rules
     # of #query for empty SQL and failed transactions apply.
     def query_multi(sql)
+      raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
+
       execute(sql)
     end
 
@@ -1509,7 +1543,7 @@ module SmartWire
       # are statements: the #188 rules apply, not the handshake deadline.
       @io_deadline = nil
       query("set nz_encoding to 'utf8'")
-      query("set DateStyle to 'ISO'")
+      execute("set DateStyle to 'ISO'") # (#488) the driver's own SET passes
       self
     end
 
@@ -2043,6 +2077,10 @@ module SmartWire
         return ext_refuse("external-table containment: local_data_dir " \
                           "#{@local_data_dir.inspect} cannot be resolved: #{e.message}")
       end
+      # (#466) A relative name resolves against local_data_dir, not the
+      # process working directory. All drivers use the same rule.
+      candidate = File.join(root, candidate) unless candidate.start_with?(File::SEPARATOR) ||
+                                                    File.absolute_path?(candidate)
       base = File.basename(candidate)
       if base.empty? || ['.', '..'].include?(base)
         return ext_refuse("external-table path refused: the server asked for " \
@@ -2147,7 +2185,12 @@ module SmartWire
 
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
-        return File.open(path, write ? 'ab' : 'rb')
+        # (#466, owner decision) An unload replaces the file: append made a
+        # repeated export duplicate the rows. A FIFO cannot be truncated.
+        f = File.open(path, write ? (File::WRONLY | File::CREAT) : File::RDONLY, 0o666)
+        f.truncate(0) if write && f.stat.file?
+        f.binmode
+        return f
       end
 
       nofollow = ext_nofollow_flag
@@ -2166,7 +2209,7 @@ module SmartWire
                                 'and local_data_dir forbids following links'
         end
       end
-      flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
+      flags = write ? (File::WRONLY | File::CREAT) : File::RDONLY
       f = begin
         walked = ext_walk_open(path, flags | nofollow)
         # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
@@ -2216,6 +2259,8 @@ module SmartWire
         f.close
         raise ExtPathRefused, "external-table path refused: #{path.inspect}: #{e.message}"
       end
+      # (#466) Truncate only after the checks: a refused file keeps its data.
+      f.truncate(0) if write && f.stat.file?
       f.binmode
       f
     end
