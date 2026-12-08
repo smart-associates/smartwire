@@ -796,7 +796,11 @@ class NetezzaDialect(default.DefaultDialect):
     supports_comments = True
     supports_default_values = True
     supports_empty_insert = False
-    supports_multivalues_insert = True
+    # NPS refuses INSERT ... VALUES (...), (...). With False, SQLAlchemy
+    # refuses a multi-row VALUES at compile time with a clear error, and
+    # pandas to_sql(method="multi") fails before it reaches the appliance
+    # (#434). executemany is the way to insert many rows.
+    supports_multivalues_insert = False
     # Default lengths for Text, UnicodeText and LargeBinary with no length
     # (#433). NPS limits a row to 65535 bytes, so the maximum column length
     # (64000) would allow only one such column per table. Set these on

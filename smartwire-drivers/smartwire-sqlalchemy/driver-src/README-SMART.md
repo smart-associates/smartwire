@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.13`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.14`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.13-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.14-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,14 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.14 (December 2026) — no multi-row VALUES (#434)
+
+- `supports_multivalues_insert` is False (#434). NPS refuses a multi-row
+  `VALUES` list. `insert().values([...])` and pandas
+  `to_sql(method="multi")` now raise a clear `CompileError` before they
+  reach the appliance. The default `to_sql` (executemany) inserts every
+  row. Tests: `test/multivalues_434_test.py`, `test/multivalues_434_live.py`.
 
 ## smart.13 (December 2026) — generic types give valid NPS DDL (#433)
 
