@@ -97,6 +97,12 @@ Transactions, empty SQL and several statements (#237):
   `query/2` with several statements returns the last result that has
   columns, and the last update count of any statement.
 
+A refused login keeps the reason of the server (#273): a wrong database
+gives `{:error, "authentication failed: FATAL 1:  Database \"X\" does not
+exist."}`, a bad password gives the password failure. NPS sends the first
+reason as a framed message and the second as bare text; the driver reads
+both, never past the message, and waits at most 5 s for it.
+
 Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
 (connect option, default 30 000). When a statement runs longer, the driver
 does not close the socket, because NPS 7.2 restarts when a client closes

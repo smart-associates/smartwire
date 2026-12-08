@@ -6,7 +6,10 @@
 #   {:send_close, bytes}       send the bytes, then close the socket
 #   {:delay, ms, bytes}        wait, then send the answer (for a timeout)
 # Session "set ..." statements get "SET VARIABLE" and 'Z' without the script.
-# The option :auth replaces the answer to the login (then the server closes).
+# The option :auth replaces the answer to the login; the server then waits
+# :hold ms (default 200) and closes. The option :refuse_op (an HSV2 opcode,
+# such as 2 for the database) answers that step with :refuse_bytes and
+# closes.
 defmodule ScriptedNps do
   def msg(t, body \\ ""), do: t <> <<0xFF, 0xFF, 0xFF, 0xFF, byte_size(body)::32>> <> body
   def ctag(t), do: msg("C", t <> <<0>>)
@@ -23,7 +26,7 @@ defmodule ScriptedNps do
   def start(script, opts \\ []) do
     {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(l)
-    {:ok, st} = Agent.start(fn -> %{seen: [], script: script, auth: Keyword.get(opts, :auth)} end)
+    {:ok, st} = Agent.start(fn -> %{seen: [], script: script, opts: opts} end)
     spawn(fn -> accept(l, st) end)
     {port, st}
   end
@@ -60,27 +63,59 @@ defmodule ScriptedNps do
         :gen_tcp.close(s)
 
       _ ->
-        login(s, head)
+        opts = Agent.get(st, & &1.opts)
 
-        case Agent.get(st, & &1.auth) do
-          nil ->
-            :ok = :gen_tcp.send(s, "R" <> <<0::32>> <> msg("K", <<1::signed-32, 2::signed-32>>) <> z())
-            loop(s, st, "")
-
-          bytes ->
-            :gen_tcp.send(s, "R" <> <<0::32>> <> bytes)
-            Process.sleep(200)
-            :gen_tcp.close(s)
+        if login(s, head, opts) == :refused do
+          Process.sleep(200)
+          :gen_tcp.close(s)
+        else
+          answer_login(s, st, opts)
         end
     end
   end
 
-  defp login(s, buf) do
-    buf = if byte_size(buf) < 4, do: buf <> elem(:gen_tcp.recv(s, 4 - byte_size(buf), 30_000), 1), else: buf
+  defp answer_login(s, st, opts) do
+    case Keyword.get(opts, :auth) do
+      nil ->
+        :ok =
+          :gen_tcp.send(s, "R" <> <<0::32>> <> msg("K", <<1::signed-32, 2::signed-32>>) <> z())
+
+        loop(s, st, "")
+
+      bytes ->
+        :gen_tcp.send(s, "R" <> <<0::32>> <> bytes)
+        Process.sleep(Keyword.get(opts, :hold, 200))
+        :gen_tcp.close(s)
+    end
+  end
+
+  defp login(s, buf, opts) do
+    buf =
+      if byte_size(buf) < 4,
+        do: buf <> elem(:gen_tcp.recv(s, 4 - byte_size(buf), 30_000), 1),
+        else: buf
+
     <<n::32, rest::binary>> = buf
-    {:ok, more} = if n - 4 - byte_size(rest) > 0, do: :gen_tcp.recv(s, n - 4 - byte_size(rest), 30_000), else: {:ok, ""}
+
+    {:ok, more} =
+      if n - 4 - byte_size(rest) > 0,
+        do: :gen_tcp.recv(s, n - 4 - byte_size(rest), 30_000),
+        else: {:ok, ""}
+
     <<op::16, _::binary>> = rest <> more
-    if op == 1000, do: :ok, else: (:gen_tcp.send(s, "N"); login(s, ""))
+
+    cond do
+      op == 1000 ->
+        :ok
+
+      op == Keyword.get(opts, :refuse_op) ->
+        :gen_tcp.send(s, Keyword.fetch!(opts, :refuse_bytes))
+        :refused
+
+      true ->
+        :gen_tcp.send(s, "N")
+        login(s, "", opts)
+    end
   end
 
   defp loop(s, st, buf) do

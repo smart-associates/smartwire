@@ -1017,10 +1017,107 @@ defmodule SmartWire do
         auth_response(conn, {pid, key})
       ?Z -> backend
       ?E ->
-        {:ok, e} = transport_recv(conn, 0)
-        raise Error, message: "authentication failed: " <>
-          (e |> :binary.split(<<0>>) |> hd() |> String.trim())
+        raise Error, message: "authentication failed: " <> handshake_error_text(conn)
       _ -> auth_response(conn, backend)
+    end
+  end
+
+  # (#273) The text of a handshake 'E'. Live NPS 7.2 and 11.2 send two forms
+  # (evidence on #238): a bad password gets a bare NUL-terminated text; a
+  # wrong database gets a FRAMED text (a 4-byte zero marker, an int32
+  # length, the text). The old reader split everything at the first NUL, so
+  # the zero marker gave an empty reason. A text never starts with a NUL or
+  # 0xFF byte, so such a first byte means a frame: the marker and the length,
+  # or the length alone. The reader reads at most the frame, never past it,
+  # and stops at one deadline: an 'E' that does not end cannot block connect.
+  @max_hs_error 65_536
+
+  defp handshake_error_text(conn) do
+    deadline = System.monotonic_time(:millisecond) + min(conn.timeout || 30_000, 5_000)
+
+    text =
+      case hs_recv(conn, 1, deadline) do
+        {:ok, <<b>>} when b in [0, 0xFF] ->
+          with {:ok, rest} <- hs_recv(conn, 3, deadline),
+               <<v::signed-32>> = <<b>> <> rest,
+               {:ok, len} <- if(v in [0, -1], do: hs_int(conn, deadline), else: {:ok, v}) do
+            if len < 0 or len > @max_hs_error,
+              do: raise(Error, message: "authentication failed: error message length #{len} out of range")
+
+            elem(hs_recv(conn, len, deadline), 1)
+          else
+            {:short, _} -> ""
+          end
+
+        {:ok, first} ->
+          hs_bare(conn, deadline, first)
+
+        {:short, _} ->
+          ""
+      end
+
+    case text |> :binary.split(<<0>>) |> hd() |> String.trim() do
+      "" -> "the server gave no reason (check the database name, the user name and the password)"
+      t -> t
+    end
+  end
+
+  defp hs_int(conn, deadline) do
+    case hs_recv(conn, 4, deadline) do
+      {:ok, <<v::signed-32>>} -> {:ok, v}
+      short -> short
+    end
+  end
+
+  # A bare text: read to the NUL, the end of the link, the size cap or the
+  # deadline, and keep what came.
+  defp hs_bare(conn, deadline, acc) do
+    if byte_size(acc) >= @max_hs_error or :binary.last(acc) == 0 do
+      acc
+    else
+      case hs_recv(conn, 1, deadline) do
+        {:ok, b} -> hs_bare(conn, deadline, acc <> b)
+        {:short, _} -> acc
+      end
+    end
+  end
+
+  # Read n bytes before the deadline: {:ok, bytes}, or {:short, what came}
+  # when the link ends or the deadline passes first.
+  defp hs_recv(conn, n, deadline, acc \\ <<>>) do
+    left = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      n == 0 ->
+        {:ok, acc}
+
+      left <= 0 ->
+        {:short, acc}
+
+      true ->
+        r =
+          if conn.transport == :ssl,
+            do: :ssl.recv(conn.sock, n, left),
+            else: :gen_tcp.recv(conn.sock, n, left)
+
+        case r do
+          {:ok, data} ->
+            hs_recv(conn, n - byte_size(data), deadline, acc <> data)
+
+          {:error, :timeout} ->
+            # A timed-out recv of n bytes leaves the bytes that came in the
+            # socket buffer: take them, at most n (the connect fails anyway).
+            rest =
+              case if(conn.transport == :ssl, do: :ssl.recv(conn.sock, 0, 0), else: :gen_tcp.recv(conn.sock, 0, 0)) do
+                {:ok, d} -> binary_part(d, 0, min(byte_size(d), n))
+                _ -> <<>>
+              end
+
+            {:short, acc <> rest}
+
+          {:error, _} ->
+            {:short, acc}
+        end
     end
   end
 
@@ -2296,6 +2393,8 @@ defmodule SmartWire do
   defp expect_n(conn, step) do
     case read_byte(conn) do
       ?N -> :ok
+      # (#273) the server refused this handshake step: keep its reason
+      ?E -> raise Error, message: "#{step}: refused by the server: #{handshake_error_text(conn)}"
       other -> raise Error, message: "#{step}: expected 'N' got #{other}"
     end
   end
