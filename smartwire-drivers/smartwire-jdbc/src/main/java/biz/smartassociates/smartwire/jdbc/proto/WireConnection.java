@@ -1037,6 +1037,8 @@ public final class WireConnection {
     private long gI32(){ long v=((rbuf[rpos]&0xFFL)<<24)|((rbuf[rpos+1]&0xFFL)<<16)|((rbuf[rpos+2]&0xFFL)<<8)|(rbuf[rpos+3]&0xFFL); rpos+=4; return v; }
     private int gByte(){ return rbuf[rpos++]&0xFF; }
     private String gStr(){ int st=rpos; while(rbuf[rpos]!=0) rpos++; String r=new String(rbuf,st,rpos-st,StandardCharsets.UTF_8); rpos++; return r; }
+    /** The row-descriptor type OID of VARBINARY (measured on NPS 7.2 and 11.2). */
+    public static final int OID_VARBINARY=2568;
     private static boolean isCharType(int oid){ return oid==18||oid==1042||oid==1043; } // char/bpchar/varchar
 
     /**
@@ -1046,7 +1048,16 @@ public final class WireConnection {
      * while NCHAR/NVARCHAR/TEXT arrive as UTF-8 — so only the char family
      * needs the LATIN9 decoder.
      */
-    private String decodeText(int oid, byte[] v){
+    private String decodeText(int oid, byte[] v){ return decodeCell(oid, v, utf8Session); }
+
+    /** The same decode as a static, so a test can run it without a socket. */
+    public static String decodeCell(int oid, byte[] v, boolean utf8Session){
+        // #331: VARBINARY is raw bytes, not text. Decoding it as text turned
+        // byte 0xFF into '?' with no error. ISO-8859-1 maps each byte to one
+        // char and back, so the String cell holds the bytes without loss. The
+        // DBOS path (NZ_BINARY) already did the same. The result set turns the
+        // cell into byte[] (getBytes) or hex (getString).
+        if(oid==OID_VARBINARY) return new String(v, StandardCharsets.ISO_8859_1);
         if(utf8Session) return Latin9.utf8(v);
         return isCharType(oid) ? Latin9.decode(v) : Latin9.utf8(v);
     }

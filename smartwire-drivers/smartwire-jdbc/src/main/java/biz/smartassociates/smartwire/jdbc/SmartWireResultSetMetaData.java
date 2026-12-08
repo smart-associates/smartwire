@@ -108,6 +108,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case Types.TIME: return "java.sql.Time";
             case Types.TIMESTAMP: return "java.sql.Timestamp";
             case Types.TIME_WITH_TIMEZONE: return "java.time.OffsetTime";   // JDBC 4.2
+            case Types.VARBINARY: return "[B";                               // #331: byte[] (Class.getName form)
             default: return "java.lang.String";
         }
     }

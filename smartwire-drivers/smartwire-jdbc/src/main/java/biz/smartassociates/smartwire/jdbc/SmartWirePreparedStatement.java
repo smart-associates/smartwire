@@ -133,6 +133,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setDouble(int i, double x) throws SQLException { set(i, x); }
     @Override public void setBigDecimal(int i, BigDecimal x) throws SQLException { set(i, x); }
     @Override public void setString(int i, String x) throws SQLException { set(i, x); }
+    /** #331: the bytes go as a hex literal x'..' (see {@link #literal}); the array is copied at bind time. */
+    @Override public void setBytes(int i, byte[] x) throws SQLException { set(i, x == null ? null : x.clone()); }
     @Override public void setDate(int i, Date x) throws SQLException { set(i, x); }
     @Override public void setTime(int i, Time x) throws SQLException { set(i, x); }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
@@ -175,6 +177,16 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Date) return "DATE '" + v + "'";
         if (v instanceof Time) return "TIME '" + v + "'";
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(v.toString()) + "'";
+        // #331: a byte[] is binary, not text. Before, it fell through to
+        // toString() ("[B@1a2b3c"), which stored the array's identity text, not
+        // its bytes. NPS reads x'..' as binary (measured on NPS 7.2 and 11.2).
+        // The text holds only [0-9a-f], so no quote can break out of it.
+        if (v instanceof byte[]) {
+            byte[] b = (byte[]) v;
+            StringBuilder sb = new StringBuilder(b.length * 2 + 3).append("x'");
+            for (byte x : b) sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+            return sb.append('\'').toString();
+        }
         // Everything else is treated as text: single-quote and double any quote.
         return "'" + escape(v.toString()) + "'";
     }
