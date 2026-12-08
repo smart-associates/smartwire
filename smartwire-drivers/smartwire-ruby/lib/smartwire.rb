@@ -27,7 +27,31 @@ require_relative 'smartwire/kerberos'
 module SmartWire
   # The one error type: the server's message (or a clear client-side one)
   # verbatim — never a generic wrapper hiding the actual problem.
-  class Error < StandardError; end
+  class Error < StandardError
+    # (#237) The SQLSTATE that the driver gives this error, or nil. NPS sends
+    # no SQLSTATE on the wire; the driver sets one only for its own
+    # transaction errors below.
+    def sqlstate = nil
+
+    # (#237) Client#query_multi: the results of the statements before the
+    # one that failed (the server ran them). nil for other errors.
+    attr_accessor :results
+  end
+
+  # (#237) A statement failed inside the open transaction. NPS then ignores
+  # every later statement of the transaction (tag "*ABORT STATE*", no error),
+  # so the driver refuses them before the send. Send ROLLBACK to end it.
+  class TransactionAbortedError < Error
+    def sqlstate = '25P02'
+  end
+
+  # (#237) COMMIT did not commit: a statement of the transaction failed, or
+  # the COMMIT itself failed, and the transaction is rolled back. NPS answers
+  # such a COMMIT with the tag "COMMIT", so without this error the caller
+  # reads success while the data is gone.
+  class TransactionRolledBackError < Error
+    def sqlstate = '40000'
+  end
 
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
   # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3, only an
@@ -44,10 +68,24 @@ module SmartWire
   # A decoded result set: columns (name+oid) and rows of Strings (nil = NULL).
   class Result
     attr_reader :columns, :rows
+    # (#237) The command tag of the statement ("SELECT", "INSERT 0 5", ...),
+    # or nil when the server sent none, and the affected-row count from the
+    # tag (-1 when the tag carries none).
+    attr_accessor :tag, :update_count
+
     def initialize
       @columns = []
       @rows = []
+      @tag = nil
+      @update_count = -1
+      @row_set = false
     end
+
+    # (#237) True when the statement returned a row description (a SELECT,
+    # also with 0 rows). DDL and DML results have no row set.
+    def row_set? = @row_set
+
+    def mark_row_set! = (@row_set = true)
 
     # Column index by case-insensitive name (unquoted identifiers fold to
     # upper case on NPS, so this is what callers expect).
@@ -222,6 +260,8 @@ module SmartWire
       @rbuf = +''.b
       @rpos = 0
       @busy = false
+      @in_tx = false     # (#237) a transaction is open, by the tags
+      @tx_failed = false # (#237) a statement in it failed
     end
 
     # #188: the NPS CancelRequest code (PostgreSQL CancelRequest), the deadline
@@ -241,6 +281,18 @@ module SmartWire
     # Run a SQL statement. Returns a Result for row-returning statements,
     # nil for DDL/DML (check #last_update_count).
     #
+    # Rules (#237, the same as the C driver after #153):
+    # - Empty or blank SQL raises Error and sends nothing.
+    # - After a statement fails inside a transaction, every statement except
+    #   ROLLBACK raises TransactionAbortedError (SQLSTATE 25P02) and is not
+    #   sent. COMMIT then sends ROLLBACK in its place and raises
+    #   TransactionRolledBackError (SQLSTATE 40000). A COMMIT that the server
+    #   answers with an error also ends with ROLLBACK and that error.
+    # - A multi-statement text gives ONE result: the result of the LAST
+    #   statement that returns rows; nil when no statement returns rows. Use
+    #   #query_multi to read the result of every statement. If any statement
+    #   fails, the call raises the first error.
+    #
     # Timeout and interrupt (#188): an asynchronous exception (Timeout::Error
     # from Timeout.timeout, Interrupt, Thread#raise) reaches the driver only
     # while a read or write blocks. The driver reads each server message
@@ -253,6 +305,23 @@ module SmartWire
     # the connection. In an external-table exchange the position is not
     # known, so there the driver closes at once.
     def query(sql)
+      execute(sql).reverse.find(&:row_set?)
+    end
+
+    # (#237) Run a SQL text and return one Result per statement, in order
+    # (an empty Array when the text has no statement, for example only a
+    # comment). Each Result carries #tag and #update_count; DDL and DML give
+    # a Result with no columns. NPS runs nothing after a failed statement: the
+    # call raises that error, and Error#results holds the results of the
+    # statements before it (with autocommit, those are committed). The rules
+    # of #query for empty SQL and failed transactions apply.
+    def query_multi(sql)
+      execute(sql)
+    end
+
+    private
+
+    def execute(sql)
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
 
       Thread.handle_interrupt(Object => :on_blocking) do
@@ -265,6 +334,8 @@ module SmartWire
         finish_statement
       end
     end
+
+    public
 
     # Ask the server to stop the statement that runs on this connection
     # (#188). Safe to call from another thread. It sends the NPS
@@ -297,18 +368,39 @@ module SmartWire
 
     private
 
+    ABORTED_MSG = 'the transaction is aborted because an earlier statement failed; ' \
+                  'roll back (SQLSTATE 25P02)'
+
+    # Runs one SQL text and returns one Result per statement (#237). Every
+    # CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
+    # "SELECT 1; SELECT 2" gives P T D C P T D C Z).
     def run_query(sql)
       driver_error = false
+      unload_file = nil
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+
+      # (#237) NPS answers an empty or blank text with EmptyQueryResponse.
+      # That is never what the caller meant (an empty variable, a bad split),
+      # so refuse it here and send nothing, as the C driver does.
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+
+      # (#237) In a failed transaction the server ignores every statement and
+      # still answers with a tag, and it answers COMMIT with "COMMIT" while it
+      # rolls back. So refuse the statement here, and make COMMIT a ROLLBACK
+      # that raises: nothing may read as committed. ROLLBACK passes.
+      refuse_in_failed_tx(sql) if @tx_failed && !first_keyword?(sql, 'ROLLBACK')
+
       @busy = true # until this statement's 'Z' is read (#188)
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
 
-      res = nil
+      results = []
+      res = nil # the result of the statement being read; nil between statements
+      pending = nil # an error that this call raises at 'Z'
       @last_update_count = -1
       @dbos = nil # descriptor is per-statement
       @tx_tag = nil
-      unload_file = nil
 
       loop do
         r = next_message_type(sql)
@@ -317,6 +409,7 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
+          results << res if res && !pending # rows but no tag (not seen live)
           # GH #5: the server is ready again, so the connection is back in sync
           # and a recorded containment refusal can now be surfaced as this
           # statement's failure.
@@ -325,14 +418,24 @@ module SmartWire
             @ext_refused = nil
             raise Error, why
           end
-          return res
-        when 'I' # EmptyQueryResponse: no length field
-          return res
+          if pending
+            pending.results = results
+            raise pending
+          end
+          return results
+        when 'I'
+          # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
+          # every other message: marker, int32 length 1, one NUL byte, and
+          # then 'Z' follows. The old code returned here and left the body and
+          # the 'Z' in the stream, so the connection fell out of step. It
+          # gives no result.
+          read_body
         when 'T' # row descriptor
           body = read_body
           pos = 2
           n = body[0, 2].unpack1('s>')
           res = Result.new
+          res.mark_row_set!
           n.times do
             z = body.index("\0", pos)
             name = body[pos...z]
@@ -369,12 +472,34 @@ module SmartWire
           tag = read_body
           note_tx_tag(tag)
           parse_command_tag(tag)
+          text = tag.split("\0").first.to_s.strip
+          if text == '*ABORT STATE*'
+            # (#237) The server ignored this statement because the
+            # transaction is aborted. It must never read as success. Normally
+            # refused before the send; this catches a failed transaction that
+            # the driver did not see. Read on to 'Z', then raise.
+            pending ||= TransactionAbortedError.new("the server ignored the statement: #{ABORTED_MSG}")
+            res = nil
+            next
+          end
+          res ||= Result.new
+          res.tag = text
+          res.update_count = @last_update_count
+          results << res unless pending
+          res = nil
+          @dbos = nil # the next statement sends its own descriptor
         when 'E'
           # Server error. Drain to ReadyForQuery BEFORE raising, or the
-          # connection desyncs one message per statement (found live).
+          # connection desyncs one message per statement (found live). NPS
+          # runs no statement after a failed one ("SELECT 1; SELECT 1/0;
+          # SELECT 3" gives T D C E Z), so the error ends the call.
           emsg = read_body.split("\0").first.to_s.strip
+          @tx_failed = true if @in_tx # (#237) NPS aborts the transaction
           drain_to_ready
-          raise Error, emsg
+          end_failed_commit(sql, emsg) # raises when this was a COMMIT in a transaction
+          err = Error.new(emsg)
+          err.results = results
+          raise err
         when 'N', 'P', 'L' # notice / portal / log
           read_body
         # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
@@ -467,6 +592,76 @@ module SmartWire
     def note_tx_tag(tag)
       t = tag.split("\0").first.to_s.strip.upcase
       @tx_tag = t if %w[BEGIN COMMIT ROLLBACK].include?(t)
+      # (#237) NPS sends ReadyForQuery with an EMPTY body (no
+      # transaction-status byte), so the driver follows the transaction from
+      # the tags, in stream order: "BEGIN; SELECT 1/0" ends with an open,
+      # failed transaction. BEGIN WORK, COMMIT WORK and ROLLBACK WORK give
+      # the bare tags.
+      case t
+      when 'BEGIN' then @in_tx = true; @tx_failed = false
+      when 'COMMIT', 'ROLLBACK' then @in_tx = false; @tx_failed = false
+      when '*ABORT STATE*' then @in_tx = true; @tx_failed = true
+      end
+    end
+
+    # (#237) True when the first keyword of the SQL text, after blanks, ';',
+    # -- comments and /* */ comments, is kw (any case). Used only to let
+    # ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+    # transaction: the server decides everything else.
+    def first_keyword?(sql, kw)
+      s = sql.to_s
+      i = 0
+      loop do
+        i += 1 while i < s.length && (s[i] =~ /\s/ || s[i] == ';')
+        if s[i, 2] == '--'
+          nl = s.index("\n", i)
+          return false if nl.nil?
+
+          i = nl + 1
+        elsif s[i, 2] == '/*'
+          e = s.index('*/', i + 2)
+          return false if e.nil?
+
+          i = e + 2
+        else
+          break
+        end
+      end
+      !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_])/i)
+    end
+
+    # (#237) A statement in a failed transaction. COMMIT: send ROLLBACK in
+    # its place and raise 40000. Any other statement: raise 25P02. Nothing is
+    # sent for that statement.
+    def refuse_in_failed_tx(sql)
+      raise TransactionAbortedError, ABORTED_MSG unless first_keyword?(sql, 'COMMIT')
+
+      begin
+        run_query('ROLLBACK')
+      rescue Error => e
+        raise TransactionRolledBackError, 'COMMIT refused: the transaction failed, and the ROLLBACK ' \
+                                          "sent in its place failed too: #{e.message}"
+      end
+      raise TransactionRolledBackError, 'the transaction was rolled back, not committed: ' \
+                                        'a statement in it failed (SQLSTATE 40000)'
+    end
+
+    # (#237) The server answered a COMMIT with an error while the
+    # transaction is open by the tags. NPS (like PostgreSQL) ends the
+    # transaction there; send ROLLBACK, as JDBC #140 and C #153 do, so client
+    # and server agree that it is over, and raise 40000. Returns when the
+    # statement was not such a COMMIT.
+    def end_failed_commit(sql, emsg)
+      return unless @in_tx && @s && first_keyword?(sql, 'COMMIT')
+
+      note = ''
+      begin
+        run_query('ROLLBACK')
+      rescue Error => e
+        note = " (the ROLLBACK failed: #{e.message})"
+      end
+      @in_tx = @tx_failed = false
+      raise TransactionRolledBackError, "#{emsg}; the transaction is rolled back#{note}"
     end
 
     def mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -552,6 +747,10 @@ module SmartWire
 
         body = read_n_until(len, deadline) or return false
         note_tx_tag(body) if r == 'C'
+        # (#237) The cancelled statement failed: inside a transaction, NPS
+        # has aborted the transaction. Later statements must raise 25P02 and
+        # COMMIT must raise 40000, never read as success.
+        @tx_failed = true if r == 'E' && @in_tx
         if r == 'Z'
           @busy = false
           return true
@@ -586,6 +785,8 @@ module SmartWire
       nil
     ensure
       @s = nil
+      # The server rolls back an open transaction when the session ends.
+      @in_tx = @tx_failed = false
     end
 
     public
@@ -631,6 +832,7 @@ module SmartWire
       wait_other_statement
       @s&.close
       @s = nil
+      @in_tx = @tx_failed = false
     end
 
     private
@@ -691,6 +893,15 @@ module SmartWire
       @user = user
       @last_update_count = -1
       @port = port
+      # (#238) The server knows levels 0..3 only. It answers a higher level
+      # with a raw 'E', and a negative level was sent as a huge unsigned
+      # number that the server took as 0 (cleartext). Refuse every other
+      # value here, before any network I/O. Integer only: 2.0 or '2' is a
+      # caller error, never a level.
+      unless security_level.is_a?(Integer) && security_level.between?(0, 3)
+        raise Error, "security_level must be an Integer from 0 to 3 (0 prefer unsecured, 1 only " \
+                     "unsecured, 2 prefer TLS, 3 only TLS), got #{security_level.inspect}"
+      end
       if @require_forward_secrecy
         # #134: the option needs TLS. Level 1 never asks for it: refuse before
         # any I/O. Level 0 asks for TLS like level 2 (prefer secured).
@@ -824,8 +1035,11 @@ module SmartWire
         when 'K' then @backend_pid, @backend_key = read_n(8).unpack('l>l>') # #188
         when 'Z' then break
         when 'E'
-          e = @rbuf.bytesize > @rpos ? take(@rbuf.bytesize - @rpos) : (@s.readpartial(500) rescue '')
-          raise Error, "authentication failed: #{e.split("\0").first.to_s.strip}"
+          # (#238) Read the whole 'E' in its real form. The old code split the
+          # framed form at its first NUL (a marker byte) and reported an empty
+          # reason, so a wrong database name read as "authentication failed: ".
+          raise Error, "authentication failed for user '#{user}' on database '#{database}': " \
+                       "#{read_error_body}"
         end
       end
 
@@ -1143,8 +1357,54 @@ module SmartWire
     # appliance's own message and costing four rounds of guessing before
     # the real cause (visible in that discarded text) was found by hand.
     # Reused at every handshake/auth "unexpected frame" site below.
+    #
+    # (#238) NPS sends this 'E' in three forms, so the reader peeks first:
+    # - raw text up to a NUL, with no length (live: "EIncorrect request
+    #   type\0" after SSL_NEGOTIATE, and the wrong-password answer);
+    # - marker 0x00000000 or 0xFFFFFFFF, int32 length, text (live: after
+    #   AUTH_OK, a wrong database name);
+    # - int32 length, text (the form the GSS path is tested with).
+    # The old code read every 'E' as the last form. On raw text it read four
+    # text bytes as a length and blocked for ever (security_level 4 hung).
+    # An empty text still says what failed: never "failed: " with nothing.
+    MAX_ERROR_TEXT = 1 << 20
     def read_error_body
-      read_body.split("\0").first.to_s.strip
+      text = read_handshake_error
+      text = text.force_encoding('UTF-8').scrub.split("\0").first.to_s.strip
+      return text unless text.empty?
+
+      'the server gave no reason (check the database name, the user name and the password)'
+    end
+
+    def read_handshake_error
+      begin
+        fill(4)
+      rescue Error
+        nil # a short raw text and then EOF: read what is there
+      end
+      head = @rbuf.byteslice(@rpos, 4).to_s
+      return read_raw_error_text if head.bytesize < 4 || !head.start_with?("\0".b, "\xFF".b)
+
+      len = read_i32
+      len = read_i32 if [0, -1].include?(len) # that was the marker
+      raise Error, "error message length #{len} out of range" if len.negative? || len > MAX_ERROR_TEXT
+
+      read_n(len)
+    end
+
+    def read_raw_error_text
+      text = +''.b
+      while text.bytesize < MAX_ERROR_TEXT
+        b = begin
+          read_byte
+        rescue Error
+          break # the server closed after the text without a NUL
+        end
+        break if b == "\0"
+
+        text << b
+      end
+      text
     end
 
     def expect_n(step)
@@ -1160,8 +1420,7 @@ module SmartWire
       loop do
         r = next_message_type(nil)
         read_n(4)
-        next if r == 'I'
-        read_body
+        read_body # (#237) 'I' has a length and a body too (live framing)
         if r == 'Z'
           @busy = false
           return
