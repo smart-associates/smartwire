@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire_async"
-version = "0.3.12"
+version = "0.3.13"
 description = "Async-native (asyncio) driver for IBM Netezza — pure stdlib, no ODBC, no threads. What asyncpg is to PostgreSQL."
 readme = "README.md"
 license = {text = "MIT"}
