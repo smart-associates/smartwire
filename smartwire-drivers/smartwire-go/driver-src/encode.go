@@ -100,6 +100,10 @@ func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interf
 		return string(s), nil
 	case oid.T_nvarchar, oid.T_text, oid.T_name, oid.T_oid, oid.T_json, oid.T_jsonb, oid.T_jsonpath:
 		return string(s), nil
+	case oid.T_numeric:
+		// GH #428: a string, as the DBOS tuple path gives for a table
+		// NUMERIC. Before, the text path gave []byte.
+		return string(s), nil
 	case oid.T_bytea:
 		b, err := parseBytea(s)
 		if err != nil {
@@ -115,7 +119,9 @@ func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interf
 		return mustParse("15:04:05-07", typ, s)
 	case oid.T_bool:
 		return s[0] == 't', nil
-	case oid.T_int8, oid.T_int4, oid.T_int2:
+	// GH #428: BYTEINT (T_int1) too; it came back as []byte from an
+	// expression and as int64 from a table.
+	case oid.T_int8, oid.T_int4, oid.T_int2, oid.T_int1:
 		i, err := strconv.ParseInt(string(s), 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("%s", err)
@@ -379,18 +385,26 @@ func ParseTimestamp(currentLocation *time.Location, str string) (time.Time, erro
 	}
 
 	var hour, minute, second int
+	remainderIdx := monSep + len("01-01 00:00:00") + 1
 	if len(str) > minLen {
 		p.expect(str, ' ', timeSep)
 		minSep := timeSep + 3
 		p.expect(str, ':', minSep)
 		hour = p.mustAtoi(str, timeSep+1, minSep)
 		secSep := minSep + 3
-		p.expect(str, ':', secSep)
-		minute = p.mustAtoi(str, minSep+1, secSep)
-		secEnd := secSep + 3
-		second = p.mustAtoi(str, secSep+1, secEnd)
+		// GH #428: NPS drops ":00" seconds in the text of a BC TIMESTAMP
+		// ("0044-03-15 12:30 BC"; measured on 11.2, an AD value keeps them).
+		// The parser required the seconds and failed, so the text path
+		// refused a value that the DBOS path reads. Seconds are optional now.
+		if secSep < len(str) && str[secSep] == ':' {
+			minute = p.mustAtoi(str, minSep+1, secSep)
+			secEnd := secSep + 3
+			second = p.mustAtoi(str, secSep+1, secEnd)
+		} else {
+			minute = p.mustAtoi(str, minSep+1, secSep)
+			remainderIdx -= 3
+		}
 	}
-	remainderIdx := monSep + len("01-01 00:00:00") + 1
 	// Three optional (but ordered) sections follow: the
 	// fractional seconds, the time zone offset, and the BC
 	// designation. We set them up here and adjust the other

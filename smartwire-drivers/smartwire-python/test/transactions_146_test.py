@@ -859,8 +859,9 @@ def test_timeout_inside_message_closes():
     srv.on_read = on_read
     try:
         _select(c, 7)
-    except socket.timeout:
-        pass
+    except core.ConnectionClosedError as exc:
+        # #446: a DB-API error; the timeout is the cause.
+        assert isinstance(exc.__cause__, socket.timeout), exc.__cause__
     else:
         raise AssertionError("no timeout")
     assert c._sock is None, "the connection stayed open out of step"
