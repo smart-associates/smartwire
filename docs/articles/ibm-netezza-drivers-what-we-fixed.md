@@ -25,7 +25,7 @@ them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
 | `smartwire-python` 1.17.6+smart.21 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.13 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
 | `smartwire-sqlalchemy` 11.1.1+smart.5 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.11 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-pyida` 1.2+smart.12 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
@@ -348,6 +348,12 @@ fractions were read as digits, not microseconds, so `12:00:00.5` became
 - Any error while `ida_query` fetched the first row read as "this statement
   returns no rows": a bare `except` returned None (`sql.py` lines 187-190).
   A failed fetch now raises.
+- Each `IdaDataBase` wrote its `autocommit` argument to the process-wide
+  environment variable `AUTOCOMMIT` (`base.py` line 529), and the commit
+  decisions read that variable. So the last connection opened decided for
+  every connection in the process: a manual connection committed after an
+  autocommit connection opened, and its `rollback()` undid nothing. The mode
+  now belongs to each connection.
 
 **Connection handling (nzpy).** A closed connection was never detected. The
 response loop read zero bytes, matched no message type and read again, so one
@@ -505,6 +511,14 @@ transaction as SERIALIZABLE, whatever level you set (measured on 7.2 and
 return its update count. The first failure throws `BatchUpdateException`
 with the counts of the statements before it. In auto-commit mode each
 statement commits on its own; turn auto-commit off for all or nothing.
+With the connection property `batchExternalTable=true`, a batch of a plain
+`INSERT ... VALUES (?, ...)` loads all its rows through one external table.
+On 10,000 rows in one transaction this took 0.22 s instead of 83.5 s on
+NPS 11.2, and 0.24 s instead of 274.9 s on NPS 7.2. One bad row loads
+nothing and throws `BatchUpdateException` with the server's reason. Every
+value type that we proved equal to the plain loop on both appliances takes
+this path; anything else falls back to the loop. The property is off by
+default in this release.
 
 **Scripts, notices and empty statements.** `execute()` of a script gives
 every result set and update count in order, through `getMoreResults()` and
@@ -548,8 +562,8 @@ a connection to SYSTEM can browse the tables of every other database. With
 principal. Without Kerberos, a missing user is a clear error before any
 network I/O.
 
-**What it does not do yet.** Scrollable cursors, updatable result sets and
-the external-table fast path for large batches. Each missing method throws
+**What it does not do yet.** Scrollable cursors and updatable result sets.
+Each missing method throws
 an exception that names it, so you never get a silent wrong answer.
 
 ## How we found them
