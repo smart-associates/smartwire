@@ -346,6 +346,9 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
+      - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
+      - run: ruby smartwire-ruby/test/handshake_exttab_271_test.rb
       - run: ruby smartwire-ruby/test/connect_238_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
