@@ -246,9 +246,23 @@ defmodule SmartWire do
     {:tcp_keepalive_count, 4, 127}
   ]
 
+  defp parse_bool_option(v) when is_boolean(v), do: v
+
+  defp parse_bool_option(v) when is_binary(v) do
+    case String.downcase(String.trim(v)) do
+      t when t in ["true", "1", "yes", "on"] -> true
+      f when f in ["false", "0", "no", "off"] -> false
+      _ -> v
+    end
+  end
+
+  defp parse_bool_option(v), do: v
+
   @doc false
   def keepalive_options(opts, os \\ :os.type()) do
-    on = Keyword.get(opts, :tcp_keepalive, true)
+    # (#450) A bool, or the text true/false/1/0/yes/no/on/off in any case (a
+    # value from a config file or the environment). Anything else is refused.
+    on = parse_bool_option(Keyword.get(opts, :tcp_keepalive, true))
 
     if not is_boolean(on) do
       {:error, "tcp_keepalive must be true or false, got #{inspect(on)}; nothing was sent"}
@@ -449,7 +463,15 @@ defmodule SmartWire do
   transaction, are committed); the server runs none after it. The other
   rules are those of `query/2`.
   """
+  @datestyle_refused "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text " <>
+                       "in the ISO style only, and another DateStyle makes it decode dates " <>
+                       "wrongly (#488); format a date in SQL with TO_CHAR. Nothing was sent."
   def query_multi(conn, sql) do
+    # (#488) The user entry only: the connect itself sends DateStyle ISO.
+    if sets_datestyle?(sql), do: {:error, @datestyle_refused}, else: query_multi_sent(conn, sql)
+  end
+
+  defp query_multi_sent(conn, sql) do
     begin_statement(conn)
 
     try do
@@ -900,12 +922,32 @@ defmodule SmartWire do
   # gives no entry: the server sends no tag for it.
   @doc false
   def statement_keywords(sql) when is_binary(sql) do
-    lex(sql, new_stmt(), [])
+    sql |> lex(new_stmt(), []) |> Enum.map(&(List.first(&1) || ""))
   catch
     :unknown -> :unknown
   end
 
   def statement_keywords(_sql), do: :unknown
+
+  # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+  # only. After a SQL SET DATESTYLE the server sends dates in another form and
+  # the reads go wrong, so the statement is refused before the send. When the
+  # text cannot be split, any SET DATESTYLE text counts: the check can only
+  # refuse too much, never too little.
+  @doc false
+  def sets_datestyle?(sql) when is_binary(sql) do
+    sql
+    |> lex(new_stmt(), [])
+    |> Enum.any?(fn
+      ["SET", "DATESTYLE" | _] -> true
+      ["SET", w, "DATESTYLE" | _] when w in ["SESSION", "LOCAL"] -> true
+      _ -> false
+    end)
+  catch
+    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?DATESTYLE\b/i, sql)
+  end
+
+  def sets_datestyle?(_sql), do: false
 
   defp new_stmt, do: %{words: [], nwords: 0, content: false, body: false}
 
@@ -969,7 +1011,7 @@ defmodule SmartWire do
   end
 
   defp end_stmt(%{content: false}, acc), do: acc
-  defp end_stmt(st, acc), do: [List.last(st.words) || "" | acc]
+  defp end_stmt(st, acc), do: [Enum.reverse(st.words) | acc]
 
   defp skip_block(<<>>, _depth), do: throw(:unknown)
   defp skip_block(<<"*/", r::binary>>, 1), do: r
@@ -2335,6 +2377,14 @@ defmodule SmartWire do
 
     case result do
       {:ok, f} ->
+        # (#466, owner decision) An unload replaces the file: append made a
+        # repeated export duplicate the rows. The truncate comes after the
+        # checks, so a refused file keeps its content. A FIFO is left as is.
+        if match?({:ok, %{type: :regular}}, File.stat(target)) do
+          {:ok, 0} = :file.position(f, 0)
+          :ok = :file.truncate(f)
+        end
+
         f
 
       {:refused, reason} ->
@@ -2381,6 +2431,9 @@ defmodule SmartWire do
   defp checked_ext_path(%{local_data_dir: dir}, candidate) when dir in [nil, ""], do: candidate
 
   defp checked_ext_path(%{local_data_dir: dir}, candidate) do
+    # (#466) A relative name resolves against local_data_dir, not the working
+    # directory of the BEAM. All drivers use the same rule.
+    candidate = if Path.type(candidate) == :relative, do: Path.join(dir, candidate), else: candidate
     base = Path.basename(candidate)
 
     with {:root, {:ok, root}} <- {:root, realpath(dir)},
