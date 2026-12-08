@@ -20,7 +20,9 @@
 
 import argparse
 import asyncio
+import decimal as _decimal
 import json
+import math
 import re as _re
 import sys
 import time
@@ -37,10 +39,13 @@ except ImportError:  # dev-checkout convenience
 
 # PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
 _INT = {21, 23, 20}
-_NUM = {700, 701, 1700}
+_FLOAT = {700, 701}
+_NUMERIC = {1700}
+_NUM = _FLOAT | _NUMERIC
 _BOOL = {16}
 _DATE = {1082}
-_TS = {1114}
+# NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #445). Accept both.
+_TS = {1114, 1184}
 
 
 
@@ -77,10 +82,43 @@ def _json_schema(oid: int) -> Dict[str, Any]:
     return {"type": ["null", "string"]}
 
 
+class _ExactNumber(str):
+    """The NPS text of a NUMERIC value. _emit writes it as a bare JSON
+    number with all its digits. A float keeps only 17 digits, so
+    NUMERIC(38,x) values lost digits in silence (Issue #445)."""
+
+
+def _dumps(msg: Dict[str, Any]) -> str:
+    raw: List[str] = []
+
+    def fix(o):
+        if isinstance(o, _ExactNumber):
+            raw.append(str(o))
+            return "\x00N%d\x00" % (len(raw) - 1)
+        if isinstance(o, dict):
+            return {k: fix(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [fix(v) for v in o]
+        return o
+    # allow_nan=False: bare NaN is not JSON. _coerce maps NaN to null
+    # first, so a stray NaN here is a bug and must fail loudly.
+    text = json.dumps(fix(msg), allow_nan=False)
+    for i, num in enumerate(raw):
+        text = text.replace('"\\u0000N%d\\u0000"' % i, num, 1)
+    return text
+
+
 def _emit(msg: Dict[str, Any]) -> None:
     """Write one AirbyteMessage as a JSON line to stdout."""
-    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.write(_dumps(msg) + "\n")
     sys.stdout.flush()
+
+
+def _trace_error(message: str) -> None:
+    """Airbyte protocol TRACE error: the platform shows it as the failure."""
+    _emit({"type": "TRACE", "trace": {
+        "type": "ERROR", "emitted_at": float(_now_ms()),
+        "error": {"message": message, "failure_type": "config_error"}}})
 
 
 def _log(level: str, message: str) -> None:
@@ -175,11 +213,27 @@ def cmd_spec() -> int:
     return 0
 
 
+def _probe_sql(sql: str) -> str:
+    """Wrap the stream SQL so that it returns at most one row. Appending
+    ' LIMIT 1' broke a stream that has its own LIMIT or a trailing ';'."""
+    body = sql.strip().rstrip(";").strip()
+    return f"SELECT * FROM ({body}) _sw_probe LIMIT 1"
+
+
 def cmd_check(cfg: Dict[str, Any]) -> int:
     async def go():
         c = await _connect(cfg)
-        await c.query("SELECT 1")
-        await c.close()
+        try:
+            await c.query("SELECT 1")
+            # A check that passes while a stream names a missing table only
+            # moves the failure to discover or read. Probe every stream.
+            for s in _streams(cfg):
+                try:
+                    await c.query(_probe_sql(s["sql"]))
+                except Exception as e:
+                    raise RuntimeError(f"stream {s['name']}: {e}") from e
+        finally:
+            await c.close()
     try:
         asyncio.run(go())
         status = {"status": "SUCCEEDED"}
@@ -195,7 +249,7 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         streams = []
         try:
             for s in _streams(cfg):
-                res = await c.query(s["sql"] + " LIMIT 1")
+                res = await c.query(_probe_sql(s["sql"]))
                 props = {col: _json_schema(oid) for col, oid in res.columns}
                 streams.append({
                     "name": s["name"],
@@ -205,7 +259,11 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         finally:
             await c.close()
         return streams
-    streams = asyncio.run(go())
+    try:
+        streams = asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"discover failed: {e}")
+        return 1
     _emit({"type": "CATALOG", "catalog": {"streams": streams}})
     return 0
 
@@ -219,11 +277,14 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         return None
     if oid in _INT:
         return int(v)
-    if oid in _NUM:
-        try:
-            return float(v)
-        except ValueError:
-            return v
+    if oid in _NUMERIC:
+        # format(Decimal, "f") gives valid JSON number text ("0.5", not
+        # ".5") with every digit kept.
+        return _ExactNumber(format(_decimal.Decimal(v.strip()), "f"))
+    if oid in _FLOAT:
+        f = float(v)
+        # NaN and Infinity have no JSON form; emit null (documented).
+        return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
     return v
@@ -237,11 +298,14 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
     async def go():
         c = await _connect(cfg)
         try:
+            missing = [n for n in selected if n not in by_name]
+            if missing:
+                # A wrong stream name must fail the sync, not look like a
+                # good sync with zero records (Issue #445).
+                raise ValueError("streams not in source config: "
+                                 + ", ".join(sorted(missing)))
             for name in selected:
-                spec = by_name.get(name)
-                if not spec:
-                    _log("WARN", f"stream {name} not in source config; skipped")
-                    continue
+                spec = by_name[name]
                 res = await c.query(spec["sql"])
                 cols = [col for col, _ in res.columns]
                 oids = [oid for _, oid in res.columns]
@@ -254,7 +318,11 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
                        "state": {"data": {name: {"rows": len(res.rows)}}}})
         finally:
             await c.close()
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"read failed: {e}")
+        return 1
     return 0
 
 

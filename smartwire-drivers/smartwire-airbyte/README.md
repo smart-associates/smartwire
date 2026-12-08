@@ -58,3 +58,13 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## Source value rules
+
+- NUMERIC values are JSON numbers with every digit of the NPS text. A
+  reader that parses them to a float loses digits; parse them as decimals.
+- TIMESTAMP columns have `format: date-time`.
+- NaN and Infinity in REAL and DOUBLE columns become `null`, because JSON
+  has no form for them.
+- A catalog stream that is not in the config fails `read` with a TRACE
+  error and exit code 1. `check` runs each stream query with `LIMIT 1`.
