@@ -86,6 +86,10 @@ local({
     watch()', sock_timeout = 1)
   e <- fake_err(sw_query(f$con, "select long"))
   stopifnot(isTRUE(f$con$closed), isTRUE(f$con$busy))
+  # The connection records why it broke, and a later call says so.
+  e2 <- fake_err(sw_query(f$con, "select 2"))
+  stopifnot(grepl("connection is closed: ", conditionMessage(e2), fixed = TRUE),
+            grepl("mid-message", conditionMessage(e2), fixed = TRUE))
   sw_close(f$con)
   ev <- fake_proc_log(f)
   stopifnot(identical(ev, c(CANCEL, "eof", "done")))

@@ -507,7 +507,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   })
 
 .sw_run_core <- function(con, sql) {
-  if (isTRUE(con$closed)) stop(.sw_error("connection is closed"))  # (#29)
+  # (#29) (#263) A closed connection says why it broke, when it broke.
+  if (isTRUE(con$closed))
+    stop(.sw_error(paste0("connection is closed",
+                          if (!is.null(con$broken)) paste0(": ", con$broken))))
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
   # here and send nothing.
@@ -558,7 +561,11 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   # here: NPS 7.2 restarts when a client closes it during a query. sw_close()
   # and the finalizer cancel and drain a busy connection before they close it.
   con$busy <- TRUE; con$framing_ok <- FALSE
-  on.exit(if (isTRUE(con$busy)) con$closed <- TRUE, add = TRUE)
+  on.exit(if (isTRUE(con$busy)) {
+    con$closed <- TRUE
+    if (is.null(con$broken))
+      con$broken <- "a call stopped before the end of its answer (interrupt or error)"
+  }, add = TRUE)
   con$deadline <- if (is.null(con$query_timeout)) NULL else Sys.time() + con$query_timeout
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL }, add = TRUE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
@@ -679,6 +686,7 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
 .sw_lost <- function(con, st, e, sqlstate = "08006") {
   con$closed <- TRUE
   lost <- conditionMessage(e)
+  if (is.null(con$broken)) con$broken <- lost
   if (identical(st$err_sqlstate, "40000"))
     stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
                    st$results, "40000"))
