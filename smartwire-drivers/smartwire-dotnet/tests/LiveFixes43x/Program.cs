@@ -60,8 +60,10 @@ foreach (var host in hosts.Split(','))
                     ("@t", new TimeOnly(13, 45, 6, 500)), ("@d", new DateOnly(2026, 4, 3)), ("@b", new byte[] { 1, 2, 3 }));
                 string got = Convert.ToString(Scalar("SELECT ts::varchar(30)||' '||t::varchar(20)||' '||d::varchar(12)||' '||length(b) FROM SW439_D WHERE k=@k", ("@k", k)), CultureInfo.InvariantCulture) ?? "NULL";
                 Check($"#439 {cul} stored values", got == "2026-04-03 13:02:03 13:45:06.5 2026-04-03 3", got);
-                string bytes = Convert.ToString(Scalar("SELECT b FROM SW439_D WHERE k=@k", ("@k", k))) ?? "NULL";
-                Check($"#439 {cul} byte[] stored as bytes", bytes == "\u0001\u0002\u0003", string.Join(",", bytes.Select(ch => (int)ch)));
+                // #438: a VARBINARY is read as text here; #528 makes it byte[].
+                object? bv = Scalar("SELECT b FROM SW439_D WHERE k=@k", ("@k", k));
+                byte[] bytes = bv as byte[] ?? (bv as string ?? "").Select(ch => (byte)ch).ToArray();
+                Check($"#439 {cul} byte[] stored as bytes", bytes.SequenceEqual(new byte[] { 1, 2, 3 }), string.Join(",", bytes));
                 string neg = Convert.ToString(Scalar("SELECT k*-1 FROM SW439_D WHERE k=@k", ("@k", k)), CultureInfo.InvariantCulture) ?? "NULL";
                 Check($"#439 {cul} negative int decodes as ASCII", neg == "-" + k, neg);
             }
@@ -71,6 +73,49 @@ foreach (var host in hosts.Split(','))
             Check("#439 varchar column keeps no type name", Convert.ToInt64(Scalar("SELECT count(*) FROM SW439_D WHERE s='System.Byte[]'")) == 0);
         }
         finally { Exec("DROP TABLE SW439_D"); }
+    }
+
+    if (cases.Contains("438"))
+    {
+        ErrOf(() => Exec("DROP TABLE SW438_T"));
+        Exec("CREATE TABLE SW438_T (i int, ts timestamp, bt byteint, s varchar(20), n numeric(12,3), b boolean, d date, t time, l bigint, f double precision)");
+        try
+        {
+            Exec("INSERT INTO SW438_T VALUES (1,'2026-07-22 13:45:06.5',-5,'',3.125,true,'2026-07-22','13:45:06',-8,2.5)");
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT i,ts,bt,s,n,b,d,t,l,f FROM SW438_T";
+                using var r = (SmartWireDataReader)cmd.ExecuteReader();
+                Check("#438 a row", r.Read());
+                for (int i = 0; i < r.FieldCount; i++)
+                {
+                    var v = r.GetValue(i);
+                    Check($"#438 {r.GetName(i)} ({r.GetDataTypeName(i)}) GetValue type matches GetFieldType", v.GetType() == r.GetFieldType(i), $"{v.GetType().Name} vs {r.GetFieldType(i).Name}");
+                }
+                Check("#438 GetFieldValue<int>", r.GetFieldValue<int>(0) == 1);
+                Check("#438 TIMESTAMP value", r.GetFieldValue<DateTime>(1) == new DateTime(2026, 7, 22, 13, 45, 6, 500), r.GetValue(1).ToString()!);
+                Check("#438 BYTEINT value", r.GetFieldValue<short>(2) == -5);
+                Check("#438 GetChar of '' is InvalidCastException", ErrOf(() => r.GetChar(3)).StartsWith("InvalidCastException"));
+                Check("#438 GetDateTime of TIME is InvalidCastException", ErrOf(() => r.GetDateTime(7)).StartsWith("InvalidCastException"));
+                Check("#438 TIME is TimeSpan", r.GetTimeSpan(7) == new TimeSpan(13, 45, 6));
+                var sch = r.GetSchemaTable();
+                Check("#438 GetSchemaTable", sch is not null && sch.Rows.Count == 10);
+                r.Close();
+                Check("#438 IsClosed after Close", r.IsClosed);
+                Check("#438 Read after Close throws", ErrOf(() => r.Read()).StartsWith("InvalidOperationException"));
+            }
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT i,ts,s FROM SW438_T";
+                var table = new System.Data.DataTable();
+                using (var r = cmd.ExecuteReader()) table.Load(r);
+                Check("#438 DataTable.Load", table.Rows.Count == 1 && table.Columns[1].DataType == typeof(DateTime));
+            }
+            Check("#438 ExecuteScalar of NULL is DBNull", Scalar("SELECT NULL::int") is DBNull);
+            Check("#438 ExecuteScalar of an int is Int32", Scalar("SELECT i FROM SW438_T") is int);
+            Check("#438 ExecuteScalar with no row is null", Scalar("SELECT i FROM SW438_T WHERE i < 0") is null);
+        }
+        finally { Exec("DROP TABLE SW438_T"); }
     }
 }
 Console.WriteLine(fails == 0 ? "ALL PASSED" : $"{fails} FAILED");
