@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.36`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.37`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -58,6 +58,17 @@ when your SQL text sends them.
   statements after it commit at once, and the driver warns.
 - NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
   runs every transaction as SERIALIZABLE.
+
+## Large results stream (#408)
+
+`execute()` returns after the first batch of rows (`cursor.fetch_size`,
+default 1000). Each fetch reads the next batch from the socket, so memory
+does not grow with the result. Set `cursor.fetch_size = 0` to read the
+whole result in `execute()`. A new statement, `commit()` or `rollback()` on
+the connection reads the rest of an open result first. The rows of another
+cursor stay readable, in memory. An error after rows raises at the fetch
+that meets it. One thread at a time may use the connection, also while a
+result is open.
 
 ## Multi-statement SQL and `nextset()`
 
@@ -169,7 +180,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.36-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.37-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -231,7 +242,7 @@ the statement raises, and a COMMIT in flight raises
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.36.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.37.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`); `kerberos.py` is a wholly new file;

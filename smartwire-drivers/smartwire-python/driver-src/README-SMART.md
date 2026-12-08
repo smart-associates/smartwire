@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.36`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.37`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.36-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.37-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.37 (December 2026) — results stream from the socket (#408)
+
+- #408: `execute()` returns after the first batch of rows. `fetchone()`, `fetchmany()`, `fetchall()` and iteration read the next batch from the socket when they need it. The memory stays bounded by the batch, not by the result. `cursor.fetch_size` (default `smartwire.core.FETCH_SIZE`, 1000 rows) sets the batch; 0 reads the whole result in `execute()`, as before. An error that the server sends after rows raises at the fetch that meets it. A new statement, `commit()` or `rollback()` reads the rest of an open result first: the rows of the same cursor are discarded, the rows of another cursor stay in memory. `close()` of the connection cancels an open result and drains it to ReadyForQuery (#188). A `query_timeout` also counts the time while the application reads. Upstream: nzpy 76434bb `core.py` lines 2264 and 2567 buffer every row before `execute()` returns.
 
 ## smart.36 (December 2026) — NCHAR padded in every mode (#376)
 
