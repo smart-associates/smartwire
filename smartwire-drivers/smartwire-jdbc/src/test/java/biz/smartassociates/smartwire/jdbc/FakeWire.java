@@ -75,6 +75,40 @@ final class FakeWire {
         return this;
     }
 
+    /** #184: raw server bytes (the external-table frames have their own layouts). */
+    FakeWire raw(byte[] b) throws IOException { server.write(b); return this; }
+
+    /** #184: 'x' parser abort, as NPS sends it: type, marker, 4 more bytes. */
+    FakeWire x() throws IOException { return raw(new byte[]{'x', -1, -1, -1, -1, 0, 0, 0, 0}); }
+
+    /** #184: the 'l' load request for {@code name}, with the format and block size the client reads after its version. */
+    FakeWire l(String name, int blockSize) throws IOException {
+        DataOutputStream d = new DataOutputStream(server);
+        d.write('l'); d.writeInt(-1); d.writeInt(0);
+        d.write(name.getBytes(StandardCharsets.UTF_8)); d.write(0);
+        d.writeInt(1);            // host version
+        d.writeInt(0);            // format
+        d.writeInt(blockSize);
+        return this;
+    }
+
+    /** #184: an 'e' log file: directory (NUL counted), name, type (1 nzlog, 2 nzbad), one block, end. */
+    FakeWire e(String dir, String name, int type, String text) throws IOException {
+        DataOutputStream d = new DataOutputStream(server);
+        byte[] db = z(dir);
+        d.write('e'); d.writeInt(-1);
+        d.writeInt(db.length); d.write(db);
+        d.write(name.getBytes(StandardCharsets.UTF_8)); d.write(0);
+        d.writeInt(type);
+        byte[] tb = text.getBytes(StandardCharsets.UTF_8);
+        if (tb.length > 0) { d.writeInt(tb.length); d.write(tb); }
+        d.writeInt(0);
+        return this;
+    }
+
+    /** #184: every byte the client wrote, in order. */
+    byte[] sentBytes() { synchronized (sent) { return sent.toByteArray(); } }
+
     /** The number of server bytes scripted so far (a gate offset for {@link #gate}). */
     int size() { return server.size(); }
 
