@@ -83,7 +83,10 @@ public sealed class SmartWireCommand : DbCommand
     public override object? ExecuteScalar()
     {
         var r = Run(Render()).Select(s => s.ResultSet).FirstOrDefault(s => s is not null);
-        return r is { Rows.Count: > 0 } ? r.Rows[0][0] : null;
+        // #438: a SQL NULL is DBNull.Value, as ADO.NET defines it; only "no
+        // row" is null. Before, both were null, and every value was text.
+        if (r is not { Rows.Count: > 0 } || r.Columns.Count == 0) return null;
+        return r.Rows[0][0] is { } text ? SmartWireDataReader.Typed(text, r.Columns[0].Oid) : DBNull.Value;
     }
 
     /// <summary>A reader over every result set of the text, in order

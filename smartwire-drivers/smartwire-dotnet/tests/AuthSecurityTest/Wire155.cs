@@ -229,6 +229,9 @@ internal static class Wire155
                 if (u == "SELECT VERSION()" && VersionError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  version refused\n\0"))); break; }
                 if (u.StartsWith("UNLOAD ")) { o.Add(UnloadFrames(st[7..], "x")); if (UnloadThenError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  unload failed on the server\n\0"))); break; } o.Add(Tag("UNLOAD")); continue; }
                 if (u == "SLOWISH") { o.Add(RowDesc("S", 23)); o.Add(Row("7")); o.Add(Tag("SELECT")); continue; }
+                // #438: a SQL NULL row and a result set with no row.
+                if (u == "NULLROW") { o.Add(RowDesc("N", 23)); o.Add(Frame('D', new byte[] { 0x00 })); o.Add(Tag("SELECT")); continue; }
+                if (u == "NOROW") { o.Add(RowDesc("N", 23)); o.Add(Tag("SELECT")); continue; }
                 if (u == "SLOW") { o.Add(RowDesc("S", 23)); o.Add(Row("1")); o.Add(Tag("SELECT")); continue; }
                 if (u == "BADROW") { o.Add(Row("1")); o.Add(Tag("SELECT")); continue; } // 'D' before 'T'
                 if (u == "BADUTF8") { o.Add(RowDesc("B", 25)); o.Add(Frame('D', Cat(new byte[] { 0x80 }, BE(6), new byte[] { 0xC3, 0x28 }))); o.Add(Tag("SELECT")); continue; }

@@ -236,6 +236,40 @@ sends the same text as an `en-US` application.
 - The decoded text of a negative number is ASCII under every culture.
   Before, `ar-SA` added U+061C, and `GetInt32` failed.
 
+## Reader value types (#438)
+
+`GetValue`, `GetFieldValue<T>`, the indexer and `ExecuteScalar` return the
+CLR type that `GetFieldType` gives:
+
+| NPS type | CLR type |
+|---|---|
+| BOOLEAN | `bool` |
+| BYTEINT, SMALLINT | `short` |
+| INTEGER | `int` |
+| BIGINT | `long` |
+| REAL / DOUBLE PRECISION | `float` / `double` |
+| NUMERIC | `decimal` (a value with more than 28 digits throws; read it with `GetString`) |
+| DATE, TIMESTAMP | `DateTime` |
+| TIME | `TimeSpan` (also `GetTimeSpan`) |
+| other types (text, INTERVAL, TIMETZ, binary) | `string` |
+
+### Release notes: behaviour changes in #438
+
+- `GetValue` and `ExecuteScalar` returned a `string` for every column.
+  They now return the typed value. Code that cast the value to `string`
+  must use `GetString` or `Convert.ToString(v, CultureInfo.InvariantCulture)`.
+- `ExecuteScalar` returns `DBNull.Value` for a SQL NULL, and `null` only
+  when there is no row.
+- `GetDateTime` of a TIME column throws `InvalidCastException`. Before, it
+  added the date of today.
+- `GetBoolean` throws `InvalidCastException` for a text that is not a
+  boolean. Before, it returned `false`.
+- `GetChar` of an empty string throws `InvalidCastException`.
+- `GetSchemaTable` returns a table, so `DataTable.Load` works. Size,
+  precision and nullability are unknown and are DBNull or `true`.
+- After `Close()`, `IsClosed` is `true`, and `Read()` throws
+  `InvalidOperationException`.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
