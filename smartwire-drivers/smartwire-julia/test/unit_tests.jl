@@ -153,14 +153,15 @@ let
     println("ok gss_candidates_99")
 end
 
-# ---- Regression test: a load from a missing client file (issue #29) ------
+# ---- Regression test: a load from a missing client file (issue #29, #266) ----
 # The server sends 'l'; the client answers the version exchange. A file that
-# cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2) + message
-# + object (each an int16 length and the bytes), never left unanswered (the
-# server then waits for ever) and never DONE (reads as an empty file). The
-# server then ends the session: the connection must be marked closed and the
-# next call must fail at once. Real loopback socket; the server side plays the
-# bytes seen live.
+# cannot be opened must be answered with EXTAB_SOCK_ERROR (int32 2), never left
+# unanswered (the server then waits for ever) and never DONE (reads as an
+# empty file). (#266) The frame is exactly 12 bytes, because NPS reads exactly
+# 12 and takes any later byte for a new command (and then ends the session).
+# ext_load_file records the local reason and returns; run_query reads the
+# rest of the answer (test/extab_load_fail_266_test.jl). The connection stays
+# open. Real loopback socket.
 let
     missing = "/tmp/sw29_missing_" * string(getpid()) * ".dat"
     server = listen(Sockets.localhost, 0)
@@ -174,17 +175,7 @@ let
         write(conn, pack_i32_test(0))                # format
         write(conn, pack_i32_test(8192))             # block size
         flush(conn)
-        append!(got, read(conn, 4))                  # client version
-        append!(got, read(conn, 4))                  # status
-        ml = read(conn, 2); append!(got, ml)
-        append!(got, read(conn, Int(ml[1]) << 8 | Int(ml[2])))   # message
-        ol = read(conn, 2); append!(got, ol)
-        append!(got, read(conn, Int(ol[1]) << 8 | Int(ol[2])))   # object
-        # the server's own reply, then the end of the session
-        write(conn, UInt8('E'), UInt8[0, 0, 0, 0])
-        msg = Vector{UInt8}("ERROR: Transaction rolled back by client\0")
-        write(conn, pack_i32_test(length(msg)), msg)
-        flush(conn)
+        append!(got, read(conn))                     # every byte, until the client closes
         close(conn)
     end
     c = test_conn(Sockets.connect(Sockets.localhost, port))
@@ -194,41 +185,29 @@ let
     catch e
         caught = e
     end
+    closed_after = c.closed
+    Base.close(c.sock)
     wait(server_task)
-    @assert caught isa SmartWire.SmartWireError "a missing file must raise: $caught"
-    @assert occursin("external table load failed", caught.msg) caught.msg
-    @assert occursin("No such file or directory", caught.msg) caught.msg
-    @assert occursin("Transaction rolled back by client", caught.msg) caught.msg
-    @assert c.closed "the connection must be marked closed"
-    # got = client version (int32 1), then the exact error frame
+    @assert caught === nothing "the failed load is recorded, not thrown: $caught"
+    why = something(c.ext_refused, "")
+    @assert occursin("external table load failed", why) why
+    @assert occursin("No such file or directory", why) why
+    @assert !closed_after "the connection must stay open (#266)"
+    # got = client version (int32 1), then the exact 12-byte error frame
     @assert got[1:4] == pack_i32_test(1) "client version"
     frame = got[5:end]
+    @assert frame == SmartWire.EXT_LOAD_ERROR_FRAME "the 12-byte frame and no stray bytes: $(frame)"
+    @assert length(frame) == 12
     @assert frame[1:4] == pack_i32_test(2) "status must be EXTAB_SOCK_ERROR (2), not DONE (3): $(frame[1:4])"
-    mlen = Int(frame[5]) << 8 | Int(frame[6])
-    emsg = String(frame[7:6+mlen])
-    @assert occursin("No such file or directory", emsg) emsg
-    p = 7 + mlen
-    olen = Int(frame[p]) << 8 | Int(frame[p+1])
-    @assert String(frame[p+2:p+1+olen]) == missing "object must be the file name"
-    @assert length(frame) == p + 1 + olen "no stray bytes after the frame"
-    # the next call fails at once, not by a hang
-    nxt = nothing
-    t0 = time()
-    try
-        SmartWire.query(c, "SELECT 1")
-    catch e
-        nxt = e
-    end
-    @assert nxt isa SmartWire.SmartWireError && occursin("connection is closed", nxt.msg) "next call: $nxt"
-    @assert time() - t0 < 2
-    println("ok load_missing_file_sends_extab_error_and_closes: $(caught.msg)")
+    println("ok load_missing_file_sends_12_byte_extab_error: $why")
     close(server)
 end
 
 # ---- Regression test: server-chosen block size 1..16 MiB (issue #44) -----
 # Block size 0 never reaches EOF (a zero-length read looks like "not short"),
 # so the load loop spun for ever. 0, negative and over-16-MiB values must be
-# answered with EXTAB_SOCK_ERROR (int32 2), no file data, closed connection.
+# answered with EXTAB_SOCK_ERROR (int32 2) and no file data (#266: the 12-byte
+# frame; run_query then reads the server's answer).
 # A control run with 4096 must still send DATA then DONE.
 let
     file = "/tmp/sw44_" * string(getpid()) * ".dat"
@@ -246,14 +225,7 @@ let
             first = read(conn, 4)
             append!(got, first)
             if first == pack_i32_test(2)
-                ml = read(conn, 2); append!(got, ml)
-                append!(got, read(conn, Int(ml[1]) << 8 | Int(ml[2])))
-                ol = read(conn, 2); append!(got, ol)
-                append!(got, read(conn, Int(ol[1]) << 8 | Int(ol[2])))
-                write(conn, UInt8('E'), UInt8[0, 0, 0, 0])
-                msg = Vector{UInt8}("ERROR: rolled back\0")
-                write(conn, pack_i32_test(length(msg)), msg)
-                flush(conn)
+                append!(got, read(conn, 8))          # (#266) NPS reads 8 more bytes
             elseif first == pack_i32_test(1)
                 append!(got, read(conn, 4 + 10 + 4))  # length, data, DONE
             end
@@ -275,10 +247,10 @@ let
     for bs in (0, -1, 16 * 1024 * 1024 + 1)
         finished, caught, got, c = run_load(bs)
         @assert finished "block size $bs: the driver must not loop"
-        @assert caught isa SmartWire.SmartWireError && occursin("invalid block size", caught.msg) "block size $bs: $caught"
-        @assert got[5:8] == pack_i32_test(2) "block size $bs: must answer EXTAB_SOCK_ERROR"
+        @assert caught === nothing "block size $bs: recorded, not thrown (#266): $caught"
+        @assert occursin("invalid block size", something(c.ext_refused, "")) "block size $bs: $(c.ext_refused)"
+        @assert got[5:end] == SmartWire.EXT_LOAD_ERROR_FRAME "block size $bs: must answer the 12-byte EXTAB_SOCK_ERROR frame"
         @assert !occursin("dummy-data", String(copy(got))) "block size $bs: no file data sent"
-        @assert c.closed "block size $bs: connection must be closed"
         println("ok block_size_$(bs)_refused")
     end
     finished, caught, got, c = run_load(4096)

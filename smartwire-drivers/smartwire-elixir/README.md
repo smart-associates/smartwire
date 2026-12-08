@@ -40,6 +40,35 @@ Transactions, empty SQL and several statements (#237):
   `ROLLBACK` to end the transaction.
 - `COMMIT` of a failed transaction sends `ROLLBACK` and returns
   `{:error, "the transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`.
+- The outcome of a `COMMIT` sent as SQL text (#254), also when it is not the
+  first statement of the text:
+  - The server answers `COMMIT` with the tag `ROLLBACK`: `{:error, "the
+    transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`. A
+    rolled-back `COMMIT` is reported even when a later statement of the text
+    fails or the link then drops.
+  - The server answers `COMMIT` with the tag `COMMIT` and a notice that
+    contains "COMMIT ignored" (any case): the same 40000 error, with the
+    notice text (#282). NPS 7.2 and 11.2 answer so when the server aborted
+    the transaction and the driver did not see the failure; NPS never sends
+    the tag `ROLLBACK` there. The notice counts only for its own `COMMIT`:
+    before the tag `COMMIT`, or after it when no other statement follows.
+  - The link drops before the answer to `COMMIT`: `{:error, "commit outcome
+    unknown: ... (SQLSTATE 08007); ..."}`. The `COMMIT` may have committed.
+    The driver sends nothing more on that link. Check the data.
+  - The link drops after the tag `COMMIT`: the error says that this `COMMIT`
+    committed.
+  - A call on a connection that is already closed sends nothing and returns
+    `{:error, "connection is closed"}`.
+  - To find the `COMMIT` statements of a text, the driver splits it as NPS
+    does: `'...'` literals (a backslash is no escape), `"..."` identifiers,
+    `--` comments, nested `/* */` comments, and a `BEGIN_PROC ... END_PROC`
+    body after `CREATE [OR REPLACE] PROCEDURE`. When it is not sure, it uses
+    only the first statement. It can miss a 40000 then, but never invent one.
+  - NPS refuses `END` and `ABORT` as syntax errors (live, NPS 7.2 and 11.2),
+    so the driver gives them no `COMMIT` or `ROLLBACK` meaning.
+  - A timeout whose cancel request comes after the statement completed: the
+    error says that the outcome is unknown. In a transaction the changes of
+    that statement stay until `COMMIT` or `ROLLBACK`.
 - An empty or blank SQL text returns `{:error, "empty SQL statement: ..."}`.
   The driver sends nothing. A text with only `;` or only comments goes to
   the server and gives an empty result (`query_multi/2` gives `[]`), as in
@@ -67,6 +96,12 @@ Transactions, empty SQL and several statements (#237):
   in any statement returns `{:error, message}`; the statements before it ran.
   `query/2` with several statements returns the last result that has
   columns, and the last update count of any statement.
+
+A refused login keeps the reason of the server (#273): a wrong database
+gives `{:error, "authentication failed: FATAL 1:  Database \"X\" does not
+exist."}`, a bad password gives the password failure. NPS sends the first
+reason as a framed message and the second as bare text; the driver reads
+both, never past the message, and waits at most 5 s for it.
 
 Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
 (connect option, default 30 000). When a statement runs longer, the driver

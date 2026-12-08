@@ -346,6 +346,9 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
+      - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
+      - run: ruby smartwire-ruby/test/handshake_exttab_271_test.rb
       - run: ruby smartwire-ruby/test/connect_238_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
@@ -413,6 +416,14 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/exttab_name_cap_115_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/extab_load_fail_266_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/cancel_resend_265_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/commit_text_253_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/commit_ignored_282_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -442,6 +453,12 @@ jobs:
       - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_outcome_254_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_ignored_282_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
