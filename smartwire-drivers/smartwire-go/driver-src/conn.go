@@ -3520,10 +3520,13 @@ func (cn *conn) Conn_processAuthResponse() (status bool, err error) {
 		case 'E':
 			// The server sends a short text and closes the session, so a read
 			// error after part of the text is expected: report the text.
-			responseBuf, rerr := cn.recv_n_bytes(2000)
-			errorString := responseBuf.string()
+			// #273: the text has three forms (bare, framed, length only).
+			errorString, rerr := cn.recvHandshakeError(nil)
 			if errorString == "" && rerr != nil {
 				return fail(rerr)
+			}
+			if errorString == "" {
+				errorString = "the server refused the login and sent no text"
 			}
 			cn.bad = true
 			elog.Fatalf(chopPath(funName()), "%s", errorString)
@@ -3574,10 +3577,19 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	if t != 'R' {
 		cn.bad = true
-		errBuf, rerr := cn.recv_n_bytes(500) // Read the error message from backend
-		errMsg := errBuf.string()
+		// #273: the error text has three forms: bare, framed (a wrong
+		// database name) and length only. For any other byte the bytes read
+		// still show the text, if there is one.
+		var first []byte
+		if t != 'E' {
+			first = []byte{t}
+		}
+		errMsg, rerr := cn.recvHandshakeError(first)
 		if errMsg == "" && rerr != nil {
 			return false, rerr
+		}
+		if errMsg == "" {
+			errMsg = "the server refused the login and sent no text"
 		}
 		return false, errors.New(errMsg)
 	}
@@ -3611,8 +3623,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_MD5: //md5
 		elog.Debugln(chopPath(funName()), "Password type MD5")
-		salt, err := cn.recv_n_bytes(2) //salt value
-		if err != nil {
+		// #273: "salt, err :=" made a new err in this case, so the error of
+		// Conn_processAuthResponse below went to it and was lost: the caller
+		// saw "connection setup failed at authentication" with no reason.
+		var salt readBuf
+		if salt, err = cn.recv_n_bytes(2); err != nil { //salt value
 			cn.bad = true
 			return false, err
 		}
@@ -3638,8 +3653,11 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 
 	case AUTH_REQ_SHA256:
 		elog.Debugln(chopPath(funName()), "Password type SHA256")
-		salt, err := cn.recv_n_bytes(2) //salt value
-		if err != nil {
+		// #273: "salt, err :=" made a new err in this case, so the error of
+		// Conn_processAuthResponse below went to it and was lost: the caller
+		// saw "connection setup failed at authentication" with no reason.
+		var salt readBuf
+		if salt, err = cn.recv_n_bytes(2); err != nil { //salt value
 			cn.bad = true
 			return false, err
 		}
