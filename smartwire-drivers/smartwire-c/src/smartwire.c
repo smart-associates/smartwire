@@ -222,6 +222,7 @@ struct smartwire_result {
     char **names;
     int32_t *oids;
     char ***rows;  /* rows[r][c] — malloc'd UTF-8, NULL = SQL NULL */
+    size_t **lens; /* (#532) lens[r][c] = byte length; lens[r] NULL = use strlen */
     char *tag;     /* (#153) command tag of this statement, NULL if none */
     long long update_count;   /* (#153) from the tag; -1 when it has none */
 };
@@ -1256,14 +1257,21 @@ static smartwire_result *result_new(void)
     return r;
 }
 
-static int result_add_row(smartwire_result *r, char **row)
+/* lens may be NULL: every value then ends at its first NUL (text rows).
+ * (#532) A binary value can hold a NUL byte, so the binary-format rows pass
+ * the true length of each value. */
+static int result_add_row(smartwire_result *r, char **row, size_t *lens)
 {
     if (r->nrows == r->cap) {
         int cap = r->cap ? r->cap * 2 : 64;
         char ***nr = realloc(r->rows, sizeof(char **) * (size_t)cap);
         if (!nr) return -1;
-        r->rows = nr; r->cap = cap;
+        r->rows = nr;
+        size_t **nl = realloc(r->lens, sizeof(size_t *) * (size_t)cap);
+        if (!nl) return -1;
+        r->lens = nl; r->cap = cap;
     }
+    r->lens[r->nrows] = lens;
     r->rows[r->nrows++] = row;
     return 0;
 }
@@ -1274,8 +1282,10 @@ void smartwire_result_free(smartwire_result *r)
     for (int i = 0; i < r->nrows; i++) {
         for (int c = 0; c < r->ncols; c++) free(r->rows[i][c]);
         free(r->rows[i]);
+        free(r->lens[i]);
     }
     free(r->rows);
+    free(r->lens);
     for (int c = 0; c < r->ncols; c++) free(r->names[c]);
     free(r->names);
     free(r->oids);
@@ -1301,6 +1311,14 @@ const char *smartwire_value(const smartwire_result *r, int row, int col)
 {
     return r && row >= 0 && row < r->nrows && col >= 0 && col < r->ncols
            ? r->rows[row][col] : NULL;
+}
+/* (#532) Byte length of a value, so a caller can read a VARBINARY that holds a
+ * NUL byte. -1 for SQL NULL or an index out of range. */
+long long smartwire_value_len(const smartwire_result *r, int row, int col)
+{
+    if (!r || row < 0 || row >= r->nrows || col < 0 || col >= r->ncols ||
+        !r->rows[row][col]) return -1;
+    return r->lens[row] ? (long long)r->lens[row][col] : (long long)strlen(r->rows[row][col]);
 }
 long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
 const char *smartwire_error(const smartwire_conn *c)
@@ -2479,7 +2497,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 row[i][incl - 4] = 0;
                 off += (size_t)incl - 4;
             }
-            if (result_add_row(res, row)) {
+            if (result_add_row(res, row, NULL)) {
                 for (int k = 0; k < n; k++) free(row[k]);
                 free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
@@ -2517,7 +2535,8 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             size_t rlen = (size_t)len - 4;
             int n = res->ncols;
             char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
-            if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+            size_t *lens = calloc(n ? (size_t)n : 1, sizeof(size_t));
+            if (!row || !lens) { free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail; }
             int lim = n < c->dbos.num_fields ? n : c->dbos.num_fields;
             for (int i = 0; i < lim; i++) {
                 int ph = c->dbos.fphys[i];
@@ -2525,7 +2544,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 if (c->dbos.nulls_allowed) {
                     if (ph < 0 || !rec_has(rlen, 2 + (size_t)ph / 8, 1)) {
                         for (int k = 0; k < i; k++) free(row[k]);
-                        free(row); free(body);
+                        free(row); free(lens); free(body);
                         nz_set_err(c, "protocol error: dbos tuple 'Y' null bit for "
                                       "field %d (physical %d) is outside its "
                                       "%zu-byte record", i + 1, ph, rlen);
@@ -2539,7 +2558,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 if (derr) {
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body);
+                    free(row); free(lens); free(body);
                     if (derr == DBOS_RANGE)
                         nz_set_err(c, "protocol error: dbos tuple 'Y' field %d "
                                       "(type %d) runs past the end of its %zu-byte "
@@ -2549,10 +2568,11 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                     goto fail;
                 }
                 row[i] = vb.p ? vb.p : strdup("");
+                lens[i] = vb.p ? vb.len : 0;
             }
-            if (result_add_row(res, row)) {
+            if (result_add_row(res, row, lens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
-                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
         } else if (r == 'C') {                          /* CommandComplete tag */
