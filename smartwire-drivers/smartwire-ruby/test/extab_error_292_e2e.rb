@@ -2,7 +2,8 @@
 # Live #292: a failed local-file load keeps the session. Short statements
 # only. It creates the table SW292_T in the test database and drops it at the
 # end. Cases: missing (a file that does not exist; run it on NPS 7.2 too),
-# refused (local_data_dir refuses the path), good (a real file loads after a
+# refused (local_data_dir refuses the path), begin (a failed load inside
+# BEGIN), good (a real file loads after a
 # failure on the same session).
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=..
 #   SMARTWIRE_TEST_DB=.. SMARTWIRE_TEST_292_CASES=missing,refused,good ruby extab_error_292_e2e.rb
@@ -15,7 +16,7 @@ hosts = ENV['SMARTWIRE_TEST_HOSTS'].to_s.split(',')
 user = ENV['SMARTWIRE_TEST_USER']
 password = ENV['SMARTWIRE_TEST_PASSWORD']
 db = ENV.fetch('SMARTWIRE_TEST_DB', 'SWTEST')
-cases = ENV.fetch('SMARTWIRE_TEST_292_CASES', 'missing,refused,good').split(',').map(&:strip)
+cases = ENV.fetch('SMARTWIRE_TEST_292_CASES', 'missing,refused,begin,good').split(',').map(&:strip)
 if hosts.empty? || user.nil? || password.nil?
   puts 'set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD'
   exit 2
@@ -61,6 +62,25 @@ hosts.each_with_index do |host, hi|
         k, r = outcome { c2.query('select 1') }
         check(k == :ok && r.rows == [['1']], "refused: the same session runs the next query, got #{k} #{r.class}")
         c2.close
+      end
+      if cases.include?('begin')
+        # A failed load inside BEGIN: the driver keeps the safe state (open and
+        # failed), a plain statement raises 25P02, ROLLBACK clears it, and the
+        # row inserted after BEGIN is gone (the server rolled it back).
+        before = c.query('select count(*) from SW292_T').rows[0][0].to_i
+        c.query('begin')
+        c.query('insert into SW292_T values (9)')
+        k, e = outcome { c.query(load_sql(File.join(dir, 'nofile.csv'), dir)) }
+        check(k == :err && e.message.include?('server:'), "begin: the load fails with the server text, got #{k} #{e.class}")
+        in_tx = c.instance_variable_get(:@in_tx)
+        failed = c.instance_variable_get(:@tx_failed)
+        check(in_tx == true && failed == true, "begin: state open and failed, got in_tx=#{in_tx.inspect} failed=#{failed.inspect}")
+        k, e = outcome { c.query('select 1') }
+        check(k == :err && e.is_a?(SmartWire::TransactionAbortedError), "begin: a plain statement raises 25P02, got #{k} #{e.class}")
+        k, = outcome { c.query('rollback') }
+        check(k == :ok && c.instance_variable_get(:@in_tx) == false, "begin: ROLLBACK succeeds and clears the state, got #{k}")
+        k, r = outcome { c.query('select count(*) from SW292_T') }
+        check(k == :ok && r.rows[0][0].to_i == before, "begin: the row after BEGIN is gone, got #{k} #{r.respond_to?(:rows) ? r.rows : r.class}")
       end
       if cases.include?('good')
         file = File.join(dir, 'good.csv')

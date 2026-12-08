@@ -13,6 +13,7 @@
 $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
 require 'smartwire'
 require 'socket'
+require 'openssl'
 require 'timeout'
 require 'tmpdir'
 require 'fileutils'
@@ -49,8 +50,9 @@ Z = msg('Z')
 class FakeNps
   attr_reader :port, :seen, :cancels
 
-  def initialize(script)
+  def initialize(script, tls: false)
     @script = script
+    @tls = tls
     @server = TCPServer.new('127.0.0.1', 0)
     @port = @server.addr[1]
     @seen = []
@@ -76,8 +78,24 @@ class FakeNps
         Thread.new { main_conn(c, head) }
       end
     end
-  rescue IOError, SystemCallError
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     nil
+  end
+
+  def tls_accept(sock)
+    key = OpenSSL::PKey::RSA.new(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = cert.issuer = OpenSSL::X509::Name.parse('/CN=rb292')
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    cert.sign(key, OpenSSL::Digest.new('SHA256'))
+    ctx = OpenSSL::SSL::SSLContext.new
+    ctx.cert = cert
+    ctx.key = key
+    OpenSSL::SSL::SSLSocket.new(sock, ctx).tap(&:accept)
   end
 
   def main_conn(c, head)
@@ -86,9 +104,16 @@ class FakeNps
       n = buf.unpack1('N')
       payload = buf[4..] + c.read(n - buf.bytesize)
       buf = ''.b
-      break if payload.unpack1('n') == 1000
+      op = payload.unpack1('n')
+      break if op == 1000
 
-      c.write('N')
+      if @tls && op == 11 # SSL_NEGOTIATE: offer TLS
+        c.write('S')
+      elsif @tls && op == 12 # SSL_CONNECT: the TLS handshake follows at once
+        c = tls_accept(c)
+      else
+        c.write('N')
+      end
       buf = c.read(4)
     end
     c.write('R' + [0].pack('N') + msg('K', [7, 9].pack('l>l>')) + Z)
@@ -110,7 +135,7 @@ class FakeNps
       a = @script.fetch(sql) { tag(sql.split.first.upcase) + Z }
       a.respond_to?(:call) ? a.call(c) : c.write(a)
     end
-  rescue IOError, SystemCallError
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     nil
   end
 end
@@ -221,6 +246,53 @@ check(k == :err && e.message.include?('connection is closed'),
       "silent server: the connection must be closed after the guard, got #{k} #{e.inspect}")
 fake.close
 puts 'ok #292 a silent server gets two cancels, then the close'
+
+# 4. A failed load inside BEGIN. The server answers 'E' "Transaction rolled
+# back by client", but the driver cannot know that no transaction is left
+# (NPS sends no transaction status), so it keeps the safe state: open and
+# failed. The next plain statement raises 25P02, ROLLBACK clears the state,
+# and then a plain statement runs. (Live NPS 11.2: the row inserted after
+# BEGIN is gone, count 0.)
+SmartWire::Client.drain_seconds = 3
+$frames.clear
+fake = FakeNps.new(script)
+c = connect(fake)
+c.query('begin')
+k, e = outcome { c.query(sql_missing) }
+check(k == :err && e.message.include?("server: #{ROLLED_BACK}"), "begin: the load must fail with the server text, got #{k} #{e.inspect}")
+check($frames == [FRAME_12], "begin: the client must send the 12-byte frame, got #{$frames.inspect}")
+check(c.instance_variable_get(:@in_tx) == true && c.instance_variable_get(:@tx_failed) == true,
+      "begin: after 'E' and 'Z' the state must be open and failed, got in_tx=#{c.instance_variable_get(:@in_tx).inspect} " \
+      "failed=#{c.instance_variable_get(:@tx_failed).inspect}")
+k, e = outcome { c.query('select 42') }
+check(k == :err && e.is_a?(SmartWire::TransactionAbortedError), "begin: a plain statement must raise 25P02, got #{k} #{e.inspect}")
+k, r = outcome { c.query('rollback') }
+check(k == :ok && c.instance_variable_get(:@in_tx) == false && c.instance_variable_get(:@tx_failed) == false,
+      "begin: ROLLBACK must succeed and clear the state, got #{k} #{r.inspect}")
+k, r = outcome { c.query('select 42') }
+check(k == :ok && r.rows == [['42']], "begin: a plain statement runs after the ROLLBACK, got #{k} #{r.inspect}")
+c.close
+fake.close
+puts 'ok #292 a failed load inside BEGIN: open and failed, ROLLBACK clears it'
+
+# 5. The silent-server guard under TLS: closing the TLS socket (its TCP
+# socket, @s.io) from the guard thread must wake the blocked reader.
+SmartWire::Client.drain_seconds = 2
+$frames.clear
+fake = FakeNps.new(script, tls: true)
+c = connect(fake, security_level: 3)
+check(c.instance_variable_get(:@s).respond_to?(:io), 'tls: the connection must run over TLS')
+t = Time.now
+k, e = outcome { Timeout.timeout(15) { c.query(sql_silent) } }
+secs = Time.now - t
+check(k == :err && e.is_a?(SmartWire::Error) && e.message.include?('did not end the statement'),
+      "tls: the guard must wake the reader with the clear error, got #{k} #{e.inspect}")
+check(secs.between?(1.5, 6), "tls: the guard must act at the drain deadline, took #{secs.round(1)} s")
+check(fake.cancels == 2, "tls: two cancels, got #{fake.cancels}")
+k, e = outcome { c.query('select 42') }
+check(k == :err && e.message.include?('connection is closed'), "tls: the connection must be closed, got #{k} #{e.inspect}")
+fake.close
+puts 'ok #292 the guard close wakes a TLS reader'
 
 if $failures.zero?
   puts 'ALL PASS extab_error_292_test'
