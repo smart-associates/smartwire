@@ -999,7 +999,8 @@ final class SmartWireConnection implements Connection {
     @Override public void setHoldability(int h) { }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }
     @Override public void setTypeMap(Map<String, Class<?>> map) { }
-    @Override public String nativeSQL(String sql) { return sql; }
+    /** #400: the text that the driver sends for a SQL text with JDBC escapes. */
+    @Override public String nativeSQL(String sql) throws SQLException { checkOpen(); return Escapes.translate(sql); }
     @Override public void setClientInfo(String name, String value) { }
     @Override public void setClientInfo(Properties properties) { }
     @Override public String getClientInfo(String name) { return null; }

@@ -269,7 +269,7 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public ResultSet executeQuery(String sql) throws SQLException { return executeQueryText(sql); }
+    public ResultSet executeQuery(String sql) throws SQLException { return executeQueryText(escaped(sql)); }
 
     /**
      * #402: PreparedStatement forbids executeQuery(String) and calls this form with
@@ -300,7 +300,7 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public boolean execute(String sql) throws SQLException { return executeText(sql); }
+    public boolean execute(String sql) throws SQLException { return executeText(escaped(sql)); }
 
     boolean executeText(String sql) throws SQLException {
         try { return executeImpl(sql); }
@@ -342,7 +342,7 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public int executeUpdate(String sql) throws SQLException { return executeUpdateText(sql); }
+    public int executeUpdate(String sql) throws SQLException { return executeUpdateText(escaped(sql)); }
 
     int executeUpdateText(String sql) throws SQLException {
         executeText(sql);
@@ -433,7 +433,15 @@ class SmartWireStatement implements Statement {
         if (seconds < 0) throw new SQLException("query timeout must be 0 (no limit) or more seconds (got " + seconds + ")");
         queryTimeout = seconds;
     }
-    @Override public void setEscapeProcessing(boolean enable) { }
+    /**
+     * #400: JDBC escapes are translated by default (JDBC 4.2, 13.4). A caller
+     * that sends a literal '{' to the server can switch it off.
+     */
+    private boolean escapeProcessing = true;
+    @Override public void setEscapeProcessing(boolean enable) throws SQLException { checkOpen(); escapeProcessing = enable; }
+
+    /** #400: the text with its escapes translated, unless the caller switched escape processing off. */
+    private String escaped(String sql) throws SQLException { return escapeProcessing ? Escapes.translate(sql) : sql; }
     @Override public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }
     @Override public void setFetchDirection(int direction) { }
     private int fetchSize;
@@ -489,7 +497,7 @@ class SmartWireStatement implements Statement {
     @Override public void addBatch(String sql) throws SQLException {
         checkOpen();
         requireText(sql);
-        batch.add(sql);
+        batch.add(escaped(sql));
     }
 
     /** #138: a PreparedStatement adds its rendered text here. */

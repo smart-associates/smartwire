@@ -65,6 +65,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.TimestampMicros405Test
   biz.smartassociates.smartwire.jdbc.Meta404Test
   biz.smartassociates.smartwire.jdbc.Temporal359Test
+  biz.smartassociates.smartwire.jdbc.Escape400Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -73,6 +74,7 @@ LIVE_TESTS=(
   "JdbcE2E:SMARTWIRE_TEST_HOSTS"
   "DbosE2E:SMARTWIRE_TEST_HOSTS"
   "MetaE2E:SMARTWIRE_TEST_HOSTS"
+  "biz.smartassociates.smartwire.jdbc.Escape400E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
