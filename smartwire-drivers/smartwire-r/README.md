@@ -96,7 +96,9 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   silence alone does not end the wait. NPS 7.2 restarts when a client closes
   its socket during a statement.
 - Garbage collection of an unreferenced connection does the same, so one
-  garbage collection can wait for up to 15 s for a busy connection. Call
+  garbage collection can wait for about 20 s in the worst case for a busy
+  connection (two cancel requests of up to 10 s each: 5 s to connect and 5 s
+  to wait for the close; the 10 s drain deadline begins before the first). Call
   `sw_close()` yourself.
 - `sw_connect()` resolves the host name once (`utils::nsl()`, on Unix), and
   the session and the cancel request both use that IPv4 address. On Windows,
@@ -105,6 +107,21 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   server.
 - With `options(warn = 2)`, the warnings of the cancel and close steps
   become messages, so that they cannot stop a close halfway.
+
+## TCP keepalive (#257)
+
+The R driver does not set TCP keepalive, and it has no `tcp_keepalive_idle`,
+`tcp_keepalive_interval` or `tcp_keepalive_count` option. Base R
+`socketConnection()` has no way to set `SO_KEEPALIVE`, `TCP_KEEPIDLE`,
+`TCP_KEEPINTVL` or `TCP_KEEPCNT`, and this driver uses only base R. The
+socket keeps the operating system default: no keepalive probe at all.
+
+- The driver finds a dead peer on an idle connection only at the next
+  statement. A system-wide keepalive setting (for example
+  `net.ipv4.tcp_keepalive_time` on Linux) does not help: it applies only
+  to sockets that set `SO_KEEPALIVE`.
+- Keep a firewall or NAT idle timeout above your longest gap between
+  statements. After a long gap, open a new connection.
 
 ## Kerberos
 
