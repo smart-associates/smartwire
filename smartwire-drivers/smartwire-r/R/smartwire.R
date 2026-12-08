@@ -719,8 +719,6 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
       m$type
     })
     if (ch == "Z") return(invisible())
-    if (!(ch %in% c("u", "U", "l", "x", "e", rawToChar(.SW_STD_TYPES, multiple = TRUE))))
-      stop(sprintf("unexpected message type 0x%02x", as.integer(charToRaw(ch))))
     if (ch %in% c("u", "U", "l", "x", "e")) {
       if (ch == "u") {
         st$unload_fh <- .ext_unload_init(con)
@@ -1022,6 +1020,7 @@ sw_query_params <- function(con, sql, params) {
 # body = NULL) with con$framing_ok FALSE: its handler reads the rest. No data
 # at a readable socket is end of file: the server closed the connection.
 .SW_STD_TYPES <- charToRaw("ZITDXYCENPL")
+.SW_EXT_TYPES <- charToRaw("uUlxe")       # the external-table channel
 .SW_MAX_BODY <- 1073741824                # 1 GiB: a larger length is a broken stream
 .sw_msg <- function(con) {
   b <- readBin(con$s, "raw", 1L)
@@ -1034,6 +1033,11 @@ sw_query_params <- function(con, sql, params) {
   }
   if (!(b %in% .SW_STD_TYPES)) {
     con$framing_ok <- FALSE
+    # An unknown byte (0x00 too, which rawToChar() makes "") is a broken
+    # stream: say which byte it was.
+    if (!(b %in% .SW_EXT_TYPES))
+      stop(sprintf("unexpected message type 0x%02x", as.integer(b)), call. = FALSE)
+    .sw_read(con, 4)                     # the 4-byte marker follows every type byte
     return(list(type = rawToChar(b), body = NULL))
   }
   con$framing_ok <- FALSE                # until the whole message is read
