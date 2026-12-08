@@ -225,6 +225,8 @@ sw_close <- function(con) {
 
 # (#263) The seconds that the driver waits for the server to close the cancel
 # connection, and for the answer of a cancelled statement. Tests lower them.
+# (#292) The sentinel "reason" of the guard after a failed local-file load.
+.SW_EXT_GUARD <- "the server did not end the failed load"
 .sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
 .sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
 
@@ -628,6 +630,8 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   # here: NPS 7.2 restarts when a client closes it during a query. sw_close()
   # and the finalizer cancel and drain a busy connection before they close it.
   con$busy <- TRUE; con$framing_ok <- FALSE
+  # (#292) No reason of an earlier call may reach this one.
+  con$ext_load_err <- NULL; con$ext_refused <- NULL
   on.exit(if (isTRUE(con$busy)) {
     con$closed <- TRUE
     if (is.null(con$broken))
@@ -664,6 +668,7 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     }, interrupt = function(i) "interrupted",
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
+         else if (!is.null(con$ext_load_err)) .SW_EXT_GUARD
          else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
        error = function(e) e)
     if (is.null(why)) break
@@ -679,6 +684,20 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     # the drain: go on to 'Z' or the deadline.
     if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
       next
+    if (identical(why, .SW_EXT_GUARD)) {
+      # (#292) The server did not end a failed load within the drain
+      # deadline; the first cancel went at half of it. Cancel again, then
+      # close (the #188 order: cancel before close).
+      st$cancel_sent <- TRUE
+      .sw_cancel_hold(con)
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$deadline <- NULL; con$resend_at <- NULL
+      .sw_lost(con, st, simpleError(paste0(
+        "the server did not end the statement within ", .sw_drain_seconds(),
+        " s after the failed load and two cancel requests; the connection is closed")),
+        "57014")
+    }
     if (isTRUE(st$cancel_sent) || !isTRUE(con$framing_ok)) {
       # The drain reached its deadline (the cancel went twice), or the stream
       # position is lost (a stop in the external-table channel or in the
@@ -707,6 +726,15 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     why <- con$ext_refused
     con$ext_refused <- NULL
     stop(.sw_error(why, st$results))
+  }
+  # (#292) A failed local-file load: the local reason first, then the text
+  # that the server answered ('E', usually "Transaction rolled back by client").
+  if (!is.null(con$ext_load_err)) {
+    local_err <- con$ext_load_err
+    con$ext_load_err <- NULL
+    stop(.sw_error(paste0("external table load failed: ", local_err,
+                          if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
+                   st$results, st$err_sqlstate))
   }
   err <- st$err
   # (#237) The server failed the COMMIT itself while the transaction is
@@ -769,6 +797,11 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
 .sw_lost <- function(con, st, e, sqlstate = "08006") {
   con$closed <- TRUE
   lost <- conditionMessage(e)
+  # (#292) A failed load started this loss: keep its local reason.
+  if (!is.null(con$ext_load_err)) {
+    lost <- paste0("external table load failed: ", con$ext_load_err, "; ", lost)
+    con$ext_load_err <- NULL
+  }
   if (is.null(con$broken)) con$broken <- lost
   if (identical(st$err_sqlstate, "40000"))
     stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
@@ -833,7 +866,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
         .ext_load_file(con)
       } else if (ch == "x") {
         .sw_read(con, 4)
-        stop("external table: cancelled by server (parser abort)")
+        # (#292) After our EXTAB_ERROR frame the server sends 'x' as part of
+        # its normal answer; only an 'x' that we did not provoke is an abort.
+        if (is.null(con$ext_load_err))
+          stop("external table: cancelled by server (parser abort)")
       } else {
         .ext_receive_log(con)
       }
@@ -1301,9 +1337,6 @@ sw_query_params <- function(con, sql, params) {
   resolved
 }
 
-# The only text a refused load puts on the wire (#51): no path, no root, no errno.
-.SW_EXT_POLICY_MSG <- "external table path refused by client policy"
-
 # (#51) Open a path that .checked_ext_path approved.
 #
 # With local_data_dir unset this is the plain file() the driver always did.
@@ -1417,19 +1450,18 @@ sw_query_params <- function(con, sql, params) {
   # EOF, and a huge one drives a huge read. Same range as the C driver: 1..16
   # MiB. The version exchange is done, so answer with EXTAB_ERROR.
   if (is.na(block) || block < 1 || block > .SW$EXT_MAX_BLOCK_SIZE)
-    .ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
-                                format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE),
-                   rawToChar(name))
+    return(.ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
+                                       format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE)))
   fname <- rawToChar(name)
   load_from <- .checked_ext_path(con, fname)
   if (is.null(load_from)) {
-    # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+    # A refusal is answered with the fixed EXTAB_ERROR frame, never DONE
     # (DONE reads as an empty file) and never the detail (the resolved path, the
     # root or errno text would let a server probe the client's file system). The
     # detail stays in the local error.
     detail <- con$ext_refused
     con$ext_refused <- NULL
-    .ext_load_fail(con, detail, fname, wire_msg = .SW_EXT_POLICY_MSG)
+    return(.ext_load_fail(con, detail))
   }
   # (#29) A file that cannot be opened or read must be answered with
   # EXTAB_ERROR, or the server waits for ever. See .ext_load_fail.
@@ -1452,45 +1484,38 @@ sw_query_params <- function(con, sql, params) {
     })
   if (!is.null(err)) {
     m <- conditionMessage(err)
-    if (grepl("^external-table path refused", m))
-      .ext_load_fail(con, m, fname, wire_msg = .SW_EXT_POLICY_MSG)
-    .ext_load_fail(con, m, load_from)
+    return(.ext_load_fail(con, m))
   }
   close(fh)
   writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
 }
 
-# (#29) Answer the server's load request with EXTAB_ERROR + message + object,
-# each string an int16 length and the bytes. The server then sends its own
-# error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
-# close the socket and mark the connection closed. Never sends DONE: that
-# reads as an empty file.
-.ext_load_fail <- function(con, msg, path, wire_msg = NULL) {
-  frame <- .pack_i32(.SW$EXTAB_ERROR)
-  for (s in c(if (is.null(wire_msg)) msg else wire_msg, path)) {
-    b <- charToRaw(enc2utf8(s))
-    if (length(b) > 32767L) b <- b[seq_len(32767L)]
-    frame <- c(frame, .pack_i16(length(b)), b)
-  }
-  server <- ""
-  try({
-    writeBin(frame, con$s); flush(con$s)
-    for (i in 1:8) {                           # skip notices ahead of the error
-      r <- .sw_byte(con)
-      .sw_read(con, 4)
-      body <- .sw_body(con)                    # (#237) 'I' too has a body
-      if (r == 0x45) {                         # 'E': the server's own error
-        z <- which(body == 0)
-        if (length(z)) body <- body[seq_len(z[1] - 1L)]
-        server <- trimws(.r_utf8(body))
-        break
-      }
-    }
-  }, silent = TRUE)
-  .sw_sock_close(con)
-  con$closed <- TRUE
-  stop("external table load failed: ", msg, "; the server ended the session",
-       if (nzchar(server)) paste0(" (", server, ")"), call. = FALSE)
+# (#292) The EXTAB_ERROR answer to a load request: exactly 12 bytes, the
+# int32 status and two strings of 2 bytes, each with an int16 length. Live NPS
+# 11.2 and 7.2 (raw capture in issue #292): after the status the server reads
+# 8 more bytes and takes byte 13 as a NEW command. The old frame (status +
+# message + file name) was longer, so the server ended the session with
+# "Socket command type g unknown". This frame keeps the session. The server
+# never shows the two strings: the local reason stays local. (Fixed frame:
+# no path and no errno goes to the server, #51.)
+.SW_EXT_LOAD_ERROR_FRAME <- c(.pack_i32(2L), .pack_i16(2L), charToRaw("ER"),
+                              .pack_i16(2L), charToRaw("OR"))
+
+# (#29, #292) Answer the server's load request with EXTAB_ERROR. Never sends
+# DONE: that reads as an empty file. The local reason is kept in
+# con$ext_load_err and goes into the error that sw_query() raises at 'Z',
+# with the server's own text. The function returns: sw_query() reads the rest
+# of the answer with the normal framing ('x', the log-file exchange 'e', 'E',
+# 'Z'), so the connection stays in step and open. A close here would come
+# while the server still runs the statement, and that restarts NPS 7.2 (#188).
+# Guard: when the server does not reach 'Z' within smartwire.drain_seconds,
+# sw_query() sends the cancel request at half of it, again at the full
+# deadline, and only then closes (see the smartwire_timeout case there).
+.ext_load_fail <- function(con, msg) {
+  if (is.null(con$ext_load_err)) con$ext_load_err <- msg   # keep the FIRST
+  writeBin(.SW_EXT_LOAD_ERROR_FRAME, con$s); flush(con$s)
+  .sw_start_drain(con)
+  invisible(NULL)
 }
 
 .ext_receive_log <- function(con) {
