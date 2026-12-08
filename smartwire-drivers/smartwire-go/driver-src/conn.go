@@ -875,9 +875,14 @@ func parseOpts(name string, o values) error {
 	// The next word is then a part of the password, so an error about it
 	// must not show it. afterBarePassword is true while that word is read.
 	afterBarePassword := false
+	// #284: the word after the password value is either a misspelled key or a
+	// part of an unquoted password. The text names both causes and never shows
+	// the word. It gives no "did you mean" hint: a hint computed from the word
+	// would tell how close a password fragment is to a key name (security
+	// review of PR #301).
 	errBarePassword := func() error {
-		return fmterrorf("connection string: the word after the password value is not a valid " +
-			"key=value pair, so the password probably contains a space; quote the password " +
+		return fmterrorf("connection string: the word after the password value is not a known key: " +
+			"a key name is misspelled, or the password contains a space and must be quoted " +
 			"(password='...', with \\' for a quote); the word is not shown because it can be a part of the password")
 	}
 

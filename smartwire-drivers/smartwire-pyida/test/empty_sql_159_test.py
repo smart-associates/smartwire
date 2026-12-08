@@ -420,6 +420,10 @@ def test_add_column_does_not_retry_in_manual_commit_mode(monkeypatch):
     db._prepare_and_execute = failing
     monkeypatch.setattr(time, "sleep", lambda s: None)
     idadf = types.SimpleNamespace(columns=[], _name="T")
-    with pytest.raises(_ServerError, match="first error 1"):
+    # #303: a manual-commit connection is refused before any statement, so
+    # no statement fails and nothing can be retried (NPS refuses ADD COLUMN
+    # in a transaction block).
+    from smartwire_pyida.exceptions import IdaDataBaseError
+    with pytest.raises(IdaDataBaseError, match="autocommit connection"):
         db.add_column(idadf)
-    assert len(calls) == 1
+    assert calls == []

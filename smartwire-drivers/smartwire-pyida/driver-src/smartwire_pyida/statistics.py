@@ -844,7 +844,9 @@ def train_test_split(idadf, train_table, test_table, id, fraction, seed):
     query = "CALL nza..SPLIT_DATA(%s);" % smartwire_pyida.utils.quote_string(params)
 
     df = idadf.ida_query(query)
-    idadf.commit()
+    # #303: commit only on an autocommit connection (the #232 rule); upstream
+    # committed the caller's manual transaction here.
+    idadf._idadb._autocommit()
 
     return df
 

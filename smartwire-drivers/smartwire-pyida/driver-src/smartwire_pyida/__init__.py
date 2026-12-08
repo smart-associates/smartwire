@@ -11,7 +11,7 @@
 
 # Smart Associates: upstream 1.2 plus the changes listed in the fork README
 # (smartwire-drivers/smartwire-pyida/README.md).
-__version__ = "1.2+smart.13"
+__version__ = "1.2+smart.14"
 
 from .base import IdaDataBase
 from .frame import IdaDataFrame
