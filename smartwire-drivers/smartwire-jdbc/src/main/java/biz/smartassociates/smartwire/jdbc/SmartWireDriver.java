@@ -127,32 +127,55 @@ public class SmartWireDriver implements Driver {
         if (q >= 0) { query = rest.substring(q + 1); rest = rest.substring(0, q); }
         int slash = rest.indexOf('/');
         String hostPort = slash >= 0 ? rest.substring(0, slash) : rest;
-        if (slash >= 0 && slash + 1 < rest.length()) p.database = rest.substring(slash + 1);
+        // #597: the database path is %xx-decoded, as the query values.
+        if (slash >= 0 && slash + 1 < rest.length()) p.database = decode(rest.substring(slash + 1), "database");
         // #509: the user:password@host form is not supported. Refuse it with a
         // fixed text, because the part before '@' can be a password.
         if (hostPort.indexOf('@') >= 0) {
             throw new SQLException("Invalid Netezza JDBC URL: the user:password@host form is not"
                 + " supported; give user and password as properties (the URL is not shown)", "08001");
         }
-        int colon = hostPort.indexOf(':');
-        if (colon >= 0) {
-            p.host = hostPort.substring(0, colon);
+        if (hostPort.indexOf(',') >= 0)
+            throw new SQLException("Invalid Netezza JDBC URL: multi-host URLs are not supported; give one host", "08001");
+        String portText = null;
+        if (hostPort.startsWith("[")) {
+            // #597: an IPv6 literal in brackets (RFC 3986), e.g. [::1]:5480.
+            int close = hostPort.indexOf(']');
+            if (close < 0) throw new SQLException("Invalid Netezza JDBC URL: the IPv6 address has no closing bracket ']'", "08001");
+            p.host = decode(hostPort.substring(1, close), "host");
+            String after = hostPort.substring(close + 1);
+            if (!after.isEmpty()) {
+                if (!after.startsWith(":")) throw new SQLException("Invalid Netezza JDBC URL: text after the IPv6 address must be :port", "08001");
+                portText = after.substring(1);
+            }
+        } else {
+            int colon = hostPort.indexOf(':');
+            // #597: a bare IPv6 address was split at its first ':' and read as host and port.
+            if (colon >= 0 && hostPort.indexOf(':', colon + 1) >= 0)
+                throw new SQLException("Invalid Netezza JDBC URL: write an IPv6 address in brackets, e.g. jdbc:smartwire://[::1]:5480/DB", "08001");
+            if (colon >= 0) { p.host = hostPort.substring(0, colon); portText = hostPort.substring(colon + 1); }
+            else if (!hostPort.isEmpty()) p.host = hostPort;
+        }
+        if (portText != null) {
             // #509: NumberFormatException text holds the input; keep no cause.
-            try { p.port = Integer.parseInt(hostPort.substring(colon + 1)); }
+            int port;
+            try { port = Integer.parseInt(portText); }
             catch (NumberFormatException e) {
-                throw new SQLException("Invalid Netezza JDBC URL: the port is not a number"
+                throw new SQLException("Invalid Netezza JDBC URL: the port is " + (portText.isEmpty() ? "empty" : "not a number")
                     + " (the URL is not shown)", "08001");
             }
-        } else if (!hostPort.isEmpty()) {
-            p.host = hostPort;
+            if (port < 1 || port > 65535) throw new SQLException("Invalid Netezza JDBC URL: the port must be in 1..65535", "08001");
+            p.port = port;
         }
         java.util.Map<String, String> seen = new java.util.HashMap<>();
         if (query != null) {
             for (String kv : query.split("&")) {
                 int eq = kv.indexOf('=');
                 if (eq < 0) continue;
-                once(seen, kv.substring(0, eq), kv.substring(eq + 1));
-                apply(p, kv.substring(0, eq), kv.substring(eq + 1));
+                // #597: %xx escapes are decoded, so a value can hold &, =, ? or #.
+                String k = decode(kv.substring(0, eq), "property name"), v = decode(kv.substring(eq + 1), "property value");
+                once(seen, k, v);
+                apply(p, k, v);
             }
         }
         if (info != null) {
@@ -162,6 +185,35 @@ public class SmartWireDriver implements Driver {
             }
         }
         return p;
+    }
+
+    /**
+     * #597: decode the %xx escapes (UTF-8) of one URL part. A '+' stays a '+'
+     * (it is not a form-encoded text), so a password with '+' keeps working.
+     * A '%' that does not start an escape is an error, and the error never
+     * shows the text, because the text can be a password.
+     */
+    static String decode(String t, String part) throws SQLException {
+        if (t.indexOf('%') < 0) return t;
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        for (int i = 0; i < t.length(); ) {
+            char c = t.charAt(i);
+            if (c == '%') {
+                int h = i + 2 < t.length() ? Character.digit(t.charAt(i + 1), 16) : -1;
+                int l = i + 2 < t.length() ? Character.digit(t.charAt(i + 2), 16) : -1;
+                if (h < 0 || l < 0)
+                    throw new SQLException("Invalid Netezza JDBC URL: a '%' in the " + part
+                        + " must start a %xx escape (write %25 for '%'; the text is not shown)", "08001");
+                b.write(h * 16 + l);
+                i += 3;
+            } else {
+                int cp = t.codePointAt(i);
+                byte[] u = new String(Character.toChars(cp)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                b.write(u, 0, u.length);
+                i += Character.charCount(cp);
+            }
+        }
+        return new String(b.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     /** Accepts none/ca/full, plus true/false for the obvious intent. */
@@ -421,6 +473,11 @@ public class SmartWireDriver implements Driver {
         // #160: a bad property value is a SQLException for the caller, with the real message.
         try { p = parse(url, info); }
         catch (IllegalArgumentException e) { throw new SQLException("invalid connection property: " + e.getMessage(), "HY024", e); }
+        // #597: NPS needs a database. With none, the login failed after the
+        // socket opened, with a NullPointerException.
+        if (p.database == null || p.database.isEmpty())
+            throw new SQLException("no database: give it in the URL path (jdbc:smartwire://host:port/DATABASE)"
+                + " or as the database property", "08001");
         // Open the socket, run the HSV2 handshake announcing CLIENT_TYPE_ODBC (#107)
         // (the universal client type), authenticate (MD5 on NPS 7.2 / SHA256 on NPS 11.2),
         // bootstrap the session to UTF-8, and return a live connection.
@@ -449,7 +506,11 @@ public class SmartWireDriver implements Driver {
             int q = url.indexOf('?');
             if (q >= 0) for (String kv : url.substring(q + 1).split("&")) {
                 int eq = kv.indexOf('=');
-                if (eq > 0) given.put(kv.substring(0, eq).trim().toLowerCase(java.util.Locale.ROOT), kv.substring(eq + 1));
+                if (eq <= 0) continue;
+                // #597: the decoded value, as connect() uses it; a bad escape shows the raw text.
+                String k = kv.substring(0, eq), v = kv.substring(eq + 1);
+                try { k = decode(k, "property name"); v = decode(v, "property value"); } catch (SQLException e) { /* connect() reports it */ }
+                given.put(k.trim().toLowerCase(java.util.Locale.ROOT), v);
             }
         }
         if (info != null) for (String k : info.stringPropertyNames())

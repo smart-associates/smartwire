@@ -29,6 +29,12 @@ try (PreparedStatement ps = c.prepareStatement(
 
 URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
 
+URL rules (#597):
+
+- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/SWTEST`.
+- The driver decodes `%xx` escapes (UTF-8) in the database and in the query keys and values. Write `%26` for `&`, `%3D` for `=`, `%23` for `#` and `%25` for `%`. A `+` stays a `+`.
+- The URL must name the database, or the `database` property must give it. One host only: the driver refuses a multi-host URL.
+
 Connection property keys match without case (`sslverify` is `sslVerify`).
 The driver refuses an unknown key with SQLSTATE HY024 before it opens a
 socket, so a misspelt security setting cannot give a cleartext login. The

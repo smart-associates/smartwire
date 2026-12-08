@@ -85,6 +85,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Float507Test
   biz.smartassociates.smartwire.jdbc.NString479Test
   biz.smartassociates.smartwire.jdbc.Locale474Test
+  biz.smartassociates.smartwire.jdbc.Url597Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -172,6 +173,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.NString479E2E:SMARTWIRE_TEST_HOSTS"
   # #474: TIME ms and BC binds, and date/time reads, under ar-SA and th-TH-TH.
   "biz.smartassociates.smartwire.jdbc.Locale474E2E:SMARTWIRE_TEST_HOSTS"
+  # #597: %xx URL login, bracketed IPv6 address, no database refused with 08001.
+  "biz.smartassociates.smartwire.jdbc.Url597E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
