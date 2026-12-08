@@ -784,6 +784,15 @@ module SmartWire
         err.results = results
         raise err
       end
+      if @ext_load_failed && @ext_refused && link_lost?(e)
+        # (#292) The link was lost after our EXTAB_ERROR frame (a server that
+        # closes, or a reset): never lose the local reason.
+        why = @ext_refused
+        @ext_refused = nil
+        err = Error.new("#{why}; the connection was lost before the server answered (#{e.message})")
+        err.results = results
+        raise err
+      end
       return results if sent && !e_seen && link_lost?(e) && commit_outcome_after_loss(sql, e, ends, tx_tags, ntags)
 
       # (#252) The statements before the break ran: a COMMIT among them is
