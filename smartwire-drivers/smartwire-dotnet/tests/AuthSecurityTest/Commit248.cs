@@ -37,6 +37,24 @@ internal static class Commit248
                 $"#248 A: SQL '{sql}' answered with ROLLBACK gives 40000: {e}");
             T.Check(!c.InTransaction && !f.Table.Contains(2), $"#248 A: SQL '{sql}': no transaction, nothing committed");
         }
+        // #282: the COMMIT answer carries the NPS NOTICE "COMMIT ignored"
+        // (the tag is COMMIT, but the server rolled back). The driver did
+        // not see the failure, so only the notice tells.
+        foreach (var how in new[] { "Commit()", "COMMIT", "commit work" })
+        {
+            using var f = new Nps { CommitMode = "ignored-notice" };
+            using var c = Open(f);
+            System.Data.Common.DbTransaction? tx = null;
+            if (how == "Commit()") tx = c.BeginTransaction(); else NonQuery(c, "BEGIN");
+            NonQuery(c, "INSERT INTO T VALUES (8)");
+            string e = how == "Commit()" ? Err(tx!.Commit) : NonQuery(c, how);
+            T.Check(e.StartsWith("[40000] the transaction was rolled back, not committed")
+                    && e.Contains("transaction is aborted, COMMIT ignored; now accepting queries"),
+                $"#282 {how} answered with the NOTICE 'COMMIT ignored' gives 40000 with the notice text: {e}");
+            T.Check(!c.InTransaction && !f.Table.Contains(8), $"#282 {how}: no transaction, nothing committed");
+            T.Check(c.Notices.Any(n => n.Contains("COMMIT ignored")), $"#282 {how}: the notice is in conn.Notices");
+            T.Check(Scalar(c, "SELECT 5") == "5", $"#282 {how}: the connection works after the error");
+        }
         // Control: a COMMIT answered with COMMIT still succeeds.
         {
             using var f = new Nps();

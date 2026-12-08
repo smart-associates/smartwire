@@ -52,7 +52,9 @@ internal static class Wire155
         /// <summary>#248: "rollback-tag" answers COMMIT (COMMIT WORK, END)
         /// with the tag ROLLBACK and discards the rows (a server-side
         /// abort); "drop" reads COMMIT and closes the socket with no answer;
-        /// "commit-then-drop" commits the rows first, then closes.</summary>
+        /// "commit-then-drop" commits the rows first, then closes;
+        /// "ignored-notice" (#282) answers COMMIT with the NOTICE "COMMIT
+        /// ignored" and the tag COMMIT, and discards the rows.</summary>
         public string? CommitMode;
         internal static bool IsCommitText(string sql) =>
             sql.Trim().ToUpperInvariant() is "COMMIT" or "COMMIT WORK" or "END";
@@ -237,6 +239,15 @@ internal static class Wire155
                     if (_inTx) o.Add(Notice("NOTICE:  BEGIN: already a transaction in progress"));
                     _inTx = true;
                     o.Add(Tag("BEGIN"));
+                }
+                else if (IsCommitText(u) && CommitMode == "ignored-notice")
+                {
+                    // #282: measured on NPS 7.2 and 11.2: the COMMIT of an
+                    // aborted transaction gets this NOTICE and the tag COMMIT,
+                    // and the server rolls back.
+                    _pending.Clear(); _inTx = false; _failed = false;
+                    o.Add(Notice("NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries"));
+                    o.Add(Tag("COMMIT"));
                 }
                 else if (IsCommitText(u) && CommitMode == "rollback-tag")
                 {

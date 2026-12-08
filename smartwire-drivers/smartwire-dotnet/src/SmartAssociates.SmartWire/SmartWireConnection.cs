@@ -531,6 +531,20 @@ public sealed class SmartWireConnection : DbConnection
             // success. The first tag is the answer to the first statement.
             if (commitText && Wire.LastTags.Count > 0 && Wire.LastTags[0] == "ROLLBACK")
                 throw new SmartWireException(RolledBackNotCommitted + ": the server answered COMMIT with ROLLBACK", "40000");
+            // #282: NPS 7.2 and 11.2 answer the COMMIT of an aborted
+            // transaction with the tag COMMIT and the NOTICE "transaction is
+            // aborted, COMMIT ignored; now accepting queries", and they roll
+            // back. The driver misses the abort when it did not see the
+            // failed statement, so the notice is the only sign. Keep the
+            // notice text in the error.
+            if (commitText)
+            {
+                string? commitIgnored = Wire.LastNotices.FirstOrDefault(
+                    nt => nt.Contains("COMMIT ignored", StringComparison.OrdinalIgnoreCase));
+                if (commitIgnored is not null)
+                    throw new SmartWireException(
+                        RolledBackNotCommitted + ": the server ignored the COMMIT: " + commitIgnored, "40000");
+            }
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
@@ -685,9 +699,13 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007")
+        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007"
+                                           || (e.SqlState == "40000" && !_inTx))
         {
-            throw; // busy: refused before the send; 08007: see Tracked (#248)
+            // busy: refused before the send. 08007: see Tracked (#248).
+            // 40000 with no open transaction: Tracked saw a ROLLBACK answer
+            // or the notice "COMMIT ignored" (#248, #282); the message is final.
+            throw;
         }
         catch (Exception e) when (Wire.IsClosed)
         {

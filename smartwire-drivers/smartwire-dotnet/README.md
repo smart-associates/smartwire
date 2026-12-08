@@ -137,8 +137,11 @@ character two times for one quote (`Password="a""b"` gives `a"b`).
   the server answers with the tag ROLLBACK throws with `SqlState` 40000
   "rolled back, not committed" (#248). NPS 7.2 and 11.2 refuse END as a
   syntax error, and they answer the COMMIT of an aborted transaction with
-  the tag COMMIT; the driver's own tracking of failed statements catches
-  that case (40000, see above).
+  the tag COMMIT and the NOTICE "transaction is aborted, COMMIT ignored".
+  The driver's own tracking of failed statements catches most of these
+  cases (40000, see above). A COMMIT answer with a NOTICE that contains
+  "COMMIT ignored" also throws 40000 "rolled back, not committed", with
+  the notice text in the message (#282).
 - A connection lost during the COMMIT round trip throws with `SqlState`
   08007 "commit outcome unknown" (#248). The COMMIT can have landed before
   the loss. Check the data before you run the transaction again. The
