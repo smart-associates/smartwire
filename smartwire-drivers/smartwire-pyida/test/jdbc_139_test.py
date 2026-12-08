@@ -268,9 +268,12 @@ def test_commit_and_rollback_skip_only_in_jdbc_autocommit(jdbc, monkeypatch, aut
 def test_internal_autocommit_skips_commit_in_jdbc_autocommit(jdbc, monkeypatch):
     # _autocommit() after each write called the driver's commit() directly
     # (live, #139: IBM jar "The connection object is in auto-commit mode").
+    # #232: _autocommit() follows the mode of the connection, not the
+    # environment variable AUTOCOMMIT. In auto-commit mode it skips the
+    # commit (#139); in manual-commit mode it must not commit at all.
     idadb = base.IdaDataBase(dsn="jdbc:netezza://h:5480/SYSTEM", uid="u", pwd="p")
     monkeypatch.setenv("AUTOCOMMIT", "True")
-    for auto, expected in ((True, []), (False, ["commit"])):
+    for auto, expected in ((True, []), (False, [])):
         idadb._con = _TxCon(auto)
         idadb._autocommit()
         assert idadb._con.calls == expected
