@@ -18,14 +18,15 @@ We forked the four IBM projects because we needed them to work on both Netezza
 generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
 of what we changed and why. Every item was found by reading the source, by a
 security audit or by a live test, and every fix has a regression test. All of
-them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
+them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances, except
+where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.21 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-python` 1.17.6+smart.22 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.14 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
 | `smartwire-sqlalchemy` 11.1.1+smart.5 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.12 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-pyida` 1.2+smart.14 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
@@ -198,6 +199,36 @@ answers `S` or `N`. An on-path attacker can change `S` to `N`.
 - **Both drivers** continued in cleartext on an `N` even when the caller had
   configured certificate verification. The attacker could then ask for the
   password in cleartext. With verification configured, an `N` is now fatal.
+- **nzgo** gave `sslmode=require` no effect on the request. The client sends
+  the TLS request from the key `securityLevel` only (`conn.go` line 3397).
+  It reads `sslmode` later, and only after the server has answered `S`
+  (`conn.go` line 3437, `ssl.go` line 40). With `sslmode=require` and no
+  `securityLevel`, the client asked for level 0, "prefer unsecured". The
+  appliance answered `N`, and the session ran in cleartext (`conn.go`
+  lines 3445-3449) although the caller had written `require`. The driver
+  also did not check the values: a misspelled `sslmode` failed only after an
+  `S`, and a wrong key was ignored. `doc.go` line 102 documents the key
+  `additionalLogPath`, but the code reads only `additionalLogFile`
+  (`conn.go` line 733), so the documented key did nothing. Now `sslmode`
+  `require`, `verify-ca` and `verify-full` ask for level 2, and an `N`
+  answer is an error before any login byte is sent. The driver refuses an
+  unknown key, an unknown value and a contradiction, such as `sslmode=disable`
+  with `securityLevel=3`, before it opens a socket. The error names the key
+  and the allowed values. `additionalLogPath` now works. We tested the TLS
+  path live on NPS 7.2 and NPS 11.2: `sslmode=require` with no `securityLevel`
+  gives a TLS connection, and `sslmode=disable` stays in cleartext.
+  A server without TLS 1.2 now refuses such a DSN, where it connected
+  in cleartext before.
+- **nzpy** did not check `securityLevel`. The option goes from `connect()`
+  (`__init__.py` line 50, default 0) to `i_pack` without a check
+  (`handshake.py` line 262). On our build, which has the same code path, we
+  measured on both appliances that `securityLevel=-1` connects in cleartext
+  with no error, and `True` means level 1, "only unsecured". The value `4`
+  gives "Error in handshake" with no reason, and the string `'2'`, for example
+  from a URL query, gives `struct.error`. A caller who computes the level
+  can lose TLS with no sign of it. `connect()` now accepts only the integers
+  0 to 3 and refuses the rest before any network I/O. The error names the
+  option and the valid values.
 - **nzpy** retried in cleartext after a TLS setup error, for example an
   unreadable CA file, even when verification was configured. It now raises.
 - **nzpy** never checked the server's host name: `check_hostname` was off on
@@ -291,7 +322,14 @@ had the same defect. nzalchemy also sent BEGIN on every pool checkout and
 dropped the AUTOCOMMIT setting. NPS has a second trap: after an error inside a
 transaction, it ignores every later statement and answers COMMIT with
 "COMMIT" while it rolls back. nzpy and nzgo reported that COMMIT as a
-success, so lost work read as committed. All four drivers now follow the
+success, so lost work read as committed. nzpy sends `commit` and checks
+nothing (`core.py` line 1659). nzgo checks only the command tag
+(`conn.go` lines 811-820), and that tag reads COMMIT. The server also sends
+the notice "transaction is aborted, COMMIT ignored; now accepting queries".
+Both drivers now read that notice, for `commit()` and for COMMIT, COMMIT
+WORK and END sent as SQL text. We tested this live on NPS 7.2 and NPS 11.2:
+the failure is hidden from the driver, the COMMIT reaches the server, and
+the driver raises SQLSTATE 40000. All four drivers now follow the
 transaction from the command tags. After an error, later statements raise
 SQLSTATE 25P02, and a commit rolls back and raises SQLSTATE 40000.
 
@@ -345,6 +383,32 @@ fractions were read as digits, not microseconds, so `12:00:00.5` became
   then committed at once, and `rollback()` undid nothing.
 - The database name came from a system table that a least-privilege account
   cannot read, so those users could not connect at all.
+- `add_column()` and `train_test_split()` committed the caller's open
+  transaction. `add_column` calls `self.commit()` before and after the
+  `ALTER TABLE` (`base.py` lines 1378 and 1390) and once more at the end
+  (line 1412). `train_test_split` calls `idadf.commit()` in every mode
+  (`statistics.py` line 825). On a connection in manual-commit mode, the
+  earlier work was committed against the caller's wish, and a later
+  `rollback()` undid nothing. NPS refuses `ALTER TABLE ... ADD COLUMN` inside a
+  transaction block ("Add column may not be called in a transaction block",
+  live on NPS 7.2 and NPS 11.2), so `add_column` now raises a clear error on a
+  manual-commit connection before it sends or commits anything. An
+  autocommit connection works as before, and `train_test_split` commits only
+  an autocommit connection. In the live test on both appliances, a manual
+  connection kept its open INSERT uncommitted after the refusal, and
+  `rollback()` removed it. The same function also set the random column with
+  `RAND()` (`base.py` line 1397), a Db2 function that NPS does not have, so it
+  failed on NPS. It now uses `RANDOM()`.
+- On an ODBC connection, `ida_query(..., autocommit=True)` of a statement
+  with no result set called `idadb.commit()` in every mode (`sql.py`
+  line 122). A manual connection was committed against its caller's wish:
+  `DELETE`, then an `INSERT` with `autocommit=True`, then `rollback()` left
+  the `DELETE` in place. A failed ODBC statement also did not mark the
+  transaction, so a later `commit()` read as a success. The ODBC path now
+  follows the mode of its own connection, and a failed statement marks a
+  manual transaction as failed. We have an offline proof only, with a
+  recording `pyodbc` stand-in. Our lab has only a 32-bit Netezza ODBC driver,
+  so a live ODBC run is still owed.
 - Any error while `ida_query` fetched the first row read as "this statement
   returns no rows": a bare `except` returned None (`sql.py` lines 187-190).
   A failed fetch now raises.
@@ -562,9 +626,45 @@ a connection to SYSTEM can browse the tables of every other database. With
 principal. Without Kerberos, a missing user is a clear error before any
 network I/O.
 
+**Commit outcome after a lost connection.** When the connection breaks
+during COMMIT, the driver cannot know whether the server committed. `commit()`
+and `setAutoCommit(true)` now throw SQLSTATE 08007, "commit outcome unknown",
+and send no ROLLBACK on the dead socket. An error answer from the server is
+still 40000, because then the outcome is known. A COMMIT that the server
+answers with the tag ROLLBACK, or with the notice "COMMIT ignored", throws
+40000. This covers COMMIT, COMMIT WORK and END sent as SQL text too. NPS
+answers a COMMIT of a failed transaction with the tag COMMIT and the notice,
+so the notice path ran live on NPS 7.2 and NPS 11.2 (13 of 13 checks). A fake
+server proves the ROLLBACK-tag path and the lost connection, because a live
+run cannot safely cut the link in the middle of a COMMIT.
+
+**Extreme floating-point values.** On NPS 11.2 we measured that a bare number
+with more than 38 digits in its plain form fails with "make_const: numeric
+value out of range", and that `Float.MAX_VALUE` as `3.4028235E38` is above the
+limit for REAL. A `double` or `float` of that size now goes as
+`CAST('<text>' AS DOUBLE PRECISION)`. A value that fits keeps the bare form.
+One limit remains: NPS refuses a REAL denormal (`Float.MIN_VALUE`) in every
+form, with "underflow". A DOUBLE PRECISION column keeps it exactly.
+
+**Metadata and result types.** `getColumns` reports TIMESTAMP as type 93 and
+sets COLUMN_SIZE and DECIMAL_DIGITS for the types that have no `(n)`. The
+three key methods, `getImportedKeys`, `getExportedKeys` and
+`getCrossReference`, read `_v_relation_keydata` and give the update and
+delete rules, the key names and the deferrability. The database version
+numbers come from `version()`, and the driver version comes from the pom, so
+DBeaver shows the version of the jar. The driver maps the type OIDs that NPS
+7.2 and NPS 11.2 send (measured live) for TIMESTAMP, BYTEINT, TIMETZ and
+INTERVAL, and `getObject` returns the class that `getColumnClassName` names.
+`getBoolean` accepts `t`, `true`, `1`, `y`, `yes` and `on` and their
+opposites, and throws SQLSTATE 22018 for other text. These ran live on both
+appliances (15 of 15 and 16 of 16 checks). A check in DBeaver itself is still
+owed.
+
 **What it does not do yet.** Scrollable cursors and updatable result sets.
-Each missing method throws
-an exception that names it, so you never get a silent wrong answer.
+Each missing method throws an exception that names it, so you never get a
+silent wrong answer. `ResultSetMetaData` does not report precision, scale or
+nullability yet, because the driver does not keep the type modifier of the
+row description.
 
 ## How we found them
 
