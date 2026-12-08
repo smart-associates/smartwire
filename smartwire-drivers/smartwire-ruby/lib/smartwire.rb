@@ -67,6 +67,12 @@ module SmartWire
   class ConnectionLostError < Error
   end
 
+  # (#298) The connect_timeout deadline ended the handshake. A subclass of
+  # Error, so callers see no change. The driver uses it to let the deadline
+  # pass through code that otherwise reads a failed read as "no more text".
+  class ConnectTimeoutError < Error
+  end
+
   # (#252) Index just after the /* */ comment that starts at byte i of the
   # binary string s, or nil when it does not end. NPS nests block comments
   # ("/* a /* b */ c */" is one comment), so the scan counts the depth: the
@@ -1167,6 +1173,7 @@ module SmartWire
                    require_forward_secrecy = false, connect_timeout = nil)
       # (#271) One deadline for every read of the handshake (see fill).
       @connect_timeout = connect_timeout
+      @kdc_secs = 0.0
       @io_deadline = connect_timeout && (mono + connect_timeout)
       connect_handshake(host, port, database, user, password, security_level, kerberos,
                         ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
@@ -1474,7 +1481,19 @@ module SmartWire
       rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
         nil
       end
-      raise Error, "connect: the server did not complete the handshake within connect_timeout #{@connect_timeout} s"
+      # (#298) Name the real cause. The Kerberos steps run outside the
+      # deadline reads, and a slow KDC (or a wrong clock) uses the budget
+      # before the server gets a chance to answer. Blaming the server then
+      # sends the operator to the wrong machine.
+      kdc = @kdc_secs.to_f
+      if kdc.positive? && @connect_timeout && kdc >= @connect_timeout / 2.0
+        raise ConnectTimeoutError,
+              "connect: the connect_timeout #{@connect_timeout} s ended after the Kerberos exchange with the KDC " \
+              "used #{kdc.round(1)} s of it (check the KDC, the network to it and the clock); the server was " \
+              'left too little time to answer'
+      end
+      raise ConnectTimeoutError,
+            "connect: the server did not complete the handshake within connect_timeout #{@connect_timeout} s"
     end
 
     # #134: TLS 1.3 is always forward secret; TLS 1.2 is not when the key
@@ -1612,10 +1631,20 @@ module SmartWire
     # function's comments for the full narrative. Everything
     # Kerberos-side that can fail happens before the first byte goes out,
     # so a failure here never leaves a half-written token on the wire.
+    # (#298) One GSS step. It may call the KDC and it has no deadline of its
+    # own, so its time is added up: connect_timeout errors can then name a
+    # slow KDC as the cause (see wait_io).
+    def kdc_step(ctx, token)
+      t0 = mono
+      ctx.step(token)
+    ensure
+      @kdc_secs = @kdc_secs.to_f + (mono - t0)
+    end
+
     def kerberos_sendauth
       ctx = SmartWire::Kerberos::Context.new(@host)
       begin
-        token, = ctx.step(''.b)
+        token, = kdc_step(ctx, ''.b)
         ap_req = SmartWire::Kerberos.strip_gss(token)
 
         # Two SEPARATE length-prefixed fields, not one blob, both
@@ -1653,7 +1682,7 @@ module SmartWire
         # tagged 0x6f, so a failed verification is FATAL: it never becomes
         # a warning, and the context must report complete AND mutual.
         begin
-          _, complete, flags = ctx.step(SmartWire::Kerberos.wrap_gss(ap_rep))
+          _, complete, flags = kdc_step(ctx, SmartWire::Kerberos.wrap_gss(ap_rep))
         rescue SmartWire::Kerberos::Error => e
           raise Error, "Kerberos: AP-REP mutual-auth verification failed, the server is not " \
                        "authenticated: #{e.message}"
@@ -1677,7 +1706,7 @@ module SmartWire
     def kerberos_gss
       ctx = SmartWire::Kerberos::Context.new(@host)
       begin
-        token, complete, flags = ctx.step(''.b)
+        token, complete, flags = kdc_step(ctx, ''.b)
         send_msg(token)
         loop do
           tag = read_byte
@@ -1697,7 +1726,7 @@ module SmartWire
           raise Error, "GSS auth: unexpected auth code #{code} (expected 8 or 0)" unless code == AUTH_REQ_GSS_CONTINUE
 
           token_in = read_lp
-          token_out, complete, flags = ctx.step(token_in)
+          token_out, complete, flags = kdc_step(ctx, token_in)
           send_msg(token_out) if token_out
         end
       ensure
@@ -1756,6 +1785,8 @@ module SmartWire
       while text.bytesize < MAX_ERROR_TEXT
         b = begin
           read_byte
+        rescue ConnectTimeoutError
+          raise # (#298) the deadline is the cause: never read it as "no NUL"
         rescue Error
           break # the server closed after the text without a NUL
         end
