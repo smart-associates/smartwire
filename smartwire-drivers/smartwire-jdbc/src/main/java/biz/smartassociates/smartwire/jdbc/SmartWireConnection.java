@@ -91,7 +91,7 @@ final class SmartWireConnection implements Connection {
         /** The server ignored a statement of the last query (*ABORT STATE*). */
         boolean abortState();
         /** The row count of the last command tag of the last query, or -1 (a test sender has none). */
-        default int updateCount() { return -1; }
+        default long updateCount() { return -1; }
         /** #150: the results of the last query, one per statement, or null (a test sender has none). */
         default java.util.List<WireConnection.Step> steps() { return null; }
         /** Rule F: false once the wire layer closed the session. */
@@ -126,7 +126,7 @@ final class SmartWireConnection implements Connection {
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
             @Override public boolean abortState() { return w.sawAbortState; }
-            @Override public int updateCount() { return w.lastUpdateCount; }
+            @Override public long updateCount() { return w.lastUpdateCount; }
             @Override public java.util.List<WireConnection.Step> steps() { return w.lastSteps; }
             @Override public java.util.List<String> notices() { return w.lastNotices; }
             @Override public int droppedSteps() { return w.lastDroppedSteps; }
@@ -865,7 +865,7 @@ final class SmartWireConnection implements Connection {
     void markTransactionFailed() { if (inTx) txFailed = true; }
 
     /** The row count of the last command tag of the last query, or -1. */
-    int lastUpdateCount() { return sender.updateCount(); }
+    long lastUpdateCount() { return sender.updateCount(); }
 
     /** #150: the results of the last query that the wire layer did not store (past its cap). */
     int droppedSteps() { return sender.droppedSteps(); }
