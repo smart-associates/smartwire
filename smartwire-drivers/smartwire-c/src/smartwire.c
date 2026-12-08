@@ -527,9 +527,12 @@ static unsigned char *read_body(smartwire_conn *c, int32_t *len_out)
  * for ever when a server stays silent, so the socket is non-blocking for this
  * call, and only poll() waits, never longer than `until`. Works with and
  * without TLS. Returns the byte count; 0 when the server closed the
- * connection; -1 at the deadline; -2 on another error (errno set). */
+ * connection; -1 at the deadline; -2 on another error (errno set).
+ * The deadline is checked BEFORE every read: a server that keeps sending
+ * bytes must not hold a caller loop past `until`. */
 static ssize_t sw_read_until(smartwire_conn *c, void *buf, size_t n, long long until)
 {
+    if (sw_now_ms() >= until) { errno = ETIMEDOUT; return -1; }
     int fl = fcntl(c->fd, F_GETFL, 0);
     if (fl < 0) return -2;
     if (!(fl & O_NONBLOCK) && fcntl(c->fd, F_SETFL, fl | O_NONBLOCK) < 0) return -2;
@@ -1606,8 +1609,12 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
              * ends the session after this frame. */
             long long until = sw_now_ms() + sw_ext_close_ms;
             unsigned char sink[256];
-            ssize_t r;
-            while ((r = sw_read_until(c, sink, sizeof sink, until)) > 0) {}
+            /* The deadline is checked on every pass (and in sw_read_until):
+             * a server that keeps sending bytes cannot hold this loop. An
+             * end at the deadline is r = -1, so the cancel goes out. */
+            ssize_t r = -1;
+            while (sw_now_ms() < until && (r = sw_read_until(c, sink, sizeof sink, until)) > 0)
+                r = -1;
             server_closed = r == 0;
         }
         free(fr);
