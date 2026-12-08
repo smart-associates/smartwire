@@ -275,7 +275,10 @@ public class Batch184Test {
         expect("property: URL true", SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=true", null).batchExternalTable, "");
         java.util.Properties p = new java.util.Properties();
         p.setProperty("batchExternalTable", "FALSE");
-        expect("property: Properties false", !SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=true", p).batchExternalTable, "");
+        expect("property: Properties false", !SmartWireDriver.parse("jdbc:smartwire://h/db", p).batchExternalTable, "");
+        // #348 review: a URL value and a different Properties value are refused, not resolved by order.
+        try { SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=true", p); fail("property: URL/Properties conflict accepted"); }
+        catch (IllegalArgumentException e) { expect("property: URL/Properties conflict refused", e.getMessage().contains("more than once"), e.getMessage()); }
         try { SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=yes", null); fail("property: 'yes' accepted"); }
         catch (IllegalArgumentException e) { expect("property: 'yes' is refused", e.getMessage().contains("batchExternalTable"), e.getMessage()); }
     }
