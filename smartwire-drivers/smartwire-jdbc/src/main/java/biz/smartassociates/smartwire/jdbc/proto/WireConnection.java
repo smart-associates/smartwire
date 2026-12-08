@@ -1230,6 +1230,7 @@ public final class WireConnection {
         lastDroppedSteps=0;
         lastCommandTags.clear();
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
+        extAborted=false;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
@@ -1251,6 +1252,8 @@ public final class WireConnection {
                 synced=true;
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
+                // #184: an abort with no ERROR after it must not read as success.
+                if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 return res;
             }
             case 'I': {                // EmptyQueryResponse
@@ -1361,7 +1364,13 @@ public final class WireConnection {
             }
             case 'x': {                // external-table parser abort
                 readN(4);
-                throw new IOException("external table: operation cancelled by server (parser abort)");
+                // #184: NPS sends 'x', then the log files ('e'), then the
+                // ERROR and 'Z' (raw-wire trace, NPS 7.2 and 11.2). A throw
+                // here closed the socket while the server was still in the
+                // query, and a close at that point can restart NPS 7.2. So
+                // record the abort and read on to 'Z'.
+                extAborted=true;
+                break;
             }
             case 'e': {                // server streams a log file (.nzlog/.nzbad/.nzstats) to us
                 extReceiveLogFile();
@@ -1531,6 +1540,8 @@ public final class WireConnection {
      *  and desync every later statement — same discipline as the other
      *  ports' ext_refuse). */
     private String extRefused;
+    /** #184: the server sent the 'x' parser abort in the current query. */
+    private boolean extAborted;
 
     private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
         if (localDataDir == null) {
