@@ -134,6 +134,14 @@ final class SmartWireConnection implements Connection {
         };
     }
 
+    /** #257: copy the keepalive properties to the wire layer, which sets them on the socket. */
+    static void applyKeepAlive(SmartWireDriver.Params p, WireConnection w) {
+        w.tcpKeepAlive = p.tcpKeepAlive;
+        w.tcpKeepAliveIdle = p.tcpKeepAliveIdle;
+        w.tcpKeepAliveInterval = p.tcpKeepAliveInterval;
+        w.tcpKeepAliveCount = p.tcpKeepAliveCount;
+    }
+
     static InternalWireError internalWireError(WireConnection w, Throwable e) {
         LOG.log(java.util.logging.Level.WARNING, "netezza-jdbc internal error; the connection is closed", e);
         try { w.close(); } catch (IOException | RuntimeException ce) {
@@ -180,6 +188,7 @@ final class SmartWireConnection implements Connection {
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
+        applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;

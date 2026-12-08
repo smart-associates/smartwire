@@ -230,9 +230,11 @@ def step_kerberos(host, conn, major):
 
 
 def step_load_missing_file(host, conn, major):
-    """#29: a load from a client file that does not exist fails at once
-    with the file error; the server ends that session, and the next call
-    raises ConnectionClosedError at once. Before, the statement hung."""
+    """#29, #292: a load from a client file that does not exist fails at
+    once with the file error and the server text. The driver sends the
+    12-byte EXTAB_ERROR frame, so the session stays usable and runs the
+    next query. Before #29 the statement hung; before #292 the server
+    ended the session."""
     victim = connect(host)
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.alarm(HANG_LIMIT)
@@ -247,15 +249,13 @@ def step_load_missing_file(host, conn, major):
             took = time.time() - t0
         else:
             raise AssertionError("a load from a missing file succeeded")
-        try:
-            victim.cursor().execute("SELECT 1")
-        except core.ConnectionClosedError:
-            pass
-        else:
-            raise AssertionError("the session still answers after the error")
+        cur = victim.cursor()
+        cur.execute("SELECT 1")
+        assert list(cur.fetchall()) == [[1]], "the next query failed"
     finally:
         signal.alarm(0)
-    return "failed in %.1fs with the file error; next call ConnectionClosedError" % took
+        victim.close()
+    return "failed in %.1fs with the file error; the session runs SELECT 1" % took
 
 
 STEPS = [("session_type", step_session_type), ("parameters", step_parameters),
