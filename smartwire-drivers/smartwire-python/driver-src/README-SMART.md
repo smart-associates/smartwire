@@ -62,13 +62,13 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.39 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
-
-- #490: a query with no FROM gives BYTEINT (OID 2500) as `int` and VARBINARY (OID 2568) and a hex literal (OID 2569, for example `SELECT ?` with `bytes`) as `bytes`, in both `text_values` modes, as the table path does. Before, they were `str` (`'5'`, `"X'00FF27'"`). A server text that is not `X'..'` raises `InterfaceError`. Note: on this path NPS sends `'-inf'::float8` as `Infinity`; the driver cannot correct the server text. Upstream: nzpy 76434bb `nzpy/core.py:1336-1337`.
-
-## smart.38 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
+## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
 
 - #489: an INTERVAL column from a table now gives the same text as the server (`iv::varchar`). Before, the month and time parts were split with a floor division, so `-3 mons` read as `9 mons` and `-00:00:01` read as `-1 day +23:59:59`. The time part is now always `HH:MM:SS` with the fraction only when it is not zero (`01:00:00`, not `01:00`), as the server writes it. Upstream: nzpy 76434bb `nzpy/core.py:2933-2934`.
+
+## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
+
+- #446: a read timeout, a reset or a Kerberos failure in the login phase raises `OperationalError` (the original exception is `__cause__`). A socket timeout or a lost link during `execute()` or a fetch raises `OperationalError`. A `ca_certs` file that cannot be read raises `InterfaceError` and never falls back to cleartext. `port` that is not an integer from 1 to 65535, or an infinite `timeout`, raises `ProgrammingError` before a socket opens. `database=None` sends an empty name, and the server reason ("No database name specified.") is in the error, as for an empty user name. Upstream: nzpy 76434bb `handshake.py:294`, `core.py:1520`, `core.py:1171`, `handshake.py:516`.
 
 ## smart.37 (December 2026) — results stream from the socket (#408)
 
