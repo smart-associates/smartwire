@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.21`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.22`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.21-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.22-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -306,7 +306,30 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
 
-## Next release (December 2026) — transactions (#146, #154)
+## smart.22 (December 2026) — release 0.2.9
+
+- **#242, lost connection during COMMIT:** `commit()` raised `TransactionRolledBackError` ("the transaction is rolled back", `sqlstate` 40000) for every failure, also when the connection was lost during the COMMIT round trip. Then nobody knows the outcome: the server may have committed before the link went down. A caller that trusted the error ran the transaction again and loaded the data twice. Now a lost connection, a reset, a broken pipe or a timeout inside the COMMIT answer raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate` 08007). Read the data again before you run the transaction again. The driver sends no ROLLBACK on the dead socket. `TransactionRolledBackError` stays where the outcome is known: an error answer from the server, a failed transaction, or the tag ROLLBACK. When the COMMIT tag arrived before the link was lost, the server committed and `commit()` returns. Test: `test/commit_outcome_242_test.py`.
+- **#243, COMMIT as SQL text answered with ROLLBACK:** `cursor.execute("COMMIT")` returned in silence when the server answered with the tag ROLLBACK (for example after a server-side abort that the driver did not see). The application believed that the data was committed. Now `COMMIT`, `COMMIT WORK` and `END` as SQL text get the check of `commit()`: the tag ROLLBACK raises `TransactionRolledBackError` (`sqlstate` 40000, "rolled back, not committed"). The rule for multi-statement text: the server answers each COMMIT or ROLLBACK statement with one tag. When the text holds a COMMIT statement and the answer has more ROLLBACK tags than the text has ROLLBACK (or ABORT) statements, a COMMIT was answered with ROLLBACK, and the error is raised after the whole text ran. Statements after that COMMIT ran in auto-commit. Keywords in literals, quoted names and comments do not count. When the driver cannot split the text (a nested comment, which NPS accepts), it counts every ROLLBACK or ABORT word, so the check can miss a case but never reports a false rollback. When a single `COMMIT` statement got its COMMIT tag and a timeout or a lost link came after it, the server committed: `execute()` logs a WARNING and returns, as `commit()` does. Multi-statement text still raises. When an interrupt hits a COMMIT and the driver itself sends ROLLBACK after the drain, the error says that the driver rolled the transaction back. NPS 7.2 and 11.2 refuse `END` as a syntax error; the driver counts it for the rule that all smartwire drivers share. NPS answers the COMMIT of a failed transaction with the tag COMMIT (measured), so the driver's own failed-transaction tracking (#154) stays the main guard; this check covers a server that answers ROLLBACK. A lost connection before every COMMIT of the text was answered raises `CommitOutcomeUnknownError` (#242). Test: `test/commit_text_rollback_243_test.py`.
+- **#282, COMMIT ignored:** NPS 7.2 and 11.2 answer the COMMIT of a transaction that the server has aborted with the tag COMMIT and the notice "transaction is aborted, COMMIT ignored; now accepting queries", and roll back. The driver checked only the tag, so a server-side abort that the driver did not see read as a commit. Now `commit()`, `COMMIT` and `COMMIT WORK` as SQL text (also in multi-statement text, and `autocommit = True` with an open transaction) raise `TransactionRolledBackError` (`sqlstate` 40000, "rolled back, not committed") with the notice text. The match is case-insensitive, and the notice counts only for the COMMIT statement that it belongs to. Tests: `test/commit_ignored_282_test.py` (offline) and `test/batch_242_live.py` (live, the failure hidden from the driver, NPS 7.2 and 11.2).
+- **#231, securityLevel validation:** `securityLevel=-1` went to the server as it was, and NPS 7.2 and 11.2 both ran the session in CLEARTEXT with no error. `True` meant level 1 (cleartext only), `4` gave "Error in handshake" with no reason, and `'2'` gave `struct.error`. Now `connect()` accepts only the integers 0, 1, 2 and 3 (an integer type such as `numpy.int64` too; `numpy.bool_` is refused) and raises `ProgrammingError` that names the option and the valid values before any network I/O. A bool, a string and a float are refused. A URL query gives a string: pass `securityLevel` as an integer (for SQLAlchemy, in `connect_args`). Test: `test/security_level_231_test.py`.
+- **#230, external-table log files with `local_data_dir`:** a correct load from a file inside `local_data_dir` raised "external-table path refused" after the server had committed the rows. The server sends its log file (`.nzlog`, and `.nzbad` or `.nzstats`) after the load, in its default log directory (`/tmp`), outside `local_data_dir`. A caller who saw the error loaded the rows twice. Now a log, bad-row or statistics file outside `local_data_dir` goes to the same file name inside `local_data_dir`. When the containment checks refuse it there too (a symlink, a hard link) or the open fails, the driver skips the file. Both cases log a WARNING and add a `cursor.notices` entry, never an error: the log file does not change the outcome of the load. Nothing is written outside `local_data_dir`. A refusal of the load file itself still raises. To choose the log directory, add `logdir '<dir inside local_data_dir>'` to the USING clause. A refused load file now gives the server text AND the refusal reason (before: only "Transaction rolled back by client"). A load file that cannot be opened names the client path. Test: `test/exttab_log_230_test.py`.
+- **#244, log text after a lost connection:** when the server closed the socket, the WARNING said "the stream position is unknown". It now says "the connection was closed or lost" and names the error. An `EOFError` no longer tries a drain on the dead socket. A local file error (for example `ENOSPC` of an unload write) is logged as a local file error, not as a lost connection. Test: `test/closed_log_text_244_test.py`.
+
+## smart.21 (December 2026) — release 0.2.8 (#220)
+
+The wheel is rebuilt from the source with these fixes. The smart.20 wheel did not contain them.
+
+- Real transactions (#146): with `autocommit=False`, statements after the first commit stay in the transaction, and `rollback()` undoes them. NPS sends no transaction-status byte in ReadyForQuery, so the driver tracks the state itself.
+- A statement after an error in a transaction, and `commit()` of an aborted transaction, raise (#154). Multi-statement SQL gives one result set per statement through `nextset()`.
+- Empty or blank SQL raises `ProgrammingError("the SQL text is empty")` and sends nothing (#187). Before, it returned a made-up empty row. Comment-only SQL still goes to the server.
+- A query timeout or cancel sends the NPS cancel request and drains to 'Z' before any close (#188). A close during a query restarts NPS 7.2.
+- A failed unload file open sends the status, keeps the stream in step and raises with the file name (#195).
+- A warning once per connection when the session has no forward secrecy, and the `require_forward_secrecy` option (#134).
+- TLS 1.2 is the minimum; a protocol-version refusal names the fix `enable_tls_v12 = true` (#179). The cipher list reaches NPS 7.2 on stock Python 3.10 and later (#202).
+
+### smart.21 details — transactions, result sets, empty SQL, cancel (#146, #154, #187, #188)
+
+These fixes shipped in smart.21 (release 0.2.8).
 
 - **#146:** with `autocommit=False`, only the first transaction was real. NPS sends ReadyForQuery with an empty body, and the driver read "in transaction" from it after every statement. So it never sent `BEGIN` again, every later statement committed at once, and `rollback()` undid nothing. The driver now follows the command tags `BEGIN`, `COMMIT` and `ROLLBACK` (also from SQL text), and sends `BEGIN` before the first statement of each transaction. `commit()` and `rollback()` send nothing when no transaction is open.
 - **#154:** after an error inside a transaction, NPS ignores later statements (tag `*ABORT STATE*`), and `COMMIT` answers `COMMIT` but rolls back. The driver reported success. Now later statements raise `TransactionAbortedError` (an `InternalError`) until `rollback()`, and `commit()` sends `ROLLBACK` and raises `TransactionRolledBackError` (an `OperationalError`). `COMMIT` or `COMMIT WORK` as SQL text in a failed transaction does the same. `ROLLBACK` as SQL text (str or bytes) ends a failed transaction. The exceptions carry `sqlstate` 25P02 and 40000, as in JDBC.
@@ -321,18 +344,6 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - **#154, multi-statement SQL:** `SELECT 1 AS x; SELECT 'a','b'` gave one result set: the description of the last statement over the rows of both statements, and `rowcount` was the sum over all statements. Now each statement gives its own result set, in order, with its own description, rows and `rowcount`. `execute()` makes the first set current and `Cursor.nextset()` (DB-API) goes to the next one. Behaviour change: code that read a later `SELECT` directly after `execute()` must call `nextset()`. After an error in statement k, `execute()` raises and the sets of statements 1 to k-1 stay readable (NPS stops at the error, and the earlier statements stay done). `cursor.notices` holds the notices of all statements. Tests: `test/nextset_154_test.py` (offline) and `test/nextset_154_live.py` (live).
 - **#187, empty SQL:** empty or blank SQL (`''`, `'   '`, `None`) raises `ProgrammingError` on the client and sends nothing. Before, NPS answered with EmptyQueryResponse, and the driver gave a fake empty row `[]` and a false empty notice. Comment-only SQL still goes to the server; it gives no row, no notice and description None.
 - **#154, parameters:** a SELECT with `?` parameters gets a describe round-trip (`<query> ANALYZE`). It ran on the caller's cursor, so `SELECT ? AS a; SELECT 2 AS b` with `(1,)` gave the description of the describe and a phantom `[None]` row. The describe now runs on a private cursor, and a statement list gets no describe: NPS applies `ANALYZE` to the last statement only and runs the statements before it (live, NPS 7.2 and 11.2). Before, `SELECT ?; INSERT ...` failed with `found "ANALYZE"`.
-
-## smart.21 (December 2026) — release 0.2.8 (#220)
-
-The wheel is rebuilt from the source with these fixes. The smart.20 wheel did not contain them.
-
-- Real transactions (#146): with `autocommit=False`, statements after the first commit stay in the transaction, and `rollback()` undoes them. NPS sends no transaction-status byte in ReadyForQuery, so the driver tracks the state itself.
-- A statement after an error in a transaction, and `commit()` of an aborted transaction, raise (#154). Multi-statement SQL gives one result set per statement through `nextset()`.
-- Empty or blank SQL raises `ProgrammingError("the SQL text is empty")` and sends nothing (#187). Before, it returned a made-up empty row. Comment-only SQL still goes to the server.
-- A query timeout or cancel sends the NPS cancel request and drains to 'Z' before any close (#188). A close during a query restarts NPS 7.2.
-- A failed unload file open sends the status, keeps the stream in step and raises with the file name (#195).
-- A warning once per connection when the session has no forward secrecy, and the `require_forward_secrecy` option (#134).
-- TLS 1.2 is the minimum; a protocol-version refusal names the fix `enable_tls_v12 = true` (#179). The cipher list reaches NPS 7.2 on stock Python 3.10 and later (#202).
 
 ## smart.20 (November 2026) — external-table name cap (#123)
 

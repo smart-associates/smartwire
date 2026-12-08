@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.21`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.22`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -35,6 +35,16 @@ when your SQL text sends them.
   `TransactionRolledBackError` (an `OperationalError`, `sqlstate` 40000).
   Nothing is committed. `COMMIT` or `COMMIT WORK` as SQL text in a failed
   transaction does the same.
+- When the connection is lost during the COMMIT round trip, `commit()`
+  raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate`
+  08007). The server may have committed: read the data again before you
+  run the transaction again (#242).
+- `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
+  the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
+  (#243). This also applies to a COMMIT inside multi-statement text.
+- A COMMIT that NPS answers with the notice "COMMIT ignored" (the server
+  aborted the transaction) raises `TransactionRolledBackError` with the
+  notice text, for `commit()` and for COMMIT as SQL text (#282).
 - `conn.autocommit = True` with an open transaction commits it. If the
   transaction failed, the driver rolls it back, raises
   `TransactionRolledBackError`, and `autocommit` stays False (as JDBC
@@ -134,6 +144,10 @@ protocol version with the server". To fix it, set
 The driver never falls back to cleartext after this failure, also at
 `securityLevel=2`.
 
+`securityLevel` must be the integer 0, 1, 2 or 3. Any other value (for
+example -1, 4, `True` or the string `'2'`) raises `ProgrammingError`
+before the driver opens a socket (#231).
+
 ## Kerberos authentication
 
 ```python
@@ -155,7 +169,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.21-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -187,7 +201,7 @@ to `odbc`, which every appliance generation accepts from this driver.
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.21.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.22.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`); `kerberos.py` is a wholly new file;

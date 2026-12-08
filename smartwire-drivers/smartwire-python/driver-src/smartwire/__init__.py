@@ -11,6 +11,7 @@ from smartwire.core import (ArrayContentNotHomogenousError,
                        Interval, LogOptions, NotSupportedError,
                        OperationalError, PGEnum, QueryTimeoutError, PGJson, PGJsonb,
                        TransactionAbortedError, TransactionRolledBackError,
+                       CommitOutcomeUnknownError,
                        PGText, PGTsvector, PGVarchar, ProgrammingError,
                        Time, TimeFromTicks, Timestamp, TimestampFromTicks,
                        Warning)
@@ -139,7 +140,8 @@ ROWID = 26
 __all__ = [
     Warning, DataError, DatabaseError, connect, InterfaceError,
     ProgrammingError, Error, OperationalError, IntegrityError, InternalError,
-    NotSupportedError, QueryTimeoutError, ArrayContentNotHomogenousError,
+    NotSupportedError, QueryTimeoutError, CommitOutcomeUnknownError,
+    ArrayContentNotHomogenousError,
     ArrayDimensionsNotConsistentError, ArrayContentNotSupportedError,
     Connection, Cursor, Binary, Date, DateFromTicks, Time, TimeFromTicks,
     Timestamp, TimestampFromTicks, BINARY, Interval, PGEnum, PGJson, PGJsonb,
