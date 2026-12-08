@@ -1115,6 +1115,25 @@ class Cursor():
             c.execute(self, operation, args)
         except Exception as exc:
             tags = getattr(c, "_tx_end_tags", None) or {}
+            if c._interrupt_rolled_back:
+                # Review NOTE2: the ROLLBACK tag is the driver's own.
+                raise TransactionRolledBackError(
+                    "COMMIT in the SQL text was interrupted (%s) and the "
+                    "driver rolled the transaction back: it is not "
+                    "committed" % _server_text(exc)) from exc
+            if (commits == 1 and rollbacks == 0
+                    and tags.get(b"COMMIT", 0) == 1
+                    and tags.get(b"ROLLBACK", 0) == 0
+                    and not _is_statement_list_safe(operation)):
+                # Review SHOULD2: one COMMIT statement, and its COMMIT tag
+                # arrived: the server committed. A timeout (drained) or a
+                # lost link after the tag does not change that; report the
+                # commit as commit() does. A dead link raises at its next
+                # use. Multi-statement text keeps the raise: statements
+                # after the COMMIT may not have run.
+                c.log.warning("COMMIT in the SQL text was committed, then "
+                              "the statement failed (%r)", exc)
+                return
             if tags.get(b"ROLLBACK", 0) > rollbacks:
                 raise TransactionRolledBackError(
                     "COMMIT in the SQL text was answered with ROLLBACK, "
@@ -1439,6 +1458,17 @@ _TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
 _TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
 
 
+def _is_statement_list_safe(sql):
+    """_is_statement_list for str or bytes; True (a list) when the text
+    cannot be split, so that a caller never treats it as one statement."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    try:
+        return _is_statement_list(sql)
+    except ProgrammingError:
+        return True
+
+
 def _tx_end_statements(sql):
     """#243: (number of COMMIT statements, number of ROLLBACK statements)
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
@@ -1682,6 +1712,7 @@ class Connection():
     _tx_failed = False
     _autocommit = True
     _last_tx_tag = None
+    _interrupt_rolled_back = False
     _tags_after_tx = 0
     _saw_abort_state = False
     _sent = False
@@ -2637,6 +2668,11 @@ class Connection():
         may have committed, so the outcome is unknown. A ROLLBACK is never
         sent then: the socket is dead."""
         tag = self._last_tx_tag
+        if self._interrupt_rolled_back:
+            raise TransactionRolledBackError(
+                "COMMIT was interrupted (%s) and the driver rolled the "
+                "transaction back: it is not committed"
+                % _server_text(exc)) from exc
         if tag == b"COMMIT":
             # The server committed before the failure. Report the commit;
             # a dead connection raises at its next use.
@@ -2985,6 +3021,9 @@ class Connection():
         return lock
 
     def _execute_tracked(self, cursor, query, vals):
+        # Review NOTE2: set when the stream recovery of THIS statement
+        # sent the driver's own ROLLBACK (_rollback_interrupted_tx_control).
+        self._interrupt_rolled_back = False
         self._sent = False
         self._client_refused = False
         self._at_z = True
@@ -3189,6 +3228,7 @@ class Connection():
             if fired:
                 raise OperationalError("the ROLLBACK did not finish in %s s"
                                        % DRAIN_SECONDS)
+            self._interrupt_rolled_back = True
             self.log.warning("the interrupt hit %s: the open transaction "
                              "is rolled back", query.strip().upper())
         except BaseException as rb_exc:

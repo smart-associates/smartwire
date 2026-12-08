@@ -160,6 +160,112 @@ def test_unsplittable_text_never_invents_a_rollback():
     print("ok   nested comment: the fallback does not invent a 40000")
 
 
+def _fail_at_z(srv, make):
+    """The next read of the 'Z' type byte raises make(): the COMMIT tag
+    has arrived, its ReadyForQuery has not."""
+    def on_read(s, n):
+        if n == 1 and s.out[:1] == b"Z" and s.sent and \
+                "commit" in s.sent[-1].lower():
+            s.on_read = None
+            raise make()
+    srv.on_read = on_read
+
+
+def test_single_text_commit_tag_then_failure_returns():
+    """Review SHOULD2: a single COMMIT statement whose COMMIT tag arrived
+    is committed. A timeout (drained) or a lost link after the tag must
+    not raise, as commit() does."""
+    import socket
+    for what, make, alive in (
+            ("timeout, drained", lambda: socket.timeout("timed out"), True),
+            ("link lost", core.ConnectionClosedError, False)):
+        srv = t146.FakeNps()
+        c = t146._connection(srv, autocommit=False)
+        cur = c.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+        _fail_at_z(srv, make)
+        cur.execute("COMMIT")   # must return
+        assert srv.committed == [1], (what, srv.committed)
+        assert not c.in_transaction, what
+        assert (c._sock is not None) == alive, what
+    print("ok   single text COMMIT: COMMIT tag, then a timeout or a lost "
+          "link: returns")
+
+
+def test_multi_text_commit_tag_then_failure_still_raises():
+    """Guard: multi-statement text keeps its raise; later statements
+    may not have run."""
+    import socket
+    srv = t146.FakeNps()
+    c = t146._connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    _fail_at_z(srv, lambda: socket.timeout("timed out"))
+    try:
+        cur.execute("INSERT INTO t VALUES (2); COMMIT")
+    except socket.timeout:
+        pass
+    else:
+        raise AssertionError("multi-statement text returned")
+    print("ok   multi-statement text: the failure after the tag raises")
+
+
+def _interrupt_commit_with_cancel(srv):
+    """COMMIT is answered with the cancel error; a socket timeout comes
+    at the first read, so the driver drains, then sends its own
+    ROLLBACK."""
+    import socket
+    real = srv._run
+
+    def run(stmt):
+        if stmt.lower() == "commit":
+            srv._error("Query was cancelled.")
+            return False
+        return real(stmt)
+    srv._run = run
+    armed = {"on": False}
+    real_write = srv.write
+
+    def write(buf):
+        real_write(buf)
+        if srv.sent[-1].lower() == "commit":
+            armed["on"] = True
+    srv.write = write
+
+    def on_read(s, n):
+        if armed["on"] and n == 1:
+            armed["on"] = False
+            raise socket.timeout("timed out")
+    srv.on_read = on_read
+
+
+def test_driver_rollback_after_interrupt_is_named():
+    """Review NOTE2: after a drained timeout the driver itself sends
+    ROLLBACK. The error must say so, not that the server answered COMMIT
+    with ROLLBACK."""
+    for name in ("commit()", "text COMMIT"):
+        srv = t146.FakeNps()
+        c = t146._connection(srv, autocommit=False)
+        cur = c.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+        _interrupt_commit_with_cancel(srv)
+        c._write = srv.write
+        try:
+            if name == "commit()":
+                c.commit()
+            else:
+                cur.execute("COMMIT")
+        except core.TransactionRolledBackError as exc:
+            text = str(exc)
+            assert "answered with ROLLBACK" not in text, (name, text)
+            assert "driver rolled the transaction back" in text, (name, text)
+        else:
+            raise AssertionError("%s returned" % name)
+        assert t146._sql(srv)[-2:] == ["commit", "rollback"], srv.sent
+        assert srv.committed == [] and not c.in_transaction
+    print("ok   the driver's own ROLLBACK after an interrupt is named as such")
+
+
 def test_text_commit_lost_link_is_outcome_unknown():
     srv = t146.FakeNps()
     c = t146._connection(srv, autocommit=False)
