@@ -1029,6 +1029,15 @@ driver keeps it. After a statement fails inside a transaction, every later
 statement throws (SQLSTATE 25P02) and is not sent, until ROLLBACK. COMMIT of
 such a transaction sends ROLLBACK in its place and throws ("rolled back, not
 committed", SQLSTATE 40000). Empty or blank SQL throws and sends nothing.
+
+COMMIT as SQL text (#253): a COMMIT statement (COMMIT WORK too, also inside a
+multi-statement text) that the server answers with the tag ROLLBACK throws
+"rolled back, not committed" (SQLSTATE 40000). When the connection is lost
+after the COMMIT went out and before its tag, the call throws "commit outcome
+unknown" (SQLSTATE 08007): the server may have committed, so check the data
+before you run the transaction again. The driver sends nothing more on that
+connection. When the COMMIT tag arrived before the loss, the transaction is
+committed: a text that is only COMMIT returns, with a warning.
 """
 function query(c::Connection, sql::String)::Result
     results = run_call(c, sql)
@@ -1197,6 +1206,11 @@ function run_query(c::Connection, sql::String)
     pos_known = true
     done = false            # 'Z' was read: the statement is over
     xabort = false          # (#266) the server sent the 'x' abort
+    # (#253) The first word of each statement, the number of tags read, and
+    # whether a COMMIT tag arrived: a lost link then has a known outcome.
+    heads = statement_heads(sql)
+    ntags = 0
+    commit_done = false
     load_guard = nothing    # (#266) the cancel timer of a failed load
 
     try
@@ -1269,13 +1283,28 @@ function run_query(c::Connection, sql::String)
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
                 tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
+                # (#253) Tag k answers statement k of the text. When the
+                # text cannot be split, only the first tag of a text that
+                # starts with COMMIT is known to answer a COMMIT.
+                ntags += 1
+                answers_commit = heads === nothing ?
+                    (ntags == 1 && first_keyword_is(sql, "COMMIT")) :
+                    (ntags <= length(heads) && heads[ntags] == "COMMIT")
+                words = split(strip(tag))
+                head = isempty(words) ? "" : uppercase(String(words[1]))
                 if strip(tag) == ABORT_STATE_TAG
                     # (#237) The server ignored this statement: it must never
                     # read as success. Normally refused before the send
                     # (tx_failed); this catches a failed transaction the driver
                     # did not see.
                     err === nothing && (err = "the server ignored the statement: " * ABORTED_MSG)
+                elseif answers_commit && head == "ROLLBACK"
+                    # (#253) The server rolled back instead of committing.
+                    # The old code recorded the tag as a success. The tag
+                    # has ended the transaction (note_tx_tag! above).
+                    err === nothing && (err = COMMIT_ROLLBACK_MSG)
                 else
+                    head == "COMMIT" && (commit_done = true)
                     parts = split(strip(tag))
                     if length(parts) >= 3 && parts[1] == "INSERT"
                         count = something(tryparse(Int, parts[3]), count)
@@ -1383,6 +1412,27 @@ function run_query(c::Connection, sql::String)
         # As run_call does for a COMMIT: the caller must know that the
         # transaction this call opened is gone.
         rolled_back && (msg *= "; the transaction is rolled back")
+        # (#253) The link is lost (the connection is closed) and the server
+        # sent no error. When a COMMIT statement of this text has no tag yet,
+        # the server may have committed or not: never claim a rollback. When
+        # the COMMIT tag arrived, the transaction is committed.
+        if c.closed && err === nothing
+            pending = heads === nothing ? (ntags == 0 && first_keyword_is(sql, "COMMIT")) :
+                any(k -> heads[k] == "COMMIT", ntags+1:length(heads))
+            if pending
+                msg = COMMIT_UNKNOWN_MSG * " ($msg)"
+            elseif commit_done && heads == ["COMMIT"]
+                # The text is only COMMIT, and it completed: that is what the
+                # caller asked for. The next call says that the connection is
+                # closed.
+                @warn "smartwire: the connection was lost after the COMMIT completed " *
+                      "(tag COMMIT): the transaction is committed; the connection is closed" exception = e
+                return (results, nothing)
+            elseif commit_done
+                msg *= "; the COMMIT in this text completed (tag COMMIT) before the loss, " *
+                       "so the transaction is committed"
+            end
+        end
         c.closed && !endswith(msg, "the connection is closed") &&
             (msg *= "; the connection is closed")
         throw(SmartWireError(msg))
@@ -1394,6 +1444,85 @@ function run_query(c::Connection, sql::String)
 end
 
 const XABORT_MSG = "external table: cancelled by server (parser abort)"
+
+# (#253) The server answered a COMMIT statement with the tag ROLLBACK.
+const COMMIT_ROLLBACK_MSG = "the transaction was rolled back, not committed: the server " *
+    "answered COMMIT with the tag ROLLBACK (SQLSTATE 40000)"
+# (#253) The link was lost after the COMMIT went out and before its answer.
+const COMMIT_UNKNOWN_MSG = "commit outcome unknown: the connection was lost during COMMIT, " *
+    "so the driver cannot know whether the server committed the transaction or rolled it " *
+    "back; check the data before you run the transaction again (SQLSTATE 08007)"
+
+"""
+    statement_heads(sql) -> Vector{String} or nothing
+
+(#253) The first word of each statement of a SQL text, in upper case and in
+order. A statement that starts with something other than a word (a quoted
+identifier, a parenthesis) gives "". Empty statements give no entry. Quotes
+with doubled-quote escapes, -- comments and nested /* */ comments (NPS
+accepts nesting) are skipped, so a ';' in them does not split. Returns
+`nothing` for an unterminated quote or comment. All delimiters are ASCII, so
+a scan over the UTF-8 code units is exact.
+"""
+function statement_heads(sql::AbstractString)
+    b = codeunits(sql)
+    n = length(b)
+    heads = String[]
+    need = true                       # the next word starts a statement
+    i = 1
+    isword(x) = x == UInt8('_') || UInt8('0') <= x <= UInt8('9') ||
+                UInt8('a') <= x <= UInt8('z') || UInt8('A') <= x <= UInt8('Z')
+    while i <= n
+        ch = b[i]
+        if ch in (0x20, 0x09, 0x0a, 0x0b, 0x0c, 0x0d)
+            i += 1
+        elseif ch == UInt8(';')
+            need = true
+            i += 1
+        elseif ch == UInt8('-') && i < n && b[i+1] == UInt8('-')
+            k = findnext(==(UInt8('\n')), b, i)
+            i = k === nothing ? n + 1 : k + 1
+        elseif ch == UInt8('/') && i < n && b[i+1] == UInt8('*')
+            depth = 1
+            i += 2
+            while depth > 0
+                i < n || return nothing
+                if b[i] == UInt8('/') && b[i+1] == UInt8('*')
+                    depth += 1; i += 2
+                elseif b[i] == UInt8('*') && b[i+1] == UInt8('/')
+                    depth -= 1; i += 2
+                else
+                    i += 1
+                end
+            end
+        else
+            if need
+                j = i
+                while j <= n && isword(b[j])
+                    j += 1
+                end
+                push!(heads, uppercase(String(b[i:j-1])))
+                need = false
+            end
+            if ch == UInt8('\'') || ch == UInt8('"')
+                j = i + 1
+                while true
+                    k = findnext(==(ch), b, j)
+                    k === nothing && return nothing
+                    if k < n && b[k+1] == ch
+                        j = k + 2
+                        continue
+                    end
+                    i = k + 1
+                    break
+                end
+            else
+                i += 1
+            end
+        end
+    end
+    heads
+end
 
 # ---- cancel and drain (#188) ----------------------------------------------------
 
