@@ -240,4 +240,36 @@ sub val { my ($c, $sql) = @_; my $r = $c->query($sql); return $r->{rows}[0][0] }
     print "ok #237 DBI do of an empty text fails and the session stays usable\n";
 }
 
+# ---- 3. multi-statement text ----------------------------------------------------
+{
+    my ($port, $pid, $r) = fake();
+    my $c = conn($port);
+    my $all = eval { $c->query_multi('select 1 as a; select 2 as b') };
+    check(!$@ && ref $all eq 'ARRAY' && @$all == 2, "query_multi must return 2 results: $@");
+    if ($all && @$all == 2) {
+        check($all->[0]{columns}[0]{name} eq 'A' && $all->[0]{rows}[0][0] eq '1', 'result 1 must be A = 1');
+        check($all->[1]{columns}[0]{name} eq 'B' && $all->[1]{rows}[0][0] eq '2', 'result 2 must be B = 2');
+        check($all->[0]{tag} eq 'SELECT 1', "result 1 must carry its tag: $all->[0]{tag}");
+    }
+    $all = eval { $c->query_multi('insert x; select 3 as c') };
+    check($all && @$all == 2 && $all->[0]{update_count} == 1 && !$all->[0]{columns}
+          && $all->[1]{rows}[0][0] eq '3', "query_multi: the INSERT count and the SELECT, in order: $@");
+    # query() keeps its documented rule: the last result that has columns.
+    my $one = $c->query('select 1 as a; select 2 as b');
+    check($one->{columns}[0]{name} eq 'B', 'query() of a multi-statement text gives the last row result');
+    # An error in the middle raises, and names the statement.
+    my $ok = eval { $c->query_multi('select 1 as a; select * from nosuch; select 3 as c'); 1 };
+    check(!$ok && $@ =~ /statement 2 of the text failed.*relation does not exist/s,
+          "an error in the middle must raise and name statement 2: $@");
+    check(val($c, 'select 8 as a') eq '8', 'the session must work after the failed multi-statement text');
+    eval { $c->query_multi('begin; insert y; select * from nosuch') };
+    check($c->transaction_status eq 'failed', 'BEGIN; ...; error in one text must leave a failed transaction');
+    eval { $c->query('commit') };
+    check($@ =~ /40000/, "COMMIT after a failed multi-statement transaction must raise 40000: $@");
+    eval { $c->query_multi('') };
+    check($@ =~ /empty SQL/, "query_multi must refuse empty SQL: $@");
+    $c->disconnect; report($pid, $r);
+    print "ok #237 query_multi returns every result in order; an error in the middle raises\n";
+}
+
 exit($fail ? 1 : 0);

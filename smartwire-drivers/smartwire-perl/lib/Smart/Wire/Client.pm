@@ -482,8 +482,12 @@ sub _expect_n {
 # ---- query channel -----------------------------------------------------------
 
 # Run a SQL statement. Row-returning statements give
-#   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ] }
+#   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ],
+#     tag => 'SELECT 1', update_count => -1 }
 # (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
+# A multi-statement text gives the LAST result that has columns (with none,
+# undef); last_update_count is the last count of any statement. Use
+# query_multi() to get every result (#237).
 #
 # Timeout and interrupt (#188): a die while a statement runs (the usual
 # `local $SIG{ALRM} = sub { die "timeout\n" }; alarm N` timeout) does not
@@ -531,6 +535,33 @@ sub _first_keyword_is {
 
 sub query {
     my ($self, $sql) = @_;
+    my $all = $self->_query($sql);
+    for my $res (reverse @$all) { return $res if $res->{columns} }
+    return undef;
+}
+
+# #237: run a text of one or more statements and return a reference to an
+# array with one result per statement, in order. A row-returning statement
+# gives { columns, rows, tag, update_count }; any other statement gives
+# { tag, update_count } (update_count -1 when the tag has no count).
+#   my $all = $c->query_multi('select 1 as a; select 2 as b');   # 2 results
+# The server stops at the first failed statement. query_multi then raises
+# "statement K of the text failed: <server error>". The statements before
+# statement K ran, and outside a transaction they are committed.
+sub query_multi {
+    my ($self, $sql) = @_;
+    my $all = eval { $self->_query($sql) };
+    return $all if $all;
+    my $err = $@;
+    my $k = $self->{failed_statement};
+    die $err unless $k;
+    $err =~ s/ at \S+ line \d+\.?\n?\z//;
+    Carp::croak("statement $k of the text failed: $err");
+}
+
+sub _query {
+    my ($self, $sql) = @_;
+    $self->{failed_statement} = undef;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
     # #237: NPS answers an empty or blank text with EmptyQueryResponse. That
@@ -571,7 +602,9 @@ sub query {
     # server agree that it is over.
     if ($err && $self->{server_error} && $self->{in_tx} && $self->{s}
         && _first_keyword_is($sql, 'COMMIT')) {
+        my $k = $self->{failed_statement};
         my $ok = eval { $self->query('ROLLBACK'); 1 };
+        $self->{failed_statement} = $k;      # for query_multi
         $self->_close_quietly unless $ok;    # state not known: rule F of #153
         @$self{qw(in_tx tx_failed)} = (0, 0);
         chomp $err;
@@ -588,7 +621,7 @@ sub query {
     }
     kill $_, $$ for @noted;
     die $err if $err;
-    return $res[0];
+    return $res[0] // [];
 }
 
 sub _run_query {
@@ -601,7 +634,7 @@ sub _run_query {
     print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0" or Carp::croak("write: $!");
     $s->flush;
 
-    my $res;
+    my ($res, @results);    # #237: one result per statement, in order
     $self->{last_update_count} = -1;
     $self->{dbos} = undef;    # descriptor is per-statement
     my $unload_fh;
@@ -620,7 +653,8 @@ sub _run_query {
                 Carp::croak($why);
             }
             $self->_body;
-            return $res;
+            push @results, $res if $res;    # rows but no tag (not seen live)
+            return \@results;
         }
         elsif ($r eq 'I') {
             # #237: EmptyQueryResponse (a comment-only text). Live NPS 7.2
@@ -684,8 +718,17 @@ sub _run_query {
                 $self->_drain_to_ready;
                 Carp::croak('the server ignored the statement: ' . ABORTED_MSG);
             }
-            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $self->{last_update_count} = $1 }
-            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $self->{last_update_count} = $1 }
+            my $count = -1;
+            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
+            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
+            $self->{last_update_count} = $count if $count >= 0;
+            # #237: each CommandComplete ends one statement (live NPS 7.2 and
+            # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
+            # kept only the last row descriptor, so earlier results were lost.
+            $res //= {};
+            @$res{qw(tag update_count)} = ($tag, $count);
+            push @results, $res;
+            $res = undef;
         }
         elsif ($r eq 'E') {
             # Server error. Drain to ReadyForQuery BEFORE croaking, or the
@@ -696,6 +739,7 @@ sub _run_query {
             # #237: an error inside a transaction aborts it on the server.
             $self->{tx_failed} = 1 if $self->{in_tx};
             $self->{server_error} = 1;
+            $self->{failed_statement} = @results + 1;    # for query_multi
             $self->_drain_to_ready;
             Carp::croak($emsg);
         }
