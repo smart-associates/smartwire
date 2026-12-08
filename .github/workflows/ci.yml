@@ -342,6 +342,11 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      - run: ruby smartwire-ruby/test/tx_state_237_test.rb
+      - run: ruby smartwire-ruby/test/connect_238_test.rb
+      - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
+      - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
+      - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
