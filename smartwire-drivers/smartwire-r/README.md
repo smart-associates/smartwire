@@ -62,6 +62,26 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`
   or `"40000"` for the transaction errors above, and `NULL` otherwise.
 
+## Long statements, timeouts, interrupts and close
+
+- With no `query_timeout`, the driver waits for the answer as long as the
+  socket is alive. A long `INSERT ... SELECT` or CTAS that sends nothing for
+  minutes is not a failure.
+- `sw_connect(..., query_timeout = 30)` stops a statement after 30 s. The
+  driver sends the NPS cancel request (with the key of the session), reads
+  the answer to its end, and fails with SQLSTATE 57014. The connection stays
+  usable. An interrupt (Ctrl-C) does the same.
+- `sw_close()` of a connection that a statement may still use (after a
+  broken answer, or after an interrupt in the cancel step) first sends the
+  cancel request, then reads the answer to its end (at most
+  `getOption("smartwire.drain_seconds", 10)` s), and only then closes. NPS
+  7.2 restarts when a client closes its socket during a statement.
+- Garbage collection of an unreferenced connection does the same, so one
+  garbage collection can wait for up to 15 s for a busy connection. Call
+  `sw_close()` yourself.
+- The cancel request opens a new connection to the host name that you gave
+  to `sw_connect()`.
+
 ## Kerberos
 
 **Not supported, on purpose.** Kerberos authentication requires calling
