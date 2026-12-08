@@ -60,6 +60,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Meta347Test
   biz.smartassociates.smartwire.jdbc.Props348Test
   biz.smartassociates.smartwire.jdbc.Props381Test
+  biz.smartassociates.smartwire.jdbc.Central352Test
   biz.smartassociates.smartwire.jdbc.proto.Quiet352Test
   biz.smartassociates.smartwire.jdbc.Large401Test
   biz.smartassociates.smartwire.jdbc.Contract402Test
