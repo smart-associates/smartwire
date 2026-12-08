@@ -236,6 +236,10 @@ defmodule SmartWire do
 
         nil ->
           [{:ok, idle}, {:ok, intvl}, {:ok, cnt}] = vals
+          # (#336) Windows cannot set the three timers here. Say so once per VM,
+          # so an operator knows the OS default timers apply. A silent fallback
+          # hid that the dead-peer detection time was not the configured one.
+          if match?({:win32, _}, os), do: warn_windows_keepalive_once()
           {:ok, [keepalive: true] ++ keepalive_raw(os, idle, intvl, cnt)}
       end
     end
@@ -251,6 +255,21 @@ defmodule SmartWire do
     do: [{:raw, 6, 0x10, <<idle::native-32>>}, {:raw, 6, 0x101, <<intvl::native-32>>}, {:raw, 6, 0x102, <<cnt::native-32>>}]
 
   defp keepalive_raw(_os, _idle, _intvl, _cnt), do: []
+
+  # (#336) One warning per VM. The flag lives in persistent_term, so many
+  # connections do not repeat the line.
+  defp warn_windows_keepalive_once do
+    unless :persistent_term.get({__MODULE__, :win_keepalive_warned}, false) do
+      :persistent_term.put({__MODULE__, :win_keepalive_warned}, true)
+
+      Logger.warning(
+        "smartwire: TCP keepalive on Windows uses the OS default timers; " <>
+          "tcp_keepalive_idle, tcp_keepalive_interval and tcp_keepalive_count are not applied"
+      )
+    end
+
+    :ok
+  end
 
   @doc """
   Fetch the certificate an appliance presents, as PEM — the bootstrap step for
@@ -2124,6 +2143,19 @@ defmodule SmartWire do
     :ok
   end
 
+  # (#336) The guard error. After a failed load the local reason must stay in
+  # the text (#292), so the guard text goes through load_failure_message/2 too.
+  defp guard_error_text do
+    server =
+      "the statement did not end within #{div(drain_ms(), 1000)} s after the cancel " <>
+        "request; the connection is closed"
+
+    case Process.get({__MODULE__, :ext_load_err}) do
+      nil -> server
+      local -> load_failure_message(local, server)
+    end
+  end
+
   # (#292) The text of a failed load: the local reason, then the server text.
   defp load_failure_message(local, server) do
     "external table load failed: #{local}" <> if(server in [nil, ""], do: "", else: "; #{server}")
@@ -2494,9 +2526,7 @@ defmodule SmartWire do
         end
 
         raise Error,
-          message:
-            "the statement did not end within #{div(drain_ms(), 1000)} s after the cancel " <>
-              "request; the connection is closed"
+          message: guard_error_text()
 
       Process.get({__MODULE__, :busy}) && conn.backend != nil ->
         Process.put({__MODULE__, :cancelled}, true)

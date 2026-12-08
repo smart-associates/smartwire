@@ -35,3 +35,8 @@ smartwire-drivers/*/driver-src/*.egg-info/
 # module (smartwire-go-e2e). The harnesses are //go:build ignore and meant to
 # be run with `go run`, so the binary is scratch.
 smartwire-drivers/smartwire-go/test/smartwire-go-e2e
+
+# Test-system config with hosts and passwords (#353): never tracked.
+testing/*.local.*
+# Differential live-test output (runner results, reports).
+testing/differential/out/
