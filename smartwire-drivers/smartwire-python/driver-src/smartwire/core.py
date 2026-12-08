@@ -1589,6 +1589,71 @@ def _server_text(exc):
     return text
 
 
+# #257: TCP keepalive tuning. NPS sends no signal when a connection dies.
+# SO_KEEPALIVE alone waits for the OS default before the first probe (7200 s
+# on Linux and macOS), so a dead peer of an idle connection stayed unknown
+# for more than 2 hours. idle 60 s + 4 probes 15 s apart find it in about
+# 2 minutes. The bounds are the Linux limits; a value outside them would
+# fail in setsockopt after the connect.
+TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
+                          ("tcp_keepalive_interval", 15, 32767),
+                          ("tcp_keepalive_count", 4, 127))
+_MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
+
+
+def _check_keepalive_options(values):
+    """#257: each option is an integer 1..max (bool and str refused), checked
+    before any network I/O."""
+    out = []
+    for (name, _default, top), value in zip(TCP_KEEPALIVE_DEFAULTS, values):
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or not 1 <= int(value) <= top):
+            raise ProgrammingError(
+                "%s must be an integer from 1 to %d (got %r); no connection "
+                "was opened" % (name, top, value))
+        out.append(int(value))
+    return out
+
+
+def _set_tcp_keepalive(sock, idle, interval, count, log,
+                       platform=sys.platform, sockmod=socket):
+    """#257: set idle (s), interval (s) and probe count on a TCP socket with
+    the platform calls. Returns the option names that the platform cannot
+    set (they keep the OS default) and logs them at WARNING.
+
+    - Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+    - macOS: TCP_KEEPALIVE is the idle time; TCP_KEEPINTVL and TCP_KEEPCNT
+      (macOS 10.8+).
+    - Windows 10 1709+ (Python 3.7+): the three socket options. Older
+      Windows: SIO_KEEPALIVE_VALS sets idle and interval (in ms); the probe
+      count is fixed by Windows (10) and cannot be set."""
+    tcp = sockmod.IPPROTO_TCP
+    idle_opt = getattr(sockmod, "TCP_KEEPIDLE", None)
+    if idle_opt is None and platform == "darwin":
+        idle_opt = getattr(sockmod, "TCP_KEEPALIVE", _MACOS_TCP_KEEPALIVE)
+    wanted = (("tcp_keepalive_idle", idle_opt, idle),
+              ("tcp_keepalive_interval",
+               getattr(sockmod, "TCP_KEEPINTVL", None), interval),
+              ("tcp_keepalive_count",
+               getattr(sockmod, "TCP_KEEPCNT", None), count))
+    missing = [name for name, opt, _v in wanted if opt is None]
+    vals = getattr(sockmod, "SIO_KEEPALIVE_VALS", None)
+    if (platform == "win32" and vals is not None
+            and ("tcp_keepalive_idle" in missing
+                 or "tcp_keepalive_interval" in missing)):
+        # Older Windows: one ioctl for on/idle/interval.
+        sock.ioctl(vals, (1, idle * 1000, interval * 1000))
+        missing = [m for m in missing if m == "tcp_keepalive_count"]
+        wanted = [w for w in wanted if w[0] == "tcp_keepalive_count"]
+    for name, opt, value in wanted:
+        if opt is not None:
+            sock.setsockopt(tcp, opt, value)
+    if missing:
+        log.warning("TCP keepalive: this platform (%s) cannot set %s; the "
+                    "OS default applies", platform, ", ".join(missing))
+    return missing
+
+
 def create_message(code, data=b''):
     return code + i_pack(len(data) + 4) + data
 
@@ -1819,7 +1884,9 @@ class Connection():
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None,
-            session=None, require_forward_secrecy=False):
+            session=None, require_forward_secrecy=False,
+            tcp_keepalive_idle=60, tcp_keepalive_interval=15,
+            tcp_keepalive_count=4):
         # #231: a security option must fail closed. NPS accepts any level
         # that the client sends: -1 gave a CLEARTEXT session with no error
         # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
@@ -1837,6 +1904,9 @@ class Connection():
                 "securityLevel must be the integer 0, 1, 2 or 3 (got %r); "
                 "no connection was opened" % (securityLevel,))
         securityLevel = int(level)
+        # #257: checked before any network I/O.
+        keepalive_tuning = _check_keepalive_options(
+            (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
@@ -1991,6 +2061,12 @@ class Connection():
             if tcp_keepalive:
                 self._usock.setsockopt(
                     socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if unix_sock is None:
+                    # #257: without the tuning the OS default applies
+                    # (7200 s idle on Linux): a dead NPS of an idle
+                    # connection stays unknown for over 2 hours.
+                    _set_tcp_keepalive(self._usock, *keepalive_tuning,
+                                       log=self.log)
         except socket.error as e:
             self._usock.close()
             raise InterfaceError("communication error", e)

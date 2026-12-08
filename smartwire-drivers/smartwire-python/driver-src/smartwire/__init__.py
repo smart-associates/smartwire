@@ -58,7 +58,17 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
             datestyle='ISO', logLevel=0, tcp_keepalive=True,
             char_varchar_encoding='latin9', logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None, session=None,
-            require_forward_secrecy=False):
+            require_forward_secrecy=False, tcp_keepalive_idle=60,
+            tcp_keepalive_interval=15, tcp_keepalive_count=4):
+    # tcp_keepalive (#257): True (the default) turns TCP keepalive on, with
+    # tcp_keepalive_idle seconds of idle time before the first probe,
+    # tcp_keepalive_interval seconds between probes and tcp_keepalive_count
+    # probes. The defaults (60, 15, 4) find a dead server of an idle
+    # connection in about 2 minutes; the OS default is 2 hours on Linux.
+    # Each value is an integer (idle and interval 1..32767, count 1..127).
+    # tcp_keepalive=False turns keepalive off. Older Windows (before 10
+    # version 1709) cannot set the count; the driver then logs a WARNING.
+    # A unix_sock connection gets SO_KEEPALIVE only.
     # require_forward_secrecy (#134): False (the default) connects to a TLS
     # session without forward secrecy (TLS 1.2 with RSA key exchange, as
     # NPS 7.2 negotiates) and logs one WARNING for the connection. True
@@ -97,7 +107,10 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       tcp_keepalive, char_varchar_encoding,
                       logOptions, pgOptions, kerberos, local_data_dir,
                       session=session,
-                      require_forward_secrecy=require_forward_secrecy)
+                      require_forward_secrecy=require_forward_secrecy,
+                      tcp_keepalive_idle=tcp_keepalive_idle,
+                      tcp_keepalive_interval=tcp_keepalive_interval,
+                      tcp_keepalive_count=tcp_keepalive_count)
 
 
 apilevel = "2.0"

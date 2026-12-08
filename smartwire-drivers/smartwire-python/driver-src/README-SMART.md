@@ -306,7 +306,7 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
 
-## smart.23 (December 2026) — failed local-file load keeps the session (#292)
+## smart.23 (December 2026) — failed local-file load keeps the session (#292); TCP keepalive (#257)
 
 - **A failed local-file load keeps the session.** NPS reads exactly 8
   bytes after the int32 `EXTAB_SOCK_ERROR` status. The driver sent the
@@ -323,6 +323,15 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
   half of the drain deadline (10 s) and another at the full deadline, then
   closes the connection and raises `OperationalError`.
 - A load reason of an earlier call never fails a later statement.
+- **TCP keepalive tuning (#257).** `tcp_keepalive=True` (the default) now
+  also sets idle 60 s, interval 15 s and 4 probes (new connect options
+  `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`).
+  Before, only SO_KEEPALIVE was set, and Linux waited 7200 s before the
+  first probe. Linux and Windows 10 1709+: TCP_KEEPIDLE/TCP_KEEPINTVL/
+  TCP_KEEPCNT; macOS: TCP_KEEPALIVE for the idle time; older Windows:
+  SIO_KEEPALIVE_VALS, with no probe count (a WARNING says so). A bad value
+  raises `ProgrammingError` before any socket is opened. Verified live on
+  NPS 11.2 and 7.2 (`test/tcp_keepalive_257_live.py`, also over TLS).
 
 Verified live on NPS 11.2 (missing file, `local_data_dir` refusal, a read
 error after one 8 MiB block, a failed load in a transaction) and on NPS 7.2
