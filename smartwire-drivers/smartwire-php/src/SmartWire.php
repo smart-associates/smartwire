@@ -32,7 +32,10 @@ namespace SmartAssociates\SmartWire;
  * Thrown on any connection or query failure — carries smartwire's message.
  * (#175) getSqlState() gives the SQLSTATE when smartwire names one: '25P02'
  * for a statement in a failed transaction, '40000' for a COMMIT that the
- * library turned into a ROLLBACK. It is null for other errors: NPS sends no
+ * library turned into a ROLLBACK. (#286) '40000' also for a COMMIT that the
+ * server answered with ROLLBACK or ignored, and '08007' when the answer to
+ * COMMIT broke off: the COMMIT may or may not have taken effect, so check
+ * the data before a retry. It is null for other errors: NPS sends no
  * SQLSTATE in its error messages. getResults() gives the results of the
  * statements before the failed one of a queryMulti() call.
  */
@@ -836,12 +839,36 @@ final class SmartWire
         'the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
         'the server ignored the statement: the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
         'the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)' => '40000',
+        // (#286, C #251) the server answered COMMIT with the tag ROLLBACK
+        'the transaction was rolled back, not committed: the server answered COMMIT with ROLLBACK (SQLSTATE 40000)' => '40000',
+    ];
+
+    /**
+     * (#286) The libsmartwire texts that end with a variable tail: the NPS
+     * notice (C #282) or the cause of the broken read (C #251). A whole-text
+     * match cannot see them, so getSqlState() was null and a caller could
+     * not tell "rolled back" from "outcome unknown". Match the driver part
+     * as a PREFIX, up to and with the ': ' that starts the tail. The prefix
+     * is still safe from server text: every NPS server error starts with
+     * "ERROR:", so a server text never starts with one of these prefixes.
+     */
+    private const DRIVER_SQLSTATE_PREFIXES = [
+        'the transaction was rolled back, not committed: the server ignored COMMIT (SQLSTATE 40000): ' => '40000',
+        'commit outcome unknown: the answer to COMMIT broke off (SQLSTATE 08007): ' => '08007',
     ];
 
     /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
     private static function failure(string $err, string $sql, array $results): SmartWireException
     {
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
+        if ($state === null) {
+            foreach (self::DRIVER_SQLSTATE_PREFIXES as $prefix => $s) {
+                if (str_starts_with($err, $prefix)) {
+                    $state = $s;
+                    break;
+                }
+            }
+        }
         return new SmartWireException("$err (sql: $sql)", $state, $results);
     }
 
