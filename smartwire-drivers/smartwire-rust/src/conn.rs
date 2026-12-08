@@ -14,6 +14,7 @@ use crate::cancel::{self, CancelHandle, CancelTarget};
 use crate::extopen::{self, OpenFail};
 use crate::hash;
 use crate::kerberos;
+use crate::keepalive;
 use crate::latin9;
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
@@ -323,6 +324,24 @@ pub struct ConnectOpts {
     /// byte. With `security_level` 1 (only unsecured) it refuses before any
     /// network I/O. Each refusal closes the socket. Needs the `tls` feature.
     pub require_forward_secrecy: bool,
+    /// (#257) TCP keepalive on the query socket. Default true. NPS sends no
+    /// signal when a connection dies, so a pool connection that idles, or a
+    /// firewall or NAT that drops idle flows, would be found dead only by the
+    /// next statement, and a blocking read could wait for hours. With
+    /// keepalive the OS finds a dead peer. Set false to turn it off.
+    pub tcp_keepalive: bool,
+    /// (#257) Seconds of idle time before the first probe (default 60).
+    /// Valid: 1 to 32767.
+    pub tcp_keepalive_idle: u32,
+    /// (#257) Seconds between probes (default 15). Valid: 1 to 32767.
+    pub tcp_keepalive_interval: u32,
+    /// (#257) Unanswered probes before the OS drops the connection (default
+    /// 4). Valid: 1 to 127. The defaults find a dead peer in about 2 minutes.
+    /// A statement in flight then fails with an I/O error and the driver
+    /// closes the connection; a COMMIT in flight reports "commit outcome
+    /// unknown". Windows before 10 1709 and some Unix systems cannot set the
+    /// three timers: the driver then prints a warning.
+    pub tcp_keepalive_count: u32,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -347,6 +366,10 @@ impl ConnectOpts {
             local_data_dir: None,
             kerberos: false,
             require_forward_secrecy: false,
+            tcp_keepalive: true,
+            tcp_keepalive_idle: 60,
+            tcp_keepalive_interval: 15,
+            tcp_keepalive_count: 4,
         }
     }
 
@@ -368,6 +391,10 @@ impl ConnectOpts {
             local_data_dir: None,
             kerberos: true,
             require_forward_secrecy: false,
+            tcp_keepalive: true,
+            tcp_keepalive_idle: 60,
+            tcp_keepalive_interval: 15,
+            tcp_keepalive_count: 4,
         }
     }
 }
@@ -878,9 +905,28 @@ impl Connection {
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
         }
+        // (#257) Bad keepalive values fail before any socket opens.
+        if opts.tcp_keepalive {
+            keepalive::validate(opts.tcp_keepalive_idle, opts.tcp_keepalive_interval, opts.tcp_keepalive_count)
+                .map_err(Error)?;
+        }
         let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
             .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
         tcp.set_nodelay(true).ok();
+        // (#257) Keepalive, so that a dead peer is found without a statement.
+        // A setting that the platform refuses is a warning, never silent.
+        if opts.tcp_keepalive {
+            #[cfg(unix)]
+            let raw = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
+            #[cfg(windows)]
+            let raw = { use std::os::windows::io::AsRawSocket; tcp.as_raw_socket() as usize };
+            #[cfg(not(any(unix, windows)))]
+            let raw = 0i64;
+            for w in keepalive::enable(raw, opts.tcp_keepalive_idle, opts.tcp_keepalive_interval,
+                                       opts.tcp_keepalive_count) {
+                eprintln!("WARNING: smartwire: {w}");
+            }
+        }
         // (#188) The cancel request goes to the same address, and a clone of
         // the socket sets its receive timeout (also under TLS: same socket).
         let peer = tcp.peer_addr().ok();
@@ -2854,6 +2900,73 @@ mod tests {
         port
     }
 
+    /// A server that completes the whole login ('R' AUTH_OK, 'Z') and the
+    /// two session `set` queries, then waits. It returns the port.
+    fn serve_login_with_set_answers() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            for _ in 0..7 { read_frame(&mut s).unwrap(); s.write_all(b"N").unwrap(); }
+            read_frame(&mut s).unwrap();                     // CLIENT_DONE
+            let mut t = vec![b'R'];
+            t.extend_from_slice(&0i32.to_be_bytes());
+            t.push(b'Z');
+            t.extend_from_slice(&[0u8; 8]);
+            s.write_all(&t).unwrap();
+            for _ in 0..2 { read_p_tcp(&mut s); s.write_all(&answer(&["SET"])).unwrap(); }
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink);
+        });
+        port
+    }
+    fn read_p_tcp(s: &mut std::net::TcpStream) {
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).unwrap();
+        let mut b = [0u8; 1];
+        loop { s.read_exact(&mut b).unwrap(); if b[0] == 0 { break; } }
+    }
+
+    /// (#257) The real connect path turns keepalive on with the defaults
+    /// 60 / 15 / 4, with set values, and off with `tcp_keepalive = false`.
+    /// The test reads the options back from the kernel.
+    #[cfg(unix)]
+    #[test]
+    fn connect_sets_tcp_keepalive_and_can_turn_it_off() {
+        let cases: [(&str, fn(&mut ConnectOpts), (i32, i32, i32, i32)); 3] = [
+            ("defaults", |_| {}, (1, 60, 15, 4)),
+            ("set values", |o| { o.tcp_keepalive_idle = 30; o.tcp_keepalive_interval = 7; o.tcp_keepalive_count = 3; },
+             (1, 30, 7, 3)),
+            ("off", |o| o.tcp_keepalive = false, (0, -2, -2, -2)),
+        ];
+        for (what, set, want) in cases {
+            let mut o = opts_for(serve_login_with_set_answers());
+            set(&mut o);
+            let c = Connection::connect(&o).unwrap_or_else(|e| panic!("{what}: {}", e.0));
+            let got = keepalive::read_back(c.fd);
+            if want.0 == 0 {
+                assert_eq!(got.0, 0, "{what}: keepalive must be off");
+                assert_ne!((got.1, got.2, got.3), (60, 15, 4), "{what}: no tuning when off");
+            } else {
+                assert_eq!(got, want, "{what}");
+            }
+        }
+    }
+
+    /// (#257) A bad value is refused before any socket opens: a listener
+    /// sees no connection.
+    #[test]
+    fn bad_keepalive_value_is_refused_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut o = opts_for(l.local_addr().unwrap().port());
+        o.tcp_keepalive_count = 0;
+        let e = Connection::connect(&o).err().expect("refused");
+        assert!(e.0.contains("tcp_keepalive_count") && e.0.contains("no connection was opened"), "{}", e.0);
+        assert!(l.accept().is_err(), "no connection may reach the server");
+    }
+
     /// (#42) Kerberos requested, server answers 'R'+AUTH_OK with no exchange.
     #[test]
     fn kerberos_refuses_bare_auth_ok() {
@@ -3156,6 +3269,30 @@ mod tests {
             println!("[{host}] PASS: 12-byte frame, session kept, SW292_RS_T dropped");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (#257) Live: the socket of a real connection has keepalive 60 / 15 / 4,
+    /// the connection runs a query, and `tcp_keepalive = false` turns it off.
+    /// Run: `cargo test live_257 -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_257_tcp_keepalive() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let mut c = Connection::connect(&opts).unwrap();
+            assert_eq!(keepalive::read_back(c.fd), (1, 60, 15, 4), "{host}");
+            assert_eq!(first_value(c.query("SELECT 5")), "5", "{host}");
+            let mut o = opts.clone();
+            o.tcp_keepalive = false;
+            let c2 = Connection::connect(&o).unwrap();
+            assert_eq!(keepalive::read_back(c2.fd).0, 0, "{host}: off");
+            println!("[{host}] PASS: keepalive 60/15/4 on the live socket, off when asked");
+        }
     }
 
     // ---- (#65) malformed server frames return Err, never panic --------------
