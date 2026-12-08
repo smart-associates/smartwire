@@ -27,7 +27,7 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.21-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl
 pip install wheels/smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl
 ```
 

@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.21`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.22`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.21-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.22-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
