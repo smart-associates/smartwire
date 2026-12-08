@@ -75,6 +75,8 @@ jobs:
           python test/abandon_log_288_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
+          python test/varbinary_bytes_449_test.py
+          python test/connect_options_447_test.py
           python test/auth_error_273_test.py
           python test/tcp_keepalive_257_test.py
           python test/extab_error_292_test.py
@@ -123,7 +125,10 @@ jobs:
           python test/timetz_375_test.py
           python test/data_errors_409_test.py
           python test/cursor_api_407_test.py
+          python test/stream_408_test.py
+          python test/errors_446_test.py
           python test/tz_nat_406_test.py
+          python test/interval_sign_489_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -142,6 +147,8 @@ jobs:
           python test/parameter_injection_60_test.py
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
+          python test/describe_436_test.py
+          python test/odbc_probe_437_test.py
           pip install pytest
           python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
           pip install "pandas<3"
