@@ -622,6 +622,57 @@ public sealed class WireProtocol : IDisposable
         }
     }
 
+    /// <summary>#257: TCP keepalive on by default, so a dead peer (NPS sends
+    /// no signal when a link dies; a firewall can drop an idle flow) is found
+    /// in about idle + interval * count = 60 + 15 * 4 = 120 s, instead of the
+    /// OS default (7200 s idle on Linux). No monitor thread and no heartbeat
+    /// query: keepalive costs the server nothing. Connection string keys:
+    /// TcpKeepalive, TcpKeepaliveIdle, TcpKeepaliveInterval, TcpKeepaliveCount.
+    /// A dead peer found this way is a lost connection: a statement in flight
+    /// reports a closed connection, a COMMIT in flight reports "outcome
+    /// unknown" (#242).</summary>
+    public bool TcpKeepAlive { get; set; } = true;
+    public int TcpKeepAliveIdle { get; set; } = 60;
+    public int TcpKeepAliveInterval { get; set; } = 15;
+    public int TcpKeepAliveCount { get; set; } = 4;
+
+    /// <summary>Set the keepalive options on the socket. A platform that
+    /// cannot set one of the values keeps its OS default for that value; a
+    /// WARNING names it. Never throws: keepalive must not stop a connect.</summary>
+    internal void ApplyTcpKeepAlive(Socket sock)
+    {
+        try
+        {
+            sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, TcpKeepAlive);
+        }
+        catch (Exception e)
+        {
+            KeepAliveWarn($"SO_KEEPALIVE could not be set: {e.Message}");
+            return;
+        }
+        if (!TcpKeepAlive) return;
+        var failed = new List<string>();
+        void Set(SocketOptionName opt, int v, string name)
+        {
+            try { sock.SetSocketOption(SocketOptionLevel.Tcp, opt, v); }
+            catch (Exception e) when (e is SocketException or PlatformNotSupportedException or NotSupportedException)
+            { failed.Add($"{name} ({e.Message})"); }
+        }
+        Set(SocketOptionName.TcpKeepAliveTime, TcpKeepAliveIdle, "TcpKeepaliveIdle");
+        Set(SocketOptionName.TcpKeepAliveInterval, TcpKeepAliveInterval, "TcpKeepaliveInterval");
+        Set(SocketOptionName.TcpKeepAliveRetryCount, TcpKeepAliveCount, "TcpKeepaliveCount");
+        if (failed.Count > 0)
+            KeepAliveWarn("this platform cannot set " + string.Join(", ", failed)
+                + "; the OS default stays for each of them (a dead peer is found later than the tuned time)");
+    }
+
+    private static void KeepAliveWarn(string what)
+    {
+        string w = "smartwire: WARNING - TCP keepalive: " + what;
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
+    }
+
     private void ConnectCore(string host, int port, string database, string user,
                              string? password, int securityLevel,
                              string? krb5Username, string? krb5Password, string? krb5Domain,
@@ -644,6 +695,7 @@ public sealed class WireProtocol : IDisposable
         // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
         _peer = _tcp.Client.RemoteEndPoint as System.Net.IPEndPoint;
         _tcp.NoDelay = true;
+        ApplyTcpKeepAlive(_tcp.Client);
         _s = _tcp.GetStream();
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit

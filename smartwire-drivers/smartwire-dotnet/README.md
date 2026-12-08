@@ -31,13 +31,24 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
-`RemoteSourceRewrite`, `LocalDataDir` and `Session.<name>`. Keys are not
+`RemoteSourceRewrite`, `LocalDataDir`, `TcpKeepalive`, `TcpKeepaliveIdle`,
+`TcpKeepaliveInterval`, `TcpKeepaliveCount` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
 typing error never gives a cleartext session. The error names an
 unknown key only when it is close to a known key (a typing error), and it
 never shows a value.
+
+TCP keepalive (#257) is on by default: idle 60 s, interval 15 s, count 4
+(`TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`), so a
+dead peer is found in about 2 minutes. `TcpKeepalive=false` turns it off.
+A platform that cannot set one value keeps its OS default for it and the
+driver writes a WARNING. A statement in flight then reports a closed
+connection, and a COMMIT in flight reports "outcome unknown".
+
+A failed local-file load (#292) keeps the session: the driver sends the
+12-byte error frame, and the error has the local reason and the server text.
 
 A value that contains `;` must be in quotes, as in ADO.NET:
 `Password="a;b"` or `Password='a;b'`. Inside the quotes, write the quote
