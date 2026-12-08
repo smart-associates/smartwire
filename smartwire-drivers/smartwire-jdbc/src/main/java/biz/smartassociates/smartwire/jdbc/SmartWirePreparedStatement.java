@@ -263,6 +263,23 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         return toTime(java.time.LocalTime.parse(x.toString().trim()));
     }
 
+    /**
+     * #405: NPS TIMESTAMP keeps microseconds and rounds a longer fraction half to
+     * even (measured: .1234565 gives .123456, .1234575 gives .123458, on NPS 7.2
+     * and 11.2). The driver applies that same rule here, so the stored value does
+     * not depend on how the server parses a 9-digit fraction. A carry (.9999995)
+     * moves into the next second, as it does on the server.
+     */
+    static String timestampText(Timestamp t) {
+        int nanos = t.getNanos();
+        if (nanos % 1000 == 0) return t.toString();
+        long micros = nanos / 1000, rest = nanos % 1000;
+        if (rest > 500 || (rest == 500 && (micros & 1) == 1)) micros++;
+        java.time.LocalDateTime base = t.toLocalDateTime().withNano(0);
+        if (micros == 1_000_000) { base = base.plusSeconds(1); micros = 0; }
+        return Timestamp.valueOf(base.withNano((int) (micros * 1000))).toString();
+    }
+
     private static Timestamp toTimestamp(Object x) {
         if (x instanceof Timestamp) return (Timestamp) x;
         if (x instanceof java.time.LocalDateTime) return Temporal.timestamp((java.time.LocalDateTime) x);
@@ -318,7 +335,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
         }
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
-            ? Temporal.timestampText((Timestamp) v) : v.toString()) + "'";
+            ? Temporal.timestampText((Timestamp) v) : timestampText((Timestamp) v)) + "'";
         // #331: a byte[] is binary, not text. Before, it fell through to
         // toString() ("[B@1a2b3c"), which stored the array's identity text, not
         // its bytes. NPS reads x'..' as binary (measured on NPS 7.2 and 11.2).

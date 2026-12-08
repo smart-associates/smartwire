@@ -223,6 +223,13 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   ("not known"). The row descriptor has no NOT NULL flag, so `isNullable`
   returns `columnNullableUnknown`; `DatabaseMetaData.getColumns` gives it.
 
+## Timestamp precision (#405)
+
+NPS TIMESTAMP keeps microseconds. `setTimestamp` rounds a longer fraction to
+microseconds, half to even, the same rule as the server's own cast (measured on
+NPS 7.2 and 11.2): `.123456789` is stored as `.123457`, and `.1234565` as
+`.123456`. A fraction such as `.9999995` carries into the next second.
+
 ## Batch fast path (opt-in, `batchExternalTable=true`)
 
 By default a `PreparedStatement` batch runs one INSERT per row (#138). With
