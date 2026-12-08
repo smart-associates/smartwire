@@ -268,7 +268,8 @@ trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
 /// Connection options. `security_level`: 0 prefer unsecured (default),
-/// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS).
+/// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS). (#234)
+/// [`Connection::connect`] refuses any other value before any network I/O.
 #[derive(Debug, Clone)]
 pub struct ConnectOpts {
     pub host: String,
@@ -432,6 +433,13 @@ pub struct Connection {
     /// (#158) The running query read its ReadyForQuery 'Z', so the stream is
     /// in step. An error before 'Z' closes the connection.
     reached_ready: bool,
+    /// (#247) The answer of a COMMIT in the running query says that the
+    /// server rolled back (40000). `query_inner` reads on to 'Z' to keep the
+    /// stream in step, then returns this error.
+    commit_answer: Option<String>,
+    /// (#282) A notice with "COMMIT ignored" of the statement whose command
+    /// tag is not read yet. Kept apart from `notices`, which drop the oldest.
+    commit_ignored: Option<String>,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -475,6 +483,47 @@ const FS_NEEDS_TLS: &str = "require_forward_secrecy needs a TLS session, but the
 const ABORT_STATE: &str = "*ABORT STATE*";
 /// (#158) The error for a statement refused in an aborted transaction.
 const TX_ABORTED: &str = "[25P02] the transaction is aborted because an earlier statement failed; roll back";
+
+/// (#247) The server answered COMMIT with the tag ROLLBACK.
+const COMMIT_GOT_ROLLBACK: &str =
+    "[40000] the transaction was rolled back, not committed: the server answered COMMIT with ROLLBACK";
+/// (#247) The link was lost during the COMMIT round trip, before its answer.
+const COMMIT_UNKNOWN: &str = "[08007] commit outcome unknown: the connection was lost during COMMIT, \
+    before the answer arrived, so the server may or may not have committed; the driver sent no ROLLBACK. \
+    Check the data before you run the transaction again";
+
+/// (#282) The error for a COMMIT that the server answered with the notice
+/// "COMMIT ignored": the server rolled back. It keeps the notice text.
+fn commit_ignored_error(notice: &str) -> String {
+    format!("[40000] the transaction was rolled back, not committed: the server answered COMMIT \
+             with the notice: {notice}")
+}
+
+/// (#247) True when `sql` is one bare COMMIT statement: COMMIT, COMMIT WORK
+/// or COMMIT TRANSACTION, with optional blanks, comments and a final
+/// semicolon. Comments are skipped as `first_keyword_is` skips them. Text
+/// with a quote or a non-ASCII byte is never a bare COMMIT.
+fn is_single_commit(sql: &str) -> bool {
+    if !sql.is_ascii() || sql.contains('\'') || sql.contains('"') { return false; }
+    let b = sql.as_bytes();
+    let mut text = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            text.push(' ');
+        } else if b[i..].starts_with(b"/*") {
+            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+            text.push(' ');
+        } else {
+            text.push(b[i] as char);
+            i += 1;
+        }
+    }
+    let t = text.trim().trim_end_matches(';').trim().to_ascii_uppercase();
+    matches!(t.split_whitespace().collect::<Vec<_>>().as_slice(),
+             ["COMMIT"] | ["COMMIT", "WORK"] | ["COMMIT", "TRANSACTION"])
+}
 
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
@@ -811,6 +860,14 @@ impl Connection {
     /// HSV2 handshake (announcing ODBC, the master key) → authentication →
     /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
     pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        // (#234) Check the level before any network I/O. The server reads
+        // an unknown level in its own way: 9 gave a misleading "malformed
+        // server message", and -1 connected in cleartext with no sign.
+        if !(0..=3).contains(&opts.security_level) {
+            return Err(Error(format!(
+                "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
+                 2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
+        }
         // (#134) security_level 1 never attempts TLS: refuse at once.
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
@@ -846,7 +903,7 @@ impl Connection {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(),
+            run_state: Default::default(), commit_answer: None, commit_ignored: None,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1139,13 +1196,28 @@ impl Connection {
     /// Commit the open transaction. When a statement in it failed, the
     /// driver sends ROLLBACK and returns `40000`: nothing is committed.
     /// Without an open transaction it returns `25000` and sends nothing.
+    ///
+    /// (#247) When the server answers COMMIT with ROLLBACK, the error is
+    /// `40000` ("rolled back, not committed"). When the connection is lost
+    /// before the answer arrives, the error is `08007` ("commit outcome
+    /// unknown"): the COMMIT may have landed, so check the data before you
+    /// run the transaction again. When the COMMIT tag arrived before the
+    /// loss, the server committed and this returns `Ok`. The same rules
+    /// apply to COMMIT and COMMIT WORK sent as SQL text.
     pub fn commit(&mut self) -> Result<()> {
         self.notices.clear();   // per call, also when refused
+        // (review of #289) After a lost link, say so: "no transaction is
+        // open" (25000) would hide that the connection is gone.
+        if self.closed { return Err(Error("connection closed".into())); }
         if !self.in_tx {
             return Err(Error("[25000] commit: no transaction is open; nothing was sent".into()));
         }
         if self.tx_failed { return Err(self.roll_back_failed_tx()); }
         match self.run("COMMIT") {
+            // (#247) The answer says rolled back (40000), or the link was
+            // lost (08007, 08006): the state is known or the socket is dead,
+            // so no ROLLBACK follows.
+            Err(e) if self.closed || e.sqlstate() == Some("40000") => Err(e),
             Err(e) => {
                 // The state is unknown: end it, so the next statement starts clean.
                 if self.in_tx {
@@ -1207,6 +1279,9 @@ impl Connection {
         self.server_error = false;
         self.last_tx_tag = None;
         self.saw_abort_state = false;
+        // (#247) Only a link lost IN this call makes a COMMIT outcome unknown.
+        // On a connection closed before, nothing is sent.
+        let was_closed = self.closed;
         // (#188) A CancelHandle sends only while this call runs.
         let call = self.run_state.begin();
         // A local handle: a close inside the call drops self.timer.
@@ -1221,22 +1296,34 @@ impl Connection {
         let handle_hit = self.run_state.end(call);
         // Only a cancel request that was really sent counts.
         let cancelled = cancel_sent || handle_hit;
-        if timed_out {
-            if let Err(e) = &result {
-                let how = match &cancel_error {
-                    Some(c) => format!("the cancel request failed ({c})"),
-                    None => "the driver cancelled the query".to_string(),
-                };
-                let end = if self.closed {
-                    "; the answer did not end in time, so the driver closed the connection"
-                } else { "; the connection is usable" };
-                result = Err(Error(format!("[57014] query timeout after {:?}: {how}{end}. Server: {}",
-                                           self.query_timeout.unwrap_or_default(), e.0)));
+        // (#234) What the cancel did, for the error text. The transaction
+        // state follows below, once the tags are read.
+        let cancel_head = if timed_out {
+            let how = match &cancel_error {
+                Some(c) => format!("the cancel request failed ({c})"),
+                None => "the driver cancelled the query".to_string(),
+            };
+            Some(format!("[57014] query timeout after {:?}: {how}", self.query_timeout.unwrap_or_default()))
+        } else if cancelled && self.server_error {
+            Some("[57014] the query was cancelled by a cancel request".to_string())
+        } else { None };
+        if self.closed && timed_out {
+            if let (Err(e), Some(head)) = (&result, &cancel_head) {
+                result = Err(Error(format!(
+                    "{head}; the answer did not end in time, so the driver closed the connection. Server: {}", e.0)));
             }
         }
         // A closed connection has no transaction: the server rolls it back,
         // and close_stream() cleared the state.
-        if self.closed { return result; }
+        if self.closed {
+            // (#247) Except a COMMIT: the link was lost in its round trip.
+            // A COMMIT answer that said "rolled back" earlier in this call
+            // is known, whatever the first statement is (review of #289).
+            if !was_closed && (first_keyword_is(sql, "COMMIT") || self.commit_answer.is_some()) {
+                if let Err(e) = result { return self.commit_after_lost_link(sql, e); }
+            }
+            return result;
+        }
         // The tags first: "BEGIN; <bad>" opens a transaction before the
         // error, "COMMIT; <bad>" ends it before the error.
         let began_here = self.last_tx_tag == Some("BEGIN");
@@ -1261,11 +1348,27 @@ impl Connection {
             }
             let rb = self.run("ROLLBACK");
             if let Err(e) = result {
+                let e = match &cancel_head { Some(h) => format!("{h}. Server detail: {}", e.0), None => e.0 };
                 return Err(Error(match rb {
-                    Ok(_) => format!("{}. The open transaction was rolled back.", e.0),
-                    Err(re) => format!("{}. The ROLLBACK of the open transaction failed: {}", e.0, re.0),
+                    Ok(_) => format!("{e}. The open transaction was rolled back."),
+                    Err(re) => format!("{e}. The ROLLBACK of the open transaction failed: {}", re.0),
                 }));
             }
+        }
+        // (#234) A cancelled statement: say that it was cancelled and what
+        // the transaction state is now. The server text is only a detail:
+        // NPS 11.2 can answer a cancel with "Current transaction block is
+        // aborted. Must issue ROLLBACK" when no transaction is open, and
+        // that advice is wrong there.
+        if let (Err(e), Some(head)) = (&result, &cancel_head) {
+            let state = if !self.in_tx {
+                "no transaction is open, so no ROLLBACK is needed"
+            } else if self.tx_failed {
+                "the open transaction is aborted: roll it back"
+            } else {
+                "the open transaction is still open"
+            };
+            result = Err(Error(format!("{head}; {state}; the connection is usable. Server detail: {}", e.0)));
         }
         if std::mem::take(&mut self.saw_abort_state) && result.is_ok() {
             if self.in_tx { self.tx_failed = true; }
@@ -1273,6 +1376,37 @@ impl Connection {
             return Err(Error(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
         }
         result
+    }
+
+    /// (#247) The link was lost while a text that starts with COMMIT ran.
+    /// The answer read before the loss decides: a ROLLBACK tag is 40000, a
+    /// COMMIT tag means that the server committed, no tag means that nobody
+    /// can know (08007). Before, commit() said "rolled back" in every case,
+    /// and a caller that trusted it could load the data twice. The socket is
+    /// dead, so the driver sends no ROLLBACK.
+    fn commit_after_lost_link(&mut self, sql: &str, e: Error) -> Result<Vec<StatementResult>> {
+        let head = |r: Option<&StatementResult>| r.and_then(|r| r.tag.split_whitespace().next())
+            .map(|t| t.to_ascii_uppercase());
+        let starts_with_commit = first_keyword_is(sql, "COMMIT");
+        // (#282) A "COMMIT ignored" notice before the loss belongs to the
+        // COMMIT when no tag arrived yet and the text starts with COMMIT, or
+        // when the text is one bare COMMIT and its tag arrived (the notice
+        // came after the tag). A notice of a later statement does not count.
+        let ignored = self.commit_ignored.take().filter(|_| starts_with_commit
+            && (self.results.is_empty()
+                || (is_single_commit(sql) && head(self.results.last()).as_deref() == Some("COMMIT"))));
+        if let Some(why) = self.commit_answer.take().or_else(|| ignored.map(|n| commit_ignored_error(&n))) {
+            return Err(Error(format!("{why}; then the connection was lost: {}", e.0)));
+        }
+        if !starts_with_commit { return Err(e); }
+        let first_tag = head(self.results.first());
+        if first_tag.as_deref() == Some("COMMIT") {
+            if is_single_commit(sql) { return Ok(std::mem::take(&mut self.results)); }
+            return Err(Error(format!(
+                "[08006] the server committed (its COMMIT tag arrived), then the connection was lost \
+                 before the answer ended; the outcome of the statements after the COMMIT is unknown: {}", e.0)));
+        }
+        Err(Error(format!("{COMMIT_UNKNOWN}. Cause: {}", e.0)))
     }
 
     /// COMMIT of a failed transaction: send ROLLBACK, because the server
@@ -1419,27 +1553,44 @@ impl Connection {
         self.last_update_count = -1;
         self.dbos = None; // descriptor is per-statement
         let mut unload_file: Option<std::fs::File> = None;
+        // (#247) The first command tag answers a text that starts with
+        // COMMIT. A ROLLBACK tag there means that the server rolled back.
+        let mut answers_commit = first_keyword_is(sql, "COMMIT");
+        // The last command tag of this call was COMMIT (for the check at 'Z').
+        let mut last_tag_commit = false;
+        self.commit_answer = None;
+        self.commit_ignored = None;
 
         loop {
             let r = self.read_byte()?;
             self.read_n(4)?; // 4-byte marker follows every control byte
             match r {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
-                    // GH #5: the server is ready again, so the connection is back
-                    // in sync and a recorded refusal can now be surfaced.
-                    if let Some(why) = self.ext_refused.take() {
-                        self.read_body()?;
-                        self.reached_ready = true;
-                        return Err(Error(why));
-                    }
-                    let len = self.read_i32()? as usize;
-                    self.read_n(len)?;
+                    self.read_body()?;
                     self.reached_ready = true;
                     // Rows with no 'C' tag still belong to the caller.
                     if let Some(rs) = rows.take() {
                         self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
-                    return Ok(());
+                    // (#282, review of #289) A "COMMIT ignored" notice that
+                    // came AFTER the last tag, when that tag was COMMIT: the
+                    // check works in either order.
+                    if let Some(n) = self.commit_ignored.take() {
+                        if last_tag_commit && self.commit_answer.is_none() {
+                            self.commit_answer = Some(commit_ignored_error(&n));
+                        }
+                    }
+                    // GH #5: the server is ready again, so the connection is
+                    // back in sync, and a recorded refusal can now be
+                    // surfaced. (#247) So can a rolled-back COMMIT; when both
+                    // happened, the error reports both, the COMMIT first.
+                    return match (self.commit_answer.take(), self.ext_refused.take()) {
+                        (Some(c), Some(r)) => Err(Error(format!(
+                            "{c}; the client also refused an external-table path: {r}"))),
+                        (Some(c), None) => Err(Error(c)),
+                        (None, Some(r)) => Err(Error(r)),
+                        (None, None) => Ok(()),
+                    };
                 }
                 // EmptyQueryResponse, for SQL that is empty for the server.
                 // Measured on NPS 7.2 and 11.2: the marker, an int32 length
@@ -1503,6 +1654,28 @@ impl Connection {
                     let body = self.read_body()?;
                     let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
                     self.parse_command_tag(&tag);
+                    // The head of THIS tag. last_tx_tag keeps the last
+                    // BEGIN/COMMIT/ROLLBACK of the call, so an INSERT after
+                    // a COMMIT still shows "COMMIT" there (review of #289).
+                    let head = tag.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                    last_tag_commit = head == "COMMIT";
+                    // (#247) A COMMIT answered with ROLLBACK did not commit.
+                    // Before, the tag only ended the transaction state, so a
+                    // text COMMIT and commit() reported success.
+                    if std::mem::take(&mut answers_commit) && head == "ROLLBACK"
+                        && self.commit_answer.is_none() {
+                        self.commit_answer = Some(COMMIT_GOT_ROLLBACK.into());
+                    }
+                    // (#282) NPS answers the COMMIT of a transaction that the
+                    // server aborted with the tag COMMIT plus the notice
+                    // "... COMMIT ignored ...", and rolls back. It never sends
+                    // the tag ROLLBACK there. Only the notice of THIS
+                    // statement counts: the tag ends its scope.
+                    if let Some(n) = self.commit_ignored.take() {
+                        if last_tag_commit && self.commit_answer.is_none() {
+                            self.commit_answer = Some(commit_ignored_error(&n));
+                        }
+                    }
                     // (#158) The tag ends one statement: keep its result.
                     self.results.push(StatementResult {
                         rows: rows.take(), tag, update_count: self.last_update_count });
@@ -1519,7 +1692,16 @@ impl Connection {
                     if let Some(why) = self.ext_refused.take() {
                         msg = format!("{msg} (the client also refused an external-table path: {why})");
                     }
+                    // (#247) A rolled-back COMMIT earlier in the same text
+                    // must not be lost behind a later error. Keep it set
+                    // until the drain ends: when the drain loses the link,
+                    // commit_after_lost_link must still see it, or it reads
+                    // the COMMIT tag as "committed" (review of #289).
+                    if let Some(why) = &self.commit_answer {
+                        msg = format!("{why}; then a later statement failed: {msg}");
+                    }
                     self.drain_to_ready()?;
+                    self.commit_answer = None;
                     self.reached_ready = true;
                     return Err(Error(msg));
                 }
@@ -1527,7 +1709,11 @@ impl Connection {
                           // answer ONLY with notices, so skipping them lost
                           // the whole answer.
                     let body = self.read_body()?;
-                    self.push_notice(String::from_utf8_lossy(&body).trim_matches('\0').trim_end().to_string());
+                    let text = String::from_utf8_lossy(&body).trim_matches('\0').trim_end().to_string();
+                    if text.to_ascii_lowercase().contains("commit ignored") {
+                        self.commit_ignored = Some(text.clone());
+                    }
+                    self.push_notice(text);
                 }
                 b'P' | b'L' => { // portal / log: skip body
                     self.read_body()?;
@@ -2343,7 +2529,7 @@ mod tests {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(),
+            run_state: Default::default(), commit_answer: None, commit_ignored: None,
         }
     }
 
@@ -3436,6 +3622,313 @@ mod tests {
         assert_eq!(sent_queries(server, c), ["BEGIN", "COMMIT", "ROLLBACK"]);
     }
 
+    // ---- (#247) COMMIT outcome ---------------------------------------------
+
+    /// (#247) The server closes the socket after it reads COMMIT. Nobody
+    /// knows whether the COMMIT landed: the error is 08007 "commit outcome
+    /// unknown", never 40000 "rolled back", and no ROLLBACK is sent.
+    #[test]
+    fn commit_with_lost_connection_is_outcome_unknown() {
+        for api in [true, false] {
+            let (server, mut c) = scripted(&answer(&["BEGIN"]));   // then EOF
+            c.begin().unwrap();
+            let e = if api { c.commit().unwrap_err() } else { c.execute("commit work").unwrap_err() };
+            assert_eq!(e.sqlstate(), Some("08007"), "api={api}: {}", e.0);
+            assert!(e.0.contains("commit outcome unknown"), "api={api}: {}", e.0);
+            assert!(!e.0.contains("rolled back"), "api={api}: {}", e.0);
+            assert!(c.closed && !c.in_transaction());
+            let want = if api { "COMMIT" } else { "commit work" };
+            assert_eq!(sent_queries(server, c), ["BEGIN", want], "api={api}: no ROLLBACK on a dead socket");
+        }
+    }
+
+    /// (#247) The COMMIT tag arrived and THEN the link was lost (before
+    /// 'Z'): the server committed, so commit() and a text COMMIT succeed.
+    #[test]
+    fn commit_tag_before_lost_connection_is_success() {
+        for api in [true, false] {
+            let mut input = answer(&["BEGIN"]);
+            input.extend(tag("COMMIT"));                          // then EOF, no 'Z'
+            let (_server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            if api { c.commit().expect("the server committed") } else { c.execute("COMMIT;").map(|_| ()).expect("committed") }
+            assert!(c.closed && !c.in_transaction());
+        }
+        // More text after the COMMIT: the COMMIT landed, the rest is unknown.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("COMMIT"));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query_all("COMMIT; INSERT INTO t VALUES (1)").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.0);
+        assert!(e.0.contains("committed"), "{}", e.0);
+    }
+
+    /// (#247) The server answers COMMIT with the tag ROLLBACK: 40000
+    /// "rolled back, not committed", for commit() and for SQL text. The
+    /// connection stays usable and no extra ROLLBACK is sent.
+    #[test]
+    fn commit_answered_with_rollback_is_an_error() {
+        for sql in [None, Some("COMMIT"), Some("Commit Work"), Some("/* c */ commit")] {
+            let mut input = answer(&["BEGIN"]);
+            input.extend(answer(&["ROLLBACK"]));
+            input.extend(select_answer("7"));
+            let (server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            let e = match sql { None => c.commit().unwrap_err(), Some(s) => c.execute(s).unwrap_err() };
+            assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.0);
+            assert!(e.0.contains("rolled back, not committed"), "{sql:?}: {}", e.0);
+            assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed, "{sql:?}");
+            assert_eq!(first_value(c.query("SELECT 7")), "7", "{sql:?}: in step");
+            let sent = sent_queries(server, c);
+            assert_eq!(sent.len(), 3, "{sql:?}: no extra ROLLBACK: {sent:?}");
+        }
+        // Only the answer of the COMMIT counts: "COMMIT; ROLLBACK" is fine,
+        // and a ROLLBACK statement is no COMMIT.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["COMMIT", "ROLLBACK"]));
+        input.extend(answer(&["BEGIN"]));
+        input.extend(answer(&["ROLLBACK"]));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        c.query_all("COMMIT; ROLLBACK").expect("the COMMIT got its COMMIT tag");
+        c.begin().unwrap();
+        c.execute("ROLLBACK").expect("a ROLLBACK statement is no COMMIT");
+    }
+
+    // ---- (#282) the notice "COMMIT ignored" ---------------------------------
+
+    /// The exact notice that NPS 7.2 and 11.2 send with the tag COMMIT when
+    /// the server aborted the transaction (measured live).
+    const COMMIT_IGNORED_282: &str = "NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries";
+
+    /// (#282) The tag COMMIT with the notice "COMMIT ignored": the server
+    /// rolled back. commit() and a text COMMIT give 40000 with the notice
+    /// text; the match ignores case; the connection stays usable.
+    #[test]
+    fn commit_with_commit_ignored_notice_is_rolled_back() {
+        for n in [COMMIT_IGNORED_282, "notice: transaction is aborted, commit IGNORED"] {
+            for sql in [None, Some("COMMIT"), Some("commit work")] {
+                let mut input = answer(&["BEGIN"]);
+                input.extend(notice(n));
+                input.extend(answer(&["COMMIT"]));
+                input.extend(select_answer("8"));
+                let (server, mut c) = scripted(&input);
+                c.begin().unwrap();
+                let e = match sql { None => c.commit().unwrap_err(), Some(s) => c.execute(s).unwrap_err() };
+                assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.0);
+                assert!(e.0.contains("rolled back, not committed") && e.0.contains(n), "{sql:?}: {}", e.0);
+                assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed, "{sql:?}");
+                assert_eq!(c.notices(), [n], "{sql:?}: the notice stays readable");
+                assert_eq!(first_value(c.query("SELECT 8")), "8", "{sql:?}: in step");
+                assert_eq!(sent_queries(server, c).len(), 3, "{sql:?}: no extra ROLLBACK");
+            }
+        }
+    }
+
+    /// (#282) In multi-statement text the notice counts only for the
+    /// statement it belongs to: a notice of a statement before a COMMIT
+    /// does not fail the COMMIT; the notice of the second COMMIT fails the
+    /// text.
+    #[test]
+    fn commit_ignored_notice_is_scoped_to_its_statement() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(notice("NOTICE:  something about COMMIT ignored"));  // belongs to the INSERT
+        input.extend(tag("INSERT 0 1"));
+        input.extend(tag("COMMIT"));
+        input.extend(answer(&["BEGIN"]));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        c.query_all("INSERT INTO t VALUES (1); COMMIT; BEGIN").expect("the COMMIT has no notice of its own");
+
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("COMMIT"));
+        input.extend(tag("BEGIN"));
+        input.extend(notice(COMMIT_IGNORED_282));
+        input.extend(tag("COMMIT"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query_all("COMMIT; BEGIN; COMMIT").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+        assert_eq!(c.take_partial_results().len(), 3, "every statement ran");
+    }
+
+    /// (#282) The notice arrived and then the link was lost: the server
+    /// told the driver that it rolled back, so 40000, not 08007.
+    #[test]
+    fn commit_ignored_notice_then_lost_link_is_rolled_back() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(notice(COMMIT_IGNORED_282));              // then EOF
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.commit().unwrap_err();
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+    }
+
+    // ---- (#247, #282 review of PR #289) -------------------------------------
+
+    /// The COMMIT answer said "rolled back", a later statement failed, and
+    /// the link was lost during the drain of that error. The known rollback
+    /// must survive: 40000, never 08006 "committed" or 08007 "unknown".
+    #[test]
+    fn rolled_back_commit_survives_a_lost_link_after_a_later_error() {
+        for (what, commit_answer) in [("notice", { let mut f = notice(COMMIT_IGNORED_282); f.extend(tag("COMMIT")); f }),
+                                      ("ROLLBACK tag", tag("ROLLBACK"))] {
+            let mut input = answer(&["BEGIN"]);
+            input.extend(commit_answer);
+            input.extend(error("ERROR:  Attribute 'X' not found"));   // then EOF, no 'Z'
+            let (_server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            let e = c.query_all("COMMIT; SELECT x").unwrap_err();
+            assert_eq!(e.sqlstate(), Some("40000"), "{what}: {}", e.0);
+            assert!(e.0.contains("rolled back, not committed"), "{what}: {}", e.0);
+            assert!(c.closed, "{what}");
+        }
+    }
+
+    /// A known rollback of a COMMIT that is not the first statement is
+    /// reported when the link is lost later in the same call.
+    #[test]
+    fn rolled_back_commit_later_in_the_text_survives_a_lost_link() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("INSERT 0 1"));
+        input.extend(notice(COMMIT_IGNORED_282));
+        input.extend(tag("COMMIT"));                               // then EOF
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query_all("INSERT INTO t VALUES (1); COMMIT").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+    }
+
+    /// A connection that closed BEFORE the call sends nothing: a text COMMIT
+    /// then gives "connection closed", never 08007; commit() says so too
+    /// instead of 25000.
+    #[test]
+    fn commit_on_a_connection_closed_before_sends_nothing() {
+        let (_server, mut c) = scripted(&answer(&["BEGIN"]));      // then EOF
+        c.begin().unwrap();
+        assert!(c.query("SELECT 1").is_err());
+        assert!(c.closed);
+        let e = c.execute("COMMIT").unwrap_err();
+        assert_eq!(e.0, "connection closed");
+        let e = c.commit().unwrap_err();
+        assert_eq!(e.0, "connection closed");
+    }
+
+    /// A "COMMIT ignored" notice of the SECOND statement before a lost link
+    /// does not belong to the first COMMIT, which got its own COMMIT tag:
+    /// the first COMMIT landed (08006), it was not rolled back.
+    #[test]
+    fn notice_of_a_later_statement_before_a_lost_link_is_not_the_first_commits() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("COMMIT"));
+        input.extend(notice(COMMIT_IGNORED_282));                  // then EOF
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query_all("COMMIT; COMMIT").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.0);
+    }
+
+    /// A notice counts only when the tag of ITS statement is COMMIT: an
+    /// earlier COMMIT tag in the same text does not make it count.
+    #[test]
+    fn notice_after_an_earlier_commit_tag_belongs_to_its_own_statement() {
+        let mut input = tag("BEGIN");
+        input.extend(tag("COMMIT"));
+        input.extend(notice("NOTICE:  a text that says COMMIT ignored"));
+        input.extend(tag("INSERT 0 1"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.query_all("BEGIN; COMMIT; INSERT INTO t VALUES (1)").expect("the notice belongs to the INSERT");
+    }
+
+    /// The notice after the COMMIT tag (the other order) is checked at 'Z'.
+    #[test]
+    fn commit_ignored_notice_after_the_tag_is_checked_at_ready() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("COMMIT"));
+        input.extend(notice(COMMIT_IGNORED_282));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.commit().unwrap_err();
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+    }
+
+    /// A rolled-back COMMIT and an external-table refusal in the same call:
+    /// the error reports both, the COMMIT failure first.
+    #[test]
+    fn rolled_back_commit_is_reported_with_an_ext_refusal() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(notice(COMMIT_IGNORED_282));
+        input.extend(tag("COMMIT"));
+        input.extend(refused_unload("/etc/swr247_out.dat"));
+        input.extend(answer(&["INSERT 0 0"]));
+        let (_server, mut c) = scripted(&input);
+        let d = contained(&mut c);
+        c.begin().unwrap();
+        let e = c.query_all("COMMIT; CREATE EXTERNAL TABLE '/etc/swr247_out.dat' ...").unwrap_err();
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert!(e.0.contains("refused"), "{}", e.0);
+    }
+
+    /// A bare COMMIT with comments is still one COMMIT statement.
+    #[test]
+    fn single_commit_detection_skips_comments() {
+        for (sql, want) in [("COMMIT", true), (" commit work ; ", true), ("/* c */ COMMIT -- end\n", true),
+            ("-- x\nCOMMIT /* y */ WORK;", true), ("COMMIT; SELECT 1", false), ("COMMIT /* open", false),
+            ("COMMIT; -- only a comment", true), ("COMMIT; COMMIT", false)] {
+            assert_eq!(is_single_commit(sql), want, "{sql:?}");
+        }
+    }
+
+    /// (#282) Live, on each appliance in SMARTWIRE_TEST_HOSTS (user and
+    /// password in SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD, database
+    /// SMARTWIRE_TEST_DB or SWTEST). The test hides a failed statement from
+    /// the driver (it resets `tx_failed`), so the COMMIT reaches the server,
+    /// as after a server-side abort that the driver did not see. NPS must
+    /// answer with the real "COMMIT ignored" notice, the driver must return
+    /// 40000, and a second session must see no row. Run:
+    /// `cargo test live_282 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_282_commit_ignored_notice() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        const T: &str = "SW247_T282";
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let mut c = Connection::connect(&opts).unwrap();
+            let mut other = Connection::connect(&opts).unwrap();
+            c.execute(&format!("DROP TABLE {T} IF EXISTS")).unwrap();
+            c.execute(&format!("CREATE TABLE {T} (A INT)")).unwrap();
+            for api in [true, false] {
+                c.begin().unwrap();
+                c.execute(&format!("INSERT INTO {T} VALUES (1)")).unwrap();
+                assert!(c.query("SELECT 1/0").is_err(), "{host}: the division must fail");
+                assert!(c.transaction_failed(), "{host}");
+                c.tx_failed = false;   // hide the failure: COMMIT goes to the server
+                let e = if api { c.commit().unwrap_err() } else { c.execute("COMMIT").unwrap_err() };
+                println!("[{host}] api={api}: {}", e.0);
+                assert_eq!(e.sqlstate(), Some("40000"), "{host} api={api}: {}", e.0);
+                assert!(e.0.to_ascii_lowercase().contains("commit ignored"), "{host} api={api}: {}", e.0);
+                assert!(!c.in_transaction() && !c.closed, "{host} api={api}");
+                let n = other.query(&format!("SELECT COUNT(*) FROM {T}")).unwrap().unwrap();
+                assert_eq!(n.rows[0][0].as_deref(), Some("0"), "{host} api={api}: no row is committed");
+                assert_eq!(first_value(c.query("SELECT 1")), "1", "{host} api={api}: usable");
+            }
+            c.execute(&format!("DROP TABLE {T}")).unwrap();
+            println!("[{host}] PASS: 40000 with the real notice, no row committed, {T} dropped");
+        }
+    }
+
     /// Notices also have a byte cap per call (review item 6).
     #[test]
     fn notices_have_a_byte_cap() {
@@ -4187,6 +4680,144 @@ mod tests {
         let e = Connection::connect(&o).err().expect("refused");
         assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
         assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    // ---- (#234) ---------------------------------------------------------------
+
+    /// (#234) A security_level outside 0..3 is refused before any network
+    /// I/O, with an error that names the allowed values. Before, 9 failed
+    /// with a misleading "malformed server message" and -1 connected in
+    /// cleartext.
+    #[test]
+    fn invalid_security_level_is_refused_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        for level in [-1, 4, 9, i32::MIN, i32::MAX] {
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.security_level = level;
+            // In a thread with a time limit: without the check, the driver
+            // connects and waits for an answer that never comes.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = tx.send(Connection::connect(&o).err()); });
+            let e = rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{level}: connect did not refuse at once"))
+                .expect("refused");
+            assert!(e.0.contains("security_level") && e.0.contains("0 to 3") && e.0.contains(&level.to_string()),
+                    "{level}: {}", e.0);
+            assert!(l.accept().is_err(), "{level}: no connection was opened");
+        }
+    }
+
+    /// A cancel test server: it reads the query, accepts the cancel, then
+    /// writes `answer`, then answers `SELECT 42`.
+    fn cancelled_with(answer_after_cancel: Vec<u8>, timeout: bool, in_tx: bool, sql: &str) -> (Error, Connection) {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.in_tx = in_tx;
+        let handle = c.cancel_handle().expect("a cancel handle");
+        std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&answer_after_cancel).unwrap();
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+        });
+        if timeout {
+            c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                handle.cancel()
+            });
+        }
+        let e = c.query(sql).unwrap_err();
+        (e, c)
+    }
+
+    /// (#234) After a cancel with no transaction open, NPS 11.2 can answer
+    /// "Current transaction block is aborted. Must issue ROLLBACK". The
+    /// error must say that the query was cancelled (57014) and that no
+    /// transaction is open; the server text is only a detail.
+    #[test]
+    fn cancel_error_says_cancelled_and_the_transaction_state() {
+        const HINT: &str = "ERROR:  Current transaction block is aborted.  Must issue ROLLBACK to continue.";
+        for timeout in [false, true] {
+            let (e, mut c) = cancelled_with(failed_answer(HINT), timeout, false, "CALL SW234_SPIN()");
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("cancel"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("no transaction is open, so no ROLLBACK is needed"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("Server detail: ERROR:  Current transaction block"), "timeout={timeout}: {}", e.0);
+            assert!(!c.in_transaction() && !c.closed);
+            assert_eq!(first_value(c.query("SELECT 42")), "42");
+        }
+        // The caller's own transaction: the cancel aborted it.
+        for timeout in [false, true] {
+            let (e, c) = cancelled_with(failed_answer("ERROR:  Query was cancelled."), timeout, true, "CALL SW234_SPIN()");
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("the open transaction is aborted: roll it back"), "timeout={timeout}: {}", e.0);
+            assert!(c.in_transaction() && c.transaction_failed());
+        }
+    }
+
+    /// (#234) Live, on each appliance in SMARTWIRE_TEST_HOSTS (see
+    /// `live_282_commit_ignored_notice`). An invalid security_level is
+    /// refused; a CancelHandle cancel and a 1 s query timeout of a NZPLSQL
+    /// loop (no table data) in autocommit give 57014, say "cancel" and that
+    /// no transaction is open, and the connection stays usable. The driver
+    /// cancels and drains, so no socket closes under a running query (#188).
+    /// Run: `cargo test live_234 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_234_security_level_and_cancel_text() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        const PROC: &str = "CREATE OR REPLACE PROCEDURE SW247_SPIN(INTEGER) RETURNS INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC
+DECLARE n ALIAS FOR $1; i INTEGER; s INTEGER;
+BEGIN
+  i := 0; s := 0;
+  WHILE i < n LOOP i := i + 1; s := s + (i % 7); END LOOP;
+  RETURN s;
+END;
+END_PROC;";
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            for level in [-1, 9] {
+                let mut o = opts.clone();
+                o.security_level = level;
+                let e = Connection::connect(&o).err().expect("refused");
+                assert!(e.0.contains("0 to 3"), "{host} {level}: {}", e.0);
+            }
+            let mut c = Connection::connect(&opts).unwrap();
+            c.execute(PROC).unwrap();
+            let t = std::time::Instant::now();
+            c.query("CALL SW247_SPIN(20000)").unwrap();
+            let per = t.elapsed().as_secs_f64().max(0.01) / 20000.0;
+            let n = ((4.0 / per) as i64).clamp(20000, 20_000_000);   // about 4 s per call
+            for timeout in [false, true] {
+                if timeout {
+                    c.set_query_timeout(Some(std::time::Duration::from_secs(1)));
+                } else {
+                    let h = c.cancel_handle().unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        h.cancel()
+                    });
+                }
+                let e = c.query(&format!("CALL SW247_SPIN({n})")).unwrap_err();
+                c.set_query_timeout(None);
+                println!("[{host}] timeout={timeout}: {}", e.0);
+                assert_eq!(e.sqlstate(), Some("57014"), "{host} timeout={timeout}: {}", e.0);
+                assert!(e.0.contains("cancel") && e.0.contains("no transaction is open"), "{host}: {}", e.0);
+                assert!(!c.in_transaction() && !c.closed, "{host}");
+                assert_eq!(first_value(c.query("SELECT 42")), "42", "{host}: usable");
+            }
+            c.execute("DROP PROCEDURE SW247_SPIN(INTEGER)").unwrap();
+            println!("[{host}] PASS: level refused, cancel texts right, SW247_SPIN dropped");
+        }
     }
 
     /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
