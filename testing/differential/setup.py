@@ -17,13 +17,15 @@ import swdiff_common as C
 
 
 def create_db(system, cfg, cur_sys):
-    want = (cfg.get("policy", {}).get("test_database") or "SMARTWIRE_DEV").upper()
+    # Same name as resolve_database uses, so setup and drop agree.
+    want = C.wanted_database(system, cfg)
     if C.scalar(cur_sys, "SELECT COUNT(*) FROM _V_DATABASE WHERE DATABASE = '%s'" % want):
         return "exists"
     try:
         cur_sys.execute("CREATE DATABASE %s" % want)
         return "created"
     except Exception as e:  # permission denied: use the fallback database
+        # Not fatal: resolve_database then falls back and prints a NOTE.
         return "not created (%s)" % str(e).strip().splitlines()[0][:120]
 
 
