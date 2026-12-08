@@ -3408,12 +3408,24 @@ class Connection():
             def _closed(*args):
                 raise ConnectionClosedError()
             self._read = self._write = self._flush = _closed
+            where = getattr(self, "_extab_load_path", None)
+            self._extab_load_path = None
             raise ProgrammingError(
-                "external table load failed: %s; the server ended the "
-                "session (%s)" % (load_error, server)) from load_error
+                "external table load failed: %s%s; the server ended the "
+                "session (%s)" % (load_error, " (client path %r)" % where
+                                  if where else "", server)) from load_error
 
         if self.error is not None:
-            self._extab_refused = None
+            refused, self._extab_refused = self._extab_refused, None
+            if refused is not None:
+                # #230: the server answers a refused load file with
+                # "Transaction rolled back by client". Without the client's
+                # reason, the caller could not see that local_data_dir
+                # caused the failure.
+                raise ProgrammingError("%s (the client refused the "
+                                       "external-table file: %s)"
+                                       % (self.error.rstrip("\x00 \n"),
+                                          refused))
             raise ProgrammingError(self.error)
 
         if self._extab_refused is not None:
@@ -3611,7 +3623,8 @@ class Connection():
                 #  the end of the string
                 filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
-                if not self.getFileFromBE(logDir, filename, logType):
+                if not self.getFileFromBE(logDir, filename, logType,
+                                          cursor):
                     self.log.debug("Error in writing file received from BE")
                 continue
 
@@ -4213,6 +4226,58 @@ class Connection():
             os.ftruncate(fd, 0)
         return os.fdopen(fd, mode)
 
+    def _log_file(self, asked, cursor):
+        """#230: open a log, bad-row or statistics file when local_data_dir
+        is set. Returns (file object, path written).
+
+        The server sends these files after it has finished the load (in
+        autocommit it has committed the rows), in its own default log
+        directory (/tmp) unless the SQL has a LOGDIR. A refusal raised
+        after 'Z' then reported a failed load for committed rows, and a
+        retry loaded them twice. So a refusal here is never an error: a
+        file outside local_data_dir goes to the same file name inside it,
+        and a file that the containment checks refuse there too (a
+        symlink, a hard link) goes to os.devnull. Both cases log a WARNING
+        and add a cursor notice. A refusal recorded before this frame (for
+        example of the load file itself) still raises after 'Z'."""
+        before = self._extab_refused
+        note = None
+        fh = None
+        refused = None
+        try:
+            target = self._checked_ext_path(asked)
+            if target is None:
+                self._extab_refused = before
+                root = os.path.realpath(self._local_data_dir)
+                target = self._checked_ext_path(
+                    os.path.join(root, os.path.basename(asked)))
+                if target is not None:
+                    note = ("the server asked for the external-table log "
+                            "file %r, outside local_data_dir; the driver "
+                            "wrote it to %r" % (asked, target))
+            if target is not None:
+                # The containment checks of the open itself (#51, #98).
+                try:
+                    fh = self._open_contained(target, True, "wb+")
+                except OSError as exc:
+                    # For example a read-only directory. The stream must
+                    # still be read to its end.
+                    refused = "%s: %s" % (target, exc)
+            if refused is None and before is None:
+                refused = self._extab_refused
+        finally:
+            self._extab_refused = before
+        if fh is None:
+            target = os.devnull
+            note = ("the external-table log file %r was not written: %s"
+                    % (asked, refused or "local_data_dir refuses it"))
+            fh = open(os.devnull, "wb+")
+        if note is not None:
+            self.log.warning("%s", note)
+            if cursor is not None:
+                _add_notice(cursor, note)
+        return fh, target
+
     def _open_ext_write(self, target, mode):
         # Open an unload or log file (#37, #51). With local_data_dir set, a
         # refused target (link, hard link, other file type) sends the data
@@ -4381,6 +4446,10 @@ class Connection():
             msg = str(e).encode("utf-8", "replace")[:32767]
             obj = filename.encode("utf-8", "replace")[:32767]
             self._extab_load_error = e
+            # #230: the server may name a relative file; the error names
+            # the client path that the driver tried, so the caller sees
+            # which directory it was relative to.
+            self._extab_load_path = os.path.abspath(filename)
             if filehandle is not None:
                 filehandle.close()
             self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
@@ -4405,7 +4474,7 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
-    def getFileFromBE(self, logDir, filename, logType):
+    def getFileFromBE(self, logDir, filename, logType, cursor=None):
 
         status = True
 
@@ -4418,11 +4487,10 @@ class Connection():
             fullpath = fullpath + ".nzbad"
         elif logType == 3:
             fullpath = fullpath + ".nzstats"
-        # Refused (#37): read the log stream to its end, but write it to
-        # os.devnull. execute raises the refusal after 'Z'.
-        checked = self._checked_ext_path(fullpath)
-        fullpath = checked if checked is not None else os.devnull
-        fh = self._open_ext_write(fullpath, "wb+")
+        if self._local_data_dir:
+            fh, fullpath = self._log_file(fullpath, cursor)
+        else:
+            fh = open(fullpath, "wb+")
 
         try:
             while (1):
