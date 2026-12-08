@@ -46,6 +46,23 @@ public class Props348Test {
             check("message never echoes the value: " + m, !m.contains(secret));
         }
 
+        // Review: a duplicate key after case matching is refused, never resolved by order.
+        String[][] dupUrl = {{"sslverify=none&sslVerify=full", "sslVerify"}, {"sslVerify=full&sslVerify=full", "sslVerify"},
+            {"securityLevel=3&SECURITYLEVEL=0", "securityLevel"}, {"sslRootCert=/a&sslrootcert=/a", "sslRootCert"},
+            {"kerberos=true&Kerberos=false", "kerberos"}, {"requireForwardSecrecy=true&requireforwardsecrecy=true", "requireForwardSecrecy"},
+            {"user=a&USER=b", "user"}, {"database=X&dbname=Y", "database"}};
+        for (String[] d : dupUrl) dup("URL " + d[0], d[0], null, d[1]);
+        Properties pp = new Properties(); pp.setProperty("sslverify", "none"); pp.setProperty("sslVerify", "full");
+        dup("Properties sslverify+sslVerify", "", pp, "sslVerify");
+        pp = new Properties(); pp.setProperty("securitylevel", "0");
+        dup("URL+Properties securityLevel", "securityLevel=3", pp, "securityLevel");
+        pp = new Properties(); pp.setProperty("SSLVERIFY", "full");
+        dup("URL+Properties sslVerify equal values", "sslVerify=full", pp, "sslVerify");
+        pp = new Properties(); pp.setProperty("password", "pw2");
+        dup("URL+Properties password differs", "password=pw1", pp, "password");
+        pp = new Properties(); pp.setProperty("user", "u");
+        eq("URL+Properties user with an equal value is allowed", "u", parse("user=u", pp).user);
+
         // connect(): SQLException HY024, and no socket is opened.
         try (ServerSocket ss = new ServerSocket(0)) {
             ss.setSoTimeout(300);
@@ -79,6 +96,18 @@ public class Props348Test {
         eq("sslVerify value from the URL", "ca", sv.value);
         check("password value is never returned", find(info, "password").value == null);
         System.out.println("[OK] Props348Test: " + checks + " checks passed");
+    }
+
+    static void dup(String label, String q, Properties props, String key) throws Exception {
+        try {
+            parse(q, props);
+            throw new AssertionError(label + ": a duplicate key must be refused");
+        } catch (IllegalArgumentException e) {
+            String m = e.getMessage();
+            check(label + ": names " + key + ": " + m, m.contains(key) && m.contains("more than once"));
+            for (String v : new String[]{"none", "full", "pw1", "pw2", "/a"})
+                check(label + ": no value in the message: " + m, !m.contains("'" + v + "'") && !m.contains("=" + v));
+        }
     }
 
     static DriverPropertyInfo find(DriverPropertyInfo[] a, String n) {

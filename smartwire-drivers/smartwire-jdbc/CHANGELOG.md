@@ -7,6 +7,9 @@
   work. Before, the driver ignored them and logged in without TLS. A key
   that the driver does not know fails the connect with SQLSTATE HY024
   before any network I/O. Remove or correct such keys in existing URLs.
+  A key given twice with different values (for example in the URL and in
+  the Properties) now fails too; a security key fails even with an equal
+  value. Before, the Properties value replaced the URL value.
   `getPropertyInfo` now lists every property for DBeaver.
 - **Fixed: result columns reported precision 0 (#281).**
   `ResultSetMetaData.getPrecision`, `getScale` and `getColumnDisplaySize`

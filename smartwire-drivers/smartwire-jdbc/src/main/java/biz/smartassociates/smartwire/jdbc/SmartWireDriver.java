@@ -128,15 +128,20 @@ public class SmartWireDriver implements Driver {
         } else if (!hostPort.isEmpty()) {
             p.host = hostPort;
         }
+        java.util.Map<String, String> seen = new java.util.HashMap<>();
         if (query != null) {
             for (String kv : query.split("&")) {
                 int eq = kv.indexOf('=');
                 if (eq < 0) continue;
+                once(seen, kv.substring(0, eq), kv.substring(eq + 1));
                 apply(p, kv.substring(0, eq), kv.substring(eq + 1));
             }
         }
         if (info != null) {
-            for (String k : info.stringPropertyNames()) apply(p, k, info.getProperty(k));
+            for (String k : info.stringPropertyNames()) {
+                once(seen, k, info.getProperty(k));
+                apply(p, k, info.getProperty(k));
+            }
         }
         return p;
     }
@@ -231,6 +236,32 @@ public class SmartWireDriver implements Driver {
             int[] t = prev; prev = cur; cur = t;
         }
         return prev[b.length()];
+    }
+
+    /** Keys whose second copy is always refused, even with an equal value. */
+    static final java.util.Set<String> SECURITY_KEYS = java.util.Set.of(
+        "securityLevel", "sslVerify", "sslRootCert", "kerberos", "requireForwardSecrecy");
+
+    /** #348 review: with keys matched without case, "sslverify=none" and
+     *  "sslVerify=full" name one property, and the last one in iteration
+     *  order would win in silence and could weaken TLS. So a second copy of
+     *  a key (in the URL, in the Properties, or in both) is refused: always
+     *  for a security key, and for any other key when the values differ.
+     *  An equal value of a non-security key is allowed (DBeaver can send
+     *  user in the URL and in the Properties). The error never shows a value. */
+    private static void once(java.util.Map<String, String> seen, String rawKey, String v) {
+        if (isSessionKey(rawKey)) return;   // SessionSettings refuses its own duplicates
+        String k = canonicalKey(rawKey);
+        if (k == null) return;              // apply() refuses the unknown key
+        if (seen.containsKey(k)) {
+            if (SECURITY_KEYS.contains(k))
+                throw new IllegalArgumentException("connection property " + k + " is given more than once"
+                    + " (keys match without case, in the URL and the Properties); a security property must be given once");
+            if (!java.util.Objects.equals(seen.get(k), v))
+                throw new IllegalArgumentException("connection property " + k + " is given more than once with different values"
+                    + " (keys match without case, in the URL and the Properties); give it once");
+        }
+        seen.put(k, v);
     }
 
     private static boolean isSessionKey(String k) {

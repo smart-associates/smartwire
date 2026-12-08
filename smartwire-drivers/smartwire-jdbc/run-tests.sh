@@ -100,6 +100,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta281E2E:SMARTWIRE_TEST_HOSTS"
   # #331: all 256 byte values written with setBytes and read back with getBytes, getObject and getString.
   "biz.smartassociates.smartwire.jdbc.Binary331E2E:SMARTWIRE_TEST_HOSTS"
+  # #348: lower-case security keys act as the canonical key; an unknown key fails with HY024.
+  "biz.smartassociates.smartwire.jdbc.Props348E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
