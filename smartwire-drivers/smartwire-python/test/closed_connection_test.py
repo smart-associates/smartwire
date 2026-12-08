@@ -263,10 +263,11 @@ def test_connection_keeps_the_socket_of_the_tls_upgrade():
 
 
 def test_failed_load_sends_the_error_frame():
-    """#29: a load from a client file that does not open must answer the
-    server with ERROR + message + object (int16 lengths), and return, so
-    that the caller reads the server's answer. Before, the driver sent
-    ERROR alone and raised: the server waited for the message for ever."""
+    """#29, #292: a load from a client file that does not open must answer
+    the server with the 12-byte ERROR frame and return, so that the caller
+    reads the server's answer. ERROR alone made the server wait for ever
+    (#29). A longer frame (message + object) made NPS read byte 13 as a new
+    command and end the session (#292). The local reason stays local."""
     missing = "/nonexistent-sw29/x.dat"
     stream = bytearray(b"\0\0\0\0" + missing.encode() + b"\0" +
                        core.i_pack(1) + core.i_pack(1) + core.i_pack(65536))
@@ -285,18 +286,13 @@ def test_failed_load_sends_the_error_frame():
     conn._extab_load_error = None
     conn.log = logging.getLogger("closed-connection-test")
     conn.xferTable()                       # must not raise
+    conn._stop_load_guard()
     assert isinstance(conn._extab_load_error, FileNotFoundError)
     head = core.i_pack(1)                  # client version
     assert written.startswith(head), written
     frame = bytes(written[len(head):])
-    assert frame[:4] == core.i_pack(core.EXTAB_SOCK_ERROR), frame
-    mlen = core.h_unpack(frame[4:6])[0]
-    msg = frame[6:6 + mlen]
-    olen = core.h_unpack(frame[6 + mlen:8 + mlen])[0]
-    obj = frame[8 + mlen:8 + mlen + olen]
-    assert b"No such file" in msg and obj == missing.encode(), (msg, obj)
-    assert len(frame) == 8 + mlen + olen, "nothing after the frame"
-    print("ok   a failed load answers ERROR + message + object and returns")
+    assert frame == bytes.fromhex("000000020002455200024f52"), frame
+    print("ok   a failed load answers the 12-byte ERROR frame and returns")
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)

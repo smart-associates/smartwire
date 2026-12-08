@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.22`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.23`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.22-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.23-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -306,6 +306,28 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
 
+## smart.23 (December 2026) — failed local-file load keeps the session (#292)
+
+- **A failed local-file load keeps the session.** NPS reads exactly 8
+  bytes after the int32 `EXTAB_SOCK_ERROR` status. The driver sent the
+  status, the error text and the file name, so the server read byte 13 as
+  a new command ("FATAL 1:  Socket command type g unknown") and ended the
+  session. The driver now sends the fixed 12-byte frame
+  `000000020002455200024f52` for a file that does not open, a read error in
+  the middle of the file and a `local_data_dir` refusal. It reads the rest
+  of the answer ('x', the log file 'e', 'E' "Transaction rolled back by
+  client", 'Z') and keeps the connection. The `ProgrammingError` has the
+  local reason, the client path and the server text. The server gets no
+  path and no error text (#51).
+- If the server sends no 'Z' after the frame, the driver sends a cancel at
+  half of the drain deadline (10 s) and another at the full deadline, then
+  closes the connection and raises `OperationalError`.
+- A load reason of an earlier call never fails a later statement.
+
+Verified live on NPS 11.2 (missing file, `local_data_dir` refusal, a read
+error after one 8 MiB block, a failed load in a transaction) and on NPS 7.2
+(missing file): `test/extab_error_292_live.py`.
+
 ## smart.22 (December 2026) — release 0.2.9
 
 - **#242, lost connection during COMMIT:** `commit()` raised `TransactionRolledBackError` ("the transaction is rolled back", `sqlstate` 40000) for every failure, also when the connection was lost during the COMMIT round trip. Then nobody knows the outcome: the server may have committed before the link went down. A caller that trusted the error ran the transaction again and loaded the data twice. Now a lost connection, a reset, a broken pipe or a timeout inside the COMMIT answer raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate` 08007). Read the data again before you run the transaction again. The driver sends no ROLLBACK on the dead socket. `TransactionRolledBackError` stays where the outcome is known: an error answer from the server, a failed transaction, or the tag ROLLBACK. When the COMMIT tag arrived before the link was lost, the server committed and `commit()` returns. Test: `test/commit_outcome_242_test.py`.
@@ -387,4 +409,4 @@ These fixes shipped in smart.21 (release 0.2.8).
 
 ## smart.14 (November 2026) — containment hardening (#51)
 
-- A load refused by `local_data_dir` answers with the EXTAB error frame (never DONE, which reads as an empty file) carrying the fixed text "external table path refused by client policy" and the server's own file name. The detailed reason stays in the local error.
+- A load refused by `local_data_dir` answers with the EXTAB error frame (never DONE, which reads as an empty file) carrying the fixed text "external table path refused by client policy" and the server's own file name. The detailed reason stays in the local error. (smart.23, #292: the frame is now the fixed 12 bytes, with no text and no file name.)
