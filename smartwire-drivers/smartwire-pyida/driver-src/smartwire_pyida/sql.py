@@ -223,6 +223,9 @@ def _ida_query_ODBC_new(idadb, query, silent, first_row_only, autocommit):
 
     query = _prepare_query(query, silent)
 
+    # Smart Associates (#259): this path reads through pandas read_sql, not
+    # through _execute(), so it applies the #159 refusal here itself.
+    _refuse_if_aborted(idadb)
     try:
         result = read_sql(query, idadb._con)
         if first_row_only is True:
@@ -254,10 +257,21 @@ def _ida_query_ODBC_new(idadb, query, silent, first_row_only, autocommit):
         if str(e) == str_to_check:
             # query is not a select-statement, but its execution succeeded
             if autocommit is True:
-                idadb.commit()
-                return None
-        else:
-            raise e
+                # Smart Associates (#259): upstream called idadb.commit()
+                # here in every mode, so it committed a manual connection
+                # (autocommit=False) against its caller's wish. The #232
+                # rule applies: commit only an autocommit connection.
+                idadb._autocommit()
+            return None
+        # Smart Associates (#259, #159): the statement failed. In
+        # manual-commit mode NPS aborts the open transaction, and pandas 2
+        # also rolls the connection back itself. So the earlier statements
+        # of the transaction are gone: mark it as failed, as _execute()
+        # does, so that a later commit() raises instead of reading as a
+        # success.
+        if idadb._manual_commit():
+            idadb._tx_failed = True
+        raise
 
 
 def _ida_query_ODBC(idadb, query, silent, first_row_only, autocommit):
