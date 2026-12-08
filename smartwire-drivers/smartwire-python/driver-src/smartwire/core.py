@@ -1079,7 +1079,11 @@ class Cursor():
                         "BEGIN did not open a transaction (last transaction "
                         "tag %r); the statement was not sent"
                         % self._c._last_tx_tag)
-            self._c.execute(self, operation, args)
+            ends = _tx_end_statements(operation)
+            if ends[0]:
+                self._execute_text_commit(operation, args, ends)
+            else:
+                self._c.execute(self, operation, args)
         except AttributeError as e:
             if self._c is None:
                 raise InterfaceError("Cursor closed")
@@ -1088,6 +1092,50 @@ class Cursor():
             else:
                 raise e
         return self
+
+    def _execute_text_commit(self, operation, args, ends):
+        """#243: SQL text with a COMMIT statement gets the checks of
+        commit(). ends is (COMMIT statements, ROLLBACK statements).
+
+        The rule, also for multi-statement text: the server answers each
+        COMMIT or ROLLBACK statement with one tag COMMIT or ROLLBACK. When
+        the answer has more ROLLBACK tags than the text has ROLLBACK
+        statements, a COMMIT was answered with ROLLBACK: the server rolled
+        the transaction back (for example after an abort that the driver
+        did not see). Then TransactionRolledBackError is raised after the
+        text ran. Statements after that COMMIT ran in auto-commit.
+
+        A lost connection before every transaction end of the text was
+        answered raises CommitOutcomeUnknownError (#242): the server may
+        have committed."""
+        commits, rollbacks = ends
+        c = self._c
+        try:
+            c.execute(self, operation, args)
+        except Exception as exc:
+            tags = getattr(c, "_tx_end_tags", None) or {}
+            if tags.get(b"ROLLBACK", 0) > rollbacks:
+                raise TransactionRolledBackError(
+                    "COMMIT in the SQL text was answered with ROLLBACK, "
+                    "then the text failed (%s): the transaction is rolled "
+                    "back, not committed" % _server_text(exc)) from exc
+            answered = tags.get(b"COMMIT", 0) + tags.get(b"ROLLBACK", 0)
+            if ((c._sock is None or _link_lost(exc))
+                    and answered < commits + rollbacks):
+                c.log.warning("the connection was lost during COMMIT in "
+                              "SQL text (%r): the commit outcome is "
+                              "unknown", exc)
+                raise CommitOutcomeUnknownError(
+                    "the connection was lost during COMMIT in the SQL text "
+                    "(%s): the commit outcome is unknown; the server may "
+                    "have committed the transaction. Read the data again "
+                    "before you retry" % _server_text(exc)) from exc
+            raise
+        tags = getattr(c, "_tx_end_tags", None) or {}
+        if tags.get(b"ROLLBACK", 0) > rollbacks:
+            raise TransactionRolledBackError(
+                "COMMIT in the SQL text was answered with ROLLBACK: the "
+                "transaction is rolled back, not committed")
 
     def _nps_major_version(self):
         """Probe the server's major NPS release once per connection and
@@ -1384,6 +1432,35 @@ def _first_keyword(sql):
     while j < n and (sql[j].isalnum() or sql[j] == "_"):
         j += 1
     return sql[i:j].upper()
+
+
+def _tx_end_statements(sql):
+    """#243: (number of COMMIT statements, number of ROLLBACK statements)
+    of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
+    and ABORT as ROLLBACK. Statements are split at the ';' outside
+    literals, quoted identifiers and comments. When the text cannot be
+    split (an unterminated literal), only its first keyword counts."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    if not isinstance(sql, str):
+        return (0, 0)
+    try:
+        code = _code_positions(sql)
+    except ProgrammingError:
+        code = None
+    if code is None:
+        keywords = [_first_keyword(sql)]
+    else:
+        keywords, start = [], True
+        for i in code:
+            if sql[i] == ";":
+                start = True
+            elif start:
+                keywords.append(_first_keyword(sql[i:]))
+                start = False
+    commits = sum(1 for k in keywords if k in ("COMMIT", "END"))
+    rollbacks = sum(1 for k in keywords if k in ("ROLLBACK", "ABORT"))
+    return (commits, rollbacks)
 
 
 def _is_rollback(sql):
@@ -3230,6 +3307,7 @@ class Connection():
         self._last_tx_tag = None
         self._tags_after_tx = 0
         self._saw_abort_state = False
+        self._tx_end_tags = {b"COMMIT": 0, b"ROLLBACK": 0}
         self._sent = True
         self._at_z = False
         # A partial write leaves the server waiting for the rest: unknown.
@@ -4385,6 +4463,12 @@ class Connection():
         command = data[:-1].split(b' ')[0]
         if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
             self._last_tx_tag = command
+            if command != b"BEGIN":
+                # #243: every transaction end of the text, not only the
+                # last, so that a COMMIT answered with ROLLBACK is seen.
+                ends = getattr(self, "_tx_end_tags", None)
+                if ends is not None:
+                    ends[command] += 1
             self._tags_after_tx = 0
             self._saw_abort_state = False
         else:
