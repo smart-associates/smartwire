@@ -128,15 +128,20 @@ public class SmartWireDriver implements Driver {
         } else if (!hostPort.isEmpty()) {
             p.host = hostPort;
         }
+        java.util.Map<String, String> seen = new java.util.HashMap<>();
         if (query != null) {
             for (String kv : query.split("&")) {
                 int eq = kv.indexOf('=');
                 if (eq < 0) continue;
+                once(seen, kv.substring(0, eq), kv.substring(eq + 1));
                 apply(p, kv.substring(0, eq), kv.substring(eq + 1));
             }
         }
         if (info != null) {
-            for (String k : info.stringPropertyNames()) apply(p, k, info.getProperty(k));
+            for (String k : info.stringPropertyNames()) {
+                once(seen, k, info.getProperty(k));
+                apply(p, k, info.getProperty(k));
+            }
         }
         return p;
     }
@@ -153,17 +158,135 @@ public class SmartWireDriver implements Driver {
             + "checks the hostname and needs a certificate with a correct SAN.");
     }
 
-    private static void apply(Params p, String k, String v) {
-        if (k.startsWith(SessionSettings.PROPERTY_PREFIX)) {
+    /** #348: one documented connection property. The table below is the
+     *  single list of keys: apply() accepts only these names (and aliases),
+     *  and getPropertyInfo() reports them to tools such as DBeaver. */
+    static final class Prop {
+        final String name, description, dflt;
+        final String[] choices, aliases;
+        Prop(String name, String dflt, String[] choices, String description, String... aliases) {
+            this.name = name; this.dflt = dflt; this.choices = choices;
+            this.description = description; this.aliases = aliases;
+        }
+    }
+
+    private static final String[] BOOL = {"true", "false"};
+
+    static final java.util.List<Prop> PROPS = java.util.List.of(
+        new Prop("user", null, null, "Database user name. Leave empty with Kerberos to use the ticket principal."),
+        new Prop("password", null, null, "Password for MD5 or SHA-256 login. Not used with Kerberos."),
+        new Prop("database", null, null, "Database name. Replaces the database of the URL path.", "dbname"),
+        new Prop("securityLevel", "0", new String[] {"0", "1", "2", "3"},
+            "0 prefer cleartext, 1 only cleartext, 2 prefer TLS, 3 only TLS."),
+        new Prop("sslVerify", "none", new String[] {"none", "ca", "full"},
+            "TLS server check: none, ca (chain, use with sslRootCert) or full (chain and host name)."),
+        new Prop("sslRootCert", null, null, "PEM file with the appliance certificate or its CA. Implies sslVerify=ca."),
+        new Prop("kerberos", "false", BOOL, "true requires a completed Kerberos mutual authentication."),
+        new Prop("krb5Keytab", null, null, "Keytab file for an unattended Kerberos login."),
+        new Prop("krb5Principal", null, null, "Kerberos principal to use with the keytab or the ticket cache."),
+        new Prop("localDataDir", null, null, "Confine external-table local file access to this directory."),
+        new Prop("requireForwardSecrecy", "false", BOOL, "true refuses cleartext and TLS sessions without forward secrecy."),
+        new Prop("remoteSourceRewrite", "true", BOOL, "true rewrites REMOTESOURCE 'jdbc' or 'dotnet' to 'odbc'."),
+        new Prop("batchExternalTable", "false", BOOL, "true sends an INSERT ... VALUES batch as one external-table load."),
+        new Prop("tcpKeepAlive", "true", BOOL, "TCP keepalive on the session socket."),
+        new Prop("tcpKeepAliveIdle", "60", null, "Seconds of silence before the first keepalive probe (1..32767)."),
+        new Prop("tcpKeepAliveInterval", "15", null, "Seconds between keepalive probes (1..32767)."),
+        new Prop("tcpKeepAliveCount", "4", null, "Probes with no answer before the OS drops the connection (1..127)."),
+        new Prop("winSsoHelper", null, BOOL, "Windows SSPI helper: unset tries it, false never, true requires it."),
+        new Prop("winSsoHelperPath", null, null, "Path of the Windows SSPI helper executable."));
+
+    /** Lower-case name or alias to the canonical name. */
+    private static final java.util.Map<String, String> CANON = new java.util.HashMap<>();
+    static {
+        for (Prop pr : PROPS) {
+            CANON.put(pr.name.toLowerCase(java.util.Locale.ROOT), pr.name);
+            for (String a : pr.aliases) CANON.put(a.toLowerCase(java.util.Locale.ROOT), pr.name);
+        }
+    }
+
+    /** #348: the canonical name of a key, matched without case, or null. */
+    static String canonicalKey(String k) {
+        return CANON.get(k.trim().toLowerCase(java.util.Locale.ROOT));
+    }
+
+    /** #348: the error for a key that no row of PROPS names. It names the
+     *  key (cut and made printable) and a near match, never the value: a
+     *  misspelt "pasword" key must not put the password in a log. */
+    static IllegalArgumentException unknownKey(String k) {
+        String shown = k.length() > 64 ? k.substring(0, 64) + "..." : k;
+        shown = shown.replaceAll("[^\\x20-\\x7e]", "?");
+        String best = null; int bestD = 3;
+        for (String c : CANON.values()) {
+            int d = distance(k.trim().toLowerCase(java.util.Locale.ROOT), c.toLowerCase(java.util.Locale.ROOT));
+            if (d < bestD) { bestD = d; best = c; }
+        }
+        return new IllegalArgumentException("unknown connection property '" + shown + "'"
+            + (best != null ? " (did you mean " + best + "?)" : "")
+            + ". The driver refuses unknown keys so that a misspelt security setting cannot be dropped in silence."
+            + " Driver.getPropertyInfo and the README list the keys.");
+    }
+
+    private static int distance(String a, String b) {
+        int[] prev = new int[b.length() + 1], cur = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) prev[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            cur[0] = i;
+            for (int j = 1; j <= b.length(); j++)
+                cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1));
+            int[] t = prev; prev = cur; cur = t;
+        }
+        return prev[b.length()];
+    }
+
+    /** Keys whose second copy is always refused, even with an equal value. */
+    static final java.util.Set<String> SECURITY_KEYS = java.util.Set.of(
+        "securityLevel", "sslVerify", "sslRootCert", "kerberos", "requireForwardSecrecy");
+
+    /** #348 review: with keys matched without case, "sslverify=none" and
+     *  "sslVerify=full" name one property, and the last one in iteration
+     *  order would win in silence and could weaken TLS. So a second copy of
+     *  a key (in the URL, in the Properties, or in both) is refused: always
+     *  for a security key, and for any other key when the values differ.
+     *  An equal value of a non-security key is allowed (DBeaver can send
+     *  user in the URL and in the Properties). The error never shows a value. */
+    private static void once(java.util.Map<String, String> seen, String rawKey, String v) {
+        if (isSessionKey(rawKey)) return;   // SessionSettings refuses its own duplicates
+        String k = canonicalKey(rawKey);
+        if (k == null) return;              // apply() refuses the unknown key
+        if (seen.containsKey(k)) {
+            if (SECURITY_KEYS.contains(k))
+                throw new IllegalArgumentException("connection property " + k + " is given more than once"
+                    + " (keys match without case, in the URL and the Properties); a security property must be given once");
+            if (!java.util.Objects.equals(seen.get(k), v))
+                throw new IllegalArgumentException("connection property " + k + " is given more than once with different values"
+                    + " (keys match without case, in the URL and the Properties); give it once");
+        }
+        seen.put(k, v);
+    }
+
+    private static boolean isSessionKey(String k) {
+        return k.trim().toLowerCase(java.util.Locale.ROOT).startsWith(SessionSettings.PROPERTY_PREFIX);
+    }
+
+    private static void apply(Params p, String rawKey, String v) {
+        if (isSessionKey(rawKey)) {
             // #102: like every other URL key, the value is taken as written (no
             // percent-decoding); use Properties for a value with & or =.
-            p.session.put(k.substring(SessionSettings.PROPERTY_PREFIX.length()), v);
+            // #348: the prefix matches without case; SessionSettings matches
+            // the setting name without case already.
+            p.session.put(rawKey.trim().substring(SessionSettings.PROPERTY_PREFIX.length()), v);
             return;
         }
+        // #348: keys were case-sensitive and an unknown key was ignored, so
+        // "sslverify=full" or "securitylevel=3" gave a cleartext login with no
+        // message. Now a key matches without case, and an unknown key fails
+        // the connect before any network I/O.
+        String k = canonicalKey(rawKey);
+        if (k == null) throw unknownKey(rawKey);
         switch (k) {
             case "user": p.user = v; break;
             case "password": p.password = v; break;
-            case "database": case "dbname": p.database = v; break;
+            case "database": p.database = v; break;
             case "securityLevel": p.securityLevel = Integer.parseInt(v); break;
             case "krb5Keytab": p.krb5Keytab = v; break;
             // GH #3. sslRootCert implies sslVerify: naming a certificate to
@@ -210,7 +333,7 @@ public class SmartWireDriver implements Driver {
                 break;
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
-            default: /* ignore unknown */
+            default: throw unknownKey(rawKey);   // a PROPS row with no case here
         }
     }
 
@@ -251,6 +374,49 @@ public class SmartWireDriver implements Driver {
     }
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
-        return new DriverPropertyInfo[0];
+        // #348: DBeaver builds its driver property dialog from this list. The
+        // value is the one the URL or the Properties set (matched without
+        // case), else the default. The password value is never returned.
+        java.util.Map<String, String> given = new java.util.HashMap<>();
+        if (url != null) {
+            int q = url.indexOf('?');
+            if (q >= 0) for (String kv : url.substring(q + 1).split("&")) {
+                int eq = kv.indexOf('=');
+                if (eq > 0) given.put(kv.substring(0, eq).trim().toLowerCase(java.util.Locale.ROOT), kv.substring(eq + 1));
+            }
+        }
+        if (info != null) for (String k : info.stringPropertyNames())
+            given.put(k.trim().toLowerCase(java.util.Locale.ROOT), info.getProperty(k));
+        java.util.List<DriverPropertyInfo> out = new java.util.ArrayList<>();
+        for (Prop pr : PROPS) {
+            String v = null;
+            for (java.util.Map.Entry<String, String> e : given.entrySet())
+                if (pr.name.equals(canonicalKey(e.getKey()))) v = e.getValue();
+            if (v == null) v = pr.dflt;
+            DriverPropertyInfo d = new DriverPropertyInfo(pr.name, "password".equals(pr.name) ? null : v);
+            d.description = pr.description;
+            d.choices = pr.choices == null ? null : pr.choices.clone();
+            d.required = false;
+            out.add(d);
+        }
+        // The session.<name> keys come from the session settings catalog, so
+        // a new catalog row shows in the dialog with no driver change.
+        try {
+            for (SessionSettings.Row r : SessionSettings.shippedCatalog().rows) {
+                if (!r.isActive) continue;
+                String key = SessionSettings.PROPERTY_PREFIX + r.name;
+                DriverPropertyInfo d = new DriverPropertyInfo(key, given.get(key.toLowerCase(java.util.Locale.ROOT)));
+                d.description = "Session setting " + r.name + " (" + r.type + "), applied at connect.";
+                d.choices = r.allowed == null ? null : r.allowed.toArray(new String[0]);
+                out.add(d);
+            }
+        } catch (SQLException e) {
+            // The catalog is missing from the jar: the connect fails with
+            // the same error. List the other keys and say why session keys
+            // are missing.
+            java.util.logging.Logger.getLogger(SmartWireDriver.class.getName())
+                .warning("getPropertyInfo: no session.* keys: " + e.getMessage());
+        }
+        return out.toArray(new DriverPropertyInfo[0]);
     }
 }
