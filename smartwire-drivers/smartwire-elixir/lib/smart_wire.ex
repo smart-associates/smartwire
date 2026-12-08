@@ -542,7 +542,7 @@ defmodule SmartWire do
   # commit_outcome/1 turns it into the reported error.
   defp co_reset do
     Process.put({__MODULE__, :co}, %{
-      sent: false, z_seen: false, kws: :unknown, first_commit: false, tags: 0,
+      sent: false, z_seen: false, sql: nil, kws: :unknown, first_commit: false, tags: 0,
       commit_tags: 0, count_bad: false, commit_err: nil,
       # (#282) a "COMMIT ignored" notice before the next tag, one that came
       # after a COMMIT tag, and whether the last message was a COMMIT tag
@@ -552,6 +552,19 @@ defmodule SmartWire do
 
   defp co, do: Process.get({__MODULE__, :co}) || (co_reset(); Process.get({__MODULE__, :co}))
   defp co_put(kv), do: Process.put({__MODULE__, :co}, Map.merge(co(), Map.new(kv)))
+
+  # The statement list of the sent text, split only when a check needs it
+  # (a ROLLBACK tag, an 'I', a lost link): a long text costs nothing on the
+  # normal path. :unknown after an 'I' (the tags may not match).
+  defp co_kws do
+    c = co()
+
+    cond do
+      c.count_bad -> :unknown
+      c.kws == :lazy -> (k = statement_keywords(c.sql); co_put(kws: k, sql: nil); k)
+      true -> c.kws
+    end
+  end
 
   # Keep the FIRST rolled-back COMMIT of the text: it is reported even when a
   # later statement fails or the link then drops.
@@ -609,8 +622,8 @@ defmodule SmartWire do
       idx == 0 and c.first_commit ->
         true
 
-      is_list(c.kws) and not c.count_bad and Enum.at(c.kws, idx) == "COMMIT" ->
-        c.kws |> Enum.take(idx) |> Enum.all?(&(&1 in @plain_kws))
+      is_list(kws = co_kws()) and Enum.at(kws, idx) == "COMMIT" ->
+        kws |> Enum.take(idx) |> Enum.all?(&(&1 in @plain_kws))
 
       true ->
         false
@@ -619,8 +632,10 @@ defmodule SmartWire do
 
   # A COMMIT of the text that has no answer yet.
   defp unanswered_commit?(c) do
-    if is_list(c.kws) and not c.count_bad,
-      do: Enum.count(c.kws, &(&1 == "COMMIT")) > c.commit_tags,
+    kws = co_kws()
+
+    if is_list(kws),
+      do: Enum.count(kws, &(&1 == "COMMIT")) > c.commit_tags,
       else: c.first_commit and c.commit_tags == 0
   end
 
@@ -640,7 +655,7 @@ defmodule SmartWire do
         c.z_seen or c.ci_after == nil or not c.after_commit ->
           {c, false}
 
-        is_list(c.kws) and not c.count_bad and c.tags == length(c.kws) ->
+        is_list(kws = co_kws()) and c.tags == length(kws) ->
           co_commit_err(ci_error(c.ci_after))
           {co(), false}
 
@@ -1463,7 +1478,7 @@ defmodule SmartWire do
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
     # (#254) Only now can a COMMIT of this text have reached the server.
-    co_put(sent: true, kws: statement_keywords(sql), first_commit: first_keyword_is?(sql, "COMMIT"))
+    co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
     # (#237) the finished statements of this text, newest first, and the
@@ -1551,7 +1566,7 @@ defmodule SmartWire do
         read_body(conn)
         # (#254) An empty statement inside a text: the tags may no longer
         # match the statements, so the statement list is not used.
-        if co().kws != [], do: co_put(count_bad: true)
+        if co_kws() != [], do: co_put(count_bad: true)
         recv_loop(conn, res, dbos, count, unload)
 
       ?T ->
