@@ -39,6 +39,7 @@ for (i in seq_along(hosts)) {
   cat("== host", i, if (cancel_ok) "(cancel cases)" else "(short statements only)", "\n")
   con <- sw_connect(host, db, user, pass)
   check(is.integer(con$backend_pid) && is.integer(con$backend_key), "BackendKeyData kept")
+  check(grepl("^[0-9.]+$", con$addr), "host name resolved once to an IPv4 address")
   check(is.null(con$query_timeout), "no query_timeout by default")
   check(identical(sw_query(con, "select 5 as a")$A, "5"), "statement with no timeout")
   e <- err_of(sw_connect(host, db, user, pass, query_timeout = -1))
@@ -71,6 +72,21 @@ for (i in seq_along(hosts)) {
             grepl("interrupted", conditionMessage(e)),
           paste("interrupt gives 57014:", if (!is.null(e)) conditionMessage(e)))
     check(identical(sw_query(con, "select 7 as a")$A, "7"), "usable after interrupt")
+
+    # 2b. (PR #297 review) A second interrupt does not cut the drain: 57014,
+    # and the connection stays usable. NPS ends a cancelled statement fast,
+    # so the second interrupt can also come after the call; the wait below
+    # takes it then.
+    system(sprintf("(sleep 2; kill -INT %d; sleep 0.05; kill -INT %d) >/dev/null 2>&1 &",
+                   Sys.getpid(), Sys.getpid()))
+    e <- tryCatch(sw_query(con, LONG), error = function(e) e,
+                  interrupt = function(i) simpleError("the interrupt escaped"))
+    check(identical(e$sqlstate, "57014"),
+          paste("two interrupts give 57014:", conditionMessage(e)))
+    late <- tryCatch({ Sys.sleep(1); "no" }, interrupt = function(i) "yes")
+    cat("     (second interrupt after the call:", late, ")\n")
+    check(!isTRUE(con$closed) && identical(sw_query(con, "select 8 as a")$A, "8"),
+          "usable after two interrupts")
 
     # 3. sw_close() of a busy connection (the state that an interrupt during
     # the cancel wait leaves): cancel, drain, close; the server stops.

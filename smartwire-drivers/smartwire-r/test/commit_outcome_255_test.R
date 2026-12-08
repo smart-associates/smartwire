@@ -109,3 +109,34 @@ local({
             identical(e$results[[1]]$tag, "COMMIT"))
   cat("ok lost_link_after_commit_tag_keeps_results\n")
 })
+
+# 6. (PR #297 review) Every tag arrived, but a transaction is still open
+# ("commit; begin; insert"), then the link failed: the server rolls back
+# the open transaction, so the call must fail (08006), never succeed.
+local({
+  f <- fake_open()
+  on.exit(fake_close(f))
+  fake_serve(f, fC("COMMIT"), fC("BEGIN"), fC("INSERT 0 1"))
+  close(f$ss)
+  w <- NULL
+  e <- withCallingHandlers(fake_err(sw_query_multi(f$con, "commit; begin; insert into t values (1)")),
+                           warning = function(x) { w <<- conditionMessage(x); invokeRestart("muffleWarning") })
+  stopifnot(identical(e$sqlstate, "08006"), length(e$results) == 3L,
+            grepl("the open transaction was rolled back", conditionMessage(e), fixed = TRUE),
+            is.null(w))
+  cat("ok open_transaction_then_lost_link_is_08006\n")
+})
+
+# 7. Every tag arrived and no transaction is open, and the text has no
+# COMMIT: the results stand, and the warning does not claim a COMMIT.
+local({
+  f <- fake_open()
+  on.exit(fake_close(f))
+  fake_serve(f, fC("INSERT 0 1"))
+  close(f$ss)
+  w <- NULL
+  r <- withCallingHandlers(sw_query_multi(f$con, "insert into t values (1)"),
+                           warning = function(x) { w <<- conditionMessage(x); invokeRestart("muffleWarning") })
+  stopifnot(identical(r[[1]]$tag, "INSERT 0 1"), !grepl("COMMIT", w, fixed = TRUE))
+  cat("ok all_tags_no_commit_then_lost_link\n")
+})

@@ -94,9 +94,13 @@ sw_connect <- function(host, database, user, password,
   if (security_level >= 2L)
     stop("smartwire: base R sockets cannot do TLS; security_level 2/3 ",
          "unavailable (front the appliance with stunnel/ssh if needed)")
-  s <- socketConnection(host, port, open = "r+b", blocking = TRUE, timeout = 60)
+  # (#263) Resolve the host name once. The session socket and the cancel
+  # request both use this address, so a cancel cannot reach another server
+  # of a round-robin name, and needs no second lookup.
+  addr <- .sw_resolve(host)
+  s <- socketConnection(addr, port, open = "r+b", blocking = TRUE, timeout = 60)
   con <- new.env(parent = emptyenv())
-  con$s <- s; con$host <- host; con$database <- database; con$user <- user
+  con$s <- s; con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
   con$ext_refused <- NULL
@@ -212,7 +216,8 @@ sw_connect <- function(host, database, user, password,
 # closes the cancel connection. Then it reads the answer to ReadyForQuery,
 # at most smartwire.drain_seconds (default 10 s; the cancel request goes once
 # more at half of it). When the stream position is lost, it reads and
-# discards until the server is quiet for 1 s. Only then does it close.
+# discards until end of file or the same deadline (see .sw_quiet_drain()).
+# Only then does it close. A Ctrl-C does not cut this (PR #297 review).
 sw_close <- function(con) {
   .sw_shutdown(con)
   invisible(TRUE)
@@ -223,25 +228,73 @@ sw_close <- function(con) {
 .sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
 .sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
 
+# (#263, PR #297 review) A warning of the cancel and close path. With
+# options(warn = 2) a warning() is an error, and an error here would leave a
+# busy socket for R to close. So it becomes a message then.
+.sw_warn <- function(...) {
+  msg <- paste0("smartwire: ", ...)
+  tryCatch(warning(msg, call. = FALSE), error = function(e) message(msg))
+}
+
+# (#263) The IPv4 address of a host name (utils::nsl() exists on Unix only).
+# The host name itself when there is no lookup function or no IPv4 address
+# (an IPv6-only host): then the cancel request does its own lookup.
+.sw_resolve <- function(host) {
+  nsl <- if (.Platform$OS.type == "unix") get0("nsl", envir = asNamespace("utils"),
+                                                mode = "function") else NULL
+  if (is.null(nsl)) return(host)
+  a <- tryCatch(suppressWarnings(nsl(host)), error = function(e) NULL)
+  if (is.character(a) && length(a) == 1L && !is.na(a) && nzchar(a)) a else host
+}
+.sw_cancel_target <- function(con) if (is.null(con$addr)) con$host else con$addr
+
 .sw_finalize <- function(con)
   tryCatch(.sw_shutdown(con), error = function(e)
-    warning("smartwire: the close of an unused connection failed: ",
-            conditionMessage(e), call. = FALSE))
+    .sw_warn("the close of an unused connection failed: ", conditionMessage(e)))
 
-.sw_shutdown <- function(con) {
+# (PR #297 review) A Ctrl-C must not cut the drain of a busy connection and
+# close the socket under a running statement. suspendInterrupts() holds an
+# interrupt back only in R code: a wait in socketSelect(), readBin() or
+# Sys.sleep() still delivers it (checked with R 4.6). So each wait that must
+# not be cut runs in a loop that catches the interrupt and goes on, with the
+# same deadline. An interrupt pressed meanwhile can arrive after the close.
+.sw_shutdown <- function(con) suspendInterrupts({
   if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
     if (isTRUE(con$busy)) {
-      .sw_cancel(con)
-      drained <- if (isTRUE(con$framing_ok)) .sw_drain(con) else .sw_quiet_drain(con)
-      if (!drained)
-        warning("smartwire: the server did not end the cancelled statement within ",
-                .sw_drain_seconds(), " s; the connection is closed anyway",
-                call. = FALSE)
+      .sw_start_drain(con)
+      .sw_cancel_hold(con)
+      if (!.sw_drain_hold(con))
+        .sw_warn("the server did not end the cancelled statement within ",
+                 .sw_drain_seconds(), " s; the connection is closed anyway")
+      con$deadline <- NULL; con$resend_at <- NULL
     }
     .sw_sock_close(con)
   }
   con$closed <- TRUE
   con$busy <- FALSE
+})
+
+# Set the drain deadline (smartwire.drain_seconds) and the time of the second
+# cancel request (half of it).
+.sw_start_drain <- function(con) {
+  secs <- .sw_drain_seconds()
+  con$deadline <- Sys.time() + secs
+  con$resend_at <- Sys.time() + secs / 2
+  con$qd_last <- raw(0); con$qd_last_at <- Sys.time()
+}
+
+# .sw_cancel() and the drain, with an interrupt caught and the work resumed
+# (see .sw_shutdown()). An interrupt during .sw_cancel() sends the request
+# once more; an interrupt in the middle of a message makes con$framing_ok
+# FALSE, and the drain goes on as .sw_quiet_drain() to the same deadline.
+.sw_cancel_hold <- function(con) repeat {
+  r <- tryCatch(.sw_cancel(con), interrupt = function(i) NA)
+  if (!is.na(r)) return(r)
+}
+.sw_drain_hold <- function(con) repeat {
+  r <- tryCatch(if (isTRUE(con$framing_ok)) .sw_drain(con) else .sw_quiet_drain(con),
+                interrupt = function(i) NA)
+  if (!is.na(r)) return(r)
 }
 
 # Close the socket once. R stops with "invalid connection" on a second close.
@@ -251,78 +304,92 @@ sw_close <- function(con) {
 }
 
 # (#263) The NPS cancel request (the PostgreSQL CancelRequest): a new plain
-# connection to the same host and port that sends int32 16, int32 80877102,
-# the backend process id and the secret key. The server closes that
+# connection to the same address and port that sends int32 16, int32
+# 80877102, the backend process id and the secret key. The server closes that
 # connection after it has applied the cancel; the driver waits for that close,
 # so a late cancel cannot stop the NEXT statement. TRUE when the server closed
 # the connection in time; FALSE (with a warning) otherwise. Never stops.
 .SW_CANCEL_REQUEST_CODE <- 80877102L
 .sw_cancel <- function(con) {
   if (is.null(con$backend_pid) || is.null(con$backend_key) || is.null(con$port)) {
-    warning("smartwire: no cancel key for this connection; the cancel request ",
-            "is not sent", call. = FALSE)
+    .sw_warn("no cancel key for this connection; the cancel request is not sent")
     return(FALSE)
   }
   secs <- .sw_cancel_seconds()
-  tryCatch({
-    cs <- socketConnection(con$host, con$port, open = "r+b", blocking = TRUE,
-                           timeout = secs)
+  ok <- tryCatch({
+    cs <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
+                           blocking = TRUE, timeout = secs)
     on.exit(try(close(cs), silent = TRUE), add = TRUE)
     writeBin(c(.pack_i32(16L), .pack_i32(.SW_CANCEL_REQUEST_CODE),
                .pack_i32(con$backend_pid), .pack_i32(con$backend_key)), cs)
     flush(cs)
     deadline <- Sys.time() + secs
-    repeat {
+    res <- NA
+    while (is.na(res)) {
       left <- as.numeric(deadline - Sys.time(), units = "secs")
-      if (left <= 0) {
-        warning("smartwire: the server did not close the cancel connection within ",
-                secs, " s", call. = FALSE)
-        return(FALSE)
-      }
-      if (socketSelect(list(cs), timeout = min(left, 1)) &&
-          length(readBin(cs, "raw", 1L)) == 0L)
-        return(TRUE)                     # EOF: the server applied the cancel
+      if (left <= 0) res <- FALSE
+      else if (socketSelect(list(cs), timeout = min(left, 1)) &&
+               length(readBin(cs, "raw", 1L)) == 0L)
+        res <- TRUE                      # EOF: the server applied the cancel
     }
-  }, error = function(e) {
-    warning("smartwire: the cancel request failed: ", conditionMessage(e),
-            call. = FALSE)
-    FALSE
-  })
+    if (!res) attr(res, "why") <- paste0("the server did not close the cancel connection within ",
+                                         secs, " s")
+    res
+  }, error = function(e) structure(FALSE, why = paste0("the cancel request failed: ",
+                                                       conditionMessage(e))))
+  if (!isTRUE(ok)) .sw_warn(attr(ok, "why"))
+  isTRUE(ok)
 }
 
 # (#263) Read and discard the answer of a cancelled statement to
-# ReadyForQuery, at most smartwire.drain_seconds; the cancel request goes once
-# more at half of the time (a first cancel can arrive before the statement
-# starts). TRUE at 'Z'; FALSE at the deadline, at end of file, or at a message
-# that is not standard (the external-table channel). Never stops.
+# ReadyForQuery, up to con$deadline; at con$resend_at the cancel request goes
+# once more (a first cancel can arrive before the statement starts). TRUE at
+# 'Z'; FALSE at the deadline, at end of file, or at a message that is not
+# standard (the external-table channel). Stops only for an interrupt.
 .sw_drain <- function(con) {
-  secs <- .sw_drain_seconds()
-  con$deadline <- Sys.time() + secs
-  con$resend_at <- Sys.time() + secs / 2
-  on.exit({ con$deadline <- NULL; con$resend_at <- NULL }, add = TRUE)
   tryCatch({
     repeat {
       .sw_wait(con)
-      m <- suspendInterrupts(.sw_msg(con))
+      m <- .sw_msg(con)
       if (is.null(m$body)) return(FALSE)
       if (m$type == "Z") { con$busy <- FALSE; return(TRUE) }
     }
-  }, error = function(e) FALSE, interrupt = function(i) FALSE)
+  }, error = function(e) FALSE)
 }
 
-# (#263) The stream position is lost: read and discard until end of file, or
-# until the server sends nothing for 1 s, at most smartwire.drain_seconds.
-# Bytes go one at a time: R's blocking read of n bytes waits for all n.
+# (#263) The stream position is lost, so 'Z' cannot be found by the framing.
+# Read and discard until end of file or con$deadline (the cancel request goes
+# once more at con$resend_at). Silence alone is no proof that the cancelled
+# statement ended (PR #297 review): the read ends early only when the last
+# bytes were a ReadyForQuery frame ('Z', a 4-byte marker, length 0) and the
+# server then sent nothing for 1 s. Bytes go one at a time: R's blocking read
+# of n bytes waits for all n. The state is in con, so the read can go on
+# after an interrupt. Stops only for an interrupt.
 .sw_quiet_drain <- function(con) {
-  deadline <- Sys.time() + .sw_drain_seconds()
+  if (is.null(con$qd_last)) { con$qd_last <- raw(0); con$qd_last_at <- Sys.time() }
   tryCatch({
     repeat {
-      left <- as.numeric(deadline - Sys.time(), units = "secs")
+      now <- Sys.time()
+      if (!is.null(con$resend_at) && now >= con$resend_at) {
+        con$resend_at <- NULL
+        .sw_cancel(con)
+      }
+      left <- if (is.null(con$deadline)) 0 else as.numeric(con$deadline - now, units = "secs")
       if (left <= 0) return(FALSE)
-      if (!socketSelect(list(con$s), timeout = min(left, 1))) return(TRUE)
-      if (length(readBin(con$s, "raw", 1L)) == 0L) return(TRUE)   # EOF
+      if (!socketSelect(list(con$s), timeout = min(left, 0.2))) {
+        last <- con$qd_last
+        if (length(last) == 9L && last[1] == as.raw(0x5A) && all(last[6:9] == 0) &&
+            as.numeric(Sys.time() - con$qd_last_at, units = "secs") >= 1)
+          return(TRUE)
+        next
+      }
+      b <- readBin(con$s, "raw", 1L)
+      if (length(b) == 0L) return(TRUE)  # EOF: the server ended the session
+      last <- c(con$qd_last, b)
+      con$qd_last <- if (length(last) > 9L) last[-1L] else last
+      con$qd_last_at <- Sys.time()
     }
-  }, error = function(e) FALSE, interrupt = function(i) FALSE)
+  }, error = function(e) FALSE)
 }
 
 # SQL text -> the UTF-8 bytes to put on the wire, encoded EXACTLY ONCE.
@@ -582,32 +649,56 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   # on with the read to 'Z' within smartwire.drain_seconds. A second stop, or
   # a stop in the external-table channel (where the position is lost), ends
   # with the cancelled connection closed.
-  repeat {
-    why <- tryCatch({ .sw_answer(con, st); NULL },
-                    interrupt = function(i) "interrupted",
-                    smartwire_timeout = function(e)
-                      sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
-                    error = function(e) e)
+  # (PR #297 review) The loop runs with interrupts held back in R code; an
+  # interrupt arrives only in a wait (socketSelect, readBin), where the
+  # tryCatch() below catches it.
+  suspendInterrupts(repeat {
+    why <- tryCatch({
+      if (!is.null(st$cancelled) && !isTRUE(st$cancel_sent)) {
+        st$cancel_sent <- TRUE
+        .sw_start_drain(con)
+        .sw_cancel(con)                  # cut by an interrupt: the resend covers it
+      }
+      .sw_answer(con, st)
+      NULL
+    }, interrupt = function(i) "interrupted",
+       smartwire_timeout = function(e)
+         if (isTRUE(st$cancel_sent)) "the drain deadline passed"
+         else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
+       error = function(e) e)
     if (is.null(why)) break
+    # An interrupt after 'Z': the answer is complete, so report it below.
+    if (identical(why, "interrupted") && !isTRUE(con$busy)) break
     if (inherits(why, "error")) {
       # (#255) The answer broke (end of file, a short read, a protocol
       # error). Stop with what is known of each statement.
       r <- .sw_lost(con, st, why)
       if (!is.null(r)) return(r)
     }
-    if (!is.null(st$cancelled) || !isTRUE(con$framing_ok)) {
-      if (is.null(st$cancelled)) .sw_cancel(con)
-      .sw_shutdown_after_cancel(con)
+    # (PR #297 review) After the first stop, a further Ctrl-C does not cut
+    # the drain: go on to 'Z' or the deadline.
+    if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
+      next
+    if (isTRUE(st$cancel_sent) || !isTRUE(con$framing_ok)) {
+      # The drain reached its deadline (the cancel went twice), or the stream
+      # position is lost (a stop in the external-table channel or in the
+      # middle of a message): cancel if not done, drain to end of file or
+      # the deadline, then close.
+      if (!isTRUE(st$cancel_sent)) {
+        st$cancel_sent <- TRUE
+        .sw_start_drain(con)
+        .sw_cancel_hold(con)
+      }
+      .sw_drain_hold(con)
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$deadline <- NULL; con$resend_at <- NULL
       .sw_lost(con, st, simpleError(paste0(
         "the statement was cancelled (", if (is.null(st$cancelled)) why else st$cancelled,
-        "), and its answer did not end in time; the connection is closed")), "57014")
+        "), and its answer did not end in step; the connection is closed")), "57014")
     }
     st$cancelled <- why
-    .sw_cancel(con)
-    secs <- .sw_drain_seconds()
-    con$deadline <- Sys.time() + secs
-    con$resend_at <- Sys.time() + secs / 2
-  }
+  })
   con$deadline <- NULL; con$resend_at <- NULL
 
   # 'Z' was read: the connection is in step again.
@@ -640,14 +731,6 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   }
   if (!is.null(err)) stop(.sw_error(err, st$results, st$err_sqlstate))
   st$results
-}
-
-# (#263) The cancel request was sent, but the answer did not end in time:
-# drain what is possible, then close. Never stops.
-.sw_shutdown_after_cancel <- function(con) {
-  .sw_quiet_drain(con)
-  .sw_sock_close(con)
-  con$closed <- TRUE; con$busy <- FALSE
 }
 
 # (#255) The first keyword of the statement that the next tag answers, or NA
@@ -703,10 +786,21 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
                           "answer to COMMIT arrived (", lost, "); the server may have ",
                           "committed or rolled back (SQLSTATE 08007)"),
                    st$results, "08007"))
+  # (PR #297 review) A transaction that is still open when the link fails is
+  # rolled back by the server ("commit; begin; insert" has all its tags):
+  # never success then.
+  if (is.null(st$err) && isTRUE(con$in_tx)) {
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+    stop(.sw_error(paste0("the connection failed (", lost, "); the open transaction ",
+                          "was rolled back by the server", if (isTRUE(st$committed))
+                            "; the COMMIT before it is committed" else ""),
+                   st$results, "08006"))
+  }
   if (is.null(st$err) && !is.null(st$kws) && length(st$kws) >= 1L &&
       st$n_done >= length(st$kws)) {
-    warning("smartwire: every statement completed (a COMMIT is committed), then ",
-            "the connection failed before ReadyForQuery: ", lost, call. = FALSE)
+    warning("smartwire: every statement completed",
+            if (isTRUE(st$committed)) " (a COMMIT is committed)" else "",
+            ", then the connection failed before ReadyForQuery: ", lost, call. = FALSE)
     return(st$results)
   }
   stop(.sw_error(if (is.null(st$err)) lost else paste0(st$err, " (then the connection failed: ", lost, ")"),
@@ -827,6 +921,8 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     # statement that this tag ends; only a COMMIT tag makes it a 40000.
     if (!is.null(st$commit_ignored) && identical(toupper(sub(" .*", "", tag)), "COMMIT"))
       .sw_set_err(st, .sw_commit_ignored_msg(st$commit_ignored), "40000")
+    if (identical(toupper(sub(" .*", "", tag)), "COMMIT") && is.null(st$err))
+      st$committed <- TRUE
     st$commit_ignored <- NULL
     st$n_done <- st$n_done + 1L
     # (#237) The transaction state follows the tags in stream order, so

@@ -83,6 +83,7 @@ local({
     read_query()
     send(charToRaw("T"), raw(4))           # a message cut after its marker
     watch()
+    watch()
     watch()', sock_timeout = 1)
   e <- fake_err(sw_query(f$con, "select long"))
   stopifnot(isTRUE(f$con$closed), isTRUE(f$con$busy))
@@ -92,7 +93,9 @@ local({
             grepl("mid-message", conditionMessage(e2), fixed = TRUE))
   sw_close(f$con)
   ev <- fake_proc_log(f)
-  stopifnot(identical(ev, c(CANCEL, "eof", "done")))
+  # The position is lost, so the driver waits to the drain deadline (the
+  # cancel goes twice), never only for 1 s of silence (PR #297 review).
+  stopifnot(identical(ev, c(CANCEL, CANCEL, "eof", "done")))
   cat("ok close_after_broken_answer_cancels_first\n")
 })
 
@@ -134,4 +137,147 @@ local({
   ev <- fake_proc_log(f)
   stopifnot(identical(ev, c(CANCEL, "eof", "done")))
   cat("ok gc_of_busy_connection_cancels_and_drains\n")
+})
+
+# ---- PR #297 review --------------------------------------------------------
+
+# 6. The cancel request goes once more at half of drain_seconds: the server
+# here answers only the second one.
+local({
+  f <- fake_proc_start('
+    read_query()
+    watch()
+    ev <- watch()
+    if (startsWith(ev, "cancel")) send(fE("Query was cancelled."), fZ())
+    watch()')
+  f$con$query_timeout <- 1
+  e <- fake_err(sw_query(f$con, "select long"))
+  stopifnot(identical(e$sqlstate, "57014"), !isTRUE(f$con$closed))
+  sw_close(f$con)
+  ev <- fake_proc_log(f)
+  stopifnot(identical(ev, c(CANCEL, CANCEL, "eof", "done")))
+  cat("ok cancel_resent_at_half_of_drain\n")
+})
+
+# 7. The server never answers: the driver closes only at the drain deadline
+# (never on silence), after two cancel requests.
+local({
+  f <- fake_proc_start('
+    read_query()
+    watch(); t0 <- Sys.time()
+    watch()
+    ev <- watch()
+    log_event(sprintf("%s %.1f", ev, as.numeric(Sys.time() - t0, units = "secs")))')
+  f$con$query_timeout <- 1
+  e <- fake_err(sw_query(f$con, "select long"))
+  stopifnot(identical(e$sqlstate, "57014"), isTRUE(f$con$closed),
+            isTRUE(f$con$sock_closed))
+  ev <- fake_proc_log(f)
+  stopifnot(identical(ev[1:3], c(CANCEL, CANCEL, "eof")), startsWith(ev[4], "eof "))
+  after <- as.numeric(sub("eof ", "", ev[4]))
+  stopifnot(after >= getOption("smartwire.drain_seconds") - 0.5)
+  cat(sprintf("ok drain_deadline_closes_after_%.1f_s\n", after))
+})
+
+# 8. A second interrupt during the drain does not cut it: the driver still
+# reads to 'Z' (the second cancel goes out), and the call fails with 57014.
+local({
+  f <- fake_proc_start('
+    read_query()
+    watch()
+    ev <- watch()
+    if (startsWith(ev, "cancel")) { log_event("Z sent"); send(fE("Query was cancelled."), fZ()) }
+    watch()')
+  system(sprintf("(sleep 1; kill -INT %d; sleep 1; kill -INT %d) >/dev/null 2>&1 &",
+                 Sys.getpid(), Sys.getpid()))
+  e <- tryCatch(sw_query(f$con, "select long"), error = function(e) e,
+                interrupt = function(i) "interrupt escaped")
+  stopifnot(inherits(e, "smartwire_error"), identical(e$sqlstate, "57014"))
+  stopifnot(!isTRUE(f$con$closed), !isTRUE(f$con$sock_closed))
+  sw_close(f$con)
+  ev <- fake_proc_log(f)
+  stopifnot(identical(ev, c(CANCEL, CANCEL, "Z sent", "eof", "done")))
+  cat("ok second_interrupt_does_not_cut_the_drain\n")
+})
+
+# 9. An interrupt during sw_close() does not cut its drain either.
+local({
+  f <- fake_proc_start('
+    read_query()
+    ev <- watch()
+    if (startsWith(ev, "cancel") && watch(1.5) == "timeout") {
+      log_event("Z sent"); send(fE("Query was cancelled."), fZ())
+    }
+    watch()')
+  writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+             charToRaw("select long"), as.raw(0)), f$con$s)
+  flush(f$con$s)
+  f$con$busy <- TRUE; f$con$framing_ok <- TRUE; f$con$closed <- TRUE
+  # Ctrl-C at 0.7 s; 'Z' comes at 1.5 s, before the second cancel at 2 s.
+  system(sprintf("(sleep 0.7; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+  r <- tryCatch({ sw_close(f$con); "closed" }, interrupt = function(i) "interrupt after close")
+  if (r == "closed") Sys.sleep(1.5)        # let a late interrupt arrive here, harmless
+  stopifnot(isTRUE(f$con$sock_closed))
+  ev <- fake_proc_log(f)
+  # "timeout": the socket stayed open for the 1.5 s before 'Z'.
+  stopifnot(identical(ev, c(CANCEL, "timeout", "Z sent", "eof", "done")))
+  cat("ok interrupt_during_close_does_not_cut_the_drain\n")
+})
+
+# 10. The connection lost its stream position (a broken answer), and the
+# server stays silent: sw_close() closes only at the drain deadline, never
+# after 1 s of silence.
+local({
+  f <- fake_proc_start('
+    read_query()
+    send(charToRaw("T"), raw(4))
+    ev <- watch(); t0 <- Sys.time()
+    watch()
+    ev <- watch()
+    log_event(sprintf("%s %.1f", ev, as.numeric(Sys.time() - t0, units = "secs")))', sock_timeout = 1)
+  invisible(fake_err(sw_query(f$con, "select long")))
+  sw_close(f$con)
+  ev <- fake_proc_log(f)
+  stopifnot(identical(ev[1:3], c(CANCEL, CANCEL, "eof")))
+  stopifnot(as.numeric(sub("eof ", "", ev[4])) >= getOption("smartwire.drain_seconds") - 0.5)
+  cat("ok lost_position_closes_only_at_deadline\n")
+})
+
+# 11. With options(warn = 2), a failed cancel request still does not stop
+# sw_close(): its warnings become messages, never errors.
+local({
+  op <- options(warn = 2); on.exit(options(op))
+  con <- new.env(parent = emptyenv())
+  srv <- NULL
+  for (port in sample(20000:60000, 50)) {
+    srv <- tryCatch(serverSocket(port), error = function(e) NULL)
+    if (!is.null(srv)) break
+  }
+  s <- socketConnection("127.0.0.1", port, open = "r+b", blocking = TRUE, timeout = 1)
+  ss <- socketAccept(srv, blocking = FALSE, open = "r+b", timeout = 5)
+  close(srv)                             # the cancel connection is refused
+  con$s <- s; con$host <- "127.0.0.1"; con$port <- port
+  con$backend_pid <- 1L; con$backend_key <- 2L
+  con$busy <- TRUE; con$framing_ok <- TRUE
+  writeBin(c(fC("SELECT"), fZ()), ss); flush(ss)
+  msgs <- character(0)
+  r <- withCallingHandlers(tryCatch({ sw_close(con); "ok" }, error = function(e) conditionMessage(e)),
+                           message = function(m) { msgs <<- c(msgs, conditionMessage(m))
+                                                    invokeRestart("muffleMessage") })
+  close(ss)
+  stopifnot(identical(r, "ok"), isTRUE(con$sock_closed),
+            any(grepl("cancel request failed", msgs, fixed = TRUE)))
+  cat("ok warn2_does_not_stop_close\n")
+})
+
+# 12. The cancel request goes to the address that sw_connect() resolved.
+local({
+  stopifnot(identical(.sw_resolve("localhost"), "127.0.0.1"),
+            identical(.sw_resolve("127.0.0.1"), "127.0.0.1"),
+            identical(suppressWarnings(.sw_resolve("no.such.host.invalid")), "no.such.host.invalid"))
+  con <- new.env(); con$host <- "nps.example"; con$addr <- "192.0.2.7"
+  stopifnot(identical(.sw_cancel_target(con), "192.0.2.7"))
+  con$addr <- NULL
+  stopifnot(identical(.sw_cancel_target(con), "nps.example"))
+  cat("ok cancel_goes_to_the_resolved_address\n")
 })

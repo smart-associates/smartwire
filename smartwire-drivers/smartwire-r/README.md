@@ -83,17 +83,28 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
 - `sw_connect(..., query_timeout = 30)` stops a statement after 30 s. The
   driver sends the NPS cancel request (with the key of the session), reads
   the answer to its end, and fails with SQLSTATE 57014. The connection stays
-  usable. An interrupt (Ctrl-C) does the same.
+  usable. An interrupt (Ctrl-C) does the same. A second Ctrl-C does not
+  stop this drain: the driver reads to the end of the answer, or to the
+  drain deadline (`getOption("smartwire.drain_seconds", 10)` s; the cancel
+  request goes once more at half of it). Only at the deadline does it close
+  the connection.
 - `sw_close()` of a connection that a statement may still use (after a
   broken answer, or after an interrupt in the cancel step) first sends the
-  cancel request, then reads the answer to its end (at most
-  `getOption("smartwire.drain_seconds", 10)` s), and only then closes. NPS
-  7.2 restarts when a client closes its socket during a statement.
+  cancel request, then reads the answer to its end or to the same deadline,
+  and only then closes. A Ctrl-C does not cut this. When the driver lost
+  its place in the stream, it reads to end of file or to the deadline:
+  silence alone does not end the wait. NPS 7.2 restarts when a client closes
+  its socket during a statement.
 - Garbage collection of an unreferenced connection does the same, so one
   garbage collection can wait for up to 15 s for a busy connection. Call
   `sw_close()` yourself.
-- The cancel request opens a new connection to the host name that you gave
-  to `sw_connect()`.
+- `sw_connect()` resolves the host name once (`utils::nsl()`, on Unix), and
+  the session and the cancel request both use that IPv4 address. On Windows,
+  or for a host with no IPv4 address, both use the host name, and the cancel
+  request does its own lookup: with a round-robin name it can reach another
+  server.
+- With `options(warn = 2)`, the warnings of the cancel and close steps
+  become messages, so that they cannot stop a close halfway.
 
 ## Kerberos
 
