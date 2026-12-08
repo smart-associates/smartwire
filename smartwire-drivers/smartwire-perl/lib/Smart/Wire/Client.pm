@@ -628,30 +628,31 @@ sub _statement_heads {
         else                    { return 0 unless $body; $body = 0 }
         return 1;
     };
+    # One alternation per step. A pattern with a required substring (such as
+    # /\G--/ alone) makes perl search the rest of the text for that
+    # substring at every step: quadratic, and every query runs this lexer.
     pos($sql) = 0;
-    while (pos($sql) < length $sql) {
-        next if $sql =~ /\G\s+/gc || $sql =~ /\G--[^\n]*/gc;
-        if ($sql =~ /\G\/\*/gc) {
+    while ($sql =~ m{\G(?:(\s+|--[^\n]*)|(/\*)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*")|(['"])|(;)
+                         |([A-Za-z_][A-Za-z0-9_\$]*)|([^\sA-Za-z_'";/\-]+|.))}gcsx) {
+        next if defined $1;
+        if (defined $2) {
             my $depth = 1;
             while ($depth) {
-                next if $sql =~ /\G[^\/*]+/gc;
-                if    ($sql =~ /\G\/\*/gc) { $depth++ }
-                elsif ($sql =~ /\G\*\//gc) { $depth-- }
-                elsif ($sql =~ /\G[\/*]/gc) { }
-                else { return undef }    # an open comment
+                $sql =~ m{\G(?:([^/*]+)|(/\*)|(\*/)|([/*]))}gc or return undef;    # an open comment
+                $depth++ if defined $2;
+                $depth-- if defined $3;
             }
             next;
         }
-        if ($sql =~ /\G'[^']*(?:''[^']*)*'/gc || $sql =~ /\G"[^"]*(?:""[^"]*)*"/gc) { $tok->(''); next }
-        return undef if $sql =~ /\G['"]/gc;    # an open literal or identifier
-        if ($sql =~ /\G;/gc) {
+        if (defined $3) { $tok->(''); next }
+        return undef if defined $4;    # an open literal or identifier
+        if (defined $5) {
             next if $body;
             push @heads, $w[0] if @w;
             @w = ();
             next;
         }
-        if ($sql =~ /\G([A-Za-z_][A-Za-z0-9_\$]*)/gc) { $tok->(uc $1) or return undef; next }
-        $sql =~ /\G./gcs;
+        if (defined $6) { $tok->(uc $6) or return undef; next }
         $tok->('');
     }
     return undef if $body;

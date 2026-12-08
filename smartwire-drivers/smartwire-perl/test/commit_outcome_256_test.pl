@@ -19,6 +19,7 @@ use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Client;
 use DBI;
 use IO::Socket::INET;
+use Time::HiRes ();
 
 $| = 1;
 my $fail = 0;
@@ -130,6 +131,24 @@ sub post_login { my $all = shift; return [ @$all[2 .. $#$all] ] }    # drop the 
     check(!defined Smart::Wire::Client::_statement_heads("select 1 /* /* */"), 'heads: an open nested comment is uncertain');
     check(!defined Smart::Wire::Client::_statement_heads("select 1; BEGIN_PROC commit; END_PROC"),
           'heads: a procedure body outside CREATE PROCEDURE is uncertain');
+}
+
+# 4b. The lexer is linear: every query runs it, so a large INSERT text must
+#     not stall (a pattern with a required substring scanned the rest of the
+#     text at each step: quadratic).
+{
+    my $big = 'INSERT INTO T VALUES ' . join(',', map { "($_, 12345.678, 'abc$_')" } 1 .. 100000) . '; COMMIT';
+    my $t0 = Time::HiRes::time();
+    my $h = eval {
+        local $SIG{ALRM} = sub { die "lexer timeout\n" };
+        alarm 20;
+        my $r = Smart::Wire::Client::_statement_heads($big);
+        alarm 0;
+        $r;
+    };
+    my $dt = Time::HiRes::time() - $t0;
+    check($h && "@$h" eq 'INSERT COMMIT' && $dt < 3,
+          sprintf('heads of a %d-byte text in %.2f s: %s', length $big, $dt, $h ? "@$h" : ($@ || 'undef')));
 }
 
 # 5. The connection is lost after COMMIT was sent: 08007, nothing more sent.
