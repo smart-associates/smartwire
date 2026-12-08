@@ -200,6 +200,9 @@ A load from a client file that does not open, fails in the middle, or that
 `local_data_dir` refuses raises `ProgrammingError` with the local reason and
 the server text. The connection stays open and runs the next statement
 (#292). In a transaction, call `rollback()` first.
+If the server sends no answer within 10 s, the driver sends two cancels and
+then closes the connection with `OperationalError`. This can also happen
+when the server needs longer to roll back a large failed load.
 
 ## TCP keepalive (#257)
 

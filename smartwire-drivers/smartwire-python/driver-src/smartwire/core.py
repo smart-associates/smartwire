@@ -3484,7 +3484,8 @@ class Connection():
         # of an earlier call must never fail this statement.
         self._extab_load_error = None
         self._extab_load_path = None
-        self._load_guard = None
+        # Stop a guard that an earlier call left; never only forget it.
+        self._stop_load_guard()
         cursor.notices = []
         cursor._row_count = -1
         cursor.ps = {'row_desc': []}
@@ -3616,10 +3617,11 @@ class Connection():
             self._close_quietly()
             raise OperationalError(
                 "external table load failed: %s%s; the server did not end "
-                "the failed load within %s s after two cancels, so the "
+                "the failed load within %s s after %d cancel(s), so the "
                 "connection is closed (%s)"
                 % (reason, " (client path %r)" % where if where else "",
-                   DRAIN_SECONDS, _server_text(server)))
+                   DRAIN_SECONDS, self._load_guard_sent,
+                   _server_text(server)))
         if self._extab_load_error is not None:
             # #292: the 12-byte ERROR frame keeps the session: the server
             # answers 'E' "Transaction rolled back by client" and 'Z'.
@@ -4705,24 +4707,54 @@ class Connection():
         server sent 'E' but no 'Z'. So the driver sends a cancel at half of
         DRAIN_SECONDS and another at the full deadline, and only then shuts
         the socket down (#188: never close without a cancel first, NPS 7.2
-        restarts). The guard cancels only the statement that started it."""
+        restarts). The guard acts only for the statement that started it.
+
+        When no cancel can be sent (the server sent no cancel key, or both
+        sends failed), the close at the full deadline is the last resort:
+        the alternative is a read that waits for ever. The driver logs a
+        WARNING that names the #188 risk.
+
+        The 10 s deadline can also fire when the server needs longer for
+        the rollback of a large failed load. The result is then an
+        OperationalError and a closed connection, not a ProgrammingError."""
+        # An old guard must never act on this statement.
+        self._stop_load_guard()
         seq = getattr(self, "_running", None)
         sock = self._usock
         guard = {"stopped": False, "fired": threading.Event(),
-                 "lock": threading.Lock(), "timers": []}
+                 "lock": threading.Lock(), "timers": [], "sent": 0}
+
+        def _still_runs():
+            # Without the cancel machinery (a test double) seq is None.
+            lock = getattr(self, "_cancel_lock", None)
+            if lock is None:
+                return True
+            with lock:
+                return self._running == seq
 
         def _half():
-            self._cancel_load(seq, "half of")
+            if self._cancel_load(seq, "half of"):
+                guard["sent"] += 1
 
         def _full():
-            self._cancel_load(seq, "all of")
+            if self._cancel_load(seq, "all of"):
+                guard["sent"] += 1
             with guard["lock"]:
-                if guard["stopped"]:
-                    return      # 'Z' came during the cancel send
+                if guard["stopped"] or not _still_runs():
+                    return      # 'Z' came, or a later statement runs
                 guard["fired"].set()
-            self.log.warning("external table load: no answer from the server "
-                             "after two cancels in %s s; the connection is "
-                             "closed", DRAIN_SECONDS)
+            if guard["sent"] == 0:
+                self.log.warning(
+                    "external table load: no answer from the server in %s s "
+                    "and no cancel could be sent; the driver closes the "
+                    "connection as the last resort (the server may still "
+                    "run the statement; NPS 7.2 can restart, #188)",
+                    DRAIN_SECONDS)
+            else:
+                self.log.warning(
+                    "external table load: no answer from the server after "
+                    "%d cancel(s) in %s s; the connection is closed",
+                    guard["sent"], DRAIN_SECONDS)
             try:
                 socket.socket.shutdown(sock, socket.SHUT_RDWR)
             except Exception:
@@ -4738,7 +4770,8 @@ class Connection():
 
     def _stop_load_guard(self):
         """#292: end the guard of a failed load. Returns True when it shut
-        the socket down. Waits for a cancel send that already started."""
+        the socket down; _load_guard_sent keeps the number of cancels that
+        it sent. Waits for a cancel send that already started."""
         guard, self._load_guard = self._load_guard, None
         if guard is None:
             return False
@@ -4749,23 +4782,30 @@ class Connection():
         for t in guard["timers"]:
             if t is not threading.current_thread():
                 t.join()
+        self._load_guard_sent = guard["sent"]
         return guard["fired"].is_set()
 
+    _load_guard_sent = 0
+
     def _cancel_load(self, seq, part):
-        # As _cancel_if_running, but no query-timeout flag: this cancel is
-        # the driver's own, and its error is the load error.
+        """As _cancel_if_running, but no query-timeout flag: this cancel is
+        the driver's own, and its error is the load error. Returns True
+        only when a cancel was sent; every other case logs a WARNING."""
         if self._backend_key_data is None:
             self.log.warning("external table load: no answer at %s the drain "
-                             "deadline, and the server sent no cancel key",
-                             part)
-            return
+                             "deadline, and the server sent no cancel key: "
+                             "the driver cannot cancel the statement", part)
+            return False
         lock = getattr(self, "_cancel_lock", None)
         if lock is None:
-            return
+            self.log.warning("external table load: no answer at %s the drain "
+                             "deadline, and this connection has no cancel "
+                             "state: no cancel is sent", part)
+            return False
         cv = self._cancel_cv()
         with cv:
             if self._running != seq:
-                return
+                return False
             ticket = self._cancel_ticket()
             self._cancel_inflight += 1
         self.log.warning("external table load: no answer at %s the drain "
@@ -4773,9 +4813,11 @@ class Connection():
                          part, DRAIN_SECONDS)
         try:
             self._send_cancel(ticket)
+            return True
         except Exception as exc:
-            self.log.warning("external table load: the cancel was not sent: "
-                             "%s", exc)
+            self.log.warning("external table load: the cancel at %s the "
+                             "drain deadline was not sent: %s", part, exc)
+            return False
         finally:
             self._cancel_done(cv)
 

@@ -321,7 +321,12 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
   path and no error text (#51).
 - If the server sends no 'Z' after the frame, the driver sends a cancel at
   half of the drain deadline (10 s) and another at the full deadline, then
-  closes the connection and raises `OperationalError`.
+  closes the connection and raises `OperationalError`. When no cancel can
+  be sent (no cancel key, or both sends fail), the driver logs a WARNING
+  and the close at the full deadline is the last resort (the #188 risk).
+  The 10 s deadline can also fire when the server needs longer to roll
+  back a large failed load: the result is then an `OperationalError` and
+  a closed connection.
 - A load reason of an earlier call never fails a later statement.
 - **TCP keepalive tuning (#257).** `tcp_keepalive=True` (the default) now
   also sets idle 60 s, interval 15 s and 4 probes (new connect options

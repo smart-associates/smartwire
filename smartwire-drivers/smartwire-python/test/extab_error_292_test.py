@@ -17,6 +17,7 @@ necessary. Run: python3 test/extab_error_292_test.py
 """
 import errno
 import io
+import logging
 import os
 import socket
 import struct
@@ -311,13 +312,145 @@ def test_watchdog_cancels_twice_then_closes():
     assert listener.packets[0] == struct.pack("!iiii", 16, 80877102, PID,
                                               KEY)
     assert conn._sock is None, "the connection must be closed"
-    assert "No such file" in text and "two cancels" in text, text
+    assert "No such file" in text and "after 2 cancel(s)" in text, text
     assert took < 8, took
     print("ok   no answer: a cancel at 1/2 and at 1/1 deadline, then close")
 
 
+def _waiting_run(key=True, send_fails=False):
+    """A load whose answer never comes; returns (error text, cancels,
+    connection, log records)."""
+    missing = "/nonexistent-py292/x.dat"
+    srv, conn = _setup(missing, answer=False)
+    listener = CancelListener()
+    a, b = socket.socketpair()
+    srv.usock = b
+    conn._usock = b
+    conn._backend_key_data = (PID, KEY) if key else None
+    port = listener.port
+    if send_fails:
+        def _refused(ticket):
+            raise core.InterfaceError("cancel request failed",
+                                      ConnectionRefusedError())
+        conn._send_cancel = _refused
+    conn._cancel_target = ("127.0.0.1", port)
+    conn._cancel_lock = threading.Lock()
+    conn._running = None
+    conn._running_cursor = None
+    conn._statement_seq = 0
+    conn._timed_out = None
+    records = []
+
+    class Grab(logging.Handler):
+        def emit(self, rec):
+            records.append(rec.getMessage())
+    h = Grab()
+    conn.log.addHandler(h)
+    old_level = conn.log.level
+    conn.log.setLevel(logging.WARNING)
+    old = core.DRAIN_SECONDS
+    core.DRAIN_SECONDS = 1.0
+    logging.disable(logging.NOTSET)
+    try:
+        try:
+            core.Cursor(conn).execute(LOAD_SQL % missing)
+        except core.Error as exc:
+            text = str(exc)
+        else:
+            raise AssertionError("no error")
+    finally:
+        logging.disable(logging.CRITICAL)
+        core.DRAIN_SECONDS = old
+        conn.log.removeHandler(h)
+        conn.log.setLevel(old_level)
+        listener.close()
+        a.close()
+    return text, listener.packets, conn, records
+
+
+def test_watchdog_without_cancel_key_warns_then_closes():
+    text, packets, conn, logs = _waiting_run(key=False)
+    assert packets == [], packets
+    assert conn._sock is None
+    assert "after 0 cancel(s)" in text, text
+    assert any("no cancel key" in m for m in logs), logs
+    assert any("last resort" in m and "#188" in m for m in logs), logs
+    print("ok   no cancel key: WARNINGs name it, close only as last resort")
+
+
+def test_watchdog_failed_cancel_sends_warn_then_close():
+    text, packets, conn, logs = _waiting_run(send_fails=True)
+    assert conn._sock is None
+    assert "after 0 cancel(s)" in text, text
+    assert sum("was not sent" in m for m in logs) == 2, logs
+    assert any("last resort" in m for m in logs), logs
+    print("ok   both cancel sends fail: WARNINGs, close as last resort")
+
+
+def test_old_guard_never_shuts_a_later_statement():
+    srv, conn = _setup("/x")
+    a, b = socket.socketpair()
+    conn._usock = b
+    conn._cancel_lock = threading.Lock()
+    conn._running = 1
+    conn._running_cursor = None
+    conn._statement_seq = 5
+    conn._timed_out = None
+    old = core.DRAIN_SECONDS
+    core.DRAIN_SECONDS = 0.4
+    try:
+        conn._start_load_guard()         # the guard of statement 1
+        old_guard = conn._load_guard
+        conn._running = 2                # a later statement runs
+        time.sleep(0.8)
+    finally:
+        core.DRAIN_SECONDS = old
+    assert not old_guard["fired"].is_set(), "old guard acted on statement 2"
+    b.settimeout(0.05)
+    try:
+        b.recv(1)
+    except socket.timeout:
+        pass                             # still open: no EOF
+    else:
+        raise AssertionError("the socket was shut down")
+    conn._stop_load_guard()
+    # execute stops a guard that an earlier call left.
+    conn._running = None
+    conn._start_load_guard()
+    g = conn._load_guard
+    cur = core.Cursor(conn)
+    cur.execute("select 4")
+    assert g["stopped"] and conn._load_guard is None
+    a.close()
+    b.close()
+    print("ok   an old guard never shuts down a later statement")
+
+
+def test_socket_error_in_data_write_is_not_a_load_error():
+    path = "/py292/ok.dat"
+    srv, conn = _setup(path, block=4)
+
+    def broken_write(buf):
+        if bytes(buf[:4]) == i32(core.EXTAB_SOCK_DATA):
+            raise ConnectionResetError(errno.ECONNRESET, "reset by peer")
+        return LoadNps.write(srv, buf)
+    conn._write = broken_write
+    with mock.patch("builtins.open",
+                    lambda n, *a, **k: io.BytesIO(b"1\n2\n")):
+        try:
+            core.Cursor(conn).execute(LOAD_SQL % path)
+        except core.ProgrammingError as exc:
+            raise AssertionError("reported as a load error: %s" % exc)
+        except (OSError, core.Error) as exc:
+            assert "external table load failed" not in str(exc), exc
+    assert conn._sock is None, "a lost link must close the connection"
+    assert conn._extab_load_error is None
+    assert not any(f[0] == core.EXTAB_SOCK_ERROR for f in srv.frames)
+    print("ok   a socket error in a DATA write is a lost link, not a "
+          "load error")
+
+
 if __name__ == "__main__":
-    import logging
     logging.disable(logging.CRITICAL)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
