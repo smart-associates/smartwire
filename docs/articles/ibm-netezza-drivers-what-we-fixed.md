@@ -18,14 +18,15 @@ We forked the four IBM projects because we needed them to work on both Netezza
 generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
 of what we changed and why. Every item was found by reading the source, by a
 security audit or by a live test, and every fix has a regression test. All of
-them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
+them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances, except
+where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.21 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-python` 1.17.6+smart.23 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.14 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.5 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.12 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-sqlalchemy` 11.1.1+smart.6 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 1.2+smart.14 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
@@ -198,6 +199,36 @@ answers `S` or `N`. An on-path attacker can change `S` to `N`.
 - **Both drivers** continued in cleartext on an `N` even when the caller had
   configured certificate verification. The attacker could then ask for the
   password in cleartext. With verification configured, an `N` is now fatal.
+- **nzgo** gave `sslmode=require` no effect on the request. The client sends
+  the TLS request from the key `securityLevel` only (`conn.go` line 3397).
+  It reads `sslmode` later, and only after the server has answered `S`
+  (`conn.go` line 3437, `ssl.go` line 40). With `sslmode=require` and no
+  `securityLevel`, the client asked for level 0, "prefer unsecured". The
+  appliance answered `N`, and the session ran in cleartext (`conn.go`
+  lines 3445-3449) although the caller had written `require`. The driver
+  also did not check the values: a misspelled `sslmode` failed only after an
+  `S`, and a wrong key was ignored. `doc.go` line 102 documents the key
+  `additionalLogPath`, but the code reads only `additionalLogFile`
+  (`conn.go` line 733), so the documented key did nothing. Now `sslmode`
+  `require`, `verify-ca` and `verify-full` ask for level 2, and an `N`
+  answer is an error before any login byte is sent. The driver refuses an
+  unknown key, an unknown value and a contradiction, such as `sslmode=disable`
+  with `securityLevel=3`, before it opens a socket. The error names the key
+  and the allowed values. `additionalLogPath` now works. We tested the TLS
+  path live on NPS 7.2 and NPS 11.2: `sslmode=require` with no `securityLevel`
+  gives a TLS connection, and `sslmode=disable` stays in cleartext.
+  A server without TLS 1.2 now refuses such a DSN, where it connected
+  in cleartext before.
+- **nzpy** did not check `securityLevel`. The option goes from `connect()`
+  (`__init__.py` line 50, default 0) to `i_pack` without a check
+  (`handshake.py` line 262). On our build, which has the same code path, we
+  measured on both appliances that `securityLevel=-1` connects in cleartext
+  with no error, and `True` means level 1, "only unsecured". The value `4`
+  gives "Error in handshake" with no reason, and the string `'2'`, for example
+  from a URL query, gives `struct.error`. A caller who computes the level
+  can lose TLS with no sign of it. `connect()` now accepts only the integers
+  0 to 3 and refuses the rest before any network I/O. The error names the
+  option and the valid values.
 - **nzpy** retried in cleartext after a TLS setup error, for example an
   unreadable CA file, even when verification was configured. It now raises.
 - **nzpy** never checked the server's host name: `check_hostname` was off on
@@ -291,7 +322,14 @@ had the same defect. nzalchemy also sent BEGIN on every pool checkout and
 dropped the AUTOCOMMIT setting. NPS has a second trap: after an error inside a
 transaction, it ignores every later statement and answers COMMIT with
 "COMMIT" while it rolls back. nzpy and nzgo reported that COMMIT as a
-success, so lost work read as committed. All four drivers now follow the
+success, so lost work read as committed. nzpy sends `commit` and checks
+nothing (`core.py` line 1659). nzgo checks only the command tag
+(`conn.go` lines 811-820), and that tag reads COMMIT. The server also sends
+the notice "transaction is aborted, COMMIT ignored; now accepting queries".
+Both drivers now read that notice, for `commit()` and for COMMIT, COMMIT
+WORK and END sent as SQL text. We tested this live on NPS 7.2 and NPS 11.2:
+the failure is hidden from the driver, the COMMIT reaches the server, and
+the driver raises SQLSTATE 40000. All four drivers now follow the
 transaction from the command tags. After an error, later statements raise
 SQLSTATE 25P02, and a commit rolls back and raises SQLSTATE 40000.
 
@@ -330,6 +368,19 @@ on both generations, including CJK, right-to-left text and emoji in NVARCHAR.
 or raised `UnboundLocalError` (IBM issue #61). TIMETZ values west of UTC
 rendered as `12:00+-5:30`.
 
+**nzalchemy URL options are all strings.** `create_connect_args` copies the
+URL query into the driver arguments as it is (`nzpy.py` lines 72-75:
+`opts.update(url.query)`). A value such as `?securityLevel=2` therefore
+reaches `connect()` as the string `'2'`, and the nzpy handshake raises
+`struct.error` (`handshake.py` line 262). We measured that error on our build
+before the fix, which has the same code. The URL form of the option never
+worked, and the same holds for any other typed option. The dialect now
+converts each query value by the type of the option's default in `connect()`,
+and a wrong type or a repeated option raises an error with the option
+name. We checked it live on NPS 7.2 and NPS 11.2: `?securityLevel=2` gives a TLS
+session, and `?securityLevel=1&tcp_keepalive=false` gives a cleartext session
+with keepalive off.
+
 **nzalchemy typed results.** Every typed fetch of a DateTime, Date, Time or
 float Numeric column raised `AttributeError`, because the result processors
 were defined but never exported. Once that was fixed, a second bug appeared:
@@ -345,6 +396,32 @@ fractions were read as digits, not microseconds, so `12:00:00.5` became
   then committed at once, and `rollback()` undid nothing.
 - The database name came from a system table that a least-privilege account
   cannot read, so those users could not connect at all.
+- `add_column()` and `train_test_split()` committed the caller's open
+  transaction. `add_column` calls `self.commit()` before and after the
+  `ALTER TABLE` (`base.py` lines 1378 and 1390) and once more at the end
+  (line 1412). `train_test_split` calls `idadf.commit()` in every mode
+  (`statistics.py` line 825). On a connection in manual-commit mode, the
+  earlier work was committed against the caller's wish, and a later
+  `rollback()` undid nothing. NPS refuses `ALTER TABLE ... ADD COLUMN` inside a
+  transaction block ("Add column may not be called in a transaction block",
+  live on NPS 7.2 and NPS 11.2), so `add_column` now raises a clear error on a
+  manual-commit connection before it sends or commits anything. An
+  autocommit connection works as before, and `train_test_split` commits only
+  an autocommit connection. In the live test on both appliances, a manual
+  connection kept its open INSERT uncommitted after the refusal, and
+  `rollback()` removed it. The same function also set the random column with
+  `RAND()` (`base.py` line 1397), a Db2 function that NPS does not have, so it
+  failed on NPS. It now uses `RANDOM()`.
+- On an ODBC connection, `ida_query(..., autocommit=True)` of a statement
+  with no result set called `idadb.commit()` in every mode (`sql.py`
+  line 122). A manual connection was committed against its caller's wish:
+  `DELETE`, then an `INSERT` with `autocommit=True`, then `rollback()` left
+  the `DELETE` in place. A failed ODBC statement also did not mark the
+  transaction, so a later `commit()` read as a success. The ODBC path now
+  follows the mode of its own connection, and a failed statement marks a
+  manual transaction as failed. We have an offline proof only, with a
+  recording `pyodbc` stand-in. Our lab has only a 32-bit Netezza ODBC driver,
+  so a live ODBC run is still owed.
 - Any error while `ida_query` fetched the first row read as "this statement
   returns no rows": a bare `except` returned None (`sql.py` lines 187-190).
   A failed fetch now raises.
@@ -361,6 +438,20 @@ dead connection held a CPU core at 100% until the process ended. `close()`
 left the TLS socket open after an upgrade. A refused login on NPS 11.2.1.14
 was reported as "server closed the connection", so a wrong password looked
 like a dead server.
+
+**A dead peer is found after hours (nzpy).** NPS sends no signal when a
+connection dies, for example behind a firewall that drops idle flows. nzpy
+sets only `SO_KEEPALIVE` (`core.py` lines 1228-1230) and no timing, so the
+operating system decides. On Linux the first probe goes out after 7200 s
+of idle time. A pool or a long gap between statements finds the loss only at
+the next statement, and a blocking read can wait for a long time. The driver
+now sets the idle time (60 s), the interval (15 s) and the probe count (4)
+through the options `tcp_keepalive_idle`, `tcp_keepalive_interval` and
+`tcp_keepalive_count`, so a dead peer is found in about two minutes. On
+older Windows the count cannot be set, and the driver logs a warning. We
+read the socket options back on NPS 7.2 and NPS 11.2, with and without TLS.
+We did not cut a live link to watch the probes act, so the detection time
+is the arithmetic of the settings.
 
 **A failed unload hangs (nzpy).** In an external-table unload, the server
 names the client-side file and waits for the client's status before it sends
@@ -562,9 +653,76 @@ a connection to SYSTEM can browse the tables of every other database. With
 principal. Without Kerberos, a missing user is a clear error before any
 network I/O.
 
+**Commit outcome after a lost connection.** When the connection breaks
+during COMMIT, the driver cannot know whether the server committed. `commit()`
+and `setAutoCommit(true)` now throw SQLSTATE 08007, "commit outcome unknown",
+and send no ROLLBACK on the dead socket. An error answer from the server is
+still 40000, because then the outcome is known. A COMMIT that the server
+answers with the tag ROLLBACK, or with the notice "COMMIT ignored", throws
+40000. This covers COMMIT, COMMIT WORK and END sent as SQL text too. NPS
+answers a COMMIT of a failed transaction with the tag COMMIT and the notice,
+so the notice path ran live on NPS 7.2 and NPS 11.2 (13 of 13 checks). A fake
+server proves the ROLLBACK-tag path and the lost connection, because a live
+run cannot safely cut the link in the middle of a COMMIT.
+
+**Extreme floating-point values.** On NPS 11.2 we measured that a bare number
+with more than 38 digits in its plain form fails with "make_const: numeric
+value out of range", and that `Float.MAX_VALUE` as `3.4028235E38` is above the
+limit for REAL. A `double` or `float` of that size now goes as
+`CAST('<text>' AS DOUBLE PRECISION)`. A value that fits keeps the bare form.
+One limit remains: NPS refuses a REAL denormal (`Float.MIN_VALUE`) in every
+form, with "underflow". A DOUBLE PRECISION column keeps it exactly.
+
+**Metadata and result types.** `getColumns` reports TIMESTAMP as type 93 and
+sets COLUMN_SIZE and DECIMAL_DIGITS for the types that have no `(n)`. The
+three key methods, `getImportedKeys`, `getExportedKeys` and
+`getCrossReference`, read `_v_relation_keydata` and give the update and
+delete rules, the key names and the deferrability. The database version
+numbers come from `version()`, and the driver version comes from the pom, so
+DBeaver shows the version of the jar. The driver maps the type OIDs that NPS
+7.2 and NPS 11.2 send (measured live) for TIMESTAMP, BYTEINT, TIMETZ and
+INTERVAL, and `getObject` returns the class that `getColumnClassName` names.
+`getBoolean` accepts `t`, `true`, `1`, `y`, `yes` and `on` and their
+opposites, and throws SQLSTATE 22018 for other text. These ran live on both
+appliances (15 of 15 and 16 of 16 checks). A check in DBeaver itself is still
+owed.
+
+**A failed local-file load keeps the session.** When a client file for an
+external table cannot be opened, or fails to read, the driver sends the
+server an error frame. Earlier builds sent the status, a message and the file
+name. We measured on NPS 11.2 with a raw wire capture that the server reads
+exactly 12 bytes after the status and treats the rest as a new command, so
+it ended the session. The driver now sends a fixed 12-byte frame with no path
+and no operating-system text, reads the server's answer to the end, and keeps
+the connection. The error that the caller sees names the local reason, the
+file and the server's text. A watchdog sends a cancel at 5 s and again at
+10 s before it closes the socket, in the order that keeps NPS 7.2 safe. We
+tested a missing file, a refused path, a read error after one 8 MiB block and a
+failed load in a transaction on NPS 11.2, and a missing file on NPS 7.2. The
+same session ran the next query. The watchdog against a server that never
+ends the load is proven only against a fake server.
+
+**TCP keepalive.** Keepalive is on by default with an idle time of 60 s, an
+interval of 15 s and 4 probes (`tcpKeepAliveIdle`, `tcpKeepAliveInterval`,
+`tcpKeepAliveCount`). `tcpKeepAlive=false` turns it off. The driver sets the
+values through `jdk.net.ExtendedSocketOptions` where the JDK and the platform
+allow it. Otherwise keepalive stays on with the operating-system values, and
+the driver logs one warning. A bad value gives SQLSTATE HY024 before a socket
+opens. We read the options back from the real socket on both appliances, with
+and without TLS (42 checks). A real dead peer found by keepalive is not tested.
+
+**Precision and scale in result metadata.** `ResultSetMetaData` now reports
+precision, scale and display size for NUMERIC, CHAR, VARCHAR, NCHAR, NVARCHAR
+and VARBINARY columns, and for the fixed-size types. The driver keeps the type
+modifier of the row description. The modifier has a server header: 16 bytes on
+NPS 11.2 and 12 bytes on NPS 7.2, as we measured. The driver measures the
+header at login. When it cannot, it reports 0, "not known". The values equal
+`getColumns` COLUMN_SIZE (122 checks on both appliances).
+
 **What it does not do yet.** Scrollable cursors and updatable result sets.
-Each missing method throws
-an exception that names it, so you never get a silent wrong answer.
+Each missing method throws an exception that names it, so you never get a
+silent wrong answer. `ResultSetMetaData.isNullable` still reports "unknown",
+because the row description has no nullability flag.
 
 ## How we found them
 

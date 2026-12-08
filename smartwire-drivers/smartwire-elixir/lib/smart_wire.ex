@@ -484,15 +484,35 @@ defmodule SmartWire do
     # completed, so the statement may have run to its end. Inside a
     # transaction its changes stay, and a later COMMIT commits them. The
     # error must not say only "cancelled".
+    # (#302) A COMMIT tag that arrived before the cancel means that COMMIT
+    # committed. When the COMMIT tag came last, the cancelled statement is
+    # that COMMIT, so the text says so. When a later statement sent no tag,
+    # the text names the earlier COMMIT and keeps "unknown" for that statement.
+    tx_hint =
+      if tx_open?(conn),
+        do: ". The transaction stays open: roll it back if you do not want its changes",
+        else: ""
+
+    co_now = co()
+
     what =
-      if server_msg,
-        do: " and was cancelled (#{server_msg})",
-        else:
+      cond do
+        server_msg ->
+          " and was cancelled (#{server_msg})"
+
+        co_now.commit_tags > 0 and co_now.after_commit ->
+          "; the driver sent a cancel request, but the server reported no cancel: the COMMIT " <>
+            "answered with the tag COMMIT before the cancel, so that COMMIT committed" <> tx_hint
+
+        co_now.commit_tags > 0 ->
+          "; the driver sent a cancel request, but the server reported no cancel: an earlier " <>
+            "COMMIT of this text committed, and the cancelled statement may have run to its " <>
+            "end: its outcome is unknown" <> tx_hint
+
+        true ->
           "; the driver sent a cancel request, but the server reported no cancel, so the " <>
-            "statement may have run to its end: its outcome is unknown" <>
-            if(tx_open?(conn),
-              do: ". The transaction stays open: roll it back if you do not want its changes",
-              else: "")
+            "statement may have run to its end: its outcome is unknown" <> tx_hint
+      end
 
     {:error, "timeout: the statement ran longer than #{conn.timeout} ms" <> what <> rolled}
   end
@@ -667,7 +687,11 @@ defmodule SmartWire do
       not c.sent -> msg
       c.commit_err -> if String.contains?(msg, c.commit_err), do: msg, else: c.commit_err <> "; also: " <> msg
       c.z_seen -> msg
-      ci_doubt or unanswered_commit?(c) -> @commit_unknown <> "; " <> msg
+      # (#302) A COMMIT tag of this text before the loss committed. Say so
+      # in front of the 08007 text. The 08007 text itself stays the same.
+      ci_doubt or unanswered_commit?(c) ->
+        earlier = if c.commit_tags > 0, do: "an earlier COMMIT of this text committed; ", else: ""
+        earlier <> @commit_unknown <> "; " <> msg
       c.commit_tags > 0 -> msg <> " (" <> @commit_done <> ")"
       true -> msg
     end
