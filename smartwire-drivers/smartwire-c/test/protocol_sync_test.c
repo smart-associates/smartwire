@@ -172,6 +172,23 @@ static void build_script(void)
     f = answer("END -- rb"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
     f = answer("SELECT 7 AS a; ROLLBACK");
         fr_select(f, "A", "7"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
+    /* (#282) NPS 7.2 and 11.2 answer the COMMIT of an aborted transaction
+     * with this notice and the tag COMMIT, and roll back (live text) */
+    f = answer("COMMIT -- ignored");
+        fr_s(f, 'N', "NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries\n");
+        fr_s(f, 'C', "COMMIT"); fr_Z(f);
+    f = answer("commit work -- lower");
+        fr_s(f, 'N', "NOTICE:  transaction is aborted, commit IGNORED; now accepting queries\n");
+        fr_s(f, 'C', "COMMIT"); fr_Z(f);
+    f = answer("SELECT 7 AS a; COMMIT -- ignored");
+        fr_select(f, "A", "7");
+        fr_s(f, 'N', "NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries\n");
+        fr_s(f, 'C', "COMMIT"); fr_Z(f);
+    /* the notice belongs to the statement before the COMMIT, not to it */
+    f = answer("SELECT 8 AS b; COMMIT -- other notice");
+        fr_s(f, 'N', "NOTICE:  COMMIT ignored by a test function\n");
+        fr_select(f, "B", "8");
+        fr_s(f, 'C', "COMMIT"); fr_Z(f);
     f = answer("NOTICE FLOOD");
         for (int i = 0; i < 105; i++) { char m[32]; sprintf(m, "NOTICE:  n%d\n", i); fr_s(f, 'N', m); }
         fr_s(f, 'C', "GROOM"); fr_Z(f);
@@ -619,6 +636,32 @@ static void new_api_cases(void)
           strstr(smartwire_error(C), "SQLSTATE 08007") &&
           !strstr(smartwire_error(C), "rolled back"),
           "T251_lost_connection_outcome_unknown [%s]", smartwire_error(C));
+    stop();
+
+    /* (#282) The notice "COMMIT ignored" (any case) on the answer to a COMMIT
+     * means the server rolled back: 40000, and the notice text is kept. */
+    const char *ign[] = { "COMMIT -- ignored", "commit work -- lower" };
+    for (int i = 0; i < 2; i++) {
+        start();
+        smartwire_result_free(smartwire_query(C, "BEGIN"));
+        r = smartwire_query(C, ign[i]);
+        CHECK(!r && strstr(smartwire_error(C), "rolled back, not committed") &&
+              strstr(smartwire_error(C), "SQLSTATE 40000") &&
+              strstr(smartwire_error(C), "now accepting queries") &&
+              smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE &&
+              smartwire_notice_count(C) == 1,
+              "T282_%s_is_an_error [%s]", ign[i], smartwire_error(C));
+        smartwire_result_free(r);
+        CHECK(q_value("SELECT 42", "42"), "T282_%s_then_in_step", ign[i]);
+        stop();
+    }
+    start();
+    r = smartwire_query(C, "SELECT 7 AS a; COMMIT -- ignored");
+    CHECK(!r && strstr(smartwire_error(C), "SQLSTATE 40000"),
+          "T282_multi_statement_commit_ignored [%s]", smartwire_error(C));
+    smartwire_result_free(r);
+    CHECK(q_value("SELECT 8 AS b; COMMIT -- other notice", "8"),
+          "T282_notice_of_another_statement_is_not_the_commit_answer");
     stop();
 
     /* last: before the fix these calls dereference NULL and crash */

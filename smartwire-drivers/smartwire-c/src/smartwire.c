@@ -1871,6 +1871,18 @@ static int sw_is_commit(const char *sql)
 {
     return sw_first_keyword_is(sql, "COMMIT") || sw_first_keyword_is(sql, "END");
 }
+/* (#282) needle in hay, ASCII case-insensitive (no strcasestr on every
+ * platform this library builds on). */
+static int sw_contains_ci(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *hay; hay++)
+        if (strncasecmp(hay, needle, n) == 0) return 1;
+    return 0;
+}
+#define SW_COMMIT_IGNORED "the transaction was rolled back, not committed: the " \
+                          "server ignored COMMIT (SQLSTATE 40000): %s"
+
 #define SW_COMMIT_UNKNOWN "commit outcome unknown: the answer to COMMIT broke off " \
                           "(SQLSTATE 08007)"
 #define SW_COMMIT_ROLLED_BACK "the transaction was rolled back, not committed: the " \
@@ -2036,6 +2048,9 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
      * connection. Every other failure lost the position. */
     int at_boundary = 0;
     int ntags = 0;             /* CommandComplete tags read so far (#251) */
+    /* (#282) A notice of the statement being read that says "COMMIT
+     * ignored"; empty between statements. */
+    char ignored[256] = "";
 
     for (;;) {
         int r = read_byte(c);
@@ -2289,8 +2304,22 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 sw_stmt_error(c, &have_err, "%s", SW_COMMIT_ROLLED_BACK);
                 smartwire_result_free(res); res = NULL;
                 free(body);
+                ignored[0] = 0;
                 continue;
             }
+            /* (#282) NPS 7.2 and 11.2 answer the COMMIT of a transaction that
+             * the server aborted with the tag COMMIT and the notice
+             * "transaction is aborted, COMMIT ignored; now accepting
+             * queries", and roll back. The tag alone reads as success, so
+             * the notice of THIS statement decides. */
+            if (strcmp(tag, "COMMIT") == 0 && ignored[0]) {
+                sw_stmt_error(c, &have_err, SW_COMMIT_IGNORED, ignored);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                ignored[0] = 0;
+                continue;
+            }
+            ignored[0] = 0;
             if (strcmp(tag, "*ABORT STATE*") == 0) {
                 /* The server ignored this statement: it must never read as
                  * success. Normally refused before the send (tx_failed); this
@@ -2333,6 +2362,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             sw_stmt_error(c, &have_err, "%s", nl);
             free(body);
             if (c->in_tx) c->tx_failed = 1;             /* (#153) */
+            ignored[0] = 0;                             /* (#282) */
             /* The failed statement's partial rows are not a result. */
             smartwire_result_free(res); res = NULL;
         } else if (r == 'N') {                          /* (#153) NoticeResponse */
@@ -2340,6 +2370,10 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             notice_add(c, (const char *)body);          /* text up to its NUL */
+            if (sw_contains_ci((const char *)body, "COMMIT ignored")) {
+                snprintf(ignored, sizeof ignored, "%s", (const char *)body);
+                ignored[strcspn(ignored, "\r\n")] = 0;
+            }
             free(body);
         } else if (r == 'P' || r == 'L') {              /* portal/log */
             int32_t len;

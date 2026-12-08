@@ -334,6 +334,10 @@ void smartwire_close(smartwire_conn *c);
  *     (SQLSTATE 40000)". A COMMIT whose answer breaks off (a lost
  *     connection, a broken message) returns NULL with "commit outcome
  *     unknown ... (SQLSTATE 08007)": it may or may not have committed.
+ *   - (#282) A COMMIT whose answer carries a notice that contains "COMMIT
+ *     ignored" (any case) returns NULL with "rolled back, not committed ...
+ *     (SQLSTATE 40000): <notice text>". NPS sends that notice with the tag
+ *     COMMIT when the server aborted the transaction and rolled it back.
  * A multi-statement string gives ONE result, by this rule:
  *   - the result of the LAST statement that returns rows (a SELECT, also
  *     with 0 rows); if no statement returns rows, the result of the last
