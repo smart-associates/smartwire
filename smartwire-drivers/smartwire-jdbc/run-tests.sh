@@ -73,6 +73,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Privs423Test
   biz.smartassociates.smartwire.jdbc.Lob403Test
   biz.smartassociates.smartwire.jdbc.Cancel465Test
+  biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -140,6 +141,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Lob403E2E:SMARTWIRE_TEST_HOSTS"
   # #465: timeout and cancel give 57014 on NPS 11.2 (skips NPS 7.x, #188).
   "biz.smartassociates.smartwire.jdbc.Cancel465E2E:SMARTWIRE_TEST_HOSTS"
+  # #464: DriverManager.setLoginTimeout(3) bounds a dead-host connect; a login to each appliance works.
+  "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

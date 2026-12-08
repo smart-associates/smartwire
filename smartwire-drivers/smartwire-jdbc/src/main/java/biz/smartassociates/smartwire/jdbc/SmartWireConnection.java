@@ -184,7 +184,11 @@ final class SmartWireConnection implements Connection {
         this.wire.sslVerify = p.sslVerify;
         this.wire.sslRootCert = p.sslRootCert;
         this.wire.localDataDir = p.localDataDir;
-        this.wire.loginTimeoutMs = (int) Math.min(Integer.MAX_VALUE, p.loginTimeoutSeconds * 1000L);   // #381
+        // #381: the URL key loginTimeout. #464: without it, the JDBC limit of
+        // DriverManager.setLoginTimeout applies. Before, the driver ignored
+        // that limit, and a connect to a dead host or a silent port hung.
+        int loginSeconds = p.loginTimeoutSeconds > 0 ? p.loginTimeoutSeconds : Math.max(0, DriverManager.getLoginTimeout());
+        this.wire.loginTimeoutMs = (int) Math.min(Integer.MAX_VALUE, loginSeconds * 1000L);
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
@@ -543,6 +547,8 @@ final class SmartWireConnection implements Connection {
      * reader can act on.
      */
     private static String describe(Exception e) {
+        if (e instanceof java.net.UnknownHostException)   // #464: the bare host name said nothing
+            return "unknown host '" + e.getMessage() + "' (the name does not resolve)";
         String m = e.getMessage();
         if (m != null && !m.isEmpty()) {
             return m;
