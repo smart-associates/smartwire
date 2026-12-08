@@ -24,7 +24,7 @@ class _Conn(object):
         self._sock = object()
         self.sent = []
 
-    def execute(self, cursor, operation, args):
+    def execute(self, cursor, operation, args, stream_rows=0):
         self.sent.append(operation)
 
 
