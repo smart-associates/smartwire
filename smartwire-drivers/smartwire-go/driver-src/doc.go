@@ -91,14 +91,20 @@ The following special connection parameters are supported:
   - host - The host to connect to. Values that start with / are for unix
     domain sockets. (default is localhost)
   - port - The port to bind to. (default is 5480)
-  - sslmode - Whether or not to use SSL (default is require)
+  - sslmode - Whether to demand TLS. With no sslmode, securityLevel
+    alone decides (default 0, prefer unsecured: usually cleartext).
+    require, verify-ca and verify-full demand TLS: securityLevel 0 then
+    asks for level 2, and a server that declines TLS gives an error
+    before any login data is sent.
   - sslcert - Cert file location. The file must contain PEM encoded data.
   - sslkey - Key file location. The file must contain PEM encoded data.
   - sslrootcert - The location of the root certificate file. The file
     must contain PEM encoded data.
   - logLevel - Log Level[Info/Debug/Fatal/Off]
   - logPath - Path to write log files
-  - additionalLogPath - Additional log file can be mentioned here or stdout
+  - additionalLogFile - Additional log file can be mentioned here or stdout
+    (additionalLogPath is an alias)
+  - securityLevel - 0, 1, 2 or 3 (see SecurityLevel above; default 0)
   - require_forward_secrecy - true refuses a TLS 1.2 session with the RSA
     key exchange (no forward secrecy) before any authentication data is
     sent. The default (false) connects and writes one WARNING line to
@@ -109,10 +115,17 @@ The following special connection parameters are supported:
 
 Valid values for sslmode are:
 
-  - disable - No SSL
-  - require - Always SSL (skip verification)
-  - verify-ca - Always SSL (verify that the certificate presented by the
+  - disable - No TLS request from sslmode (an error with securityLevel 2
+    or 3, require_forward_secrecy=true or sslrootcert)
+  - require - Always TLS (skip verification)
+  - verify-ca - Always TLS (verify that the certificate presented by the
     server was signed by a trusted CA)
+  - verify-full - Always TLS (verify the CA and the host name)
+
+An unknown key (key names are case sensitive), an sslmode or a
+securityLevel that is not in these lists, and sslmode require, verify-ca
+or verify-full with securityLevel=1 give an error before the driver
+connects.
 
 Use single quotes for values that contain whitespace:
 

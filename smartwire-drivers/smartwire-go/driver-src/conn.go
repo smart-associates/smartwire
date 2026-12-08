@@ -730,6 +730,12 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
+	// #226: NewConnector checks this too; a Connector made in another way
+	// must not reach the dial with an invalid sslmode or securityLevel.
+	if err = checkSecurityConfig(o); err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
+	}
 
 	cn.c, err = dial(ctx, c.dialer, o)
 	if err != nil {
@@ -922,6 +928,14 @@ func parseOpts(name string, o values) error {
 		o[string(keyRunes)] = string(valRunes)
 	}
 
+	// #226: doc.go (as in IBM nzgo) documents the key additionalLogPath,
+	// but the code read only additionalLogFile, so the documented key did
+	// nothing. additionalLogFile wins when both are set.
+	if _, ok := o["additionalLogFile"]; !ok {
+		if v, ok := o["additionalLogPath"]; ok {
+			o["additionalLogFile"] = v
+		}
+	}
 	err := elog.Initialize(o["logLevel"], o["logPath"], o["additionalLogFile"])
 	if err != nil {
 		return err
@@ -3655,15 +3669,12 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			 *      2	Preferred Secured session
 			 *      3	Only Secured session
 			 */
-			level := cn.opts["securityLevel"]
-			// #134 AMENDMENT 2: require_forward_secrecy demands TLS, so
-			// "prefer unsecured" (0, the default) asks for TLS like
-			// "prefer secured" (2). Level 1 was refused before the dial.
-			if req, _ := requireForwardSecrecy(cn.opts); req {
-				if n, _ := strconv.Atoi(strings.TrimSpace(level)); n == 0 {
-					level = "2"
-				}
-			}
+			// #134 AMENDMENT 2 and #226: require_forward_secrecy and an
+			// sslmode that demands TLS turn "prefer unsecured" (0, the
+			// default) into "prefer secured" (2). With level 0 the server
+			// answered 'N' and sslmode=require gave a cleartext session.
+			// Level 1 with such a setting was refused before the dial.
+			level := requestedSecurityLevel(cn.opts)
 			message = HSV2Msg{
 				opcode:  information,
 				payload: level,
@@ -3769,6 +3780,15 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				if req, _ := requireForwardSecrecy(cn.opts); req {
 					_ = cn.c.Close()
 					return false, errForwardSecrecyNeedsTLS()
+				}
+				// #226: sslmode=require demands TLS too. No statement runs
+				// yet, so the socket closes at once (no #188 cancel needed).
+				if tlsDemanded(cn.opts) {
+					_ = cn.c.Close()
+					return false, fmterrorf(
+						"server (or an on-path attacker) refused TLS ('N') but " +
+							"sslmode=require requests an encrypted session; refusing to " +
+							"continue in cleartext")
 				}
 				if information == HSV2_SSL_NEGOTIATE {
 					elog.Infoln(chopPath(funName()), "Attempting Unsecured session")

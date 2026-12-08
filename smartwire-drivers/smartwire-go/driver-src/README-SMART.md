@@ -270,6 +270,12 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
 
+## Unreleased (0.2.9) — security settings (#226)
+
+- **sslmode=require gives TLS.** The driver sent securityLevel 0 (prefer unsecured, the default), so NPS answered 'N' and the session was cleartext. Now `sslmode=require`, `verify-ca` and `verify-full` (and `sslrootcert`) ask for level 2 when `securityLevel` is absent or 0, and a 'N' answer is an error before any login data. **Behaviour change:** a server with no TLS 1.2 now refuses a DSN with `sslmode=require`; before, it connected in cleartext. With no `sslmode`, or `sslmode=disable`, nothing changes.
+- **Wrong settings fail before the dial.** An unknown key (key names are case sensitive: `securitylevel` and `sslmod` are refused, with a hint), an `sslmode` other than disable, require, verify-ca or verify-full, a `securityLevel` other than 0 to 3, and a contradiction (`sslmode=require` with `securityLevel=1`; `sslmode=disable` with level 2 or 3, `require_forward_secrecy=true` or `sslrootcert`) give an error that names the key and the allowed values. Before, they connected in cleartext.
+- **additionalLogPath** (the key that doc.go documents) is now an alias of `additionalLogFile`; before, it did nothing.
+
 ## Unreleased — transactions, result sets and notices (#152)
 
 - **Transactions.** NPS sends ReadyForQuery with no transaction status byte, so the driver keeps the state from the command tags (BEGIN, COMMIT, ROLLBACK, `*ABORT STATE*`) and from server errors. After an error in a transaction, every statement except ROLLBACK returns a `*smartwire.Error` with `Code` `25P02`, and the driver sends nothing. `Tx.Commit` (or `COMMIT` as SQL text) of such a transaction sends ROLLBACK and returns `Code` `40000`. `errors.Is(err, smartwire.ErrInFailedTransaction)` is true for both. Before, the statements and the commit returned nil and the data was lost.
