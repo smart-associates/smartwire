@@ -139,6 +139,12 @@ sub connect {
     my ($class, %o) = @_;
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $lvl = $o{security_level} // 0;
+    # #238: the level goes on the wire as an unsigned 32-bit number, so -1
+    # went out as 4294967295 and 4 reached the server, which answered with an
+    # error frame. Refuse a value outside 0 to 3 here, before any I/O.
+    Carp::croak("security_level must be 0, 1, 2 or 3 (got '$lvl')")
+        unless $lvl =~ /\A\s*([0-3])\s*\z/;
+    $lvl = $1 + 0;
     if ($require_fs) {
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
