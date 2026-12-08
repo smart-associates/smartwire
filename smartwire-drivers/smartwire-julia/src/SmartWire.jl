@@ -735,6 +735,19 @@ function close(c::Connection)
     close_now(c)
 end
 
+# (#237 review) The stream position of a running statement is lost. Close,
+# but send the CancelRequest first: NPS 7.2 restarts when a client closes its
+# socket under a running query. cancel() waits until the server has applied it.
+function abandon!(c::Connection)
+    c.closed && return
+    try
+        cancel(c)
+    catch e
+        @warn "smartwire: the CancelRequest before the close failed" exception = e
+    end
+    close_now(c)
+end
+
 function close_now(c::Connection)
     c.closed = true
     # (#237) The server rolls back an open transaction when the session ends.
@@ -1167,24 +1180,36 @@ function run_query(c::Connection, sql::String)
     dbos = nothing          # descriptor is per-statement
     unload_io = nothing
     err = nothing           # the FIRST server error; later ones are consequences
+    # (#237 review) True when the stream is at a message boundary: the last
+    # message was read whole. A decode error then leaves the stream in step.
+    pos_known = true
+    done = false            # 'Z' was read: the statement is over
 
     try
         while true
             c.at_boundary = true
             prefetch_message!(c)
             c.at_boundary = false
+            pos_known = false
             r = Char(read_byte(c))
             read_n(c, 4)    # 4-byte marker follows every control byte
+            # Every standard message is read whole before it is decoded, so a
+            # decode error (or a whole message of a type that does not belong
+            # here) leaves the stream at a message boundary.
+            body = UInt8[]
+            if occursin(r, STANDARD_TYPES)
+                body = read_body(c)
+                pos_known = true
+            end
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
+                done = true
                 # GH #5: the server is ready again, so the connection is back in
                 # sync and a recorded refusal can now be surfaced.
                 if c.ext_refused !== nothing
                     why = c.ext_refused
                     c.ext_refused = nothing
-                    read_body(c)
                     throw(SmartWireError(why))
                 end
-                read_body(c)
                 # A statement with rows but no tag still counts (not seen live).
                 err === nothing && (!isempty(columns) || !isempty(rows)) &&
                     push!(results, Result(columns, rows, count))
@@ -1194,10 +1219,8 @@ function run_query(c::Connection, sql::String)
                 # every other message: marker, int32 length 1, one NUL byte, then
                 # 'Z' follows. The old code returned here and left the body and
                 # the 'Z' in the stream, so every later call read the answer of
-                # the call before it. It gives no result.
-                read_body(c)
+                # the call before it. It gives no result. (The body is read above.)
             elseif r == 'T' # row descriptor
-                body = read_body(c)
                 columns = Tuple{String,Int32}[]   # (#237) a new statement
                 rows = Vector{Union{String,Missing}}[]
                 p = 1
@@ -1210,7 +1233,6 @@ function run_query(c::Connection, sql::String)
                     push!(columns, (name, oid))
                 end
             elseif r == 'D' # PG-style row: bitmap (MSB first) + len-prefixed values
-                body = read_body(c)
                 n = length(columns)
                 bm = body[1:cld(n, 8)]
                 p = length(bm) + 1
@@ -1224,13 +1246,12 @@ function run_query(c::Connection, sql::String)
                 end
                 push!(rows, row)
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
-                dbos = dbos_parse(read_body(c))
+                dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
-                body = read_body(c)
                 dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
                 push!(rows, dbos_decode(dbos, body, length(columns)))
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
-                tag = split(String(read_body(c)), '\0')[1]
+                tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
                 if strip(tag) == ABORT_STATE_TAG
                     # (#237) The server ignored this statement: it must never
@@ -1257,26 +1278,32 @@ function run_query(c::Connection, sql::String)
                 # Server error. Keep reading to ReadyForQuery BEFORE the call
                 # fails, or the connection desyncs one message per statement.
                 # The loop does that.
-                emsg = strip(split(String(read_body(c)), '\0')[1])
+                emsg = strip(split(String(body), '\0')[1])
                 err === nothing && (err = String(emsg))
                 c.in_tx && (c.tx_failed = true)     # (#237)
                 # The failed statement's partial rows are not a result.
                 columns = Tuple{String,Int32}[]
                 rows = Vector{Union{String,Missing}}[]
                 count = -1
-            elseif r in ('N', 'P', 'L')   # notice / portal / log
-                read_body(c)
+            elseif r in ('N', 'P', 'L')   # notice / portal / log: body read above
             # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
             elseif r == 'u'
                 unload_io = ext_unload_init(c)
             elseif r == 'U'
                 unload_io === nothing && throw(SmartWireError("'U' before 'u'"))
-                ext_unload_data(c, unload_io)
+                why = ext_unload_data(c, unload_io)
                 unload_io = nothing
+                if why !== nothing
+                    # The error record was read whole: a message boundary.
+                    pos_known = true
+                    throw(SmartWireError(why))
+                end
             elseif r == 'l'
                 ext_load_file(c)
             elseif r == 'x'
                 read_n(c, 4)
+                # The abort was read whole; the server then sends 'E' and 'Z'.
+                pos_known = true
                 throw(SmartWireError("external table: cancelled by server (parser abort)"))
             elseif r == 'e'
                 ext_receive_log(c)
@@ -1288,7 +1315,7 @@ function run_query(c::Connection, sql::String)
         # #188: an interrupt (Ctrl-C, or an InterruptException scheduled by a
         # timer) while the driver waits for the next message: cancel and
         # drain, then raise the interrupt. Anywhere else the read position is
-        # unknown, so the only safe end is a close.
+        # unknown, so the only safe end is a cancel and a close.
         if e isa InterruptException && !c.closed
             if c.close_requested
                 close_now(c)     # close() from another task gave up waiting
@@ -1297,10 +1324,35 @@ function run_query(c::Connection, sql::String)
                 recover!(c, sql)
             else
                 @warn "smartwire: interrupted in the middle of a server message; closing the connection"
-                close_now(c)
+                abandon!(c)
             end
+            throw(e)
         end
-        throw(e)
+        # The statement is over, or the connection is already closed: the
+        # error is the answer (a refusal recorded at 'Z', #29, a closed link).
+        (done || c.closed) && rethrow()
+        # (#237 review) A protocol or decode error between the send and 'Z'.
+        # Before this guard the driver threw and kept the connection with the
+        # rest of the answer unread, so the NEXT call read the answer of this
+        # one. NPS 7.2 restarts when a client closes under a running query,
+        # so a close always comes after the cancel (rule of Python
+        # _recover_stream #188 and C #153).
+        msg = e isa SmartWireError ? e.msg : "protocol error: " * sprint(showerror, e)
+        if pos_known
+            # At a message boundary: cancel, drain to 'Z' within the drain
+            # deadline, and keep the connection. recover! closes it when the
+            # drain fails.
+            recover!(c, sql)
+        else
+            # Inside a message (or the link failed): the position is lost.
+            abandon!(c)
+        end
+        # The statement failed: an open transaction is failed too. A closed
+        # session has no transaction (close_now clears the flags).
+        c.in_tx && (c.tx_failed = true)
+        c.closed && !endswith(msg, "the connection is closed") &&
+            (msg *= "; the connection is closed")
+        throw(SmartWireError(msg))
     finally
         c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
@@ -1825,7 +1877,7 @@ function ext_unload_data(c::Connection, io)
             if status == EXTAB_DATA
                 write(io, read_n(c, read_i32(c)))
             elseif status == EXTAB_DONE
-                return
+                return nothing
             elseif status == EXTAB_ERROR
                 # (two u16-length-prefixed strings: message + object). The
                 # old l1 parse used only the FIRST byte of the u16 and OR'd a
@@ -1836,9 +1888,11 @@ function ext_unload_data(c::Connection, io)
                 emsg = String(read_n(c, l1))
                 b = read_n(c, 2); l2 = (Int(b[1]) << 8) | Int(b[2])
                 eobj = String(read_n(c, l2))
-                throw(SmartWireError("external table unload failed: $emsg ($eobj)"))
+                # Returned, not thrown: run_query knows that the record was
+                # read whole, so the stream is at a message boundary.
+                return "external table unload failed: $emsg ($eobj)"
             else
-                return                 # unknown status ends the stream
+                return nothing         # unknown status ends the stream
             end
         end
     finally
@@ -1854,7 +1908,8 @@ function read_ext_cname(c::Connection)
     while (b = read_byte(c)) != 0x00
         push!(name, b)
         if length(name) >= MAX_EXT_NAME
-            try close(c) catch end
+            # (#237 review) No close here: run_query cancels first, then
+            # closes (a bare close under a running query restarts NPS 7.2).
             throw(SmartWireError("malformed server message: external table file name longer than $MAX_EXT_NAME bytes; the connection is closed"))
         end
     end
