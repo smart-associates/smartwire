@@ -226,6 +226,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/null_numeric_338_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reflection_339_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -499,4 +501,10 @@ jobs:
       - run: Rscript test/local_data_dir_51_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/ext_url_scheme_62_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/exttab_load_fail_292_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/cancel_notes_318_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/cancel_close_263_test.R
         working-directory: smartwire-drivers/smartwire-r
