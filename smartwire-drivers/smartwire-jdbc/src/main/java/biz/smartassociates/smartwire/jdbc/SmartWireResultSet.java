@@ -210,21 +210,31 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         BigDecimal b = getBigDecimal(c); return b == null ? null : b.setScale(scale, java.math.RoundingMode.HALF_UP);
     }
 
-    /** yyyy-mm-dd, also the date part of a timestamp. */
-    private static final java.util.regex.Pattern DATE = java.util.regex.Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})(?:[ T].*)?$");
     /** hh:mm:ss, alone or after the date of a timestamp; a fraction may follow. A zone
      *  offset (TIMETZ) does not match: dropping it would return a wrong time (review). */
     private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?$");
 
-    @Override public Date getDate(int c) throws SQLException {
+    @Override public Date getDate(int c) throws SQLException { return getDate(c, (Calendar) null); }
+
+    /**
+     * #359: the date fields of the server text in the zone of cal (the JVM
+     * default zone when cal is null). A BC value gives a java.sql.Date before
+     * year 1 (GregorianCalendar ERA=BC); #357 refused it with 22007 because
+     * Date.valueOf cannot hold the era. A timestamp gives its date part.
+     */
+    @Override public Date getDate(int c, Calendar cal) throws SQLException {
         String v = cell(c);
         if (v == null) return null;
         String t = v.trim();
-        java.util.regex.Matcher m = DATE.matcher(t);
-        if (t.endsWith(" BC")) throw cannotConvert(c, "Date", t, "22007", null);   // java.sql.Date has no era: never return the AD date
-        try { if (m.matches()) return Date.valueOf(m.group(1)); }
+        try { return Temporal.date(fields(c, t, "Date"), cal); }
         catch (IllegalArgumentException e) { throw cannotConvert(c, "Date", t, "22007", e); }
-        throw cannotConvert(c, "Date", t, "22007", null);
+    }
+
+    /** #359: the fields of a date or timestamp text, else 22007. */
+    private Temporal.Fields fields(int c, String t, String type) throws SQLException {
+        Temporal.Fields f = Temporal.parse(t);
+        if (f == null) throw cannotConvert(c, type, t, "22007", null);
+        return f;
     }
 
     @Override public Time getTime(int c) throws SQLException {
@@ -263,15 +273,76 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         } catch (RuntimeException e) { throw cannotConvert(c, "OffsetTime", t, "22007", e); }
     }
 
-    @Override public Timestamp getTimestamp(int c) throws SQLException {
+    @Override public Timestamp getTimestamp(int c) throws SQLException { return getTimestamp(c, (Calendar) null); }
+
+    /** #359: the fields of the server text in the zone of cal; a BC value keeps its era (see getDate). */
+    @Override public Timestamp getTimestamp(int c, Calendar cal) throws SQLException {
         String v = cell(c);
         if (v == null) return null;
         String t = v.trim();
-        if (t.endsWith(" BC")) throw cannotConvert(c, "Timestamp", t, "22007", null);
+        try { return Temporal.timestamp(fields(c, t, "Timestamp"), cal); }
+        catch (IllegalArgumentException e) { throw cannotConvert(c, "Timestamp", t, "22007", e); }
+    }
+
+    /** #359: the time of day in the zone of cal, with the milliseconds. */
+    @Override public Time getTime(int c, Calendar cal) throws SQLException {
+        if (cal == null) return getTime(c);
+        java.time.LocalTime lt = localTime(c);
+        return lt == null ? null : Temporal.time(lt, cal);
+    }
+
+    private java.time.LocalTime localTime(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return null;
+        String t = v.trim();
+        java.util.regex.Matcher m = TIME.matcher(t);
+        try { if (m.matches()) return java.time.LocalTime.parse(m.group(1) + (m.group(2) == null ? "" : "." + m.group(2))); }
+        catch (RuntimeException e) { throw cannotConvert(c, "LocalTime", t, "22007", e); }
+        throw cannotConvert(c, "LocalTime", t, "22007", null);
+    }
+
+    /**
+     * #359: JDBC 4.2 getObject(col, Class). DATE gives LocalDate, TIME gives
+     * LocalTime, TIMESTAMP gives LocalDateTime, TIMETZ gives OffsetTime (with
+     * the proleptic year for BC: 44 BC is year -43). NPS TIMESTAMP has no
+     * zone, so OffsetDateTime reads it at UTC, as pgjdbc does. A class that
+     * has no conversion throws 22018; it never returns null or a guess.
+     */
+    @Override public <T> T getObject(int c, Class<T> type) throws SQLException {
+        if (type == null) throw new SQLException("getObject: type is null", "HY009");
+        String v = cell(c);
+        if (v == null) { lastWasNull = true; return null; }
+        String t = v.trim();
+        Object o;
         try {
-            if (DATE.matcher(t).matches() && t.length() == 10) return Timestamp.valueOf(t + " 00:00:00");
-            return Timestamp.valueOf(t.replace('T', ' '));
-        } catch (IllegalArgumentException e) { throw cannotConvert(c, "Timestamp", t, "22007", e); }
+            if (type == java.time.LocalDate.class) o = Temporal.localDate(fields(c, t, "LocalDate"));
+            else if (type == java.time.LocalDateTime.class) o = Temporal.localDateTime(fields(c, t, "LocalDateTime"));
+            else if (type == java.time.OffsetDateTime.class)
+                o = Temporal.localDateTime(fields(c, t, "OffsetDateTime")).atOffset(java.time.ZoneOffset.UTC);
+            else if (type == java.time.LocalTime.class) o = localTime(c);
+            else if (type == java.time.OffsetTime.class) o = offsetTime(c, v);
+            else if (type == String.class) o = getString(c);
+            else if (type == Integer.class) o = getInt(c);
+            else if (type == Long.class) o = getLong(c);
+            else if (type == Short.class) o = getShort(c);
+            else if (type == Byte.class) o = getByte(c);
+            else if (type == Double.class) o = getDouble(c);
+            else if (type == Float.class) o = getFloat(c);
+            else if (type == Boolean.class) o = getBoolean(c);
+            else if (type == BigDecimal.class) o = getBigDecimal(c);
+            else if (type == java.math.BigInteger.class) o = getBigDecimal(c).toBigIntegerExact();
+            else if (type == Date.class) o = getDate(c);
+            else if (type == Time.class) o = getTime(c);
+            else if (type == Timestamp.class) o = getTimestamp(c);
+            else if (type == byte[].class) o = getBytes(c);
+            else if (type.isInstance(getObject(c))) o = getObject(c);
+            else throw cannotConvert(c, type.getName(), t, "22018", null);
+        } catch (java.time.DateTimeException e) {
+            throw cannotConvert(c, type.getSimpleName(), t, "22007", e);
+        } catch (ArithmeticException e) {
+            throw cannotConvert(c, type.getSimpleName(), t, "22018", e);
+        }
+        return type.cast(o);
     }
 
     @Override
@@ -314,6 +385,10 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public Time getTime(String c) throws SQLException { return getTime(findColumn(c)); }
     @Override public Timestamp getTimestamp(String c) throws SQLException { return getTimestamp(findColumn(c)); }
     @Override public Object getObject(String c) throws SQLException { return getObject(findColumn(c)); }
+    @Override public <T> T getObject(String c, Class<T> type) throws SQLException { return getObject(findColumn(c), type); }
+    @Override public Date getDate(String c, Calendar cal) throws SQLException { return getDate(findColumn(c), cal); }
+    @Override public Time getTime(String c, Calendar cal) throws SQLException { return getTime(findColumn(c), cal); }
+    @Override public Timestamp getTimestamp(String c, Calendar cal) throws SQLException { return getTimestamp(findColumn(c), cal); }
 
     // ---- metadata / misc ---------------------------------------------------
 
