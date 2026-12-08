@@ -155,7 +155,7 @@ that file's "---- Kerberos ----" section for the byte-level narrative.
 
 The version stub said `1.17.2+…` while the fork base was already IBM
 master commit 76434bb (v1.17.6 + housekeeping). Relabelled to
-`1.17.6+smart.27` so the base segment tells the truth; also added
+`1.17.6+smart.5` so the base segment tells the truth; also added
 per-file modification notices (Apache-2.0 §4(b)) and corrected the
 wheel's licence metadata (`license="IBM"`/BSD classifier → Apache-2.0,
 matching the shipped LICENSE). Because the base was cut AFTER upstream's
