@@ -199,7 +199,7 @@ class Result:
     ST_GEOMETRY), str for the other types (CHAR, NCHAR, INTERVAL, TIME WITH
     TIME ZONE); None = SQL NULL. A BC DATE or TIMESTAMP raises SmartWireError
     (sqlstate 22008). connect(text_values=True) gives str as the appliance's
-    text format, the form of 0.3.7 and older. `update_count` is the affected-row count for DML (-1 if the
+    text format, the form of 0.3.8 and older. `update_count` is the affected-row count for DML (-1 if the
     command tag carried none). `command_tag` is the server's tag for the
     statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
     the server notices of the statement (EXPLAIN plans, SHOW answers,
@@ -575,7 +575,7 @@ class Connection:
         self.database = database
         self.user = user
         self._dbos: Optional[_Dbos] = None
-        # #453: True gives every value as str (the form of 0.3.7 and older).
+        # #453: True gives every value as str (the form of 0.3.8 and older).
         self._text_values = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
         # sent, then query() reads the server's answer and raises this. The
