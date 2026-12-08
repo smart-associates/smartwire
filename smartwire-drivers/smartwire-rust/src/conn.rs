@@ -476,6 +476,9 @@ pub struct Connection {
     /// (#282) A notice with "COMMIT ignored" of the statement whose command
     /// tag is not read yet. Kept apart from `notices`, which drop the oldest.
     commit_ignored: Option<String>,
+    /// (#273) A handle on the socket for the receive timeout of the
+    /// handshake error reader. `Some` only while `connect` runs.
+    hs_ctl: Option<Box<dyn cancel::SockCtl>>,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -499,6 +502,9 @@ const MAX_EXT_NAME: usize = 65536;           // (#95) NUL-terminated ext name
 const MAX_EXT_BLOCK: i32 = 1 << 24;           // 16 MiB, as in the C driver
 const MAX_DBOS_FIELD_SIZE: i32 = 65536;       // a Netezza row is at most 64 KiB
 const MALFORMED: &str = "malformed server message: ";
+/// (#273) The longest handshake error text, and the one deadline for reading it.
+const MAX_HS_ERROR: usize = 1 << 20;
+const HS_ERROR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// (#134) Shuts the socket down when `connect` fails, so a refusal never
 /// leaves the session open at the server. `connect` disarms it on success.
 struct ShutdownOnError(Option<TcpStream>);
@@ -697,33 +703,90 @@ impl Connection {
         self.s.read_exact(&mut buf)?;
         Ok(buf)
     }
-    /// One read() of at most `cap` bytes — for the auth-failure text, whose
-    /// length is not framed. read_exact here either hung (server holding the
-    /// socket open) or discarded the partial bytes via unwrap_or_default
-    /// (server closing after the error), reporting "authentication failed: "
-    /// with the reason lost. Same approach as the C port's single short read.
-    fn read_up_to(&mut self, cap: usize) -> Vec<u8> {
-        let mut buf = vec![0u8; cap];
-        match self.s.read(&mut buf) {
-            Ok(n) => { buf.truncate(n); buf }
-            Err(_) => Vec::new(),
-        }
-    }
     fn read_i32(&mut self) -> Result<i32> {
         let b = self.read_n(4)?;
         Ok(i32::from_be_bytes(b.try_into().unwrap()))
     }
     /// A handshake/auth step that expects a specific frame and gets 'E'
-    /// instead is being handed the server's own explanation of why — read
-    /// the ErrorResponse body and surface it, instead of reporting only
-    /// the frame letter. Live case: GSS auth against a user pinned to AUTH
-    /// LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
-    /// the appliance's own message and costing four rounds of guessing
-    /// before the real cause (visible in that discarded text) was found by
-    /// hand. Reused at every handshake/auth "unexpected frame" site.
+    /// instead is being handed the server's own explanation of why. Read
+    /// the text and surface it, instead of reporting only the frame letter.
+    /// Live case: GSS auth against a user pinned to AUTH LOCAL showed only
+    /// "expected 'R' continuation, got 0x45". Reused at every handshake and
+    /// auth "unexpected frame" site, and at the end of the login.
+    ///
+    /// (#273) The text after a handshake 'E' has three shapes (measured on
+    /// NPS 7.2 and 11.2, and in the Julia, Ruby and C drivers):
+    /// - bare text up to a NUL (the secure-session refusal, a bad password);
+    /// - a marker (0x00000000 or 0xFFFFFFFF), an int32 length and the text
+    ///   (a wrong database name after the login: `FATAL 1:  Database "X"
+    ///   does not exist.`);
+    /// - an int32 length and the text.
+    /// Bare text never starts with 0x00 or 0xFF, and a length below 16 MiB
+    /// always starts with 0x00, so the first byte decides. The reader never
+    /// reads past the frame, and the whole read has ONE deadline
+    /// ([`HS_ERROR_DEADLINE`]), so a server that keeps the socket open
+    /// cannot block it. The old reader took the first four text bytes as a
+    /// length for the bare form, and gave "/FATAL ..." or an empty reason
+    /// for the framed form.
     fn read_error_body(&mut self) -> Result<String> {
-        let body = self.read_body()?;
-        Ok(String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string())
+        let end = std::time::Instant::now() + HS_ERROR_DEADLINE;
+        let b1 = self.hs_fill(1, end);
+        let body: Vec<u8> = match b1.first().copied() {
+            None => Vec::new(),                       // closed right after 'E': no reason
+            Some(b) if b != 0x00 && b != 0xFF => {    // bare text
+                let mut text = b1;
+                while text.last() != Some(&0) && text.len() < MAX_HS_ERROR {
+                    let next = self.hs_fill(1, end);
+                    if next.is_empty() { break; }     // closed after the text, no NUL: keep it
+                    text.extend(next);
+                }
+                text
+            }
+            Some(_) => {                              // a marker or a length
+                let mut head = b1;
+                head.extend(self.hs_fill(3, end));
+                if head.len() < 4 { Vec::new() } else {
+                    let mut len = i32::from_be_bytes(head[..4].try_into().unwrap());
+                    if len == 0 || len == -1 {        // that was the marker (or a length of 0)
+                        let l = self.hs_fill(4, end);
+                        len = if l.len() < 4 { 0 } else { i32::from_be_bytes(l.try_into().unwrap()) };
+                    }
+                    if len < 0 || len as usize > MAX_HS_ERROR {
+                        return Err(malformed(format!("error message length {len} out of range")));
+                    }
+                    self.hs_fill(len as usize, end)
+                }
+            }
+        };
+        let text = String::from_utf8_lossy(&body);
+        let text = text.split('\0').next().unwrap_or("").trim();
+        // An empty text must still say what failed: never "failed: " alone.
+        Ok(if text.is_empty() {
+            "the server gave no reason (check the database name, the user name and the password)".into()
+        } else { text.to_string() })
+    }
+
+    /// Read up to `n` bytes before the instant `end`. It stops early at EOF,
+    /// at an error and at the deadline, and returns what it has.
+    fn hs_fill(&mut self, n: usize, end: std::time::Instant) -> Vec<u8> {
+        let mut buf = vec![0u8; n];
+        let mut got = 0;
+        while got < n {
+            let now = std::time::Instant::now();
+            if now >= end { break; }
+            if let Some(ctl) = &self.hs_ctl {
+                if ctl.set_read_timeout(Some((end - now).max(std::time::Duration::from_millis(1)))).is_err() { break; }
+            }
+            match self.s.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+        buf.truncate(got);
+        buf
     }
 
     fn expect_n(&mut self, step: &str) -> Result<()> {
@@ -948,6 +1011,11 @@ impl Connection {
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
         let fd = -1;
+        // (#273) A second clone sets the receive timeout of the handshake
+        // error reader. Dropped when the login ends.
+        let hs_ctl: Option<Box<dyn cancel::SockCtl>> = Some(Box::new(ctl.try_clone()
+            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket for the error reader: {e}",
+                                       opts.host, opts.port)))?));
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
@@ -955,7 +1023,7 @@ impl Connection {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(), commit_answer: None, commit_ignored: None,
+            run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1115,9 +1183,8 @@ impl Connection {
                 }
                 b'Z' => break,
                 b'E' => {
-                    let e = c.read_up_to(500);
-                    return Err(Error(format!("authentication failed: {}",
-                        String::from_utf8_lossy(&e).trim_matches('\0').trim())));
+                    let msg = c.read_error_body()?;
+                    return Err(Error(format!("authentication failed: {msg}")));
                 }
                 _ => {}
             }
@@ -1128,6 +1195,7 @@ impl Connection {
         c.query("set nz_encoding to 'utf8'")?;
         c.query("set DateStyle to 'ISO'")?;
         // (#188) From now on every read goes through the deadline stream.
+        c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
@@ -2592,7 +2660,7 @@ mod tests {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(), commit_answer: None, commit_ignored: None,
+            run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl: None,
         }
     }
 
@@ -2967,6 +3035,101 @@ mod tests {
         assert!(l.accept().is_err(), "no connection may reach the server");
     }
 
+    /// (#273) The text of an 'E' after AUTH_OK in all three shapes, as NPS
+    /// sends them: bare text, a marker + int32 length + text, an int32
+    /// length + text. A wrong database name gives the framed shape. The old
+    /// reader gave "/FATAL ..." for it (the first length byte kept).
+    #[test]
+    fn login_error_text_is_read_in_every_shape() {
+        let text = "FATAL 1:  Database \"NOSUCHDB\" does not exist.";
+        let framed = |marker: [u8; 4]| {
+            let mut f = marker.to_vec();
+            f.extend_from_slice(&((text.len() + 1) as i32).to_be_bytes());
+            f.extend_from_slice(text.as_bytes());
+            f.push(0);
+            f
+        };
+        let mut bare = text.as_bytes().to_vec(); bare.push(0);
+        let mut len_only = ((text.len() + 1) as i32).to_be_bytes().to_vec();
+        len_only.extend_from_slice(text.as_bytes()); len_only.push(0);
+        let shapes: Vec<(&str, Vec<u8>)> = vec![
+            ("bare", bare.clone()), ("zero marker", framed([0, 0, 0, 0])),
+            ("ff marker", framed([0xFF; 4])), ("length only", len_only),
+            ("bare, no NUL, then close", text.as_bytes().to_vec()),
+        ];
+        for (what, shape) in shapes {
+            let mut tail = vec![b'R', 0, 0, 0, 0, b'E'];
+            tail.extend(shape);
+            let mut o = opts_for(serve_auth(tail));
+            o.database = "NOSUCHDB".into();
+            let e = Connection::connect(&o).err().expect("refused");
+            assert_eq!(e.0, format!("authentication failed: {text}"), "{what}");
+        }
+    }
+
+    /// (#273) An 'E' with no text at all still says what failed, and a
+    /// frame is never read past: bytes after the frame stay unread.
+    #[test]
+    fn login_error_with_no_text_names_the_causes() {
+        for (what, shape) in [("empty frame", vec![0u8, 0, 0, 0, 0, 0, 0, 1, 0]),
+                              ("closed after E", vec![])] {
+            let mut tail = vec![b'R', 0, 0, 0, 0, b'E'];
+            tail.extend(shape);
+            let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
+            assert!(e.0.contains("the server gave no reason") && e.0.contains("database name"), "{what}: {}", e.0);
+        }
+    }
+
+    /// (#273) The reader stops at the end of a frame: the bytes after it
+    /// (here a second text) are not part of the reason.
+    #[test]
+    fn login_error_reader_stops_at_the_frame_end() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(cli);
+        let mut f = vec![0u8, 0, 0, 0];
+        f.extend_from_slice(&5i32.to_be_bytes());
+        f.extend_from_slice(b"one\0\0");
+        f.extend_from_slice(b"AFTER");
+        srv.write_all(&f).unwrap();
+        assert_eq!(c.read_error_body().unwrap(), "one");
+        let rest = c.read_n(5).unwrap();
+        assert_eq!(rest, b"AFTER", "the reader read past the frame");
+    }
+
+    /// (#273) A length out of range is a protocol error, not an allocation.
+    #[test]
+    fn login_error_length_out_of_range_is_refused() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(cli);
+        let mut g = vec![0u8, 0, 0, 0];                       // marker
+        g.extend_from_slice(&((MAX_HS_ERROR as i32) + 1).to_be_bytes());
+        srv.write_all(&g).unwrap();
+        assert!(c.read_error_body().unwrap_err().0.contains("out of range"));
+    }
+
+    /// (#273) ONE deadline: a server that sends part of the text and keeps
+    /// the socket open cannot block the reader past the deadline. The text
+    /// read so far is kept. (This test takes the 5 s deadline.)
+    #[test]
+    fn login_error_reader_has_a_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            for _ in 0..7 { read_frame(&mut s).unwrap(); s.write_all(b"N").unwrap(); }
+            read_frame(&mut s).unwrap();
+            s.write_all(&[b'R', 0, 0, 0, 0, b'E']).unwrap();
+            s.write_all(b"FATAL 1:  Datab").unwrap();            // no NUL, socket stays open
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        let t = std::time::Instant::now();
+        let e = Connection::connect(&opts_for(port)).err().expect("refused");
+        let took = t.elapsed();
+        assert_eq!(e.0, "authentication failed: FATAL 1:  Datab", "{}", e.0);
+        assert!(took >= std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(7), "{took:?}");
+        h.join().unwrap();
+    }
+
     /// (#42) Kerberos requested, server answers 'R'+AUTH_OK with no exchange.
     #[test]
     fn kerberos_refuses_bare_auth_ok() {
@@ -3292,6 +3455,29 @@ mod tests {
             let c2 = Connection::connect(&o).unwrap();
             assert_eq!(keepalive::read_back(c2.fd).0, 0, "{host}: off");
             println!("[{host}] PASS: keepalive 60/15/4 on the live socket, off when asked");
+        }
+    }
+
+    /// (#273) Live: a wrong database name shows the server's reason, and a
+    /// wrong password still shows its own. Run:
+    /// `cargo test live_273 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_273_wrong_database_shows_the_reason() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        for host in hosts.split(',') {
+            let t = std::time::Instant::now();
+            let opts = ConnectOpts::new(host, "SW273_NO_SUCH_DB", &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let e = Connection::connect(&opts).err().expect("a wrong database must be refused");
+            println!("[{host}] wrong database: {}", e.0);
+            assert_eq!(e.0, "authentication failed: FATAL 1:  Database \"SW273_NO_SUCH_DB\" does not exist.", "{host}");
+            let opts = ConnectOpts::new(host, "SWTEST", &env("SMARTWIRE_TEST_USER"), "not-the-password");
+            let e = Connection::connect(&opts).err().expect("a wrong password must be refused");
+            println!("[{host}] wrong password: {}", e.0);
+            assert!(e.0.contains("authentication failed: ") && !e.0.ends_with("failed: "), "{host}: {}", e.0);
+            assert!(t.elapsed().as_secs() < 10, "{host}: no deadline wait");
         }
     }
 
