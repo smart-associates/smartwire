@@ -141,6 +141,10 @@ protocol version with the server". To fix it, set
 The driver never falls back to cleartext after this failure, also at
 `securityLevel=2`.
 
+`securityLevel` must be the integer 0, 1, 2 or 3. Any other value (for
+example -1, 4, `True` or the string `'2'`) raises `ProgrammingError`
+before the driver opens a socket (#231).
+
 ## Kerberos authentication
 
 ```python

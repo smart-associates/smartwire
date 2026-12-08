@@ -88,6 +88,7 @@ jobs:
           python test/unload_open_195_test.py
           python test/commit_outcome_242_test.py
           python test/commit_text_rollback_243_test.py
+          python test/security_level_231_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
