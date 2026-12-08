@@ -9,13 +9,19 @@ import decimal
 import socket
 from .base import DATETIME
 
+def _decimal_or_none(value):
+    return None if value is None else decimal.Decimal(value)
+
+
 class _netezzaNumeric_smartwire(sqltypes.Numeric):
     def result_processor(self, dialect, coltype):
         if self.asdecimal:
             if coltype == 701:
                 return processors.to_decimal_processor_factory( decimal.Decimal, self._effective_decimal_return_scale )
             elif coltype == 1700:
-                return decimal.Decimal
+                # A NULL arrives as None. decimal.Decimal(None) raises
+                # TypeError, so one NULL failed the whole query (#338).
+                return _decimal_or_none
             else:
                 return 
         else:

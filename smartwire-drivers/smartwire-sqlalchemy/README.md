@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.8`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.10`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -28,7 +28,7 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 
 ```bash
 pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.8-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.10-py3-none-any.whl
 ```
 
 ```python
@@ -56,7 +56,7 @@ registers `smartwire`:
 Change the URL and nothing else. Alembic and pandas pick the new scheme up
 from the connection string with no further change.
 
-### Kerberos authentication (inherited from smartwire-python `+smart.6`, live-verified)
+### Kerberos authentication (inherited from smartwire-python `+smart.7`, live-verified)
 
 `create_connect_args` forwards every extra DBAPI keyword straight to
 `smartwire.connect()`, so Kerberos needs no dialect code at all. Pass it via

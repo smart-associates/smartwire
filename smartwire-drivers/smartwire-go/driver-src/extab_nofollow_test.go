@@ -225,8 +225,12 @@ func TestLogFileRefusesFinalSymlink(t *testing.T) {
 	s.Write(be32(0))
 	cn := &conn{c: newFeedConn(s.Bytes()), opts: values{"localdatadir": root}}
 	cn.getFileFromBE(root, "job", 1)
-	if !strings.Contains(cn.extRefused, "symbolic link") {
-		t.Fatalf("log symlink not refused: %q", cn.extRefused)
+	// #333: a refused log file is skipped with a notice, never a load failure.
+	if cn.extRefused != "" {
+		t.Fatalf("log refusal must not fail the load: %q", cn.extRefused)
+	}
+	if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "was not written") {
+		t.Fatalf("no notice for the skipped log file: %q", n)
 	}
 	if b, _ := os.ReadFile(outside); string(b) != "OUTSIDE-SECRET\n" {
 		t.Fatalf("outside file changed: %q", b)
