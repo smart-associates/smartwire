@@ -175,6 +175,12 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   2.x raised `TypeError: fromisoformat: argument must be str` for an
   object, also for a DATE from a query with no table.
 
+## smart.7 (December 2026) - NULL in a NUMERIC column (#338)
+
+- The result processor for NUMERIC (OID 1700) was `decimal.Decimal`, which
+  raises TypeError for None. It now returns None for a NULL.
+  Test: `test/null_numeric_338_test.py`.
+
 ## smart.6 (December 2026) — typed options in the URL query (#277)
 
 - `?securityLevel=2` in a URL reached `smartwire.connect()` as the string
