@@ -468,21 +468,21 @@ public final class WireConnection {
         if(t==null) return "none";
         if(t.length==0) return "empty";
         StringBuilder b=new StringBuilder();
-        b.append(t.length).append(" bytes, outer tag 0x").append(String.format("%02x", t[0]&0xFF));
+        b.append(t.length).append(" bytes, outer tag 0x").append(String.format(java.util.Locale.ROOT, "%02x", t[0]&0xFF));
         int i=1;
         if(i<t.length){ int l=t[i]&0xFF; i+= (l&0x80)!=0 ? 1+(l&0x7F) : 1; }
         if((t[0]&0xFF)==0x60 && i+1<t.length && t[i]==0x06){
             int ol=t[i+1]&0xFF; StringBuilder oid=new StringBuilder();
-            for(int k=0;k<ol && i+2+k<t.length;k++) oid.append(String.format("%02x", t[i+2+k]&0xFF));
+            for(int k=0;k<ol && i+2+k<t.length;k++) oid.append(String.format(java.util.Locale.ROOT, "%02x", t[i+2+k]&0xFF));
             b.append(", mech OID ").append(oid);
             i+=2+ol;
-            if(i+1<t.length){ b.append(", token id ").append(String.format("%02x%02x", t[i]&0xFF, t[i+1]&0xFF)); i+=2; }
-            if(i<t.length) b.append(", inner tag 0x").append(String.format("%02x", t[i]&0xFF));
+            if(i+1<t.length){ b.append(", token id ").append(String.format(java.util.Locale.ROOT, "%02x%02x", t[i]&0xFF, t[i+1]&0xFF)); i+=2; }
+            if(i<t.length) b.append(", inner tag 0x").append(String.format(java.util.Locale.ROOT, "%02x", t[i]&0xFF));
         }
         // AP-REQ ap-options: the BIT STRING after [2] (a2 07 03 05 00).
         for(int k=0;k+8<t.length && k<64;k++)
             if((t[k]&0xFF)==0xa2 && t[k+1]==0x07 && t[k+2]==0x03 && t[k+3]==0x05 && t[k+4]==0x00){
-                b.append(String.format(", ap-options %02x%02x%02x%02x", t[k+5]&0xFF, t[k+6]&0xFF, t[k+7]&0xFF, t[k+8]&0xFF));
+                b.append(String.format(java.util.Locale.ROOT, ", ap-options %02x%02x%02x%02x", t[k+5]&0xFF, t[k+6]&0xFF, t[k+7]&0xFF, t[k+8]&0xFF));
                 break;
             }
         return b.toString();
@@ -1297,7 +1297,7 @@ public final class WireConnection {
             case NZ_TIMETZ: {            // int64 microseconds + int32 zone seconds (west positive)
                 long us=leI64(rec,p); int zone=leI32(rec,p+8);
                 int zh=Math.abs(zone)/3600, zm=(Math.abs(zone)%3600)/60;
-                row[i]=fmtTime(us)+(zone<=0?"+":"-")+String.format("%02d",zh)+(zm!=0?String.format(":%02d",zm):"");
+                row[i]=fmtTime(us)+(zone<=0?"+":"-")+String.format(java.util.Locale.ROOT, "%02d",zh)+(zm!=0?String.format(java.util.Locale.ROOT, ":%02d",zm):"");
                 break;
             }
             case NZ_NUMERIC: {
@@ -1343,8 +1343,8 @@ public final class WireConnection {
      *  the " BC" guards of getDate and getTimestamp fire. */
     static String fmtDate(long daysSince2000){
         int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
-        return ymd[0]>0 ? String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
-                        : String.format("%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+        return ymd[0]>0 ? String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
+                        : String.format(java.util.Locale.ROOT, "%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
     }
 
     /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
@@ -1376,8 +1376,8 @@ public final class WireConnection {
 
     private static String fmtTime(long micros){
         long s=micros/1_000_000L, frac=micros%1_000_000L;
-        String t=String.format("%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
-        return frac!=0 ? t+String.format(".%06d",frac).replaceAll("0+$","") : t;
+        String t=String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
+        return frac!=0 ? t+String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$","") : t;
     }
 
     /** Gregorian calendar → Julian day number (PostgreSQL's date2j). */

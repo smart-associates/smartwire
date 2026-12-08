@@ -385,7 +385,7 @@ final class SessionSettings {
     private static String printable(String s) {
         if (s == null) return "";
         StringBuilder b = new StringBuilder();
-        for (char c : s.toCharArray()) b.append(c >= 0x20 && c <= 0x7E ? String.valueOf(c) : String.format("\\u%04x", (int) c));
+        for (char c : s.toCharArray()) b.append(c >= 0x20 && c <= 0x7E ? String.valueOf(c) : String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
         return b.toString();
     }
 
