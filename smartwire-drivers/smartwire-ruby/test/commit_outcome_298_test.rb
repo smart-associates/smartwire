@@ -176,6 +176,25 @@ c.close
 fake.close
 puts 'ok #298 item 3: a COMMIT ignored notice after its tag gives 40000'
 
+# 5. Every tag arrived, the link is lost before ReadyForQuery.
+script = {
+  'commit; begin' => then_close(tag('COMMIT') + tag('BEGIN')),
+  'insert into T values (1); commit' => then_close(tag('INSERT 0 1') + tag('COMMIT'))
+}
+fake = FakeNps.new(script)
+c = connect(fake)
+k, e = outcome { c.query('commit; begin') }
+check(k == :err && e.is_a?(SmartWire::ConnectionLostError) && !e.is_a?(SmartWire::CommitOutcomeUnknownError),
+      "item 5: all tags but an open transaction, then a lost link, must raise ConnectionLostError, got #{k} #{e.inspect}")
+check(k == :err && e.results&.map(&:tag) == %w[COMMIT BEGIN],
+      "item 5: the error must carry the COMMIT result, got #{k == :err ? e.results.inspect : 'none'}")
+c = connect(fake)
+k, r = outcome { c.query_multi('insert into T values (1); commit') }
+check(k == :ok && r.map(&:tag) == ['INSERT 0 1', 'COMMIT'],
+      "item 5: all tags and no open transaction, then a lost link, is still success, got #{k} #{r.inspect}")
+fake.close
+puts 'ok #298 item 5: a lost link after all tags is success only when no transaction is open'
+
 if $failures.zero?
   puts 'ALL PASS commit_outcome_298_test'
 else

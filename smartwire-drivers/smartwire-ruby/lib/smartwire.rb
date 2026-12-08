@@ -860,6 +860,10 @@ module SmartWire
               '(SQLSTATE 08007)'
       end
       return false unless ends[:count] && ntags >= ends[:count]
+      # (#298) Every tag arrived, but a transaction is still open ("COMMIT;
+      # BEGIN"). The lost link rolled that transaction back, and the caller
+      # would find a closed connection after a "success". Raise instead.
+      return false if @in_tx
 
       warn "smartwire: WARNING - the connection was lost after the server answered COMMIT (#{e.message}); " \
            'the transaction is committed'
