@@ -1878,20 +1878,46 @@ static int ext_receive_log(smartwire_conn *c)
     const char *suffix = type == 1 ? ".nzlog" : type == 2 ? ".nzbad"
                        : type == 3 ? ".nzstats" : ".log";
     char path[1024];
-    snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
-    free(dir); free(name.p);
-    /* GH #5. A refusal must NOT return early: the log-file stream is already in
-     * flight, and abandoning it mid-message leaves the connection one message
-     * out of phase for every later statement. So drain to the terminator
-     * either way, write nothing, and report the refusal afterwards — c->err was
-     * set by ext_path_allowed(). */
-    int refused = ext_path_allowed(c, path) != 0;
-    if (refused) ext_refuse(c);
     FILE *f = NULL;
-    if (!refused) {
-        int violation;
-        f = ext_open_checked(c, path, 0, &violation);   /* GH #51 */
-        if (violation) ext_refuse(c);                   /* drain, write nothing */
+    if (c->local_data_dir) {
+        /* #516: the server names its own log directory (default /tmp), which
+         * is never inside local_data_dir. Refusing it failed a load that the
+         * server had already committed, and a caller that retried loaded the
+         * rows twice. A log file is not data: write it under the same base
+         * name inside local_data_dir, and when that is refused or fails, skip
+         * it with a notice and a warning. The load result stays a success.
+         * Same rule as Python #230 and Go #333. */
+        const char *base = name.p ? name.p : "";
+        const char *sl = strrchr(base, '/');
+        if (sl) base = sl + 1;
+        char root[PATH_MAX], why[512] = "";
+        char keep[sizeof c->err];
+        memcpy(keep, c->err, sizeof keep);
+        path[0] = 0;
+        if (!*base) snprintf(why, sizeof why, "the server sent no log file name");
+        else if (!realpath(c->local_data_dir, root))
+            snprintf(why, sizeof why, "local_data_dir \"%s\" cannot be resolved: %s",
+                     c->local_data_dir, strerror(errno));
+        else if (snprintf(path, sizeof path, "%s/%s%s", root, base, suffix) >= (int)sizeof path)
+            snprintf(why, sizeof why, "the log file path is too long");
+        else {
+            int violation = 0;
+            f = ext_open_checked(c, path, 0, &violation);
+            if (!f) snprintf(why, sizeof why, "%s",
+                             violation ? c->err : strerror(errno));
+        }
+        memcpy(c->err, keep, sizeof keep);              /* a skipped log is not an error */
+        if (!f) {
+            char msg[768];
+            snprintf(msg, sizeof msg, "load log file skipped: %s", why);
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+        }
+        free(dir); free(name.p);
+    } else {
+        snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
+        free(dir); free(name.p);
+        f = ext_open_checked(c, path, 0, &(int){0});
     }
     for (;;) {
         int32_t n;
