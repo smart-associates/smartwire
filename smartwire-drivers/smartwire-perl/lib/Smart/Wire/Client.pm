@@ -163,6 +163,10 @@ use constant MACOS_TCP_KEEPALIVE => 0x10;    # <netinet/tcp.h>
 # keepalive is off, or [idle, interval, count] when it is on.
 sub _keepalive_options {
     my %o = @_;
+    # #329: an empty tcp_keepalive= (an unset variable in a DSN) must not turn
+    # keepalive off in silence. The numeric options refuse an empty value too.
+    Carp::croak("tcp_keepalive must be 1/0, true/false, yes/no or on/off (got '$o{tcp_keepalive}'); no connection was opened")
+        if defined $o{tcp_keepalive} && !ref $o{tcp_keepalive} && $o{tcp_keepalive} !~ /\S/;
     my $on = defined $o{tcp_keepalive} ? _bool_option('tcp_keepalive', $o{tcp_keepalive}) : 1;
     my @v;
     for my $d (TCP_KEEPALIVE_OPTIONS) {
@@ -191,6 +195,7 @@ sub _socket_const {
 #   Windows: Perl's Socket module has none of the three, and Perl has no
 #   WSAIoctl for SIO_KEEPALIVE_VALS. So only SO_KEEPALIVE is set and the
 #   Windows default applies (2 h idle, 1 s interval).
+our %KEEPALIVE_WARNED;
 sub _set_tcp_keepalive {
     my ($sock, $idle, $interval, $count, $os, $sockmod) = @_;
     $os //= $^O;
@@ -210,8 +215,12 @@ sub _set_tcp_keepalive {
         if (!defined $opt) { push @missing, $name; next }
         setsockopt($sock, $tcp, $opt, $v) or Carp::croak("setsockopt $name: $!");
     }
-    warn "smartwire: WARNING - TCP keepalive: this platform ($os) cannot set "
-       . join(', ', @missing) . "; the OS default applies\n" if @missing;
+    # #329: the platform does not change during a run, so one warning per
+    # process is enough. It printed on every connect before.
+    if (@missing && !$KEEPALIVE_WARNED{"$os @missing"}++) {
+        warn "smartwire: WARNING - TCP keepalive: this platform ($os) cannot set "
+           . join(', ', @missing) . "; the OS default applies\n";
+    }
     return @missing;
 }
 

@@ -198,5 +198,23 @@ sub read_sql { my ($m) = @_; my $sql = ''; while ($sql !~ /\0$/) { my $g = sysre
     check(($rep[1] // '') eq 'frame ' . unpack('H*', FRAME), "then the error frame, not DONE: " . ($rep[1] // ''));
     print "ok #329 read error after DATA: frame instead of DONE\n";
 }
+# ---- 4. empty tcp_keepalive is refused
+{
+    for my $v ('', '  ') {
+        my $r = eval { Smart::Wire::Client::_keepalive_options(tcp_keepalive => $v); 1 };
+        check(!$r && $@ =~ /tcp_keepalive must be/, "empty tcp_keepalive '$v' is refused: " . ($@ // 'no error'));
+    }
+    check(!defined Smart::Wire::Client::_keepalive_options(tcp_keepalive => 0), '0 still turns it off');
+    print "ok #329 empty tcp_keepalive refused\n";
+}
+# ---- 5. the Windows warning prints once per process
+{
+    my @w; local $SIG{__WARN__} = sub { push @w, @_ };
+    my $s = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1') or die;
+    Smart::Wire::Client::_set_tcp_keepalive($s, 60, 15, 4, 'MSWin32', 'Smart::Wire::Client::NoSuchSocket') for 1 .. 3;
+    check(@w == 1, 'the cannot-set warning prints once, not per connect: ' . scalar(@w));
+    print "ok #329 keepalive warning once\n";
+}
+
 if ($fail) { warn "$fail failure(s)\n"; exit 1 }
 print "[OK] test_gaps_329_test\n";
