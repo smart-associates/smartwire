@@ -29,6 +29,19 @@ try (PreparedStatement ps = c.prepareStatement(
 
 URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
 
+Connection property keys match without case (`sslverify` is `sslVerify`).
+The driver refuses an unknown key with SQLSTATE HY024 before it opens a
+socket, so a misspelt security setting cannot give a cleartext login. The
+message names the key and a near match, never the value.
+A key given twice (in the URL, in the Properties, or in both, after the
+case match) fails with HY024. The driver always refuses a second
+`securityLevel`, `sslVerify`, `sslRootCert`, `kerberos` or
+`requireForwardSecrecy`, also with an equal value. For other keys it allows
+only an equal value. A `session.<name>` key keeps the #102 rule: the
+Properties value replaces the URL value.
+`Driver.getPropertyInfo` lists every key with its description, its default
+and its choices, and DBeaver shows them in its driver property dialog (#348).
+
 Every `?` parameter must be set before `execute`, `executeQuery`,
 `executeUpdate` or `addBatch`. An unset parameter throws SQLSTATE 07001 and
 the driver sends nothing; use `setNull` for NULL. `clearParameters()` unsets

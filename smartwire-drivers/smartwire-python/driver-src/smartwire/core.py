@@ -4031,7 +4031,17 @@ class Connection():
                 self.log.debug("field=%d, datatype=%s, value=%s",
                                cur_field + 1, dataType[fldtype], value)
 
-            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar, NzTypeGeometry, NzTypeVarBinary,
+            if fldtype in [NzTypeGeometry, NzTypeVarBinary]:
+                # #341: binary data is bytes. The old code decoded it with
+                # the CHAR/VARCHAR encoding (LATIN9), which maps 8 byte
+                # values to other code points, so the bytes were lost.
+                cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
+                value = bytes(fieldDataP[2:cursize + 2])
+                row.append(value)
+                self.log.debug("field=%d, datatype=%s, length=%d",
+                               cur_field + 1, dataType[fldtype], len(value))
+
+            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2],
