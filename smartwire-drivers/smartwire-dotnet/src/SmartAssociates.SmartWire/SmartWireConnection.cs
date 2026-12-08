@@ -601,10 +601,24 @@ public sealed class SmartWireConnection : DbConnection
     {
         var parts = new List<string>();
         int start = 0, i = 0, n = sql.Length;
+        bool inBody = false;
         while (i < n)
         {
             char ch = sql[i];
-            if (ch is '\'' or '"')
+            if (char.IsLetter(ch) || ch == '_')
+            {
+                // #290: a CREATE PROCEDURE body between BEGIN_PROC and
+                // END_PROC holds ';' and the words BEGIN and COMMIT. It is
+                // one statement. The splitter may miss a check, but it must
+                // never invent a COMMIT that the user did not send.
+                int e = i + 1;
+                while (e < n && (char.IsLetterOrDigit(sql[e]) || sql[e] == '_')) e++;
+                string w = sql[i..e];
+                if (!inBody && w.Equals("BEGIN_PROC", StringComparison.OrdinalIgnoreCase) && IsCreateProcedure(sql[start..i])) inBody = true;
+                else if (inBody && w.Equals("END_PROC", StringComparison.OrdinalIgnoreCase)) inBody = false;
+                i = e;
+            }
+            else if (ch is '\'' or '"')
             {
                 int e = i + 1;
                 while (e < n && !(sql[e] == ch && (e + 1 >= n || sql[e + 1] != ch))) e += sql[e] == ch ? 2 : 1;
@@ -620,7 +634,7 @@ public sealed class SmartWireConnection : DbConnection
                 int e = SkipBlockComment(sql, i);
                 i = e < 0 ? n : e;
             }
-            else if (ch == ';') { parts.Add(sql[start..i]); start = ++i; }
+            else if (ch == ';' && !inBody) { parts.Add(sql[start..i]); start = ++i; }
             else i++;
         }
         parts.Add(sql[start..]);
@@ -648,6 +662,21 @@ public sealed class SmartWireConnection : DbConnection
             else i++;
         }
         return -1;
+    }
+
+    /// <summary>#290: true when the text starts with CREATE [OR REPLACE]
+    /// PROCEDURE.</summary>
+    private static bool IsCreateProcedure(string head)
+    {
+        int at = 0;
+        if (KeywordFrom(head, at, out at) != "CREATE") return false;
+        string k = KeywordFrom(head, at, out at);
+        if (k == "OR")
+        {
+            if (KeywordFrom(head, at, out at) != "REPLACE") return false;
+            k = KeywordFrom(head, at, out at);
+        }
+        return k == "PROCEDURE";
     }
 
     private static bool IsBlankOrComment(string p)
@@ -743,9 +772,15 @@ public sealed class SmartWireConnection : DbConnection
     }
 
     /// <summary>The first keyword after blanks and comments, upper case.</summary>
-    internal static string FirstKeyword(string sql)
+    internal static string FirstKeyword(string sql) => KeywordFrom(sql, 0, out _);
+
+    /// <summary>The first keyword at or after index <paramref name="i"/>,
+    /// after blanks and comments; <paramref name="end"/> is the index after
+    /// it.</summary>
+    private static string KeywordFrom(string sql, int i, out int end)
     {
-        int i = 0, n = sql.Length;
+        int n = sql.Length;
+        end = n;
         while (i < n)
         {
             if (char.IsWhiteSpace(sql[i])) i++;
@@ -762,8 +797,11 @@ public sealed class SmartWireConnection : DbConnection
             }
             else break;
         }
+        // #290: the word runs through '_' and digits, so END_PROC is not END
+        // and BEGIN_PROC is not BEGIN.
         int j = i;
-        while (j < n && char.IsLetter(sql[j])) j++;
+        while (j < n && (char.IsLetter(sql[j]) || (j > i && (char.IsDigit(sql[j]) || sql[j] == '_')))) j++;
+        end = j;
         return sql[i..j].ToUpperInvariant();
     }
 
