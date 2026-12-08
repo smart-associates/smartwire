@@ -26,12 +26,13 @@ public class WireSyncTest {
         try { wa.query("SELECT 1"); fail("unknown type: no exception"); } catch (IOException e) { /* expected */ }
         expect("unknown message type: the wire is closed", !wa.isOpen(), "");
 
-        // 2. Parser abort 'x' mid-stream: closed.
+        // 2. Parser abort 'x' mid-stream: #184 reads on to 'Z' (a close there
+        // can restart NPS 7.2), fails the statement and stays in step.
         FakeWire b = new FakeWire();
-        b.msg('x', new byte[0]).Z();
+        b.msg('x', new byte[0]).Z().select("A", "5").Z();
         WireConnection wb = b.wire();
         try { wb.query("SELECT 1 FROM EXTERNAL 'f'"); fail("parser abort: no exception"); } catch (IOException e) { /* expected */ }
-        expect("parser abort: the wire is closed", !wb.isOpen(), "");
+        expect("parser abort: the wire stays open and in step", wb.isOpen() && "5".equals(wb.query("SELECT 5").rows.get(0)[0]), "");
 
         // 3. End of stream before 'Z': closed.
         FakeWire c = new FakeWire();

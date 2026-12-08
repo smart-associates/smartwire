@@ -1230,6 +1230,7 @@ public final class WireConnection {
         lastDroppedSteps=0;
         lastCommandTags.clear();
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
+        extAborted=false;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
@@ -1251,6 +1252,8 @@ public final class WireConnection {
                 synced=true;
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
+                // #184: an abort with no ERROR after it must not read as success.
+                if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 return res;
             }
             case 'I': {                // EmptyQueryResponse
@@ -1361,7 +1364,13 @@ public final class WireConnection {
             }
             case 'x': {                // external-table parser abort
                 readN(4);
-                throw new IOException("external table: operation cancelled by server (parser abort)");
+                // #184: NPS sends 'x', then the log files ('e'), then the
+                // ERROR and 'Z' (raw-wire trace, NPS 7.2 and 11.2). A throw
+                // here closed the socket while the server was still in the
+                // query, and a close at that point can restart NPS 7.2. So
+                // record the abort and read on to 'Z'.
+                extAborted=true;
+                break;
             }
             case 'e': {                // server streams a log file (.nzlog/.nzbad/.nzstats) to us
                 extReceiveLogFile();
@@ -1467,7 +1476,10 @@ public final class WireConnection {
         // the data blocks to nowhere, and fail the statement at 'Z' — the
         // same record-and-continue discipline as the C/Go/Rust/.NET ports.
         java.io.OutputStream f=null;
-        try {
+        if(memLoad!=null){
+            // #184: a fast-path load never writes a file.
+            if(extRefused==null) extRefused="external table: the server asked to unload to '"+fname+"' during an in-memory batch load; refused";
+        } else try {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
             f=openExtOut(checked);       // append semantics, matching the reference drivers (GH #51)
         } catch (IOException refuse) {
@@ -1531,6 +1543,40 @@ public final class WireConnection {
      *  and desync every later statement — same discipline as the other
      *  ports' ext_refuse). */
     private String extRefused;
+    /** #184: the server sent the 'x' parser abort in the current query. */
+    private boolean extAborted;
+
+    /**
+     * #184: the rows of one batch fast-path load, held in memory. The 'l'
+     * request is answered from {@code data} only when the server names
+     * exactly {@code token}, a random name that the driver made for this
+     * load. While a MemLoad is registered, the driver never opens a file for
+     * a load, an unload or a log: any other name is refused, and the log
+     * text stays in memory. So the fast path never touches the file system,
+     * also when a file with the token's name exists.
+     */
+    public static final class MemLoad {
+        final String token;
+        final byte[] data;
+        private boolean served;
+        private final ByteArrayOutputStream log = new ByteArrayOutputStream();
+        /** The .nzlog text is kept up to this size; the rest is read and dropped. */
+        static final int MAX_LOG_BYTES = 64 << 10;
+        public MemLoad(String token, byte[] data) { this.token = token; this.data = data; }
+        public String token() { return token; }
+        /** True once the server asked for the rows and the driver sent them. */
+        public synchronized boolean served() { return served; }
+        /** The .nzlog text the server sent for this load (UTF-8, capped). */
+        public synchronized String log() { return new String(log.toByteArray(), StandardCharsets.UTF_8); }
+        synchronized void markServed() { served = true; }
+        synchronized void appendLog(byte[] b) {
+            int room = MAX_LOG_BYTES - log.size();
+            if (room > 0) log.write(b, 0, Math.min(room, b.length));
+        }
+    }
+    private MemLoad memLoad;
+    /** #184: register (or with null, remove) the in-memory load of the next queries. */
+    public synchronized void setMemLoad(MemLoad m) { memLoad = m; }
 
     private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
         if (localDataDir == null) {
@@ -1755,6 +1801,24 @@ public final class WireConnection {
         // used to raise NegativeArraySizeException, 0 an empty DONE load.
         if(blockSize<1 || blockSize>MAX_LOAD_BLOCK)
             { extLoadSend(fn.toString(), "load: bad block size "+blockSize, "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
+        MemLoad m=memLoad;
+        if(m!=null){
+            // #184: a fast-path load. Only its own token gets its rows, and
+            // only once; any other name is refused, never opened as a file.
+            if(!m.token.equals(fn.toString()) || m.served())
+                { extLoadSend(fn.toString(), EXT_REFUSED_MSG, "the server asked for '"+fn+"', which is not the in-memory load of this batch"); return; }
+            m.markServed();
+            byte[] hdr=new byte[8];
+            hdr[3]=EXTAB_SOCK_DATA;
+            for(int o=0;o<m.data.length;o+=blockSize){
+                int n=Math.min(blockSize, m.data.length-o);
+                hdr[4]=(byte)(n>>>24); hdr[5]=(byte)(n>>>16); hdr[6]=(byte)(n>>>8); hdr[7]=(byte)n;
+                out.write(hdr); out.write(m.data,o,n);
+            }
+            out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
+            out.flush();
+            return;
+        }
         // A refusal (GH #5, #51) answers with EXTAB_SOCK_ERROR and the fixed
         // text, never DONE: DONE reads as an empty file and an autocommit load
         // would commit 0 rows. The server then ends the session, so
@@ -1863,6 +1927,17 @@ public final class WireConnection {
         String suffix = logType==1 ? ".nzlog" : logType==2 ? ".nzbad" : logType==3 ? ".nzstats" : ".log";
         // Refusal must not throw mid-stream (see extLoadFile): record it,
         // drain the blocks to nowhere, fail at 'Z'.
+        MemLoad m=memLoad;
+        if(m!=null){
+            // #184: a fast-path load keeps its .nzlog in memory for the error
+            // text; the .nzbad (it holds row data) and the rest are dropped.
+            while(true){
+                int n=readLen(0, MAX_EXT_BLOCK, "log block length");
+                if(n==0) return;
+                byte[] blk=readN(n);
+                if(logType==1) m.appendLog(blk);
+            }
+        }
         java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));

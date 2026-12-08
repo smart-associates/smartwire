@@ -139,6 +139,12 @@ sub connect {
     my ($class, %o) = @_;
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $lvl = $o{security_level} // 0;
+    # #238: the level goes on the wire as an unsigned 32-bit number, so -1
+    # went out as 4294967295 and 4 reached the server, which answered with an
+    # error frame. Refuse a value outside 0 to 3 here, before any I/O.
+    Carp::croak("security_level must be 0, 1, 2 or 3 (got '$lvl')")
+        unless $lvl =~ /\A\s*([0-3])\s*\z/;
+    $lvl = $1 + 0;
     if ($require_fs) {
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -385,8 +391,15 @@ sub disconnect {
         return 1;
     }
     close delete $self->{s} if $self->{s};
+    # #237: the server rolls back an open transaction; record that one was open.
+    $self->{closed_in_tx} = 1 if $self->{in_tx};
+    @$self{qw(in_tx tx_failed)} = (0, 0);
     1;
 }
+
+# #237: true when the connection closed while a transaction was open. The
+# server then rolled that transaction back, so nothing of it is committed.
+sub closed_in_transaction { $_[0]{closed_in_tx} ? 1 : 0 }
 sub last_update_count { $_[0]{last_update_count} }
 
 # ---- low-level reads/writes (message envelope is BIG-endian) ----------------
@@ -481,8 +494,12 @@ sub _expect_n {
 # ---- query channel -----------------------------------------------------------
 
 # Run a SQL statement. Row-returning statements give
-#   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ] }
+#   { columns => [ { name =>, oid => }, ... ], rows => [ [v,...], ... ],
+#     tag => 'SELECT 1', update_count => -1 }
 # (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
+# A multi-statement text gives the LAST result that has columns (with none,
+# undef); last_update_count is the last count of any statement. Use
+# query_multi() to get every result (#237).
 #
 # Timeout and interrupt (#188): a die while a statement runs (the usual
 # `local $SIG{ALRM} = sub { die "timeout\n" }; alarm N` timeout) does not
@@ -495,12 +512,90 @@ sub _expect_n {
 our $DRAIN_SECONDS = 10;
 use constant { CANCEL_SECONDS => 5, CANCEL_REQUEST_CODE => 80877102 };
 
+# #237 (the #153 class): NPS sends ReadyForQuery with NO transaction-status
+# byte. After an error inside a transaction the server ignores every later
+# statement and answers it with the tag "*ABORT STATE*" and no error, and it
+# answers COMMIT with the tag "COMMIT" while it rolls back. Only the driver
+# can know that the transaction failed, so it keeps the state from the tags
+# and the errors itself (in_tx, tx_failed).
+use constant ABORTED_MSG => 'the transaction is aborted because an earlier statement '
+                          . 'failed; roll back (SQLSTATE 25P02)';
+use constant NOT_COMMITTED_MSG => 'the transaction was rolled back, not committed: '
+                                . 'a statement in it failed (SQLSTATE 40000)';
+
+# 'idle', 'active' or 'failed': the transaction state that the driver keeps
+# from the command tags and errors (#237).
+sub transaction_status {
+    my $self = shift;
+    return $self->{tx_failed} ? 'failed' : $self->{in_tx} ? 'active' : 'idle';
+}
+
+# #237: the first keyword of the SQL text, after blanks, ';', -- comments and
+# /* */ comments, without regard to case. Used only to let ROLLBACK through,
+# and to turn COMMIT into ROLLBACK, in a failed transaction.
+sub _first_keyword_is {
+    my ($sql, $kw) = @_;
+    my $s = $sql;
+    while (1) {
+        $s =~ s/\A[\s;]+//;
+        if ($s =~ /\A--/) { $s =~ s/\A--[^\n]*//; next }
+        if ($s =~ /\A\/\*/) { return 0 unless $s =~ s/\A\/\*.*?\*\///s; next }
+        last;
+    }
+    return $s =~ /\A\Q$kw\E(?![A-Za-z0-9_])/i ? 1 : 0;
+}
+
 sub query {
     my ($self, $sql) = @_;
+    my $all = $self->_query($sql);
+    for my $res (reverse @$all) { return $res if $res->{columns} }
+    return undef;
+}
+
+# #237: run a text of one or more statements and return a reference to an
+# array with one result per statement, in order. A row-returning statement
+# gives { columns, rows, tag, update_count }; any other statement gives
+# { tag, update_count } (update_count -1 when the tag has no count).
+#   my $all = $c->query_multi('select 1 as a; select 2 as b');   # 2 results
+# The server stops at the first failed statement. query_multi then raises
+# "statement K of the text failed: <server error>". The statements before
+# statement K ran, and outside a transaction they are committed.
+sub query_multi {
+    my ($self, $sql) = @_;
+    my $all = eval { $self->_query($sql) };
+    return $all if $all;
+    my $err = $@;
+    my $k = $self->{failed_statement};
+    die $err unless $k;
+    $err =~ s/ at \S+ line \d+\.?\n?\z//;
+    Carp::croak("statement $k of the text failed: $err");
+}
+
+sub _query {
+    my ($self, $sql) = @_;
+    $self->{failed_statement} = undef;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
+    # #237: NPS answers an empty or blank text with EmptyQueryResponse. That
+    # is never what the caller meant (an empty variable, a bad split), so
+    # refuse it here and send nothing.
+    Carp::croak('empty SQL statement: nothing was sent to the server')
+        unless defined $sql && $sql =~ /\S/;
+    # #237: in a failed transaction the server ignores every statement but
+    # still answers with a tag, and it answers COMMIT with "COMMIT" while it
+    # rolls back. So refuse the statement here and send nothing, and make
+    # COMMIT a ROLLBACK that raises: nothing may read as committed.
+    if ($self->{tx_failed} && !_first_keyword_is($sql, 'ROLLBACK')) {
+        Carp::croak(ABORTED_MSG) unless _first_keyword_is($sql, 'COMMIT');
+        my $ok = eval { $self->query('ROLLBACK'); 1 };
+        (my $why = $@ // '') =~ s/ at \S+ line \d+\.?\n?\z//;
+        Carp::croak($ok ? NOT_COMMITTED_MSG
+            : 'COMMIT refused: the transaction failed, and the ROLLBACK sent in its '
+            . "place failed too: $why");
+    }
     $self->{running} = ++$self->{stmt_seq};
     $self->{close_pending} = 0;
+    $self->{server_error} = 0;
     my @res = eval { $self->_run_query($sql) };
     my $err = $@;
     my ($old_alarm, $t0, @noted) = (0, 0);
@@ -513,6 +608,22 @@ sub query {
         $self->{close_pending} = 0;
         $self->_close_quietly;
     }
+    # #237: the server answered COMMIT itself with an error while the
+    # transaction is still open by the tags. NPS ends the transaction there;
+    # send ROLLBACK (as JDBC #140 and C #153 do), so that the driver and the
+    # server agree that it is over.
+    if ($err && $self->{server_error} && $self->{in_tx} && $self->{s}
+        && _first_keyword_is($sql, 'COMMIT')) {
+        my $k = $self->{failed_statement};
+        my $ok = eval { $self->query('ROLLBACK'); 1 };
+        $self->{failed_statement} = $k;      # for query_multi
+        $self->_close_quietly unless $ok;    # state not known: rule F of #153
+        @$self{qw(in_tx tx_failed)} = (0, 0);
+        chomp $err;
+        $err =~ s/ at \S+ line \d+\.?\z//;
+        $err = "$err; the transaction is rolled back"
+             . ($ok ? '' : ' (the ROLLBACK failed; connection closed)') . "\n";
+    }
     # Give the caller back its pending alarm (less the drain time), and raise
     # again each signal that arrived during the drain: the caller's handlers
     # run now that the statement has ended.
@@ -522,7 +633,7 @@ sub query {
     }
     kill $_, $$ for @noted;
     die $err if $err;
-    return $res[0];
+    return $res[0] // [];
 }
 
 sub _run_query {
@@ -535,7 +646,7 @@ sub _run_query {
     print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0" or Carp::croak("write: $!");
     $s->flush;
 
-    my $res;
+    my ($res, @results);    # #237: one result per statement, in order
     $self->{last_update_count} = -1;
     $self->{dbos} = undef;    # descriptor is per-statement
     my $unload_fh;
@@ -554,9 +665,17 @@ sub _run_query {
                 Carp::croak($why);
             }
             $self->_body;
-            return $res;
+            push @results, $res if $res;    # rows but no tag (not seen live)
+            return \@results;
         }
-        elsif ($r eq 'I') { return $res }    # EmptyQueryResponse: no length
+        elsif ($r eq 'I') {
+            # #237: EmptyQueryResponse (a comment-only text). Live NPS 7.2
+            # and 11.2 frame it like every other message: marker, int32
+            # length 1, one NUL, and then 'Z' follows. The old code returned
+            # here and left the body and the 'Z' in the stream, so the next
+            # call failed ("unexpected message type 0x00"). It gives no result.
+            $self->_body;
+        }
         elsif ($r eq 'T') {                  # row descriptor
             my $body = $self->_body;
             my $pos  = 0;
@@ -602,8 +721,26 @@ sub _run_query {
             my $tag = $self->_body;
             $tag =~ s/\0.*$//s;
             $self->_note_tx_tag($tag);
-            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $self->{last_update_count} = $1 }
-            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $self->{last_update_count} = $1 }
+            if ($tag eq '*ABORT STATE*') {
+                # #237: the server ignored this statement in a failed
+                # transaction. It must never read as success. Normally the
+                # driver refuses the statement before the send; this catches
+                # a failed transaction that the driver did not see (for
+                # example an NZPLSQL procedure that caught its own error).
+                $self->_drain_to_ready;
+                Carp::croak('the server ignored the statement: ' . ABORTED_MSG);
+            }
+            my $count = -1;
+            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
+            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
+            $self->{last_update_count} = $count if $count >= 0;
+            # #237: each CommandComplete ends one statement (live NPS 7.2 and
+            # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
+            # kept only the last row descriptor, so earlier results were lost.
+            $res //= {};
+            @$res{qw(tag update_count)} = ($tag, $count);
+            push @results, $res;
+            $res = undef;
         }
         elsif ($r eq 'E') {
             # Server error. Drain to ReadyForQuery BEFORE croaking, or the
@@ -611,6 +748,10 @@ sub _run_query {
             my $emsg = $self->_body;
             $emsg =~ s/\0.*$//s;
             $emsg =~ s/^\s+|\s+$//g;
+            # #237: an error inside a transaction aborts it on the server.
+            $self->{tx_failed} = 1 if $self->{in_tx};
+            $self->{server_error} = 1;
+            $self->{failed_statement} = @results + 1;    # for query_multi
             $self->_drain_to_ready;
             Carp::croak($emsg);
         }
@@ -641,8 +782,7 @@ sub _drain_to_ready {
     while (1) {
         my $r = $self->_next_type;
         $self->_read(4);
-        next if $r eq 'I';
-        $self->_body;
+        $self->_body;    # #237: 'I' has a length and a body too
         if ($r eq 'Z') { $self->{busy} = 0; return }
     }
 }
@@ -737,6 +877,11 @@ sub _note_tx_tag {
     my ($self, $tag) = @_;
     my $t = uc $tag; $t =~ s/^\s+|\s+$//g;
     $self->{tx_tag} = $t if $t =~ /^(?:BEGIN|COMMIT|ROLLBACK)$/;
+    # #237: the transaction state follows the tags in stream order, so
+    # "BEGIN; SELECT 1/0" ends with an open, failed transaction.
+    if    ($t eq 'BEGIN')                       { @$self{qw(in_tx tx_failed)} = (1, 0) }
+    elsif ($t eq 'COMMIT' || $t eq 'ROLLBACK')  { @$self{qw(in_tx tx_failed)} = (0, 0) }
+    elsif ($t eq '*ABORT STATE*')               { @$self{qw(in_tx tx_failed)} = (1, 1) }
 }
 
 sub _rollback_needed {
@@ -765,6 +910,8 @@ sub _drain_until {
             $self->_take(9);
             my $body = $self->_take($len);
             if ($t eq 'C') { (my $tag = $body) =~ s/\0.*$//s; $self->_note_tx_tag($tag) }
+            # #237: a cancelled statement inside a transaction aborts it.
+            $self->{tx_failed} = 1 if $t eq 'E' && $self->{in_tx};
             if ($t eq 'Z') { $self->{busy} = 0; return 1 }
         }
     };
@@ -805,6 +952,10 @@ sub _close_quietly {
     my $s = delete $self->{s};
     close $s if $s;
     $self->{busy} = 0;
+    # #237: the server rolls back an open transaction when the session ends.
+    # Record that one was open, so a later commit can say so.
+    $self->{closed_in_tx} = 1 if $self->{in_tx};
+    @$self{qw(in_tx tx_failed)} = (0, 0);
 }
 
 # DDL/DML helper: returns the affected-row count (0 when the tag has none).

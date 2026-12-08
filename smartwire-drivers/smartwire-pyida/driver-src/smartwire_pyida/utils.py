@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: quote_identifier, quote_names,
 # quote_string and sql_literal, the one place where a name or a value becomes
-# SQL.
+# SQL; set_autocommit no longer drives IdaDataBase (#232).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -15,6 +15,7 @@
 """ Utility functions """
 import sys
 import os
+import logging
 import warnings
 from time import time
 from functools import wraps
@@ -162,9 +163,23 @@ def set_verbose(is_verbose):
 
 def set_autocommit(is_autocommit):
     """
-    Set the environment variable “AUTCOMMIT” to ‘TRUE’ or ‘FALSE’. If it is set 
-    to ‘TRUE’, all operations are committed automatically.
+    Set the environment variable “AUTOCOMMIT” to ‘True’ or ‘False’.
+
+    Smart Associates (#232): kept only for old code that calls it. The
+    variable has no effect on an IdaDataBase: each connection keeps the
+    autocommit mode that its constructor got. IdaDataBase no longer calls
+    this function, because a process-wide value let the last connection
+    opened decide the commit of all of them.
+
+    The call emits a DeprecationWarning and logs a WARNING: old code that
+    calls set_autocommit(True) to make a manual connection commit would
+    otherwise lose its data at close() with no sign.
     """
+    # #232: say loudly that the call no longer changes any connection.
+    _msg = ("set_autocommit has no effect on an open or new IdaDataBase; "
+            "pass autocommit= to the constructor")
+    warnings.warn(_msg, DeprecationWarning, stacklevel=2)
+    logging.getLogger(__name__).warning("smartwire_pyida: %s", _msg)
     if is_autocommit is True:
         os.environ['AUTOCOMMIT'] = 'True'
     elif is_autocommit is False:

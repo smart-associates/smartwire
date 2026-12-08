@@ -105,7 +105,7 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
@@ -336,6 +336,11 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      - run: ruby smartwire-ruby/test/tx_state_237_test.rb
+      - run: ruby smartwire-ruby/test/connect_238_test.rb
+      - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
+      - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
+      - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -345,6 +350,10 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y libio-socket-ssl-perl
       - run: perl smartwire-perl/test/tls_floor_179_test.pl
       - run: perl smartwire-perl/test/cancel_drain_188_test.pl
+      # (#237, #238) transaction state, empty SQL, multi-statement results, security_level
+      - run: sudo apt-get install -y libdbi-perl
+      - run: perl smartwire-perl/test/tx_state_237_test.pl
+      - run: perl smartwire-perl/test/security_level_238_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -379,6 +388,14 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tx_state_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/recover_stream_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/connect_errors_238_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/exttab_name_cap_115_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -402,6 +419,10 @@ jobs:
       - run: elixir test/tls_floor_179_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/cancel_drain_188_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/txn_empty_multi_237_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir

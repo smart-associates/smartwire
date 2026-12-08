@@ -26,7 +26,7 @@ which has no Windows build — see issue #7).
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-php-0.1.0.rpm
+sudo rpm -i smartwire-php-0.2.8.rpm
 ```
 
 Expected: rpm resolves and requires the `smartwire` package automatically —
@@ -40,7 +40,7 @@ Verify: `rpm -ql smartwire-php` should list exactly
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-php-0.1.0.deb
+sudo dpkg -i smartwire-php-0.2.8.deb
 ```
 
 If `smartwire` (the C library) isn't already installed, `dpkg` will report
@@ -50,7 +50,7 @@ unmet dependencies; run `sudo apt-get install -f` afterward, or install
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-php-0.1.0.pkg -target /
+sudo installer -pkg smartwire-php-0.2.8.pkg -target /
 ```
 
 The `.pkg` format has no dependency mechanism (unlike rpm/deb), so this
