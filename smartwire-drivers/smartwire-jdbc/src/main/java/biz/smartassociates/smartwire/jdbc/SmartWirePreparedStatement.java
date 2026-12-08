@@ -334,12 +334,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
             return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
         }
-<<<<<<< HEAD
-        if (v instanceof Timestamp) return "TIMESTAMP '" + escape(timestampText((Timestamp) v)) + "'";
-=======
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
-            ? Temporal.timestampText((Timestamp) v) : v.toString()) + "'";
->>>>>>> fix/402-jdbc-object-contract
+            ? Temporal.timestampText((Timestamp) v) : timestampText((Timestamp) v)) + "'";
         // #331: a byte[] is binary, not text. Before, it fell through to
         // toString() ("[B@1a2b3c"), which stored the array's identity text, not
         // its bytes. NPS reads x'..' as binary (measured on NPS 7.2 and 11.2).
