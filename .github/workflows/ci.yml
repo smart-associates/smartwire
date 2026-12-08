@@ -82,6 +82,7 @@ jobs:
           python test/extab_error_292_test.py
           python test/commit_outcome_246_test.py
           python test/connect_cleanup_233_test.py
+          python test/unload_datestyle_keepalive_466_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
