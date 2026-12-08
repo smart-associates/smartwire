@@ -11,7 +11,8 @@
 # the message of a pyodbc error from args; fixes a %-format in a TypeError;
 # says how to install pyodbc, which is now optional; writes a list parameter
 # of a stored procedure as its values, joined by the separator that the
-# procedures read (_list_parameter).
+# procedures read (_list_parameter); keeps the autocommit mode in each
+# IdaDataBase, not in the process-wide variable AUTOCOMMIT (#232).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -51,7 +52,8 @@ import six
 
 import smartwire_pyida
 from smartwire_pyida import sql
-from smartwire_pyida.utils import timed, set_verbose, set_autocommit
+# set_autocommit stays importable from here for old code (#232).
+from smartwire_pyida.utils import timed, set_verbose, set_autocommit  # noqa: F401
 from smartwire_pyida.exceptions import IdaDataBaseError, PrimaryKeyError
 
 _log = logging.getLogger(__name__)
@@ -607,8 +609,13 @@ class IdaDataBase(object):
         else:
             self._database_name = self.ida_scalar_query('select CURRENT_SERVER from SYSIBM.SYSDUMMY1')
 
-        # Setting Autocommit and verbose environment variables
-        set_autocommit(autocommit)
+        # Smart Associates (#232): upstream wrote the autocommit argument to
+        # the process-wide environment variable AUTOCOMMIT here, and
+        # _autocommit() and close() read it. So the LAST IdaDataBase opened
+        # decided the commit for every connection of the process (live: a
+        # manual connection lost its rollback). The mode now belongs to this
+        # object only (_manual_commit()). The driver never writes AUTOCOMMIT,
+        # and a value that the user sets has no effect on a connection.
         set_verbose(verbose)
 
     ###########################################################################
@@ -1872,9 +1879,8 @@ class IdaDataBase(object):
         Notes
         -----
 
-        If the environment variable ‘AUTOCOMMIT’ is set to True, then all 
-        changes after the last commit are committed, otherwise they are 
-        discarded.
+        If this connection is in autocommit mode, then all changes after
+        the last commit are committed, otherwise they are discarded.
 
         """
         # Smart Associates (#159): the connection closes even when the
@@ -1882,7 +1888,9 @@ class IdaDataBase(object):
         # raise); the first error still reaches the caller.
         error = None
         try:
-            if os.getenv('AUTOCOMMIT') == 'True':
+            # #232: the mode of THIS connection, not the process-wide
+            # AUTOCOMMIT variable, which another IdaDataBase could set.
+            if not self._manual_commit():
                 self.commit()
             else:
                 self.rollback()
@@ -2560,7 +2568,8 @@ class IdaDataBase(object):
     def _autocommit(self):
         """
         Commit changes made to the database in the connection automatically.
-        If the environment variable 'AUTOCOMMIT' is set to True, then commit.
+        If this connection is in autocommit mode, then commit. In
+        manual-commit mode, do nothing: the caller commits or rolls back.
 
         Notes
         -----
@@ -2571,7 +2580,11 @@ class IdaDataBase(object):
         If the environment variable 'VERBOSE' is not set to 'True', the
         autocommit operations will not be notified in the console to the user.
         """
-        if os.getenv('AUTOCOMMIT') == 'True':
+        # Smart Associates (#232): the mode of THIS connection decides. The
+        # process-wide AUTOCOMMIT variable made the last IdaDataBase opened
+        # decide for all of them: a manual connection was committed against
+        # its caller's wish, or an autocommit one was not committed.
+        if not self._manual_commit():
             # #139: nothing to commit on a JDBC connection in auto-commit
             # mode; IBM nzjdbc3.jar raises on commit() there.
             if not self._jdbc_autocommit_on():

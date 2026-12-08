@@ -51,3 +51,11 @@ Configuring the environment
 
 .. autofunction:: set_autocommit
 
+.. note::
+
+   Smart Associates (#232): ``set_autocommit`` has no effect on an open or
+   new ``IdaDataBase``. Each connection keeps the mode of its constructor
+   argument ``autocommit=``. The call emits a ``DeprecationWarning`` and logs
+   a WARNING. The driver does not read or write the environment variable
+   ``AUTOCOMMIT``.
+
