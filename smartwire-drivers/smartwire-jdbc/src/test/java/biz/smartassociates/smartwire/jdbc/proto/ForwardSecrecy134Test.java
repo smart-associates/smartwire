@@ -52,7 +52,8 @@ public class ForwardSecrecy134Test {
         java.util.logging.Logger log = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
         log.addHandler(new java.util.logging.Handler() {
             @Override public void publish(java.util.logging.LogRecord r) {
-                if (r.getLevel() == java.util.logging.Level.WARNING) warnings.add(r.getMessage());
+                // #352: the unverified-TLS warning now uses this logger too; this test counts the forward-secrecy ones.
+                if (r.getLevel() == java.util.logging.Level.WARNING && !r.getMessage().contains("NOT verifying")) warnings.add(r.getMessage());
             }
             @Override public void flush() { }
             @Override public void close() { }
