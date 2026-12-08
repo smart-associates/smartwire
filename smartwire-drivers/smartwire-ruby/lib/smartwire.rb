@@ -2431,8 +2431,28 @@ module SmartWire
       # A refusal must NOT return early: the log stream is already in flight and
       # abandoning it mid-message desyncs the connection. Drain to the terminator
       # either way and write nothing.
-      log_to = checked_ext_path(File.join(dir, name + suffix))
-      f = open_ext_write(log_to)
+      log_path = File.join(dir, name + suffix)
+      # (#519) The server sends the log AFTER the load has committed. Its
+      # log directory (/tmp by default) lies outside local_data_dir, and a
+      # containment refusal here failed a load whose rows were stored: a
+      # retry loaded them twice. Write the same base name inside
+      # local_data_dir. A log file is a courtesy: when it cannot be written,
+      # skip it with a WARNING and never fail the load. (Go #333.)
+      if @local_data_dir && !@local_data_dir.empty?
+        log_path = File.join(@local_data_dir, File.basename(log_path))
+      end
+      prev = @ext_refused
+      begin
+        log_to = checked_ext_path(log_path)
+        f = open_ext_write(log_to)
+      rescue SystemCallError => e
+        @ext_refused ||= e.message
+        f = File.open(File::NULL, 'ab')
+      end
+      if @ext_refused != prev
+        warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{@ext_refused}"
+        @ext_refused = prev
+      end
       begin
         loop do
           n = read_i32
