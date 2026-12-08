@@ -355,6 +355,14 @@ module SmartWire
     # 1 (only unsecured) is refused before any network I/O, and a server that
     # declines TLS ('N') is refused before any authentication byte.
     #
+    # tcp_keepalive (#257): true (default) turns on TCP keepalive. NPS sends
+    # no signal when a connection dies, and the OS default waits 2 hours
+    # (Linux) before the first probe. tcp_keepalive_idle (default 60 s),
+    # tcp_keepalive_interval (15 s) and tcp_keepalive_count (4) find a dead
+    # peer in about 2 minutes. false leaves the socket at the OS defaults.
+    # Ruby sets only what the platform has: TCP_KEEPIDLE (TCP_KEEPALIVE on
+    # macOS), TCP_KEEPINTVL, TCP_KEEPCNT. A missing option gives one WARNING.
+    #
     # connect_timeout (#271): seconds for the whole handshake (TCP connect,
     # TLS, login, authentication), default 30. nil means no deadline. A
     # server that stops in the middle of the handshake then fails the connect
@@ -363,12 +371,26 @@ module SmartWire
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
                      local_data_dir: nil, require_forward_secrecy: false,
-                     connect_timeout: DEFAULT_CONNECT_TIMEOUT)
+                     connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
+                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+      # (#257) Refuse a bad value before any network I/O.
+      [[:tcp_keepalive_idle, tcp_keepalive_idle, 32_767], [:tcp_keepalive_interval, tcp_keepalive_interval, 32_767],
+       [:tcp_keepalive_count, tcp_keepalive_count, 127]].each do |name, v, top|
+        next if v.is_a?(Integer) && v.between?(1, top)
+
+        raise Error, "#{name} must be an Integer from 1 to #{top}, got #{v.inspect}"
+      end
+      unless [true, false].include?(tcp_keepalive)
+        raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
+      end
       unless connect_timeout.nil? || (connect_timeout.is_a?(Numeric) && connect_timeout.positive?)
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
 
-      new.send(:do_connect, host, port, database, user, password, security_level, kerberos,
+      client = new
+      client.instance_variable_set(:@keepalive,
+                                   tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
+      client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
                ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
     end
 
@@ -1180,6 +1202,38 @@ module SmartWire
     # ---- connect ------------------------------------------------------------
 
     # True when the caller asked for certificate verification (#63).
+    # (#257) Turn on TCP keepalive and set idle, interval and count. A
+    # failure here never fails the connect: the link works without tuning.
+    # It logs one WARNING that names each option the platform cannot set.
+    KEEPALIVE_OPTIONS = [[:tcp_keepalive_idle, %i[TCP_KEEPIDLE TCP_KEEPALIVE]],
+                         [:tcp_keepalive_interval, %i[TCP_KEEPINTVL]],
+                         [:tcp_keepalive_count, %i[TCP_KEEPCNT]]].freeze
+
+    def apply_keepalive(sock)
+      return unless @keepalive
+
+      sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, true)
+      missing = []
+      KEEPALIVE_OPTIONS.zip(@keepalive).each do |(name, consts), value|
+        const = consts.find { |k| Socket.const_defined?(k) }
+        if const.nil?
+          missing << name
+          next
+        end
+        begin
+          sock.setsockopt(Socket::IPPROTO_TCP, Socket.const_get(const), value)
+        rescue SystemCallError, IOError => e
+          warn "smartwire: WARNING - TCP keepalive: cannot set #{name} (#{e.message})"
+        end
+      end
+      return if missing.empty?
+
+      warn "smartwire: WARNING - TCP keepalive: this platform cannot set #{missing.join(', ')}; " \
+           'the OS default applies'
+    rescue SystemCallError, IOError => e
+      warn "smartwire: WARNING - TCP keepalive: cannot turn it on (#{e.message})"
+    end
+
     def tls_verification_requested?
       mode = (@ssl_verify || 'none').to_s.strip.downcase
       mode != 'none' || !@ssl_root_cert.nil?
@@ -1236,6 +1290,7 @@ module SmartWire
                      "#{@connect_timeout} s (#{e.message})"
       end
       @s.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+      apply_keepalive(@s)
       @peer = [@s.remote_address.ip_address, @s.remote_address.ip_port] # #188
 
       # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
