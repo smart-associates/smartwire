@@ -3272,10 +3272,8 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeNChar:
-			// UTF-8 on the wire; the declared size is BYTES at 4 per char, so
-			// pad to fldlen/4 CHARACTERS (code points), like the C reference.
-			// The old shared block padded to fldlen bytes: NCHAR(5) holding
-			// "ab" came back with 18 trailing spaces instead of 3.
+			// UTF-8 on the wire. Pad to fldlen CHARACTERS (code points), not
+			// bytes: one multi-byte character is one blank less.
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
@@ -3286,8 +3284,11 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				}
 			}
 			decoded := string(byteBuf)
-			if fldlen/4 > cps {
-				decoded += strings.Repeat(" ", fldlen/4-cps)
+			// #376: measured on NPS 7.2 and 11.2, the DBOS size of NCHAR(n)
+			// is n CHARACTERS, and the server strips the blanks on the wire.
+			// The old fldlen/4 padded NCHAR(4) to 1 character.
+			if fldlen > cps {
+				decoded += strings.Repeat(" ", fldlen-cps)
 			}
 			dest[field_lf] = decoded
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)

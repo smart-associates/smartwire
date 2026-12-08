@@ -270,7 +270,7 @@ func TestDbosCharPadding(t *testing.T) {
 		want      string
 	}{
 		{"varfixedchar", NzTypeVarFixedChar, 5, "ab   "},
-		{"nchar", NzTypeNChar, 20, "ab   "},
+		{"nchar", NzTypeNChar, 5, "ab   "}, // #376: the size is in characters
 		{"varfixedchar max", NzTypeVarFixedChar, maxDbosFieldSize, "ab" + strings.Repeat(" ", maxDbosFieldSize-2)},
 	} {
 		dest := make([]driver.Value, 1)
