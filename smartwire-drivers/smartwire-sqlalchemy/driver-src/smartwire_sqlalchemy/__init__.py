@@ -85,7 +85,7 @@ from .json import JSON
 from .json import JSONB
 '''
 
-__version__ = "11.1.1+smart.15"
+__version__ = "11.1.1+smart.16"
 
 _registry.register(
     "smartwire.pyodbc", "smartwire_sqlalchemy.pyodbc", "NetezzaDialect_pyodbc"

@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.15`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.16`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.15-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.16-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,13 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.16 (December 2026) — distinct(col) refused (#498)
+
+- `select().distinct(col)` raises `CompileError` (#498). NPS has no
+  `DISTINCT ON`. Before, the compiler gave a plain `DISTINCT` and returned
+  other rows with no error. Tests: `test/distinct_on_498_test.py`,
+  `test/distinct_on_498_live.py`.
 
 ## smart.15 (December 2026) — TIMETZ reflection and Enum (#435)
 

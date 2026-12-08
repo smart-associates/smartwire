@@ -395,6 +395,13 @@ class NetezzaCompiler(compiler.SQLCompiler):
     #referenced #Issue
     def get_select_precolumns(self, select, **kw):
         log.debug("-->")
+        # SQLAlchemy 1.4/2.0 keep the columns of .distinct(col) in
+        # _distinct_on and set _distinct to True. NPS has no DISTINCT ON, and
+        # a plain DISTINCT returns other rows with no error. Refuse it (#498).
+        if getattr(select, "_distinct_on", None):
+            raise exc.CompileError(
+                "NPS does not support DISTINCT ON; use .distinct() with no "
+                "columns, or a window function such as row_number()")
         if select._distinct is not False:
             log.debug("Distinct: True")
             log.debug(select._distinct)
