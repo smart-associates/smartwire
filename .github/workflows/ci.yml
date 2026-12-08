@@ -360,6 +360,8 @@ jobs:
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
+      - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -470,6 +472,8 @@ jobs:
       - run: elixir test/commit_outcome_254_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
