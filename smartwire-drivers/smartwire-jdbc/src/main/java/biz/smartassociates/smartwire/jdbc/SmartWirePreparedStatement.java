@@ -156,6 +156,22 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if ((v instanceof Double && !Double.isFinite((Double) v))
                 || (v instanceof Float && !Float.isFinite((Float) v)))
             throw new SQLException("NaN and infinity have no SQL literal: " + v, "22000");
+        if (v instanceof Double) return doubleLiteral(Double.toString((Double) v));
+        if (v instanceof Float) {
+            float f = (Float) v;
+            // The shortest float text can read back wrong as float4 at the
+            // edges (3.4028235E38 is above FLT_MAX), so a float that cannot
+            // stay bare goes as the exact double of the float; its
+            // conversion to REAL is exact. A REAL denormal goes the same way:
+            // NPS refuses every SQL text form of it for REAL (measured
+            // "underflow"), and a DOUBLE PRECISION column keeps it exactly.
+            boolean denormal = f != 0f && Math.abs(f) < Float.MIN_NORMAL;
+            String s = Float.toString(f);
+            return !denormal && fitsNumericConstant(s) ? " " + s
+                : "CAST('" + Double.toString((double) f) + "' AS DOUBLE PRECISION)";
+        }
+        // #268: BigDecimal keeps toString. Measured on NPS 11.2: the E form
+        // (1E+3, 1.2345678901234567890123E-7) reads back exactly as NUMERIC.
         if (v instanceof Number) return " " + v;
         if (v instanceof Boolean) return v.toString();
         if (v instanceof Date) return "DATE '" + v + "'";
@@ -163,6 +179,28 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(v.toString()) + "'";
         // Everything else is treated as text: single-quote and double any quote.
         return "'" + escape(v.toString()) + "'";
+    }
+
+    /**
+     * #268: NPS reads a bare number as a NUMERIC constant first, and refuses
+     * one with more than 38 digits in its plain form ("make_const: numeric
+     * value out of range", measured on NPS 11.2 for Double.MAX_VALUE and for
+     * 1.2345678901234567E-30). Such a double goes as a cast of its exact
+     * text, which NPS reads as float8 and stores bit for bit. A value that
+     * fits keeps the bare form, so its meaning in NUMERIC context and the
+     * #184 fast path stay the same. The text is digits, '.', 'E' and a sign
+     * only (Double.toString), so the quotes need no escape.
+     */
+    private static String doubleLiteral(String s) {
+        return fitsNumericConstant(s) ? " " + s : "CAST('" + s + "' AS DOUBLE PRECISION)";
+    }
+
+    /** #268: the plain form of the number text has at most 38 digits (integer digits plus scale). */
+    static boolean fitsNumericConstant(String s) {
+        BigDecimal b = new BigDecimal(s);
+        int scale = Math.max(b.scale(), 0);
+        int intDigits = Math.max(b.precision() - b.scale(), 0);
+        return scale + intDigits <= 38;
     }
 
     /**
