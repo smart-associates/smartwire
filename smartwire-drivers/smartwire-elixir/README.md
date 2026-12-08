@@ -88,6 +88,12 @@ Transactions, empty SQL and several statements (#237):
     connection.
   - In both cases an open transaction becomes `:failed`, or ends with the
     closed connection. A later call never reads the answer of an older one.
+- A local file that a load cannot open or read (#292): the driver sends the
+  fixed 12-byte EXTAB_ERROR frame (no path, no error text), reads the server
+  answer to `Z`, and keeps the connection. The error has the local reason and
+  the server text. A transaction is then `:failed` or `:idle`, never `:active`.
+  If the server sends no `Z`, the driver sends a cancel at half and at the
+  full drain deadline, then closes.
 - An unload or log file that the driver cannot open fails the statement
   when the server is ready again ("cannot open ..."). The driver reads the
   data to the end and writes it nowhere, and the connection stays open.

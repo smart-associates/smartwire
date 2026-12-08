@@ -78,10 +78,17 @@ defmodule SmartWire do
   @extab_error 2
   @extab_done 3
 
+  # #292: the answer to a load that the client cannot finish. NPS reads exactly
+  # 8 bytes after the int32 status, whatever the int16 lengths in them say. A
+  # longer frame made the server read byte 13 as a new command ("Socket command
+  # type g unknown") and end the session. This frame (status, int16 2 "ER",
+  # int16 2 "OR") gets 'x', 'e', 'E', 'Z' and the session stays usable (live,
+  # NPS 11.2 and 7.2, as Python PR #306). The server never sees the path or the
+  # error text (#51): the local reason stays in the local error.
+  @extab_error_frame <<0, 0, 0, 2, 0, 2, "ER", 0, 2, "OR">>
+
   # (#44) Largest external-table block size the client accepts; matches C.
   @ext_max_block_size 16 * 1024 * 1024
-  # The only text a refused load puts on the wire (#51): no path, no root, no errno.
-  @ext_policy_msg "external table path refused by client policy"
 
   # ---- public API ------------------------------------------------------------
 
@@ -437,13 +444,13 @@ defmodule SmartWire do
   defp drain_ms, do: Application.get_env(:smart_wire, :cancel_drain_ms, 10_000)
 
   defp begin_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy], do: Process.delete({__MODULE__, k})
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err], do: Process.delete({__MODULE__, k})
     Process.put({__MODULE__, :in_query}, true)
     if st, do: :atomics.put(st, 1, :atomics.add_get(st, 3, 1))
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query, :results, :stmt_err, :server_err, :co],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co],
         do: Process.delete({__MODULE__, k})
 
     if st do
@@ -1568,6 +1575,13 @@ defmodule SmartWire do
           msg -> raise Error, message: msg
         end
 
+        # (#292) 'Z' without an 'E' after our EXTAB_ERROR frame: still an error,
+        # and an open transaction is failed (the load did not run).
+        if local = Process.get({__MODULE__, :ext_load_err}) do
+          if tx_open?(conn), do: set_tx(conn, 1, 1)
+          raise Error, message: load_failure_message(local, "")
+        end
+
         # (#237) A statement with rows but no tag still counts (not seen live).
         if res, do: push_result(res, count)
 
@@ -1675,7 +1689,11 @@ defmodule SmartWire do
         if tx_open?(conn), do: set_tx(conn, 1, 1)
         drain_to_ready(conn)
         Process.put({__MODULE__, :server_err}, true)
-        raise Error, message: emsg
+
+        case Process.get({__MODULE__, :ext_load_err}) do
+          nil -> raise Error, message: emsg
+          local -> raise Error, message: load_failure_message(local, emsg)
+        end
 
       x when x in [?N, ?P, ?L] ->
         body = read_body(conn)
@@ -1697,8 +1715,14 @@ defmodule SmartWire do
 
       ?x ->
         read_n(conn, 4)
-        # The server sends E and Z after it (#237 review).
-        recover_at_boundary(conn, "external table: cancelled by server (parser abort)")
+
+        if Process.get({__MODULE__, :ext_load_err}) do
+          # (#292) The answer to our EXTAB_ERROR frame; 'e', 'E' and 'Z' follow.
+          recv_loop(conn, res, dbos, count, unload)
+        else
+          # The server sends E and Z after it (#237 review).
+          recover_at_boundary(conn, "external table: cancelled by server (parser abort)")
+        end
 
       ?e ->
         ext_receive_log_file(conn)
@@ -1956,19 +1980,19 @@ defmodule SmartWire do
         {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
         path
       )
-    end
+    else
+      case checked_ext_path(conn, path) do
+        nil ->
+          # A refusal is answered with EXTAB_ERROR and a fixed frame, never DONE
+          # (DONE reads as an empty file) and never the detail (the resolved path,
+          # the root or errno text would let a server probe the client's file
+          # system). The detail stays in the local error.
+          detail = Process.delete({__MODULE__, :ext_refused}) || "refused"
+          ext_load_fail(conn, {:policy, detail}, path)
 
-    case checked_ext_path(conn, path) do
-      nil ->
-        # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
-        # (DONE reads as an empty file) and never the detail (the resolved path,
-        # the root or errno text would let a server probe the client's file
-        # system). The detail stays in the local error.
-        detail = Process.delete({__MODULE__, :ext_refused}) || "refused"
-        ext_load_fail(conn, {:policy, detail}, path)
-
-      load_from ->
-        ext_load_open(conn, load_from, block_size, path)
+        load_from ->
+          ext_load_open(conn, load_from, block_size, path)
+      end
     end
   end
 
@@ -2002,53 +2026,40 @@ defmodule SmartWire do
     end
   end
 
-  # (#29) Answer the server's load request with EXTAB_ERROR + message + object,
-  # each string an int16 length and the bytes. The server then sends its own
-  # error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply and
-  # close the socket: the next call on this connection fails at once with
-  # "connection is closed". Never sends DONE: that reads as an empty file.
+  # (#29, #292) Answer the server's load request with the fixed EXTAB_ERROR
+  # frame. The server then sends 'x', 'e', 'E' and 'Z' and KEEPS the session
+  # (live, NPS 11.2 and 7.2). This function only sends the frame and records
+  # the local reason; recv_loop reads the rest and raises the error at 'E' (or
+  # at 'Z'), with the local reason and the server text. Never sends DONE: that
+  # reads as an empty file.
+  #
+  # Guard: if the server sends no 'Z' (a wrong frame makes it wait for ever,
+  # live probes E and I), the drain deadline and resend time set here make the
+  # read loop send a cancel at half time and at full time, then close (the
+  # #188 order, via on_timeout/2).
   defp ext_load_fail(conn, reason, path) do
-    {msg, wire_msg} =
+    msg =
       case reason do
-        {:policy, m} -> {m, @ext_policy_msg}
-        {:message, m} -> {m, m}
-        _ -> m = reason |> :file.format_error() |> to_string(); {m, m}
+        {:policy, m} -> m
+        {:message, m} -> m
+        _ -> reason |> :file.format_error() |> to_string()
       end
 
-    frame =
-      for s <- [wire_msg, path], into: <<@extab_error::signed-32>> do
-        s = binary_part(s, 0, min(byte_size(s), 32767))
-        <<byte_size(s)::16, s::binary>>
-      end
-    transport_send(conn, frame)
+    Process.put({__MODULE__, :ext_load_err}, "#{msg} (#{path})")
+    transport_send(conn, @extab_error_frame)
 
-    server =
-      try do
-        ext_load_server_error(conn, 8)
-      rescue
-        Error -> ""
-      end
+    unless Process.get({__MODULE__, :deadline}) do
+      now = System.monotonic_time(:millisecond)
+      Process.put({__MODULE__, :deadline}, now + drain_ms())
+      if conn.backend, do: Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+    end
 
-    close_now(conn)
-    raise Error,
-      message:
-        "external table load failed: #{msg} (#{path}); the server ended the session" <>
-          if(server == "", do: "", else: " (#{server})")
+    :ok
   end
 
-  # (#29) Skip the notices ahead of the server's error; "" when none arrives.
-  defp ext_load_server_error(_conn, 0), do: ""
-  defp ext_load_server_error(conn, n) do
-    r = read_byte(conn)
-    read_n(conn, 4)
-    if r == ?I do
-      ext_load_server_error(conn, n - 1)
-    else
-      body = read_body(conn)
-      if r == ?E,
-        do: body |> :binary.split(<<0>>) |> hd() |> String.trim(),
-        else: ext_load_server_error(conn, n - 1)
-    end
+  # (#292) The text of a failed load: the local reason, then the server text.
+  defp load_failure_message(local, server) do
+    "external table load failed: #{local}" <> if(server in [nil, ""], do: "", else: "; #{server}")
   end
 
   # (#95) cap for the NUL-terminated load and log names and the log dir length
@@ -2404,7 +2415,17 @@ defmodule SmartWire do
         read_n(conn, n)
 
       Process.get({__MODULE__, :deadline}) != nil ->
-        close_now(conn)
+        # (#292) After a failed load the guard sends a cancel at the full
+        # deadline too, then closes (the cancel first: a close under a running
+        # statement restarts NPS 7.2).
+        if Process.get({__MODULE__, :ext_load_err}) do
+          cancel_then_close(conn)
+          # the close is done: query_multi/2 must not cancel a third time
+          Process.delete({__MODULE__, :busy})
+        else
+          close_now(conn)
+        end
+
         raise Error,
           message:
             "the statement did not end within #{div(drain_ms(), 1000)} s after the cancel " <>

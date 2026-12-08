@@ -71,7 +71,8 @@ load_script = fn path, bs, with_data ->
         <<ml::16>> = recv.(s, 2); msg = recv.(s, ml)
         <<ol::16>> = recv.(s, 2); obj = recv.(s, ol)
         body = "ERROR: rolled back" <> <<0>>
-        :gen_tcp.send(s, <<?E, 0::32, byte_size(body)::signed-32>> <> body)
+        # #292: the server answers the fixed frame with E and Z; the session stays
+        :gen_tcp.send(s, <<?E, 0::32, byte_size(body)::signed-32>> <> body <> ready)
         {:error_frame, msg, obj}
 
       status == 1 and with_data ->
@@ -99,7 +100,7 @@ for bs <- [0, -1, 16 * 1024 * 1024 + 1] do
   check.(res != :timeout, "block_size #{bs}: the driver must not loop")
   check.(match?({:error, "external table load failed: invalid block size" <> _}, res),
          "block_size #{bs}: must return the block size error, got #{inspect(res)}")
-  check.(match?({:error_frame, m, ^file} when is_binary(m), reply),
+  check.(match?({:error_frame, "ER", "OR"}, reply),
          "block_size #{bs}: must answer EXTAB_SOCK_ERROR with no data, got #{inspect(reply)}")
   IO.puts("ok block_size #{bs} refused")
 end
@@ -130,7 +131,7 @@ escapes = [
 for {label, path} <- escapes do
   {res, reply} = run.(opts, load_script.(path, 4096, true))
   # (#51) a refused load is an EXTAB_ERROR with a fixed message, never DONE
-  check.(reply == {:error_frame, "external table path refused by client policy", path},
+  check.(reply == {:error_frame, "ER", "OR"},
          "'l' #{label}: the client must send the exact policy frame and no data, got #{inspect(reply)}")
   check.(match?({:error, "external table load failed: external-table path refused" <> _}, res),
          "'l' #{label}: statement must fail with the local detail, got #{inspect(res)}")
@@ -199,7 +200,7 @@ IO.puts("ok no local_data_dir leaves behaviour unchanged")
 
 # An unresolvable local_data_dir refuses everything (fail closed).
 {res, reply} = run.([local_data_dir: base <> "/nonexistent"], load_script.(file, 4096, true))
-check.(reply == {:error_frame, "external table path refused by client policy", file} and
+check.(reply == {:error_frame, "ER", "OR"} and
          match?({:error, "external table load failed: external-table containment" <> _}, res),
        "unresolvable local_data_dir must fail closed, got #{inspect({res, reply})}")
 IO.puts("ok unresolvable local_data_dir fails closed")
