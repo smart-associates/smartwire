@@ -41,6 +41,13 @@ Inside an async app (FastAPI etc.) use `await na.fetch_arrow_async(...)`.
 | date / timestamp | date32 / timestamp(us) |
 | char/varchar/nchar/nvarchar/time | utf8 (lossless text) |
 
+BC dates and timestamps keep their exact value: date32 and timestamp(us)
+are counts from 1970-01-01 in the proleptic Gregorian calendar, so a
+negative count before year 1 is valid. Python `datetime` cannot hold
+them, so `to_pylist()` on such a column raises; use the Arrow, Polars or
+DuckDB value instead. A value that cannot be parsed raises `ValueError`
+with the column name; the read never returns a partial table.
+
 SQL NULL becomes Arrow null in every column. Column names come through as
 the appliance reports them.
 
