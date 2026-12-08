@@ -1,18 +1,18 @@
 {
-  "_note": "Build 93 (release 0.2.8): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 94 (release 0.2.8): linux and portable from the Linux build host; darwin from the Mac build host",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "306b7ad7bdc5211ca6f8d9fcc7d98ab849f28e9f7dc5cf8f124a060feddc19bf",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "6b4710a0bfa917da2b75b0d2026946018766d26e33eae1ef35c3dcfd1b8a61cf",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "fbdaae15b4322c0ebeaf202781047aab89b8b4665ea77fb5f04c03ed2eb03277",
-    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "80bb8326c98982d445ebf02a368a26948023b5b72249b3f492dcb73bad28ba50"
+    "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib": "00bad107b14cdeee981fd9efe4da46daf4d27dd7d618f3fdcb5fd529ffeab9b2"
   },
   "linux": {
     "smartwire-drivers/smartwire-c/build/libsmartwire.a": "bd100be71a408f07ec0ed0e04630410848b718988b5928e0e7ff8804a2b5d6b3",
     "smartwire-drivers/smartwire-c/build/libsmartwire.so": "1960a54d62fbcd38f9195bd79fc3f201cfd1cb322596fbc00845f90cf8141c72",
-    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "0cb9b1046315cb4fe123c5c6a1acecb15fbd2c021c2be40762a35eae76aa9862",
+    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "f9fecaede1e7d163f0c6d0f39b87da1adb2cabb718b05c05d5be5852f02bcb6b",
     "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so": "22927cc66e922739b1ab4abd43c124874f0cc685eb505caa02ceb499b5ebd26b",
     "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll": "ee4c1c687798170bfbce2664e457e34442b6092ac8b9bcea70b0525ff08602ad"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "4264118b4048854e642cdcde1d4b8d63e83cea63e044a733ea7c98a5f3bd7421"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "23bd102633580d4d0df537a6e409b6001b218916e915740d81d294dcec4b38bc"
   }
 }

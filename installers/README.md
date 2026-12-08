@@ -12,19 +12,19 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-08): all 18 installers are current, build 93, version 0.2.8.**
-> Build 93 is release 0.2.8: the TLS 1.2 floor (#179), the forward-secrecy
+> **Rebuild status (2026-12-08): all 18 installers are current, build 94, version 0.2.8.**
+> Build 94 is release 0.2.8: the TLS 1.2 floor (#179), the forward-secrecy
 > warning and `require_forward_secrecy` option (#134), cancel and drain before
-> close (#188), the JDBC fixes #137, #138, #140, #142, #160, #161, #183, #185
-> and #216, the .NET TLS fix #180, and the PHP multi-result fix #175.
-> See "Release 0.2.8" in
+> close (#188), the JDBC fixes #137, #138, #140, #142, #160, #161, #183, #184,
+> #185 and #216 (the #184 batch fast path is off by default), the .NET TLS fix
+> #180, and the PHP multi-result fix #175. See "Release 0.2.8" in
 > [`../smartwire-drivers/README.md`](../smartwire-drivers/README.md).
 > `smartwire-php` 0.2.8 needs `smartwire` (libsmartwire) 0.2.8 or later.
 > Built on Linux (`.rpm`/`.deb`), the Windows host (`.msi`, WiX 5.0.2) and the
 > Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 18 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-93.log`).
+> (`packaging/proof/transcripts/installers-build-94.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
