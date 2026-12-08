@@ -501,3 +501,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/ext_url_scheme_62_test.R
         working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/exttab_load_fail_292_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/cancel_notes_318_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/cancel_close_263_test.R
+        working-directory: smartwire-drivers/smartwire-r
