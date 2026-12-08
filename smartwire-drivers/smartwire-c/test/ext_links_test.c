@@ -102,22 +102,22 @@ static void expect_unload_refused(const char *name, const char *path)
 }
 
 /* The exact bytes a refused load puts on the wire after the client version:
- * int32 2, int16 len + fixed message, int16 len + the name the server sent.
- * Never DONE (3), never the resolved path, the root or errno text. */
+ * the fixed 12-byte frame (#292), int32 2, int16 2 "ER", int16 2 "OR". Never
+ * DONE (3), never the path, the root or errno text (#51). ext_load_file()
+ * returns 0 (the answer of the server is still to be read) and the local
+ * reason is kept for the statement loop. */
 static void expect_load_refused(const char *name, const char *path)
 {
     begin(1);
     int r = do_load(path);
     unsigned char b[1024]; size_t n = client_bytes(b, sizeof b);
-    const char *msg = "external table path refused by client policy";
-    unsigned char want[1024]; size_t w = 0;
+    unsigned char want[16]; size_t w = 0;
     put_i32(want + w, 1); w += 4;                              /* client version */
     put_i32(want + w, EXTAB_ERROR); w += 4;
-    want[w++] = 0; want[w++] = (unsigned char)strlen(msg);
-    memcpy(want + w, msg, strlen(msg)); w += strlen(msg);
-    want[w++] = (unsigned char)(strlen(path) >> 8); want[w++] = (unsigned char)strlen(path);
-    memcpy(want + w, path, strlen(path)); w += strlen(path);
-    if (r == 0 || n != w || memcmp(b, want, w) != 0 || !strstr(C.err, "refused")) {
+    want[w++] = 0; want[w++] = 2; want[w++] = 'E'; want[w++] = 'R';
+    want[w++] = 0; want[w++] = 2; want[w++] = 'O'; want[w++] = 'R';
+    if (r != 0 || !C.ext_load_failed || n != w || memcmp(b, want, w) != 0 ||
+        !strstr(C.ext_load_local, "refused")) {
         fprintf(stderr, "FAIL %s: rc=%d wire bytes differ (got %zu, want %zu) err=[%s]\n",
                 name, r, n, w, C.err);
         exit(1);

@@ -42,7 +42,7 @@ extern "C" {
 
 #include <stddef.h>
 
-#define SMARTWIRE_VERSION "0.2.8"
+#define SMARTWIRE_VERSION "0.2.9"
 
 /*
  * The version compiled INTO the shared library. Package verification needs a
@@ -166,6 +166,41 @@ typedef struct {
      * default, which lets a man-in-the-middle choose these paths.
      */
     const char *local_data_dir;
+
+    /*
+     * TCP keepalive (#257). NPS sends no signal when a connection dies, so an
+     * idle connection (a pool, a gap between statements, a firewall or NAT
+     * that drops idle flows) learns of the loss only at the next statement,
+     * and a blocking read can wait for a long time. Keepalive finds a dead
+     * peer at almost no cost. It is ON by default, with the same names and
+     * defaults as the Python driver. memset(&o, 0, sizeof o) gives the
+     * defaults, so a caller that never sets these fields gets keepalive. These
+ * fields are read ONLY by smartwire_connect_opts2() (see below), which takes
+ * the size of the struct. The older entry points never read them, so a
+ * program built against the 0.2.8 header stays safe.
+     *
+     *   tcp_keepalive           0 or 1: on (default); -1: off
+     *   tcp_keepalive_idle      seconds of idle time before the first probe;
+     *                           0 = 60; allowed 1..32767
+     *   tcp_keepalive_interval  seconds between probes; 0 = 15; 1..32767
+     *   tcp_keepalive_count     probes without an answer before the OS drops
+     *                           the link; 0 = 4; 1..127
+     *
+     * A dead peer is then found in about 2 minutes (60 + 4 x 15 s). A statement
+     * in flight reports a lost connection; a COMMIT in flight reports that
+     * its outcome is unknown. A value out of range fails the connect.
+     *
+     * Platform limits: Linux sets all three with TCP_KEEPIDLE, TCP_KEEPINTVL
+     * and TCP_KEEPCNT. macOS sets the idle time with TCP_KEEPALIVE and the
+     * other two with TCP_KEEPINTVL and TCP_KEEPCNT. A platform that lacks one
+     * of these options cannot honour a non-default value for it: the connect
+     * fails with a clear error, and the default is applied without it (the OS
+     * value stays). This library has no Windows port.
+     */
+    int tcp_keepalive;
+    int tcp_keepalive_idle;
+    int tcp_keepalive_interval;
+    int tcp_keepalive_count;
 } smartwire_opts;
 
 /*
@@ -207,6 +242,19 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  * header.
  */
 smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
+                    unsigned int flags, char *errbuf, size_t errlen);
+
+/*
+ * (0.2.9, #257) Connect from an options struct of a stated size. 0.2.8 is
+ * released and its header has a shorter smartwire_opts, so the library must
+ * never assume the size of the caller's struct. opts_size is sizeof(*opts) in
+ * the caller's header. The library reads the keepalive fields only when
+ * opts_size covers all four of them; otherwise they take the defaults.
+ * smartwire_connect_opts() and smartwire_connect_opts_flags() read only the
+ * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
+ * here to set keepalive.
+ */
+smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);
 
 /*
