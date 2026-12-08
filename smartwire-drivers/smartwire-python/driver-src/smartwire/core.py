@@ -416,6 +416,25 @@ class CommitOutcomeUnknownError(OperationalError):
     sqlstate = "08007"
 
 
+# Review NOTE1: errno values that come from a socket, not from a file.
+_SOCKET_ERRNOS = frozenset(
+    getattr(errno, n) for n in (
+        "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EPIPE", "ENOTCONN",
+        "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN",
+        "ENETRESET", "EHOSTDOWN", "ESHUTDOWN", "EBADF")
+    if hasattr(errno, n))
+
+
+def _socket_error(exc):
+    """True for an OSError that comes from the socket (a reset, a broken
+    pipe, a timeout, a TLS error); False for a local file error such as
+    ENOSPC or EACCES."""
+    import ssl
+    if isinstance(exc, (ConnectionError, socket.timeout, ssl.SSLError)):
+        return True
+    return getattr(exc, "errno", None) in _SOCKET_ERRNOS
+
+
 def _link_lost(exc):
     """#242: True for an exception that means the link to the server is
     lost or out of step: EOF, a socket error or a socket timeout."""
@@ -3083,7 +3102,14 @@ class Connection():
         if _link_lost(exc) and not timed_out:
             # #244: EOF or a socket error. The cause is the lost link, not
             # the stream position; a drain cannot read from a dead socket.
-            why = "the connection was closed or lost"
+            # Review NOTE1: a local OSError (ENOSPC of an unload write)
+            # is named as a local file error; the position is unknown.
+            if (isinstance(exc, OSError) and not _socket_error(exc)
+                    and not isinstance(exc, ConnectionClosedError)):
+                why = ("a local file error stopped the statement, and the "
+                       "stream position is unknown")
+            else:
+                why = "the connection was closed or lost"
         elif self._pos_known:
             try:
                 if timed_out:

@@ -78,6 +78,21 @@ def test_peer_close_logs_closed_connection():
           "closed or lost")
 
 
+def test_local_file_error_is_not_a_lost_connection():
+    """Review NOTE1: a local OSError (for example ENOSPC from an unload
+    write) is not a lost connection. The log names the local error."""
+    import errno
+    for err in (OSError(errno.ENOSPC, "No space left on device"),
+                PermissionError(errno.EACCES, "Permission denied",
+                                "/data/out.csv")):
+        lines = [l for l in _run_with_read_error(lambda: err)
+                 if "statement interrupted" in l]
+        assert len(lines) == 1, lines
+        assert "closed or lost" not in lines[0], lines[0]
+        assert "local file error" in lines[0], lines[0]
+    print("ok   a local file error: the log names it, not a lost link")
+
+
 def test_timeout_inside_message_keeps_position_text():
     """Guard: a timeout inside a message really leaves the position
     unknown; that text stays."""
