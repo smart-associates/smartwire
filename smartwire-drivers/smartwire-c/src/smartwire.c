@@ -418,8 +418,17 @@ static int sw_wait_io(smartwire_conn *c, short ev)
 
 /* ---- transport (message envelope is BIG-endian) --------------------------- */
 
+/* (#264 review S4) Set only by unity tests: the next raw_write() fails as
+ * a dead socket does. Always 0 in the library. */
+static int sw_test_fail_write;
+
 static int raw_write(smartwire_conn *c, const void *buf, size_t n)
 {
+    if (sw_test_fail_write) {
+        sw_test_fail_write = 0;
+        nz_set_err(c, "write: %s (injected by a test)", strerror(EPIPE));
+        return -1;
+    }
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
@@ -1071,11 +1080,28 @@ void smartwire_result_free(smartwire_result *r)
 
 int smartwire_ncols(const smartwire_result *r) { return r ? r->ncols : 0; }
 int smartwire_nrows(const smartwire_result *r) { return r ? r->nrows : 0; }
-const char *smartwire_col_name(const smartwire_result *r, int col) { return r->names[col]; }
-int smartwire_col_oid(const smartwire_result *r, int col) { return (int)r->oids[col]; }
-const char *smartwire_value(const smartwire_result *r, int row, int col) { return r->rows[row][col]; }
-long long smartwire_update_count(const smartwire_conn *c) { return c->update_count; }
-const char *smartwire_error(const smartwire_conn *c) { return c->err; }
+/* (#275) Every accessor accepts a NULL handle and an index out of range and
+ * returns an error value. Before, they read through the handle at once, so
+ * a binding that passed a closed (NULL) handle got a segmentation fault
+ * instead of an error (PHP #235: exit code 139). */
+const char *smartwire_col_name(const smartwire_result *r, int col)
+{
+    return r && col >= 0 && col < r->ncols ? r->names[col] : NULL;
+}
+int smartwire_col_oid(const smartwire_result *r, int col)
+{
+    return r && col >= 0 && col < r->ncols ? (int)r->oids[col] : -1;
+}
+const char *smartwire_value(const smartwire_result *r, int row, int col)
+{
+    return r && row >= 0 && row < r->nrows && col >= 0 && col < r->ncols
+           ? r->rows[row][col] : NULL;
+}
+long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
+const char *smartwire_error(const smartwire_conn *c)
+{
+    return c ? c->err : "connection handle is NULL (closed or never opened)";
+}
 const char *smartwire_result_tag(const smartwire_result *r) { return r ? r->tag : NULL; }
 long long smartwire_result_update_count(const smartwire_result *r) { return r ? r->update_count : -1; }
 
@@ -1557,11 +1583,10 @@ static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
         if (b < 0) return -1;
         if (b == 0) return 0;
         if (name->len >= EXT_MAX_NAME) {
+            /* (#264 review S2) No close here: the caller's fail path
+             * sends the cancel first, then closes (sw_abandon). */
             nz_set_err(c, "protocol error: external-table %s name longer than %d "
-                       "bytes (malformed message); connection closed", what, EXT_MAX_NAME);
-            if (c->fd >= 0) close(c->fd);
-            c->fd = -1;
-            c->closed = 1;
+                       "bytes (malformed message)", what, EXT_MAX_NAME);
             return -1;
         }
         if (buf_putc(name, (char)b)) { nz_set_err(c, "out of memory"); return -1; }
@@ -1700,6 +1725,111 @@ static void sw_close_broken(smartwire_conn *c)
         snprintf(c->err + n, sizeof c->err - n, "; connection closed");
 }
 
+/* Append text to c->err, cut at the buffer end. */
+static void sw_err_append(smartwire_conn *c, const char *fmt, const char *arg)
+{
+    size_t n = strlen(c->err);
+    if (n + 1 < sizeof c->err) snprintf(c->err + n, sizeof c->err - n, fmt, arg);
+}
+
+/* (#264) The stream position is lost (inside a message, a write that may be
+ * half sent, a failed drain) while the server may still run the statement.
+ * NPS 7.2 restarts the whole system when a client closes its socket under a
+ * running query (#188). So send the CancelRequest first and wait until the
+ * server closes the cancel socket; only then close our socket. Before, the
+ * socket stayed open, and the caller's smartwire_close() closed it later
+ * with no cancel at all. */
+static void sw_abandon(smartwire_conn *c)
+{
+    if (c->fd >= 0) {
+        if (c->have_key) {
+            char why[256];
+            if (sw_cancel_request(c, why, sizeof why))
+                sw_err_append(c, " (the cancel before the close failed: %s)", why);
+        }
+        /* An SSL object stays until smartwire_close() frees it; nothing
+         * reads through it once the connection is marked closed. */
+        close(c->fd);
+        c->fd = -1;
+    }
+    sw_close_broken(c);
+}
+
+/* (#264) One message type byte and its marker are read, and the frame
+ * is a length-framed one: read and discard its body. */
+static int sw_is_framed_type(int r)
+{
+    return r > 0 && strchr("ZCTDXYNPLEIK", r) != NULL;
+}
+
+/* (#264) The failure came at a message boundary (an 'x' parser abort read
+ * whole, a whole frame of a type that has no place in an answer). The server
+ * may still run the statement, but the stream is in step. So: send the
+ * cancel, read and discard the answer to 'Z' within the drain deadline
+ * (the cancel goes out once more at half of it, as in #188), and keep the
+ * connection. This is the rule of Python _recover_stream, Elixir #240 and
+ * Julia #260. Returns 0 when 'Z' came; else -1 with c->err kept, and the
+ * caller abandons the connection. */
+static int sw_recover(smartwire_conn *c)
+{
+    sw_qstate *q = c->q;
+    if (!q) return -1;
+    char keep[512], cwhy[256] = "", srv[256] = "";
+    snprintf(keep, sizeof keep, "%s", c->err);
+    /* No cancel key or a failed send: drain anyway; the statement may end
+     * by itself within the deadline. */
+    int crc = sw_cancel_request(c, cwhy, sizeof cwhy);
+    if (!q->drain_at) q->drain_at = sw_now_ms() + sw_drain_ms;
+    int at_z = 0;
+    for (;;) {
+        int r = read_byte(c);
+        if (r < 0) break;
+        unsigned char marker[4];
+        if (read_n(c, marker, 4)) break;
+        if (!sw_is_framed_type(r)) {
+            nz_set_err(c, "unexpected message type 0x%02x while draining", r);
+            break;
+        }
+        int32_t len;
+        unsigned char *body = read_body(c, &len);
+        if (!body) break;
+        if (r == 'C') {
+            if (strcmp((char *)body, "BEGIN") == 0) { c->in_tx = 1; c->tx_failed = 0; }
+            else if (strcmp((char *)body, "COMMIT") == 0 || strcmp((char *)body, "ROLLBACK") == 0)
+                c->in_tx = c->tx_failed = 0;
+        } else if (r == 'E' && !*srv) {
+            body[strcspn((char *)body, "\r\n")] = 0;
+            snprintf(srv, sizeof srv, "%s", (char *)body);
+        }
+        free(body);
+        if (r == 'Z') { at_z = 1; break; }
+    }
+    char derr[512];
+    snprintf(derr, sizeof derr, "%s", c->err);
+    snprintf(c->err, sizeof c->err, "%s", keep);
+    if (!at_z) {
+        sw_err_append(c, " (the drain to ReadyForQuery failed: %.300s)", derr);
+        return -1;
+    }
+    /* The statement failed: an open transaction is failed too. */
+    if (c->in_tx) c->tx_failed = 1;
+    if (*srv) sw_err_append(c, "; server: %s", srv);
+    /* (#264 review S1) A refusal recorded in this statement is part of its
+     * failure. Report it here and clear it: the connection stays open, and
+     * a refusal left set would fail the NEXT healthy call. */
+    if (c->ext_refused) {
+        char ref[256];
+        snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
+        sw_err_append(c, "; also: %s", ref);
+        c->ext_refused = 0;
+        c->ext_refused_err[0] = 0;
+    }
+    if (crc) sw_err_append(c, " (no cancel was sent: %s)", cwhy);
+    sw_err_append(c, "%s", "; the rest of the answer was read to its end, and the "
+                           "connection stays open");
+    return 0;
+}
+
 /* (#153) Free the results of the previous call that the caller did not take. */
 static void results_clear(smartwire_conn *c)
 {
@@ -1753,6 +1883,28 @@ static int sw_blank(const char *s)
             return 0;
     return 1;
 }
+
+/* (#251) A COMMIT sent as SQL text: COMMIT, COMMIT WORK, END. */
+static int sw_is_commit(const char *sql)
+{
+    return sw_first_keyword_is(sql, "COMMIT") || sw_first_keyword_is(sql, "END");
+}
+/* (#282) needle in hay, ASCII case-insensitive (no strcasestr on every
+ * platform this library builds on). */
+static int sw_contains_ci(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *hay; hay++)
+        if (strncasecmp(hay, needle, n) == 0) return 1;
+    return 0;
+}
+#define SW_COMMIT_IGNORED "the transaction was rolled back, not committed: the " \
+                          "server ignored COMMIT (SQLSTATE 40000): %s"
+
+#define SW_COMMIT_UNKNOWN "commit outcome unknown: the answer to COMMIT broke off " \
+                          "(SQLSTATE 08007)"
+#define SW_COMMIT_ROLLED_BACK "the transaction was rolled back, not committed: the " \
+                              "server answered COMMIT with ROLLBACK (SQLSTATE 40000)"
 
 #define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
                        "failed; roll back (SQLSTATE 25P02)"
@@ -1849,6 +2001,11 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
 static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
 {
     c->err[0] = 0;
+    /* (#264 review S1) A refusal belongs to the statement that recorded it.
+     * Since #264 a connection can outlive a statement that never reached
+     * its own 'Z' check, so never let a refusal carry over to this one. */
+    c->ext_refused = 0;
+    c->ext_refused_err[0] = 0;
     c->update_count = -1;
     results_clear(c);
     if (!internal) notices_clear(c);
@@ -1895,7 +2052,13 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     msg[slen + 5] = 0;
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
-    if (werr) { sw_close_broken(c); return -1; }       /* part may be sent */
+    /* Part of the message may be sent: the server may run it (#264). */
+    if (werr) {
+        /* (#251) The server may have received the COMMIT and committed. */
+        if (sw_is_commit(sql)) sw_err_prefix(c, SW_COMMIT_UNKNOWN);
+        sw_abandon(c);
+        return -1;
+    }
 
     /* res = the result of the statement being read; NULL between statements.
      * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
@@ -1903,6 +2066,14 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     smartwire_result *res = NULL;
     FILE *unload = NULL;
     int have_err = 0;          /* a statement error is recorded in c->err */
+    /* (#264) Set just before a `goto fail` when the failing message was read
+     * whole: the stream is in step, so cancel and drain, and keep the
+     * connection. Every other failure lost the position. */
+    int at_boundary = 0;
+    int ntags = 0;             /* CommandComplete tags read so far (#251) */
+    /* (#282) A notice of the statement being read that says "COMMIT
+     * ignored"; empty between statements. */
+    char ignored[256] = "";
 
     for (;;) {
         int r = read_byte(c);
@@ -2148,6 +2319,30 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             else if (strcmp(tag, "COMMIT") == 0 || strcmp(tag, "ROLLBACK") == 0) {
                 c->in_tx = 0; c->tx_failed = 0;
             }
+            /* (#251) The first tag answers the first statement. A COMMIT
+             * answered with ROLLBACK was rolled back (a server-side abort
+             * the client did not see): it must never read as success. */
+            int first_tag = ntags++ == 0;
+            if (first_tag && strcmp(tag, "ROLLBACK") == 0 && sw_is_commit(sql)) {
+                sw_stmt_error(c, &have_err, "%s", SW_COMMIT_ROLLED_BACK);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                ignored[0] = 0;
+                continue;
+            }
+            /* (#282) NPS 7.2 and 11.2 answer the COMMIT of a transaction that
+             * the server aborted with the tag COMMIT and the notice
+             * "transaction is aborted, COMMIT ignored; now accepting
+             * queries", and roll back. The tag alone reads as success, so
+             * the notice of THIS statement decides. */
+            if (strcmp(tag, "COMMIT") == 0 && ignored[0]) {
+                sw_stmt_error(c, &have_err, SW_COMMIT_IGNORED, ignored);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                ignored[0] = 0;
+                continue;
+            }
+            ignored[0] = 0;
             if (strcmp(tag, "*ABORT STATE*") == 0) {
                 /* The server ignored this statement: it must never read as
                  * success. Normally refused before the send (tx_failed); this
@@ -2190,6 +2385,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             sw_stmt_error(c, &have_err, "%s", nl);
             free(body);
             if (c->in_tx) c->tx_failed = 1;             /* (#153) */
+            ignored[0] = 0;                             /* (#282) */
             /* The failed statement's partial rows are not a result. */
             smartwire_result_free(res); res = NULL;
         } else if (r == 'N') {                          /* (#153) NoticeResponse */
@@ -2197,6 +2393,10 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             notice_add(c, (const char *)body);          /* text up to its NUL */
+            if (sw_contains_ci((const char *)body, "COMMIT ignored")) {
+                snprintf(ignored, sizeof ignored, "%s", (const char *)body);
+                ignored[strcspn(ignored, "\r\n")] = 0;
+            }
             free(body);
         } else if (r == 'P' || r == 'L') {              /* portal/log */
             int32_t len;
@@ -2216,12 +2416,25 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (ext_load_file(c)) goto fail;
         } else if (r == 'x') {
             unsigned char skip[4];
-            read_n(c, skip, 4);
+            if (read_n(c, skip, 4)) goto fail;
             nz_set_err(c, "external table: cancelled by server (parser abort)");
+            at_boundary = 1;           /* (#264) the abort was read whole */
             goto fail;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
+        } else if (sw_is_framed_type(r)) {
+            /* (#264) A length-framed type that has no place in an answer
+             * (BackendKeyData 'K'): read it whole, so the stream stays in
+             * step for the drain. */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
+            nz_set_err(c, "unexpected message type 0x%02x", r);
+            at_boundary = 1;
+            goto fail;
         } else {
+            /* Its frame is not known: the position is lost. */
             nz_set_err(c, "unexpected message type 0x%02x", r);
             goto fail;
         }
@@ -2234,7 +2447,13 @@ fail:
     if (unload) fclose(unload);
     smartwire_result_free(res);
     results_clear(c);
-    sw_close_broken(c);
+    /* (#264) Never close while the server may still run the statement:
+     * at a boundary cancel and drain; else cancel, then close. */
+    /* (#251) The COMMIT may or may not have taken effect: never report it
+     * as rolled back (or as committed). */
+    if (sw_is_commit(sql)) sw_err_prefix(c, SW_COMMIT_UNKNOWN);
+    if (at_boundary && sw_recover(c) == 0) return -1;
+    sw_abandon(c);
     return -1;
 }
 
@@ -3140,6 +3359,14 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
 
     smartwire_conn *c = NULL;
     int fd = -1;
+    /* (#275) NULL arguments fail with an error, never a crash. */
+    char nobuf[8];
+    if (!errbuf || !errlen) { errbuf = nobuf; errlen = sizeof nobuf; }
+    if (!host || !database || !user) {
+        snprintf(errbuf, errlen, "smartwire connect: %s is NULL",
+                 !host ? "host" : !database ? "database" : "user");
+        return NULL;
+    }
     if (port <= 0) port = 5480;
     /* (#134 amendment) The flag demands TLS: cleartext is worse than a
      * non-forward-secret TLS session. security_level 1 never asks for TLS,
@@ -3502,6 +3729,10 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * were never given. */
         FAIL("Kerberos requested but the server offered password auth code %d for "
              "user '%s' — this user is not Kerberos-mapped on this appliance", code, user);
+    } else if (!password && (code == AUTH_PASSWORD || code == AUTH_MD5 || code == AUTH_SHA256)) {
+        /* (#275) A NULL password is an error, never a crash. */
+        FAIL("the server asks for a password (auth code %d) for user '%s', but "
+             "the password is NULL", code, user);
     } else if (code == AUTH_PASSWORD) {
         if (send_msg(c, password, strlen(password) + 1)) FAIL("%s", c->err);
     } else if (code == AUTH_MD5 || code == AUTH_SHA256) {
@@ -3607,7 +3838,7 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
                     unsigned int flags, char *errbuf, size_t errlen)
 {
     if (!o) {
-        snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        if (errbuf && errlen) snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
         return NULL;
     }
     /* An unknown bit is a protection this library does not have: fail
@@ -3664,6 +3895,15 @@ void smartwire_close(smartwire_conn *c)
     pthread_mutex_lock(&c->cancel_mu);
     sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
     pthread_mutex_unlock(&c->cancel_mu);
+    /* (#264) A connection marked broken whose socket is still open may have
+     * a statement in flight: cancel it before the close (NPS 7.2 restarts
+     * on a close under a running query). The library now closes such a
+     * socket itself after a cancel; this guard keeps the rule for every
+     * other path that marks a connection broken. */
+    if (c->closed && c->fd >= 0 && c->have_key) {
+        char why[256];
+        (void)sw_cancel_request(c, why, sizeof why);
+    }
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);

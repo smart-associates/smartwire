@@ -339,8 +339,10 @@ static void test_trickle_closes_at_deadline(void)
     CHECK(strstr(one_value(c, "SELECT 42", v, sizeof v), "connection closed") != NULL,
           "trickle: later calls fail with connection closed [%s]", v);
     smartwire_close(c);
-    CHECK(fake_stop("CANCEL ok") == 2,
-          "trickle: the cancel was sent, and once more at half the drain deadline, before the close");
+    /* (#264) The third cancel goes out just before the library closes. */
+    CHECK(fake_stop("CANCEL ok") == 3,
+          "trickle: the cancel was sent, once more at half the drain deadline, and once "
+          "more just before the close");
     sw_drain_ms = 10000;
 }
 

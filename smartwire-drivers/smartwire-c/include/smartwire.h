@@ -308,6 +308,13 @@ void smartwire_close(smartwire_conn *c);
  * closed", and every later call fails with "connection closed". Before, the
  * next calls read the rest of the broken answer as their own. The server
  * rolls back an open transaction when the session ends.
+ * (#264) Before that close, the library sends a CancelRequest and waits until
+ * the server has applied it: NPS 7.2 restarts when a client closes its socket
+ * under a running query. When the failing message was read whole (an
+ * external-table parser abort 'x', a whole frame of a type that has no place
+ * in an answer), the library cancels the statement, reads the answer to its
+ * end and KEEPS the connection: the call returns NULL, the error ends with
+ * "the connection stays open", and an open transaction becomes FAILED.
  *
  * Changed in 0.2.8 (#153). Each of these returned success before and now
  * returns NULL with an error:
@@ -321,6 +328,23 @@ void smartwire_close(smartwire_conn *c);
  *     place and returns NULL with "SQLSTATE 40000". NPS answers COMMIT with a
  *     success tag there, but commits nothing.
  *   - A statement that NPS answers with the tag "*ABORT STATE*".
+ * Changed in 0.2.9:
+ *   - (#251) SQL text that STARTS with COMMIT, COMMIT WORK or END, and
+ *     whose first statement the server answers with the tag ROLLBACK,
+ *     returns NULL with "rolled back, not committed ... (SQLSTATE 40000)".
+ *     The library does not split SQL text into statements, so this rule
+ *     looks only at the first statement: in "SELECT 1; COMMIT" a ROLLBACK
+ *     tag of the COMMIT is not checked (NPS does not send that tag; the
+ *     "COMMIT ignored" rule below covers the case that NPS does send).
+ *     SQL text that starts with COMMIT or END and whose answer breaks off
+ *     (a lost connection, a broken message) returns NULL with "commit
+ *     outcome unknown ... (SQLSTATE 08007)": it may or may not have
+ *     committed.
+ *   - (#282) A COMMIT anywhere in the SQL text whose own answer carries a
+ *     notice that contains "COMMIT ignored" (any case) returns NULL with
+ *     "rolled back, not committed ... (SQLSTATE 40000): <notice text>".
+ *     NPS sends that notice with the tag COMMIT when the server aborted the
+ *     transaction and rolled it back.
  * A multi-statement string gives ONE result, by this rule:
  *   - the result of the LAST statement that returns rows (a SELECT, also
  *     with 0 rows); if no statement returns rows, the result of the last
@@ -433,11 +457,13 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
                            int nparams, const char *const *params);
 
 /* Affected-row count from the last statement's command tag
- * ("INSERT 0 5" / "UPDATE 3"); -1 when the tag carried none. */
+ * ("INSERT 0 5" / "UPDATE 3"); -1 when the tag carried none, and -1 for a
+ * NULL handle (#275). */
 long long smartwire_update_count(const smartwire_conn *c);
 
 /* The last error message on this connection (server text verbatim, or a
- * clear client-side reason). Never NULL; empty string if no error yet. */
+ * clear client-side reason). Never NULL; empty string if no error yet.
+ * (#275) For a NULL handle: a static text that says the handle is NULL. */
 const char *smartwire_error(const smartwire_conn *c);
 
 /* ---- result accessors ---- */
@@ -446,12 +472,15 @@ int smartwire_ncols(const smartwire_result *r);
 int smartwire_nrows(const smartwire_result *r);
 
 /* Column name / PG-style type OID (INT4=23, VARCHAR=1043, NVARCHAR=2530,
- * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1114, BOOL=16, ...). */
+ * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1114, BOOL=16, ...).
+ * (#275) A NULL result or a column out of range gives NULL / -1. */
 const char *smartwire_col_name(const smartwire_result *r, int col);
 int smartwire_col_oid(const smartwire_result *r, int col);
 
 /* Cell value as a UTF-8 string, or NULL for SQL NULL. The pointer is
- * owned by the result and valid until smartwire_result_free(). */
+ * owned by the result and valid until smartwire_result_free().
+ * (#275) A NULL result or a row or column out of range also gives NULL:
+ * check the indexes against smartwire_nrows() and smartwire_ncols(). */
 const char *smartwire_value(const smartwire_result *r, int row, int col);
 
 void smartwire_result_free(smartwire_result *r);
