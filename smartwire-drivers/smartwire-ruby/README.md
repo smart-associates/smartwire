@@ -48,7 +48,10 @@ After a statement fails inside a transaction, every statement except
 `ROLLBACK` raises `SmartWire::TransactionAbortedError` (`sqlstate` 25P02) and
 is not sent. `COMMIT` then sends `ROLLBACK` in its place and raises
 `SmartWire::TransactionRolledBackError` (`sqlstate` 40000). A timeout or a
-cancel inside a transaction also leaves it failed. Empty or blank SQL raises
+cancel inside a transaction leaves it failed when the server answers the
+cancel with an error. If the statement finished before the cancel arrived,
+the transaction stays open and the statement is part of it: call `ROLLBACK`
+after a timeout when you do not want it. Empty or blank SQL raises
 `SmartWire::Error` and sends nothing. `c.query` gives the result of the LAST
 statement that returns rows; `c.query_multi(sql)` gives one `Result` per
 statement, in order, each with `tag` and `update_count`. If a statement fails,
