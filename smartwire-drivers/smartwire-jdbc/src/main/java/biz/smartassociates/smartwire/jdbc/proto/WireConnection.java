@@ -1563,6 +1563,7 @@ public final class WireConnection {
         /** The .nzlog text is kept up to this size; the rest is read and dropped. */
         static final int MAX_LOG_BYTES = 64 << 10;
         public MemLoad(String token, byte[] data) { this.token = token; this.data = data; }
+        public String token() { return token; }
         /** True once the server asked for the rows and the driver sent them. */
         public synchronized boolean served() { return served; }
         /** The .nzlog text the server sent for this load (UTF-8, capped). */

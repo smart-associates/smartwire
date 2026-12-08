@@ -39,12 +39,25 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     /** #183: true for each parameter the caller set (NULL included); an unset one is refused, never sent as NULL. */
     private boolean[] bound;
 
+    /** #184: the INSERT shape of the batch fast path, or null: the #138 loop only. */
+    private final ExtBatch.Shape fastShape;
+    /** #184: a snapshot of the parameters of each addBatch, for the fast path. */
+    private final java.util.List<Object[]> fastRows = new java.util.ArrayList<>();
+    private final SmartWireConnection conn;
+    private final WireConnection wireRef;
+
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
         requireText(sql);   // #149: a null text gave a NullPointerException here
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
         this.bound = new boolean[params.length];
+        this.conn = c;
+        this.wireRef = wire;
+        // #184: only with the property on, and only for the exact INSERT shape.
+        ExtBatch.Shape shape = c != null && c.batchExternalTable && getClass() == SmartWirePreparedStatement.class
+            ? ExtBatch.parse(sql) : null;
+        this.fastShape = shape != null && shape.params == params.length ? shape : null;
     }
 
     /** The caller's index of placeholder k (1-based); {@link SmartWireCallableStatement} shifts past the return value. */
@@ -202,7 +215,84 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
     @Override public void addBatch() throws SQLException {
         checkOpen();
-        addRenderedBatch(rendered());
+        addRenderedBatch(rendered());   // also with the fast path: the same checks, and the loop texts for a fallback
+        if (fastShape != null) {
+            // #184: copy now, as the loop renders now; a caller may reuse one Timestamp for every row.
+            Object[] row = new Object[params.length];
+            for (int k = 0; k < row.length; k++) row[k] = ExtBatch.snapshot(params[k]);
+            fastRows.add(row);
+        }
+    }
+
+    @Override public void clearBatch() throws SQLException {
+        super.clearBatch();
+        fastRows.clear();
+    }
+
+    @Override public int[] executeBatch() throws SQLException {
+        if (fastShape == null) return super.executeBatch();   // #138 loop, unchanged
+        try { return executeBatchFast(); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { fastRows.clear(); discardRenderedBatch(); throw internal(e); }
+    }
+
+    /**
+     * #184: run the batch as one external-table load when every check
+     * passes, else run the #138 loop. The loop runs when: the batch is
+     * empty; the statement has no wire (a test connection); the transaction
+     * already failed (the loop gives the same 25P02 as before); the catalog
+     * read fails; the table, a column or a column type is not proven (see
+     * ExtBatch.targets); or a value has no proven text (see ExtBatch.encode).
+     */
+    private int[] executeBatchFast() throws SQLException {
+        checkOpen();
+        java.util.List<Object[]> rows = new java.util.ArrayList<>(fastRows);
+        fastRows.clear();
+        if (rows.isEmpty() || wireRef == null || conn.transactionFailed()) return super.executeBatch();
+        java.util.List<ExtBatch.Col> cols;
+        try {
+            cols = ExtBatch.targets(conn, fastShape);
+        } catch (java.io.IOException | SQLException e) {
+            SmartWireConnection.LOG.warning("batchExternalTable: the catalog read for " + fastShape.table
+                + " failed, so the batch runs one INSERT per row: " + e.getMessage());
+            return super.executeBatch();
+        }
+        if (cols == null) {
+            SmartWireConnection.LOG.fine("batchExternalTable: " + fastShape.table + " is not a table with proven column types; one INSERT per row");
+            return super.executeBatch();
+        }
+        ExtBatch.Encoded enc = ExtBatch.encode(cols, rows);
+        if (enc.data == null) {
+            SmartWireConnection.LOG.fine("batchExternalTable: one INSERT per row, because " + enc.reason);
+            return super.executeBatch();
+        }
+        discardRenderedBatch();
+        int n = rows.size();
+        WireConnection.MemLoad load = new WireConnection.MemLoad(ExtBatch.token(), enc.data);
+        int count;
+        try {
+            count = runLoad(ExtBatch.loadSql(fastShape, cols, load.token()), load);
+        } catch (SQLException e) {
+            conn.extBatchColumns.clear();   // a changed table can be the cause; read the catalog again
+            String why = conn.isClosed()
+                ? "the batch load of " + n + " rows failed and the connection is closed; whether the rows were loaded is not known"
+                : "the batch load of " + n + " rows failed, none of the " + n + " rows was loaded (MAXERRORS 1)"
+                  + (conn.inTransaction() ? "; the transaction is aborted, call rollback()" : "");
+            String bad = ExtBatch.rejected(load.log());
+            throw new BatchUpdateException(why + ": " + e.getMessage() + (bad.isEmpty() ? "" : "; rejected: " + bad),
+                e.getSQLState(), e.getErrorCode(), new int[0], e);
+        }
+        if (count != n || !load.served()) {
+            // Never read as success. In a transaction, commit() must not keep it.
+            conn.extBatchColumns.clear();
+            conn.markTransactionFailed();
+            throw new BatchUpdateException("the batch load of " + n + " rows reported " + count + " row(s)"
+                + (load.served() ? "" : " and the server never asked for the rows")
+                + (conn.getAutoCommit() ? "; in auto-commit mode the server committed what it loaded"
+                    : "; the driver marked the transaction failed, call rollback()"), "HY000", 0, new int[0]);
+        }
+        int[] ones = new int[n];
+        java.util.Arrays.fill(ones, 1);
+        return ones;
     }
 
     /** JDBC: a PreparedStatement takes no SQL text in addBatch. */

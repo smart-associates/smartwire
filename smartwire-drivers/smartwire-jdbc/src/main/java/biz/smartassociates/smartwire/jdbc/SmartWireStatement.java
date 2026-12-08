@@ -454,6 +454,32 @@ class SmartWireStatement implements Statement {
 
     @Override public void clearBatch() throws SQLException { checkOpen(); batch.clear(); }
 
+    /** #184: the fast path sent the batch as one load; the loop texts go. */
+    final void discardRenderedBatch() { batch.clear(); }
+
+    /**
+     * #184: run the load statement of the batch fast path, with its rows
+     * registered on the wire for the length of the run, through the same
+     * run() as every statement: the #140 BEGIN in manual-commit mode, the
+     * timeout and the #188 cancel and drain apply. Returns the row count of
+     * the command tag, or -1 when the answer is not one INSERT tag.
+     */
+    final int runLoad(String sql, WireConnection.MemLoad rows) throws SQLException {
+        checkOpen();
+        clearResults();
+        java.util.List<WireConnection.Step> steps;
+        synchronized (connection.queryLock) {
+            wire.setMemLoad(rows);
+            try { run(sql, "Batch load failed: "); }
+            finally { wire.setMemLoad(null); }
+            steps = runSteps;
+            runSteps = null;
+        }
+        if (steps == null || steps.size() != 1 || steps.get(0).rows != null) return -1;
+        String tag = steps.get(0).tag;
+        return tag != null && tag.startsWith("INSERT ") ? steps.get(0).updateCount : -1;
+    }
+
     @Override public int[] executeBatch() throws SQLException {
         try { return executeBatchImpl(); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }

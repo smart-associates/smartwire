@@ -41,6 +41,12 @@ final class SmartWireConnection implements Connection {
     static final String ABORT_STATE = "*ABORT STATE*";
     /** #140: per _x view, whether its _xdb form is readable for this user (probed once). */
     final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
+    /** #184: the batch fast path is on (connection property batchExternalTable; default off). */
+    boolean batchExternalTable;
+    /** #184: the catalog columns per "schema NUL table" for the batch fast path.
+     *  Cleared by a statement of this connection that can change a table
+     *  (see ExtBatch.mayChangeCatalog) and by a failed fast-path load. */
+    final java.util.Map<String, java.util.List<ExtBatch.Col>> extBatchColumns = new java.util.concurrent.ConcurrentHashMap<>();
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -148,6 +154,14 @@ final class SmartWireConnection implements Connection {
         this.sender = sender;
     }
 
+    /** Tests (#184): a connection over a scripted wire, so the batch fast path can register its in-memory load. */
+    SmartWireConnection(Sender sender, WireConnection wire) {
+        this.database = "TEST";
+        this.defaultQueryTimeout = 0;
+        this.wire = wire;
+        this.sender = sender;
+    }
+
     SmartWireConnection(SmartWireDriver.Params p, SessionSettings.Sources sources) throws SQLException {
         this.database = p.database;
         // #102: resolve and check every setting BEFORE the socket opens, so a
@@ -167,6 +181,7 @@ final class SmartWireConnection implements Connection {
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
+        this.batchExternalTable = p.batchExternalTable;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
         String user = resolveUser(p);   // #141: before the socket opens
@@ -585,6 +600,8 @@ final class SmartWireConnection implements Connection {
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
         statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
+        // #184: DDL of this connection can change a table; read the catalog again.
+        if (!extBatchColumns.isEmpty() && ExtBatch.mayChangeCatalog(sql)) extBatchColumns.clear();
         if (txFailed && isCommit(sql)) {
             // A COMMIT of a failed transaction would answer "COMMIT" and roll
             // back on the server. As SQL text it acts as commit() does: send
@@ -668,6 +685,13 @@ final class SmartWireConnection implements Connection {
 
     /** True while a transaction is open on the server. */
     boolean inTransaction() { return inTx; }
+
+    /** #184: a statement failed in the open transaction (the server ignores the rest). */
+    boolean transactionFailed() { return txFailed; }
+
+    /** #184: the batch fast path saw a result it cannot trust inside the
+     *  open transaction; commit() must then roll back, as after a failed statement. */
+    void markTransactionFailed() { if (inTx) txFailed = true; }
 
     /** The row count of the last command tag of the last query, or -1. */
     int lastUpdateCount() { return sender.updateCount(); }
