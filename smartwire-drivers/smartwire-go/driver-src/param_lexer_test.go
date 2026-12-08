@@ -81,9 +81,15 @@ func TestConnectorOpenDoesNotMutateSharedOpts(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PGPASSFILE", pass)
+	// The file must exist: since the review of PR #272 (N5) open refuses a
+	// missing sslrootcert before the dial.
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, []byte("not read before the dial\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c := &Connector{dialer: failDialer{}, opts: values{
 		"host": "h", "port": "5480", "user": "u", "dbname": "d",
-		"sslmode": "require", "sslrootcert": filepath.Join(dir, "missing.pem"),
+		"sslmode": "require", "sslrootcert": ca,
 	}}
 	before := len(c.opts)
 	for i := 0; i < 2; i++ {
@@ -97,10 +103,11 @@ func TestConnectorOpenDoesNotMutateSharedOpts(t *testing.T) {
 	if c.opts["sslrootcert"] == "" || len(c.opts) != before {
 		t.Fatalf("shared Connector options changed: %v", c.opts)
 	}
-	// The per-connection copy must still be what ssl() and the 'N' guard see.
+	// ssl() must not remove a missing sslrootcert (it did, and the session
+	// went on with no verification); since N5 it is an error.
 	o := values{"sslmode": "require", "sslrootcert": filepath.Join(dir, "missing.pem")}
-	if _, err := ssl(o); err != nil {
-		t.Fatal(err)
+	if _, err := ssl(o); err == nil || o["sslrootcert"] == "" {
+		t.Fatalf("ssl() with a missing sslrootcert: err=%v opts=%v", err, o)
 	}
 	cn := &conn{c: newFeedConn([]byte("N")), opts: c.opts}
 	if ok, err := cn.Conn_secure_session(); err == nil || ok {
