@@ -73,6 +73,14 @@
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL) {
+  # (#238) Check the level before any I/O. A negative level went to the server
+  # as is and connected in cleartext; NA failed with an R internal error.
+  if (!is.numeric(security_level) || length(security_level) != 1L ||
+      is.na(security_level) || security_level != round(security_level) ||
+      security_level < 0 || security_level > 3)
+    stop("smartwire: security_level must be one whole number 0..3 (got ",
+         paste(deparse(security_level), collapse = " "), ")", call. = FALSE)
+  security_level <- as.integer(security_level)
   if (security_level >= 2L)
     stop("smartwire: base R sockets cannot do TLS; security_level 2/3 ",
          "unavailable (front the appliance with stunnel/ssh if needed)")
@@ -155,8 +163,7 @@ sw_connect <- function(host, database, user, password,
     else if (r == 0x4B) .sw_read(con, 8)                     # 'K'
     else if (r == 0x5A) break                                # 'Z'
     else if (r == 0x45) {                                    # 'E'
-      e <- .raw_str(.sw_read_avail(con, 500))
-      stop("authentication failed: ", e)
+      stop("authentication failed: ", .sw_auth_error_text(con), call. = FALSE)
     }
   }
 
@@ -633,7 +640,23 @@ sw_query_params <- function(con, sql, params) {
   }
   n
 }
-.sw_read_avail <- function(con, n) readBin(con$s, "raw", n)
+# (#238) The text of an 'E' in the authentication phase. Live NPS 7.2 and
+# 11.2 send two forms: a bad password as a bare NUL-terminated text, and
+# "database does not exist" framed like a query error (4-byte zero marker,
+# int32 length, text). The old code read both as bare text, so the framed form
+# gave the zero marker: an empty reason. Text never starts with a NUL byte, so
+# four zero bytes mean the framed form.
+.sw_auth_error_text <- function(con) {
+  head <- .sw_read(con, 4)
+  txt <- if (all(head == 0)) {
+    .sw_read(con, .sw_read_len(con, "authentication error length"))
+  } else if (any(head == 0)) {
+    head                                 # a bare text of 3 bytes or fewer
+  } else {
+    c(head, .sw_read_cstr(con, "authentication error text"))
+  }
+  trimws(.raw_str(txt))
+}
 .sw_byte <- function(con) as.integer(.sw_read(con, 1))
 .sw_body <- function(con) {
   len <- .unpack_i32(.sw_read(con, 4))
