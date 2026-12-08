@@ -40,7 +40,9 @@ import hashlib
 import logging
 import operator
 import os as _os
+import numbers
 import re
+import socket as _socket
 import ssl as _ssl
 import sys as _sys
 import struct
@@ -1926,17 +1928,93 @@ def _build_ssl_context(ssl_verify, ssl_root_cert):
     return ctx
 
 
+# #257: TCP keepalive tuning. NPS sends no signal when a connection dies.
+# SO_KEEPALIVE alone waits for the OS default before the first probe (7200 s
+# on Linux and macOS), so a dead peer of an idle connection stayed unknown
+# for more than 2 hours. idle 60 s + 4 probes 15 s apart find it in about
+# 2 minutes. The bounds are the Linux limits; a value outside them would
+# fail in setsockopt after the connect. The option names are the same as in
+# the smartwire (sync) driver.
+_TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
+                           ("tcp_keepalive_interval", 15, 32767),
+                           ("tcp_keepalive_count", 4, 127))
+_MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
+
+
+def _check_keepalive_options(values) -> List[int]:
+    """#257: each option is an integer 1..max (bool and str refused), checked
+    before any network I/O."""
+    out = []
+    for (name, _default, top), value in zip(_TCP_KEEPALIVE_DEFAULTS, values):
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or not 1 <= int(value) <= top):
+            raise SmartWireError(f"{name} must be an integer from 1 to {top} (got {value!r});"
+                                 " no connection was opened")
+        out.append(int(value))
+    return out
+
+
+def _set_tcp_keepalive(sock, idle: int, interval: int, count: int,
+                       platform: str = _sys.platform, sockmod=_socket) -> List[str]:
+    """#257: turn SO_KEEPALIVE on, then set idle (s), interval (s) and probe
+    count with the platform calls. Returns the option names that the platform
+    cannot set (they keep the OS default) and logs them at WARNING.
+
+    - Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+    - macOS: TCP_KEEPALIVE is the idle time; TCP_KEEPINTVL and TCP_KEEPCNT.
+    - Windows 10 1709+: the three socket options. Older Windows:
+      SIO_KEEPALIVE_VALS sets idle and interval (in ms); the probe count is
+      fixed by Windows and cannot be set."""
+    sock.setsockopt(sockmod.SOL_SOCKET, sockmod.SO_KEEPALIVE, 1)
+    tcp = sockmod.IPPROTO_TCP
+    idle_opt = getattr(sockmod, "TCP_KEEPIDLE", None)
+    if idle_opt is None and platform == "darwin":
+        idle_opt = getattr(sockmod, "TCP_KEEPALIVE", _MACOS_TCP_KEEPALIVE)
+    wanted = (("tcp_keepalive_idle", idle_opt, idle),
+              ("tcp_keepalive_interval", getattr(sockmod, "TCP_KEEPINTVL", None), interval),
+              ("tcp_keepalive_count", getattr(sockmod, "TCP_KEEPCNT", None), count))
+    missing = [name for name, opt, _v in wanted if opt is None]
+    vals = getattr(sockmod, "SIO_KEEPALIVE_VALS", None)
+    if (platform == "win32" and vals is not None
+            and ("tcp_keepalive_idle" in missing or "tcp_keepalive_interval" in missing)):
+        # Older Windows: one ioctl for on/idle/interval. The asyncio socket
+        # wrapper has no ioctl; use the real socket behind it.
+        getattr(sock, "_sock", sock).ioctl(vals, (1, idle * 1000, interval * 1000))
+        missing = [m for m in missing if m == "tcp_keepalive_count"]
+        wanted = [w for w in wanted if w[0] == "tcp_keepalive_count"]
+    for _name, opt, value in wanted:
+        if opt is not None:
+            sock.setsockopt(tcp, opt, value)
+    if missing:
+        _log.warning("smartwire_async: TCP keepalive: this platform (%s) cannot set %s; the OS"
+                     " default applies", platform, ", ".join(missing))
+    return missing
+
+
 async def connect(*, host: str, database: str, user: str, password: str = None,
                   port: int = 5480, security_level: int = 0,
                   kerberos: bool = False,
                   ssl_verify: str = "none",
                   ssl_root_cert: str = None,
                   local_data_dir: str = None,
-                  require_forward_secrecy: bool = False) -> Connection:
+                  require_forward_secrecy: bool = False,
+                  tcp_keepalive: bool = True,
+                  tcp_keepalive_idle: int = 60,
+                  tcp_keepalive_interval: int = 15,
+                  tcp_keepalive_count: int = 4) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
     connect() closes its socket before the error reaches the caller.
+
+    tcp_keepalive (#257): True (default) turns TCP keepalive on, with
+      tcp_keepalive_idle 60 s, tcp_keepalive_interval 15 s and
+      tcp_keepalive_count 4 probes: a dead NPS of an idle connection shows
+      in about 2 minutes (the OS default is over 2 hours). False leaves the
+      socket as the OS makes it. The three values are integers; a bad value
+      raises SmartWireError before any network I/O. A platform that cannot
+      set a value logs a WARNING and keeps its default. Same names as the
+      smartwire (sync) driver.
 
     ssl_verify (GH #3): "none" (default), "ca" or "full".
       none -- encrypt without verifying the certificate.
@@ -2002,6 +2080,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise SmartWireError(f"security_level must be the integer 0, 1, 2 or 3 (got"
                              f" {security_level!r}); no connection was opened")
     security_level = int(level)
+    # #257: checked before any network I/O.
+    keepalive_tuning = _check_keepalive_options(
+        (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
@@ -2015,8 +2096,12 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     try:
         sock = writer.get_extra_info("socket")
         if sock is not None:
-            import socket as _socket
             sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            if tcp_keepalive:
+                # #257: without the tuning the OS default applies (7200 s
+                # idle on Linux): a dead NPS of an idle connection stays
+                # unknown for over 2 hours.
+                _set_tcp_keepalive(sock, *keepalive_tuning)
         c = Connection(reader, writer, host, database, user)
         c.port = port
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
