@@ -18,7 +18,9 @@ _execute(). Before #259:
 
 Run: python3 -m pytest test/odbc_autocommit_259_test.py
 
-The live proof is test/live_259.py (a real Netezza ODBC driver).
+No live ODBC proof runs in the lab: its only Netezza ODBC driver
+(libnzodbc.so) is 32-bit, and pyodbc needs a 64-bit one. The smartwire
+path is unchanged; test/live_232.py and test/live_159.py prove it live.
 """
 import os
 import sys
