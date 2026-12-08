@@ -72,6 +72,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Binary354Test
   biz.smartassociates.smartwire.jdbc.Privs423Test
   biz.smartassociates.smartwire.jdbc.Lob403Test
+  biz.smartassociates.smartwire.jdbc.Cancel465Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -137,6 +138,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Privs423E2E:SMARTWIRE_TEST_HOSTS"
   # #403: streams, Clob and Blob written and read back over NVARCHAR and VARBINARY.
   "biz.smartassociates.smartwire.jdbc.Lob403E2E:SMARTWIRE_TEST_HOSTS"
+  # #465: timeout and cancel give 57014 on NPS 11.2 (skips NPS 7.x, #188).
+  "biz.smartassociates.smartwire.jdbc.Cancel465E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
