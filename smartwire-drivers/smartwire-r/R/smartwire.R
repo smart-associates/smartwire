@@ -192,11 +192,21 @@ sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
   charToRaw(enc2utf8(sql))
 }
 
+# (#237) TRUE when the SQL text holds only blanks (or nothing).
+.sw_blank <- function(sql) !grepl("[^ \t\n\r\f\v]", sql)
+
 # Run a SQL statement. Row-returning statements give a data.frame of
 # character columns (NA = SQL NULL) with attr "oids"; DDL/DML give NULL —
 # check sw_update_count(con).
 sw_query <- function(con, sql) {
   if (isTRUE(con$closed)) stop("connection is closed", call. = FALSE)  # (#29)
+  # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
+  # never what the caller meant (an empty variable, a bad split), so refuse it
+  # here and send nothing.
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql))
+    stop("sql must be one character string (not NA)", call. = FALSE)
+  if (.sw_blank(sql))
+    stop("empty SQL statement: nothing was sent to the server", call. = FALSE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
              .sw_utf8_bytes(sql), as.raw(0)), con$s)
@@ -206,6 +216,13 @@ sw_query <- function(con, sql) {
   con$update_count <- -1L
   unload_fh <- NULL
   on.exit(if (!is.null(unload_fh)) try(close(unload_fh), silent = TRUE), add = TRUE)
+  # (#237) Until 'Z' is read, the stream position is unknown. When the read
+  # stops early (an I/O error, a protocol error, an interrupt), the next call
+  # would read the rest of this answer as its own result. So mark the
+  # connection closed: every later call then fails at once. The socket stays
+  # open here, because NPS 7.2 restarts when a client closes it during a query.
+  in_step <- FALSE
+  on.exit(if (!in_step) con$closed <- TRUE, add = TRUE)
 
   repeat {
     r <- .sw_byte(con)
@@ -214,16 +231,20 @@ sw_query <- function(con, sql) {
     if (ch == "Z") {                     # ReadyForQuery: len (always 0) + body
       # GH #5: the server is ready again, so the connection is back in sync and a
       # recorded containment refusal can now be surfaced.
+      .sw_body(con)
+      in_step <- TRUE
       if (!is.null(con$ext_refused)) {
         why <- con$ext_refused
         con$ext_refused <- NULL
-        .sw_body(con)
         stop(why)
       }
+      break
+    } else if (ch == "I") {
+      # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
+      # other message (marker, length 1, one NUL byte), and 'Z' follows. The
+      # old code stopped here and left the body and the 'Z' in the stream, so
+      # every later call read the answer of the call before it.
       .sw_body(con)
-      break
-    } else if (ch == "I") {              # EmptyQueryResponse: no length field
-      break
     } else if (ch == "T") {              # row descriptor
       body <- .sw_body(con)
       p <- 1L
@@ -272,6 +293,7 @@ sw_query <- function(con, sql) {
       if (length(z)) body <- body[seq_len(z[1] - 1L)]
       emsg <- trimws(.r_utf8(body))
       .sw_drain(con)
+      in_step <- TRUE
       stop(emsg, call. = FALSE)
     } else if (ch %in% c("N", "P", "L")) {  # notice / portal / log
       .sw_body(con)
@@ -479,8 +501,7 @@ sw_query_params <- function(con, sql, params) {
   repeat {
     r <- .sw_byte(con)
     .sw_read(con, 4)
-    if (r == 0x49) next                  # 'I' has no length field
-    .sw_body(con)
+    .sw_body(con)                        # (#237) 'I' too has a length and body
     if (r == 0x5A) return(invisible())   # 'Z'
   }
 }
@@ -731,8 +752,7 @@ sw_query_params <- function(con, sql, params) {
     for (i in 1:8) {                           # skip notices ahead of the error
       r <- .sw_byte(con)
       .sw_read(con, 4)
-      if (r == 0x49) next                      # 'I' has no length field
-      body <- .sw_body(con)
+      body <- .sw_body(con)                    # (#237) 'I' too has a body
       if (r == 0x45) {                         # 'E': the server's own error
         z <- which(body == 0)
         if (length(z)) body <- body[seq_len(z[1] - 1L)]
