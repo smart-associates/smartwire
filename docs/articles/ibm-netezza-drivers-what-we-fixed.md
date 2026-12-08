@@ -13,9 +13,6 @@ the SQLAlchemy dialect; and **nzpyida**, the Python interface to in-database
 analytics (INZA). They are the only Netezza drivers that IBM publishes as
 source. IBM's JDBC driver, `nzjdbc.jar`, is a closed binary behind a support
 login, so there was nothing to fork: we wrote our own, and section 5 covers it.
-The rest of the SmartWire programme (.NET, C, Rust, PHP, Ruby, Perl, Julia, R,
-Elixir and the async Python driver) is also our own code, and this article
-leaves it out.
 
 We forked the four IBM projects because we needed them to work on both Netezza
 generations, NPS 7.2 and NPS 11.2, and they did not. What follows is the list
@@ -31,7 +28,20 @@ them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
 | `smartwire-pyida` 1.2+smart.6 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
-v12.0.12. Each one is present in all of them.
+v12.0.12. Each one is present in all of them, except where an entry says
+that we checked it only at the fork point.
+
+Two changes matter more than the rest:
+
+- **Transactions are real.** In nzpy, and so in nzalchemy and nzpyida, only
+  the first transaction of a connection was real: after the first commit,
+  every statement committed at once and `rollback()` undid nothing. In nzpy
+  and nzgo, a transaction that failed on the server still read as committed.
+  Section 3 has the details.
+- **Kerberos single sign-on.** nzpy could not log in with Kerberos at all.
+  It now can, and so can nzalchemy and nzpyida. Our JDBC driver adds Windows
+  single sign-on that works under Credential Guard. Sections 1 and 5 have
+  the details.
 
 ## 1. The changes that make the drivers usable at all
 
@@ -61,6 +71,45 @@ client type`. A hung Python or Go session could not be ended by an
 administrator. Our builds announce ODBC, which both generations understand.
 The old behaviour is one environment variable away for anyone who filters
 sessions by type.
+
+**No way to stop a running query (nzpy and nzgo).** NPS stops a query when
+the client sends a cancel request that carries the session's process id and
+secret key. The server sends that key once, at login. nzgo read the key and
+threw it away (`conn.go` lines 3177-3184; `processBackendKeyData`, the
+function that stores it, at line 4200, is never called). Its cancel request
+therefore carried two zeros (`conn_go18.go` lines 137-139), and the server
+never stopped the query. nzpy has no cancel at all. It never keeps the key,
+and its `timeout` option is only a socket timeout (`core.py` line 1220).
+After a timeout, Python refuses every further read on that socket, so the
+only way out is to close the connection while the query still runs. On
+NPS 7.2 that is dangerous: the appliance logs showed that a client that
+closes its socket during a query makes the backend abort, and the whole
+system restarts, with about five minutes offline. Both drivers now send a
+real cancel request, read the server's answer to the end within a deadline,
+and close the socket only if that fails. Both were live-tested on NPS 7.2
+and NPS 11.2 with a query that runs a few seconds, and the next statement on
+the same connection got its own answer.
+
+**No TLS to NPS 7.2 from current Python (nzpy).** NPS 7.2 offers only
+static-RSA key exchange: it negotiates `AES256-SHA256`. nzpy builds its TLS
+context with `ssl.create_default_context()` and sets no cipher list
+(`handshake.py` line 294). Since Python 3.10, the python.org, Ubuntu,
+Windows and macOS builds use a default cipher list with no static-RSA suite,
+so the handshake to NPS 7.2 fails with "Error in handshake". We measured
+that with the stock Python 3.10+ cipher list: NPS 7.2 failed, and NPS 11.2,
+which offers ECDHE, connected. RHEL builds of Python follow the system
+crypto policy and still offer the RSA suites, which hides the defect there.
+The driver now sets its own list: forward-secret suites first, then the AES
+suites that NPS 7.2 needs. A failed handshake now names the cause: no shared
+cipher, no shared protocol version, or a certificate that failed
+verification. Both appliances connect with either cipher default.
+
+**Kerberos single sign-on (nzpy, nzalchemy and nzpyida).** Many sites allow
+only Kerberos logins to the appliance. nzpy gave no answer to the server's
+Kerberos request (`AUTH_REQ_KRB5`), so the connection hung. Now
+`kerberos=True` logs in from the caller's ticket cache with no password.
+nzalchemy and nzpyida pass the option to the driver, so they get it too. The
+security rules for this login are in section 2.
 
 **nzalchemy does not load on SQLAlchemy 2.0.** Reflection used 1.x-only calls:
 bare SQL strings passed to `execute()`, keyword-style bind parameters, and an
@@ -131,6 +180,12 @@ string itself (`key=value,key=value`), where a comma in a model, user or
 privilege name added a parameter to the procedure call. One shared check now
 covers every place that builds that string.
 
+On the JDBC path, nzpyida appended the user name and the password to the
+JDBC URL as `;user=...;password=...` (`base.py` lines 354, 371 and 378). A
+`;` in a password therefore added URL options of its own, and the password
+became part of the stored connection string. On Netezza the credentials now
+go to the JDBC driver as connection properties.
+
 nzpyida's upstream example notebooks also contain a real Watson Studio project
 id and access token. We replaced them with placeholders. We cannot revoke the
 token, and it remains in the public upstream history.
@@ -154,6 +209,17 @@ answers `S` or `N`. An on-path attacker can change `S` to `N`.
 - An unrelated nzpy bug pointed the other way. The downgrade guard also refused
   the `N` that the server sends *inside* TLS once the upgrade is done, so
   `securityLevel=3` could never connect to a TLS-enabled server.
+- **No forward secrecy, and no sign of it (nzpy and nzgo).** NPS 7.2 picks
+  static-RSA key exchange even when the client offers ECDHE. We measured
+  `AES256-SHA256` with nzpy, which never looks at the negotiated cipher
+  (`handshake.py` lines 294-299), and `TLS_RSA_WITH_AES_128_CBC_SHA256` with
+  nzgo, whose cipher list offers the RSA suites (`ssl.go` lines 30-39). Anyone who
+  records such a session and later obtains the server's RSA private key can
+  decrypt it. Neither driver told the caller, and neither had a way to refuse
+  such a session. Both now log one warning per connection that names the
+  protocol and the cipher. The opt-in `require_forward_secrecy` refuses such
+  a session, and a cleartext one, before any login byte is sent. NPS 11.2
+  negotiates ECDHE and gives no warning.
 
 ### Credentials in logs
 
@@ -216,6 +282,30 @@ middle can impersonate that server.
 
 Wrong data is worse than an error, because nothing tells you about it.
 
+**Transactions that were not real (all four drivers).** NPS ends each answer
+with a ReadyForQuery message that has an empty body: it carries no
+transaction status. nzpy read the empty body as "in a transaction", so after
+the first commit it never sent BEGIN again. Every later statement committed at
+once, and `rollback()` undid nothing. nzalchemy and nzpyida run on nzpy and
+had the same defect. nzalchemy also sent BEGIN on every pool checkout and
+dropped the AUTOCOMMIT setting. NPS has a second trap: after an error inside a
+transaction, it ignores every later statement and answers COMMIT with
+"COMMIT" while it rolls back. nzpy and nzgo reported that COMMIT as a
+success, so lost work read as committed. All four drivers now follow the
+transaction from the command tags. After an error, later statements raise
+SQLSTATE 25P02, and a commit rolls back and raises SQLSTATE 40000.
+
+**Multi-statement SQL merges or loses result sets (nzpy and nzgo).** NPS
+answers `SELECT 1 AS x; SELECT 'a' AS p, 'b' AS q` with two result sets.
+nzpy has no `nextset()`. It appended the rows of every statement to one list
+and kept only the last row description (`core.py` lines 1883 and 2567). So
+`fetchall()` returned `[1]` and `['a', 'b']`, rows of different widths, under
+the two columns of the second statement, and nothing marked where one result
+ended. nzgo returned only the first result set, and `NextResultSet` found no
+more (checked at the fork point only). Now each statement has its own result
+set: `Cursor.nextset()` in Python, `Rows.NextResultSet()` in Go. Live-tested
+on both generations.
+
 **Character corruption on every read (nzpy and nzgo).** Netezza stores CHAR
 and VARCHAR as LATIN9 (ISO 8859-15), and it sends those bytes even when the
 session asks for UTF-8. nzpy decoded them as LATIN1, and nzgo did no decoding
@@ -255,6 +345,9 @@ fractions were read as digits, not microseconds, so `12:00:00.5` became
   then committed at once, and `rollback()` undid nothing.
 - The database name came from a system table that a least-privilege account
   cannot read, so those users could not connect at all.
+- Any error while `ida_query` fetched the first row read as "this statement
+  returns no rows": a bare `except` returned None (`sql.py` lines 187-190).
+  A failed fetch now raises.
 
 **Connection handling (nzpy).** A closed connection was never detected. The
 response loop read zero bytes, matched no message type and read again, so one
@@ -262,6 +355,36 @@ dead connection held a CPU core at 100% until the process ended. `close()`
 left the TLS socket open after an upgrade. A refused login on NPS 11.2.1.14
 was reported as "server closed the connection", so a wrong password looked
 like a dead server.
+
+**A failed unload hangs (nzpy).** In an external-table unload, the server
+names the client-side file and waits for the client's status before it sends
+the data. When the file did not open, nzpy logged a warning and sent nothing
+(`core.py` lines 1924-1925), so the statement hung until a timeout or a
+cancel. The file handle also stayed unset, and the data message that follows
+passed it on unbound (line 1928). In our live test on NPS 11.2 the unload to
+a missing directory hung for the whole 30-second test timeout. Now the
+driver answers the server, reads the data into a discard sink, and raises an
+error that names the file and the operating-system error. Live-tested on
+both generations, with no hang.
+
+**nzgo statement errors.**
+- `Exec` of a statement that returns rows, such as `SELECT 1;`, failed with
+  "Unknown response for simple exec: 'P'" and marked the connection bad
+  (`conn.go` lines 1002-1004). The next call got `driver: bad connection`.
+  The rows are now read and dropped.
+- A statement that holds only a comment made `QueryContext` panic with a nil
+  pointer. The reader returned no rows and no error (`conn.go` line 1227),
+  and `conn_go18.go` line 27 used the missing result. It now returns an
+  empty result.
+
+**Dead connections stay in the pool (nzalchemy).** The nzpy dialect defines
+no `is_disconnect` (`nzpy.py` line 48, `base.py` line 753), so SQLAlchemy's
+default answers "not a disconnect" for every error. When a session died, for
+example after `DROP SESSION`, SQLAlchemy kept the dead connection in its
+pool and gave it out again. We measured that on both appliances. The dialect
+now reports a lost socket as a disconnect, so the pool discards the
+connection. A failed transaction is not a disconnect, and that connection
+stays in the pool.
 
 ## 4. Performance
 
@@ -312,8 +435,7 @@ SHA-256, with no configuration flag.
 **Windows single sign-on, including under Credential Guard.** On a
 domain-joined Windows machine with Defender Credential Guard, every Java
 Kerberos client fails. The Kerberos session key stays inside the enclave, and
-Java's GSS implementation needs that key to build its token. IBM's JDBC driver
-has the same limit. The usual workaround, the `allowtgtsessionkey` registry
+Java's GSS implementation needs that key to build its token. The usual workaround, the `allowtgtsessionkey` registry
 value, changes nothing under Credential Guard, and we watched it change
 nothing. Our driver falls back to a 100 KB helper written in C that calls the
 Windows SSPI. The LSA builds the token inside the enclave, and only opaque
@@ -340,7 +462,7 @@ domain membership. On Windows they ask the domain-controller locator for a
 KDC and check that it answers on TCP port 88 before they write it down. They
 merge only missing keys into a file that already exists.
 
-**The same features as the rest of the programme.** Prepared statements with
+**Features.** Prepared statements with
 injection-safe binding. External tables in both directions, with `.nzlog` and
 `.nzbad` retrieval. TLS at `securityLevel` 2 and 3, including the old
 self-signed appliance certificates. `DatabaseMetaData` browsing, and LATIN9
@@ -383,6 +505,48 @@ transaction as SERIALIZABLE, whatever level you set (measured on 7.2 and
 return its update count. The first failure throws `BatchUpdateException`
 with the counts of the statements before it. In auto-commit mode each
 statement commits on its own; turn auto-commit off for all or nothing.
+
+**Scripts, notices and empty statements.** `execute()` of a script gives
+every result set and update count in order, through `getMoreResults()` and
+`getUpdateCount()`. NPS answers EXPLAIN, SHOW and GROOM with a notice, not
+with rows. The driver gives each notice to the caller as an `SQLWarning`, so
+the query plan reaches the caller. An empty or blank statement returns an
+empty result, and the next statement gets its own answer.
+
+**Large results.** `setMaxRows(n)` limits the result on the server. For a
+single SELECT with no LIMIT, the driver appends `LIMIT n`, and for any
+statement it never stores rows beyond n. DBeaver sets 200 rows for each
+editor query. On a table of about a billion rows, that query returns 200
+rows in 166 ms with 5 MB of heap, where it ran out of memory before. A
+getter on a value of another type throws `SQLDataException` (SQLSTATE 22018,
+22003 or 22007). A stream that breaks mid-result closes the connection with
+SQLSTATE 08006, so a tool never sees an internal error or a half-read
+connection.
+
+**Cancel and timeouts that keep NPS 7.2 running.** `cancel()` and
+`setQueryTimeout` send the NPS cancel request, wait until the server has
+received it, and read the answer to the end within 10 s. The driver closes
+the socket only if that fails, because a socket closed during a query makes
+NPS 7.2 restart. A late cancel cannot reach the next statement. A cancel
+that hits COMMIT rolls back and says that the outcome is not known. In the
+live tests on both generations, NPS 7.2 stayed online.
+
+**TLS without forward secrecy is visible.** NPS 7.2 negotiates
+`TLS_RSA_WITH_AES_256_CBC_SHA256`, which has no forward secrecy. The driver
+logs one warning for each such connection. `requireForwardSecrecy=true`
+refuses such a session, and a cleartext one, before any login byte is sent.
+Many current JDK builds, Temurin among them, disable the `TLS_RSA_*` suites
+for the whole JVM, and then the JVM cannot open TLS to NPS 7.x. The driver's
+error now names that cause and the documented fix, where before it said only
+`handshake_failure`.
+
+**Smaller fixes.** A PreparedStatement parameter that was never set throws
+SQLSTATE 07001; it is not sent as NULL. Block comments nest, as they do in
+NPS. `DatabaseMetaData` reads the catalog of the database that you name, so
+a connection to SYSTEM can browse the tables of every other database. With
+`kerberos=true` and no user, the driver takes the user from the Kerberos
+principal. Without Kerberos, a missing user is a clear error before any
+network I/O.
 
 **What it does not do yet.** Scrollable cursors, updatable result sets and
 the external-table fast path for large batches. Each missing method throws
