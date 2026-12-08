@@ -16,6 +16,7 @@ networks. No build step.
   NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.
 - API: `SmartWire.connect(host=,database=,user=,password=[,port,security_level])`
   → `query` (Result: columns `(name,oid)`, rows of `String|missing`),
+  `query_multi` (one Result per statement, #237),
   `query_params` (injection-safe `?`), `execute` (count), `close`.
 - NUMERIC ≤38 digits decoded exactly via native `Int128` (the 4-word case
   fits precisely).

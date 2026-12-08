@@ -397,4 +397,11 @@ let pay = "' OR 1=1 --", safe = "''' OR 1=1 --'"
     println("ok placeholder_scanner_80")
 end
 
+# Offline tests that have no step of their own in .github/workflows/ci.yml
+# run here, so CI runs them. Each one runs in its own process because each
+# one loads its own copy of the module.
+for t in ("tx_state_237_test.jl",)
+    Base.run(`$(Base.julia_cmd()) --project=$(dirname(@__DIR__)) $(joinpath(@__DIR__, t))`)
+end
+
 println("[OK] unit tests")
