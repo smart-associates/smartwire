@@ -226,7 +226,7 @@ class _Dbos:
                  "text_values", "type_error")
 
     def __init__(self, body: bytes, text_values: bool = False):
-        # #453: False gives typed values; True gives the str form of 0.3.7.
+        # #453: False gives typed values; True gives the str form of 0.3.8.
         self.text_values = text_values
         # #453: the first value that cannot be typed (a BC date). The caller
         # raises after the answer ends, so the stream stays in step.
