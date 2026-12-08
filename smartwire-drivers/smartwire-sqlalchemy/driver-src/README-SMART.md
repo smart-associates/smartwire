@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.17`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.18`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.17-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.18-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,29 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.18 (December 2026) — Alembic support (#497)
+
+- Alembic works with the dialect (#497). The package registers an Alembic
+  impl for the dialect name `nzdbapi` when Alembic is installed. Before,
+  Alembic raised `KeyError: 'nzdbapi'`. `op.drop_column` renders
+  `DROP COLUMN c RESTRICT`. `op.alter_column(type_=...)` renders
+  `MODIFY COLUMN (c type)`; NPS allows only a longer VARCHAR or NVARCHAR.
+  `op.create_index` and `op.drop_index` raise `NotImplementedError`: NPS
+  has no indexes. NPS refuses `ADD COLUMN` in a transaction block, so run
+  migrations with AUTOCOMMIT. In `env.py`, `run_migrations_online()`:
+
+  ```python
+  with connectable.connect() as connection:
+      connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+      context.configure(connection=connection, target_metadata=target_metadata)
+      with context.begin_transaction():
+          context.run_migrations()
+  ```
+
+  NPS cannot change the nullability of a column (`ALTER COLUMN ... SET NOT
+  NULL` is refused). Tests: `test/alembic_497_test.py`,
+  `test/alembic_497_live.py`.
 
 ## smart.17 (December 2026) — typed numeric bind parameters (#499)
 

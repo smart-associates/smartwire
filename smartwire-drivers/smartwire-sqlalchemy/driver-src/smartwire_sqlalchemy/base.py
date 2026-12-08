@@ -1362,3 +1362,9 @@ def visit_create_table_as(element, compiler, **_kwargs):
         distribute = element.distribute_clause(),
     )
     return createStmt + element.organize_clause() 
+
+# #497: register the Alembic impl when Alembic is installed. find_spec
+# keeps a real error in alembic_impl visible; only "no Alembic" is skipped.
+import importlib.util as _importlib_util  # noqa: E402
+if _importlib_util.find_spec("alembic") is not None:
+    from . import alembic_impl  # noqa: E402,F401
