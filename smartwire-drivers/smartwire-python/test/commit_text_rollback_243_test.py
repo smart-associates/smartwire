@@ -135,6 +135,31 @@ def test_guards_no_false_alarm():
     print("ok   COMMIT answered COMMIT, ROLLBACK text, literal: no raise")
 
 
+def test_unsplittable_text_never_invents_a_rollback():
+    """Review SHOULD1: NPS accepts nested comments, which the driver's
+    splitter refuses. Live, 'COMMIT; /* a /* b */ */ ROLLBACK' commits and
+    then rolls back nothing, but the fallback counted only the first
+    keyword and raised 40000. The fallback must only ever miss a case."""
+    text = "COMMIT; /* a /* b */ */ ROLLBACK"
+    commits, rollbacks = core._tx_end_statements(text)
+    assert rollbacks >= 1, (commits, rollbacks)
+    srv = t146.FakeNps()
+    real = srv._run
+
+    def run(stmt):
+        if stmt.startswith("/* a"):
+            # The server sees ROLLBACK after the nested comment.
+            return real("rollback")
+        return real(stmt)
+    srv._run = run
+    c = t146._connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    cur.execute(text)   # COMMIT tag, then ROLLBACK tag: no error
+    assert srv.committed == [1], srv.committed
+    print("ok   nested comment: the fallback does not invent a 40000")
+
+
 def test_text_commit_lost_link_is_outcome_unknown():
     srv = t146.FakeNps()
     c = t146._connection(srv, autocommit=False)

@@ -1436,6 +1436,7 @@ def _first_keyword(sql):
 
 
 _TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
+_TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
 
 
 def _tx_end_statements(sql):
@@ -1443,7 +1444,9 @@ def _tx_end_statements(sql):
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
     and ABORT as ROLLBACK. Statements are split at the ';' outside
     literals, quoted identifiers and comments. When the text cannot be
-    split (an unterminated literal), only its first keyword counts."""
+    split (an unterminated literal, a nested comment), the COMMIT count is
+    the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
+    word, so that the check can only miss a case."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
@@ -1457,7 +1460,14 @@ def _tx_end_statements(sql):
     except ProgrammingError:
         code = None
     if code is None:
-        keywords = [_first_keyword(sql)]
+        # The text cannot be split (for example a nested comment, which
+        # NPS accepts and the splitter refuses). Review SHOULD1: the count
+        # may only miss a case, never invent a 40000. So the COMMIT count
+        # is the first keyword only, and the ROLLBACK count is every
+        # ROLLBACK or ABORT word, also in comments and literals.
+        first = _first_keyword(sql)
+        commits = 1 if first in ("COMMIT", "END") else 0
+        return (commits, len(_TX_ROLLBACK_WORD_RE.findall(sql)))
     else:
         keywords, start = [], True
         for i in code:
