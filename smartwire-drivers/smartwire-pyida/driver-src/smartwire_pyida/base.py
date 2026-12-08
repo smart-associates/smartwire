@@ -1481,7 +1481,19 @@ class IdaDataBase(object):
             if colname in idadf.columns:
                 raise ValueError("Column %s already exists"%colname)
         
-        self.commit() 
+        # #303: NPS refuses ALTER TABLE ... ADD COLUMN inside a transaction
+        # block ("Add column may not be called in a transaction block", live
+        # on NPS 7.2 and 11.2). Upstream therefore committed first, which
+        # committed the caller's open manual transaction. A manual-commit
+        # connection cannot run this helper without that commit, so refuse
+        # it before anything is sent or committed.
+        if self._manual_commit():
+            raise IdaDataBaseError(
+                "add_column() needs an autocommit connection: NPS does not "
+                "allow ALTER TABLE ... ADD COLUMN in a transaction block, and a "
+                "commit here would commit your open transaction. Commit or roll "
+                "back yourself, then use an IdaDataBase with autocommit=True")
+        self._autocommit()
         query = "ALTER TABLE %s ADD %s %s"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), dtype) 
         print(query)         
         try:
@@ -1498,14 +1510,17 @@ class IdaDataBase(object):
             import time
             time.sleep(5)
             self._prepare_and_execute(query)
-        self.commit()
+        self._autocommit()  # #303
         
         # force sleep 2 sec
         
         
         if column is None:
             # Random column
-            query = "UPDATE %s SET %s = RAND()* %s + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), ncat)
+            # #303: NPS has RANDOM(), not the Db2 function RAND(); upstream
+            # sent RAND() to both, so this path failed on every NPS.
+            rand = "RANDOM()" if self._is_netezza_system() else "RAND()"
+            query = "UPDATE %s SET %s = %s * %s + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), rand, int(ncat))
         else:
             query = "UPDATE %s SET %s = %s"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname),
                                               smartwire_pyida.utils.quote_identifier(column))
@@ -1526,7 +1541,7 @@ class IdaDataBase(object):
             self._prepare_and_execute(query)
                 
             
-        self.commit()
+        self._autocommit()  # #303
         idadf._reset_attributes(["get_columns", "dtypes", "shape", 'org_columns_names'])
         
             
