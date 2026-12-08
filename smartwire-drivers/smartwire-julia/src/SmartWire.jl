@@ -113,8 +113,9 @@ mutable struct Connection
     local_data_dir::Union{String,Nothing}
     # A refusal recorded mid-statement; surfaced at 'Z'. See ext_refuse!.
     ext_refused::Union{String,Nothing}
-    # (#29) Set when the server ended the session after a failed external-table
-    # load. Every later call then fails at once with a closed-connection error.
+    # Set when the connection is closed (by close, or after a lost stream
+    # position). Every later call then fails at once with a closed-connection
+    # error. (#266: a failed load no longer closes the connection.)
     closed::Bool
     # ---- #188: cancel and drain, never close mid-query ----------------------
     # NPS 7.2 restarts the whole system when a client closes a socket under a
@@ -1195,6 +1196,8 @@ function run_query(c::Connection, sql::String)
     # message was read whole. A decode error then leaves the stream in step.
     pos_known = true
     done = false            # 'Z' was read: the statement is over
+    xabort = false          # (#266) the server sent the 'x' abort
+    load_guard = nothing    # (#266) the cancel timer of a failed load
 
     try
         while true
@@ -1214,12 +1217,14 @@ function run_query(c::Connection, sql::String)
             end
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
                 done = true
+                xabort && err === nothing && (err = XABORT_MSG)
                 # GH #5: the server is ready again, so the connection is back in
-                # sync and a recorded refusal can now be surfaced.
+                # sync and a recorded refusal can now be surfaced. (#266) The
+                # server text follows the local reason: the caller sees both.
                 if c.ext_refused !== nothing
                     why = c.ext_refused
                     c.ext_refused = nothing
-                    throw(SmartWireError(why))
+                    throw(SmartWireError(err === nothing ? why : "$why; the server answered: $err"))
                 end
                 # A statement with rows but no tag still counts (not seen live).
                 err === nothing && (!isempty(columns) || !isempty(rows)) &&
@@ -1310,12 +1315,18 @@ function run_query(c::Connection, sql::String)
                     throw(SmartWireError(why))
                 end
             elseif r == 'l'
-                ext_load_file(c)
+                g = ext_load_file(c)
+                g === nothing || (load_guard = g)
             elseif r == 'x'
                 read_n(c, 4)
-                # The abort was read whole; the server then sends 'E' and 'Z'.
+                # (#266) The abort was read whole. Read on: the server sends
+                # more of the answer itself (live NPS 11.2, after a failed
+                # load: the log-file exchange 'e', then 'E' and 'Z'). A throw
+                # here sent a cancel, and the drain cannot read 'e', so it
+                # closed the socket in the middle of the exchange.
                 pos_known = true
-                throw(SmartWireError("external table: cancelled by server (parser abort)"))
+                xabort = true
+                c.in_tx && (c.tx_failed = true)     # the statement failed
             elseif r == 'e'
                 ext_receive_log(c)
             else
@@ -1378,8 +1389,11 @@ function run_query(c::Connection, sql::String)
     finally
         c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
+        load_guard === nothing || Base.close(load_guard)
     end
 end
+
+const XABORT_MSG = "external table: cancelled by server (parser abort)"
 
 # ---- cancel and drain (#188) ----------------------------------------------------
 
@@ -1398,9 +1412,14 @@ that connection. It returns `false` and sends nothing when no statement runs.
 The running `query` then fails with the server error ("Query was cancelled."),
 and the connection stays usable.
 """
-function cancel(c::Connection)::Bool
+function cancel(c::Connection; only::Int=0)::Bool
     go = lock(c.cancel_lock) do
-        if c.running == 0 || c.closed || c.peer === nothing || !c.has_key
+        # `only` (internal): a cancel that the driver itself scheduled for
+        # statement `only`. A timer can fire after that statement ended, so
+        # the check runs under the lock, with the in-flight count: a cancel
+        # for statement N must never stop statement N+1 (#265, #266).
+        if c.running == 0 || (only != 0 && c.running != only) ||
+           c.closed || c.peer === nothing || !c.has_key
             false
         else
             c.inflight += 1
@@ -1714,9 +1733,6 @@ function checked_ext_path(c::Connection, candidate::AbstractString)
     resolved
 end
 
-# The only text a refused load puts on the wire (#51): no path, no root, no errno.
-const EXT_POLICY_MSG = "external table path refused by client policy"
-
 # (#51) Raised by open_ext_file when the OPENED file breaks the local_data_dir
 # rules. Internal: callers turn it into the refusal path.
 struct ExtPathRefused <: Exception
@@ -1953,29 +1969,28 @@ function ext_load_file(c::Connection)
     # reaches EOF, and a huge one drives a huge read. Same range as the C
     # driver: 1..16 MiB. The version exchange is done, so answer EXTAB_ERROR.
     if !(1 <= block <= EXT_MAX_BLOCK_SIZE)
-        ext_load_fail(c, SmartWireError("invalid block size $block from the server " *
-                                        "(must be 1..$EXT_MAX_BLOCK_SIZE)"), String(name))
+        return ext_load_fail(c, SmartWireError("invalid block size $block from the server " *
+                                               "(must be 1..$EXT_MAX_BLOCK_SIZE)"))
     end
     fname = String(copy(name))
     load_from = checked_ext_path(c, fname)
     if load_from === nothing
-        # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
-        # (DONE reads as an empty file) and never the detail (the resolved path,
-        # the root or errno text would let a server probe the client's file
-        # system). The detail stays in the local error.
+        # A refusal is answered with EXTAB_ERROR, never DONE (DONE reads as an
+        # empty file). The frame carries no detail (#51, #266): the resolved
+        # path, the root or errno text would let a server probe the client's
+        # file system. The detail stays in the local error.
         detail = c.ext_refused === nothing ? "refused" : c.ext_refused
         c.ext_refused = nothing
-        ext_load_fail(c, SmartWireError(detail), fname; wire_msg=EXT_POLICY_MSG)
+        return ext_load_fail(c, SmartWireError(detail))
     end
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     io = try
         open_ext_file(c, load_from, false, true)
     catch e
-        e isa ExtPathRefused && ext_load_fail(c, SmartWireError(e.msg), fname;
-                                              wire_msg=EXT_POLICY_MSG)
+        e isa ExtPathRefused && return ext_load_fail(c, SmartWireError(e.msg))
         e isa Union{SystemError,Base.IOError} || rethrow()
-        ext_load_fail(c, e, load_from)
+        return ext_load_fail(c, e)
     end
     try
         while true
@@ -1983,7 +1998,7 @@ function ext_load_file(c::Connection)
                 read(io, block)
             catch e
                 e isa Union{SystemError,Base.IOError} || rethrow()
-                ext_load_fail(c, e, load_from)
+                return ext_load_fail(c, e)
             end
             if !isempty(data)
                 raw_write(c, vcat(pack_i32(EXTAB_DATA), pack_i32(length(data)), data))
@@ -1994,44 +2009,39 @@ function ext_load_file(c::Connection)
         Base.close(io)
     end
     raw_write(c, pack_i32(EXTAB_DONE))
+    nothing
 end
 
-# (#29) Answer the server's load request with EXTAB_ERROR + message + object,
-# each string an int16 length and the bytes. The server then sends its own
-# error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
-# close the connection and mark it closed. Never sends DONE: that reads as an
-# empty file.
-function ext_load_fail(c::Connection, e, path::String; wire_msg::Union{String,Nothing}=nothing)
+# (#266) The EXTAB_ERROR answer to a load request: the int32 status and
+# exactly 8 more bytes. Live NPS 11.2 (raw wire capture): after the status the
+# server reads exactly 8 bytes, whatever the int16 lengths in them say. It
+# reads every later byte as a new command ("FATAL 1: Socket command type g
+# unknown") and ends the session. The old frame (status + the message + the
+# file name, each with an int16 length) was longer, so every failed load
+# ended the session, which the driver took for the server's own rule (#29).
+# 12 bytes with zero lengths make the server wait, so the two strings are
+# 2 bytes each. The server never shows them: its error is always
+# "Transaction rolled back by client", and the local reason stays local.
+const EXT_LOAD_ERROR_FRAME = vcat(pack_i32(EXTAB_ERROR), pack_i16(2), Vector{UInt8}("ER"),
+                                  pack_i16(2), Vector{UInt8}("OR"))
+
+# (#29, #266) Answer the server's load request with EXTAB_ERROR. Never sends
+# DONE: that reads as an empty file. Records the local reason (surfaced at
+# 'Z' with the server text) and returns: run_query then reads the rest of the
+# answer with the normal framing ('x', the log-file exchange 'e', 'E', 'Z'),
+# so the connection stays in step and open. A close here would come while the
+# server still runs the statement, and that restarts NPS 7.2 (#188).
+# Returns a timer: when the server does not reach 'Z' within the drain
+# deadline, it sends a CancelRequest for this statement only. run_query
+# closes the timer at the end of the statement.
+function ext_load_fail(c::Connection, e)
     msg = e isa SystemError ? "$(e.prefix): $(Libc.strerror(e.errnum))" :
           e isa SmartWireError ? e.msg : sprint(showerror, e)
-    frame = pack_i32(EXTAB_ERROR)
-    for s in (wire_msg === nothing ? msg : wire_msg, path)
-        b = Vector{UInt8}(s)
-        length(b) > 32767 && (b = b[1:32767])
-        append!(frame, pack_i16(length(b)))
-        append!(frame, b)
-    end
-    raw_write(c, frame)
-    server = ""
-    t = @async try
-        for _ in 1:8                   # skip notices ahead of the error
-            r = read_byte(c)
-            read_n(c, 4)
-            # Every standard message has a length, 'I' too (live NPS 7.2 and
-            # 11.2: length 1, one NUL byte; #237).
-            body = read_body(c)
-            if r == UInt8('E')
-                server = strip(split(String(body), '\0')[1])
-                break
-            end
-        end
-    catch
-    end
-    timedwait(() -> istaskdone(t), 10.0)
-    c.closed = true
-    try close(c) catch end
-    throw(SmartWireError("external table load failed: $msg; the server ended the session" *
-                         (isempty(server) ? "" : " ($server)")))
+    ext_refuse!(c, "external table load failed: $msg")
+    raw_write(c, EXT_LOAD_ERROR_FRAME)
+    seq = c.running
+    seq == 0 && return nothing
+    Timer(_ -> (@async cancel(c; only=seq)), DRAIN_SECONDS[])
 end
 
 function ext_receive_log(c::Connection)

@@ -5,8 +5,10 @@
 #
 # Rule (Python _recover_stream #188, C #153):
 # - At a message boundary (a whole message of a type that does not belong
-#   there, a decode error of a whole message, the 'x' parser abort): send the
+#   there, a decode error of a whole message): send the
 #   cancel, drain to 'Z' within the drain deadline, keep the connection.
+#   (#266) The 'x' parser abort is read whole and the server sends the rest
+#   itself: the driver reads on to 'Z', with no cancel.
 # - Inside a message (an unknown type byte): send the cancel FIRST, then close,
 #   and say "; the connection is closed". Never a bare close while a
 #   statement can run: NPS 7.2 restarts.
@@ -129,7 +131,7 @@ SmartWire.DRAIN_SECONDS[] = 4.0
 
 # 1. At a message boundary: cancel, drain, keep the connection; the next
 # query returns its OWN answer, never the rest of the last one.
-for sql in ("WRONGFRAME", "PARSERABORT", "BADROW")
+for sql in ("WRONGFRAME", "BADROW")
     f = fake(); c = conn(f)
     e = err(() -> SmartWire.query(c, sql))
     check(e isa SmartWire.SmartWireError && !occursin("connection is closed", emsg(e)),
@@ -138,6 +140,19 @@ for sql in ("WRONGFRAME", "PARSERABORT", "BADROW")
     check(!c.closed && is42(c), "1 $sql: the next query must return its own answer (42)")
     SmartWire.close(c)
 end
+
+# 1b. (#266) The 'x' parser abort is read whole, and the server sends the rest
+# of the answer itself ('E' and 'Z'; after a failed load also the log-file
+# exchange 'e'). The driver reads on to 'Z': no cancel is needed, the error
+# is the server text, and the connection is kept.
+f = fake(); c = conn(f)
+e = err(() -> SmartWire.query(c, "PARSERABORT"))
+check(e isa SmartWire.SmartWireError && occursin("parser abort", emsg(e)) &&
+      !occursin("connection is closed", emsg(e)),
+      "1b PARSERABORT: the server error, the connection kept, got $(emsg(e))")
+check(!("cancel" in f.events), "1b PARSERABORT: no cancel: $(f.events)")
+check(!c.closed && is42(c), "1b PARSERABORT: the next query must return its own answer (42)")
+SmartWire.close(c)
 
 # 2. Inside a message: the cancel first, then the close; the error says so,
 # and the next call says that the connection is closed (never stale data).
