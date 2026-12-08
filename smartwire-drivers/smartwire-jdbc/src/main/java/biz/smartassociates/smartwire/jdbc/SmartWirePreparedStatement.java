@@ -165,10 +165,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
             // conversion to REAL is exact. A REAL denormal goes the same way:
             // NPS refuses every SQL text form of it for REAL (measured
             // "underflow"), and a DOUBLE PRECISION column keeps it exactly.
-            boolean denormal = f != 0f && Math.abs(f) < Float.MIN_NORMAL;
             String s = Float.toString(f);
-            return !denormal && fitsNumericConstant(s) ? " " + s
-                : "CAST('" + Double.toString((double) f) + "' AS DOUBLE PRECISION)";
+            return floatIsBare(f) ? " " + s : " CAST('" + Double.toString((double) f) + "' AS DOUBLE PRECISION)";
         }
         // #268: BigDecimal keeps toString. Measured on NPS 11.2: the E form
         // (1E+3, 1.2345678901234567890123E-7) reads back exactly as NUMERIC.
@@ -192,7 +190,22 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      * only (Double.toString), so the quotes need no escape.
      */
     private static String doubleLiteral(String s) {
-        return fitsNumericConstant(s) ? " " + s : "CAST('" + s + "' AS DOUBLE PRECISION)";
+        // N8: the cast form gets the leading blank of the bare form too.
+        return fitsNumericConstant(s) ? " " + s : " CAST('" + s + "' AS DOUBLE PRECISION)";
+    }
+
+    /** #268: a float that the loop sends as its bare shortest text (else as its exact double). */
+    static boolean floatIsBare(float f) {
+        boolean denormal = f != 0f && Math.abs(f) < Float.MIN_NORMAL;
+        return !denormal && fitsNumericConstant(Float.toString(f));
+    }
+
+    /**
+     * S3 (review of #278): the number text that the loop sends for a float,
+     * so the #184 fast path stores the same value in a DOUBLE PRECISION column.
+     */
+    static String floatNumberText(float f) {
+        return floatIsBare(f) ? Float.toString(f) : Double.toString((double) f);
     }
 
     /** #268: the plain form of the number text has at most 38 digits (integer digits plus scale). */

@@ -50,7 +50,7 @@ public class SmartWirePreparedStatementLiteralTest {
         }
         check(SmartWirePreparedStatement.literal(12.5d).equals(" 12.5"), "control: finite double renders");
         // #268: past 38 plain digits the value goes as a cast of its exact text.
-        check(SmartWirePreparedStatement.literal(Double.MAX_VALUE).equals("CAST('" + Double.MAX_VALUE + "' AS DOUBLE PRECISION)"), "control: max double renders");
+        check(SmartWirePreparedStatement.literal(Double.MAX_VALUE).equals(" CAST('" + Double.MAX_VALUE + "' AS DOUBLE PRECISION)"), "control: max double renders");
     }
 
     private static void testRejectsEmbeddedNul() {

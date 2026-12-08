@@ -142,6 +142,12 @@ public class Meta228Test {
         String[] p = pomVersion.split("[.-]");
         expect("getDriverMajorVersion", md.getDriverMajorVersion() == Integer.parseInt(p[0]), String.valueOf(md.getDriverMajorVersion()));
         expect("getDriverMinorVersion", md.getDriverMinorVersion() == Integer.parseInt(p[1]), String.valueOf(md.getDriverMinorVersion()));
+        // N6 (review of #278): the pom version equals the jdbc version of packaging/manifest.yaml.
+        Path manifest = pom.getParent().getParent().getParent().resolve("packaging").resolve("manifest.yaml");
+        String mf = new String(Files.readAllBytes(manifest), StandardCharsets.UTF_8);
+        java.util.regex.Matcher mm = java.util.regex.Pattern.compile("(?m)^  jdbc:\\s*\\n(?:    .*\\n)*?    version:\\s*\"([^\"]+)\"").matcher(mf);
+        expect("packaging/manifest.yaml has a jdbc version", mm.find(), "none");
+        expect("the pom version " + pomVersion + " equals the manifest jdbc version " + mm.group(1), pomVersion.equals(mm.group(1)), mm.group(1));
         SmartWireDriver d = new SmartWireDriver();
         expect("Driver.getMajorVersion", d.getMajorVersion() == Integer.parseInt(p[0]), String.valueOf(d.getMajorVersion()));
         expect("Driver.getMinorVersion", d.getMinorVersion() == Integer.parseInt(p[1]), String.valueOf(d.getMinorVersion()));

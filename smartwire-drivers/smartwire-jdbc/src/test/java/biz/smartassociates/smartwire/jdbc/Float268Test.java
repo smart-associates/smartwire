@@ -29,21 +29,21 @@ public class Float268Test {
         lit("zero", 0.0d, " 0.0");
 
         // Past 38 plain digits: a cast of the exact text to DOUBLE PRECISION.
-        lit("Double.MAX_VALUE", Double.MAX_VALUE, "CAST('1.7976931348623157E308' AS DOUBLE PRECISION)");
-        lit("-Double.MAX_VALUE", -Double.MAX_VALUE, "CAST('-1.7976931348623157E308' AS DOUBLE PRECISION)");
-        lit("Double.MIN_VALUE", Double.MIN_VALUE, "CAST('4.9E-324' AS DOUBLE PRECISION)");
-        lit("-Double.MIN_NORMAL", -2.2250738585072014E-308, "CAST('-2.2250738585072014E-308' AS DOUBLE PRECISION)");
-        lit("double 1.2345678901234567E-30", 1.2345678901234567E-30, "CAST('" + 1.2345678901234567E-30 + "' AS DOUBLE PRECISION)");
-        lit("double 1e-300", 1e-300, "CAST('1.0E-300' AS DOUBLE PRECISION)");
+        lit("Double.MAX_VALUE", Double.MAX_VALUE, " CAST('1.7976931348623157E308' AS DOUBLE PRECISION)");
+        lit("-Double.MAX_VALUE", -Double.MAX_VALUE, " CAST('-1.7976931348623157E308' AS DOUBLE PRECISION)");
+        lit("Double.MIN_VALUE", Double.MIN_VALUE, " CAST('4.9E-324' AS DOUBLE PRECISION)");
+        lit("-Double.MIN_NORMAL", -2.2250738585072014E-308, " CAST('-2.2250738585072014E-308' AS DOUBLE PRECISION)");
+        lit("double 1.2345678901234567E-30", 1.2345678901234567E-30, " CAST('" + 1.2345678901234567E-30 + "' AS DOUBLE PRECISION)");
+        lit("double 1e-300", 1e-300, " CAST('1.0E-300' AS DOUBLE PRECISION)");
 
         // Float: the exact double of the float, so REAL gets the same bits back.
-        lit("Float.MAX_VALUE", Float.MAX_VALUE, "CAST('3.4028234663852886E38' AS DOUBLE PRECISION)");
-        lit("-Float.MAX_VALUE", -Float.MAX_VALUE, "CAST('-3.4028234663852886E38' AS DOUBLE PRECISION)");
-        lit("Float.MIN_NORMAL", Float.MIN_NORMAL, "CAST('1.1754943508222875E-38' AS DOUBLE PRECISION)");
+        lit("Float.MAX_VALUE", Float.MAX_VALUE, " CAST('3.4028234663852886E38' AS DOUBLE PRECISION)");
+        lit("-Float.MAX_VALUE", -Float.MAX_VALUE, " CAST('-3.4028234663852886E38' AS DOUBLE PRECISION)");
+        lit("Float.MIN_NORMAL", Float.MIN_NORMAL, " CAST('1.1754943508222875E-38' AS DOUBLE PRECISION)");
         // A REAL denormal: NPS refuses every SQL text form ("underflow"); a
         // DOUBLE PRECISION column takes the exact value.
-        lit("Float.MIN_VALUE (denormal)", Float.MIN_VALUE, "CAST('1.401298464324817E-45' AS DOUBLE PRECISION)");
-        lit("float 1.0E-38 (denormal with a short text)", 1.0E-38f, "CAST('" + (double) 1.0E-38f + "' AS DOUBLE PRECISION)");
+        lit("Float.MIN_VALUE (denormal)", Float.MIN_VALUE, " CAST('1.401298464324817E-45' AS DOUBLE PRECISION)");
+        lit("float 1.0E-38 (denormal with a short text)", 1.0E-38f, " CAST('" + (double) 1.0E-38f + "' AS DOUBLE PRECISION)");
 
         // Every rendered form gives back the same Java value.
         double[] ds = {Double.MAX_VALUE, Double.MIN_VALUE, 0.1, 1e-300, -2.2250738585072014E-308, 123456789.123456789, 1.0 / 3.0};
@@ -61,12 +61,22 @@ public class Float268Test {
         ps.setDouble(1, -Double.MAX_VALUE);
         check("no '--' after a template '-'", !ps.render().contains("--"));
 
+        // S3 (review of #278): the #184 fast path writes the same number text for a Float in DOUBLE PRECISION.
+        check("fast-path text of Float.MAX_VALUE is its exact double",
+            SmartWirePreparedStatement.floatNumberText(Float.MAX_VALUE).equals("3.4028234663852886E38"));
+        check("fast-path text of 0.1f stays 0.1", SmartWirePreparedStatement.floatNumberText(0.1f).equals("0.1"));
+        check("fast-path text of a denormal float is its exact double",
+            SmartWirePreparedStatement.floatNumberText(Float.MIN_VALUE).equals("1.401298464324817E-45"));
+        // N8: every rendered number starts with a blank.
+        check("the cast form starts with a blank", SmartWirePreparedStatement.literal(Double.MAX_VALUE).startsWith(" CAST("));
+
         System.out.println("[OK] Float268Test: " + checks + " checks passed");
     }
 
     /** The number text inside a rendered literal. */
     static String text(String lit) {
-        return lit.startsWith("CAST('") ? lit.substring(6, lit.indexOf('\'', 6)) : lit.trim();
+        String t = lit.trim();
+        return t.startsWith("CAST('") ? t.substring(6, t.indexOf('\'', 6)) : t;
     }
 
     static void lit(String what, Object v, String want) throws SQLException {

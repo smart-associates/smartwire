@@ -467,7 +467,9 @@ final class SmartWireConnection implements Connection {
         String kw = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControl(q);
         if (kw == null || !sender.open()) return "";
         awaitCancels();
-        String unknown = "COMMIT".equals(kw) || "END".equals(kw) ? "; whether the COMMIT took effect is not known" : "";
+        // S2 (review of #278): any COMMIT or END of the text, not only the first keyword.
+        java.util.List<String> kws = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControls(q);
+        String unknown = kws.contains("COMMIT") || kws.contains("END") ? "; whether the COMMIT took effect is not known" : "";
         if (pastDrainDeadline()) {
             // Between two queries: no query runs, so the close is safe for the server.
             try { wire.close(); } catch (IOException | RuntimeException e) { LOG.warning("close failed: " + e); }
@@ -624,7 +626,46 @@ final class SmartWireConnection implements Connection {
         // the tag too, so the check applies only when the text has neither.
         if ("ROLLBACK".equals(sender.txTag()) && commitTextOnly(sql))
             throw rolledBackNotCommitted();
+        // #282: NPS answers the COMMIT of a transaction that the server
+        // aborted with the tag COMMIT and the NOTICE "transaction is aborted,
+        // COMMIT ignored; now accepting queries" (live, NPS 7.2 and 11.2). Only
+        // a COMMIT (or END) gives that notice, so it applies when the text has one.
+        String ignored = commitIgnoredNotice(sender.notices());
+        if (ignored != null && hasCommit(sql)) throw commitIgnored(ignored);
         return r;
+    }
+
+    /** #282: the text has a COMMIT or END statement. */
+    static boolean hasCommit(String sql) {
+        java.util.List<String> kws = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControls(sql);
+        return kws.contains("COMMIT") || kws.contains("END");
+    }
+
+    /** #282: the first notice that contains "COMMIT ignored" (no case), or null. */
+    static String commitIgnoredNotice(java.util.List<String> notices) {
+        if (notices == null) return null;
+        for (String n : notices)
+            if (n != null && n.toLowerCase(java.util.Locale.ROOT).contains("commit ignored")) return n.trim();
+        return null;
+    }
+
+    private static SQLException commitIgnored(String notice) {
+        return new SQLException("the transaction was rolled back, not committed: the server aborted it and"
+            + " ignored the COMMIT (" + notice + ")", "40000");
+    }
+
+    /** S4: the last BEGIN/COMMIT/ROLLBACK tag of the last query, or null. */
+    String lastTxTag() { return sender.txTag(); }
+
+    /**
+     * S4: the server refused a text COMMIT with an error. End what is left
+     * of the transaction on the live socket, as commit() does, so the next
+     * statement starts clean.
+     */
+    void endRefusedCommit() {
+        if (!inTx || !sender.open()) return;
+        try { connTracked("ROLLBACK"); }
+        catch (IOException | SQLException re) { LOG.warning("ROLLBACK after a refused COMMIT failed: " + re.getMessage()); }
     }
 
     /** #249: the SQL text has a COMMIT or END statement and no ROLLBACK or ABORT statement. */
@@ -876,6 +917,10 @@ final class SmartWireConnection implements Connection {
             if (!answered) throw commitOutcomeUnknown(e);
             throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
         }
+        // #282: the tag COMMIT with the notice "COMMIT ignored": the server
+        // had aborted the transaction and rolled it back.
+        String ignored = commitIgnoredNotice(sender.notices());
+        if (ignored != null) throw commitIgnored(ignored);
         // #249: a ROLLBACK tag ends the transaction too, so the inTx check
         // alone let a rolled-back COMMIT return as a success.
         if ("ROLLBACK".equals(sender.txTag())) throw rolledBackNotCommitted();

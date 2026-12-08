@@ -82,6 +82,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta228E2E:SMARTWIRE_TEST_HOSTS"
   # #229: result types of BYTEINT, TIMESTAMP, INTERVAL, TIMETZ; getObject classes; getBoolean.
   "biz.smartassociates.smartwire.jdbc.Types229E2E:SMARTWIRE_TEST_HOSTS"
+  # #282 (#249): a COMMIT that the server answers with "COMMIT ignored" throws 40000.
+  "biz.smartassociates.smartwire.jdbc.Commit282E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

@@ -23,9 +23,9 @@ public final class SqlLexer {
     /**
      * #188: the first transaction-control keyword (BEGIN, COMMIT, ROLLBACK,
      * END, ABORT, START) that starts a statement of the SQL text, or null.
-     * Statements split at a top-level ';' outside quotes and comments. A
-     * procedure body (BEGIN_PROC) has ';' of its own, so only its first
-     * statement counts.
+     * Statements split at a top-level ';' outside quotes and comments. The
+     * body of a procedure (BEGIN_PROC ... END_PROC after CREATE [OR REPLACE]
+     * PROCEDURE) has ';' of its own and is skipped.
      */
     public static String txControl(String sql) {
         java.util.List<String> all = txControls(sql, true);
@@ -40,12 +40,14 @@ public final class SqlLexer {
      */
     public static java.util.List<String> txControls(String sql) { return txControls(sql, false); }
 
+    private static boolean wordChar(char c) { return Character.isLetterOrDigit(c) || c == '_' || c == '$'; }
+
     private static java.util.List<String> txControls(String sql, boolean firstOnly) {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (sql == null) return out;
-        boolean proc = sql.toUpperCase(java.util.Locale.ROOT).contains("BEGIN_PROC");
         int n = sql.length(), i = 0;
-        boolean start = true;
+        // The first words of the current statement, to know a CREATE [OR REPLACE] PROCEDURE.
+        java.util.List<String> words = new java.util.ArrayList<>(4);
         while (i < n) {
             char c = sql.charAt(i);
             if (Character.isWhitespace(c)) { i++; continue; }
@@ -60,21 +62,6 @@ public final class SqlLexer {
                 i = e;
                 continue;
             }
-            if (start) {
-                String found = null;
-                for (String k : TX) {
-                    int m = k.length();
-                    if (sql.regionMatches(true, i, k, 0, m)
-                            && (i + m == n || !(Character.isLetterOrDigit(sql.charAt(i + m)) || sql.charAt(i + m) == '_'))) {
-                        found = k; break;
-                    }
-                }
-                if (found != null) {
-                    out.add(found);
-                    if (firstOnly || proc) return out;
-                } else if (proc) return out;
-                start = false;
-            }
             if (c == '\'' || c == '"') {
                 int j = i + 1;
                 while (j < n) {
@@ -82,10 +69,53 @@ public final class SqlLexer {
                     j++;
                 }
                 i = j + 1;
-            } else if (c == ';') { start = true; i++; }
-            else i++;
+                words.add("");   // a token that is not a keyword
+                continue;
+            }
+            if (c == ';') { words.clear(); i++; continue; }
+            if (!wordChar(c)) { words.add(""); i++; continue; }
+            int j = i;
+            while (j < n && wordChar(sql.charAt(j))) j++;
+            String w = sql.substring(i, j).toUpperCase(java.util.Locale.ROOT);
+            i = j;
+            if (words.isEmpty()) {
+                for (String k : TX) {
+                    if (k.equals(w)) {
+                        out.add(k);
+                        if (firstOnly) return out;
+                        break;
+                    }
+                }
+            }
+            // S1 (review of #278): BEGIN_PROC opens a body only as a top-level
+            // word of a CREATE [OR REPLACE] PROCEDURE statement. In an
+            // identifier, a literal or a comment it is not special: before,
+            // "begin_proc_ts" or "-- BEGIN_PROC" hid the statements after it.
+            if (w.equals("BEGIN_PROC") && isCreateProcedure(words)) {
+                int e = indexOfWord(sql, "END_PROC", i);
+                i = e < 0 ? n : e + "END_PROC".length();
+            }
+            if (words.size() < 4) words.add(w);
         }
         return out;
+    }
+
+    /** The statement starts CREATE PROCEDURE or CREATE OR REPLACE PROCEDURE. */
+    private static boolean isCreateProcedure(java.util.List<String> w) {
+        if (w.size() >= 2 && w.get(0).equals("CREATE") && w.get(1).equals("PROCEDURE")) return true;
+        return w.size() >= 4 && w.get(0).equals("CREATE") && w.get(1).equals("OR") && w.get(2).equals("REPLACE")
+            && w.get(3).equals("PROCEDURE");
+    }
+
+    /** The index of {@code word} (no case) as a whole word at or after {@code from}, or -1. */
+    private static int indexOfWord(String s, String word, int from) {
+        int m = word.length();
+        for (int k = from; k + m <= s.length(); k++) {
+            if (s.regionMatches(true, k, word, 0, m)
+                    && (k == 0 || !wordChar(s.charAt(k - 1)))
+                    && (k + m == s.length() || !wordChar(s.charAt(k + m)))) return k;
+        }
+        return -1;
     }
 
     public static int skipBlockComment(String s, int i) {
