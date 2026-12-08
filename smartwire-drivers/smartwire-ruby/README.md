@@ -138,3 +138,5 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+After a Timeout or an Interrupt (Ctrl-C) during COMMIT, `client.last_commit_outcome` is `:rolled_back`, `:unknown` or `:committed`. A Timeout also raises 40000 or 08007; an Interrupt stays an Interrupt (#298).

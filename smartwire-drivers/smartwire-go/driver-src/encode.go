@@ -91,13 +91,13 @@ func binaryDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (inte
 func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interface{}, error) {
 	switch typ {
 	case oid.T_char, oid.T_bpchar, oid.T_varchar:
-		// Smart Associates fork: Netezza stores CHAR/VARCHAR as LATIN9
-		// (ISO 8859-15) and sends those bytes on the wire even when the
-		// session nz_encoding is utf8. Upstream did string(s) — a raw
-		// byte cast — so €/Š/ž/œ/Ÿ came back as invalid UTF-8 (0xA4 etc.),
-		// exactly the corruption our nzpy fork found. Decode as LATIN9.
-		// NCHAR/NVARCHAR/TEXT/JSON are UTF-8 already (below).
-		return decodeLatin9(s), nil
+		// #374: a 'D' text row carries the SESSION encoding, and the driver
+		// sets nz_encoding to utf8 at connect. Measured on NPS 7.2 and 11.2:
+		// SELECT CAST('€' AS VARCHAR(5)) arrives here as e2 82 ac. The old
+		// LATIN9 decode turned it into "â\x82¬". Only the binary DBOS tuple
+		// (Res_read_dbos_tuple) carries CHAR/VARCHAR as LATIN9; it decodes
+		// with decodeLatin9 there.
+		return string(s), nil
 	case oid.T_nvarchar, oid.T_text, oid.T_name, oid.T_oid, oid.T_json, oid.T_jsonb, oid.T_jsonpath:
 		return string(s), nil
 	case oid.T_bytea:

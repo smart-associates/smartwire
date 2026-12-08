@@ -3327,9 +3327,17 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 
 		case NzTypeNVarChar:
 			fallthrough
-		case NzTypeGeometry:
-			fallthrough
 		case NzTypeVarBinary:
+			// #374: VARBINARY is bytes. It shared the string block below, so a
+			// caller got a string, and an 0xff byte became U+FFFD when the
+			// caller converted it. Return a []byte copy.
+			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
+			fieldDataP.next(2)
+			dest[field_lf] = append([]byte{}, fieldDataP.next(cursize)...)
+			fldlen = cursize
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+
+		case NzTypeGeometry:
 			fallthrough
 		case NzTypeJson:
 			fallthrough
@@ -3372,8 +3380,12 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 		case NzTypeDouble: //double precision 64bits
 			byteBuf := fieldDataP.next(fldlen)
 			bits := binary.LittleEndian.Uint64(fixedField(byteBuf, 8))
-			dest[field_lf] = fmt.Sprintf("%.15g", math.Float64frombits(bits))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			// #374: return the float64 itself. The old "%.15g" string cut
+			// 17-digit values (1.7976931348623157e308 -> 1.79769313486232e+308,
+			// 123456789012345.6 -> 123456789012346). doc.go promises float64,
+			// and REAL already returns float32.
+			dest[field_lf] = math.Float64frombits(bits)
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
@@ -3407,7 +3419,14 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				}
 				workspace = int64(binary.LittleEndian.Uint64(fieldDataP[:fldlen]))
 				time2struct(workspace, &time_value)
-				dest[field_lf] = fmt.Sprintf("%02d:%02d:%02d", int(time_value.hour), int(time_value.minute), int(time_value.second))
+				timeStr := fmt.Sprintf("%02d:%02d:%02d", int(time_value.hour), int(time_value.minute), int(time_value.second))
+				// #374: time2struct drops the microseconds, so 23:59:59.999999
+				// came back as 23:59:59. Add them as TIMESTAMP does: %06d with
+				// the trailing zeros trimmed.
+				if us := workspace % 1000000; us != 0 {
+					timeStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
+				}
+				dest[field_lf] = timeStr
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 				fldlen = memsize
 			}
