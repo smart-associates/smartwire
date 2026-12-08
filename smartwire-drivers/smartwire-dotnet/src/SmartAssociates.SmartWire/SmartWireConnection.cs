@@ -342,10 +342,14 @@ public sealed class SmartWireConnection : DbConnection
             // "SecurityLevel=3;...;SecurityLevel=0" (or an unquoted password
             // "x;SecurityLevel=0") gave a cleartext session. Refuse a repeat
             // of any key. User and Username are the same key.
+            // #290: look the name up by its canonical form (the one that passed
+            // KnownKeySet), not by OrdinalIgnoreCase: a key spelled with U+212A
+            // (Kelvin sign) lower-cases to 'k' but is not OrdinalIgnoreCase equal,
+            // and First() threw InvalidOperationException outside Open()'s try.
             string canon = key == "user" ? "username" : key;
             if (!key.StartsWith("session.", StringComparison.Ordinal) && seenParts.TryGetValue(canon, out int firstPart))
                 throw new SmartWireException(
-                    $"connection string: key '{KnownKeys.First(k => k.Equals(rawKey, StringComparison.OrdinalIgnoreCase))}' "
+                    $"connection string: key '{KnownKeys.FirstOrDefault(k => k.ToLowerInvariant() == canon || (canon == "username" && k == "Username")) ?? canon}' "
                   + $"is given twice (parts {firstPart} and {partNo}); give each key once");
             seenParts[canon] = partNo;
             i = eq + 1;

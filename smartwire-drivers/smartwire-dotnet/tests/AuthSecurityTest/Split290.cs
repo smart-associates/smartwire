@@ -33,5 +33,13 @@ internal static class Split290
             "#290 2: lower case, no space after the semicolon");
         T.Check(Kw("BEGIN; SELECT 1; COMMIT") == "BEGIN,SELECT,COMMIT", "#290 2: plain BEGIN and COMMIT still count");
         T.Check(Kw("SELECT 'BEGIN_PROC'; COMMIT") == "SELECT,COMMIT", "#290 2: a quoted BEGIN_PROC is not a body");
+
+        // 3. Kelvin sign key (U+212A lower-cases to 'k').
+        string kelvin = "Kerberos";
+        Exception? ex = null;
+        try { SmartWireConnection.Parse("Kerberos=false;" + kelvin + "=true"); }
+        catch (Exception e) { ex = e; }
+        T.Check(ex is SmartWireException && ex.Message.Contains("'Kerberos' is given twice"),
+            "#290 3: a repeated Kelvin-spelled key gives SmartWireException: " + (ex?.GetType().Name ?? "none") + " " + ex?.Message);
     }
 }
