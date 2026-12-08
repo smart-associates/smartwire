@@ -522,6 +522,52 @@ static unsigned char *read_body(smartwire_conn *c, int32_t *len_out)
     return buf;
 }
 
+/* (#273, #287) Read at least 1 and at most n bytes before the absolute time
+ * `until` (the sw_now_ms clock). A blocking read on the login socket can wait
+ * for ever when a server stays silent, so the socket is non-blocking for this
+ * call, and only poll() waits, never longer than `until`. Works with and
+ * without TLS. Returns the byte count; 0 when the server closed the
+ * connection; -1 at the deadline; -2 on another error (errno set). */
+static ssize_t sw_read_until(smartwire_conn *c, void *buf, size_t n, long long until)
+{
+    int fl = fcntl(c->fd, F_GETFL, 0);
+    if (fl < 0) return -2;
+    if (!(fl & O_NONBLOCK) && fcntl(c->fd, F_SETFL, fl | O_NONBLOCK) < 0) return -2;
+    ssize_t rc;
+    for (;;) {
+        short ev = POLLIN;
+#ifndef SMARTWIRE_NO_TLS
+        if (c->ssl) {
+            ERR_clear_error();
+            errno = 0;
+            int r = SSL_read(c->ssl, buf, (int)n);
+            if (r > 0) { rc = r; break; }
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_ZERO_RETURN) { rc = 0; break; }
+            if (e == SSL_ERROR_WANT_WRITE) ev = POLLOUT;
+            else if (e == SSL_ERROR_SYSCALL && (errno == EINTR || errno == EAGAIN ||
+                                                errno == EWOULDBLOCK)) {}
+            else if (e == SSL_ERROR_SYSCALL && (errno == 0 || errno == ECONNRESET)) { rc = 0; break; }
+            else if (e != SSL_ERROR_WANT_READ) { rc = -2; break; }
+        } else
+#endif
+        {
+            ssize_t r = read(c->fd, buf, n);
+            if (r >= 0) { rc = r; break; }
+            if (errno == ECONNRESET) { rc = 0; break; }
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { rc = -2; break; }
+        }
+        if (sw_poll_until(c->fd, ev, until)) {
+            rc = sw_now_ms() >= until ? -1 : -2;
+            break;
+        }
+    }
+    int saved = errno;
+    if (!(fl & O_NONBLOCK)) fcntl(c->fd, F_SETFL, fl);
+    errno = saved;
+    return rc;
+}
+
 /* An auth step that expects one specific frame byte and gets 'E' instead is
  * being handed the exact reason authentication failed — read the
  * ErrorResponse body and surface it, instead of just printing the frame
@@ -1534,11 +1580,19 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
  * socket and mark the connection closed. DONE would read as an empty file. */
 #define EXT_REFUSED_MSG "external table path refused by client policy"
 
+/* (#287) The wait for the server close after the ERROR frame. A variable,
+ * so that a unity test can make it short. */
+static int sw_ext_close_ms = 5000;
+static void sw_abandon(smartwire_conn *c);
+
 static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
 {
     size_t ml = strlen(what), ol = strlen(obj);
     if (ml > 32767) ml = 32767;
     if (ol > 32767) ol = 32767;
+    char keep[512];
+    snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
+    int server_closed = 0;
     unsigned char *fr = malloc(4 + 2 + ml + 2 + ol);
     if (fr) {
         put_i32(fr, EXTAB_ERROR);
@@ -1546,28 +1600,33 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
         memcpy(fr + 6, what, ml);
         fr[6 + ml] = (unsigned char)(ol >> 8); fr[7 + ml] = (unsigned char)ol;
         memcpy(fr + 8 + ml, obj, ol);
-        char keep[512];
-        snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
         if (raw_write(c, fr, 8 + ml + ol) == 0) {
-            struct timeval tv = {5, 0};              /* never wait for ever for the close */
-            setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-            unsigned char sink[1];
-            /* (#188) No statement deadline here: 5 s bound the wait for the
-             * close (SO_RCVTIMEO for a blocking socket, io_timeout_ms for
-             * the non-blocking one). */
-            sw_qstate *q = c->q;
-            c->q = NULL;
-            c->io_timeout_ms = 5000;
-            while (read_n(c, sink, 1) == 0) {}       /* until the server closes */
-            c->io_timeout_ms = 0;
-            c->q = q;
+            /* (#188, #287) ONE deadline for the whole wait, for a blocking
+             * and a non-blocking socket. The bytes are discarded: the server
+             * ends the session after this frame. */
+            long long until = sw_now_ms() + sw_ext_close_ms;
+            unsigned char sink[256];
+            ssize_t r;
+            while ((r = sw_read_until(c, sink, sizeof sink, until)) > 0) {}
+            server_closed = r == 0;
         }
-        snprintf(c->err, sizeof c->err, "%s", keep);
         free(fr);
     }
-    if (c->fd >= 0) close(c->fd);
-    c->fd = -1;
-    c->closed = 1;
+    snprintf(c->err, sizeof c->err, "%s", keep);
+    if (server_closed) {
+        /* The server ended the session itself: no statement runs, so a
+         * close needs no cancel. */
+        if (c->fd >= 0) close(c->fd);
+        c->fd = -1;
+        c->closed = 1;
+        return;
+    }
+    /* (#287) The write failed, or the server did not close within the
+     * deadline: the load statement may still run on the server, and NPS
+     * 7.2 restarts the whole system when a client closes its socket under a
+     * running statement (#188). So send the cancel first and wait until the
+     * server closes the cancel socket; only then close (sw_abandon). */
+    sw_abandon(c);
 }
 
 /* (#95) A NUL-terminated external-table name from the server. A hostile or
