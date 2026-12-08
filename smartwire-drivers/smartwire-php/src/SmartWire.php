@@ -293,7 +293,8 @@ final class SmartWire
                 }
                 $buf[$n] = "\0";
                 $owned[] = $buf;
-                $opts->$f = \FFI::cast('char*', $buf);
+                // The instance form: the static FFI::cast() is deprecated from PHP 8.3.
+                $opts->$f = $ffi->cast('char*', $buf);
             }
             $opts->port = $o['port'];
             $opts->security_level = $o['security_level'];
@@ -636,7 +637,7 @@ final class SmartWire
                     \FFI::memcpy($buf, $s, strlen($s));
                     $buf[strlen($s)] = "\0";
                     $owned[] = $buf;
-                    $arr[$i] = \FFI::cast('char*', $buf);
+                    $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
                 }
             }
             return $this->afterCall(
