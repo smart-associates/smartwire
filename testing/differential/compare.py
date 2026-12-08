@@ -195,8 +195,9 @@ def judge(case, got):
 def compare(corpus, results):
     report = []
     for res in results:
+        # The database names what the run really used, after any fallback.
         entry = {"driver": res.get("driver"), "system": res.get("system"),
-                 "pass": 0, "differs": [], "error": [], "notes": res.get("notes") or []}
+                 "database": res.get("database"), "pass": 0, "differs": [], "error": [], "notes": res.get("notes") or []}
         if res.get("connect_error"):
             entry["error"].append({"case": "<connect>", "detail": "%s: %s" % (
                 res["connect_error"].get("type"), _short(res["connect_error"].get("message") or ""))})
@@ -214,10 +215,10 @@ def compare(corpus, results):
 
 
 def render(report, ncases):
-    lines = ["%-14s %-10s %5s %7s %6s" % ("driver", "system", "pass", "differs", "error")]
+    lines = ["%-14s %-10s %-14s %5s %7s %6s" % ("driver", "system", "database", "pass", "differs", "error")]
     for e in report:
-        lines.append("%-14s %-10s %5d %7d %6d" % (e["driver"], e["system"], e["pass"],
-                                                 len(e["differs"]), len(e["error"])))
+        lines.append("%-14s %-10s %-14s %5d %7d %6d" % (e["driver"], e["system"], e.get("database") or "-",
+                                                       e["pass"], len(e["differs"]), len(e["error"])))
     for e in report:
         for kind in ("differs", "error"):
             for d in e[kind]:

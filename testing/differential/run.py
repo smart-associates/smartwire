@@ -52,6 +52,7 @@ def main():
             db, note = C.resolve_database(s, cfg)
             if note:
                 print("[%s] NOTE: %s" % (s["name"], note))
+            notes = [note] if note else []
             tpath = os.path.join(tmp, "target_%s.json" % s["name"])
             fd = os.open(tpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
@@ -71,6 +72,8 @@ def main():
                     res = {"cases": {}, "connect_error": {"type": "RunnerFailed",
                                                           "message": "%s; stderr: %s" % (e, tail)}}
                 res["driver"], res["system"] = r["name"], s["name"]
+                res["database"] = db
+                res.setdefault("notes", []).extend(notes)
                 with open(rpath, "w", encoding="utf-8") as f:
                     json.dump(res, f, indent=1, ensure_ascii=False)
                 results.append(res)
