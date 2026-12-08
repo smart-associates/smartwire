@@ -2376,19 +2376,59 @@ public sealed class WireProtocol : IDisposable
         var name = ReadCString("external table log");
         int logType = ReadI32();
         string suffix = logType switch { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
-        string path = Path.Combine(dir, Encoding.UTF8.GetString(name.ToArray()) + suffix);
-        // A refusal must NOT return early: the log stream is already in flight and
-        // abandoning it mid-message desyncs the connection. Drain to the
-        // terminator either way and write nothing.
-        string? logTo = CheckedExtTabPath(path);
-        using Stream f = logTo is null
-            ? Stream.Null
-            : OpenExtWrite(logTo);
-        while (true)
+        string file = Encoding.UTF8.GetString(name.ToArray()) + suffix;
+        string path = Path.Combine(dir, file);
+        // #518: the server sends the log after it has committed the load. A
+        // refused or failed log write made the statement fail, and a caller
+        // that retried loaded the rows two times. The log is advisory: with
+        // LocalDataDir set it goes to the same file name inside LocalDataDir
+        // (the server's default directory /tmp is outside it), and a log that
+        // cannot be written is skipped with a WARNING and a notice, as in
+        // Python #230 and Go #333. A refusal must NOT return early: the log
+        // stream is in flight, so the driver drains it to the terminator.
+        Stream f = Stream.Null;
+        string? skipped = null;
+        string? keep = _extRefused;
+        _extRefused = null;
+        try
         {
-            int n = ReadI32();
-            if (n == 0) break;
-            f.Write(ReadN(n));
+            if (LocalDataDir is not null)
+            {
+                string bare = Path.GetFileName(file.Replace('\\', '/'));
+                path = Path.Combine(LocalDataDir, bare);
+                if (bare.Length == 0 || bare is "." or "..")
+                    ExtRefuse($"the server log file name \"{file}\" has no file name part");
+            }
+            string? logTo = _extRefused is null ? CheckedExtTabPath(path) : null;
+            if (logTo is not null) f = OpenExtWrite(logTo);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            ExtRefuse($"{e.GetType().Name}: {e.Message}");
+        }
+        if (_extRefused is not null) { skipped = _extRefused; f = Stream.Null; }
+        _extRefused = keep;
+        using (f)
+        {
+            while (true)
+            {
+                int n = ReadI32();
+                if (n == 0) break;
+                var block = ReadN(n);
+                if (skipped is not null) continue;
+                try { f.Write(block); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    skipped = $"{e.GetType().Name}: {e.Message}";
+                }
+            }
+        }
+        if (skipped is not null)
+        {
+            string w = $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
+            Console.Error.WriteLine("smartwire: " + w);
+            SessionSettings.Debug?.Invoke("smartwire: " + w);
+            AddNotice(Encoding.UTF8.GetBytes(w));
         }
     }
 

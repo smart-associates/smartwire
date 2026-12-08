@@ -6,6 +6,7 @@ Culture439.Run();
 Reader438.Run();
 Cancel440.Run();
 Types528.Run();
+Log518.Run();
 Lexer80.Run();
 Tls39.Run();
 Kerberos42.Run();
