@@ -99,12 +99,22 @@ function main_conn(f::Fake, s, h)
                 write(s, vcat(tagf("BEGIN"), frame('Z')))
             elseif sql == "ROLLBACK"
                 write(s, vcat(tagf("ROLLBACK"), frame('Z')))
-            elseif sql in ("LOAD", "LOADSILENT")
+            elseif sql in ("LOAD", "LOADSILENT", "LOADBAD", "LOADDEAF")
                 write(s, load_request(MISSING)); flush(s)
                 take!(4)                                  # the client version
                 fr = take!(12)                            # NPS reads exactly 12 bytes
                 push!(f.events, "frame " * bytes2hex(fr))
-                if sql == "LOADSILENT"
+                if sql == "LOADBAD"
+                    # (review BLOCKER) 'x', then a 'Y' before any 'X' (a protocol
+                    # error at a message boundary), then 'E' and 'Z'.
+                    write(s, vcat(UInt8['x', 0, 0, 0, 0], i32(0), frame('Y', UInt8[1, 2, 3]),
+                                  frame('E', cstr(ROLLED)), frame('Z')))
+                elseif sql == "LOADDEAF"
+                    # (review S1) A server that ignores every cancel.
+                    while isopen(s)
+                        sleep(0.05)
+                    end
+                elseif sql == "LOADSILENT"
                     # A server that waits for more bytes: only a cancel ends it.
                     t0 = time()
                     while !("cancel" in f.events) && time() - t0 < 15
@@ -194,6 +204,31 @@ check("cancel" in f.events && !("eof" in f.events), "3: a cancel, never a close:
 check(!c.closed && is42(c), "3: the session works after the cancel")
 check(time() - t0 < 10, "3: the cancel comes at the drain deadline")
 SmartWire.close(c)
+
+# 4. (review BLOCKER) The answer breaks after the failed load ('Y' before
+# 'X'): the call fails with the load reason, the drain keeps the connection,
+# and the recorded reason must not fail the next, healthy statement.
+f = fake(); c = conn(f)
+e = err(() -> SmartWire.query(c, "LOADBAD"))
+check(e isa SmartWire.SmartWireError && occursin("No such file or directory", emsg(e)),
+      "4: the error keeps the load reason, got $(emsg(e))")
+check(!c.closed && c.ext_refused === nothing, "4: the connection is kept and the reason cleared")
+check(is42(c), "4: the next SELECT 42 returns 42, not the old load error")
+SmartWire.close(c)
+
+# 5. (review S1) A server that ignores the cancels: a cancel at half the
+# drain deadline, another at the full deadline, and then the close. Never a
+# close before the cancels.
+f = fake(); c = conn(f)
+t0 = time()
+e = err(() -> SmartWire.query(c, "LOADDEAF"))
+el = time() - t0
+check(e isa SmartWire.SmartWireError && occursin("No such file or directory", emsg(e)) &&
+      occursin("did not end the failed load", emsg(e)) && occursin("the connection is closed", emsg(e)),
+      "5: the error says why the connection is closed, got $(emsg(e))")
+check(c.closed, "5: the connection is closed")
+check(count(==("cancel"), f.events) >= 2, "5: two cancels before the close: $(f.events)")
+check(1.8 <= el <= 8, "5: the close comes at the drain deadline ($(round(el; digits=1)) s)")
 
 if failures == 0
     println("ok extab_load_fail_266")

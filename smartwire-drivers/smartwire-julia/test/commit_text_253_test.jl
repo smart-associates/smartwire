@@ -191,6 +191,15 @@ check(H(" insert into t values ('a;b'); commit work ;") == ["INSERT", "COMMIT"],
 check(H("-- x; y\nCOMMIT; /* a /* ; */ ; */ ROLLBACK") == ["COMMIT", "ROLLBACK"], "5 comments, nested")
 check(H("SELECT \"a;b\"; ;; COMMIT") == ["SELECT", "COMMIT"], "5 quoted identifier, empty statements")
 check(H("SELECT 'open") === nothing, "5 unterminated quote")
+# (review N2) The body of a procedure is one unit: tag k still answers
+# statement k.
+proc = "CREATE OR REPLACE PROCEDURE p() RETURNS INT LANGUAGE NZPLSQL AS BEGIN_PROC " *
+       "DECLARE s varchar; BEGIN s := 'it''s; x'; -- don't\n RETURN 1; END; end_proc; COMMIT"
+check(H(proc) == ["CREATE", "COMMIT"], "5 BEGIN_PROC body: $(repr(H(proc)))")
+check(H("CREATE PROCEDURE p() AS BEGIN_PROC BEGIN END;") === nothing, "5 BEGIN_PROC with no END_PROC")
+# (review N3) One comment grammar: first_keyword_is nests as statement_heads.
+check(SmartWire.first_keyword_is("/* a /* b */ */ COMMIT", "COMMIT"), "5 nested comment before COMMIT")
+check(!SmartWire.first_keyword_is("/* a /* b */ COMMIT", "COMMIT"), "5 unterminated nested comment")
 
 if failures == 0
     println("ok commit_text_253")

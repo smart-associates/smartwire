@@ -1075,6 +1075,29 @@ const ABORTED_MSG = "the transaction is aborted because an earlier statement " *
 # the driver refuses it and sends nothing.
 sql_blank(sql::AbstractString) = all(isspace, sql)
 
+# (#253 review N3) The index after the /* */ comment that starts at b[i],
+# or `nothing` when it does not end. Comments nest: NPS accepts
+# "/* a /* b */ */". first_keyword_is and statement_heads use this one
+# grammar. placeholder_positions (#80) refuses a nested comment instead: it
+# builds SQL from bound values, so it refuses text that a reader can parse in
+# two ways.
+function block_comment_end(b::AbstractVector{UInt8}, i::Int)
+    n = length(b)
+    depth = 1
+    i += 2
+    while depth > 0
+        i < n || return nothing
+        if b[i] == UInt8('/') && b[i+1] == UInt8('*')
+            depth += 1; i += 2
+        elseif b[i] == UInt8('*') && b[i+1] == UInt8('/')
+            depth -= 1; i += 2
+        else
+            i += 1
+        end
+    end
+    i
+end
+
 # (#237) True when the first keyword of the SQL text, after blanks, ';', --
 # comments and /* */ comments, is `kw` (any case). Used only to let ROLLBACK
 # through, and to turn COMMIT into ROLLBACK, in a failed transaction: the
@@ -1094,9 +1117,9 @@ function first_keyword_is(sql::AbstractString, kw::AbstractString)::Bool
                 i += 1
             end
         elseif i < n && b[i] == UInt8('/') && b[i+1] == UInt8('*')
-            k = findnext(codeunits("*/"), b, i + 2)
-            k === nothing && return false
-            i = last(k) + 1
+            # (#253 review N3) Comments nest, as in statement_heads.
+            i = block_comment_end(b, i)
+            i === nothing && return false
         else
             break
         end
@@ -1187,6 +1210,10 @@ query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(
 # so the connection stays in step, and run_call decides what the caller sees.
 function run_query(c::Connection, sql::String)
     c.tx_tag = nothing
+    # (#266 review) A load failure is recorded for the call that had it. The
+    # 'Z' branch and the error path below report and clear it. Clear it here
+    # too, so that no reason of an earlier call can fail a healthy statement.
+    c.ext_refused = nothing
     try
         raw_write(c, query_msg(sql))
     catch
@@ -1216,9 +1243,11 @@ function run_query(c::Connection, sql::String)
     heads = statement_heads(sql)
     ntags = 0
     commit_done = false
-    # (#282) The text of a "COMMIT ignored" notice since the last tag or error.
+    # (#282) The text of a "COMMIT ignored" notice since the last tag or error,
+    # and the first word of the last tag (a notice can follow its tag).
     ignored = nothing
-    load_guard = nothing    # (#266) the cancel timer of a failed load
+    last_head = ""
+    load_guard = nothing    # (#266) the watchdog of a failed load (load_watchdog)
 
     try
         while true
@@ -1239,6 +1268,9 @@ function run_query(c::Connection, sql::String)
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
                 done = true
                 xabort && err === nothing && (err = XABORT_MSG)
+                # (#282 review N1) A "COMMIT ignored" notice after the COMMIT tag.
+                ignored !== nothing && last_head == "COMMIT" && err === nothing &&
+                    (err = commit_ignored_msg(ignored))
                 # GH #5: the server is ready again, so the connection is back in
                 # sync and a recorded refusal can now be surfaced. (#266) The
                 # server text follows the local reason: the caller sees both.
@@ -1299,9 +1331,15 @@ function run_query(c::Connection, sql::String)
                     (ntags <= length(heads) && heads[ntags] == "COMMIT")
                 words = split(strip(tag))
                 head = isempty(words) ? "" : uppercase(String(words[1]))
-                # (#282) A notice binds to the tag of its own statement only.
+                # (#282) A notice binds to the tag of its own statement: the
+                # next tag, or (review N1) the COMMIT tag just before it.
                 why_ignored = ignored
                 ignored = nothing
+                if why_ignored !== nothing && head != "COMMIT" && last_head == "COMMIT"
+                    err === nothing && (err = commit_ignored_msg(why_ignored))
+                    why_ignored = nothing
+                end
+                last_head = head
                 if strip(tag) == ABORT_STATE_TAG
                     # (#237) The server ignored this statement: it must never
                     # read as success. Normally refused before the send
@@ -1320,8 +1358,7 @@ function run_query(c::Connection, sql::String)
                     # queries", and the server rolls back. It never sends the
                     # tag ROLLBACK there. Before, this read as committed when
                     # the driver had not seen the failure.
-                    err === nothing && (err = "the transaction was rolled back, not committed: " *
-                        "the server answered COMMIT with the notice: $why_ignored (SQLSTATE 40000)")
+                    err === nothing && (err = commit_ignored_msg(why_ignored))
                 else
                     head == "COMMIT" && (commit_done = true)
                     parts = split(strip(tag))
@@ -1421,6 +1458,16 @@ function run_query(c::Connection, sql::String)
             @warn "smartwire: after the server error, the answer broke off" exception = e
             msg = err
         end
+        # (#266 review) A failed load recorded its local reason: report it with
+        # the protocol error, and clear it, so a later call cannot throw it.
+        if c.ext_refused !== nothing
+            msg = c.ext_refused * "; " * msg
+            c.ext_refused = nothing
+        end
+        if load_guard !== nothing && load_guard.expired[]
+            msg *= "; the server did not end the failed load within $(load_guard.secs) s " *
+                   "after two cancels"
+        end
         rolled_back = false
         if pos_known
             # At a message boundary: cancel, drain to 'Z' within the drain
@@ -1444,7 +1491,13 @@ function run_query(c::Connection, sql::String)
         if c.closed && err === nothing
             pending = heads === nothing ? (ntags == 0 && first_keyword_is(sql, "COMMIT")) :
                 any(k -> heads[k] == "COMMIT", ntags+1:length(heads))
-            if pending
+            # (#282 review S3) The server sent "COMMIT ignored" for the COMMIT
+            # statement that had no tag yet: it rolled back.
+            next_commit = heads === nothing ? (ntags == 0 && first_keyword_is(sql, "COMMIT")) :
+                (ntags + 1 <= length(heads) && heads[ntags+1] == "COMMIT")
+            if ignored !== nothing && (next_commit || last_head == "COMMIT")
+                msg = commit_ignored_msg(ignored) * " ($msg)"
+            elseif pending
                 msg = COMMIT_UNKNOWN_MSG * " ($msg)"
             elseif commit_done && heads == ["COMMIT"]
                 # The text is only COMMIT, and it completed: that is what the
@@ -1464,7 +1517,10 @@ function run_query(c::Connection, sql::String)
     finally
         c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
-        load_guard === nothing || Base.close(load_guard)
+        if load_guard !== nothing
+            Base.close(load_guard.half); Base.close(load_guard.full)
+            c.deadline = 0.0
+        end
     end
 end
 
@@ -1473,6 +1529,9 @@ const XABORT_MSG = "external table: cancelled by server (parser abort)"
 # (#253) The server answered a COMMIT statement with the tag ROLLBACK.
 const COMMIT_ROLLBACK_MSG = "the transaction was rolled back, not committed: the server " *
     "answered COMMIT with the tag ROLLBACK (SQLSTATE 40000)"
+# (#282) The server answered COMMIT with the notice "... COMMIT ignored ...".
+commit_ignored_msg(notice) = "the transaction was rolled back, not committed: " *
+    "the server answered COMMIT with the notice: $notice (SQLSTATE 40000)"
 # (#253) The link was lost after the COMMIT went out and before its answer.
 const COMMIT_UNKNOWN_MSG = "commit outcome unknown: the connection was lost during COMMIT, " *
     "so the driver cannot know whether the server committed the transaction or rolled it " *
@@ -1482,7 +1541,7 @@ const COMMIT_UNKNOWN_MSG = "commit outcome unknown: the connection was lost duri
     statement_heads(sql) -> Vector{String} or nothing
 
 (#253) The first word of each statement of a SQL text, in upper case and in
-order. A statement that starts with something other than a word (a quoted
+order. The body of a procedure, from BEGIN_PROC to END_PROC, is one unit. A statement that starts with something other than a word (a quoted
 identifier, a parenthesis) gives "". Empty statements give no entry. Quotes
 with doubled-quote escapes, -- comments and nested /* */ comments (NPS
 accepts nesting) are skipped, so a ';' in them does not split. Returns
@@ -1508,28 +1567,31 @@ function statement_heads(sql::AbstractString)
             k = findnext(==(UInt8('\n')), b, i)
             i = k === nothing ? n + 1 : k + 1
         elseif ch == UInt8('/') && i < n && b[i+1] == UInt8('*')
-            depth = 1
-            i += 2
-            while depth > 0
-                i < n || return nothing
-                if b[i] == UInt8('/') && b[i+1] == UInt8('*')
-                    depth += 1; i += 2
-                elseif b[i] == UInt8('*') && b[i+1] == UInt8('/')
-                    depth -= 1; i += 2
-                else
-                    i += 1
-                end
-            end
+            i = block_comment_end(b, i)
+            i === nothing && return nothing
         else
-            if need
-                j = i
+            j = i
+            if isword(ch)
                 while j <= n && isword(b[j])
                     j += 1
                 end
+            end
+            if need
                 push!(heads, uppercase(String(b[i:j-1])))
                 need = false
             end
-            if ch == UInt8('\'') || ch == UInt8('"')
+            if j > i
+                # (#253 review N2) The body of CREATE PROCEDURE, from
+                # BEGIN_PROC to END_PROC, is raw text with its own ';' and
+                # quotes: skip it whole, so tag k still answers statement k.
+                if uppercase(String(b[i:j-1])) == "BEGIN_PROC"
+                    m = match(r"(?i)(?<![A-Za-z0-9_])END_PROC(?![A-Za-z0-9_])", sql, j)
+                    m === nothing && return nothing
+                    i = m.offset + 8
+                else
+                    i = j
+                end
+            elseif ch == UInt8('\'') || ch == UInt8('"')
                 j = i + 1
                 while true
                     k = findnext(==(ch), b, j)
@@ -1743,6 +1805,9 @@ query_params(c::Connection, sql::String, params::Vector)::Result =
 Byte indexes of each `?` outside '...' literals, "..." identifiers (both
 with doubled-quote escapes), -- comments and /* */ comments (#80). An
 unterminated literal, identifier or block comment, or a nested /*, throws.
+NPS accepts nested comments, and first_keyword_is and statement_heads read
+them so (block_comment_end). This function refuses them on purpose: it
+builds SQL from bound values, so it refuses text that it could misread.
 All delimiters are ASCII, so a scan over the UTF-8 code units is exact.
 """
 function placeholder_positions(sql::AbstractString)::Vector{Int}
@@ -2173,16 +2238,18 @@ function ext_load_file(c::Connection)
     nothing
 end
 
-# (#266) The EXTAB_ERROR answer to a load request: the int32 status and
-# exactly 8 more bytes. Live NPS 11.2 (raw wire capture): after the status the
-# server reads exactly 8 bytes, whatever the int16 lengths in them say. It
-# reads every later byte as a new command ("FATAL 1: Socket command type g
-# unknown") and ends the session. The old frame (status + the message + the
-# file name, each with an int16 length) was longer, so every failed load
-# ended the session, which the driver took for the server's own rule (#29).
-# 12 bytes with zero lengths make the server wait, so the two strings are
-# 2 bytes each. The server never shows them: its error is always
-# "Transaction rolled back by client", and the local reason stays local.
+# (#266) The EXTAB_ERROR answer to a load request: 12 bytes, the int32
+# status and two strings of 2 bytes, each with an int16 length. Observed on
+# live NPS 11.2 (raw wire capture, the frames and answers are in issue #292):
+# - Every frame longer than 12 bytes: the server took exactly 12 bytes, sent
+#   'x', the log file 'e', 'E' and 'Z', and then read byte 13 as a new
+#   command ("FATAL 1: Socket command type g unknown") and closed. The old
+#   frame (status + message + file name) was such a frame.
+# - This frame: 'x', 'e', 'E' "Transaction rolled back by client", 'Z', and
+#   the session stayed usable. Also on NPS 7.2 (test/extab_load_fail_266_e2e.jl).
+# - 12 zero bytes, and a 10-byte frame: the server sent nothing for 20 s.
+# How the server parses the 8 bytes after the status is not known. The
+# server never shows the two strings: the local reason stays local.
 const EXT_LOAD_ERROR_FRAME = vcat(pack_i32(EXTAB_ERROR), pack_i16(2), Vector{UInt8}("ER"),
                                   pack_i16(2), Vector{UInt8}("OR"))
 
@@ -2202,7 +2269,33 @@ function ext_load_fail(c::Connection, e)
     raw_write(c, EXT_LOAD_ERROR_FRAME)
     seq = c.running
     seq == 0 && return nothing
-    Timer(_ -> (@async cancel(c; only=seq)), DRAIN_SECONDS[])
+    load_watchdog(c, seq)
+end
+
+# (#266 review) After the EXTAB_ERROR frame the server must end the statement
+# itself. When it does not, escalate as recover! does (#188): a CancelRequest
+# at half of the drain deadline, another at the full deadline, and only then
+# the close. TLS waits obey c.deadline; a plaintext read ends when the socket
+# closes. Every step is for statement `seq` only: when the statement ended,
+# the late task sends nothing and closes nothing (#265).
+function load_watchdog(c::Connection, seq::Int)
+    secs = DRAIN_SECONDS[]
+    expired = Ref(false)
+    c.deadline = time() + secs
+    half = Timer(_ -> (@async cancel(c; only=seq)), secs / 2)
+    full = Timer(secs) do _
+        @async begin
+            cancel(c; only=seq)
+            # No yield between this check and the close.
+            if c.running == seq && !c.closed
+                expired[] = true
+                @warn "smartwire: the server did not end the failed external-table load " *
+                      "within $(secs) s after two cancels; closing the connection"
+                c.tls == C_NULL && Base.close(c.sock)
+            end
+        end
+    end
+    (half=half, full=full, expired=expired, secs=secs)
 end
 
 function ext_receive_log(c::Connection)

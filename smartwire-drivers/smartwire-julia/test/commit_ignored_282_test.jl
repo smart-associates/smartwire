@@ -145,6 +145,32 @@ for (sql, ans) in (("SELECT 42; COMMIT", vcat(notice(IGN), answer42(), tagf("COM
     SmartWire.close(c)
 end
 
+# 4. (review S3) The notice arrived, then the link was lost before the tag:
+# the server rolled back, so 40000 with the notice, never 08007.
+for sql in ("COMMIT", "INSERT INTO t VALUES (1); COMMIT")
+    local f, c, e
+    before = startswith(sql, "INSERT") ? vcat(tagf("INSERT 0 1"), notice(IGN)) : notice(IGN)
+    f = fake(Dict{String,Any}(sql => (:close, before))); c = conn(f)
+    SmartWire.query(c, "BEGIN")
+    e = err(() -> SmartWire.query(c, sql))
+    check(e isa SmartWire.SmartWireError && occursin("40000", emsg(e)) && occursin("COMMIT ignored", emsg(e)) &&
+          !occursin("08007", emsg(e)),
+          "4 $sql: notice then EOF gives 40000, got $(e === nothing ? "success" : emsg(e))")
+end
+
+# 5. (review N1) The notice after its COMMIT tag: at 'Z', before the next
+# tag, and before an EOF.
+for (sql, ans) in (("COMMIT", vcat(tagf("COMMIT"), notice(IGN), frame('Z'))),
+                   ("COMMIT; SELECT 42", vcat(tagf("COMMIT"), notice(IGN), answer42(), frame('Z'))),
+                   ("COMMIT", (:close, vcat(tagf("COMMIT"), notice(IGN)))))
+    local f, c, e
+    f = fake(Dict{String,Any}(sql => ans)); c = conn(f)
+    SmartWire.query(c, "BEGIN")
+    e = err(() -> SmartWire.query(c, sql))
+    check(e isa SmartWire.SmartWireError && occursin("40000", emsg(e)) && occursin("COMMIT ignored", emsg(e)),
+          "5 $sql $(ans isa Tuple ? "(EOF)" : ""): notice after the tag gives 40000, got $(e === nothing ? "success" : emsg(e))")
+end
+
 if failures == 0
     println("ok commit_ignored_282")
 else
