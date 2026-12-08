@@ -197,6 +197,13 @@ build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 build/protocol_sync_e2e: test/protocol_sync_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/protocol_sync_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#264, #251, #275, #282) Live proof on the lab appliances. Unity build, so
+# the probes can reach the recovery functions. Opt-in: needs
+# SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD and _DB. `make build/issue264_e2e`.
+build/issue264_e2e: test/issue264_e2e.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/issue264_e2e.c $(LDLIBS) -lpthread
+
 # `check` = everything that runs on a bare build host: no appliance, no
 # network, no credentials. Kept separate from `test` because `test` opens
 # real connections and so cannot pass anywhere the lab is unreachable --
