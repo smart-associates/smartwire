@@ -2,6 +2,11 @@
 
 ## 0.2.8 (December 2026)
 
+- **Changed: metadata matches names with case (#347).** `getTables`,
+  `getColumns`, `getSchemas`, `getProcedures`, `getPrimaryKeys` and the key
+  calls compare the name as NPS stores it. Before, a quoted lower-case table
+  and its upper-case namesake gave the columns and keys of both. A caller
+  that passed `t` for the table `T` must now pass `T`, as JDBC requires.
 - **Fixed: result columns reported precision 0 (#281).**
   `ResultSetMetaData.getPrecision`, `getScale` and `getColumnDisplaySize`
   now give the declared NUMERIC(p,s) and the character and binary lengths
