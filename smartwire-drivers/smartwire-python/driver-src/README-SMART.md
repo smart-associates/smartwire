@@ -69,6 +69,12 @@ against:
 - The error text has no trailing `\n\x00`.
 - A dict of parameters for `?` placeholders raises `ProgrammingError`, not `KeyError: 0`.
 
+## smart.28 (December 2026) — local file errors of an unload or a load log file (#345)
+
+- A write error during an unload (for example ENOSPC) no longer raises a raw `OSError` and closes the socket mid-statement. The driver cancels the statement, reads the rest of the stream to ReadyForQuery, and then raises `OperationalError` with the file name and the OS error. The connection stays usable.
+- A close error of the unload file (a full disk flushes at close) is no longer swallowed. Before, the unload read as success.
+- An open, write or close error of a load log file raises after ReadyForQuery. The text says that the server finished the load (and committed it under autocommit), so that a caller does not load the rows twice.
+
 ## smart.27 (December 2026) — no bound values in the DEBUG log (#343)
 
 - #343: the DEBUG log shows the SQL text and the type and length of each bound parameter. It never shows the bound values.
