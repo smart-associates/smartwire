@@ -155,8 +155,9 @@ defmodule SmartWire do
                          database: database, user: user,
                          local_data_dir: Keyword.get(opts, :local_data_dir),
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
-                         # running statement number, cancels in flight, statement counter
-                         state: :atomics.new(3, signed: true)}
+                         # running statement number, cancels in flight, statement counter,
+                         # and (#237) the transaction state: open (1/0), failed (1/0)
+                         state: :atomics.new(5, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts)}
       rescue
@@ -266,8 +267,11 @@ defmodule SmartWire do
     end
   end
 
-  defp close_now(%__MODULE__{transport: t, sock: sock}) do
+  defp close_now(%__MODULE__{transport: t, sock: sock} = conn) do
     if t == :ssl, do: :ssl.close(sock), else: :gen_tcp.close(sock)
+    # (#237) The server rolls back an open transaction when the session ends,
+    # so the next call reports the closed connection, not a failed transaction.
+    set_tx(conn, 0, 0)
     :ok
   end
 
@@ -275,8 +279,39 @@ defmodule SmartWire do
   Run a SQL statement. `{:ok, %Result{}}` — `rows` is `[]` and
   `update_count` set for DDL/DML; `{:error, message}` on server error
   (the connection remains usable).
+
+  Rules since #237 (as the C driver, #153):
+
+  - An empty or blank SQL text returns `{:error, "empty SQL statement: ..."}`
+    and the driver sends nothing.
+  - NPS does not report the transaction state, so the driver keeps it. After
+    an error inside a transaction, every statement returns
+    `{:error, "... (SQLSTATE 25P02)"}` and is not sent, until `ROLLBACK`. A
+    `COMMIT` of a failed transaction sends `ROLLBACK` and returns
+    `{:error, "the transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`.
+    See `transaction_status/1`.
+  - A text with several statements: an error in any statement returns
+    `{:error, message}`; the statements before it ran. On success the result
+    is the LAST statement result that has columns (with none, the last
+    result), and `update_count` is the last count of any statement. Use
+    `query_multi/2` to get every result.
   """
   def query(conn, sql) do
+    case query_multi(conn, sql) do
+      {:ok, results} -> {:ok, pick_result(results)}
+      err -> err
+    end
+  end
+
+  @doc """
+  Run a SQL text with one or more statements (#237). Returns
+  `{:ok, [%Result{}]}` with one result per statement, in order (`[]` for a
+  text with no statement, such as `";"`), or `{:error, message}` when any
+  statement fails. The statements before the failed one ran (and, outside a
+  transaction, are committed); the server runs none after it. The other
+  rules are those of `query/2`.
+  """
+  def query_multi(conn, sql) do
     begin_statement(conn)
 
     try do
@@ -300,6 +335,32 @@ defmodule SmartWire do
     after
       end_statement(conn)
     end
+  end
+
+  @doc """
+  The transaction state that the driver keeps from the command tags (#237):
+  `:idle` (no transaction), `:active` (after `BEGIN`) or `:failed` (a
+  statement in the transaction failed; only `ROLLBACK` or `COMMIT` is sent,
+  and both end it).
+  """
+  def transaction_status(%__MODULE__{state: st}) when st != nil do
+    cond do
+      :atomics.get(st, 5) == 1 -> :failed
+      :atomics.get(st, 4) == 1 -> :active
+      true -> :idle
+    end
+  end
+
+  # (#237) The rule of query/2 for a text with several statements: the last
+  # result with columns (with none, the last result), and the last count of any
+  # statement. This is what query/2 gave before #237 whenever that worked, so
+  # no old caller loses rows or a count.
+  defp pick_result([]), do: %Result{}
+
+  defp pick_result(results) do
+    count = Enum.reduce(results, -1, fn r, acc -> if r.update_count >= 0, do: r.update_count, else: acc end)
+    pick = results |> Enum.reverse() |> Enum.find(List.last(results), &(&1.columns != []))
+    %{pick | update_count: count}
   end
 
   @doc """
@@ -339,7 +400,7 @@ defmodule SmartWire do
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query, :results, :stmt_err, :server_err],
         do: Process.delete({__MODULE__, k})
 
     if st do
@@ -386,10 +447,87 @@ defmodule SmartWire do
       (Regex.match?(~r/\A\s*COMMIT\b/i, sql) and tag not in ["COMMIT", "ROLLBACK"])
   end
 
-  defp note_tx_tag(tag) do
+  defp note_tx_tag(conn, tag) do
     t = tag |> String.trim() |> String.upcase()
     if t in ["BEGIN", "COMMIT", "ROLLBACK"], do: Process.put({__MODULE__, :tx_tag}, t)
+
+    # (#237) The transaction state follows the tags in stream order, so
+    # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
+    # COMMIT WORK and ROLLBACK WORK give the bare tags. NPS answers every
+    # statement in a failed transaction with "*ABORT STATE*".
+    case t do
+      "BEGIN" -> set_tx(conn, 1, 0)
+      "COMMIT" -> set_tx(conn, 0, 0)
+      "ROLLBACK" -> set_tx(conn, 0, 0)
+      "*ABORT STATE*" -> set_tx(conn, 1, 1)
+      _ -> :ok
+    end
+
+    t
   end
+
+  defp set_tx(%{state: nil}, _open, _failed), do: :ok
+
+  defp set_tx(%{state: st}, open, failed) do
+    :atomics.put(st, 4, open)
+    :atomics.put(st, 5, failed)
+  end
+
+  defp tx_open?(%{state: st}), do: st != nil and :atomics.get(st, 4) == 1
+  defp tx_failed?(%{state: st}), do: st != nil and :atomics.get(st, 5) == 1
+
+  @aborted_msg "the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)"
+
+  # (#237) The first keyword of the SQL text, after blanks, ';', -- comments
+  # and /* */ comments, without regard to case. Used only to let ROLLBACK
+  # through, and to turn COMMIT into ROLLBACK, in a failed transaction: the
+  # server decides everything else. ';' too: "; ROLLBACK" is an empty
+  # statement and then ROLLBACK.
+  @doc false
+  def first_keyword_is?(sql, kw) do
+    case skip_lead(sql) do
+      nil ->
+        false
+
+      rest ->
+        n = byte_size(kw)
+
+        case rest do
+          <<head::binary-size(n), nx, _::binary>> ->
+            ascii_upcase(head) == kw and not (nx == ?_ or nx in ?0..?9 or nx in ?a..?z or nx in ?A..?Z)
+
+          <<head::binary-size(n)>> ->
+            ascii_upcase(head) == kw
+
+          _ ->
+            false
+        end
+    end
+  end
+
+  defp ascii_upcase(b), do: for(<<c <- b>>, into: "", do: <<if(c in ?a..?z, do: c - 32, else: c)>>)
+
+  defp skip_lead(<<c, rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v, ?;], do: skip_lead(rest)
+
+  defp skip_lead(<<"--", rest::binary>>) do
+    case :binary.split(rest, "\n") do
+      [_, r] -> skip_lead(r)
+      [_] -> ""
+    end
+  end
+
+  defp skip_lead(<<"/*", rest::binary>>) do
+    case :binary.split(rest, "*/") do
+      [_, r] -> skip_lead(r)
+      [_] -> nil
+    end
+  end
+
+  defp skip_lead(rest), do: rest
+
+  # (#237) Only blanks: NPS answers with EmptyQueryResponse. That is never what
+  # the caller meant (an empty variable, a bad split), so the driver refuses it.
+  defp blank_sql?(sql), do: Regex.match?(~r/\A[ \t\n\r\f\v]*\z/, sql)
 
   defp send_cancel(%{backend: {pid, key}} = conn) do
     deadline = System.monotonic_time(:millisecond) + @cancel_ms
@@ -896,12 +1034,65 @@ defmodule SmartWire do
 
   # ---- query channel -----------------------------------------------------------
 
+  # Returns one %Result{} per statement, in order, or raises Error.
   defp run_query(conn, sql) do
+    Process.delete({__MODULE__, :server_err})
+    if blank_sql?(sql), do: raise(Error, message: "empty SQL statement: nothing was sent to the server")
+
+    # (#237) In a failed transaction NPS ignores every statement and still
+    # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
+    # back. So refuse the statement here, and make COMMIT a ROLLBACK that
+    # reports a failure: nothing may read as committed.
+    if tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK") do
+      if first_keyword_is?(sql, "COMMIT") do
+        try do
+          run_query(conn, "ROLLBACK")
+        rescue
+          e in Error ->
+            raise Error,
+              message:
+                "COMMIT refused: the transaction failed, and the ROLLBACK sent in its place " <>
+                  "failed too: #{e.message}"
+        end
+
+        raise Error,
+          message: "the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)"
+      end
+
+      raise Error, message: @aborted_msg
+    end
+
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
+    # (#237) the finished statements of this text, newest first, and the
+    # first statement error, raised at 'Z'
+    Process.put({__MODULE__, :results}, [])
+    Process.delete({__MODULE__, :stmt_err})
     recv_loop(conn, nil, nil, -1, nil)
+  rescue
+    e in Error ->
+      # (#237) The server answered COMMIT itself with an error while the
+      # transaction is still open by the tags. NPS (like PostgreSQL) ends the
+      # transaction there; send ROLLBACK (as JDBC #140 and C #153), so that
+      # client and server agree that it is over. Only when the stream is in
+      # step ('Z' read): a broken stream cannot carry a ROLLBACK.
+      if Process.delete({__MODULE__, :server_err}) == true and tx_open?(conn) and
+           !Process.get({__MODULE__, :cancelled}) and first_keyword_is?(sql, "COMMIT") do
+        rb =
+          try do
+            run_query(conn, "ROLLBACK")
+            ""
+          rescue
+            e2 in Error -> " (the ROLLBACK failed: #{e2.message})"
+          end
+
+        set_tx(conn, 0, 0)
+        reraise Error, [message: "#{e.message}; the transaction is rolled back#{rb}"], __STACKTRACE__
+      else
+        reraise e, __STACKTRACE__
+      end
   end
 
   # The response loop. State: result | dbos descriptor | update count |
@@ -923,12 +1114,22 @@ defmodule SmartWire do
           msg -> raise Error, message: msg
         end
 
-        %Result{columns: (res && res.columns) || [], rows: (res && Enum.reverse(res.rows)) || [],
-                update_count: count}
-        |> then(fn result -> if res == nil, do: %{result | columns: [], rows: []}, else: result end)
+        # (#237) A statement with rows but no tag still counts (not seen live).
+        if res, do: push_result(res, count)
+
+        case Process.delete({__MODULE__, :stmt_err}) do
+          nil -> Process.delete({__MODULE__, :results}) |> Enum.reverse()
+          msg -> raise Error, message: msg
+        end
 
       ?I ->
-        %Result{update_count: count}
+        # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
+        # other message: marker, int32 length 1, one NUL byte, and then 'Z'
+        # follows. The old code returned here and left the body and the 'Z' in
+        # the stream, so every later call read the answer of the call before
+        # it. It gives no result.
+        read_body(conn)
+        recv_loop(conn, res, dbos, count, unload)
 
       ?T ->
         body = read_body(conn)
@@ -977,15 +1178,30 @@ defmodule SmartWire do
       ?C ->
         # CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
         tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
-        note_tx_tag(tag)
-        recv_loop(conn, res, dbos, parse_tag(tag, count), unload)
+
+        # (#237) Each tag closes one statement (live: "SELECT 1; SELECT 2"
+        # gives P T D C P T D C Z). The tag "*ABORT STATE*" means that the
+        # server ignored the statement: it must never read as success.
+        case note_tx_tag(conn, tag) do
+          "*ABORT STATE*" ->
+            unless Process.get({__MODULE__, :stmt_err}),
+              do: Process.put({__MODULE__, :stmt_err}, "the server ignored the statement: " <> @aborted_msg)
+
+          _ ->
+            push_result(res, parse_tag(tag, -1))
+        end
+
+        recv_loop(conn, nil, dbos, parse_tag(tag, count), unload)
 
       ?E ->
         # Server error. Drain to ReadyForQuery BEFORE raising, or the
         # connection desyncs one message per statement (found live).
         emsg = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
         if unload, do: File.close(unload)
+        # (#237) An error inside a transaction leaves it failed on the server.
+        if tx_open?(conn), do: set_tx(conn, 1, 1)
         drain_to_ready(conn)
+        Process.put({__MODULE__, :server_err}, true)
         raise Error, message: emsg
 
       x when x in [?N, ?P, ?L] ->
@@ -1029,9 +1245,24 @@ defmodule SmartWire do
       r == ?I -> read_body(conn); drain_to_ready(conn)
       true ->
         body = read_body(conn)
-        if r == ?C, do: note_tx_tag(body |> :binary.split(<<0>>) |> hd())
+        if r == ?C, do: note_tx_tag(conn, body |> :binary.split(<<0>>) |> hd())
         if r == ?Z, do: Process.delete({__MODULE__, :busy})
         if r == ?Z, do: :ok, else: drain_to_ready(conn)
+    end
+  end
+
+  # (#237) Keep the finished statement as one result. After a statement error
+  # the server runs nothing more, but no later result may pass as part of a
+  # failed call.
+  defp push_result(res, count) do
+    unless Process.get({__MODULE__, :stmt_err}) do
+      r =
+        case res do
+          nil -> %Result{update_count: count}
+          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count}
+        end
+
+      Process.put({__MODULE__, :results}, [r | Process.get({__MODULE__, :results}, [])])
     end
   end
 

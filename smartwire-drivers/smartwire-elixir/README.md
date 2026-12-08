@@ -30,6 +30,24 @@ or OTP 28.
 :ok = SmartWire.close(conn)
 ```
 
+Transactions, empty SQL and several statements (#237):
+
+- NPS does not report the transaction state, so the driver keeps it from
+  the command tags. `SmartWire.transaction_status(conn)` returns `:idle`,
+  `:active` or `:failed`.
+- After an error inside a transaction, every later statement returns
+  `{:error, "... (SQLSTATE 25P02)"}` and the driver does not send it. Send
+  `ROLLBACK` to end the transaction.
+- `COMMIT` of a failed transaction sends `ROLLBACK` and returns
+  `{:error, "the transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`.
+- An empty or blank SQL text returns `{:error, "empty SQL statement: ..."}`.
+  The driver sends nothing.
+- `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
+  `{:ok, [result_a, result_b]}`, one result per statement in order. An error
+  in any statement returns `{:error, message}`; the statements before it ran.
+  `query/2` with several statements returns the last result that has
+  columns, and the last update count of any statement.
+
 Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
 (connect option, default 30 000). When a statement runs longer, the driver
 does not close the socket, because NPS 7.2 restarts when a client closes
