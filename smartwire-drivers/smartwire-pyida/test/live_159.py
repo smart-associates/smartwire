@@ -28,8 +28,9 @@ The checks, on each host:
    caller; the session is the same one; a later SELECT raises "transaction is
    aborted"; commit() raises "rolled back" and commits nothing; the next
    transaction commits; rollback() of a third transaction undoes its INSERT.
-4. close() in a failed transaction with AUTOCOMMIT=True raises and closes
-   the connection.
+4. close() of a manual-commit connection in a failed transaction rolls
+   back and closes the connection. The environment variable AUTOCOMMIT=True
+   does not change that (#232: the mode belongs to the connection).
 
 The rollback check of step 3 needs a driver with real repeated transactions:
 smartwire-python with #146, or the IBM jar. With an older smartwire-python
@@ -199,14 +200,18 @@ def check_tx(label, adm, tx, rollback_is_real, driver_refuses=False):
               n == 0, "count %r" % n)
 
 
-def check_close(label, tx):
+def check_close(label, tx, adm):
+    # #232: before, AUTOCOMMIT=True in the environment made close() commit a
+    # manual-commit connection, and the commit of the failed transaction
+    # raised. Now close() follows the mode of the connection: it rolls back.
     old = os.environ.get("AUTOCOMMIT")
     os.environ["AUTOCOMMIT"] = "True"
     try:
         tx.ida_query("INSERT INTO %s VALUES (5)" % TABLE)
         raises(lambda: tx.ida_scalar_query("SELECT 1/0"))
         e = raises(lambda: tx.close())
-        check(label, "close() in a failed transaction raises", e is not None, str(e))
+        check(label, "close() in a failed manual transaction rolls back with no error",
+              e is None, str(e))
     finally:
         if old is None:
             del os.environ["AUTOCOMMIT"]
@@ -215,6 +220,8 @@ def check_close(label, tx):
     e = raises(lambda: tx._con.cursor().execute("select 1"))
     check(label, "the connection is closed after close()", e is not None,
           "%s: %s" % (type(e).__name__, e))
+    n = int(adm.ida_scalar_query("SELECT COUNT(*) FROM %s WHERE A = 5" % TABLE))
+    check(label, "close() did not commit the INSERT", n == 0, "count %r" % n)
 
 
 def run_host(host):
@@ -229,7 +236,7 @@ def run_host(host):
             check_tx(host, adm, tx, DRIVER_146, driver_refuses=DRIVER_146)
         finally:
             tx.close()
-        check_close(host, native(host, False))
+        check_close(host, native(host, False), adm)
 
         if NZ_JAR:
             label = host + " via jdbc:netezza:"
@@ -238,7 +245,7 @@ def run_host(host):
                 check_tx(label, adm, tx, True)
             finally:
                 tx.close()
-            check_close(label, jdbc("netezza", host, autocommit=False))
+            check_close(label, jdbc("netezza", host, autocommit=False), adm)
         else:
             print("SKIP %s: jdbc:netezza: (SMARTWIRE_TEST_NZJDBC_JAR not set)" % host)
 
