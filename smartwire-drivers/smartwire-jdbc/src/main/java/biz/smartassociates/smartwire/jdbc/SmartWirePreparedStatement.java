@@ -416,10 +416,18 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     // ---- execution (render, then run through the simple-query path) --------
 
     // #160: render() runs before the Statement guard; it needs its own.
-    @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(rendered()); }
-    @Override public int executeUpdate() throws SQLException { return super.executeUpdate(rendered()); }
+    @Override public ResultSet executeQuery() throws SQLException { return executeQueryText(rendered()); }
+    @Override public int executeUpdate() throws SQLException { return executeUpdateText(rendered()); }
+    // #402: JDBC says these throw on a PreparedStatement. They ran the other SQL
+    // text (the prepared text stayed unused), which is a silent wrong result.
+    @Override public ResultSet executeQuery(String sql) throws SQLException { throw stringForm("executeQuery"); }
+    @Override public int executeUpdate(String sql) throws SQLException { throw stringForm("executeUpdate"); }
+    @Override public boolean execute(String sql) throws SQLException { throw stringForm("execute"); }
+    private static SQLException stringForm(String name) {
+        return new SQLException(name + "(String) is not allowed on a PreparedStatement; use " + name + "()", "55000");
+    }
     @Override public long executeLargeUpdate() throws SQLException { return executeUpdate(); }   // #401
-    @Override public boolean execute() throws SQLException { return super.execute(rendered()); }
+    @Override public boolean execute() throws SQLException { return executeText(rendered()); }
 
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
     @Override public void addBatch() throws SQLException {

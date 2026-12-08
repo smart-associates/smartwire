@@ -575,8 +575,20 @@ final class SmartWireConnection implements Connection {
         if (closed) return;
         if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
+        closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
         if (wire == null) return;   // test connection (#140)
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
+    }
+
+    /** #402: the open statements of this connection; weak, so a dropped statement is not held. */
+    private final java.util.Set<SmartWireStatement> openStatements =
+        java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+    void track(SmartWireStatement s) { openStatements.add(s); }
+    void forget(SmartWireStatement s) { openStatements.remove(s); }
+    private void closeObjects() {
+        java.util.List<SmartWireStatement> all;
+        synchronized (openStatements) { all = new java.util.ArrayList<>(openStatements); }
+        for (SmartWireStatement s : all) s.close();
     }
 
     @Override public boolean isClosed() { return closed || !sender.open(); }  // (#29) the server can end the session

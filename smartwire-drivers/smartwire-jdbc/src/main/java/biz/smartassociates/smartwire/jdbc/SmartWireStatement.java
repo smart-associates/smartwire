@@ -73,6 +73,7 @@ class SmartWireStatement implements Statement {
         this.wire = wire;
         // A unit test builds statements with no connection (literal checks only).
         this.queryTimeout = connection == null ? 0 : connection.defaultQueryTimeout();
+        if (connection != null) connection.track(this);   // #402: Connection.close closes it
     }
 
     /** The server text of a cancelled statement (measured on NPS 7.2 and 11.2). */
@@ -268,7 +269,13 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public ResultSet executeQuery(String sql) throws SQLException {
+    public ResultSet executeQuery(String sql) throws SQLException { return executeQueryText(sql); }
+
+    /**
+     * #402: PreparedStatement forbids executeQuery(String) and calls this form with
+     * its own rendered SQL, so the public String methods can throw there.
+     */
+    ResultSet executeQueryText(String sql) throws SQLException {
         try { return executeQueryImpl(sql); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
@@ -293,7 +300,9 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public boolean execute(String sql) throws SQLException {
+    public boolean execute(String sql) throws SQLException { return executeText(sql); }
+
+    boolean executeText(String sql) throws SQLException {
         try { return executeImpl(sql); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
@@ -333,8 +342,10 @@ class SmartWireStatement implements Statement {
     }
 
     @Override
-    public int executeUpdate(String sql) throws SQLException {
-        execute(sql);
+    public int executeUpdate(String sql) throws SQLException { return executeUpdateText(sql); }
+
+    int executeUpdateText(String sql) throws SQLException {
+        executeText(sql);
         // Review L7: JDBC executeUpdate takes no statement that returns rows.
         // The text ran on the server; say so, never return 0 for rows.
         if (!rowsAllowedInUpdate() && (currentResultSet != null || moreRowSets())) {
@@ -398,7 +409,11 @@ class SmartWireStatement implements Statement {
         return show(next);
     }
 
-    @Override public void close() { closed = true; clearResults(); }
+    @Override public void close() {
+        closed = true;
+        clearResults();
+        if (connection != null) connection.forget(this);
+    }
     @Override public boolean isClosed() { return closed; }
     @Override public Connection getConnection() { return connection; }
 
@@ -421,8 +436,14 @@ class SmartWireStatement implements Statement {
     @Override public void setEscapeProcessing(boolean enable) { }
     @Override public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }
     @Override public void setFetchDirection(int direction) { }
-    @Override public int getFetchSize() { return 0; }
-    @Override public void setFetchSize(int rows) { }
+    private int fetchSize;
+    int fetchSizeHint() { return fetchSize; }
+    @Override public int getFetchSize() throws SQLException { checkOpen(); return fetchSize; }
+    @Override public void setFetchSize(int rows) throws SQLException {
+        checkOpen();
+        if (rows < 0) throw new SQLException("fetch size must be 0 or more, got " + rows, "HY024");
+        fetchSize = rows;   // a hint: the driver buffers every row
+    }
     @Override public int getResultSetConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     @Override public int getResultSetType() { return ResultSet.TYPE_FORWARD_ONLY; }
     @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
