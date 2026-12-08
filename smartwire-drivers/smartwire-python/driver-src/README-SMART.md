@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.27`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.29`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.27-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.29-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,19 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.29 (December 2026) — PEP 249 error classes with sqlstate (#337)
+
+- #337: a server error raises the PEP 249 class that fits it: `IntegrityError` (NOT NULL), `DataError` (division by zero, value too long, out of range, bad number or date text), `OperationalError` (failed login), else `ProgrammingError`. NPS sends no SQLSTATE, so the rows of `smartwire/error-rules.json` map the server text to a SQLSTATE. The exception has `sqlstate`, `sqlstate_source` (`"rule"` or `None`) and `rule` (the `rule_order` that fired). With no match, they are `None`.
+- **Compatibility for one release:** the new classes also inherit from `ProgrammingError`, so an old `except ProgrammingError` still catches them. This release only: the next release removes that base. SQLAlchemy now maps these errors to `sqlalchemy.exc.IntegrityError`, `DataError` or `OperationalError`, not `ProgrammingError`.
+- The error text has no trailing `\n\x00`.
+- A dict of parameters for `?` placeholders raises `ProgrammingError`, not `KeyError: 0`.
+
+## smart.28 (December 2026) — local file errors of an unload or a load log file (#345)
+
+- A write error during an unload (for example ENOSPC) no longer raises a raw `OSError` and closes the socket mid-statement. The driver cancels the statement, reads the rest of the stream to ReadyForQuery, and then raises `OperationalError` with the file name and the OS error. The connection stays usable.
+- A close error of the unload file (a full disk flushes at close) is no longer swallowed. Before, the unload read as success.
+- An open, write or close error of a load log file raises after ReadyForQuery. The text says that the server finished the load (and committed it under autocommit), so that a caller does not load the rows twice.
 
 ## smart.27 (December 2026) — no bound values in the DEBUG log (#343)
 

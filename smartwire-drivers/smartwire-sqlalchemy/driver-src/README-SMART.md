@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.9`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.10`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.27-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.9-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.29-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.10-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,16 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.10 (December 2026) — error classes keep ProgrammingError for one release
+
+- smartwire-python 1.17.6+smart.29 (#337) raises IntegrityError, DataError
+  and OperationalError for server errors. This dialect maps them to
+  `sqlalchemy.exc.ProgrammingError` for one release, so that code that
+  catches `ProgrammingError` keeps working. The next release removes the
+  map: then SQLAlchemy raises `sqlalchemy.exc.IntegrityError`,
+  `DataError` or `OperationalError` for these errors. Change your except
+  clauses now; `sqlalchemy.exc.DBAPIError` catches all of them.
 
 ## smart.9 (December 2026) - reflection for a normal user (#339)
 
