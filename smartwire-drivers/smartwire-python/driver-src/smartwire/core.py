@@ -3127,9 +3127,28 @@ class Connection():
                 "parameters are a dict, but the statement uses '?' "
                 "placeholders, which bind by position: pass a list or tuple")
 
-        def render(arg):
+        def render(arg, pos):
             if arg is None:
                 return 'NULL'
+            # #406: pandas.NaT is a datetime subclass. str() gave 'NaT',
+            # which the server refuses. NaT means "no value", as None does.
+            if (type(arg).__name__ == 'NaTType'
+                    and type(arg).__module__.startswith('pandas')):
+                return 'NULL'
+            # #406: NPS TIMESTAMP has no time zone. str() of an aware
+            # datetime gave '...+05:00', and the server dropped the offset
+            # in silence: it stored a different instant. A guess of the
+            # wanted zone can also be wrong, so the driver refuses the value
+            # and the caller converts it. An aware time is kept: TIMETZ
+            # accepts its offset, and TIME refuses it with an error.
+            if (isinstance(arg, datetime.datetime)
+                    and arg.utcoffset() is not None):
+                raise InterfaceError(
+                    "parameter %d is a timezone-aware datetime; NPS "
+                    "TIMESTAMP has no time zone and would drop the offset. "
+                    "Convert it first, for example "
+                    "value.astimezone(datetime.timezone.utc)"
+                    ".replace(tzinfo=None)" % pos)
             if isinstance(arg, (str, datetime.time, datetime.date,
                                 datetime.datetime, dict)):
                 # This interpolated text is what actually executes, so quote
@@ -3209,7 +3228,7 @@ class Connection():
                 raise ProgrammingError(
                     "statement has more ? placeholders than the %d "
                     "parameters supplied" % len(args))
-            out.append(render(args[bound]))
+            out.append(render(args[bound], bound + 1))
             bound += 1
             prev = pos + 1
         out.append(query[prev:])
