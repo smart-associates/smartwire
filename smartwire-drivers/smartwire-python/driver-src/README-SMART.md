@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.40`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.42`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.40-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.42-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -62,9 +62,21 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.40 (December 2026) — a dict parameter is refused (#480)
+## smart.42 (December 2026) — a dict parameter is refused (#480)
 
 - #480: a `dict` parameter raises `NotSupportedError` and nothing is sent. Before, the driver stored the Python repr (`{'a': 1}`), which is not JSON. Pass `json.dumps(value)` for JSON text. Upstream: nzpy 76434bb `core.py:1781`. The negative INTERVAL month sign of #480 is fixed under #489.
+
+## smart.41 (December 2026) — overflow, precision, log and NaN errors are DataError (#491)
+
+- #491: four new rows in `error-rules.json` (rule_order 56, 57, 78, 79): `overflow in N bit arithmetic` (8, 16, 32, 64) and `Precision range error` give `DataError` 22003, `can't take log of a negative number` gives 2201E, `Float8 result is a NaN` gives 22000. Before, they were `ProgrammingError` with no SQLSTATE. The texts are live-proven on NPS 7.2 and 11.2. Upstream: nzpy 76434bb raises ProgrammingError for every server error; the rule table is our design (#337).
+
+## smart.40 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
+
+- #490: a query with no FROM gives BYTEINT (OID 2500) as `int` and VARBINARY (OID 2568) and a hex literal (OID 2569, for example `SELECT ?` with `bytes`) as `bytes`, in both `text_values` modes, as the table path does. Before, they were `str` (`'5'`, `"X'00FF27'"`). A server text that is not `X'..'` raises `InterfaceError`. Note: on this path NPS sends `'-inf'::float8` as `Infinity`; the driver cannot correct the server text. Upstream: nzpy 76434bb `nzpy/core.py:1336-1337`.
+
+## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
+
+- #489: an INTERVAL column from a table now gives the same text as the server (`iv::varchar`). Before, the month and time parts were split with a floor division, so `-3 mons` read as `9 mons` and `-00:00:01` read as `-1 day +23:59:59`. The time part is now always `HH:MM:SS` with the fraction only when it is not zero (`01:00:00`, not `01:00`), as the server writes it. Upstream: nzpy 76434bb `nzpy/core.py:2933-2934`.
 
 ## smart.39 (December 2026) — cancel is an OperationalError; query_timeout is checked (#448)
 

@@ -18,7 +18,7 @@
 #     conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
 #                                     user="admin", password="secret")
 #     res = await conn.query("SELECT id, name FROM customers")
-#     for row in res.rows:              # values are str; None = SQL NULL
+#     for row in res.rows:              # values are str (bytes for VARBINARY and ST_GEOMETRY); None = SQL NULL
 #         print(row)
 #     res = await conn.query_params(
 #         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
@@ -72,7 +72,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -192,7 +192,7 @@ _COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outco
 @dataclass
 class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
-    lists of str (None = SQL NULL) rendered exactly as the appliance's text
+    lists of str (bytes for VARBINARY and ST_GEOMETRY; None = SQL NULL) rendered exactly as the appliance's text
     format. `update_count` is the affected-row count for DML (-1 if the
     command tag carried none). `command_tag` is the server's tag for the
     statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
@@ -275,7 +275,7 @@ class _Dbos:
         ln = (rec[p] | (rec[p + 1] << 8)) - 2   # length includes itself
         return rec[p + 2:p + 2 + ln]
 
-    def _field(self, rec: bytes, i: int) -> str:
+    def _field(self, rec: bytes, i: int):
         p = self._pos(rec, i)
         flen = self.fsize[i]
         t = self.ftype[i]
@@ -302,7 +302,9 @@ class _Dbos:
             s = self._varying(rec, p).decode("utf-8", "replace")
             return s.ljust(flen // 4) if t == _T_NCHAR else s  # size=bytes, 4/char
         if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
-            return self._varying(rec, p).decode("latin-1")     # raw bytes 1:1
+            # #449: binary data is bytes. Text decoding made 0xff into 'ÿ'
+            # and lost the type; the caller could not tell bytes from text.
+            return bytes(self._varying(rec, p))
         if t == _T_DATE:                       # int32 days since 2000-01-01
             days = struct.unpack_from("<i", rec, p)[0]
             y, m, d = _j2date(days + _date2j(2000, 1, 1))
@@ -1862,6 +1864,10 @@ def _literal(v) -> str:
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
         return " " + repr(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        # #449: bytes go as a hex literal, as in the sync driver. str(v)
+        # would send the text "b'..'" and store the wrong data.
+        return "x'" + bytes(v).hex() + "'"
     s = str(v)
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
