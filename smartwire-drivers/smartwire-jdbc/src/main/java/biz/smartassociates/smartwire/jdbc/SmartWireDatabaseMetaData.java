@@ -503,11 +503,77 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         // NPS keeps a foreign key in the catalog of its own (foreign) table's database.
         return foreignKeys(fc != null ? fc : pc, ps, pt, fs, ft, "database, schema, relation, constraintname, conseq");
     }
-    @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) {
-        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","NON_UNIQUE","INDEX_QUALIFIER",
+    /**
+     * #404: NPS has no indexes, but it records PRIMARY KEY and UNIQUE constraints
+     * in _v_relation_keydata (contype 'p' and 'u'; one row per column). The empty
+     * answer before told a tool that the table had no key. Each constraint is a
+     * unique index of TYPE tableIndexOther. Every row is unique, so the
+     * {@code unique} filter changes nothing. The row count is not known
+     * (CARDINALITY null).
+     */
+    @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) throws SQLException {
+        String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","NON_UNIQUE","INDEX_QUALIFIER",
             "INDEX_NAME","TYPE","ORDINAL_POSITION","COLUMN_NAME","ASC_OR_DESC","CARDINALITY","PAGES",
-            "FILTER_CONDITION"}, java.util.Collections.emptyList());
+            "FILTER_CONDITION"};
+        return mappedCatalog(c, "_v_relation_keydata",
+            "SELECT relation, attname, conseq, constraintname, database, schema, contype FROM " + FROM
+            + " WHERE contype IN ('p','u')" + eq("relation", t) + eq("schema", s)
+            + " ORDER BY constraintname, conseq",
+            cols,
+            r -> new String[]{ r[4], r[5], r[0], "false", null, r[3], String.valueOf(tableIndexOther),
+                r[2] == null ? "1" : r[2], r[1], "A", null, null, null });
     }
+
+    // #404: the JDBC columns of the answers that NPS has nothing for. An empty
+    // result with the right columns tells a tool "none here"; an exception
+    // stopped the tool. NPS has no row-id or version column that a tool could
+    // use, no table inheritance, and no per-user client info.
+    @Override public ResultSet getFunctions(String c, String s, String f) {
+        return local(new String[]{"FUNCTION_CAT","FUNCTION_SCHEM","FUNCTION_NAME","REMARKS","FUNCTION_TYPE",
+            "SPECIFIC_NAME"}, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getFunctionColumns(String c, String s, String f, String col) {
+        return local(new String[]{"FUNCTION_CAT","FUNCTION_SCHEM","FUNCTION_NAME","COLUMN_NAME","COLUMN_TYPE",
+            "DATA_TYPE","TYPE_NAME","PRECISION","LENGTH","SCALE","RADIX","NULLABLE","REMARKS",
+            "CHAR_OCTET_LENGTH","ORDINAL_POSITION","IS_NULLABLE","SPECIFIC_NAME"}, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getClientInfoProperties() {
+        return local(new String[]{"NAME","MAX_LEN","DEFAULT_VALUE","DESCRIPTION"}, java.util.Collections.emptyList());
+    }
+    private static final String[] ROW_ID_COLUMNS = {"SCOPE","COLUMN_NAME","DATA_TYPE","TYPE_NAME","COLUMN_SIZE",
+        "BUFFER_LENGTH","DECIMAL_DIGITS","PSEUDO_COLUMN"};
+    @Override public ResultSet getBestRowIdentifier(String c, String s, String t, int scope, boolean nullable) {
+        return local(ROW_ID_COLUMNS, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getVersionColumns(String c, String s, String t) {
+        return local(ROW_ID_COLUMNS, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getTablePrivileges(String c, String s, String t) {
+        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","GRANTOR","GRANTEE","PRIVILEGE",
+            "IS_GRANTABLE"}, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getPseudoColumns(String c, String s, String t, String col) {
+        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","DATA_TYPE","COLUMN_SIZE",
+            "DECIMAL_DIGITS","NUM_PREC_RADIX","COLUMN_USAGE","REMARKS","CHAR_OCTET_LENGTH","IS_NULLABLE"},
+            java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getSuperTables(String c, String s, String t) {
+        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","SUPERTABLE_NAME"}, java.util.Collections.emptyList());
+    }
+    @Override public ResultSet getSuperTypes(String c, String s, String t) {
+        return local(new String[]{"TYPE_CAT","TYPE_SCHEM","TYPE_NAME","SUPERTYPE_CAT","SUPERTYPE_SCHEM",
+            "SUPERTYPE_NAME"}, java.util.Collections.emptyList());
+    }
+
+    /**
+     * #404: the words that NPS reserves and SQL:2003 does not. Measured on NPS 7.2
+     * and 11.2: each word fails as an alias ({@code SELECT 1 AS word}).
+     */
+    @Override public String getSQLKeywords() {
+        return "ABORT,ANALYSE,ANALYZE,CLUSTER,COPY,CURRENT_DB,DISTRIBUTE,DO,EXPLAIN,GENSTATS,ILIKE,ISNULL,"
+            + "LIMIT,LOCK,MINUS,NOTNULL,OFFSET,RESET,SHOW,TRANSACTION,VACUUM,VERBOSE";
+    }
+
     // ---- stored procedures (#137) ------------------------------------------
 
     /** The _v_procedure columns that getProcedures and getProcedureColumns read. */
