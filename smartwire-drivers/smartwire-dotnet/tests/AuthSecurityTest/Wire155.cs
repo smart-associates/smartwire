@@ -184,6 +184,23 @@ internal static class Wire155
                         ns.Flush();
                         continue;
                     }
+                    // #355: "LOADFAIL" asks the client to load a file that does
+                    // not exist. The client answers EXTAB_SOCK_ERROR (12 bytes).
+                    if (sql == "LOADFAIL")
+                    {
+                        ns.Write(LoadRequest("/nonexistent/sw355/missing.dat"));
+                        ns.Flush();
+                        // #292: the client answers with the 4-byte version and the
+                        // 12-byte EXTAB_ERROR frame. NPS then rolls the transaction
+                        // back, answers 'x', 'E' and 'Z', and keeps the session.
+                        Read(ns, 4 + 12);
+                        lock (_lk) { _pending.Clear(); _inTx = false; _failed = false; }
+                        ns.Write(new byte[] { (byte)'x', 0, 0, 0, 0, 0, 0, 0, 0 });
+                        ns.Write(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Transaction rolled back by client\n\0")));
+                        ns.Write(Z);
+                        ns.Flush();
+                        continue;
+                    }
                     ns.Write(Answer(sql));
                     ns.Flush();
                     // The client acks an unload ('u') with 4 bytes.
@@ -316,6 +333,10 @@ internal static class Wire155
     }
 
     // ---- frames ----------------------------------------------------------
+    /// <summary>#355: a server 'l' load request for one file, without 'Z'.</summary>
+    internal static byte[] LoadRequest(string path) => Cat(
+        new[] { (byte)'l', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
+        Encoding.UTF8.GetBytes(path), new byte[] { 0 }, new byte[4], new byte[4], BE(4096));
     internal static byte[] BE(int v) => new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v };
     internal static byte[] Cat(params byte[][] p) => p.SelectMany(x => x).ToArray();
     internal static byte[] Frame(char type, byte[] body) => Cat(new[] { (byte)type, (byte)0xFF, (byte)0xFF, (byte)0xFF, (byte)0xFF }, BE(body.Length), body);

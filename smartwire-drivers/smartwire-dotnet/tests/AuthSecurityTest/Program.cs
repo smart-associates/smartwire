@@ -19,6 +19,7 @@ Commit248.Run();
 Extab292.Run();
 Hs273.Run();
 KeepAlive257.Run();
+Load355.Run();
 Split290.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
