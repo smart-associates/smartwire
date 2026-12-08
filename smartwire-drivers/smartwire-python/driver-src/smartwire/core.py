@@ -946,6 +946,19 @@ def bytea_recv(data, offset, length):
     return data[offset:offset + length]
 
 
+def varbinary_text_in(data, offset, length):
+    # #490: on the text-row path (a query with no FROM) NPS sends VARBINARY
+    # as the text X'00FF27'. Give bytes, as the table path does (#341). A
+    # text in another form raises: wrong bytes must never look like data.
+    text = bytes(data[offset:offset + length])
+    if len(text) < 3 or text[:2] not in (b"X'", b"x'") or text[-1:] != b"'":
+        raise InterfaceError("VARBINARY text is not X'..': %r" % text[:40])
+    try:
+        return bytes.fromhex(text[2:-1].decode("ascii"))
+    except ValueError:
+        raise InterfaceError("VARBINARY text is not X'..': %r" % text[:40])
+
+
 def uuid_send(v):
     return v.bytes
 
@@ -2402,6 +2415,14 @@ class Connection():
                 2275: (FC_BINARY, text_recv),  # cstring
                 2950: (FC_BINARY, uuid_recv),  # uuid
                 3802: (FC_TEXT, json_in),  # jsonb
+                # #490: NPS BYTEINT and VARBINARY. Without a row the default
+                # text_recv gave '5' and "X'00FF27'" as str on the path with
+                # no FROM; the table path gives int and bytes.
+                2500: (FC_TEXT, int2_recv),  # BYTEINT
+                2568: (FC_TEXT, varbinary_text_in),  # VARBINARY
+                # The type of a hex literal (SELECT x'01' and SELECT ? with
+                # bytes). Live on 7.2 and 11.2 it equals a VARBINARY value.
+                2569: (FC_TEXT, varbinary_text_in),  # hex literal
             })
 
         self.py_types = {
