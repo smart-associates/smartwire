@@ -37,7 +37,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     SmartWireResultSet(SmartWireStatement statement, WireConnection.Result result) {
         this.statement = statement;
         this.result = result;
-        this.meta = new SmartWireResultSetMetaData(result);
+        // #506: the statement text lets the metadata find the source table.
+        this.meta = new SmartWireResultSetMetaData(result,
+            statement == null ? null : statement.connectionForMeta(), statement == null ? null : statement.resultSql);
         this.fetchSize = statement == null ? 0 : statement.fetchSizeHint();
     }
 
