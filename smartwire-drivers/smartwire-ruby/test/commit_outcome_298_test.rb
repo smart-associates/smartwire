@@ -195,6 +195,22 @@ check(k == :ok && r.map(&:tag) == ['INSERT 0 1', 'COMMIT'],
 fake.close
 puts 'ok #298 item 5: a lost link after all tags is success only when no transaction is open'
 
+# 7. rollback_needed? (the cancel path of #188) sees a COMMIT behind comments.
+def needs_rollback(sql, tx_tag = nil)
+  cl = SmartWire::Client.allocate
+  cl.instance_variable_set(:@tx_tag, tx_tag)
+  cl.send(:rollback_needed?, sql)
+end
+check(needs_rollback('commit'), 'item 7: plain COMMIT needs a rollback after a cancel')
+check(needs_rollback('/* x */ COMMIT'), 'item 7: /* x */ COMMIT needs a rollback after a cancel')
+check(needs_rollback("-- x\ncommit work"), 'item 7: -- x COMMIT needs a rollback after a cancel')
+check(needs_rollback('/* a /* b */ c */ ; commit'), 'item 7: a nested comment before COMMIT must be skipped')
+check(!needs_rollback('/* x */ select 1'), 'item 7: a SELECT behind a comment needs no rollback')
+check(!needs_rollback('/* commit */ select 1'), 'item 7: the word COMMIT inside a comment is not a COMMIT')
+check(!needs_rollback('/* x */ COMMIT', 'COMMIT'), 'item 7: a COMMIT that got its tag needs no rollback')
+check(needs_rollback('select 1', 'BEGIN'), 'item 7: an open BEGIN still needs a rollback')
+puts 'ok #298 item 7: rollback_needed? skips comments'
+
 if $failures.zero?
   puts 'ALL PASS commit_outcome_298_test'
 else

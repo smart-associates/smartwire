@@ -1018,7 +1018,9 @@ module SmartWire
     def rollback_needed?(sql)
       return true if @tx_tag == 'BEGIN'
 
-      sql.to_s.lstrip[/\A[A-Za-z]+/].to_s.upcase == 'COMMIT' && !%w[COMMIT ROLLBACK].include?(@tx_tag)
+      # (#298) first_keyword? skips blanks, ';' and (nested) comments, so
+      # "/* x */ COMMIT" counts as a COMMIT here, as it does everywhere else.
+      first_keyword?(sql, 'COMMIT') && !%w[COMMIT ROLLBACK].include?(@tx_tag)
     end
 
     # Read standard messages ([type][4-byte marker][int32 length][body]) to
