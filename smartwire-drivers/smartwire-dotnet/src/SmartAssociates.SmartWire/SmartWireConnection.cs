@@ -13,6 +13,9 @@ namespace SmartAssociates.SmartWire;
 /// <c>Username</c>/<c>User</c>, <c>Password</c>,
 /// <c>SecurityLevel</c> (0 prefer unsecured [default], 1 only unsecured,
 /// 2 prefer TLS, 3 only TLS).
+/// Open() refuses an unknown key, a part with no '=', and a bad value of
+/// Port, SecurityLevel, SslVerify or RequireForwardSecrecy before any
+/// network I/O (#227). The known keys are in <see cref="KnownKeys"/>.
 ///
 /// Kerberos: triggers automatically the moment the appliance's hba rule asks
 /// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
@@ -64,6 +67,11 @@ namespace SmartAssociates.SmartWire;
 /// transaction, every statement except ROLLBACK fails with SQLSTATE 25P02
 /// and is not sent, and a COMMIT (API or SQL) sends ROLLBACK and fails with
 /// SQLSTATE 40000. NPS runs every transaction as SERIALIZABLE.
+/// A COMMIT (API or SQL: COMMIT, COMMIT WORK, END) that the server answers
+/// with the tag ROLLBACK fails with SQLSTATE 40000 (#248). A connection lost
+/// during the COMMIT round trip fails with SQLSTATE 08007 "commit outcome
+/// unknown": the COMMIT can have landed, so check the data before you run
+/// the transaction again. The driver sends no ROLLBACK on a lost connection.
 ///
 /// Notices (#155): the server's NOTICE messages of the last statement (the
 /// EXPLAIN plan, a SHOW answer, GROOM progress) are in <see cref="Notices"/>
@@ -124,7 +132,7 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => false,
                 _ when krb.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when krb.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: Kerberos must be true or false, got '{krb}'"),
+                _ => throw new SmartWireException("connection string: Kerberos must be true or false"),
             };
             // #107: REMOTESOURCE 'jdbc'/'dotnet' -> 'odbc' (default true), because
             // the driver announces ODBC. false sends the SQL as written.
@@ -134,7 +142,7 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => true,
                 _ when rsr.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
+                _ => throw new SmartWireException("connection string: RemoteSourceRewrite must be true or false"),
             };
             // #134: refuse a TLS session without forward secrecy, and refuse
             // a cleartext session too (the key demands TLS).
@@ -144,10 +152,21 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => false,
                 _ when rfs.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when rfs.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: RequireForwardSecrecy must be true or false, got '{rfs}'"),
+                _ => throw new SmartWireException("connection string: RequireForwardSecrecy must be true or false"),
             };
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
-            int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
+            // #227: check the numbers before any I/O. SecurityLevel=9 was sent
+            // to the server as is, and the driver then blamed the answer
+            // ("malformed server message"); "abc" gave a bare parse error.
+            int port = ParseIntKey(p, "port", "Port", 5480, 1, 65535,
+                "Port must be a whole number from 1 to 65535");
+            int securityLevel = ParseIntKey(p, "securitylevel", "SecurityLevel", 0, 0, 3,
+                "SecurityLevel must be 0, 1, 2 or 3 (0 prefer unsecured, 1 only unsecured, 2 prefer TLS, 3 only TLS)");
+            // #227: refuse a bad SslVerify value here too, so every security
+            // key is checked before the session settings and the dial.
+            var sv = p.GetValueOrDefault("sslverify");
+            if (!string.IsNullOrEmpty(sv) && sv.Trim().ToLowerInvariant() is not ("none" or "ca" or "full"))
+                throw new SmartWireException("connection string: SslVerify must be none, ca or full");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
             // #102: resolve and check every session setting BEFORE the socket
             // opens, so a configuration error costs no connection.
@@ -159,7 +178,7 @@ public sealed class SmartWireConnection : DbConnection
                 p.GetValueOrDefault("username") ?? p.GetValueOrDefault("user")
                     ?? throw new SmartWireException("connection string: Username is required"),
                 p.GetValueOrDefault("password"),   // #119: null when absent, refused if the server asks for one
-                int.Parse(p.GetValueOrDefault("securitylevel") ?? "0"),
+                securityLevel,
                 p.GetValueOrDefault("kerberosusername"),
                 p.GetValueOrDefault("kerberospassword"),
                 p.GetValueOrDefault("kerberosdomain"),
@@ -247,22 +266,173 @@ public sealed class SmartWireConnection : DbConnection
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
-    /// <summary>Parse "Key=Value;Key=Value" into a case-insensitive map.</summary>
-    private static Dictionary<string, string> Parse(string cs)
+    /// <summary>#227: every connection string key that the driver reads, in
+    /// the spelling of the documentation. Keys that start with "Session."
+    /// are session settings; SessionSettings checks their names.</summary>
+    internal static readonly string[] KnownKeys =
+    {
+        "Host", "Port", "Database", "Username", "User", "Password",
+        "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
+        "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
+        "RemoteSourceRewrite", "LocalDataDir",
+    };
+
+    private static readonly HashSet<string> KnownKeySet =
+        new(KnownKeys.Select(k => k.ToLowerInvariant()));
+
+    /// <summary>
+    /// Parse "Key=Value;Key=Value" into a case-insensitive map.
+    /// #227 quoting rule (as in ADO.NET DbConnectionStringBuilder): a value
+    /// that contains ';' must be in double quotes or in single quotes, for
+    /// example Password="a;b" or Password='a;b'. Inside the quotes, write
+    /// the quote character two times for one quote ("a""b" is a"b). A value
+    /// with no quote at its start is read up to the next ';' and trimmed.
+    /// No error message contains a value or the text of a part, because an
+    /// unquoted password with ';' splits into parts: errors give the part
+    /// number only.
+    /// </summary>
+    internal static Dictionary<string, string> Parse(string cs)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in cs.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        var seenParts = new Dictionary<string, int>(StringComparer.Ordinal);
+        int i = 0, n = cs.Length, partNo = 0;
+        while (i < n)
         {
-            int eq = part.IndexOf('=');
-            if (eq <= 0) continue;
-            string key = part[..eq].Trim().ToLowerInvariant();
+            // Skip blanks and empty parts (";;", a ';' at the end).
+            if (char.IsWhiteSpace(cs[i]) || cs[i] == ';') { i++; continue; }
+            partNo++;
+            int partStart = i;
+            int eq = -1;
+            while (i < n && cs[i] != ';' && cs[i] != '=') i++;
+            if (i < n && cs[i] == '=') eq = i;
+            string rawKey = cs[partStart..(eq < 0 ? i : eq)].Trim();
+            // #227: a part with no key or no '=' was dropped in silence, so
+            // "SecurityLevel3" gave a cleartext session. Refuse it. The text
+            // of the part is never in the error: it can be a password tail.
+            if (eq < 0 || rawKey.Length == 0)
+                throw new SmartWireException(
+                    $"connection string: part {partNo} is not a Key=Value pair. "
+                  + "Put a value that contains ';' in quotes, for example Password=\"a;b\"");
+            string key = rawKey.ToLowerInvariant();
+            // #227: an unknown key was ignored, so a typing error in a
+            // security key (SecurtyLevel=3) silently gave the default, a
+            // cleartext session. Refuse it before any network I/O.
+            // The error names the key only when it is a plain name close to
+            // a known key (a typing error). Any other unknown "key" can be
+            // the tail of an unquoted password, so it is never echoed.
+            if (!KnownKeySet.Contains(key) && !key.StartsWith("session.", StringComparison.Ordinal))
+            {
+                // Review of PR #279: a name of 1 to 3 characters ("Hst") can
+                // be a short password tail, so it is never echoed.
+                string? near = IsPlainName(rawKey) && rawKey.Length >= 4 ? NearestKnownKey(key) : null;
+                throw new SmartWireException(
+                    (near is not null
+                        ? $"unknown connection string key '{rawKey}' (part {partNo}); did you mean {near}?"
+                        : $"an unknown connection string key at part {partNo}")
+                  + " Known keys: " + string.Join(", ", KnownKeys)
+                  + ", and Session.<name> for a session setting. "
+                  + "Put a value that contains ';' in quotes, for example Password=\"a;b\"");
+            }
+            // Review of PR #279: a Session.<name> key with a name that is not
+            // plain can be a password tail; refuse it, and never echo it.
+            if (key.StartsWith("session.", StringComparison.Ordinal) && !IsPlainName(rawKey))
+                throw new SmartWireException(
+                    $"connection string: the Session.<name> key at part {partNo} has a name with characters other than letters, digits, '_', '.' and '-'");
+            // Review of PR #279: a repeated key won last, so
+            // "SecurityLevel=3;...;SecurityLevel=0" (or an unquoted password
+            // "x;SecurityLevel=0") gave a cleartext session. Refuse a repeat
+            // of any key. User and Username are the same key.
+            string canon = key == "user" ? "username" : key;
+            if (!key.StartsWith("session.", StringComparison.Ordinal) && seenParts.TryGetValue(canon, out int firstPart))
+                throw new SmartWireException(
+                    $"connection string: key '{KnownKeys.First(k => k.Equals(rawKey, StringComparison.OrdinalIgnoreCase))}' "
+                  + $"is given twice (parts {firstPart} and {partNo}); give each key once");
+            seenParts[canon] = partNo;
+            i = eq + 1;
+            while (i < n && cs[i] != ';' && char.IsWhiteSpace(cs[i])) i++;
+            string value;
+            if (i < n && (cs[i] == '"' || cs[i] == '\''))
+            {
+                char q = cs[i++];
+                var sb = new System.Text.StringBuilder();
+                bool closed = false;
+                while (i < n)
+                {
+                    if (cs[i] == q)
+                    {
+                        if (i + 1 < n && cs[i + 1] == q) { sb.Append(q); i += 2; continue; }
+                        i++;
+                        closed = true;
+                        break;
+                    }
+                    sb.Append(cs[i++]);
+                }
+                if (!closed)
+                    throw new SmartWireException(
+                        $"connection string: the quoted value of key '{rawKey}' (part {partNo}) has no closing quote");
+                while (i < n && cs[i] != ';' && char.IsWhiteSpace(cs[i])) i++;
+                if (i < n && cs[i] != ';')
+                    throw new SmartWireException(
+                        $"connection string: text follows the closing quote of key '{rawKey}' (part {partNo})");
+                value = sb.ToString();
+            }
+            else
+            {
+                int vs = i;
+                while (i < n && cs[i] != ';') i++;
+                value = cs[vs..i].Trim();
+            }
             // #102 9.2: a session setting given twice is an error, never last-wins
             if (key.StartsWith("session.", StringComparison.Ordinal) && map.ContainsKey(key))
                 throw new SmartWireException(
-                    $"session setting '{part[..eq].Trim()["session.".Length..]}' is given twice in the connection string (as '{key}' and '{key}')");
-            map[key] = part[(eq + 1)..].Trim();
+                    IsPlainName(rawKey)
+                        ? $"session setting '{rawKey["session.".Length..]}' is given twice in the connection string (as '{key}' and '{key}')"
+                        : $"a session setting is given twice in the connection string (part {partNo})");
+            map[key] = value;
         }
         return map;
+    }
+
+    /// <summary>#227: the known key at an edit distance of at most 2
+    /// (case is ignored), or null. Only such a key is a typing error that
+    /// the error message may name.</summary>
+    private static string? NearestKnownKey(string key)
+    {
+        foreach (var k in KnownKeys)
+            if (EditDistance(key, k.ToLowerInvariant()) <= 2) return k;
+        return null;
+    }
+
+    private static int EditDistance(string a, string b)
+    {
+        if (Math.Abs(a.Length - b.Length) > 2) return 3;
+        var d = new int[a.Length + 1, b.Length + 1];
+        for (int x = 0; x <= a.Length; x++) d[x, 0] = x;
+        for (int y = 0; y <= b.Length; y++) d[0, y] = y;
+        for (int x = 1; x <= a.Length; x++)
+            for (int y = 1; y <= b.Length; y++)
+                d[x, y] = Math.Min(Math.Min(d[x - 1, y] + 1, d[x, y - 1] + 1),
+                                   d[x - 1, y - 1] + (a[x - 1] == b[y - 1] ? 0 : 1));
+        return d[a.Length, b.Length];
+    }
+
+    /// <summary>#227: a plain key name: letters, digits, '_', '.' and '-'
+    /// (session setting aliases such as Time-Zone), at most 64 characters.</summary>
+    private static bool IsPlainName(string k) =>
+        k.Length is > 0 and <= 64 && k.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '.' or '-');
+
+    /// <summary>#227: read a whole-number key, with a default when the key
+    /// is absent, and refuse a value that is not a number in [min, max].
+    /// The error names the key and the allowed values.</summary>
+    private static int ParseIntKey(Dictionary<string, string> p, string key, string name,
+                                   int dflt, int min, int max, string rule)
+    {
+        if (!p.TryGetValue(key, out var raw)) return dflt;
+        if (int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                         System.Globalization.CultureInfo.InvariantCulture, out int v)
+            && v >= min && v <= max)
+            return v;
+        throw new SmartWireException($"connection string: {rule}");
     }
 
     // ---- not supported in this increment (honest throws) -------------------
@@ -295,6 +465,15 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>True while a transaction is open on this connection.</summary>
     public bool InTransaction => _inTx;
 
+    internal const string RolledBackNotCommitted = "the transaction was rolled back, not committed";
+
+    /// <summary>#248: the error for a connection lost during the COMMIT
+    /// round trip. SQLSTATE 08007 (transaction resolution unknown).</summary>
+    internal static SmartWireException CommitOutcomeUnknown(Exception cause) => new(
+        "commit outcome unknown: the connection was lost during COMMIT, so the driver cannot know "
+      + "whether the server committed the transaction or rolled it back; check the data before you "
+      + "run the transaction again (" + cause.Message + ")", "08007", cause);
+
     internal const string AbortedText =
         "the transaction is aborted because an earlier statement failed; roll back";
 
@@ -313,10 +492,18 @@ public sealed class SmartWireConnection : DbConnection
         try
         {
             _notices = Array.Empty<string>();
+            string kw = FirstKeyword(sql);
+            // #248: COMMIT, COMMIT WORK and END all end the transaction with a
+            // commit. Review of PR #279: check every statement of a
+            // multi-statement text, not only the first one.
+            var kws = StatementKeywords(sql);
+            bool commitText = kw is "COMMIT" or "END";
+            bool anyCommit = kws.Any(k => k is "COMMIT" or "END");
+            bool anyBegin = kws.Any(k => k is "BEGIN" or "START");
+            bool wasInTx = _inTx;
             if (_txFailed)
             {
-                string kw = FirstKeyword(sql);
-                if (kw == "COMMIT")
+                if (commitText)
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
@@ -327,36 +514,136 @@ public sealed class SmartWireConnection : DbConnection
                 if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
             }
             T r;
+            Wire.ClearLastSent();
             try
             {
                 r = send(sql);
             }
-            catch (Exception) when (Wire.LastSent)
+            catch (Exception e) when (Wire.LastSent)
             {
+                // #248: the connection was lost during the COMMIT round trip.
+                // The COMMIT can have landed before the loss, so nobody knows
+                // the outcome: never say "rolled back". The transaction
+                // object must not say so later either.
+                bool commitLost = Wire.IsClosed && anyCommit && (wasInTx || anyBegin);
+                if (commitLost) _apiTx?.Ended("COMMIT-UNKNOWN");
                 // #155 rule G: the state first, then the user's handler.
                 if (Wire.IsClosed) WireClosed();
                 // A client-side refusal at 'Z': the server statement ran, so
                 // follow its tags, but the transaction did not fail.
-                else if (Wire.LastRefusedInStep) Track();
+                else if (Wire.LastRefusedInStep) { MarkRolledBackCommits(kws); Track(); }
                 else
                 {
                     // "BEGIN; bad" ends with the BEGIN applied, and then failed.
                     if (_inTx) _txFailed = true;
+                    MarkRolledBackCommits(kws);
                     Track();
                     if (_inTx) _txFailed = true;
                 }
                 PublishNotices();
                 RollbackAfterCancel(sql);
+                if (commitLost) throw CommitOutcomeUnknown(e);
+                // #282: "COMMIT ignored; ...; error": the COMMIT also failed.
+                if (!Wire.IsClosed && Wire.LastIgnoredCommits.Count > 0)
+                    throw new SmartWireException(RolledBackNotCommitted + ": the server ignored the COMMIT: "
+                        + Wire.LastIgnoredCommits[0] + "; then a later statement failed: " + e.Message, "40000", e);
                 throw;
             }
+            // Review of PR #279: mark the transaction object as rolled back
+            // BEFORE Track(). Track() sees the tag COMMIT and records
+            // "COMMIT", and the first record wins, so a later tx.Commit()
+            // would return OK with nothing committed.
+            string? rolledBack = MarkRolledBackCommits(kws);
             bool ignored = Track();
             if (ignored) { _inTx = true; _txFailed = true; }
             PublishNotices();
             if (ignored)
                 throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
+            if (rolledBack is not null)
+                throw new SmartWireException(RolledBackNotCommitted + ": " + rolledBack, "40000");
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
+    }
+
+    /// <summary>
+    /// #248, #282: find a COMMIT of the last query text that the server
+    /// rolled back, and mark the API transaction as rolled back. Two signs:
+    /// (1) the COMMIT statement got the tag ROLLBACK (#248); (2) the COMMIT
+    /// tag came with the NOTICE "COMMIT ignored" (#282: NPS 7.2 and 11.2
+    /// answer the COMMIT of an aborted transaction so, and roll back). The
+    /// wire records sign 2 per statement. Sign 1 needs the statement of each
+    /// tag: when the statement count and the tag count differ, only the
+    /// first statement is checked. Returns the reason, or null.
+    /// </summary>
+    private string? MarkRolledBackCommits(List<string> kws)
+    {
+        string? why = null;
+        if (Wire.LastIgnoredCommits.Count > 0)
+            why = "the server ignored the COMMIT: " + Wire.LastIgnoredCommits[0];
+        else
+        {
+            var tags = Wire.LastTags;
+            int n = kws.Count == tags.Count ? tags.Count : Math.Min(1, Math.Min(kws.Count, tags.Count));
+            for (int i = 0; i < n && why is null; i++)
+                if (kws[i] is "COMMIT" or "END" && tags[i] == "ROLLBACK")
+                    why = "the server answered COMMIT with ROLLBACK";
+        }
+        if (why is not null) _apiTx?.Ended("ROLLBACK");
+        return why;
+    }
+
+    /// <summary>The first keyword of each statement of a SQL text, in
+    /// order. ';' separates statements outside quotes and comments. A part
+    /// with only blanks and comments is no statement (the server sends no
+    /// tag for it).</summary>
+    internal static List<string> StatementKeywords(string sql)
+    {
+        var parts = new List<string>();
+        int start = 0, i = 0, n = sql.Length;
+        while (i < n)
+        {
+            char ch = sql[i];
+            if (ch is '\'' or '"')
+            {
+                int e = i + 1;
+                while (e < n && !(sql[e] == ch && (e + 1 >= n || sql[e + 1] != ch))) e += sql[e] == ch ? 2 : 1;
+                i = e + 1;
+            }
+            else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
+            {
+                int e = sql.IndexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+            }
+            else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
+            {
+                int e = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = e < 0 ? n : e + 2;
+            }
+            else if (ch == ';') { parts.Add(sql[start..i]); start = ++i; }
+            else i++;
+        }
+        parts.Add(sql[start..]);
+        var kws = new List<string>();
+        foreach (var p in parts)
+        {
+            if (IsBlankOrComment(p)) continue;
+            kws.Add(FirstKeyword(p));
+        }
+        return kws;
+    }
+
+    private static bool IsBlankOrComment(string p)
+    {
+        int i = 0, n = p.Length;
+        while (i < n)
+        {
+            if (char.IsWhiteSpace(p[i])) i++;
+            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) { int e = p.IndexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = p.IndexOf("*/", i + 2, StringComparison.Ordinal); i = e < 0 ? n : e + 2; }
+            else return false;
+        }
+        return true;
     }
 
     /// <summary>F2 addendum 2: the ROLLBACK after a cancelled BEGIN or
@@ -508,14 +795,27 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError)
+        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007"
+                                           || (e.SqlState == "40000" && !_inTx))
         {
-            throw; // refused before the send: no state changed
+            // busy: refused before the send. 08007: see Tracked (#248).
+            // 40000 with no open transaction: Tracked saw a ROLLBACK answer
+            // or the notice "COMMIT ignored" (#248, #282); the message is final.
+            throw;
+        }
+        catch (Exception e) when (Wire.IsClosed && Wire.LastSent)
+        {
+            // #248: the socket is closed after the COMMIT went out, so a
+            // ROLLBACK cannot be sent and the outcome of the COMMIT is not
+            // known. Never claim a rollback. A COMMIT that was never sent is
+            // not "outcome unknown": the closed session rolled back.
+            throw CommitOutcomeUnknown(e);
         }
         catch (Exception e)
         {
-            // The outcome is not known: end the transaction, so the next
-            // statement starts clean, and never report a commit.
+            // The connection is alive and the COMMIT failed (a server error
+            // answer, or a failure before the send): end the transaction, so
+            // the next statement starts clean, and never report a commit.
             if (_inTx && !Wire.IsClosed)
             {
                 try { Tracked("ROLLBACK", TxSend); }

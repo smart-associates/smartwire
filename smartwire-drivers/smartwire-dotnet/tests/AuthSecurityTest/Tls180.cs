@@ -154,13 +154,18 @@ internal static class Tls180
         public void Dispose() { _l.Stop(); _cert.Dispose(); }
     }
 
+    /// <summary>#227 review: a key must not repeat, so the default
+    /// SecurityLevel=3 goes in only when the test gives no SecurityLevel.</summary>
+    private static string Level3(string extra) =>
+        extra.Contains("SecurityLevel=", StringComparison.OrdinalIgnoreCase) ? "" : ";SecurityLevel=3";
+
     private static string Open(TlsNps f, string extra, List<string>? log = null)
     {
         var old = SmartWireConnection.DebugLog;
         if (log is not null) SmartWireConnection.DebugLog = s => { lock (log) log.Add(s); };
         try
         {
-            using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p;SecurityLevel=3{extra}");
+            using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p{Level3(extra)}{extra}");
             var t = Task.Run(() => { c.Open(); });
             if (!t.Wait(15000)) return "BAD hang";
             return "OK";
@@ -174,7 +179,7 @@ internal static class Tls180
     /// test sees whether the driver itself closed the socket.</summary>
     private static string OpenHeld(TlsNps f, string extra, List<SmartWireConnection> held)
     {
-        var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p;SecurityLevel=3{extra}");
+        var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=D;Username=u;Password=p{Level3(extra)}{extra}");
         held.Add(c);
         try
         {

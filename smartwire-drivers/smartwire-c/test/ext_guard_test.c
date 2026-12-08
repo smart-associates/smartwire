@@ -51,7 +51,12 @@ static void long_name_case(const char *name, int is_log)
     free(a);
     int r = is_log ? ext_receive_log(&C) : ext_load_file(&C);
     if (r == 0) fail(name, "accepted an over-long name");
-    if (!C.closed || C.fd != -1) fail(name, "connection not closed");
+    /* (#264 review S2) The reader must not close the socket itself: the
+     * caller's fail path cancels first, then closes (sw_abandon). */
+    if (C.closed || C.fd < 0) fail(name, "closed the socket with no cancel");
+    sw_abandon(&C);                        /* what sw_run_core's fail path does */
+    if (!C.closed || C.fd != -1 || !strstr(C.err, "connection closed"))
+        fail(name, "connection not closed");
     if (!strstr(C.err, "protocol error")) fail(name, "no protocol error");
     printf("ok %s: %s\n", name, C.err);
     close(g_fd);

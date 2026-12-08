@@ -35,6 +35,7 @@ public class CancelDrain188Test {
         cancelHitsBegin();
         cancelHitsCommit();
         cancelSocketNeverCloses();
+        commitHitsTheDrainDeadline();
         System.out.println("CancelDrain188Test: " + checks + " checks passed");
         System.exit(0);
     }
@@ -150,6 +151,30 @@ public class CancelDrain188Test {
         }
     }
 
+    /**
+     * S2 (review of #278, #249): a text COMMIT that the server does not end
+     * after the cancel: the drain deadline closes the connection, and the
+     * outcome of the COMMIT is unknown (08007), never only "closed" (08006).
+     */
+    static void commitHitsTheDrainDeadline() throws Exception {
+        long old = SmartWireConnection.drainDeadlineMs;
+        SmartWireConnection.drainDeadlineMs = 2000;
+        try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
+            c.setAutoCommit(false);
+            s.execute("INSERT 1");
+            f.trickle.add("COMMIT");
+            s.setQueryTimeout(1);
+            try { s.execute("COMMIT"); fail("COMMIT returned"); }
+            catch (SQLException e) {
+                expect("drain deadline in COMMIT: 08007", "08007".equals(e.getSQLState()), e.getSQLState() + " " + e.getMessage());
+                expect("drain deadline in COMMIT: the outcome is not known", e.getMessage().contains("whether the COMMIT took effect is not known"), e.getMessage());
+            }
+            expect("drain deadline in COMMIT: the connection is closed", c.isClosed(), "");
+        } finally {
+            SmartWireConnection.drainDeadlineMs = old;
+        }
+    }
+
     /** A drain deadline that comes after the 'Z' must not close the healthy socket. */
     static void watchdogAfterTheEndKeepsTheSocket() throws Exception {
         long old = SmartWireConnection.drainDeadlineMs;
@@ -257,6 +282,8 @@ public class CancelDrain188Test {
         final List<String> queries = Collections.synchronizedList(new ArrayList<>());
         final List<byte[]> cancels = Collections.synchronizedList(new ArrayList<>());
         final Set<String> slow = Collections.synchronizedSet(new HashSet<>());
+        /** S2: these texts trickle NOTICEs and never end, as TRICKLE does. */
+        final Set<String> trickle = Collections.synchronizedSet(new HashSet<>());
         final CountDownLatch quickEndStarted = new CountDownLatch(1);
         final CountDownLatch cancelAccepted = new CountDownLatch(1);
         /** TRICKLEEND sends notices until this opens, then ends normally. */
@@ -382,7 +409,7 @@ public class CancelDrain188Test {
                                 msg(out, 'N', "NOTICE:  still running " + i); out.flush();
                             }
                             msg(out, 'C', "SET VARIABLE");
-                        } else if (sql.equals("TRICKLE")) {
+                        } else if (sql.equals("TRICKLE") || trickle.contains(sql)) {
                             for (int i = 0; ; i++) { msg(out, 'N', "NOTICE:  still running " + i); out.flush(); Thread.sleep(300); }
                         } else if (sql.startsWith("SELECT ")) {
                             String v = sql.substring(7);

@@ -129,6 +129,10 @@ public class Batch184E2E {
         r = row(40); r[1] = "abcde"; r[2] = "123456789012345678901234567890"; r[3] = "\u00e9\u00e9\u00e9\u00e9\u00e9"; rows.add(r);
         // 41: leading and trailing blanks.
         r = row(41); r[1] = " a "; r[2] = "  two  "; r[3] = " b "; r[4] = "  two  "; rows.add(r);
+        // 42-44: S3 (review of #278): extreme Floats in the DOUBLE column; both paths store the exact float.
+        r = row(42); r[12] = Float.MAX_VALUE; rows.add(r);
+        r = row(43); r[12] = Float.MIN_VALUE; rows.add(r);
+        r = row(44); r[12] = -Float.MIN_NORMAL; rows.add(r);
         return rows;
     }
 
@@ -187,7 +191,8 @@ public class Batch184E2E {
         if (col == 3) return got.replaceAll(" +$", "").equals(want.toString().replaceAll(" +$", ""));
         if (want instanceof BigDecimal) return new BigDecimal(got).compareTo((BigDecimal) want) == 0;
         // == (not compare): NPS stores -0.0 as 0 on both paths (live).
-        if (want instanceof Float) return col == 12 ? Double.parseDouble(got) == Double.parseDouble(want.toString())
+        // S3: a Float in DOUBLE PRECISION is the text the loop sends (#268: the exact double when it cannot stay bare).
+        if (want instanceof Float) return col == 12 ? Double.parseDouble(got) == Double.parseDouble(SmartWirePreparedStatement.floatNumberText((Float) want))
             : Float.parseFloat(got) == (Float) want;
         if (want instanceof Double) return Double.parseDouble(got) == (Double) want;
         if (want instanceof Short || want instanceof Integer) {

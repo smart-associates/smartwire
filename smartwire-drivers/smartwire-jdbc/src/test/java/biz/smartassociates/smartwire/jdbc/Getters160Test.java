@@ -48,7 +48,8 @@ public class Getters160Test {
         state("getTime on int", "22007", () -> rs.getTime(2));
         state("getTimestamp on int", "22007", () -> rs.getTimestamp(2));
         expect("getDate on a timestamp", rs.getDate(5), Date.valueOf("2026-12-07"));
-        expect("getTime on a timestamp", rs.getTime(5), Time.valueOf("10:11:12"));
+        // #229: getTime keeps the milliseconds of the fraction (it dropped them).
+        expect("getTime on a timestamp", rs.getTime(5), new Time(Time.valueOf("10:11:12").getTime() + 345));
         expect("getTimestamp on a timestamp", rs.getTimestamp(5), Timestamp.valueOf("2026-12-07 10:11:12.345"));
         expect("getTimestamp on a date", rs.getTimestamp(6), Timestamp.valueOf("2026-12-07 00:00:00"));
         state("getTime on a time with zone: never drop the offset", "22007", () -> rs.getTime(7));
