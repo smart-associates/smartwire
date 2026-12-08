@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.44`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.45`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.44-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.45-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.45 (December 2026) — the default sets no DEBUG level (#567)
+
+- #567: `connect()` has `logLevel=-1` as the default (`None` also works) and sets no level, so the driver logger follows the application's logging configuration. Before, the default `logLevel=0` set DEBUG, and every SQL text reached the application's handlers also when the application logged at WARNING. An explicit `logLevel` (0 = DEBUG, 1 = INFO, 2 = WARNING, or a `logging` level) still sets the level. The `smartwire` logger has a `NullHandler`.
 
 ## smart.44 (December 2026) — no notice or error text in the DEBUG log (#495)
 

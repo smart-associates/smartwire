@@ -2220,7 +2220,18 @@ class Connection():
         self.max_prepared_statements = int(max_prepared_statements)
 
         # honor logging.* log level constants if specified
-        if logLevel not in (logging.DEBUG, logging.ERROR,
+        # #567: the SQLAlchemy dialect types URL options by the default in
+        # the connect() signature; with the default None, ?logLevel=40
+        # arrives as the str '40'. Accept a decimal str, refuse other text.
+        if isinstance(logLevel, str):
+            if not logLevel.strip().isdigit():
+                raise ProgrammingError(
+                    "logLevel must be None, 0, 1, 2 or a logging level, not "
+                    "%r; no connection was opened" % (logLevel,))
+            logLevel = int(logLevel.strip())
+        if logLevel is None or logLevel == -1:
+            logLevel = None     # #567: no level set; see below
+        elif logLevel not in (logging.DEBUG, logging.ERROR,
                             logging.CRITICAL, logging.FATAL,
                             logging.WARN, logging.WARNING):
             if logLevel == 0:
@@ -2242,7 +2253,12 @@ class Connection():
             database = ""
         self.log = logging.getLogger(
             "smartwire.Connection[" + database + "}]")
-        self.log.setLevel(logLevel)
+        # #567: before, the default logLevel=0 set DEBUG here, and every
+        # SQL text reached the application's handlers even when the
+        # application logged at WARNING. Only an explicit logLevel sets a
+        # level now.
+        if logLevel is not None:
+            self.log.setLevel(logLevel)
 
         if logOptions & LogOptions.Logfile:
             h = logging.handlers.\
