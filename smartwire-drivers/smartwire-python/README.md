@@ -42,6 +42,9 @@ when your SQL text sends them.
 - `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
   the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
   (#243). This also applies to a COMMIT inside multi-statement text.
+- A COMMIT that NPS answers with the notice "COMMIT ignored" (the server
+  aborted the transaction) raises `TransactionRolledBackError` with the
+  notice text, for `commit()` and for COMMIT as SQL text (#282).
 - `conn.autocommit = True` with an open transaction commits it. If the
   transaction failed, the driver rolls it back, raises
   `TransactionRolledBackError`, and `autocommit` stays False (as JDBC

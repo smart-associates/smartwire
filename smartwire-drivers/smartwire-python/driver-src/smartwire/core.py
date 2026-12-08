@@ -1139,6 +1139,8 @@ class Cursor():
                     "COMMIT in the SQL text was interrupted (%s) and the "
                     "driver rolled the transaction back: it is not "
                     "committed" % _server_text(exc)) from exc
+            if c._commit_ignored:
+                raise _commit_ignored_error(c._commit_ignored, exc) from exc
             if (commits == 1 and rollbacks == 0
                     and tags.get(b"COMMIT", 0) == 1
                     and tags.get(b"ROLLBACK", 0) == 0
@@ -1169,6 +1171,8 @@ class Cursor():
                     "have committed the transaction. Read the data again "
                     "before you retry" % _server_text(exc)) from exc
             raise
+        if c._commit_ignored:
+            raise _commit_ignored_error(c._commit_ignored)
         tags = getattr(c, "_tx_end_tags", None) or {}
         if tags.get(b"ROLLBACK", 0) > rollbacks:
             raise TransactionRolledBackError(
@@ -1476,6 +1480,16 @@ _TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
 _TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
 
 
+def _commit_ignored_error(notices, exc=None):
+    """#282: the error for a COMMIT that the server answered with the
+    notice "COMMIT ignored": it rolled back."""
+    text = "COMMIT was ignored by the server: the transaction is rolled " \
+        "back, not committed (server notice: %s)" % "; ".join(notices)
+    if exc is not None:
+        text += "; then the statement failed (%s)" % _server_text(exc)
+    return TransactionRolledBackError(text)
+
+
 def _is_statement_list_safe(sql):
     """_is_statement_list for str or bytes; True (a list) when the text
     cannot be split, so that a caller never treats it as one statement."""
@@ -1731,6 +1745,8 @@ class Connection():
     _autocommit = True
     _last_tx_tag = None
     _interrupt_rolled_back = False
+    _commit_ignored = ()
+    _commit_ignored_pending = None
     _tags_after_tx = 0
     _saw_abort_state = False
     _sent = False
@@ -2662,6 +2678,8 @@ class Connection():
             raise TransactionRolledBackError(
                 "COMMIT failed, the transaction is rolled back: %s"
                 % _server_text(exc)) from exc
+        if self._commit_ignored:
+            raise _commit_ignored_error(self._commit_ignored)
         # Rule F (b): only this answer's own COMMIT tag is a commit.
         if self._last_tx_tag == b"ROLLBACK" and not self.in_transaction:
             raise TransactionRolledBackError(
@@ -2690,6 +2708,8 @@ class Connection():
                 "COMMIT was interrupted (%s) and the driver rolled the "
                 "transaction back: it is not committed"
                 % _server_text(exc)) from exc
+        if tag == b"COMMIT" and self._commit_ignored:
+            raise _commit_ignored_error(self._commit_ignored, exc) from exc
         if tag == b"COMMIT":
             # The server committed before the failure. Report the commit;
             # a dead connection raises at its next use.
@@ -3411,6 +3431,8 @@ class Connection():
         self._tags_after_tx = 0
         self._saw_abort_state = False
         self._tx_end_tags = {b"COMMIT": 0, b"ROLLBACK": 0}
+        self._commit_ignored = []
+        self._commit_ignored_pending = None
         self._sent = True
         self._at_z = False
         # A partial write leaves the server waiting for the rest: unknown.
@@ -3721,6 +3743,11 @@ class Connection():
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
                 _add_notice(cursor, notice)
+                if "commit ignored" in notice.lower():
+                    # #282: NPS answers the COMMIT of a transaction that it
+                    # aborted with this notice and the tag COMMIT, and rolls
+                    # back. _record_tag binds it to the next tag only.
+                    self._commit_ignored_pending = notice
                 self.log.debug("Response received from backend:%s", notice)
 
             if response == b"I":
@@ -4632,6 +4659,12 @@ class Connection():
         # #146, #154: the transaction tags. BEGIN WORK, COMMIT WORK and
         # ROLLBACK WORK also give BEGIN, COMMIT and ROLLBACK.
         command = data[:-1].split(b' ')[0]
+        # #282: a "COMMIT ignored" notice belongs to the statement that
+        # this tag ends; it counts only when that statement is a COMMIT.
+        ignored = getattr(self, "_commit_ignored_pending", None)
+        self._commit_ignored_pending = None
+        if ignored is not None and command == b"COMMIT":
+            self._commit_ignored.append(ignored)
         if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
             self._last_tx_tag = command
             if command != b"BEGIN":

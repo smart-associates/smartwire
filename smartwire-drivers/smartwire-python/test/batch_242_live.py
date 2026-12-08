@@ -1,4 +1,4 @@
-"""Live: the fixes #242, #243, #231 and #230 on real appliances.
+"""Live: the fixes #242, #243, #231, #230 and #282 on real appliances.
 
 The lost connection during COMMIT (#242) and the COMMIT answered with
 the tag ROLLBACK (#243) are proven offline with a fake server only: a
@@ -120,6 +120,18 @@ def run_transactions(host, obs):
                   6 in rows(obs) and not c.in_transaction, rows(obs))
         except Exception as exc:
             check(host, "#243 'INSERT; COMMIT' text commits", False, exc)
+    # Review SHOULD1: NPS accepts a nested comment, which the driver's
+    # splitter refuses. The text commits; no false 40000.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            ex(c, "INSERT INTO %s VALUES (12)" % T)
+            ex(c, "COMMIT; /* a /* b */ */ ROLLBACK")
+            check(host, "#243 nested comment text: commits, no 40000",
+                  12 in rows(obs) and not c.in_transaction, rows(obs))
+        except Exception as exc:
+            check(host, "#243 nested comment text: commits, no 40000",
+                  False, "%s: %s" % (type(exc).__name__, exc))
     # #243: text COMMIT of a failed transaction still raises.
     ex(c, "INSERT INTO %s VALUES (7)" % T)
     expect(host, "#243 failed statement raises", smartwire.ProgrammingError,
@@ -129,6 +141,25 @@ def run_transactions(host, obs):
            "rolled back")
     check(host, "#243 nothing of the failed tx committed",
           7 not in rows(obs), rows(obs))
+    # #282: the server's own "COMMIT ignored" answer. The driver normally
+    # refuses the COMMIT of a failed transaction before the send, so the
+    # test hides the failure from the driver to reach the server.
+    for n, name, fn in ((9, "commit()", lambda: c.commit()),
+                        (10, "COMMIT text", lambda: ex(c, "COMMIT")),
+                        (11, "COMMIT WORK text",
+                         lambda: ex(c, "COMMIT WORK"))):
+        ex(c, "INSERT INTO %s VALUES (%d)" % (T, n))
+        expect(host, "#282 failed statement raises (%s)" % name,
+               smartwire.ProgrammingError, lambda: ex(c, "SELECT 1/0"))
+        c._tx_failed = False
+        exc = expect(host, "#282 %s answered 'COMMIT ignored': 40000"
+                     % name, smartwire.TransactionRolledBackError, fn,
+                     "COMMIT ignored")
+        check(host, "#282 %s: sqlstate 40000, tx ended" % name,
+              getattr(exc, "sqlstate", None) == "40000"
+              and not c.in_transaction, (repr(exc), c.in_transaction))
+        check(host, "#282 %s: nothing committed" % name,
+              n not in rows(obs), rows(obs))
     # #242: autocommit=True path through commit() of an open tx.
     ex(c, "INSERT INTO %s VALUES (8)" % T)
     c.autocommit = True
