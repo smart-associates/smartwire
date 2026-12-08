@@ -878,8 +878,8 @@ driver, found by live tests on both appliances.
   decoder now returns the stored value. A BC date prints with its era, and
   `getDate` throws SQLSTATE 22007 instead of returning an AD date.
 
-**Two more defects fixed in 0.2.9.** These are defects of our own driver. They
-come from the JDBC 4.2 interface.
+**Six more defects fixed in 0.2.9.** These are defects of our own driver. They
+come from the JDBC interface contract.
 - *The java.time and Calendar calls did not work.* `getObject(col, Class)`
   threw for every class, the `Calendar` forms of `getDate`, `getTime`,
   `getTimestamp`, `setDate`, `setTime` and `setTimestamp` threw, and
@@ -892,6 +892,20 @@ come from the JDBC 4.2 interface.
   `UnsupportedOperationException`. A `catch (SQLException)` in Spring or in a
   pool did not catch it. The driver now implements them, and a value that is
   out of range throws `SQLException`.
+- *The object contract had four gaps.* `isLast()` returned true for an empty
+  result, a connection left its statements open, and a PreparedStatement ran
+  other SQL text. The driver now follows the JDBC contract in each case, and it
+  refuses a negative fetch size.
+- *Timestamps with nanoseconds were rounded by the server.* The driver now
+  rounds to microseconds, half to even, as NPS does, and the README documents
+  the rule.
+- *Tools saw no key on a table with a primary key.* `getIndexInfo` returned no
+  rows, because NPS has no indexes. It now reads the primary key and the unique
+  constraints, and the metadata calls that NPS cannot answer return empty
+  result sets, not errors.
+- *Escape syntax was not translated.* The driver sent `{fn}`, `{d}`, `{ts}`,
+  `{oj}` and `{escape}` to NPS as typed, and NPS refused them. The driver now
+  translates these escapes, and `nativeSQL` returns the translated text.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a
