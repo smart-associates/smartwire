@@ -3281,9 +3281,17 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 
 		case NzTypeNVarChar:
 			fallthrough
-		case NzTypeGeometry:
-			fallthrough
 		case NzTypeVarBinary:
+			// #374: VARBINARY is bytes. It shared the string block below, so a
+			// caller got a string, and an 0xff byte became U+FFFD when the
+			// caller converted it. Return a []byte copy.
+			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
+			fieldDataP.next(2)
+			dest[field_lf] = append([]byte{}, fieldDataP.next(cursize)...)
+			fldlen = cursize
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+
+		case NzTypeGeometry:
 			fallthrough
 		case NzTypeJson:
 			fallthrough
