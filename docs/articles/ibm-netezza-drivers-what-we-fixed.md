@@ -695,8 +695,8 @@ exactly 12 bytes after the status and treats the rest as a new command, so
 it ended the session. The driver now sends a fixed 12-byte frame with no path
 and no operating-system text, reads the server's answer to the end, and keeps
 the connection. The error that the caller sees names the local reason, the
-file and the server's text. A watchdog sends a cancel at 10 s and again at
-20 s before it closes the socket, in the order that keeps NPS 7.2 safe. We
+file and the server's text. A watchdog sends a cancel at 5 s and again at
+10 s before it closes the socket, in the order that keeps NPS 7.2 safe. We
 tested a missing file, a refused path, a read error after one 8 MiB block and a
 failed load in a transaction on NPS 11.2, and a missing file on NPS 7.2. The
 same session ran the next query. The watchdog against a server that never
