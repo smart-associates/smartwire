@@ -2,6 +2,12 @@
 
 ## 0.2.8 (December 2026)
 
+- **Changed: an unknown connection property key is now refused (#348).**
+  Keys match without case, so `sslverify=full` and `securitylevel=3` now
+  work. Before, the driver ignored them and logged in without TLS. A key
+  that the driver does not know fails the connect with SQLSTATE HY024
+  before any network I/O. Remove or correct such keys in existing URLs.
+  `getPropertyInfo` now lists every property for DBeaver.
 - **Fixed: result columns reported precision 0 (#281).**
   `ResultSetMetaData.getPrecision`, `getScale` and `getColumnDisplaySize`
   now give the declared NUMERIC(p,s) and the character and binary lengths

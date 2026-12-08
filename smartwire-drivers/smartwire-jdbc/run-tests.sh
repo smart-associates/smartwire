@@ -53,6 +53,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest
   biz.smartassociates.smartwire.jdbc.SessionSettingsTest
   biz.smartassociates.smartwire.jdbc.Binary331Test
+  biz.smartassociates.smartwire.jdbc.Props348Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
