@@ -522,6 +522,139 @@ static unsigned char *read_body(smartwire_conn *c, int32_t *len_out)
     return buf;
 }
 
+/* (#273, #287) Read at least 1 and at most n bytes before the absolute time
+ * `until` (the sw_now_ms clock). A blocking read on the login socket can wait
+ * for ever when a server stays silent, so the socket is non-blocking for this
+ * call, and only poll() waits, never longer than `until`. Works with and
+ * without TLS. Returns the byte count; 0 when the server closed the
+ * connection; -1 at the deadline; -2 on another error (errno set).
+ * The deadline is checked BEFORE every read: a server that keeps sending
+ * bytes must not hold a caller loop past `until`. */
+static ssize_t sw_read_until(smartwire_conn *c, void *buf, size_t n, long long until)
+{
+    if (sw_now_ms() >= until) { errno = ETIMEDOUT; return -1; }
+    int fl = fcntl(c->fd, F_GETFL, 0);
+    if (fl < 0) return -2;
+    if (!(fl & O_NONBLOCK) && fcntl(c->fd, F_SETFL, fl | O_NONBLOCK) < 0) return -2;
+    ssize_t rc;
+    for (;;) {
+        short ev = POLLIN;
+#ifndef SMARTWIRE_NO_TLS
+        if (c->ssl) {
+            ERR_clear_error();
+            errno = 0;
+            int r = SSL_read(c->ssl, buf, (int)n);
+            if (r > 0) { rc = r; break; }
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_ZERO_RETURN) { rc = 0; break; }
+            if (e == SSL_ERROR_WANT_WRITE) ev = POLLOUT;
+            else if (e == SSL_ERROR_SYSCALL && (errno == EINTR || errno == EAGAIN ||
+                                                errno == EWOULDBLOCK)) {}
+            else if (e == SSL_ERROR_SYSCALL && (errno == 0 || errno == ECONNRESET)) { rc = 0; break; }
+            else if (e != SSL_ERROR_WANT_READ) { rc = -2; break; }
+        } else
+#endif
+        {
+            ssize_t r = read(c->fd, buf, n);
+            if (r >= 0) { rc = r; break; }
+            if (errno == ECONNRESET) { rc = 0; break; }
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { rc = -2; break; }
+        }
+        if (sw_poll_until(c->fd, ev, until)) {
+            rc = sw_now_ms() >= until ? -1 : -2;
+            break;
+        }
+    }
+    int saved = errno;
+    if (!(fl & O_NONBLOCK)) fcntl(c->fd, F_SETFL, fl);
+    errno = saved;
+    return rc;
+}
+
+/* (#273) The text after a handshake 'E' comes in three forms (live NPS 7.2
+ * and 11.2, byte evidence in #238):
+ *   bare:        text up to a NUL, with no length (a bad password, the
+ *                refusal of a secure session);
+ *   framed:      a 4-byte marker (0x00000000 or 0xFFFFFFFF), an int32
+ *                length, the text (a wrong database name, after AUTH_OK);
+ *   length-only: an int32 length, the text.
+ * The old readers took one form for all: the post-login loop read bare text
+ * and gave an EMPTY reason for the framed form (its first byte is the zero
+ * marker); the other sites read a length and, on bare text, took four text
+ * bytes as a length and blocked. Text never starts with 0x00 or 0xFF (0xFF
+ * is never valid UTF-8), and a length always does, so the first byte
+ * decides. The reader never reads past the frame, and ONE deadline of
+ * sw_hs_error_ms bounds the whole read: a silent server cannot block it. */
+static int sw_hs_error_ms = 5000;
+static int32_t be32(const unsigned char *p);
+#define SW_HS_ERR_MAX 1024                 /* text kept; the rest is not read */
+#define SW_HS_ERR_LEN_MAX (1 << 20)        /* a larger length is corrupt */
+
+/* Read exactly n bytes before `until`. Returns 0, or the last
+ * sw_read_until() result (0 = closed, -1 = deadline, -2 = error). */
+static int sw_read_all_until(smartwire_conn *c, void *buf, size_t n, long long until, size_t *got)
+{
+    *got = 0;
+    while (*got < n) {
+        ssize_t r = sw_read_until(c, (char *)buf + *got, n - *got, until);
+        if (r <= 0) return r == 0 ? 0 : (int)r;
+        *got += (size_t)r;
+    }
+    return 1;
+}
+
+static void sw_read_handshake_error(smartwire_conn *c, char *out, size_t cap)
+{
+    long long until = sw_now_ms() + sw_hs_error_ms;
+    char text[SW_HS_ERR_MAX + 1];
+    size_t tl = 0, got;
+    int rc = 1;                             /* 1 = whole; 0, -1, -2 as above */
+    const char *bad = NULL;
+    unsigned char b[4];
+    rc = sw_read_all_until(c, b, 1, until, &got);
+    if (rc == 1 && b[0] != 0x00 && b[0] != 0xFF) {
+        /* bare: one byte at a time, so no byte after the NUL is read */
+        text[tl++] = (char)b[0];
+        while (tl < SW_HS_ERR_MAX) {
+            rc = sw_read_all_until(c, text + tl, 1, until, &got);
+            if (rc != 1 || text[tl] == 0) break;
+            tl++;
+        }
+        if (rc == 0) rc = 1;                /* closed after the text: keep it */
+    } else if (rc == 1) {
+        rc = sw_read_all_until(c, b + 1, 3, until, &got);
+        int32_t len = be32(b);
+        if (rc == 1 && (len == 0 || len == -1)) {
+            /* A marker, then the length; or a length-only text of length 0.
+             * The server ends the session after a handshake error, so a
+             * close here is the length-0 form: no text. */
+            rc = sw_read_all_until(c, b, 4, until, &got);
+            if (rc == 0 && got == 0) { len = 0; rc = 1; }
+            else if (rc == 1) len = be32(b);
+        }
+        if (rc == 1 && (len < 0 || len > SW_HS_ERR_LEN_MAX)) {
+            bad = "the error message length is out of range";
+        } else if (rc == 1 && len > 0) {
+            size_t want = (size_t)len < SW_HS_ERR_MAX ? (size_t)len : SW_HS_ERR_MAX;
+            rc = sw_read_all_until(c, text, want, until, &got);
+            tl = got;
+            if (rc == 0) rc = 1;            /* closed inside the text: keep it */
+        }
+    }
+    text[tl] = 0;
+    text[strcspn(text, "\r\n")] = 0;      /* the first line; the NUL ends it too */
+    size_t n = strlen(text);
+    while (n && text[n - 1] == ' ') text[--n] = 0;
+    char why[96] = "";
+    if (bad) snprintf(why, sizeof why, " (%s)", bad);
+    else if (rc == -1)
+        snprintf(why, sizeof why, " (the server sent no more within %d ms)", sw_hs_error_ms);
+    else if (rc == -2)
+        snprintf(why, sizeof why, " (read error: %s)", strerror(errno));
+    /* An empty text must still say that the server gave no reason. */
+    snprintf(out, cap, "%s%s", n ? text : "the server gave no reason", why);
+}
+
 /* An auth step that expects one specific frame byte and gets 'E' instead is
  * being handed the exact reason authentication failed — read the
  * ErrorResponse body and surface it, instead of just printing the frame
@@ -533,17 +666,9 @@ static unsigned char *read_body(smartwire_conn *c, int32_t *len_out)
 static void nz_report_unexpected_frame(smartwire_conn *c, const char *step, char expected, int got)
 {
     if (got == 'E') {
-        int32_t len;
-        unsigned char *body = read_body(c, &len);
-        if (body) {
-            char *nl = (char *)body;
-            nl[strcspn(nl, "\r\n")] = 0;
-            nz_set_err(c, "%s: authentication failed: %s (frame 'E')", step, nl);
-            free(body);
-        } else {
-            nz_set_err(c, "%s: authentication failed, and the ErrorResponse body "
-                          "could not be read: %s", step, c->err);
-        }
+        char why[SW_HS_ERR_MAX + 128];
+        sw_read_handshake_error(c, why, sizeof why);
+        nz_set_err(c, "%s: authentication failed: %s (frame 'E')", step, why);
         return;
     }
     nz_set_err(c, "%s: expected '%c', got 0x%02x", step, expected, got);
@@ -1534,11 +1659,19 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
  * socket and mark the connection closed. DONE would read as an empty file. */
 #define EXT_REFUSED_MSG "external table path refused by client policy"
 
+/* (#287) The wait for the server close after the ERROR frame. A variable,
+ * so that a unity test can make it short. */
+static int sw_ext_close_ms = 5000;
+static void sw_abandon(smartwire_conn *c);
+
 static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
 {
     size_t ml = strlen(what), ol = strlen(obj);
     if (ml > 32767) ml = 32767;
     if (ol > 32767) ol = 32767;
+    char keep[512];
+    snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
+    int server_closed = 0;
     unsigned char *fr = malloc(4 + 2 + ml + 2 + ol);
     if (fr) {
         put_i32(fr, EXTAB_ERROR);
@@ -1546,28 +1679,37 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
         memcpy(fr + 6, what, ml);
         fr[6 + ml] = (unsigned char)(ol >> 8); fr[7 + ml] = (unsigned char)ol;
         memcpy(fr + 8 + ml, obj, ol);
-        char keep[512];
-        snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
         if (raw_write(c, fr, 8 + ml + ol) == 0) {
-            struct timeval tv = {5, 0};              /* never wait for ever for the close */
-            setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-            unsigned char sink[1];
-            /* (#188) No statement deadline here: 5 s bound the wait for the
-             * close (SO_RCVTIMEO for a blocking socket, io_timeout_ms for
-             * the non-blocking one). */
-            sw_qstate *q = c->q;
-            c->q = NULL;
-            c->io_timeout_ms = 5000;
-            while (read_n(c, sink, 1) == 0) {}       /* until the server closes */
-            c->io_timeout_ms = 0;
-            c->q = q;
+            /* (#188, #287) ONE deadline for the whole wait, for a blocking
+             * and a non-blocking socket. The bytes are discarded: the server
+             * ends the session after this frame. */
+            long long until = sw_now_ms() + sw_ext_close_ms;
+            unsigned char sink[256];
+            /* The deadline is checked on every pass (and in sw_read_until):
+             * a server that keeps sending bytes cannot hold this loop. An
+             * end at the deadline is r = -1, so the cancel goes out. */
+            ssize_t r = -1;
+            while (sw_now_ms() < until && (r = sw_read_until(c, sink, sizeof sink, until)) > 0)
+                r = -1;
+            server_closed = r == 0;
         }
-        snprintf(c->err, sizeof c->err, "%s", keep);
         free(fr);
     }
-    if (c->fd >= 0) close(c->fd);
-    c->fd = -1;
-    c->closed = 1;
+    snprintf(c->err, sizeof c->err, "%s", keep);
+    if (server_closed) {
+        /* The server ended the session itself: no statement runs, so a
+         * close needs no cancel. */
+        if (c->fd >= 0) close(c->fd);
+        c->fd = -1;
+        c->closed = 1;
+        return;
+    }
+    /* (#287) The write failed, or the server did not close within the
+     * deadline: the load statement may still run on the server, and NPS
+     * 7.2 restarts the whole system when a client closes its socket under a
+     * running statement (#188). So send the cancel first and wait until the
+     * server closes the cancel socket; only then close (sw_abandon). */
+    sw_abandon(c);
 }
 
 /* (#95) A NUL-terminated external-table name from the server. A hostile or
@@ -3772,22 +3914,11 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         }
         else if (r == 'Z') break;
         else if (r == 'E') {
-            char e[256] = {0};
-            /* The ssl and ssl_ctx fields (lines 76-79) are only defined when
-             * SMARTWIRE_NO_TLS is false, so c->ssl cannot appear in ANY branch of
-             * this code when that flag is set. The Windows package is built
-             * with -DSMARTWIRE_NO_TLS, so the entire ternary must be moved inside
-             * the conditional to avoid a compile error when ssl doesn't exist
-             * in the struct. */
-#ifndef SMARTWIRE_NO_TLS
-            ssize_t n = c->ssl ?
-                SSL_read(c->ssl, e, sizeof e - 1) :
-                read(c->fd, e, sizeof e - 1);
-#else
-            ssize_t n = read(c->fd, e, sizeof e - 1);
-#endif
-            (void)n;
-            e[strcspn(e, "\r\n")] = 0;
+            /* (#273) A wrong database name comes here in the framed form,
+             * a bad password in the bare form: read both, never past the
+             * frame, within one deadline. */
+            char e[SW_HS_ERR_MAX + 128];
+            sw_read_handshake_error(c, e, sizeof e);
             FAIL("authentication failed: %s", e);
         }
     }

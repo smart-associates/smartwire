@@ -213,7 +213,7 @@ func TestUnquotedPasswordIsNotEchoed226(t *testing.T) {
 		if strings.Contains(err.Error(), "s3cr") {
 			t.Fatalf("the error shows a part of the password: %v", err)
 		}
-		if !strings.Contains(err.Error(), "quote the password") {
+		if !strings.Contains(err.Error(), "must be quoted") {
 			t.Fatalf("%s: error %q does not tell to quote the password", dsn, err)
 		}
 	}
@@ -296,5 +296,33 @@ func TestRefusalsCloseTheSocket226(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("open() left the socket open after the startup failed")
+	}
+}
+
+// #284: a misspelled key directly after an unquoted password names both
+// causes, and gives no hint derived from the word (security review).
+func TestMisspelledKeyAfterPasswordNamesBothCauses284(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, dsn := range []string{
+		"host=h user=u password=p sslmod=require dbname=d",
+		"host=h user=u password=p sslmod=require",
+	} {
+		_, err := NewConnector(dsn)
+		if err == nil {
+			t.Fatalf("%s: no error", dsn)
+		}
+		msg := err.Error()
+		// No hint: a hint from a word that can be a password part leaks it.
+		if strings.Contains(msg, "sslmod") || strings.Contains(msg, "did you mean") {
+			t.Fatalf("%s: the error shows or hints at the word: %v", dsn, err)
+		}
+		if !strings.Contains(msg, "misspelled") || !strings.Contains(msg, "quote") {
+			t.Fatalf("%s: the error does not name both causes: %v", dsn, err)
+		}
+	}
+	// The URL form: ParseURL sorts the keys, so sslmod follows password.
+	if _, err := NewConnector("postgres://u:p@h/d?sslmod=require"); err == nil ||
+		!strings.Contains(err.Error(), "misspelled") {
+		t.Fatalf("URL form: err=%v", err)
 	}
 }
