@@ -40,6 +40,10 @@ internal static class Wire155
         /// the statement that runs THEN (none: the cancel is dropped), and
         /// closes the cancel socket only after that.</summary>
         public int LateCancelMs = -1;
+        /// <summary>#440: the error text of a cancelled statement. NPS 7.2
+        /// says "Query was cancelled."; NPS 11.2 says "Transaction rolled
+        /// back by client" (measured live).</summary>
+        public string CancelText = "ERROR:  Query was cancelled.";
         /// <summary>F2 addendum 2: SLOWISH holds its answer until a cancel
         /// arrives (at most 10 s; an ignored cancel counts too), then ends on
         /// its own. A cancel that is not ignored is then
@@ -180,7 +184,7 @@ internal static class Wire155
                             if (sql == "BEGIN") _inTx = true;
                             if (sql == "COMMIT") _failed = true;
                         }
-                        ns.Write(Cat(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Query was cancelled.\n\0")), Z));
+                        ns.Write(Cat(Frame('E', Encoding.UTF8.GetBytes(CancelText + "\n\0")), Z));
                         ns.Flush();
                         continue;
                     }

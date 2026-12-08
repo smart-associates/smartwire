@@ -270,6 +270,16 @@ CLR type that `GetFieldType` gives:
 - After `Close()`, `IsClosed` is `true`, and `Read()` throws
   `InvalidOperationException`.
 
+### Release notes: behaviour changes in #440
+
+- On NPS 11.2 a cancelled statement ends with the server text
+  `Transaction rolled back by client`. After a `CommandTimeout` the error
+  now says `query timeout expired`. After `Cancel()` it says
+  `statement cancelled`. The server text stays in the message.
+- A command whose `Transaction` belongs to another connection throws
+  `InvalidOperationException` and sends nothing. Before, the command ran
+  outside the transaction.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other

@@ -115,6 +115,52 @@ foreach (var host in hosts.Split(','))
         }
         finally { Exec("DROP TABLE SW438_T"); }
     }
+
+    if (cases.Contains("440"))
+    {
+        // A transaction of another connection is refused (both appliances).
+        using (var c3 = new SmartWireConnection(cs))
+        {
+            c3.Open();
+            var tx = c3.BeginTransaction();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT 1";
+            cmd.Transaction = tx;
+            string e = ErrOf(() => cmd.ExecuteScalar());
+            Check("#440 a foreign transaction is refused", e.StartsWith("InvalidOperationException"), e);
+            tx.Rollback();
+        }
+    }
+    if (cases.Contains("440cancel"))
+    {
+        // NPS 11.2 only: a cancel on 7.2 can restart it (#188).
+        ErrOf(() => Exec("DROP TABLE SW440_C"));
+        Exec("CREATE TABLE SW440_C (a int)");
+        try
+        {
+            Exec("INSERT INTO SW440_C VALUES (1)"); Exec("INSERT INTO SW440_C VALUES (2)");
+            string from = "FROM " + string.Join(" CROSS JOIN ", Enumerable.Range(1, 32).Select(i => "SW440_C AS x" + i));
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT count(*) " + from;
+                cmd.CommandTimeout = 3;
+                string e = ErrOf(() => cmd.ExecuteScalar());
+                Check("#440 the timeout says the query timeout expired", e.Contains("query timeout expired"), e);
+            }
+            Check("#440 the session works after the timeout", Convert.ToInt64(Scalar("SELECT count(*) FROM SW440_C")) == 2);
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT count(*) " + from;
+                var run = Task.Run(() => ErrOf(() => cmd.ExecuteScalar()));
+                Thread.Sleep(2000);
+                cmd.Cancel();
+                string e = run.Wait(60000) ? run.Result : "hang";
+                Check("#440 Cancel() says the statement was cancelled", e.Contains("statement cancelled"), e);
+            }
+            Check("#440 the session works after Cancel()", Convert.ToInt64(Scalar("SELECT count(*) FROM SW440_C")) == 2);
+        }
+        finally { Exec("DROP TABLE SW440_C"); }
+    }
 }
 Console.WriteLine(fails == 0 ? "ALL PASSED" : $"{fails} FAILED");
 return fails == 0 ? 0 : 1;
