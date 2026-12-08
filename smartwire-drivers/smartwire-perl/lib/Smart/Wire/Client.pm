@@ -391,9 +391,15 @@ sub disconnect {
         return 1;
     }
     close delete $self->{s} if $self->{s};
-    @$self{qw(in_tx tx_failed)} = (0, 0);    # #237: the server rolls back
+    # #237: the server rolls back an open transaction; record that one was open.
+    $self->{closed_in_tx} = 1 if $self->{in_tx};
+    @$self{qw(in_tx tx_failed)} = (0, 0);
     1;
 }
+
+# #237: true when the connection closed while a transaction was open. The
+# server then rolled that transaction back, so nothing of it is committed.
+sub closed_in_transaction { $_[0]{closed_in_tx} ? 1 : 0 }
 sub last_update_count { $_[0]{last_update_count} }
 
 # ---- low-level reads/writes (message envelope is BIG-endian) ----------------
@@ -947,6 +953,8 @@ sub _close_quietly {
     close $s if $s;
     $self->{busy} = 0;
     # #237: the server rolls back an open transaction when the session ends.
+    # Record that one was open, so a later commit can say so.
+    $self->{closed_in_tx} = 1 if $self->{in_tx};
     @$self{qw(in_tx tx_failed)} = (0, 0);
 }
 

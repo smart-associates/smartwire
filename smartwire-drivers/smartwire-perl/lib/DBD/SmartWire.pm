@@ -138,6 +138,14 @@ sub prepare {
 sub _end_tx {
     my ($dbh, $sql) = @_;
     my $client = $dbh->{sw_client} or return $dbh->set_err($DBI::stderr, 'connection is closed');
+    # A closed connection must never read as a good commit: the close set the
+    # status to idle, but the server rolled back a transaction that was open.
+    unless ($client->{s}) {
+        return $dbh->set_err($DBI::stderr, 'connection is closed'
+            . ($client->closed_in_transaction
+               ? '; the server rolled back the open transaction, so it was rolled back, not committed'
+               : ''));
+    }
     return 1 if $client->transaction_status eq 'idle';
     my $ok = eval { $client->query($sql); 1 };
     return 1 if $ok;

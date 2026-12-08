@@ -206,6 +206,47 @@ sub val { my ($c, $sql) = @_; my $r = $c->query($sql); return $r->{rows}[0][0] }
     print "ok #237 DBI commit fails for a failed transaction and commits a good one\n";
 }
 
+# ---- 1c. a connection that closes inside a transaction, and ping -----------------
+{
+    my ($port, $pid, $r) = fake();
+    my $dbh = DBI->connect("dbi:SmartWire:host=127.0.0.1;port=$port;database=D", 'u', 'p',
+                           { RaiseError => 0, PrintError => 0 });
+    $dbh->do('begin');
+    check(!$dbh->do('select * from nosuch'), 'the failing statement must fail');
+    # ping in a failed transaction: the session is alive, and nothing is sent
+    # (SELECT 1 would be refused with 25P02 and ping would read as dead).
+    check($dbh->ping, 'ping in a failed transaction must return true');
+    $dbh->do('rollback');
+    $dbh->do('begin');
+    $dbh->do('insert j');
+    my $client = $dbh->{sw_client};
+    $client->_close_quietly;    # the connection breaks inside the transaction
+    check($client->closed_in_transaction, 'the client must record that a transaction was open at the close');
+    my $rv = $dbh->commit;
+    check(!$rv && ($dbh->errstr // '') =~ /connection is closed.*rolled back, not committed/,
+          'DBI commit after a close inside a transaction must fail and say rolled back: '
+          . ($rv // 'undef') . ' ' . ($dbh->errstr // ''));
+    $rv = $dbh->rollback;
+    check(!$rv && ($dbh->errstr // '') =~ /connection is closed/, 'DBI rollback on a closed connection must fail');
+    my $seen = after_set(report($pid, $r));
+    check(!(grep { /^SELECT 1$/i } @$seen), "ping in a failed transaction must send nothing: @$seen");
+    print "ok #237 commit after a close inside a transaction fails; ping sends nothing in a failed transaction\n";
+}
+{   # disconnect inside a transaction is recorded too
+    my ($port, $pid, $r) = fake();
+    my $c = conn($port);
+    $c->query('begin');
+    $c->disconnect;
+    check($c->closed_in_transaction, 'disconnect inside a transaction must be recorded');
+    report($pid, $r);
+    my ($port2, $pid2, $r2) = fake();
+    my $c2 = conn($port2);
+    $c2->disconnect;
+    check(!$c2->closed_in_transaction, 'disconnect with no open transaction must not be recorded as one');
+    report($pid2, $r2);
+    print "ok #237 the client records a close inside a transaction\n";
+}
+
 # ---- 2. empty SQL text ----------------------------------------------------------
 {
     my ($port, $pid, $r) = fake();
