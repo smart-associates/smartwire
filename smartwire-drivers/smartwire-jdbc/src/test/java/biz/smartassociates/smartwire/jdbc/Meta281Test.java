@@ -77,6 +77,30 @@ public class Meta281Test {
             new String[]{"P"}, new int[]{1043}, new int[]{-1}, -1)) == -1, "");
         expect("probe: no result gives no header", WireConnection.typmodHeaderOf(null) == -1, "");
 
+        // The session setup: one round trip sets DateStyle and measures the header.
+        FakeWire ok = new FakeWire();
+        ok.C("SET VARIABLE").T(new String[]{"SW_TYPMOD_PROBE"}, new int[]{1043}, new int[]{13}).D("").C("SELECT").Z()
+          .T(new String[]{"V"}, new int[]{1043}, new int[]{32}).C("SELECT").Z();
+        WireConnection w = ok.wire();
+        probe(w);
+        WireConnection.Result after = w.query("SELECT V FROM T");
+        expect("setup: the header of a 7.2-style probe gives VARCHAR(20)",
+            new SmartWireResultSetMetaData(after).getPrecision(1) == 20, "" + new SmartWireResultSetMetaData(after).getPrecision(1));
+        String sent = new String(ok.sentBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        expect("setup: DateStyle and the probe go in one query", sent.contains("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1))"), sent);
+
+        // The server refuses the probe text: the connect goes on, DateStyle is set alone, no header.
+        FakeWire no = new FakeWire();
+        no.E("syntax error").Z().C("SET VARIABLE").Z()
+          .T(new String[]{"V"}, new int[]{1043}, new int[]{32}).C("SELECT").Z();
+        WireConnection w2 = no.wire();
+        probe(w2);
+        String sent2 = new String(no.sentBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        expect("refused probe: DateStyle is sent again alone", sent2.contains("set DateStyle to 'ISO'\0"), sent2);
+        WireConnection.Result after2 = w2.query("SELECT V FROM T");
+        expect("refused probe: the session works, precision 0 (not known)",
+            new SmartWireResultSetMetaData(after2).getPrecision(1) == 0, "" + new SmartWireResultSetMetaData(after2).getPrecision(1));
+
         // The metadata survives close() of the result set (rows dropped, shape kept).
         WireConnection.Result r = new WireConnection.Result(new String[]{"V"}, new int[]{1043}, new int[]{36}, 16);
         r.rows.add(new String[]{"x"});
@@ -84,6 +108,12 @@ public class Meta281Test {
         rs.close();
         expect("after close(): getPrecision still 20", rs.getMetaData().getPrecision(1) == 20, "" + rs.getMetaData().getPrecision(1));
         System.out.println("[OK] Meta281Test: " + checks + " checks passed");
+    }
+
+    static void probe(WireConnection w) throws Exception {
+        java.lang.reflect.Method m = WireConnection.class.getDeclaredMethod("setDateStyleAndProbeTypmod");
+        m.setAccessible(true);
+        m.invoke(w);
     }
 
     static void col(ResultSetMetaData m, String h, int c, int p, int s, int d) throws Exception {

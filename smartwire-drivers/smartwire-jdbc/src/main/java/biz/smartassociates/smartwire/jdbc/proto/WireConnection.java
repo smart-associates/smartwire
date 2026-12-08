@@ -797,6 +797,13 @@ public final class WireConnection {
         // under the default database encoding — see Latin9 and decodeText().
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
+        setDateStyleAndProbeTypmod();
+    }
+
+    /**
+     * Session setup, last step: SET DateStyle and (#281) the typmod probe.
+     */
+    void setDateStyleAndProbeTypmod() throws IOException {
         // Stable, unambiguous date parsing. #281: the same round trip also
         // measures the typmod header. NPS adds a header to the length of
         // CHAR/VARCHAR and to the precision and scale of NUMERIC in the row
@@ -804,7 +811,16 @@ public final class WireConnection {
         // 2026-12-08; IBM nzgo assumes 16, so it is wrong on 7.2). A
         // VARCHAR(1) column gives the header of THIS server, with no guess
         // from a version number.
-        Result probe=query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE");
+        Result probe=null;
+        try { probe=query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE"); }
+        catch(IOException e){
+            // The server refused the text (it answered, the session is in
+            // step): the probe must not cost the connection. SET DateStyle
+            // alone, as before #281; a broken link fails here as before.
+            if(!isOpen() || !String.valueOf(e.getMessage()).startsWith("query error:")) throw e;
+            LOG.warning("the typmod probe failed: "+e.getMessage());
+            query("set DateStyle to 'ISO'");
+        }
         typmodHeader=typmodHeaderOf(probe);
         if(typmodHeader<0) LOG.warning("the typmod probe gave no header; ResultSetMetaData reports precision 0 (not known) for this session");
     }
