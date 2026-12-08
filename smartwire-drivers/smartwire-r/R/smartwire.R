@@ -917,6 +917,16 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   st$rows <- rows
 }
 
+# (#454) Run a decode of one data message. On an error, keep it as the error
+# of the call (the first one wins), drop the partial rows, and give NULL: the
+# caller reads on to 'Z' and then raises. Never stop in the middle of an answer.
+.sw_decode_guard <- function(st, expr)
+  tryCatch(expr, error = function(e) {
+    .sw_set_err(st, paste0("cannot decode a value of the answer: ", conditionMessage(e)))
+    st$rows <- list()
+    NULL
+  })
+
 # One standard message of an answer. 'Z' only marks the end: the caller
 # raises errors after the loop, outside the held interrupts.
 .sw_handle <- function(con, st, ch, body) {
@@ -951,25 +961,36 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     n <- length(st$cols)
     bm <- body[seq_len((n + 7) %/% 8)]
     p <- length(bm) + 1L
+    # (#454) The message is read whole, so a failed decode leaves the stream
+    # in step. Record the error and go on to 'Z': a stop here would leave the
+    # rest of the answer unread, and the next statement would get its result.
+    row <- .sw_decode_guard(st, {
     row <- rep(NA_character_, n)
     for (i in seq_len(n)) {
       present <- bitwAnd(bitwShiftR(as.integer(bm[((i - 1) %/% 8) + 1]),
                                     7L - (i - 1L) %% 8L), 1L)
       if (present == 1L) {
         incl <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L
-        v <- body[p:(p + incl - 5L)]; p <- p + incl - 4L
+        # (#454) An empty value has incl == 4. R's a:b range DESCENDS when
+        # b < a, so p:(p + incl - 5L) took two stray bytes and the decode
+        # failed in the middle of the answer.
+        v <- if (incl > 4L) body[p:(p + incl - 5L)] else raw(0)
+        p <- p + incl - 4L
         # on our UTF-8 session every 'D'-format value is UTF-8
         row[i] <- .r_utf8(v)
       }
     }
-    .sw_push_row(st, row)
+    row
+    })
+    if (!is.null(row)) .sw_push_row(st, row)
   } else if (ch == "X") {              # dbos tuple descriptor (real tables)
     st$dbos <- .dbos_parse(body)
   } else if (ch == "Y") {              # dbos data tuple
     if (is.null(st$cols))
       stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
     if (is.null(st$dbos)) stop("'Y' before 'X'")
-    .sw_push_row(st, .dbos_decode(st$dbos, body, length(st$cols)))
+    row <- .sw_decode_guard(st, .dbos_decode(st$dbos, body, length(st$cols)))
+    if (!is.null(row)) .sw_push_row(st, row)
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
     # (#255) The tag answers statement n_done + 1. When that statement is a
@@ -1738,7 +1759,10 @@ sw_query_params <- function(con, sql, params) {
         s
       } else if (t %in% c(.SW$T_BINARY, .SW$T_VARBINARY, .SW$T_GEOMETRY)) {
         len <- .le16(rec, pos) - 2L
-        if (len > 0L) rawToChar(rec[(pos + 3):(pos + 2 + len)]) else ""  # raw bytes, unmodified
+        # (#454) Hex text. R strings cannot hold a NUL byte, and rawToChar()
+        # failed on 0x00 values; binary is not text anyway.
+        if (len > 0L) paste(sprintf("%02x", as.integer(rec[(pos + 3):(pos + 2 + len)])),
+                            collapse = "") else ""
       } else if (t == .SW$T_DATE) {                  # int32 days since 2000-01-01
         ymd <- .j2date(.le32(rec, pos) + .date2j(2000, 1, 1))
         sprintf("%04d-%02d-%02d", ymd[1], ymd[2], ymd[3])

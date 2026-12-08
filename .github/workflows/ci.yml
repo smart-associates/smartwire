@@ -531,6 +531,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/unknown_option_534_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
@@ -547,4 +549,6 @@ jobs:
       - run: Rscript test/cancel_notes_318_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/cancel_close_263_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r

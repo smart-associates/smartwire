@@ -2185,20 +2185,43 @@ impl Connection {
         let name = self.read_ext_name("log file")?;
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
-        let path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
-        // A refusal must NOT return early: the log stream is already in flight and
-        // abandoning it mid-message desyncs the connection. Drain to the
-        // terminator either way and write nothing.
-        let mut f = match self.checked_ext_path(&path) {
+        let mut path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // (#514) With local_data_dir set, the server's log directory (/tmp by
+        // default) lies outside it. Containment refused that path after the
+        // load had committed, so a good load raised an error and a retry
+        // loaded the rows twice. Write the same base name inside local_data_dir.
+        if let Some(root) = &self.local_data_dir {
+            if let Some(base) = std::path::Path::new(&path).file_name() {
+                path = std::path::Path::new(root).join(base).to_string_lossy().into_owned();
+            }
+        }
+        // A log file is a courtesy. If it cannot be written, skip it with a
+        // WARNING and a notice. It must never fail a load that is committed.
+        // The log stream is already in flight, so drain it to the terminator
+        // either way (an early return would desync the connection).
+        let prev_refused = self.ext_refused.clone();
+        let mut skipped: Option<String> = None;
+        let opened = match self.checked_ext_path(&path) {
             Some(log_to) => match self.open_ext_file(&log_to, false) {
-                Ok(f) => f,
-                Err(OpenFail::Violation(why)) => {       // GH #51: drain, write nothing
-                    self.ext_refuse(why);
-                    Self::open_null_device("log file")?
-                }
-                Err(OpenFail::Io(e)) => return Err(Error(format!("log file {log_to}: {e}"))),
+                Ok(f) => Some(f),
+                Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
+                Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
             },
-            None => Self::open_null_device("log file")?,
+            None => None,
+        };
+        if opened.is_none() && skipped.is_none() {
+            skipped = self.ext_refused.clone();
+        }
+        let mut f = match opened {
+            Some(f) => f,
+            None => {
+                self.ext_refused = prev_refused; // a log problem must not fail the load
+                let msg = format!("the server's log file {path:?} was not written: {}",
+                                  skipped.unwrap_or_else(|| "unknown reason".into()));
+                eprintln!("WARNING: smartwire: {msg}");
+                self.push_notice(format!("WARNING: {msg}"));
+                Self::open_null_device("log file")?
+            }
         };
         loop {
             let n = self.read_i32()?;
@@ -2809,6 +2832,58 @@ mod tests {
         let mut got = Vec::new();
         let _ = server.read_to_end(&mut got);
         (r, got, c)
+    }
+
+    /// (#514) Feed one log-file frame ('e' body) to a connection under
+    /// local_data_dir. Returns the connection and the rest of the stream, so a
+    /// test can see that the stream was drained to the terminator.
+    fn log_frame(t: &Tree, server_dir: &str, name: &str, body: &[u8]) -> (Result<()>, Connection, usize) {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        let mut d = server_dir.as_bytes().to_vec();
+        d.push(0);
+        server.write_all(&(d.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(&d).unwrap();
+        server.write_all(name.as_bytes()).unwrap();
+        server.write_all(&[0u8]).unwrap();
+        server.write_all(&1i32.to_be_bytes()).unwrap();             // .nzlog
+        server.write_all(&(body.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(body).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();             // terminator
+        server.write_all(b"NEXT").unwrap();                         // the next message
+        let r = c.ext_receive_log_file();
+        let mut rest = [0u8; 4];
+        let left = if r.is_ok() { c.s.read_exact(&mut rest).map(|_| rest.len()).unwrap_or(0) } else { 0 };
+        (r, c, left)
+    }
+
+    /// (#514) The server names /tmp for its log. The log lands inside
+    /// local_data_dir and the load is not failed.
+    #[test]
+    fn log_file_goes_inside_local_data_dir_514() {
+        let t = Tree::new("log514");
+        let (r, c, left) = log_frame(&t, "/tmp/sw514_server_dir", "job", b"LOG!");
+        r.expect("a good load must not fail");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert_eq!(std::fs::read(t.root.join("job.nzlog")).unwrap(), b"LOG!");
+        assert!(!std::path::Path::new("/tmp/sw514_server_dir/job.nzlog").exists());
+    }
+
+    /// (#514) A log path that cannot be written (a final symlink to a file
+    /// outside) is skipped with a WARNING notice. It is never a load failure,
+    /// and the outside file stays unchanged.
+    #[test]
+    fn refused_log_file_is_a_warning_not_a_failure_514() {
+        let t = Tree::new("logref514");
+        std::os::unix::fs::symlink(&t.outside, t.root.join("job.nzlog")).unwrap();
+        let (r, c, left) = log_frame(&t, "/tmp", "job", b"INJECTED");
+        r.expect("a log problem must not fail the load");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("was not written")),
+                "{:?}", c.notices);
+        assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
     }
 
     fn first_frame(got: &[u8]) -> i32 {   // after the 4-byte client version
@@ -3591,6 +3666,43 @@ mod tests {
             assert_eq!(c.execute(&load(&good)).unwrap(), 3, "{host}");
             c.execute("DROP TABLE SW292_RS_T").unwrap();
             println!("[{host}] PASS: 12-byte frame, session kept, SW292_RS_T dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (#514) Live: with local_data_dir set, a good load (autocommit) returns
+    /// no error, commits its rows, and the log file lands inside the folder.
+    /// It creates SW514_RS_T and drops it at the end.
+    /// Run: `cargo test live_514 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_514_good_load_with_local_data_dir() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        let dir = std::env::temp_dir().join(format!("rs514_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("u1.csv");
+        std::fs::write(&good, "1|a|2024-01-01\n2|b|2024-01-02\n3|c|2024-01-03\n").unwrap();
+        for host in hosts.split(',') {
+            let mut o = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            o.local_data_dir = Some(dir.to_string_lossy().into_owned());
+            let mut c = Connection::connect(&o).unwrap();
+            c.execute("DROP TABLE SW514_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW514_RS_T (id INT, s VARCHAR(40), d DATE)").unwrap();
+            let n = c.execute(&format!(
+                "INSERT INTO SW514_RS_T SELECT * FROM EXTERNAL '{}' (id int, s varchar(40), d date) \
+                 USING (REMOTESOURCE 'odbc' DELIMITER '|')", good.display())).expect("a good load must not fail");
+            assert_eq!(n, 3, "{host}");
+            assert_eq!(first_value(c.query("SELECT COUNT(*) FROM SW514_RS_T")), "3", "{host}");
+            println!("[{host}] load OK, notices {:?}, files {:?}", c.notices,
+                     std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+            c.execute("DROP TABLE SW514_RS_T").unwrap();
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p != good { let _ = std::fs::remove_file(p); }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
