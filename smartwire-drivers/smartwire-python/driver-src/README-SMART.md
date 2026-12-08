@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.23`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.27`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.23-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.27-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,12 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.27 (December 2026) — local file errors of an unload or a load log file (#345)
+
+- A write error during an unload (for example ENOSPC) no longer raises a raw `OSError` and closes the socket mid-statement. The driver cancels the statement, reads the rest of the stream to ReadyForQuery, and then raises `OperationalError` with the file name and the OS error. The connection stays usable.
+- A close error of the unload file (a full disk flushes at close) is no longer swallowed. Before, the unload read as success.
+- An open, write or close error of a load log file raises after ReadyForQuery. The text says that the server finished the load (and committed it under autocommit), so that a caller does not load the rows twice.
 
 ## smart.23 (December 2026) — failed local-file load keeps the session (#292); TCP keepalive (#257)
 
