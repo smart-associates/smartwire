@@ -101,6 +101,18 @@ defmodule SmartWire do
   (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false).
 
+  TCP keepalive (#257): NPS sends no signal when a connection dies, and the
+  OS default (7200 s idle on Linux) leaves a dead peer of an idle connection
+  unknown for over 2 hours. Keepalive is on by default: `:tcp_keepalive`
+  (default true), `:tcp_keepalive_idle` (seconds before the first probe,
+  default 60), `:tcp_keepalive_interval` (seconds between probes, default 15)
+  and `:tcp_keepalive_count` (probes, default 4). A dead peer is then found in
+  about 2 minutes. Each timer is an integer 1..32767 (count 1..127); any other
+  value returns `{:error, message}` before any network I/O. The three timers
+  are set on Linux (`TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`) and on
+  macOS (`TCP_KEEPALIVE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`). On Windows and
+  other systems only `SO_KEEPALIVE` is set: the OS default timers apply.
+
   Timeout and cancel (#188): when a statement runs longer than `:timeout`,
   the driver does not close the socket (NPS 7.2 restarts when a client
   closes mid-query). It sends the NPS cancel request on a new connection,
@@ -159,11 +171,13 @@ defmodule SmartWire do
         do: :ok,
         else: {:error, "security_level must be 0, 1, 2 or 3, got #{inspect(level)}; nothing was sent"}
 
+    # (#257) Checked before any network I/O, as the security level.
     with :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
-             [:binary, active: false, nodelay: true], 10_000) do
+             [:binary, active: false, nodelay: true] ++ keepalive_opts, 10_000) do
       # #188: the cancel request dials the connected peer address, not a new
       # DNS lookup (no deadline; round-robin DNS can reach another server).
       peer = case :inet.peername(sock) do {:ok, p} -> p; _ -> nil end
@@ -184,6 +198,59 @@ defmodule SmartWire do
       end
     end
   end
+
+  # (#257) The keepalive socket options. SO_KEEPALIVE alone waits for the OS
+  # default idle time (7200 s on Linux) before the first probe, so a dead NPS
+  # stayed unknown on an idle connection for over 2 hours. The three timers
+  # have no gen_tcp option before OTP 27, so they go as raw setsockopt calls
+  # (level 6 = IPPROTO_TCP; the number of each option depends on the OS). The
+  # bounds are the Linux limits: a larger value would fail after the connect.
+  @keepalive_timers [
+    {:tcp_keepalive_idle, 60, 32767},
+    {:tcp_keepalive_interval, 15, 32767},
+    {:tcp_keepalive_count, 4, 127}
+  ]
+
+  @doc false
+  def keepalive_options(opts, os \\ :os.type()) do
+    on = Keyword.get(opts, :tcp_keepalive, true)
+
+    if not is_boolean(on) do
+      {:error, "tcp_keepalive must be true or false, got #{inspect(on)}; nothing was sent"}
+    else
+      vals =
+        Enum.map(@keepalive_timers, fn {name, default, top} ->
+          v = Keyword.get(opts, name, default)
+
+          if is_integer(v) and v >= 1 and v <= top,
+            do: {:ok, v},
+            else: {:error, "#{name} must be an integer from 1 to #{top}, got #{inspect(v)}; nothing was sent"}
+        end)
+
+      case Enum.find(vals, &match?({:error, _}, &1)) do
+        {:error, _} = e ->
+          e
+
+        nil when not on ->
+          {:ok, []}
+
+        nil ->
+          [{:ok, idle}, {:ok, intvl}, {:ok, cnt}] = vals
+          {:ok, [keepalive: true] ++ keepalive_raw(os, idle, intvl, cnt)}
+      end
+    end
+  end
+
+  # IPPROTO_TCP is 6. Linux: TCP_KEEPIDLE 4, TCP_KEEPINTVL 5, TCP_KEEPCNT 6.
+  # macOS: TCP_KEEPALIVE (idle) 0x10, TCP_KEEPINTVL 0x101, TCP_KEEPCNT 0x102.
+  # Windows and others: only SO_KEEPALIVE; the OS default timers apply.
+  defp keepalive_raw({:unix, :linux}, idle, intvl, cnt),
+    do: [{:raw, 6, 4, <<idle::native-32>>}, {:raw, 6, 5, <<intvl::native-32>>}, {:raw, 6, 6, <<cnt::native-32>>}]
+
+  defp keepalive_raw({:unix, :darwin}, idle, intvl, cnt),
+    do: [{:raw, 6, 0x10, <<idle::native-32>>}, {:raw, 6, 0x101, <<intvl::native-32>>}, {:raw, 6, 0x102, <<cnt::native-32>>}]
+
+  defp keepalive_raw(_os, _idle, _intvl, _cnt), do: []
 
   @doc """
   Fetch the certificate an appliance presents, as PEM — the bootstrap step for
