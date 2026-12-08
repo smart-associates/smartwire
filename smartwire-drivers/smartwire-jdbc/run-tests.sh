@@ -40,6 +40,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
   biz.smartassociates.smartwire.jdbc.proto.ExtLoadFrame292Test
+  biz.smartassociates.smartwire.jdbc.LogOutside350Test
   biz.smartassociates.smartwire.jdbc.proto.KeepAlive257Test
   biz.smartassociates.smartwire.jdbc.KeepAliveParams257Test
   biz.smartassociates.smartwire.jdbc.Meta281Test
@@ -54,6 +55,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.SessionSettingsTest
   biz.smartassociates.smartwire.jdbc.Binary331Test
   biz.smartassociates.smartwire.jdbc.proto.Decode357Test
+  biz.smartassociates.smartwire.jdbc.Meta347Test
+  biz.smartassociates.smartwire.jdbc.Props348Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -102,6 +105,10 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Binary331E2E:SMARTWIRE_TEST_HOSTS"
   # #357: INTERVAL sign, BC dates and timestamps, NCHAR padding match the server text.
   "biz.smartassociates.smartwire.jdbc.Decode357E2E:SMARTWIRE_TEST_HOSTS"
+  # #347: SW347_CASE and "sw347_case" stay apart in getTables, getColumns and getPrimaryKeys.
+  "biz.smartassociates.smartwire.jdbc.Meta347E2E:SMARTWIRE_TEST_HOSTS"
+  # #348: lower-case security keys act as the canonical key; an unknown key fails with HY024.
+  "biz.smartassociates.smartwire.jdbc.Props348E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
