@@ -43,6 +43,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.KeepAlive257Test
   biz.smartassociates.smartwire.jdbc.KeepAliveParams257Test
   biz.smartassociates.smartwire.jdbc.Meta281Test
+  biz.smartassociates.smartwire.jdbc.LoadOutcome320Test
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLinkTest
   biz.smartassociates.smartwire.jdbc.proto.DbosDescriptorBoundsTest
   biz.smartassociates.smartwire.jdbc.proto.ServerLengthBoundsTest
