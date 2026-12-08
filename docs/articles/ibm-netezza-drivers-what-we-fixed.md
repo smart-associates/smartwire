@@ -23,9 +23,9 @@ where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.22 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-python` 1.17.6+smart.23 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.14 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.5 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-sqlalchemy` 11.1.1+smart.6 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
 | `smartwire-pyida` 1.2+smart.14 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
@@ -368,6 +368,19 @@ on both generations, including CJK, right-to-left text and emoji in NVARCHAR.
 or raised `UnboundLocalError` (IBM issue #61). TIMETZ values west of UTC
 rendered as `12:00+-5:30`.
 
+**nzalchemy URL options are all strings.** `create_connect_args` copies the
+URL query into the driver arguments as it is (`nzpy.py` lines 72-75:
+`opts.update(url.query)`). A value such as `?securityLevel=2` therefore
+reaches `connect()` as the string `'2'`, and the nzpy handshake raises
+`struct.error` (`handshake.py` line 262). We measured that error on our build
+before the fix, which has the same code. The URL form of the option never
+worked, and the same holds for any other typed option. The dialect now
+converts each query value by the type of the option's default in `connect()`,
+and a wrong type or a repeated option raises an error with the option
+name. We checked it live on NPS 7.2 and NPS 11.2: `?securityLevel=2` gives a TLS
+session, and `?securityLevel=1&tcp_keepalive=false` gives a cleartext session
+with keepalive off.
+
 **nzalchemy typed results.** Every typed fetch of a DateTime, Date, Time or
 float Numeric column raised `AttributeError`, because the result processors
 were defined but never exported. Once that was fixed, a second bug appeared:
@@ -425,6 +438,20 @@ dead connection held a CPU core at 100% until the process ended. `close()`
 left the TLS socket open after an upgrade. A refused login on NPS 11.2.1.14
 was reported as "server closed the connection", so a wrong password looked
 like a dead server.
+
+**A dead peer is found after hours (nzpy).** NPS sends no signal when a
+connection dies, for example behind a firewall that drops idle flows. nzpy
+sets only `SO_KEEPALIVE` (`core.py` lines 1228-1230) and no timing, so the
+operating system decides. On Linux the first probe goes out after 7200 s
+of idle time. A pool or a long gap between statements finds the loss only at
+the next statement, and a blocking read can wait for a long time. The driver
+now sets the idle time (60 s), the interval (15 s) and the probe count (4)
+through the options `tcp_keepalive_idle`, `tcp_keepalive_interval` and
+`tcp_keepalive_count`, so a dead peer is found in about two minutes. On
+older Windows the count cannot be set, and the driver logs a warning. We
+read the socket options back on NPS 7.2 and NPS 11.2, with and without TLS.
+We did not cut a live link to watch the probes act, so the detection time
+is the arithmetic of the settings.
 
 **A failed unload hangs (nzpy).** In an external-table unload, the server
 names the client-side file and waits for the client's status before it sends
@@ -660,11 +687,42 @@ opposites, and throws SQLSTATE 22018 for other text. These ran live on both
 appliances (15 of 15 and 16 of 16 checks). A check in DBeaver itself is still
 owed.
 
+**A failed local-file load keeps the session.** When a client file for an
+external table cannot be opened, or fails to read, the driver sends the
+server an error frame. Earlier builds sent the status, a message and the file
+name. We measured on NPS 11.2 with a raw wire capture that the server reads
+exactly 12 bytes after the status and treats the rest as a new command, so
+it ended the session. The driver now sends a fixed 12-byte frame with no path
+and no operating-system text, reads the server's answer to the end, and keeps
+the connection. The error that the caller sees names the local reason, the
+file and the server's text. A watchdog sends a cancel at 10 s and again at
+20 s before it closes the socket, in the order that keeps NPS 7.2 safe. We
+tested a missing file, a refused path, a read error after one 8 MiB block and a
+failed load in a transaction on NPS 11.2, and a missing file on NPS 7.2. The
+same session ran the next query. The watchdog against a server that never
+ends the load is proven only against a fake server.
+
+**TCP keepalive.** Keepalive is on by default with an idle time of 60 s, an
+interval of 15 s and 4 probes (`tcpKeepAliveIdle`, `tcpKeepAliveInterval`,
+`tcpKeepAliveCount`). `tcpKeepAlive=false` turns it off. The driver sets the
+values through `jdk.net.ExtendedSocketOptions` where the JDK and the platform
+allow it. Otherwise keepalive stays on with the operating-system values, and
+the driver logs one warning. A bad value gives SQLSTATE HY024 before a socket
+opens. We read the options back from the real socket on both appliances, with
+and without TLS (42 checks). A real dead peer found by keepalive is not tested.
+
+**Precision and scale in result metadata.** `ResultSetMetaData` now reports
+precision, scale and display size for NUMERIC, CHAR, VARCHAR, NCHAR, NVARCHAR
+and VARBINARY columns, and for the fixed-size types. The driver keeps the type
+modifier of the row description. The modifier has a server header: 16 bytes on
+NPS 11.2 and 12 bytes on NPS 7.2, as we measured. The driver measures the
+header at login. When it cannot, it reports 0, "not known". The values equal
+`getColumns` COLUMN_SIZE (122 checks on both appliances).
+
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a
-silent wrong answer. `ResultSetMetaData` does not report precision, scale or
-nullability yet, because the driver does not keep the type modifier of the
-row description.
+silent wrong answer. `ResultSetMetaData.isNullable` still reports "unknown",
+because the row description has no nullability flag.
 
 ## How we found them
 
