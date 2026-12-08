@@ -171,7 +171,7 @@ class _StubConnection(object):
         self._sock = object()
         self.sent = []
 
-    def execute(self, cursor, operation, args):
+    def execute(self, cursor, operation, args, stream_rows=0):
         self.sent.append(operation)
 
 
@@ -390,7 +390,7 @@ class _Probe:
     def cursor(self):
         return types.SimpleNamespace(fetchone=lambda: (self.version,))
 
-    def execute(self, cursor, sql, args):
+    def execute(self, cursor, sql, args, stream_rows=0):
         self.calls += 1
         if self.errors:
             raise self.errors.pop(0)
