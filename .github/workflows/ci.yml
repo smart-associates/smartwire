@@ -172,8 +172,13 @@ jobs:
         run: |
           pip install pyarrow
           python smartwire-singer/test/connect_options_55_test.py
+          python smartwire-singer/test/tap_444_test.py
+          python smartwire-singer/test/target_444_test.py
           python smartwire-airbyte/test/connect_options_55_test.py
+          python smartwire-airbyte/test/source_445_test.py
+          python smartwire-airbyte/test/destination_445_test.py
           python smartwire-arrow/test/connect_options_55_test.py
+          python smartwire-arrow/test/types_443_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
