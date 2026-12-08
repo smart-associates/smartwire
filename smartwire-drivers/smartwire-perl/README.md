@@ -143,6 +143,16 @@ $c->do("CREATE EXTERNAL TABLE '/data/out.dat' " .
        "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t");
 ```
 
+A failed load of a local file (a missing file, an unreadable file, a refused
+path) does not close the connection. The driver sends the server the fixed
+12-byte EXTAB_ERROR frame, which holds no path and no error text. The statement
+then dies with the local reason and the server text, for example
+`external table load failed: cannot open /data/in.dat: No such file or
+directory (file '/data/in.dat'); server: Transaction rolled back by client`.
+The next statement runs on the same connection. If the server does not end the
+failed load, the driver sends a cancel at half of `$Smart::Wire::Client::DRAIN_SECONDS`
+(10 s) and another at the full deadline, then closes the connection.
+
 CPAN publication coming soon. Until then: `use lib` this repo's `lib/`.
 
 ---
