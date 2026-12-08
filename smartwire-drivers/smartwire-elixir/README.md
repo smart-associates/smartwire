@@ -44,10 +44,19 @@ Transactions, empty SQL and several statements (#237):
   The driver sends nothing. A text with only `;` or only comments goes to
   the server and gives an empty result (`query_multi/2` gives `[]`), as in
   the C driver.
-- A failure before the server is ready again (an unknown or malformed
-  message, an external-table abort, a local file error) closes the
-  connection. The error ends with "the connection is closed", and later
-  calls return `{:error, "connection is closed"}`. Open a new connection.
+- A failure before the server is ready again:
+  - At a message boundary (an external-table parser abort, a whole message
+    of an unknown type, a row before its row descriptor), the driver sends
+    the cancel request and reads to the end of the answer within the drain
+    deadline (10 s). The connection stays open and the call returns the
+    error.
+  - Inside a message (a malformed message, a local file error in an
+    external-table exchange), or when that drain fails, the driver closes
+    the connection. The error ends with "the connection is closed", and
+    later calls return `{:error, "connection is closed"}`. Open a new
+    connection.
+  - In both cases an open transaction becomes `:failed`, or ends with the
+    closed connection. A later call never reads the answer of an older one.
 - `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
   `{:ok, [result_a, result_b]}`, one result per statement in order. An error
   in any statement returns `{:error, message}`; the statements before it ran.

@@ -49,8 +49,22 @@ defmodule FakeNps237 do
   end
 
   defp main(s, st) do
-    receive do after 50 -> :ok end
-    login(s, "")
+    {:ok, head} = :gen_tcp.recv(s, 8, 30_000)
+
+    case head do
+      <<16::signed-32, 80_877_102::signed-32>> ->
+        # CancelRequest: record it, then close (the server's sign that it is applied)
+        {:ok, _} = :gen_tcp.recv(s, 8, 5_000)
+        Agent.update(st, &%{&1 | seen: ["CANCEL" | &1.seen]})
+        :gen_tcp.close(s)
+
+      _ ->
+        main_conn(s, st, head)
+    end
+  end
+
+  defp main_conn(s, st, head) do
+    login(s, head)
     :ok = :gen_tcp.send(s, "R" <> <<0::32>> <> msg("K", <<1::signed-32, 2::signed-32>>) <> msg("Z"))
     loop(s, st, "")
   end
@@ -68,7 +82,9 @@ defmodule FakeNps237 do
       {i, 1} ->
         <<"P", _::binary-size(4), sql::binary-size(i - 5), 0, rest::binary>> = buf
         unless String.starts_with?(sql, "set "), do: Agent.update(st, &%{&1 | seen: [sql | &1.seen]})
-        :gen_tcp.send(s, answer(st, sql) <> msg("Z"))
+        # "xstuck": an 'x' frame and then nothing (the drain cannot reach 'Z')
+        out = if sql == "xstuck", do: "x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32>>, else: answer(st, sql) <> msg("Z")
+        :gen_tcp.send(s, out)
         loop(s, st, rest)
 
       :nomatch ->
@@ -110,8 +126,14 @@ defmodule FakeNps237 do
       # 'x' (parser abort) with its marker and int32, then the E and Z that
       # follow it on the wire: a driver that does not close reads them later
       sql == "xframe" -> {"x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32>> <> err("parser abort"), false}
+      # 'x', then a frame with a negative length: the drain itself fails
+      sql == "xbad" -> {"x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32>> <> "N" <> <<0xFF, 0xFF, 0xFF, 0xFF, -5::signed-32>>, false}
       # a row descriptor that says 1 column and has no column: a MatchError
       sql == "badt" -> {msg("T", <<1::16>>) <> ctag("SELECT"), true}
+      # a whole frame of an unknown type, then the normal end
+      sql == "unknownq" -> {msg("q", "zz") <> ctag("SELECT"), true}
+      # a row before its row descriptor, then the normal end
+      sql == "dfirst" -> {msg("D", <<0x80, 5::signed-32>> <> "7") <> ctag("SELECT"), true}
       sql == "aborttag" -> {notice("current transaction is aborted") <> ctag("*ABORT STATE*"), true}
       String.starts_with?(sql, "rollback") ->
         set.(%{in_tx: false, aborted: false, pending: 0})
@@ -251,20 +273,68 @@ IO.puts("ok #237 query_multi returns every result in order; an error in the midd
 
 SmartWire.close(c)
 
-# 9. A failure before 'Z' that is not a cancel (an 'x' frame, an unknown or
-# malformed frame) leaves the stream at an unknown position. The driver must
-# close the connection, so a later call never reads the answer of an older one.
-for {bad, what} <- [{"xframe", "an 'x' frame"}, {"badt", "a malformed 'T' frame (MatchError)"}] do
-  {:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
-  r = SmartWire.query(c, bad)
-  check.(match?({:error, m} when is_binary(m), r) and String.ends_with?(elem(r, 1), "the connection is closed"),
-         "#{what}: an error that ends with 'the connection is closed' expected, got #{inspect(r)}")
-  for _ <- 1..2 do
-    r = SmartWire.query(c, "select 1 as a")
-    check.(match?({:error, "connection is closed"}, r), "after #{what}: 'connection is closed' expected, got #{inspect(r)}")
+# 9. A failure before 'Z' that is not a cancel. At a message boundary ('x'
+# parser abort, a whole frame of an unknown type, a row before its
+# descriptor) the driver sends the cancel, drains to 'Z' and keeps the
+# connection. Inside a message (a malformed frame) it closes. The next call
+# must get its own answer or "connection is closed", NEVER an older answer.
+next_ok = fn c, what ->
+  for v <- ["1", "2"] do
+    r = SmartWire.query(c, "select #{v} as a")
+    check.(r == {:error, "connection is closed"} or match?({:ok, %{rows: [[^v]]}}, r),
+           "after #{what}: select #{v} must return #{v} or 'connection is closed', got #{inspect(r)}")
   end
-  SmartWire.close(c)
-  IO.puts("ok #237 #{what} closes the connection; later calls get 'connection is closed'")
 end
+
+for {bad, what, want, keep} <- [
+      {"xframe", "an 'x' frame", "external table: cancelled by server (parser abort)", true},
+      {"unknownq", "an unknown frame", "unexpected message type 113", true},
+      {"dfirst", "'D' before 'T'", "'D' before 'T'", true},
+      {"badt", "a malformed 'T' frame (MatchError)", nil, false}
+    ] do
+  {:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+  {:ok, _} = SmartWire.query(c, "begin")
+  FakeNps237.clear(st)
+  r = SmartWire.query(c, bad)
+  check.(match?({:error, m} when is_binary(m), r), "#{what}: an error expected, got #{inspect(r)}")
+
+  if keep do
+    check.(r == {:error, want}, "#{what}: error #{inspect(want)} and an open connection expected, got #{inspect(r)}")
+    check.("CANCEL" in FakeNps237.seen(st), "#{what}: the driver must send the cancel request: #{inspect(FakeNps237.seen(st))}")
+    check.(SmartWire.transaction_status(c) == :failed, "#{what}: the open transaction must be :failed")
+    {:ok, _} = SmartWire.query(c, "rollback")
+  else
+    check.(String.ends_with?(elem(r, 1), "the connection is closed"), "#{what}: 'the connection is closed' expected, got #{inspect(r)}")
+  end
+
+  next_ok.(c, what)
+  SmartWire.close(c)
+  IO.puts("ok #237 #{what}: #{if keep, do: "cancel, drain, connection kept", else: "connection closed"}; no stale answer")
+end
+
+# 10. The drain after a boundary failure does not reach 'Z': the driver closes
+# only after the cancel request and the full drain deadline.
+Application.put_env(:smart_wire, :cancel_drain_ms, 1_500)
+{:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+FakeNps237.clear(st)
+t0 = System.monotonic_time(:millisecond)
+r = SmartWire.query(c, "xstuck")
+el = System.monotonic_time(:millisecond) - t0
+check.(match?({:error, "external table: cancelled by server (parser abort); the drain" <> _}, r) and
+         String.ends_with?(elem(r, 1), "the connection is closed"),
+       "stuck drain: a close after the drain expected, got #{inspect(r)}")
+check.("CANCEL" in FakeNps237.seen(st), "stuck drain: the cancel must come before the close: #{inspect(FakeNps237.seen(st))}")
+check.(el >= 1_400, "stuck drain: the close must wait for the drain deadline, took #{el} ms")
+next_ok.(c, "a stuck drain")
+SmartWire.close(c)
+
+{:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+r = SmartWire.query(c, "xbad")
+check.(match?({:error, m} when is_binary(m), r) and String.ends_with?(elem(r, 1), "the connection is closed"),
+       "failed drain: a close expected, got #{inspect(r)}")
+next_ok.(c, "a failed drain")
+SmartWire.close(c)
+IO.puts("ok #237 a drain that fails on a bad frame closes the connection; no stale answer")
+IO.puts("ok #237 a drain that cannot reach 'Z': cancel, close after #{el} ms; no stale answer")
 
 IO.puts("ALL #237 TESTS PASSED")

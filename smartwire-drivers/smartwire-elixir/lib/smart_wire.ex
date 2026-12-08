@@ -332,10 +332,12 @@ defmodule SmartWire do
         cond do
           !Process.get({__MODULE__, :cancelled}) and Process.get({__MODULE__, :busy}) ->
             # (#237, as C sw_close_broken) The SQL was sent, but a failure
-            # before 'Z' (an 'x' frame, an unknown or malformed frame, a local
-            # file error) left the stream at an unknown position. Close, so
-            # that no later call reads the answer of this one. The server
-            # rolls back an open transaction when the session ends.
+            # inside a message before 'Z' (a malformed frame, a local file
+            # error in an external-table exchange) left the stream at an
+            # unknown position. Close, so that no later call reads the answer
+            # of this one. The server rolls back an open transaction when the
+            # session ends. A failure at a message boundary is recovered
+            # before it gets here (recover_at_boundary/2).
             close_now(conn)
             {:error, "#{e.message}; the connection is closed"}
 
@@ -1178,7 +1180,7 @@ defmodule SmartWire do
         # PG-style row: null bitmap (MSB first) + length-prefixed values.
         # On our UTF-8 session every 'D'-format value is UTF-8.
         body = read_body(conn)
-        res || raise Error, message: "'D' before 'T'"
+        res || recover_at_boundary(conn, "'D' before 'T'")
         n = length(res.columns)
         bm_bytes = div(n + 7, 8)
         <<bm::binary-size(bm_bytes), rest::binary>> = body
@@ -1202,8 +1204,8 @@ defmodule SmartWire do
 
       ?Y ->
         body = read_body(conn)
-        res || raise Error, message: "'Y' before 'T'"
-        dbos || raise Error, message: "'Y' before 'X'"
+        res || recover_at_boundary(conn, "'Y' before 'T'")
+        dbos || recover_at_boundary(conn, "'Y' before 'X'")
         row = SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns))
         recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
 
@@ -1255,15 +1257,53 @@ defmodule SmartWire do
 
       ?x ->
         read_n(conn, 4)
-        raise Error, message: "external table: cancelled by server (parser abort)"
+        # The server sends E and Z after it (#237 review).
+        recover_at_boundary(conn, "external table: cancelled by server (parser abort)")
 
       ?e ->
         ext_receive_log_file(conn)
         recv_loop(conn, res, dbos, count, unload)
 
       other ->
-        raise Error, message: "unexpected message type #{other}"
+        # (#237 review) A whole frame of an unknown type ends at a message
+        # boundary, so the stream can be recovered. A length outside the
+        # limits means the stream is not where we think: query_multi/2 closes.
+        <<len::signed-32>> = read_n(conn, 4)
+
+        if len < 0 or len > @ext_max_block_size,
+          do: raise(Error, message: "unexpected message type #{other} with length #{len}")
+
+        read_n(conn, len)
+        recover_at_boundary(conn, "unexpected message type #{other}")
     end
+  end
+
+  # (#237 review, the rule of Python _recover_stream and #188) A failure at a
+  # message boundary: the statement may still run on the server, and a close
+  # under a running statement restarts NPS 7.2. So send the cancel request,
+  # read to 'Z' within the drain deadline, keep the connection and raise the
+  # failure. If the drain fails, close (the statement then had the full drain
+  # deadline to end) and say so. Either way an open transaction is failed.
+  defp recover_at_boundary(conn, msg) do
+    if tx_open?(conn), do: set_tx(conn, 1, 1)
+    if conn.backend, do: send_cancel(conn)
+
+    unless Process.get({__MODULE__, :deadline}),
+      do: Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + drain_ms())
+
+    try do
+      drain_to_ready(conn)
+    rescue
+      e ->
+        close_now(conn)
+        # the close is done: query_multi/2 must not add a second note
+        Process.delete({__MODULE__, :busy})
+
+        raise Error,
+          message: "#{msg}; the drain to ReadyForQuery failed (#{Exception.message(e)}); the connection is closed"
+    end
+
+    raise Error, message: msg
   end
 
   # After a server error: consume the stream up to ReadyForQuery so the
