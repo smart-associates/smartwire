@@ -56,24 +56,65 @@ class SmartWireException extends \RuntimeException
     public function getResults(): array { return $this->results; }
 }
 
-/** (#175) The result of one statement of a queryMulti() call. */
+/**
+ * (#175) The result of one statement of a queryMulti() or queryResult() call.
+ * (#235) It keeps every value by column position, so two columns with the
+ * same name ("SELECT 1 AS a, 2 AS a") lose nothing: use getValues().
+ */
 final class SmartWireResult
 {
-    private array $rows;
+    /** @var list<list<?string>> */
+    private array $values;
     private array $columns;
     private ?string $tag;
     private int $updateCount;
 
-    public function __construct(array $rows, array $columns, ?string $tag, int $updateCount)
+    /**
+     * @param list<list<?string>> $values the rows, each a list of values in column order
+     * @param list<string> $columns the column names in order
+     */
+    public function __construct(array $values, array $columns, ?string $tag, int $updateCount)
     {
-        $this->rows = $rows;
+        $this->values = $values;
         $this->columns = $columns;
         $this->tag = $tag;
         $this->updateCount = $updateCount;
     }
 
-    /** @return list<array<string,?string>> rows keyed by column name, as query() gives them */
-    public function getRows(): array { return $this->rows; }
+    /**
+     * @return list<array<string,?string>> rows keyed by column name, as query() gives them
+     * @throws SmartWireException when two columns have the same name. A row
+     *         keyed by name can hold only one of them, so the other value
+     *         would be lost in silence. getValues() keeps both; or give each
+     *         column its own name with AS.
+     */
+    public function getRows(): array
+    {
+        $seen = [];
+        foreach ($this->columns as $i => $name) {
+            if (isset($seen[$name])) {
+                throw new SmartWireException(sprintf(
+                    'the result has two columns named "%s" (column %d and column %d); rows keyed '
+                    . 'by name would lose a value. Give each column its own name with AS, or use '
+                    . 'queryResult() and getValues() to read the values by position',
+                    $name, $seen[$name] + 1, $i + 1));
+            }
+            $seen[$name] = $i;
+        }
+        $rows = [];
+        foreach ($this->values as $vals) {
+            $rows[] = array_combine($this->columns, $vals);
+        }
+        return $rows;
+    }
+
+    /**
+     * (#235) The rows as lists of values in column order: $values[$row][$col],
+     * with the names in getColumns(). This works also when two columns
+     * have the same name. Values are strings; null = SQL NULL.
+     * @return list<list<?string>>
+     */
+    public function getValues(): array { return $this->values; }
 
     /** @return list<string> the column names in order; [] for DDL/DML */
     public function getColumns(): array { return $this->columns; }
@@ -403,14 +444,12 @@ final class SmartWire
      *         closed") and every later call throws "connection closed".
      *         Also thrown, with nothing sent, for empty or blank SQL and for
      *         a statement in a failed transaction (see transactionStatus()).
+     *         (#235) Also thrown, after the statement ran, when two columns
+     *         have the same name: use queryResult() for such a statement.
      */
     public function query(string $sql): array
     {
-        $this->notices = [];
-        $this->requireOpen();
-        self::refuseNulInSql($sql);
-        return $this->afterCall(
-            fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
+        return $this->queryResult($sql)->getRows();
     }
 
     /**
@@ -521,8 +560,24 @@ final class SmartWire
      * Run a query with '?' placeholders bound by smartwire's injection-safe
      * client-side interpolation (quotes doubled; NULL entry = SQL NULL).
      * @param list<?scalar> $params
+     * @return list<array<string,?string>> rows keyed by column name, as query()
+     * @throws SmartWireException as query(), also for duplicate column names
      */
     public function queryParams(string $sql, array $params): array
+    {
+        return $this->queryResult($sql, $params)->getRows();
+    }
+
+    /**
+     * (#235) Run a statement, with optional '?' parameters as queryParams(),
+     * and return its whole result: getValues() gives each row as a list in
+     * column order, getColumns() the names, getTag() and getUpdateCount()
+     * the command tag and the count. Use it when two columns can have the
+     * same name: query() and queryParams() key a row by name and throw then.
+     * For a multi-statement text it gives the result that query() gives.
+     * @param list<?scalar> $params
+     */
+    public function queryResult(string $sql, array $params = []): SmartWireResult
     {
         $ffi = self::$ffi;
         // (#175) Clear the notices of the previous call first, also when this
@@ -533,9 +588,10 @@ final class SmartWire
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
-        // same result — so degrade to the plain query path.
+        // same result — so use the plain query path.
         if ($n === 0) {
-            return $this->query($sql);
+            return $this->afterCall(
+                fn() => $this->collect($ffi->smartwire_query($this->conn, $sql), $sql));
         }
         // Build a C char*[] of the string-rendered params; null stays NULL
         // so smartwire emits SQL NULL. Keep the per-param buffers alive until
@@ -581,7 +637,9 @@ final class SmartWire
     /** DDL/DML helper: the affected-row count (0 when the tag carries none). */
     public function execute(string $sql): int
     {
-        $this->query($sql);
+        // queryResult(), not query(): execute() discards the rows, so two
+        // columns with the same name are no error here (#235).
+        $this->queryResult($sql);
         return max(0, $this->updateCount());
     }
 
@@ -658,8 +716,8 @@ final class SmartWire
         }
     }
 
-    /** Turn a smartwire smartwire_result* into PHP rows and free it; throw on NULL. */
-    private function collect($res, string $sql): array
+    /** Turn a smartwire smartwire_result* into a SmartWireResult and free it; throw on NULL. */
+    private function collect($res, string $sql): SmartWireResult
     {
         // A failed statement returns a NULL smartwire_result*, which PHP FFI may
         // surface as either PHP null or a CData NULL pointer — treat both as
@@ -667,7 +725,7 @@ final class SmartWire
         if (self::isNullPtr($res)) {
             throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
         }
-        return $this->toResult($res)->getRows();
+        return $this->toResult($res);
     }
 
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
@@ -681,6 +739,8 @@ final class SmartWire
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
             }
+            // (#235) Keep the values by position. A row keyed by name kept
+            // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
                 $row = [];
@@ -688,7 +748,7 @@ final class SmartWire
                     // cstr() maps a NULL char* to PHP null (= SQL NULL) and a
                     // non-null one to a UTF-8 string, across PHP versions that
                     // return char* as either CData or an auto-converted string.
-                    $row[$names[$c]] = self::cstr($ffi->smartwire_value($res, $r, $c));
+                    $row[] = self::cstr($ffi->smartwire_value($res, $r, $c));
                 }
                 $rows[] = $row;
             }

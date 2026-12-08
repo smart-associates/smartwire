@@ -179,6 +179,30 @@ Offline test: `php -d ffi.enable=1 test/multi_result_test.php`. Live test:
 `test/multi_result_e2e.php` with `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`,
 `SMARTWIRE_TEST_PASSWORD` and `SMARTWIRE_TEST_DB`.
 
+## Errors instead of lost data (#235)
+
+- Every call after `close()` throws `SmartWireException: connection closed`.
+  Only `close()`, `tlsInfo()` (null), `transactionStatus()` (`TX_IDLE`) and
+  `notices()` give a value.
+- SQL text with a NUL byte is refused before the send. libsmartwire reads
+  the text only to the first NUL, so the rest of the statement would be
+  lost. A parameter value with a NUL byte is refused for the same reason.
+- `query()` and `queryParams()` key each row by column name. When two
+  columns have the same name (`SELECT 1 AS a, 2 AS a`), they throw: a row
+  keyed by name can hold only one value. Use `queryResult()` for such a
+  statement. Its `getValues()` gives each row as a list in column order,
+  and `getColumns()` gives the names:
+
+```php
+$r = $nz->queryResult('SELECT 1 AS a, 2 AS a');
+var_dump($r->getColumns());   // ["A", "A"]
+var_dump($r->getValues());    // [["1", "2"]]
+```
+
+`getRows()` of a `queryMulti()` result throws in the same case;
+`getValues()` always works. `execute()` discards the rows, so duplicate
+names are no error there.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
 | Capability | Status |

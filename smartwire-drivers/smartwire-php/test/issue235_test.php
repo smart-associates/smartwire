@@ -235,6 +235,40 @@ try {
     finish($nz, $pid, $log);
 }
 
+/* ---- 3. duplicate column names never lose a value in silence ---- */
+[$nz, $pid, $log] = open($lib);
+try {
+    $e = raises(fn() => $nz->query('SELECT 1 AS A, 2 AS A'));
+    check($e !== null && str_contains($e->getMessage(), '"A"') && str_contains($e->getMessage(), 'getValues'),
+          'query() refuses rows keyed by a duplicate column name (' . ($e ? $e->getMessage() : 'no error') . ')');
+    $e = raises(fn() => $nz->queryParams('SELECT 1 AS A, 2 AS A WHERE 1 = ?', ['1']));
+    check($e !== null && str_contains($e->getMessage(), '"A"'),
+          'queryParams() refuses rows keyed by a duplicate column name');
+
+    // queryResult() keeps every column: values by position, names in order.
+    $r = $nz->queryResult('SELECT 1 AS A, 2 AS A');
+    check($r->getColumns() === ['A', 'A'], 'queryResult() lists both columns');
+    check($r->getValues() === [['1', '2']], 'getValues() keeps both values by position');
+    check($r->getTag() === 'SELECT', 'queryResult() gives the command tag');
+    $r = $nz->queryResult('SELECT 1 AS A, 2 AS A WHERE 1 = ?', ['1']);
+    check($r->getValues() === [['1', '2']], 'queryResult() with params keeps both values');
+    $r = $nz->queryResult('SELECT 1 AS A, 2 AS B');
+    check($r->getRows() === [['A' => '1', 'B' => '2']] && $r->getValues() === [['1', '2']],
+          'getRows() and getValues() agree for unique names');
+
+    // queryMulti() still returns: only getRows() of the duplicate result throws.
+    $res = $nz->queryMulti('SELECT 1 AS A, 2 AS A');
+    check(count($res) === 1 && $res[0]->getValues() === [['1', '2']],
+          'queryMulti() keeps both values of duplicate columns');
+    check(raises(fn() => $res[0]->getRows()) !== null, 'getRows() of a duplicate result throws');
+
+    // execute() discards the rows, so duplicate names are no error there.
+    $e = raises(fn() => $nz->execute('SELECT 1 AS A, 2 AS A'));
+    check($e === null, 'execute() accepts a statement with duplicate column names');
+} finally {
+    finish($nz, $pid, $log);
+}
+
 if ($failed) {
     fwrite(STDERR, "$failed check(s) FAILED\n");
     exit(1);
