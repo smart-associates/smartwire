@@ -19,7 +19,7 @@ public class Decode357E2E {
         {"INTERVAL", "'04:05:06.25'"},
         {"DATE", "'0001-01-01 BC'"}, {"DATE", "'0044-03-15 BC'"}, {"DATE", "'0001-01-01'"}, {"DATE", "'2024-02-29'"},
         {"TIMESTAMP", "'0044-03-15 10:00:00 BC'"}, {"TIMESTAMP", "'2024-06-01 12:34:56.789'"},
-        {"NCHAR(10)", "'abc'"}, {"NCHAR(10)", "''"}, {"NCHAR(40)", "'ab'"}, {"NCHAR(5)", "'\u00e4\u00f6\u00fc'"},
+        {"NCHAR(10)", "'abc'"}, {"NCHAR(10)", "''"}, {"NCHAR(40)", "'ab'"}, {"NCHAR(5)", "'\u00e4\u00f6\u00fc'"}, {"NCHAR(4)", "'\uD83D\uDE00a'"},
     };
 
     public static void main(String[] a) throws Exception {
@@ -38,7 +38,7 @@ public class Decode357E2E {
                     try {
                         exec(c, "CREATE TABLE SW357_T (V " + cs[0] + ")");
                         exec(c, "INSERT INTO SW357_T VALUES (" + cs[1] + ")");
-                        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT V, V::VARCHAR(100) FROM SW357_T")) {
+                        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT V, V::" + (cs[0].startsWith("NCHAR") ? "NVARCHAR" : "VARCHAR") + "(100) FROM SW357_T")) {
                             rs.next();
                             String got = rs.getString(1), want = rs.getString(2);
                             // The server's ::VARCHAR of a BC timestamp drops ":00" seconds

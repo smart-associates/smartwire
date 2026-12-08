@@ -1271,10 +1271,13 @@ public final class WireConnection {
     private static String trimFloat(String s){ return s.endsWith(".0") ? s.substring(0,s.length()-2) : s; }
 
     /** #357: NCHAR(n) pads to n characters. The descriptor size of an
-     *  NCHAR column is the declared width in characters (measured: NCHAR(10)
-     *  gives 10). The old flen/4 padded NCHAR(10) to 2 characters. */
+     *  NCHAR column is the declared width in characters (measured on NPS 7.2
+     *  and 11.2: NCHAR(10) gives 10; see also #376). The old flen/4 padded
+     *  NCHAR(10) to 2 characters. The count is in code points, not UTF-16
+     *  units, so an emoji (a surrogate pair) counts as one character. */
     static String padNchar(String s,int width){
-        return s.length()<width ? s+" ".repeat(width-s.length()) : s;
+        int n=s.codePointCount(0,s.length());
+        return n<width ? s+" ".repeat(width-n) : s;
     }
 
     /** #357: the civil date as NPS prints it. j2date gives the astronomical

@@ -29,6 +29,10 @@ public class Decode357Test {
         eq("nchar(10) abc", "abc       ", WireConnection.padNchar("abc", 10));
         eq("nchar(10) empty", "          ", WireConnection.padNchar("", 10));
         eq("nchar(40) ab", 40, WireConnection.padNchar("ab", 40).length());
+        String emoji = new String(Character.toChars(0x1F600));   // one character, two UTF-16 units
+        eq("nchar(5) emoji+a pads to 5 code points", emoji + "a   ", WireConnection.padNchar(emoji + "a", 5));
+        String p = WireConnection.padNchar(emoji, 3);
+        eq("nchar(3) emoji has 3 code points", 3, p.codePointCount(0, p.length()));
         System.out.println("[OK] Decode357Test: " + checks + " checks passed");
     }
 
