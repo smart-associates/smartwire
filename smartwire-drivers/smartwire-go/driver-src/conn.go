@@ -888,6 +888,51 @@ func (s *scanner) SkipSpaces() (rune, bool) {
 	return r, ok
 }
 
+// nextWordHasEquals reports whether the unquoted word that starts at i holds
+// an "=" before the next space (#527).
+func nextWordHasEquals(rs []rune, i int) bool {
+	for ; i < len(rs) && !unicode.IsSpace(rs[i]); i++ {
+		switch rs[i] {
+		case '\\':
+			i++
+		case '=':
+			return true
+		}
+	}
+	return false
+}
+
+// errMissingEquals is the error for a word with no "=" (#527). A word that
+// looks like a URL is not shown: "netezza://u:secret@h/db" is a URL with a
+// scheme that the driver does not know, and it can hold the password. Other
+// words are shown only when they look like a key name.
+func errMissingEquals(word string) error {
+	if strings.Contains(word, "://") {
+		return fmterrorf("connection string: a URL must start with postgres:// or postgresql://; " +
+			"the text is not shown because it can contain a password")
+	}
+	if !safeToShow(word) {
+		return fmterrorf(`connection string: missing "=" after a word that is not a key name; ` +
+			"the word is not shown because it can contain a password")
+	}
+	return fmterrorf(`missing "=" after %q in connection info string`, word)
+}
+
+// safeToShow reports whether a DSN word or value can go into an error text:
+// only short words made of letters, digits, "_", "-", "." and "/" (#527).
+// Any other text can be a part of a password.
+func safeToShow(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	for _, r := range v {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' || r == '/') {
+			return false
+		}
+	}
+	return true
+}
+
 // parseOpts parses the options from name and adds them to the values.
 //
 // The parsing code is based on conninfo_parse from libpq's fe-connect.c
@@ -937,7 +982,7 @@ func parseOpts(name string, o values) error {
 			if afterBarePassword {
 				return errBarePassword()
 			}
-			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
+			return errMissingEquals(string(keyRunes))
 		}
 
 		// N4: check the word after a bare password here, before any branch
@@ -949,10 +994,23 @@ func parseOpts(name string, o values) error {
 		}
 
 		// Skip any whitespace after the =
+		afterEq := s.i
 		if r, ok = s.SkipSpaces(); !ok {
 			// If we reach the end here, the last value is just an empty string as per libpq.
 			o[key] = ""
 			break
+		}
+		// #527: "sslmode= password=x" (an empty variable in a template) made
+		// libpq-style parsing take "password=x" as the sslmode value. The
+		// password was then not sent, and the sslmode error showed it. When
+		// spaces follow the "=" and the next word is itself "key=value", the
+		// value is empty and the next word is the next key. "host = h" still
+		// works, because "h" has no "=".
+		if s.i-1 > afterEq && r != '\'' && nextWordHasEquals(s.s, s.i-1) {
+			o[key] = ""
+			s.i--
+			afterBarePassword = false
+			continue
 		}
 
 		afterBarePassword = key == "password" && r != '\''
