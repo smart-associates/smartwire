@@ -1222,8 +1222,9 @@ final class SmartWireConnection implements Connection {
     @Override public Savepoint setSavepoint(String name) throws SQLException { throw unsupported("setSavepoint"); }
     @Override public void rollback(Savepoint savepoint) throws SQLException { throw unsupported("rollback(savepoint)"); }
     @Override public void releaseSavepoint(Savepoint savepoint) throws SQLException { throw unsupported("releaseSavepoint"); }
-    @Override public Clob createClob() throws SQLException { throw unsupported("createClob"); }
-    @Override public Blob createBlob() throws SQLException { throw unsupported("createBlob"); }
+    /** #403: an empty in-memory Clob or Blob; setClob or setBlob sends its value as text or as x'..'. */
+    @Override public Clob createClob() throws SQLException { checkOpen(); return new Lobs.MemClob(""); }
+    @Override public Blob createBlob() throws SQLException { checkOpen(); return new Lobs.MemBlob(new byte[0]); }
     @Override public NClob createNClob() throws SQLException { throw unsupported("createNClob"); }
     @Override public SQLXML createSQLXML() throws SQLException { throw unsupported("createSQLXML"); }
     @Override public Array createArrayOf(String typeName, Object[] elements) throws SQLException { throw unsupported("createArrayOf"); }

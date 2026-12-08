@@ -133,6 +133,23 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     }
     @Override public java.io.InputStream getBinaryStream(String c) throws SQLException { return getBinaryStream(findColumn(c)); }
 
+    /** #403: the text of getString as a stream, Clob or Blob (NPS has no LOB type; the value is in memory). */
+    @Override public java.io.Reader getCharacterStream(int c) throws SQLException {
+        String v = getString(c);
+        return v == null ? null : new java.io.StringReader(v);
+    }
+    @Override public java.io.Reader getCharacterStream(String c) throws SQLException { return getCharacterStream(findColumn(c)); }
+    @Override public Clob getClob(int c) throws SQLException {
+        String v = getString(c);
+        return v == null ? null : new Lobs.MemClob(v);
+    }
+    @Override public Clob getClob(String c) throws SQLException { return getClob(findColumn(c)); }
+    @Override public Blob getBlob(int c) throws SQLException {
+        byte[] v = getBytes(c);
+        return v == null ? null : new Lobs.MemBlob(v);
+    }
+    @Override public Blob getBlob(String c) throws SQLException { return getBlob(findColumn(c)); }
+
     @Override public boolean getBoolean(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return false;
