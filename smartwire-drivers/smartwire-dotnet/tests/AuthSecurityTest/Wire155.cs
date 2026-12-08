@@ -49,6 +49,13 @@ internal static class Wire155
         public bool EndOnCancel;
         private readonly ManualResetEventSlim _cancelArrived = new(), _slowishEnded = new();
         public int BeginDelayMs, CommitDelayMs;
+        /// <summary>#248: "rollback-tag" answers COMMIT (COMMIT WORK, END)
+        /// with the tag ROLLBACK and discards the rows (a server-side
+        /// abort); "drop" reads COMMIT and closes the socket with no answer;
+        /// "commit-then-drop" commits the rows first, then closes.</summary>
+        public string? CommitMode;
+        internal static bool IsCommitText(string sql) =>
+            sql.Trim().ToUpperInvariant() is "COMMIT" or "COMMIT WORK" or "END";
         private readonly object _lk = new();
         private bool _busy, _cancelHit;
         public int CancelsApplied, CancelsDropped, CancelsIgnored;
@@ -141,6 +148,15 @@ internal static class Wire155
                         ns.Flush();
                         return;
                     }
+                    if (CommitMode is "drop" or "commit-then-drop" && IsCommitText(sql))
+                    {
+                        lock (_lk)
+                        {
+                            if (CommitMode == "commit-then-drop") Table.AddRange(_pending);
+                            _pending.Clear(); _inTx = false; _failed = false;
+                        }
+                        return; // the socket closes, the COMMIT gets no answer
+                    }
                     lock (_lk) _busy = true;
                     if (sql == "SLOW") Thread.Sleep(1500);
                     if (sql == "SLOWISH" && EndOnCancel) _cancelArrived.Wait(10000);
@@ -210,7 +226,7 @@ internal static class Wire155
                     o.Add(Tag("*ABORT STATE*"));
                     continue;
                 }
-                if (_failed && u != "ROLLBACK" && u != "COMMIT")
+                if (_failed && u != "ROLLBACK" && !IsCommitText(u))
                 {
                     o.Add(Notice("NOTICE:  current transaction is aborted, queries ignored until end of transaction block"));
                     o.Add(Tag("*ABORT STATE*"));
@@ -222,7 +238,12 @@ internal static class Wire155
                     _inTx = true;
                     o.Add(Tag("BEGIN"));
                 }
-                else if (u == "COMMIT")
+                else if (IsCommitText(u) && CommitMode == "rollback-tag")
+                {
+                    _pending.Clear(); _inTx = false; _failed = false;
+                    o.Add(Tag("ROLLBACK"));
+                }
+                else if (IsCommitText(u))
                 {
                     // NPS answers COMMIT of a failed transaction with the tag
                     // COMMIT and rolls it back.
@@ -319,14 +340,14 @@ internal static class Wire155
     }
 
     // ---- helpers ---------------------------------------------------------
-    private static SmartWireConnection Open(Nps f, string extra = "")
+    internal static SmartWireConnection Open(Nps f, string extra = "")
     {
         var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p{extra}");
         c.Open();
         return c;
     }
 
-    private static string Err(Action a)
+    internal static string Err(Action a)
     {
         try { a(); return "OK"; }
         catch (SmartWireException e) { return (e.SqlState is null ? "" : $"[{e.SqlState}] ") + e.Message; }
@@ -334,7 +355,7 @@ internal static class Wire155
         catch (Exception e) { return $"BAD {e.GetType().Name}: {e.Message}"; }
     }
 
-    private static string Scalar(SmartWireConnection c, string sql)
+    internal static string Scalar(SmartWireConnection c, string sql)
     {
         using var cmd = c.CreateCommand();
         cmd.CommandText = sql;
@@ -342,7 +363,7 @@ internal static class Wire155
         catch (Exception e) { return $"ERR {e.GetType().Name}: {e.Message}"; }
     }
 
-    private static string NonQuery(SmartWireConnection c, string sql)
+    internal static string NonQuery(SmartWireConnection c, string sql)
     {
         using var cmd = c.CreateCommand();
         cmd.CommandText = sql;
@@ -351,7 +372,7 @@ internal static class Wire155
         return e == "OK" ? n.ToString() : e;
     }
 
-    private static string Time(Func<string> f)
+    internal static string Time(Func<string> f)
     {
         var t = Task.Run(f);
         return t.Wait(10000) ? t.Result : "BAD hang";

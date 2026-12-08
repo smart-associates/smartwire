@@ -133,6 +133,16 @@ character two times for one quote (`Password="a""b"` gives `a"b`).
   ROLLBACK throws `SmartWireException` with `SqlState` 25P02 and is not
   sent. A COMMIT (API or SQL text) of such a transaction sends ROLLBACK and
   throws with `SqlState` 40000.
+- A COMMIT (`Commit()`, or COMMIT, COMMIT WORK or END as SQL text) that
+  the server answers with the tag ROLLBACK throws with `SqlState` 40000
+  "rolled back, not committed" (#248). NPS 7.2 and 11.2 refuse END as a
+  syntax error, and they answer the COMMIT of an aborted transaction with
+  the tag COMMIT; the driver's own tracking of failed statements catches
+  that case (40000, see above).
+- A connection lost during the COMMIT round trip throws with `SqlState`
+  08007 "commit outcome unknown" (#248). The COMMIT can have landed before
+  the loss. Check the data before you run the transaction again. The
+  driver sends no ROLLBACK on the lost connection.
 - `cmd.Notices`, `conn.Notices` and the reader's `Notices` hold the NOTICE
   texts of the last statement (at most 100). `conn.InfoMessage` fires for
   each statement that has notices. `ExecuteReader` of EXPLAIN or SHOW gives

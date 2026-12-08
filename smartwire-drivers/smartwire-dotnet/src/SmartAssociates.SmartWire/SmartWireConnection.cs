@@ -67,6 +67,11 @@ namespace SmartAssociates.SmartWire;
 /// transaction, every statement except ROLLBACK fails with SQLSTATE 25P02
 /// and is not sent, and a COMMIT (API or SQL) sends ROLLBACK and fails with
 /// SQLSTATE 40000. NPS runs every transaction as SERIALIZABLE.
+/// A COMMIT (API or SQL: COMMIT, COMMIT WORK, END) that the server answers
+/// with the tag ROLLBACK fails with SQLSTATE 40000 (#248). A connection lost
+/// during the COMMIT round trip fails with SQLSTATE 08007 "commit outcome
+/// unknown": the COMMIT can have landed, so check the data before you run
+/// the transaction again. The driver sends no ROLLBACK on a lost connection.
 ///
 /// Notices (#155): the server's NOTICE messages of the last statement (the
 /// EXPLAIN plan, a SHOW answer, GROOM progress) are in <see cref="Notices"/>
@@ -442,6 +447,15 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>True while a transaction is open on this connection.</summary>
     public bool InTransaction => _inTx;
 
+    internal const string RolledBackNotCommitted = "the transaction was rolled back, not committed";
+
+    /// <summary>#248: the error for a connection lost during the COMMIT
+    /// round trip. SQLSTATE 08007 (transaction resolution unknown).</summary>
+    internal static SmartWireException CommitOutcomeUnknown(Exception cause) => new(
+        "commit outcome unknown: the connection was lost during COMMIT, so the driver cannot know "
+      + "whether the server committed the transaction or rolled it back; check the data before you "
+      + "run the transaction again (" + cause.Message + ")", "08007", cause);
+
     internal const string AbortedText =
         "the transaction is aborted because an earlier statement failed; roll back";
 
@@ -460,10 +474,13 @@ public sealed class SmartWireConnection : DbConnection
         try
         {
             _notices = Array.Empty<string>();
+            string kw = FirstKeyword(sql);
+            // #248: COMMIT, COMMIT WORK and END all end the transaction with a commit.
+            bool commitText = kw is "COMMIT" or "END";
+            bool wasInTx = _inTx;
             if (_txFailed)
             {
-                string kw = FirstKeyword(sql);
-                if (kw == "COMMIT")
+                if (commitText)
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
@@ -478,8 +495,14 @@ public sealed class SmartWireConnection : DbConnection
             {
                 r = send(sql);
             }
-            catch (Exception) when (Wire.LastSent)
+            catch (Exception e) when (Wire.LastSent)
             {
+                // #248: the connection was lost during the COMMIT round trip.
+                // The COMMIT can have landed before the loss, so nobody knows
+                // the outcome: never say "rolled back". The transaction
+                // object must not say so later either.
+                bool commitLost = Wire.IsClosed && commitText && wasInTx;
+                if (commitLost) _apiTx?.Ended("COMMIT-UNKNOWN");
                 // #155 rule G: the state first, then the user's handler.
                 if (Wire.IsClosed) WireClosed();
                 // A client-side refusal at 'Z': the server statement ran, so
@@ -494,6 +517,7 @@ public sealed class SmartWireConnection : DbConnection
                 }
                 PublishNotices();
                 RollbackAfterCancel(sql);
+                if (commitLost) throw CommitOutcomeUnknown(e);
                 throw;
             }
             bool ignored = Track();
@@ -501,6 +525,12 @@ public sealed class SmartWireConnection : DbConnection
             PublishNotices();
             if (ignored)
                 throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
+            // #248: the server answered the COMMIT with the tag ROLLBACK (it
+            // aborted the transaction on its side). Track() ended the
+            // transaction state, so without this check the COMMIT read as a
+            // success. The first tag is the answer to the first statement.
+            if (commitText && Wire.LastTags.Count > 0 && Wire.LastTags[0] == "ROLLBACK")
+                throw new SmartWireException(RolledBackNotCommitted + ": the server answered COMMIT with ROLLBACK", "40000");
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
@@ -655,14 +685,21 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError)
+        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007")
         {
-            throw; // refused before the send: no state changed
+            throw; // busy: refused before the send; 08007: see Tracked (#248)
+        }
+        catch (Exception e) when (Wire.IsClosed)
+        {
+            // #248: the socket is closed, so a ROLLBACK cannot be sent and the
+            // outcome of the COMMIT is not known. Never claim a rollback.
+            throw CommitOutcomeUnknown(e);
         }
         catch (Exception e)
         {
-            // The outcome is not known: end the transaction, so the next
-            // statement starts clean, and never report a commit.
+            // The connection is alive and the COMMIT failed (a server error
+            // answer, or a failure before the send): end the transaction, so
+            // the next statement starts clean, and never report a commit.
             if (_inTx && !Wire.IsClosed)
             {
                 try { Tracked("ROLLBACK", TxSend); }
