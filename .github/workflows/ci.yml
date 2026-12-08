@@ -164,6 +164,7 @@ jobs:
           python smartwire-singer/test/connect_options_55_test.py
           python smartwire-airbyte/test/connect_options_55_test.py
           python smartwire-arrow/test/connect_options_55_test.py
+          python smartwire-arrow/test/types_443_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
