@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.22-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.27-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.6-py3-none-any.whl
 ```
 
@@ -175,7 +175,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `create_connect_args` now converts each option by the type of its default
   in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
   `ArgumentError` for a value that is not of that type.
-- Built against smartwire-python 1.17.6+smart.23.
+- Built against smartwire-python 1.17.6+smart.27.
 
 Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
 gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`
@@ -185,4 +185,4 @@ gives a cleartext session with keepalive off.
 
 - `Session` and `engine.begin()` rollback undoes the work after the first commit (#157). `do_begin` sends nothing and keeps the mode, so `isolation_level="AUTOCOMMIT"` is honoured; the driver sends `BEGIN` itself before the first statement.
 - The dialect detects a dead connection (`is_disconnect`, #186), so the pool drops it.
-- Built against smartwire-python 1.17.6+smart.21.
+- Built against smartwire-python 1.17.6+smart.27.
