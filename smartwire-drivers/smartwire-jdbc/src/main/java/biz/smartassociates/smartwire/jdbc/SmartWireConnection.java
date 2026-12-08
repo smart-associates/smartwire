@@ -729,6 +729,7 @@ final class SmartWireConnection implements Connection {
             throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         if (txFailed && !isRollback(sql)) throw aborted();
+        refuseDateStyle(sql);   // #478: before anything is sent
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
         if (!autoCommit && !inTx) connTracked("BEGIN");
@@ -752,6 +753,43 @@ final class SmartWireConnection implements Connection {
         String ignored = commitIgnoredNotice(sender.notices());
         if (ignored != null && hasCommit(sql)) throw commitIgnored(ignored);
         return r;
+    }
+
+    /**
+     * #478: the driver reads DATE and TIMESTAMP text only in the style that
+     * it sets at login (ISO). A SQL SET DATESTYLE to another style made every
+     * later getDate and getTimestamp of the connection fail, and a pool gave
+     * the broken connection to the next user. The session.datestyle property
+     * was already refused; the SQL path now gets the same rule. The allowed
+     * styles are the "allowed" values of the catalog row "datestyle" of
+     * session-settings.json. RESET DATESTYLE goes back to the server
+     * default. That is ISO on the lab appliances (measured), but a site can
+     * set another default, and the driver cannot see it; so RESET is refused too.
+     */
+    static void refuseDateStyle(String sql) throws SQLException {
+        java.util.List<String> sets = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.dateStyleSets(sql);
+        if (sets.isEmpty()) return;
+        java.util.List<String> allowed = dateStylesAllowed();
+        for (String v : sets) {
+            boolean ok = !v.isEmpty();
+            for (String part : v.split(",")) if (!allowed.contains(part)) ok = false;
+            if (!ok)
+                throw new SQLException((v.isEmpty() ? "RESET DATESTYLE" : "SET DATESTYLE " + v) + " is refused: the driver"
+                    + " reads dates and timestamps only in the style " + allowed + ", so every later date read of the"
+                    + " connection would fail. Nothing was sent to the server. Format dates in SQL with TO_CHAR instead.",
+                    "0A000");
+        }
+    }
+
+    private static java.util.List<String> dateStylesAllowed() throws SQLException {
+        for (SessionSettings.Row r : SessionSettings.shippedCatalog().rows)
+            if ("datestyle".equals(r.name) && r.allowed != null && !r.allowed.isEmpty()) {
+                java.util.List<String> up = new java.util.ArrayList<>();
+                for (String a : r.allowed) up.add(a.toUpperCase(java.util.Locale.ROOT));
+                return up;
+            }
+        throw new SQLException("session settings: the catalog has no 'datestyle' row with allowed values;"
+            + " the driver cannot check SET DATESTYLE", "XX000");
     }
 
     /** #282: the text has a COMMIT or END statement. */
