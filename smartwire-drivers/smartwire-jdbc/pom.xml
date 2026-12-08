@@ -219,6 +219,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Pool349Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Binary354Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.WireCap161Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.EmptyQuery149Test"

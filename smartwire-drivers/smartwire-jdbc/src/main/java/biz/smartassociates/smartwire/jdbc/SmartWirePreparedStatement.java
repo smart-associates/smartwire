@@ -137,7 +137,17 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setBigDecimal(int i, BigDecimal x) throws SQLException { set(i, x); }
     @Override public void setString(int i, String x) throws SQLException { set(i, x); }
     /** #331: the bytes go as a hex literal x'..' (see {@link #literal}); the array is copied at bind time. */
-    @Override public void setBytes(int i, byte[] x) throws SQLException { set(i, x == null ? null : x.clone()); }
+    @Override public void setBytes(int i, byte[] x) throws SQLException {
+        // #354: NPS holds at most 64000 bytes in a VARBINARY or ST_GEOMETRY.
+        // A longer value failed on the server with an error that echoed the
+        // whole hex literal (128 KB of text). Refuse it here with a short message.
+        if (x != null && x.length > MAX_BINARY)
+            throw new SQLDataException("setBytes: the value has " + x.length + " bytes; NPS VARBINARY holds at most "
+                + MAX_BINARY + " bytes", "22001");
+        set(i, x == null ? null : x.clone());
+    }
+    /** #354: the largest VARBINARY of NPS (measured: 64000 bytes go in on NPS 7.2 and 11.2, 64001 fail). */
+    static final int MAX_BINARY = 64000;
     @Override public void setDate(int i, Date x) throws SQLException { set(i, x); }
     @Override public void setTime(int i, Time x) throws SQLException { set(i, x); }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }

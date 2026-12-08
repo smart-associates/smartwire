@@ -95,7 +95,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
      * upper-case hex with no prefix (the form NPS hex_to_binary accepts).
      * getBytes is the way to read the raw bytes.
      */
-    private boolean isBinary(int c) { return meta.oid(c) == WireConnection.OID_VARBINARY; }
+    private boolean isBinary(int c) { return WireConnection.isBinaryOid(meta.oid(c)); }   // #354: also ST_GEOMETRY
 
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
@@ -114,12 +114,24 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         return v != null && isBinary(c) ? hex(v) : v;
     }
 
-    /** #331: the raw bytes of a VARBINARY column; text columns give their UTF-8 bytes. */
+    /**
+     * #331: the raw bytes of a VARBINARY or ST_GEOMETRY column. A text column
+     * gives its value in UTF-8, the client encoding of the session (#354): the
+     * driver has the decoded text, not the stored LATIN9 bytes. This is the
+     * same rule as PostgreSQL JDBC.
+     */
     @Override public byte[] getBytes(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return null;
         return v.getBytes(isBinary(c) ? java.nio.charset.StandardCharsets.ISO_8859_1 : java.nio.charset.StandardCharsets.UTF_8);
     }
+
+    /** #354: the bytes of getBytes as a stream (the driver holds the whole value in memory). */
+    @Override public java.io.InputStream getBinaryStream(int c) throws SQLException {
+        byte[] b = getBytes(c);
+        return b == null ? null : new java.io.ByteArrayInputStream(b);
+    }
+    @Override public java.io.InputStream getBinaryStream(String c) throws SQLException { return getBinaryStream(findColumn(c)); }
 
     @Override public boolean getBoolean(int c) throws SQLException {
         String v = cell(c);

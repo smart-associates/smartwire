@@ -69,6 +69,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Temporal359Test
   biz.smartassociates.smartwire.jdbc.Escape400Test
   biz.smartassociates.smartwire.jdbc.Pool349Test
+  biz.smartassociates.smartwire.jdbc.Binary354Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -128,6 +129,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Temporal359E2E:SMARTWIRE_TEST_HOSTS"
   # #349: isValid on a stalled relay, SQLSTATE of server errors, setReadOnly, setCatalog, getSchema.
   "biz.smartassociates.smartwire.jdbc.Pool349E2E:SMARTWIRE_TEST_HOSTS"
+  # #354: ST_GEOMETRY bytes from a table and a cast, 64000-byte VARBINARY, 64001 refused.
+  "biz.smartassociates.smartwire.jdbc.Binary354E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
