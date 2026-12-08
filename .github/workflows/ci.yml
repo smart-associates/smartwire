@@ -218,6 +218,7 @@ jobs:
           EOF
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl

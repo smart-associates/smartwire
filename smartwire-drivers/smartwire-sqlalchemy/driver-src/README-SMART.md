@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.5`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.6`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.22-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.6-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,20 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.6 (December 2026) — typed options in the URL query (#277)
+
+- `?securityLevel=2` in a URL reached `smartwire.connect()` as the string
+  `'2'`, and the driver refused it (#231). `?kerberos=false` and
+  `?tcp_keepalive=false` read as true (a non-empty string).
+  `create_connect_args` now converts each option by the type of its default
+  in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
+  `ArgumentError` for a value that is not of that type.
+- Built against smartwire-python 1.17.6+smart.23.
+
+Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
+gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`
+gives a cleartext session with keepalive off.
 
 ## smart.5 (December 2026) — release 0.2.8 (#220)
 
