@@ -2162,7 +2162,14 @@ public final class WireConnection {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
             sink=openExtOut(f);                  // GH #51
         } catch (IOException refuse) {
-            if(extRefused==null) extRefused=refuse.getMessage();
+            // #350: the server sends the log AFTER the load, so the rows are
+            // already in (and, with autocommit, committed). A failure here
+            // made a committed load throw, and a retry loaded the rows twice.
+            // The log is diagnostics only: discard it and warn. The data file
+            // checks in extLoadFile and extUnloadInit still refuse and fail.
+            addNotice("WARNING: external table: the driver discarded the server log file '"
+                +fn+suffix+"': "+refuse.getMessage()
+                +" Set LOGDIR inside localDataDir to keep the log.");
         }
         try(java.io.OutputStream fo=sink){
             while(true){
