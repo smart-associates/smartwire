@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.39`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.40`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.39-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.40-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.40 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
+
+- #490: a query with no FROM gives BYTEINT (OID 2500) as `int` and VARBINARY (OID 2568) and a hex literal (OID 2569, for example `SELECT ?` with `bytes`) as `bytes`, in both `text_values` modes, as the table path does. Before, they were `str` (`'5'`, `"X'00FF27'"`). A server text that is not `X'..'` raises `InterfaceError`. Note: on this path NPS sends `'-inf'::float8` as `Infinity`; the driver cannot correct the server text. Upstream: nzpy 76434bb `nzpy/core.py:1336-1337`.
 
 ## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
 
