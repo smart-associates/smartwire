@@ -89,7 +89,6 @@ real cancel request, read the server's answer to the end within a deadline,
 and close the socket only if that fails. Both were live-tested on NPS 7.2
 and NPS 11.2 with a query that runs a few seconds, and the next statement on
 the same connection got its own answer.
-*[Draft note for the owner: the nzpy part of this fix is in pull request #198, which is not merged yet. The nzgo part is merged. Remove this note when #198 merges, or remove the nzpy part if it does not.]*
 
 **No TLS to NPS 7.2 from current Python (nzpy).** NPS 7.2 offers only
 static-RSA key exchange: it negotiates `AES256-SHA256`. nzpy builds its TLS
@@ -104,7 +103,6 @@ The driver now sets its own list: forward-secret suites first, then the AES
 suites that NPS 7.2 needs. A failed handshake now names the cause: no shared
 cipher, no shared protocol version, or a certificate that failed
 verification. Both appliances connect with either cipher default.
-*[Draft note for the owner: this fix is in pull request #205, which is not merged yet. Remove this note when it merges, or remove the entry if it does not.]*
 
 **Kerberos single sign-on (nzpy, nzalchemy and nzpyida).** Many sites allow
 only Kerberos logins to the appliance. nzpy gave no answer to the server's
@@ -350,7 +348,6 @@ fractions were read as digits, not microseconds, so `12:00:00.5` became
 - Any error while `ida_query` fetched the first row read as "this statement
   returns no rows": a bare `except` returned None (`sql.py` lines 187-190).
   A failed fetch now raises.
-  *[Draft note for the owner: this fix is in pull request #165, which is not merged yet. Remove this note when it merges, or remove the entry if it does not.]*
 
 **Connection handling (nzpy).** A closed connection was never detected. The
 response loop read zero bytes, matched no message type and read again, so one
@@ -369,7 +366,6 @@ a missing directory hung for the whole 30-second test timeout. Now the
 driver answers the server, reads the data into a discard sink, and raises an
 error that names the file and the operating-system error. Live-tested on
 both generations, with no hang.
-*[Draft note for the owner: this fix is in pull request #197, which is not merged yet. Remove this note when it merges, or remove the entry if it does not.]*
 
 **nzgo statement errors.**
 - `Exec` of a statement that returns rows, such as `SELECT 1;`, failed with
