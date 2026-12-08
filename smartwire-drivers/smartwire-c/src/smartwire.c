@@ -1156,7 +1156,11 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
     case T_DATE: {
         long y, m, dd;
         j2date(le32(rec + pos) + date2j(2000, 1, 1), &y, &m, &dd);
-        snprintf(t, sizeof t, "%04ld-%02ld-%02ld", y, m, dd);
+        /* #493: j2date returns the astronomical year (0 = 1 BC, -43 = 44 BC).
+         * The server prints "yyyy-mm-dd BC"; "%04ld" gave "-043" and "0000",
+         * which no parser reads and which lost the era. */
+        if (y > 0) snprintf(t, sizeof t, "%04ld-%02ld-%02ld", y, m, dd);
+        else snprintf(t, sizeof t, "%04ld-%02ld-%02ld BC", 1 - y, m, dd);
         return buf_puts(b, t);
     }
     case T_TIME: fmt_time_us(b, le64(rec + pos)); return 0;
@@ -1166,21 +1170,31 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         if (rem < 0) { rem += 86400000000LL; days--; }
         long y, m, dd;
         j2date((long)days + date2j(2000, 1, 1), &y, &m, &dd);
-        snprintf(t, sizeof t, "%04ld-%02ld-%02ld ", y, m, dd);
+        /* #493: BC years print as 1 - y, with the era after the time. */
+        snprintf(t, sizeof t, "%04ld-%02ld-%02ld ", y > 0 ? y : 1 - y, m, dd);
         buf_puts(b, t);
         fmt_time_us(b, rem);
+        if (y <= 0) buf_puts(b, " BC");
         return 0;
     }
     case T_INTERVAL: {
         long long us = le64(rec + pos);
         int32_t months = le32(rec + pos + 8);
-        if (months) {
-            snprintf(t, sizeof t, "%d years %d mons ", months / 12, months % 12);
-            buf_puts(b, t);
-        }
+        /* #493: write each part with its own sign, as the server does
+         * ("-1 year -2 days -00:00:01"). The old code printed the absolute
+         * value of the time part, so a negative interval changed value. It
+         * also wrote "1 years" and "1 mons"; the server writes the singular. */
+        int y = months / 12, mo = months % 12;
         long long days = us / 86400000000LL, rem = us % 86400000000LL;
-        if (days) { snprintf(t, sizeof t, "%lld days ", days); buf_puts(b, t); }
-        fmt_time_us(b, rem < 0 ? -rem : rem);
+        int any = 0;
+        if (y) { snprintf(t, sizeof t, "%d %s", y, (y == 1 || y == -1) ? "year" : "years"); buf_puts(b, t); any = 1; }
+        if (mo) { if (any) buf_putc(b, ' '); snprintf(t, sizeof t, "%d %s", mo, (mo == 1 || mo == -1) ? "mon" : "mons"); buf_puts(b, t); any = 1; }
+        if (days) { if (any) buf_putc(b, ' '); snprintf(t, sizeof t, "%lld %s", days, (days == 1 || days == -1) ? "day" : "days"); buf_puts(b, t); any = 1; }
+        if (rem || !any) {
+            if (any) buf_putc(b, ' ');
+            if (rem < 0) buf_putc(b, '-');
+            fmt_time_us(b, rem < 0 ? -rem : rem);
+        }
         return 0;
     }
     case T_TIMETZ: {
