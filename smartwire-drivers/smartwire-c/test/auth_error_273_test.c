@@ -33,7 +33,7 @@ static int failures;
 
 #define WRONG_DB "FATAL 1:  Database \"NOSUCH\" does not exist.\n"
 #define WRONG_DB_LINE "FATAL 1:  Database \"NOSUCH\" does not exist."
-#define BAD_PW "Password authentication failed for user 'SWPW'"
+#define BAD_PW "Password authentication failed for user 'testuser'"
 #define DEADLINE_MS 600
 
 /* ---- Part A: the reader --------------------------------------------------- */
@@ -195,7 +195,7 @@ static void connect_case(const char *name, int mode, const char *want)
     close(lfd);
     char err[1024] = "";
     long long t0 = sw_now_ms();
-    smartwire_conn *c = smartwire_connect("127.0.0.1", ntohs(a.sin_port), "NOSUCH", "SWPW",
+    smartwire_conn *c = smartwire_connect("127.0.0.1", ntohs(a.sin_port), "NOSUCH", "testuser",
                                           "not-the-password", 0, err, sizeof err);
     long long ms = sw_now_ms() - t0;
     CHECK(c == NULL, "%s: the connect fails", name);

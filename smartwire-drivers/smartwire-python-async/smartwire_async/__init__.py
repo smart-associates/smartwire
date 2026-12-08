@@ -500,22 +500,31 @@ class Connection:
         try:
             return await self._r.readexactly(n)
         except asyncio.IncompleteReadError as e:
-            self._abandon()    # #156: the server is gone; fail later calls at once
+            # #288: the server or the network closed the link. Pass that
+            # cause, so the log does not blame the client for the close.
+            self._abandon(peer_closed=True)    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
 
-    def _abandon(self) -> None:
+    def _abandon(self, peer_closed: bool = False) -> None:
         """#156 (class F): the stream is out of step. Close the connection so
         that no later call reads the rest of this answer as its own. The
-        server rolls back an open transaction when the connection closes."""
+        server rolls back an open transaction when the connection closes.
+        peer_closed=True: the server or the network closed the link (#288)."""
         if not getattr(self, "_in_step", True) and not getattr(self, "_closed", False):
-            # #188: NPS 7.2 aborts the backend and restarts the system when a
-            # socket closes while a query runs. Say so in the log.
-            _log.warning("smartwire_async: closing the connection to %s while a query still runs"
-                         " (NPS 7.2 restarts in this case); call 'await conn.close()' before the"
-                         " event loop ends", self.host)
+            if peer_closed:
+                # #288: the client closed nothing. Name the real cause, not
+                # the NPS 7.2 restart that only a client close causes.
+                _log.warning("smartwire_async: the server closed the connection to %s during a"
+                             " query; the connection is closed", self.host)
+            else:
+                # #188: NPS 7.2 aborts the backend and restarts the system when a
+                # socket closes while a query runs. Say so in the log.
+                _log.warning("smartwire_async: closing the connection to %s while a query still runs"
+                             " (NPS 7.2 restarts in this case); call 'await conn.close()' before the"
+                             " event loop ends", self.host)
         self._closed = True
         self._in_tx = self._tx_failed = False
         self._ext_refused = None
