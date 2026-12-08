@@ -184,6 +184,7 @@ final class SmartWireConnection implements Connection {
         this.wire.sslVerify = p.sslVerify;
         this.wire.sslRootCert = p.sslRootCert;
         this.wire.localDataDir = p.localDataDir;
+        this.wire.loginTimeoutMs = (int) Math.min(Integer.MAX_VALUE, p.loginTimeoutSeconds * 1000L);   // #381
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;

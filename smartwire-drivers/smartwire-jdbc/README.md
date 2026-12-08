@@ -303,6 +303,18 @@ jdbc:smartwire://nps-host:5480/DEV?user=u&tcpKeepAliveIdle=120
 ```
 
 A bad value fails the connect with SQLSTATE HY024 before any socket opens.
+
+### Common keys of JDBC tools (#381)
+
+| Property | Meaning |
+|---|---|
+| `loginTimeout` (alias `connectTimeout`) | seconds for the TCP connect and each read of the login; `0` (default) is no limit; it never applies to a query |
+| `socketTimeout` | alias of `session.query_timeout`: the driver cancels the statement and drains the answer; the socket stays open |
+| `ApplicationName` | alias of `session.client_application_name` |
+
+The driver refuses `ssl` and `sslMode`. Use `securityLevel=3` (only TLS) and
+`sslVerify` with `sslRootCert`. A value-check error names the key and never
+shows the value.
 The driver sets the three values through `jdk.net.ExtendedSocketOptions`.
 The JDK supports them on Linux and macOS (Java 11 and later) and on Windows
 from Java 22. Where the JDK or the platform cannot set a value, keepalive
