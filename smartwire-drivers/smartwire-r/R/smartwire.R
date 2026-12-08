@@ -83,6 +83,9 @@ sw_connect <- function(host, database, user, password,
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
   con$ext_refused <- NULL
   con$closed <- FALSE                      # (#29) set when the server ends the session
+  # (#237) Transaction state, kept from the command tags: NPS sends no
+  # transaction status. See sw_transaction_status().
+  con$in_tx <- FALSE; con$tx_failed <- FALSE
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -195,6 +198,40 @@ sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
 # (#237) TRUE when the SQL text holds only blanks (or nothing).
 .sw_blank <- function(sql) !grepl("[^ \t\n\r\f\v]", sql)
 
+# (#237) TRUE when the first keyword of the SQL text is kw, after blanks, ';',
+# "--" comments and slash-star comments, without regard to case. Used only to
+# let ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+# transaction: the server decides everything else.
+.sw_first_keyword_is <- function(sql, kw) {
+  s <- sql
+  repeat {
+    s <- sub("^[ \t\n\r\f\v;]+", "", s)   # "; ROLLBACK" = empty statement + ROLLBACK
+    if (startsWith(s, "--")) { s <- sub("^--[^\n]*", "", s); next }
+    if (startsWith(s, "/*")) {
+      e <- regexpr("*/", substring(s, 3L), fixed = TRUE)
+      if (e < 0) return(FALSE)
+      s <- substring(s, e + 4L)
+      next
+    }
+    break
+  }
+  grepl(paste0("^", kw, "([^A-Za-z0-9_]|$)"), s, ignore.case = TRUE)
+}
+
+.SW_ABORTED_MSG <- paste("the transaction is aborted because an earlier statement",
+                         "failed; roll back (SQLSTATE 25P02)")
+
+# (#237) The transaction state of the connection, as the driver keeps it from
+# the command tags (BEGIN opens; COMMIT or ROLLBACK closes) and from errors:
+#   "idle"    no transaction is open (every statement commits itself)
+#   "active"  a BEGIN is open
+#   "failed"  a statement failed inside the open transaction; the driver
+#             refuses every statement but ROLLBACK, and turns COMMIT into
+#             ROLLBACK with an error (SQLSTATE 40000)
+sw_transaction_status <- function(con) {
+  if (isTRUE(con$tx_failed)) "failed" else if (isTRUE(con$in_tx)) "active" else "idle"
+}
+
 # Run a SQL statement. Row-returning statements give a data.frame of
 # character columns (NA = SQL NULL) with attr "oids"; DDL/DML give NULL —
 # check sw_update_count(con).
@@ -207,6 +244,22 @@ sw_query <- function(con, sql) {
     stop("sql must be one character string (not NA)", call. = FALSE)
   if (.sw_blank(sql))
     stop("empty SQL statement: nothing was sent to the server", call. = FALSE)
+  # (#237) In a failed transaction NPS ignores every statement and still
+  # answers with a tag ("*ABORT STATE*"), and it answers COMMIT with "COMMIT"
+  # while it rolls back. So refuse the statement here and send nothing, and
+  # make COMMIT a ROLLBACK that reports a failure: nothing may read as committed.
+  if (isTRUE(con$tx_failed) && !.sw_first_keyword_is(sql, "ROLLBACK")) {
+    if (.sw_first_keyword_is(sql, "COMMIT")) {
+      rb <- tryCatch({ sw_query(con, "ROLLBACK"); NULL },
+                     error = function(e) conditionMessage(e))
+      if (!is.null(rb))
+        stop("COMMIT refused: the transaction failed, and the ROLLBACK sent ",
+             "in its place failed too: ", rb, call. = FALSE)
+      stop("the transaction was rolled back, not committed: a statement in it ",
+           "failed (SQLSTATE 40000)", call. = FALSE)
+    }
+    stop(.SW_ABORTED_MSG, call. = FALSE)
+  }
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
              .sw_utf8_bytes(sql), as.raw(0)), con$s)
@@ -215,6 +268,7 @@ sw_query <- function(con, sql) {
   cols <- NULL; oids <- NULL; rows <- list(); dbos <- NULL
   con$update_count <- -1L
   unload_fh <- NULL
+  err <- NULL                            # (#237) the FIRST statement error of this call
   on.exit(if (!is.null(unload_fh)) try(close(unload_fh), silent = TRUE), add = TRUE)
   # (#237) Until 'Z' is read, the stream position is unknown. When the read
   # stops early (an I/O error, a protocol error, an interrupt), the next call
@@ -238,6 +292,18 @@ sw_query <- function(con, sql) {
         con$ext_refused <- NULL
         stop(why)
       }
+      # (#237) The server failed the COMMIT itself while the transaction is
+      # open by our tags. NPS (like PostgreSQL) ends the transaction there;
+      # send ROLLBACK, so client and server agree that it is over.
+      if (!is.null(err) && isTRUE(con$in_tx) && .sw_first_keyword_is(sql, "COMMIT")) {
+        con$tx_failed <- FALSE          # let the ROLLBACK through
+        rb <- tryCatch({ sw_query(con, "ROLLBACK"); NULL },
+                       error = function(e) conditionMessage(e))
+        err <- paste0(err, "; the transaction is rolled back",
+                      if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
+        con$in_tx <- FALSE; con$tx_failed <- FALSE
+      }
+      if (!is.null(err)) stop(err, call. = FALSE)
       break
     } else if (ch == "I") {
       # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
@@ -280,21 +346,35 @@ sw_query <- function(con, sql) {
       rows[[length(rows) + 1L]] <- .dbos_decode(dbos, body, length(cols))
     } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
       tag <- .raw_str(.sw_body(con))
+      # (#237) The transaction state follows the tags in stream order, so
+      # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
+      # COMMIT WORK and ROLLBACK WORK give the bare tags.
+      if (tag == "BEGIN") { con$in_tx <- TRUE; con$tx_failed <- FALSE }
+      else if (tag %in% c("COMMIT", "ROLLBACK")) { con$in_tx <- FALSE; con$tx_failed <- FALSE }
+      if (tag == "*ABORT STATE*") {
+        # The server ignored this statement: it must never read as success.
+        # Normally refused before the send; this catches a failed
+        # transaction that the driver did not see.
+        con$in_tx <- TRUE; con$tx_failed <- TRUE
+        if (is.null(err)) err <- paste("the server ignored the statement:", .SW_ABORTED_MSG)
+        next
+      }
       parts <- strsplit(trimws(tag), "\\s+")[[1]]
       if (length(parts) >= 3 && parts[1] == "INSERT")
         con$update_count <- as.integer(parts[3])
       else if (length(parts) >= 2 && parts[1] %in% c("UPDATE", "DELETE"))
         con$update_count <- as.integer(parts[2])
     } else if (ch == "E") {
-      # Server error. Drain to ReadyForQuery BEFORE stopping, or the
+      # Server error. Read to ReadyForQuery BEFORE stopping, or the
       # connection desyncs one message per statement (found live).
       body <- .sw_body(con)
       z <- which(body == 0)
       if (length(z)) body <- body[seq_len(z[1] - 1L)]
-      emsg <- trimws(.r_utf8(body))
-      .sw_drain(con)
-      in_step <- TRUE
-      stop(emsg, call. = FALSE)
+      # (#237) Keep reading to 'Z' in this loop, so the tags and the
+      # transaction state stay right; the first error is raised at 'Z'.
+      if (is.null(err)) err <- trimws(.r_utf8(body))
+      if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
+      cols <- NULL; oids <- NULL; rows <- list()   # partial rows are no result
     } else if (ch %in% c("N", "P", "L")) {  # notice / portal / log
       .sw_body(con)
     # ---- external-table data channel (REMOTESOURCE 'odbc') -----------------
@@ -496,14 +576,6 @@ sw_query_params <- function(con, sql, params) {
 .sw_expect_n <- function(con, step) {
   r <- .sw_byte(con)
   if (r != 0x4E) stop(sprintf("%s: expected 'N' got 0x%02x", step, r))
-}
-.sw_drain <- function(con) {
-  repeat {
-    r <- .sw_byte(con)
-    .sw_read(con, 4)
-    .sw_body(con)                        # (#237) 'I' too has a length and body
-    if (r == 0x5A) return(invisible())   # 'Z'
-  }
 }
 .r_utf8 <- function(raw_bytes) {
   s <- rawToChar(raw_bytes); Encoding(s) <- "UTF-8"; s
