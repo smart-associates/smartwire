@@ -123,3 +123,51 @@ func TestLive250CommitOfRolledBackTx(t *testing.T) {
 		})
 	}
 }
+
+// #282 live: the driver must catch a server-side abort that it did not see.
+// The test hides the failure from the driver (it resets the transaction
+// state after SELECT 1/0), so COMMIT reaches the server. NPS answers with
+// the tag COMMIT and the notice "... COMMIT ignored ...": the driver must
+// return 40000 with the notice text, and no row is committed.
+func TestLive282CommitIgnoredNotice(t *testing.T) {
+	for _, host := range live152Hosts(t) {
+		t.Run(host, func(t *testing.T) {
+			dc, err := DialOpen(defaultDialer{}, live152DSN(host))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cn := dc.(*conn)
+			defer cn.Close()
+			const tbl = "SW226_T282"
+			cn.Exec("DROP TABLE "+tbl+" IF EXISTS", nil)
+			if _, err := cn.Exec("CREATE TABLE "+tbl+" (A INT)", nil); err != nil {
+				t.Fatal(err)
+			}
+			defer cn.Exec("DROP TABLE "+tbl+" IF EXISTS", nil)
+			for _, end := range []string{"Tx.Commit", "COMMIT"} {
+				tx, err := cn.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cn.Exec("INSERT INTO "+tbl+" VALUES (1)", nil)
+				if _, err := cn.Exec("SELECT 1/0", nil); err == nil {
+					t.Fatal("SELECT 1/0: no error")
+				}
+				cn.txnStatus = txnStatusIdleInTransaction // hide the failure
+				if end == "Tx.Commit" {
+					err = tx.Commit()
+				} else {
+					_, err = cn.Exec("COMMIT", nil)
+				}
+				wantRolledBack250(t, end, err)
+				if !strings.Contains(strings.ToLower(err.Error()), "commit ignored") {
+					t.Fatalf("%s: the error %q does not keep the notice", end, err)
+				}
+				t.Logf("%s: %v", end, err)
+			}
+			if n := otherSession(t, host, tbl); n != "[]" {
+				t.Fatalf("rows committed: %s, want none", n)
+			}
+		})
+	}
+}

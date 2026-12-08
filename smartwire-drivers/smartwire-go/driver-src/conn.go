@@ -558,6 +558,9 @@ type conn struct {
 	// respCommit: the statement is COMMIT or END as text, or Tx.Commit, and
 	// its first command tag is not read yet (#250).
 	respCommit bool
+	// commitIgnored is the text of a "COMMIT ignored" notice of the
+	// statement whose command tag is not read yet (#282).
+	commitIgnored string
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
 	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
