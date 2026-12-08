@@ -156,6 +156,15 @@ tag, so the driver does not send it:
 - `COMMIT` sends `ROLLBACK` in its place and throws with
   `getSqlState() === '40000'`. The transaction is then closed (`TX_IDLE`).
 
+With libsmartwire 0.2.9 or later (#251, #282, #286), `getSqlState()` also
+names the outcome of a `COMMIT` that the driver sent:
+
+- `'40000'`: the server answered `COMMIT` with `ROLLBACK`, or answered it
+  with the notice "COMMIT ignored". Nothing was committed.
+- `'08007'`: the answer to `COMMIT` broke off. The `COMMIT` may or may not
+  have taken effect, and the library can close the connection. Check the data before a
+  retry.
+
 `getSqlState()` is null for other errors: NPS sends no SQLSTATE in its error
 messages.
 
@@ -209,6 +218,13 @@ NPS accepts both for a boolean and an integer column. An object with
 `__toString()` binds as its string. An array, any other object, a resource
 and a params array with other keys throw before anything is sent: there is
 no array binding.
+
+A float binds as the shortest text that reads back as the same float, for
+example `1.2345678901234567` and `0.30000000000000004` (#280). The `precision`
+and `serialize_precision` ini settings do not change it. A whole float such as
+`3.0` binds as `'3'`, so an integer column accepts it. `NAN`, `INF` and `-INF`
+throw before anything is sent: NPS has no literal for them, and NPS stores
+the text `'-Infinity'` as `Infinity`.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 

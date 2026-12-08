@@ -32,7 +32,10 @@ namespace SmartAssociates\SmartWire;
  * Thrown on any connection or query failure — carries smartwire's message.
  * (#175) getSqlState() gives the SQLSTATE when smartwire names one: '25P02'
  * for a statement in a failed transaction, '40000' for a COMMIT that the
- * library turned into a ROLLBACK. It is null for other errors: NPS sends no
+ * library turned into a ROLLBACK. (#286) '40000' also for a COMMIT that the
+ * server answered with ROLLBACK or ignored, and '08007' when the answer to
+ * COMMIT broke off: the COMMIT may or may not have taken effect, so check
+ * the data before a retry. It is null for other errors: NPS sends no
  * SQLSTATE in its error messages. getResults() gives the results of the
  * statements before the failed one of a queryMulti() call.
  */
@@ -561,7 +564,9 @@ final class SmartWire
      * Run a query with '?' placeholders bound by smartwire's injection-safe
      * client-side interpolation (quotes doubled; NULL entry = SQL NULL).
      * (#235) $params must be a list. true binds as '1', false as '0', an
-     * object with __toString() as its string. An array, any other object
+     * object with __toString() as its string. (#280) A float binds as the
+     * shortest text that reads back as the same float, whatever the
+     * 'precision' ini setting is; NAN, INF and -INF throw. An array, any other object
      * or a resource throws before anything is sent.
      * @param list<?scalar> $params
      * @return list<array<string,?string>> rows keyed by column name, as query()
@@ -834,12 +839,36 @@ final class SmartWire
         'the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
         'the server ignored the statement: the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
         'the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)' => '40000',
+        // (#286, C #251) the server answered COMMIT with the tag ROLLBACK
+        'the transaction was rolled back, not committed: the server answered COMMIT with ROLLBACK (SQLSTATE 40000)' => '40000',
+    ];
+
+    /**
+     * (#286) The libsmartwire texts that end with a variable tail: the NPS
+     * notice (C #282) or the cause of the broken read (C #251). A whole-text
+     * match cannot see them, so getSqlState() was null and a caller could
+     * not tell "rolled back" from "outcome unknown". Match the driver part
+     * as a PREFIX, up to and with the ': ' that starts the tail. The prefix
+     * is still safe from server text: every NPS server error starts with
+     * "ERROR:", so a server text never starts with one of these prefixes.
+     */
+    private const DRIVER_SQLSTATE_PREFIXES = [
+        'the transaction was rolled back, not committed: the server ignored COMMIT (SQLSTATE 40000): ' => '40000',
+        'commit outcome unknown: the answer to COMMIT broke off (SQLSTATE 08007): ' => '08007',
     ];
 
     /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
     private static function failure(string $err, string $sql, array $results): SmartWireException
     {
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
+        if ($state === null) {
+            foreach (self::DRIVER_SQLSTATE_PREFIXES as $prefix => $s) {
+                if (str_starts_with($err, $prefix)) {
+                    $state = $s;
+                    break;
+                }
+            }
+        }
         return new SmartWireException("$err (sql: $sql)", $state, $results);
     }
 
@@ -860,6 +889,9 @@ final class SmartWire
         if ($p === false) {
             return '0';
         }
+        if (is_float($p)) {
+            return self::floatText($p, $i);
+        }
         if (is_scalar($p)) {
             return (string) $p;
         }
@@ -870,6 +902,65 @@ final class SmartWire
             'parameter %d is %s; only null, bool, int, float, string and objects with '
             . '__toString() can be bound (there is no array binding)',
             $i + 1, get_debug_type($p)));
+    }
+
+    /**
+     * (#280) The shortest text that reads back as exactly the same float.
+     * (string) $p obeys the 'precision' ini setting (14 digits by default),
+     * so 1.2345678901234567 was sent as '1.2345678901235' and a different
+     * number was stored with no error. var_export() and json_encode() obey
+     * 'serialize_precision', which an application can change too. So this
+     * function uses no ini setting: sprintf('%.Ne') is not locale aware and
+     * gives N+1 significant digits, and the loop takes the fewest digits that
+     * read back as $p (17 digits always do for an IEEE double).
+     * The layout is the one that (string) gives: plain decimals for an
+     * exponent from -4 to 14, so 3.0 is '3' and an integer column accepts
+     * it, else a mantissa and 'E+NN'.
+     * NAN, INF and -INF have no NPS numeric literal: refuse them before
+     * anything is sent, as the other smartwire drivers do (#93).
+     */
+    private static function floatText(float $p, int $i): string
+    {
+        if (!is_finite($p)) {
+            throw new SmartWireException(sprintf(
+                'parameter %d is %s; only a finite float can be bound (NPS has no literal for NaN or infinity)',
+                $i + 1, is_nan($p) ? 'NAN' : ($p > 0 ? 'INF' : '-INF')));
+        }
+        if ($p == 0.0) {
+            // sprintf('%e') drops the sign of -0.0; 1/-0.0 is -INF.
+            return fdiv(1.0, $p) < 0 ? '-0' : '0';
+        }
+        for ($digits = 1; $digits <= 17; $digits++) {
+            $e = sprintf('%.' . ($digits - 1) . 'e', $p);
+            if ((float) $e === $p) {
+                break;
+            }
+        }
+        // $e is "-d.ddde+N" or "de-N": split it into sign, digits, exponent.
+        if (!preg_match('/^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/', $e, $m)) {
+            throw new SmartWireException("parameter " . ($i + 1) . ": cannot render the float as a literal ($e)");
+        }
+        $sign = $m[1];
+        $mant = rtrim($m[2] . ($m[3] ?? ''), '0');
+        $exp = (int) $m[4];
+        if ($exp >= -4 && $exp < 15) {
+            if ($exp < 0) {
+                $text = '0.' . str_repeat('0', -$exp - 1) . $mant;
+            } else {
+                $int = str_pad(substr($mant, 0, $exp + 1), $exp + 1, '0');
+                $frac = substr($mant, $exp + 1);
+                $text = $int . ($frac !== '' ? '.' . $frac : '');
+            }
+        } else {
+            $text = $mant[0] . '.' . (strlen($mant) > 1 ? substr($mant, 1) : '0')
+                  . 'E' . ($exp < 0 ? '-' : '+') . abs($exp);
+        }
+        $text = $sign . $text;
+        // A last check: a text that does not read back is never sent.
+        if ((float) $text !== $p) {
+            throw new SmartWireException("parameter " . ($i + 1) . ": the float text $text does not read back exactly");
+        }
+        return $text;
     }
 
     private static function isNullPtr($p): bool
