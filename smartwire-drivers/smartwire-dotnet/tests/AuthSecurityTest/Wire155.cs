@@ -185,10 +185,19 @@ internal static class Wire155
                         continue;
                     }
                     // #355: "LOADFAIL" asks the client to load a file that does
-                    // not exist. The client answers EXTAB_SOCK_ERROR and closes.
+                    // not exist. The client answers EXTAB_SOCK_ERROR (12 bytes).
                     if (sql == "LOADFAIL")
                     {
                         ns.Write(LoadRequest("/nonexistent/sw355/missing.dat"));
+                        ns.Flush();
+                        // #292: the client answers with the 4-byte version and the
+                        // 12-byte EXTAB_ERROR frame. NPS then rolls the transaction
+                        // back, answers 'x', 'E' and 'Z', and keeps the session.
+                        Read(ns, 4 + 12);
+                        lock (_lk) { _pending.Clear(); _inTx = false; _failed = false; }
+                        ns.Write(new byte[] { (byte)'x', 0, 0, 0, 0, 0, 0, 0, 0 });
+                        ns.Write(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Transaction rolled back by client\n\0")));
+                        ns.Write(Z);
                         ns.Flush();
                         continue;
                     }
