@@ -85,13 +85,19 @@ from .json import JSON
 from .json import JSONB
 '''
 
-__version__ = "11.1.1+smart.18"
+__version__ = "11.1.1+smart.19"
 
 _registry.register(
     "smartwire.pyodbc", "smartwire_sqlalchemy.pyodbc", "NetezzaDialect_pyodbc"
 )
 _registry.register(
     "smartwire.python", "smartwire_sqlalchemy.smartwire", "NetezzaDialect_smartwire"
+)
+# The dialect name is 'nzdbapi'. SQLAlchemy loads a dialect by this name to
+# check table options such as nzdbapi_distribute_on (#500). Without this
+# entry the check failed, and Table accepted any nzdbapi_* option in silence.
+_registry.register(
+    "nzdbapi", "smartwire_sqlalchemy.smartwire", "NetezzaDialect_smartwire"
 )
 # Bare `smartwire://` defaults to the pure-Python smartwire driver (no ODBC
 # needed). Registering it here (not only via entry points) means create_engine

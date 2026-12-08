@@ -258,6 +258,7 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/distinct_on_498_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/bind_casts_499_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/alembic_497_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl

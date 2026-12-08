@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.18`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.19`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.18-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.19-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,21 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.19 (December 2026) — table options and CreateTableAs binds (#500)
+
+- Table options `nzdbapi_distribute_on` and `nzdbapi_organize_on` (#500).
+  Each takes a list of column names; `nzdbapi_distribute_on="random"`
+  gives `DISTRIBUTE ON RANDOM`. Example:
+  `Table("t", md, ..., nzdbapi_distribute_on=["k"], nzdbapi_organize_on=["d"])`.
+  `get_table_options` returns both keys, so reflected metadata keeps them.
+  The package registers the dialect name `nzdbapi`, so SQLAlchemy checks
+  these options and refuses an unknown `nzdbapi_*` option.
+- `CreateTableAs` compiles its Select with the dialect. Bound values reach
+  the driver as parameters; before, the SQL held the text `:nm_1`. The
+  dialect quotes the table name and the key columns when they need quotes;
+  a name in double quotes stays as written. Tests:
+  `test/table_options_500_test.py`, `test/table_options_500_live.py`.
 
 ## smart.18 (December 2026) — Alembic support (#497)
 

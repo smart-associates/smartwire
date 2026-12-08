@@ -54,6 +54,7 @@ from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
 from sqlalchemy.schema import DDLElement
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.expression import ClauseElement, Executable
 
 from sqlalchemy.types import BOOLEAN
 from sqlalchemy.types import BIGINT
@@ -528,20 +529,33 @@ class NetezzaCompiler(compiler.SQLCompiler):
             return "SUBSTRING(%s FROM %s)" % (s, start)
 
 class NetezzaDDLCompiler(compiler.DDLCompiler):
-    #referenced #Check if case (not sure of having this case through sqlalchemy)
+    def _key_columns(self, cols):
+        # A list of column names, or one string "a, b". Quote each name with
+        # the dialect, so a mixed-case name stays exact (#500).
+        if isinstance(cols, str):
+            cols = [c for c in cols.split(",") if c.strip()]
+        return ", ".join(self.preparer.quote(getattr(c, "name", c).strip()) for c in cols)
+
     def post_create_table(self, table):
         log.debug("-->")
-        '''Adds the `distribute on` clause to create table expressions'''
-        if hasattr(table, 'distribute_on'):
-            clause = ' DISTRIBUTE ON {columns}'
-            if table.distribute_on.column_names[0].lower() == 'random':
-                columns = 'RANDOM'
-            else: 
-                column_list = ','.join(table.distribute_on.column_names)
-                columns = '({})'.format(column_list)
-            return clause.format(columns=columns)
-        else:
-            return ''
+        # Table options nzdbapi_distribute_on and nzdbapi_organize_on (#500).
+        # Before, only an undocumented Python attribute gave DISTRIBUTE ON,
+        # so every table from create_all was RANDOM.
+        opts = table.dialect_options["nzdbapi"]
+        dist = opts.get("distribute_on")
+        if dist is None and hasattr(table, "distribute_on"):
+            dist = table.distribute_on.column_names  # the old attribute
+        text = ""
+        if dist:
+            if isinstance(dist, str) and dist.strip().lower() == "random" or \
+                    not isinstance(dist, str) and len(dist) == 1 and str(dist[0]).lower() == "random":
+                text += " DISTRIBUTE ON RANDOM"
+            else:
+                text += " DISTRIBUTE ON (%s)" % self._key_columns(dist)
+        org = opts.get("organize_on")
+        if org:
+            text += " ORGANIZE ON (%s)" % self._key_columns(org)
+        return text
 
 class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
 
@@ -852,6 +866,9 @@ class NetezzaDialect(default.DefaultDialect):
                 "with_oids": None,
                 "on_commit": None,
                 "inherits": None,
+                # NPS table options (#500): a column list, or "random".
+                "distribute_on": None,
+                "organize_on": None,
             },
         ),
     ]
@@ -1298,6 +1315,30 @@ class NetezzaDialect(default.DefaultDialect):
         return {"text": c.scalar()}
 
     @reflection.cache
+    def get_table_options(self, connection, table_name, schema=None, **kw):
+        log.debug("-->")
+        # Return the distribution and organize keys, so a table made from
+        # reflected metadata keeps them (#500). A RANDOM table has no rows
+        # in _v_table_dist_map, and RANDOM is the default of CREATE TABLE.
+        table_oid = self.get_table_oid(
+            connection, table_name, schema, info_cache=kw.get("info_cache")
+        )
+        options = {}
+        c = connection.execute(sql.text(
+            "select attname, distseqno from _v_table_dist_map "
+            "where objid = :table_oid order by distseqno"), {"table_oid": table_oid})
+        dist = [self.normalize_name(r[0]) for r in c.fetchall()]
+        if dist:
+            options["nzdbapi_distribute_on"] = dist
+        c = connection.execute(sql.text(
+            "select attname, orgseqno from _v_table_organize_column "
+            "where objid = :table_oid order by orgseqno"), {"table_oid": table_oid})
+        org = [self.normalize_name(r[0]) for r in c.fetchall()]
+        if org:
+            options["nzdbapi_organize_on"] = org
+        return options
+
+    @reflection.cache
     def get_check_constraints(self, connection, table_name, schema=None, **kw):
         log.debug("-->")
         return []
@@ -1315,8 +1356,16 @@ It will be constructed as
            ) DISTRIBUTE ON (NZ_DATE,NZ_DATETIME)
     ORGANIZE ON (NZ_DATE, NZ_DATETIME)
 '''
-class CreateTableAs(DDLElement):
-    """Create a CREATE TABLE AS SELECT ... statement."""
+class CreateTableAs(Executable, ClauseElement):
+    """Create a CREATE TABLE AS SELECT ... statement.
+
+    It is an executable clause, not a DDLElement (#500): the Select is
+    compiled with the statement, so its bound values reach the driver as
+    parameters. Before, str(select) put the placeholder text ':nm_1' in the
+    SQL and NPS refused it.
+    """
+    inherit_cache = False
+
     def __init__(self,
                  new_table_name,
                  select_query,
@@ -1331,37 +1380,47 @@ class CreateTableAs(DDLElement):
         self.distribute_on = distribute_on
         self.organize_on = organize_on
 
-    def distribute_clause(self):
+    def _columns(self, cols, preparer):
+        return ", ".join(preparer.quote(c.strip()) for c in cols.split(",") if c.strip())
+
+    def distribute_clause(self, preparer=None):
         log.debug("-->") 
         if self.distribute_on.lower() != 'random':
-            column_list = ''.join(self.distribute_on.split())
-            return '({})'.format(column_list)
+            if preparer is None:
+                return '({})'.format(''.join(self.distribute_on.split()))
+            return '({})'.format(self._columns(self.distribute_on, preparer))
         else:
             log.debug("Random") 
             return 'RANDOM'
 
-    def organize_clause(self):
+    def organize_clause(self, preparer=None):
         if self.organize_on:
-            column_list = ''.join(self.organize_on.split())
-            return 'ORGANIZE ON ({})'.format(column_list)
+            if preparer is None:
+                return 'ORGANIZE ON ({})'.format(''.join(self.organize_on.split()))
+            return 'ORGANIZE ON ({})'.format(self._columns(self.organize_on, preparer))
         else:
             return '' 
 
 @compiles(CreateTableAs)
-def visit_create_table_as(element, compiler, **_kwargs):
+def visit_create_table_as(element, compiler, **kw):
     log.debug("-->") 
     '''compiles a ctas statement'''
+    name = element.new_table_name
+    # A name in double quotes stays as the caller wrote it (the old usage).
+    # Any other name is quoted by the dialect when it needs quotes (#500).
+    if not name.startswith('"'):
+        name = compiler.preparer.quote(name)
     createStmt = """
         CREATE {tmp}TABLE {name} AS (
         {select}
         ) DISTRIBUTE ON {distribute}
     """.format(
         tmp = 'TEMP ' if element.temporary else '',
-        name = element.new_table_name,
-        select = element.select_query,
-        distribute = element.distribute_clause(),
+        name = name,
+        select = compiler.process(element.select_query, **kw),
+        distribute = element.distribute_clause(compiler.preparer),
     )
-    return createStmt + element.organize_clause() 
+    return createStmt + element.organize_clause(compiler.preparer)
 
 # #497: register the Alembic impl when Alembic is installed. find_spec
 # keeps a real error in alembic_impl visible; only "no Alembic" is skipped.
