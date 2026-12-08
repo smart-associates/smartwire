@@ -233,6 +233,12 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   PRECISION column and read it from there. A cast to NUMERIC does not help:
   the cast also gives 14 digits (`0.33333333333333000000`).
 
+## Result types for Spark and other frameworks (#544, #506)
+
+- A string literal or a NULL in a SELECT list with a FROM clause comes from NPS with the type "unknown" (OID 705). The driver reports it as `VARCHAR` (`CHARACTER VARYING`). Its precision is the length of the longest value in the result, or 0 when the result has no rows.
+- `INTERVAL` stays `Types.OTHER`, because JDBC has no interval type. `getObject` returns the server text as a `String`, and the precision and display size are 49. Apache Spark refuses `Types.OTHER`. Cast the column in the query, for example `CAST(iv AS VARCHAR(49))`.
+- `TIME WITH TIME ZONE` is `Types.TIME_WITH_TIMEZONE` (JDBC 4.2, #229). Spark 3.5 refuses this type too. Cast it in the query, for example `CAST(tz AS VARCHAR(21))`.
+
 ## Timestamp precision (#405)
 
 NPS TIMESTAMP keeps microseconds. `setTimestamp` rounds a longer fraction to
