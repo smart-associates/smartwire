@@ -12,7 +12,7 @@ import java.sql.ResultSet;
 public class Meta504Test {
     public static void main(String[] args) throws Exception {
         FakeWire f = new FakeWire();
-        f.T("DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION").D("SWTEST", "ADMIN", "SW504_T", "table remark").C("SELECT").Z();
+        f.T("DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "OBJTYPE").D("SWTEST", "ADMIN", "SW504_T", "table remark", "TABLE").C("SELECT").Z();
         f.T("DATABASE", "SCHEMA", "VIEWNAME", "DESCRIPTION").D("SWTEST", "ADMIN", "SW504_V", "view remark").C("SELECT").Z();
         DatabaseMetaData md = new SmartWireDatabaseMetaData(f.connection(), null);
         try (ResultSet rs = md.getTables("SWTEST", null, "SW504_%", new String[]{"TABLE", "VIEW"})) {
