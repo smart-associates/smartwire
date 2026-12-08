@@ -844,8 +844,10 @@ module SmartWire
     def commit_outcome_after_loss(sql, e, ends, tx_tags, ntags)
       return false if ends.nil? || ends[:commits].zero?
 
-      answered = tx_tags['COMMIT'] + tx_tags['ROLLBACK']
-      if answered < ends[:commits] + ends[:rollbacks]
+      # (#298) Count COMMIT tags against COMMIT statements only. A later
+      # ROLLBACK that lost its tag does not make a COMMIT that the server
+      # already answered "unknown": the COMMIT tag says it is done.
+      if tx_tags['COMMIT'] < ends[:commits]
         warn "smartwire: WARNING - the connection was lost during COMMIT (#{e.message}); " \
              'the commit outcome is unknown'
         raise CommitOutcomeUnknownError,
