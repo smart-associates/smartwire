@@ -516,6 +516,28 @@ def _socket_error(exc):
     return getattr(exc, "errno", None) in _SOCKET_ERRNOS
 
 
+class _StreamAbandoned(Exception):
+    """#408: close() stops an open result. The rule F recovery cancels the
+    query and drains the answer to ReadyForQuery."""
+
+
+def _as_operational(exc, conn=None):
+    """#446: a socket timeout or a lost link during a statement, as a DB-API
+    error. The caller chains the original exception. When the driver closed
+    the connection (the link is dead, or the drain failed), the error is
+    ConnectionClosedError, so that a pool (SQLAlchemy is_disconnect) drops
+    the connection. Otherwise the connection stays usable: OperationalError."""
+    if conn is not None and getattr(conn, "_sock", 1) is None:
+        return ConnectionClosedError(
+            "the connection was lost and is closed: %s: %s"
+            % (type(exc).__name__, exc))
+    if isinstance(exc, socket.timeout):
+        what = "the server did not answer within the socket timeout"
+    else:
+        what = "the connection to the server failed"
+    return OperationalError("%s: %s: %s" % (what, type(exc).__name__, exc))
+
+
 def _link_lost(exc):
     """#242: True for an exception that means the link to the server is
     lost or out of step: EOF, a socket error or a socket timeout."""
@@ -1079,6 +1101,18 @@ class Cursor():
         # Seconds, per statement of this cursor (#102). None uses the
         # connection's query_timeout; 0 means no limit.
         self.query_timeout = None
+        # #408: rows for each read of an open result (see FETCH_SIZE).
+        self.fetch_size = FETCH_SIZE
+        # #408: an error of this cursor's result that came while the driver
+        # read the rest for another statement. The next fetch raises it.
+        self._stream_error = None
+
+    def _end_own_stream(self):
+        # #408: see Connection._end_stream. A stand-in connection of a test
+        # may have no streams.
+        end = getattr(self._c, "_end_stream", None)
+        if end is not None:
+            end(self)
 
     def cancel(self):
         """Cancel the statement that this cursor runs now (s.9.6.4).
@@ -1153,6 +1187,12 @@ class Cursor():
             .. versionadded:: 1.9.11
         """
         try:
+            # #408: the connection reads one result at a time. A result that
+            # is still open on the socket must end before a new statement is
+            # sent: the rows of this cursor are discarded, the rows of
+            # another cursor are kept in memory.
+            if self._c is not None:
+                self._end_own_stream()
             self.stream = stream
             # clear() also empties the notices of the earlier call, also
             # when this call is refused before the send (rule F).
@@ -1201,7 +1241,9 @@ class Cursor():
             if ends[0]:
                 self._execute_text_commit(operation, args, ends)
             else:
-                self._c.execute(self, operation, args)
+                # #408: only the user's own statement streams its rows.
+                self._c.execute(self, operation, args,
+                                stream_rows=self.fetch_size)
         except AttributeError as e:
             if self._c is None:
                 raise InterfaceError("Cursor closed")
@@ -1209,6 +1251,8 @@ class Cursor():
                 raise ConnectionClosedError()
             else:
                 raise e
+        except (OSError, EOFError) as e:
+            raise _as_operational(e, self._c) from e
         return self
 
     def _execute_text_commit(self, operation, args, ends):
@@ -1415,10 +1459,8 @@ class Cursor():
             return next(self)
         except StopIteration:
             return None
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
-        except AttributeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except (TypeError, AttributeError) as e:
+            self._unexecuted(e)
 
     def fetchmany(self, num=None):
         """Fetches the next set of rows of a query result.
@@ -1440,8 +1482,8 @@ class Cursor():
                 "fetchmany size must not be negative: %r" % (size,))
         try:
             return tuple(islice(self, size))
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except TypeError as e:
+            self._unexecuted(e)
 
     def fetchall(self):
         """Fetches all remaining rows of a query result.
@@ -1453,8 +1495,17 @@ class Cursor():
         """
         try:
             return tuple(self)
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except TypeError as e:
+            self._unexecuted(e)
+
+    def _unexecuted(self, exc):
+        """#408: a TypeError or AttributeError means "not executed" only
+        when no statement ran. A streamed fetch decodes rows, and a decode
+        error there must reach the caller as itself."""
+        if self.ps is None:
+            raise ProgrammingError(
+                "attempting to use unexecuted cursor") from exc
+        raise exc
 
     def nextset(self):
         """Go to the next result set of the last execute() (#154).
@@ -1472,6 +1523,9 @@ class Cursor():
             raise InterfaceError("Cursor closed")
         if self.ps is None:
             raise ProgrammingError("A query hasn't been issued.")
+        # #408: read the rest of a streamed set (its rows are discarded),
+        # so that the sets after it are known.
+        self._end_own_stream()
         if not self._pending_sets:
             return None
         self.ps, self._cached_rows, self._row_count = \
@@ -1483,7 +1537,14 @@ class Cursor():
         This method is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
-        self._c = None
+        if self._c is not None:
+            # #408: read the rest of an open result, so that the connection
+            # stays in step. A socket close under a running query restarts
+            # NPS 7.2 (#188), so the driver never stops a result that way.
+            try:
+                self._end_own_stream()
+            finally:
+                self._c = None
         # #407: a closed cursor must not hand out the rows it still holds.
         self._cached_rows.clear()
         self._pending_sets = deque()
@@ -1513,15 +1574,28 @@ class Cursor():
         # Error. execute() already does; fetch must as well.
         if self._c is None:
             raise InterfaceError("Cursor closed")
-        try:
-            return self._cached_rows.popleft()
-        except IndexError:
-            if self.ps is None:
-                raise ProgrammingError("A query hasn't been issued.")
-            elif len(self.ps['row_desc']) == 0:
-                raise ProgrammingError("no result set")
-            else:
-                raise StopIteration()
+        while True:
+            try:
+                return self._cached_rows.popleft()
+            except IndexError:
+                pass
+            if self._stream_error is not None:
+                exc, self._stream_error = self._stream_error, None
+                raise exc
+            # #408: the buffer is empty. When this cursor's result is still
+            # open on the socket, read the next batch; an error that the
+            # server sent after the rows raises here.
+            more = getattr(self._c, "_stream_more", None)
+            try:
+                if more is None or not more(self):
+                    break
+            except (OSError, EOFError) as e:
+                raise _as_operational(e, self._c) from e
+        if self.ps is None:
+            raise ProgrammingError("A query hasn't been issued.")
+        elif len(self.ps['row_desc']) == 0:
+            raise ProgrammingError("no result set")
+        raise StopIteration()
 
     def clear(self):
         # #407: arraysize is a setting of the application (PEP 249). It
@@ -1530,6 +1604,7 @@ class Cursor():
         self._row_count = -1
         self._cached_rows.clear()
         self._pending_sets = deque()
+        self._stream_error = None
         self.notices.clear()
 
 
@@ -1571,6 +1646,12 @@ MAX_NOTICES = 100
 MAX_NOTICE_BYTES = 1 << 20
 # Rule F2: the longest time to drain an interrupted answer to ReadyForQuery.
 DRAIN_SECONDS = 10
+# #408: the rows that the driver reads from the socket at one time for a
+# result. execute() returns after the first batch, and each fetch reads the
+# next batch when it needs one, so the memory does not grow with the result.
+# Cursor.fetch_size changes it for one cursor; 0 reads the whole result in
+# execute() (the behaviour before #408).
+FETCH_SIZE = 1000
 _EXEC_LOCK_INIT = threading.Lock()
 
 
@@ -2125,7 +2206,13 @@ class Connection():
         # if no logging has been setup by the caller,
         # and no filename is specified
         # then come up with a file name
-        self.log = logging.getLogger("smartwire.Connection["+database+"}]")
+        # #446: database=None (the signature default) raised TypeError
+        # here, and the handshake then sent no database and waited without
+        # end. An empty name lets the server give its reason.
+        if database is None:
+            database = ""
+        self.log = logging.getLogger(
+            "smartwire.Connection[" + database + "}]")
         self.log.setLevel(logLevel)
 
         if logOptions & LogOptions.Logfile:
@@ -2167,6 +2254,19 @@ class Connection():
             raise ProgrammingError(
                 "timeout must be None or a positive number of seconds, "
                 "not %r" % (timeout,))
+        # #446: an infinite timeout raised OverflowError in settimeout().
+        if timeout is not None and not math.isfinite(timeout):
+            raise ProgrammingError(
+                "timeout must be a finite number of seconds, not %r; use "
+                "None for no timeout" % (timeout,))
+        # #446: a port of the wrong type or range raised TypeError or
+        # OverflowError from the socket, not a DB-API error.
+        if unix_sock is None and (not isinstance(port, int)
+                                  or isinstance(port, bool)
+                                  or not 0 < port <= 65535):
+            raise ProgrammingError(
+                "port must be an integer from 1 to 65535, not %r; no "
+                "connection was opened" % (port,))
 
         try:
             if unix_sock is None and host is not None:
@@ -2504,10 +2604,19 @@ class Connection():
         try:
             response = hs.startup(database, securityLevel,
                                   user, password, pgOptions)
-        except BaseException:
+        except BaseException as exc:
             # #134 review: close the TCP session at once on a failed login.
             hs.close_hard()
-            raise
+            if not isinstance(exc, (OSError, EOFError,
+                                    handshake._kerberos.KerberosError,
+                                    handshake._kerberos.KerberosUnavailable)):
+                raise
+            # #446: a read timeout, a reset or a Kerberos failure in the
+            # login phase is an OperationalError (PEP 249), so that code
+            # that catches smartwire.Error (and SQLAlchemy) sees it. The
+            # original exception is the cause.
+            raise OperationalError("login failed: %s: %s"
+                                   % (type(exc).__name__, exc)) from exc
 
         if response is not False:
             # After a TLS upgrade the handshake holds a new socket and a new
@@ -2885,6 +2994,9 @@ class Connection():
         unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
+        # #408: an open result can still change the transaction state (an
+        # error after its rows fails the transaction). Read it first.
+        self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
         if self._tx_failed:
@@ -2981,6 +3093,7 @@ class Connection():
         transaction.
         """
         self._check_open()
+        self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
         self._send_rollback()
@@ -2999,6 +3112,7 @@ class Connection():
         """
         lock = self._wait_for_running_statement()
         try:
+            self._abort_stream()
             self._close_now()
         finally:
             if lock is not None:
@@ -3288,7 +3402,7 @@ class Connection():
 
         return query
 
-    def execute(self, cursor, query, vals):
+    def execute(self, cursor, query, vals, stream_rows=0):
         """Run one SQL text on the wire. Every statement of the connection
         goes through here, so the transaction state always follows the
         server's command tags (#146, #154).
@@ -3307,9 +3421,105 @@ class Connection():
                 "connection (a connection must not be shared between "
                 "threads)")
         try:
-            return self._execute_tracked(cursor, query, vals)
+            self._end_stream(cursor)
+            gen = self._execute_tracked(cursor, query, vals, stream_rows)
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+            # #408: the first batch of rows is in the cursor and the rest of
+            # the answer is still on the socket. The fetches of the cursor
+            # read it (_stream_more). The statement counts as running: the
+            # thread guard, cancel() and close() treat it so.
+            self._stream = (gen, cursor, threading.get_ident())
+            return True
         finally:
             lock.release()
+
+    # #408: the open result of the connection, or None. NPS answers one
+    # statement at a time on one socket, so at most one result is open.
+    _stream = None
+
+    def _stream_step(self, discard, any_thread=False):
+        """Read the next batch of the open result. With discard, drop the
+        unread rows of the batch before. With any_thread, a thread other
+        than the owner may read it, when the owner does not read now
+        (commit() or rollback(), for example a SQLAlchemy pool reset)."""
+        gen, cursor, owner = self._stream
+        lock = self._exec_lock()
+        if ((owner != threading.get_ident() and not any_thread)
+                or not lock.acquire(blocking=False)):
+            raise InterfaceError(
+                "connection busy: another thread reads a result on this "
+                "connection (a connection must not be shared between "
+                "threads)")
+        try:
+            if discard:
+                cursor._cached_rows.clear()
+            try:
+                next(gen)
+            except StopIteration:
+                self._stream = None
+            except BaseException:
+                # The generator ran its error path (rule F recovery): the
+                # answer is read to 'Z' or the connection is closed.
+                self._stream = None
+                raise
+        finally:
+            lock.release()
+
+    def _stream_more(self, cursor):
+        """#408: called by a fetch with an empty buffer. Returns True when
+        it read more of the open result of this cursor."""
+        st = self._stream
+        if st is None or st[1] is not cursor:
+            return False
+        self._stream_step(discard=False)
+        return True
+
+    def _end_stream(self, cursor=None, any_thread=False):
+        """#408: read the open result to its end before a new statement,
+        commit or rollback. The rows of `cursor` itself are discarded (it
+        starts a new statement or closes). The rows of another cursor are
+        kept in memory, so that code such as "for row in a: b.execute(..)"
+        reads every row of a, as before #408. An error of the open result
+        is raised at the next fetch of its cursor, never here, because it
+        does not belong to the new statement."""
+        st = self._stream
+        if st is None:
+            return
+        own = st[1]
+        discard = cursor is not None and own is cursor
+        if not discard:
+            self.log.info("a new statement while a result is open: the "
+                          "driver reads the rest of that result into memory")
+        while self._stream is not None:
+            try:
+                self._stream_step(discard, any_thread)
+            except InterfaceError as exc:
+                if "busy" in str(exc):
+                    raise
+                own._stream_error = exc
+            except Exception as exc:
+                self.log.warning("the open result failed while the driver "
+                                 "read its rest: %r", exc)
+                own._stream_error = None if discard else exc
+
+    def _abort_stream(self):
+        """#408 with #188: close() with an open result. Cancel the query and
+        drain to ReadyForQuery (the rule F recovery), never close the
+        socket under the running query: NPS 7.2 restarts then."""
+        st = self._stream
+        if st is None:
+            return
+        self._stream = None
+        try:
+            st[0].throw(_StreamAbandoned(
+                "the connection was closed with an unread result"))
+        except (_StreamAbandoned, StopIteration):
+            pass
+        except Exception as exc:
+            self.log.warning("close(): the open result ended with %r", exc)
 
     def _exec_lock(self):
         lock = self.__dict__.get("_exec_rlock")
@@ -3319,7 +3529,9 @@ class Connection():
                                                 threading.RLock())
         return lock
 
-    def _execute_tracked(self, cursor, query, vals):
+    def _execute_tracked(self, cursor, query, vals, stream_rows=0):
+        """A generator (#408): it yields each time a batch of
+        stream_rows rows is in the cursor, and returns the response."""
         # Review NOTE2: set when the stream recovery of THIS statement
         # sent the driver's own ROLLBACK (_rollback_interrupted_tx_control).
         self._interrupt_rolled_back = False
@@ -3327,7 +3539,8 @@ class Connection():
         self._client_refused = False
         self._at_z = True
         try:
-            response = self._execute_wire(cursor, query, vals)
+            response = yield from self._execute_wire_gen(cursor, query, vals,
+                                                         stream_rows)
         except BaseException as exc:
             pending = None
             if self._sent and not self._at_z:
@@ -3647,6 +3860,15 @@ class Connection():
         return self._saw_abort_state
 
     def _execute_wire(self, cursor, query, vals):
+        """Run the SQL text and read the whole answer."""
+        gen = self._execute_wire_gen(cursor, query, vals, 0)
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            return stop.value
+
+    def _execute_wire_gen(self, cursor, query, vals, stream_rows):
 
         self.error = None
         self._extab_refused = None
@@ -3739,7 +3961,12 @@ class Connection():
                 timer.start()
         load_guard_fired = False
         try:
-            response = self.connNextResultSet(cursor)
+            if stream_rows and "connNextResultSet" not in self.__dict__:
+                response = yield from self._answer_reader(cursor,
+                                                          stream_rows)
+            else:
+                # A test can replace connNextResultSet on the instance.
+                response = self.connNextResultSet(cursor)
         except BaseException as exc:
             load_guard_fired = self._stop_load_guard()
             if not load_guard_fired:
@@ -3881,7 +4108,20 @@ class Connection():
             cursor._pending_sets = deque(done[1:])
 
     def connNextResultSet(self, cursor):
+        """Read the whole answer to 'Z'."""
+        gen = self._answer_reader(cursor, 0)
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            return stop.value
 
+    def _answer_reader(self, cursor, pause):
+        """Read the answer to 'Z'. A generator (#408): with pause > 0 it
+        yields when the current result set holds pause rows. It pauses only
+        in the first result set, so that the rows of the later sets of a
+        multi-statement text stay in their sets. It yields only at a message
+        boundary, so the rule F recovery can drain from there."""
         fname = None
         fh = None
 
@@ -3945,6 +4185,9 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.handle_DATA_ROW(data, cursor)
+                if (pause and not cursor._done_sets
+                        and len(cursor._cached_rows) >= pause):
+                    yield
             if response == b"X":
                 length = i_unpack(self._read(4))[0]
                 self.tupdesc = DbosTupleDesc()
@@ -3954,6 +4197,9 @@ class Connection():
                 continue
             if response == b"Y":
                 self.Res_read_dbos_tuple(cursor, self.tupdesc)
+                if (pause and not cursor._done_sets and self._pos_known
+                        and len(cursor._cached_rows) >= pause):
+                    yield
                 continue
             if response == b"u":
                 #  unload - initialize application protocol
@@ -5695,189 +5941,49 @@ def time2struct(time):
     return time_value
 
 
+def _trunc_divmod(n, d):
+    # A division that truncates toward zero, as the server does. Python's
+    # // and % floor, so -3 months gave year 0, month 9 (#489).
+    q = abs(n) // d
+    if n < 0:
+        q = -q
+    return q, n - q * d
+
+
+def _unit(value, name, plural, before):
+    # The server writes "+" before a positive field that follows a negative
+    # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
+    text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
+    return text if value in (1, -1) else text + plural
+
+
 def IntervalToText(interval_time, interval_month):
-    fsec = 0
+    """Return the server text of an INTERVAL (microseconds, months).
 
-    tm, fsec = interval2tm(interval_time, interval_month, fsec)
-
-    fsec = fsec / 1000000
-
-    return EncodeTimeSpan(tm, fsec)
-
-
-def interval2tm(interval_time, interval_month, fsec):
-    tmpVal = 0
-    time = []
-
-    if interval_month != 0:
-        year = int(interval_month / 12)
-        mon = interval_month % 12
-    else:
-        year = 0
-        mon = 0
-
-    tmpVal = interval_time // 86400000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 86400000000
-        mday = tmpVal
-    else:
-        mday = 0
-
-    tmpVal = interval_time // 3600000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 3600000000
-        hour = tmpVal
-    else:
-        hour = 0
-
-    tmpVal = interval_time // 60000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 60000000
-        min = tmpVal
-    else:
-        min = 0
-
-    tmpVal = interval_time // 1000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 1000000
-        sec = tmpVal
-    else:
-        sec = 0
-
-    time.append(year)
-    time.append(mon)
-    time.append(mday)
-    time.append(hour)
-    time.append(min)
-    time.append(sec)
-
-    fsec = interval_time
-
-    return time, fsec
-
-
-def EncodeTimeSpan(tm, fsec):
-    # The sign of year and month are guaranteed to match,
-    # since they are stored internally as "month".
-    # But we'll need to check for is_before and is_nonzero
-    # when determining the signs of hour/minute/seconds fields.
-    #
-    is_nonzero = is_before = minus = False
-    str = ""
-
-    if tm[0] != 0:
-        str = "{} year"
-        str = str.format(tm[0])
-        if abs(tm[0]) != 1:
-            str = str + "s"
-        else:
-            str = str + ""
-
-        if tm[0] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if tm[1] != 0:
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if is_before and tm[1] > 0:
-            str = str + "+"
-        else:
-            str = str + ""
-
-        str_mon = "{} mon"
-        str_mon = str_mon.format(tm[1])
-
-        if abs(tm[1]) != 1:
-            str_mon = str_mon + "s"
-        else:
-            str_mon = str_mon + ""
-
-        str = str + str_mon
-
-        if tm[1] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if tm[2] != 0:
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if is_before and tm[2] > 0:
-            str = str + "+"
-        else:
-            str = str + ""
-
-        str_day = "{} day"
-        str_day = str_day.format(tm[2])
-
-        if abs(tm[2]) != 1:
-            str_day = str_day + "s"
-        else:
-            str_day = str_day + ""
-
-        str = str + str_day
-
-        if tm[2] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if (not is_nonzero) or (tm[3] != 0) or \
-            (tm[4] != 0) or (tm[5] != 0) or (fsec != 0):
-
-        if tm[3] < 0 or tm[4] < 0 or tm[5] < 0 or fsec < 0:
-            minus = True
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if minus:
-            str = str + "-"
-        else:
-            if is_before:
-                str = str + "+"
-            else:
-                str = str + ""
-
-        str_hr_min = "{0:02d}:{1:02d}"
-        str = str + str_hr_min.format(abs(tm[3]), abs(tm[4]))
-
-        is_nonzero = True
-
-        # fractional seconds?
-
-        if fsec != 0:
-            fsec += tm[5]
-            str_hr_sec = ":{0:09.6f}"
-            str = str + str_hr_sec.format(abs(fsec))
-            is_nonzero = True
-        # otherwise, integer seconds only?
-        elif tm[5] != 0:
-            str_hr_sec = ":{0:02d}"
-            str = str + str_hr_sec.format(abs(tm[5]))
-            is_nonzero = True
-
-    # identically zero? then put in a unitless zero...
-    if not is_nonzero:
-        str = str + "0"
-
-    return str
+    The result is the same text as iv::varchar on NPS 7.2 and 11.2, so the
+    table path and the path with no FROM agree (#489). Each part keeps its
+    own sign: the server truncates toward zero, it does not floor. The time
+    part is always HH:MM:SS, with the fraction only when it is not zero.
+    """
+    year, mon = _trunc_divmod(interval_month, 12)
+    mday, rest = _trunc_divmod(interval_time, 86400000000)
+    parts = []
+    before = False
+    for value, name, plural in ((year, "year", "s"), (mon, "mon", "s"),
+                                (mday, "day", "s")):
+        if value != 0:
+            parts.append(_unit(value, name, plural, before))
+            before = before or value < 0
+    if rest != 0 or not parts:
+        sign = "-" if rest < 0 else ("+" if before else "")
+        usec = abs(rest)
+        secs, frac = divmod(usec, 1000000)
+        text = "%s%02d:%02d:%02d" % (sign, secs // 3600, secs // 60 % 60,
+                                     secs % 60)
+        if frac:
+            text += ("." + "%06d" % frac).rstrip("0")
+        parts.append(text)
+    return " ".join(parts)
 
 
 def abs(n):
