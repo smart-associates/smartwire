@@ -251,7 +251,8 @@ CLR type that `GetFieldType` gives:
 | NUMERIC | `decimal` (a value with more than 28 digits throws; read it with `GetString`) |
 | DATE, TIMESTAMP | `DateTime` |
 | TIME | `TimeSpan` (also `GetTimeSpan`) |
-| other types (text, INTERVAL, TIMETZ, binary) | `string` |
+| VARBINARY, ST_GEOMETRY | `byte[]` (also `GetBytes`) |
+| other types (text, INTERVAL, TIMETZ) | `string` |
 
 ### Release notes: behaviour changes in #438
 
@@ -279,6 +280,18 @@ CLR type that `GetFieldType` gives:
 - A command whose `Transaction` belongs to another connection throws
   `InvalidOperationException` and sends nothing. Before, the command ran
   outside the transaction.
+
+### Release notes: behaviour changes in #528
+
+- A BC date or timestamp reads as the server writes it: `0044-03-15 BC`.
+  Before, it read as `-0043-03-15`. `GetValue` of a BC value throws,
+  because `System.DateTime` has no year before 1 AD; use `GetString`.
+- A negative INTERVAL keeps its sign: `-22:00:00`. Before, the sign was
+  lost.
+- NCHAR(n) is padded to n characters, as CHAR(n) is.
+- VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
+  works. `GetString` gives one character per byte. Before, a computed
+  value gave the text `X'FF01'`, and a table value gave the raw text.
 
 ## Client type and REMOTESOURCE (#107)
 

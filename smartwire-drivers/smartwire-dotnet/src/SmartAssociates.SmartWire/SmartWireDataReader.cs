@@ -110,6 +110,7 @@ public sealed class SmartWireDataReader : DbDataReader
                 1082 => ParseDate(text),
                 1114 or 1184 => ParseTimestamp(text),
                 1083 => ParseTime(text),
+                2568 or 2552 => Bytes(text),
                 _ => text,
             };
         }
@@ -118,10 +119,26 @@ public sealed class SmartWireDataReader : DbDataReader
             // A NUMERIC(38) can hold more digits than System.Decimal (28-29).
             throw new SmartWireException($"the value '{text}' does not fit in {FieldType(oid).Name}; read it with GetString");
         }
+        catch (FormatException) when (text.EndsWith(" BC", StringComparison.Ordinal))
+        {
+            // #528: System.DateTime has no year before 1 AD.
+            throw new SmartWireException($"the value '{text}' is a BC date, which System.DateTime cannot hold; read it with GetString");
+        }
         catch (FormatException)
         {
             throw new SmartWireException($"the server text '{text}' is not a valid {FieldType(oid).Name} value");
         }
+    }
+
+    /// <summary>#528: the decoder keeps each binary byte as one char
+    /// (U+0000..U+00FF), so the bytes come back 1:1. Before, GetValue of a
+    /// VARBINARY gave that text, not a byte[].</summary>
+    private static byte[] Bytes(string text)
+    {
+        var b = new byte[text.Length];
+        for (int i = 0; i < text.Length; i++)
+            b[i] = text[i] <= 0xFF ? (byte)text[i] : throw new FormatException();
+        return b;
     }
 
     private static readonly string[] DateFormats = { "yyyy-MM-dd" };
@@ -216,6 +233,7 @@ public sealed class SmartWireDataReader : DbDataReader
         700 => typeof(float), 701 => typeof(double), 1700 => typeof(decimal),
         1082 or 1114 or 1184 => typeof(DateTime),
         1083 => typeof(TimeSpan),
+        2568 or 2552 => typeof(byte[]),
         _ => typeof(string),
     };
 
@@ -271,8 +289,19 @@ public sealed class SmartWireDataReader : DbDataReader
     public override IEnumerator GetEnumerator() => new DbEnumerator(this);
 
     // Streaming LOB access is out of scope for text-rendered results.
+    /// <summary>#528: the bytes of a VARBINARY or ST_GEOMETRY column, by
+    /// the ADO.NET contract (a null buffer gives the length).</summary>
     public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
-        => throw new NotSupportedException("netezza: GetBytes not supported (values are text-rendered)");
+    {
+        if (_r.Columns[ordinal].Oid is not (2568 or 2552))
+            throw new InvalidCastException($"column {ordinal} is not binary; GetBytes reads VARBINARY and ST_GEOMETRY only");
+        var b = Bytes(Required(ordinal));
+        if (buffer is null) return b.Length;
+        if (dataOffset < 0 || dataOffset > b.Length) throw new ArgumentOutOfRangeException(nameof(dataOffset));
+        int n = (int)Math.Min(length, b.Length - dataOffset);
+        Array.Copy(b, dataOffset, buffer, bufferOffset, n);
+        return n;
+    }
     public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length)
         => throw new NotSupportedException("netezza: GetChars not supported (use GetString)");
 }

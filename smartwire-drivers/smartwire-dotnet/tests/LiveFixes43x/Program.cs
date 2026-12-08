@@ -131,6 +131,30 @@ foreach (var host in hosts.Split(','))
             tx.Rollback();
         }
     }
+    if (cases.Contains("528"))
+    {
+        ErrOf(() => Exec("DROP TABLE SW528_T"));
+        Exec("CREATE TABLE SW528_T (id int, vb varbinary(4), bcd date, nc nchar(4), iv interval)");
+        try
+        {
+            Exec("INSERT INTO SW528_T VALUES (1, x'ff01', '0044-03-15 BC', 'ab', '-1 day 02:00:00')");
+            Exec("INSERT INTO SW528_T VALUES (2, x'00ff00', NULL, NULL, '-3 hours')");
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT vb, bcd, nc, iv, bcd::varchar(20), iv::varchar(30) FROM SW528_T ORDER BY id";
+            using var r = cmd.ExecuteReader();
+            Check("#528 row 1", r.Read());
+            Check("#528 VARBINARY is byte[] FF01", r.GetValue(0) is byte[] b1 && b1.SequenceEqual(new byte[] { 0xFF, 0x01 }));
+            Check("#528 BC date text equals the server text", r.GetString(1) == r.GetString(4), r.GetString(1) + " vs " + r.GetString(4));
+            Check("#528 GetValue of a BC date is a clear error", ErrOf(() => r.GetValue(1)).Contains("BC date"));
+            Check("#528 NCHAR(4) is padded", r.GetString(2) == "ab  ", "[" + r.GetString(2) + "]");
+            Check("#528 negative INTERVAL keeps its sign", r.GetString(3) == "-22:00:00", r.GetString(3) + " server " + r.GetString(5));
+            Check("#528 row 2", r.Read());
+            Check("#528 VARBINARY with NUL bytes", r.GetValue(0) is byte[] b2 && b2.SequenceEqual(new byte[] { 0, 0xFF, 0 }));
+            Check("#528 '-3 hours' keeps its sign", r.GetString(3) == "-03:00:00", r.GetString(3));
+            Check("#528 'D' row VARBINARY is byte[]", Scalar("SELECT x'ff01'::varbinary(4)") is byte[] b3 && b3.SequenceEqual(new byte[] { 0xFF, 0x01 }));
+        }
+        finally { Exec("DROP TABLE SW528_T"); }
+    }
     if (cases.Contains("440cancel"))
     {
         // NPS 11.2 only: a cancel on 7.2 can restart it (#188).
