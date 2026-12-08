@@ -746,21 +746,21 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   })
   con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
 
+  # (#292) A failed local-file load: the local reason first, then the text
+  # that the server answered ('E', usually "Transaction rolled back by client").
+  if (!is.null(con$ext_load_err)) {
+    local_err <- con$ext_load_err
+    con$ext_load_err <- NULL; con$ext_refused <- NULL   # the log-file refusal is secondary
+    stop(.sw_error(paste0("external table load failed: ", local_err,
+                          if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
+                   st$results, st$err_sqlstate))
+  }
   # 'Z' was read: the connection is in step again.
   # GH #5: a recorded containment refusal can now be surfaced.
   if (!is.null(con$ext_refused)) {
     why <- con$ext_refused
     con$ext_refused <- NULL
     stop(.sw_error(why, st$results))
-  }
-  # (#292) A failed local-file load: the local reason first, then the text
-  # that the server answered ('E', usually "Transaction rolled back by client").
-  if (!is.null(con$ext_load_err)) {
-    local_err <- con$ext_load_err
-    con$ext_load_err <- NULL
-    stop(.sw_error(paste0("external table load failed: ", local_err,
-                          if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
-                   st$results, st$err_sqlstate))
   }
   err <- st$err
   # (#237) The server failed the COMMIT itself while the transaction is

@@ -77,5 +77,29 @@ local({
   stopifnot(identical(ev, c(paste("frame", FRAME), CANCEL, CANCEL, "eof", "done")))
   cat("ok failed_load_guard_cancels_twice_then_closes\n")
 })
+# 3. local_data_dir set: the load file AND the log file are outside the root.
+# Both are refused; the error still holds the load reason and the server text
+# (the log-file refusal must not hide them).
+local({
+  root <- tempfile("r292root"); dir.create(root)
+  f <- fake_proc_start(paste0('
+    read_query()
+    send(', LOAD, ')
+    v <- readBin(main, "raw", 4L)
+    fr <- readBin(main, "raw", 12L)
+    send(charToRaw("x"), raw(4), raw(4), ', LOGX, ', fE("Transaction rolled back by client"), fZ())
+    q <- read_query(); log_event(paste("query", q))
+    send(fT("A"), fD("3"), fC("SELECT"), fZ())
+    watch()'))
+  f$con$local_data_dir <- root
+  e <- fake_err(sw_query(f$con, "insert into t select * from external 'x' using (remotesource 'odbc')"))
+  stopifnot(grepl("external table load failed", conditionMessage(e), fixed = TRUE),
+            grepl("outside the configured local_data_dir", conditionMessage(e), fixed = TRUE),
+            grepl("Transaction rolled back by client", conditionMessage(e), fixed = TRUE),
+            !isTRUE(f$con$closed), is.null(f$con$ext_refused))
+  stopifnot(identical(sw_query(f$con, "select 3 as a")$A, "3"))
+  sw_close(f$con)
+  cat("ok refused_load_error_keeps_the_server_text\n")
+})
 unlink(logdir, recursive = TRUE)
 cat("[OK] exttab_load_fail_292_test\n")
