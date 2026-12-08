@@ -176,12 +176,14 @@ public final class WireConnection {
     /** Emitted once per JVM, not per connection: a pool opening hundreds of
      *  connections must not bury the rest of the log, but the operator must
      *  still be told that the channel is unauthenticated. */
-    private static final java.util.concurrent.atomic.AtomicBoolean TLS_WARNED =
+    static final java.util.concurrent.atomic.AtomicBoolean TLS_WARNED =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    private static void warnUnverifiedTlsOnce() {
+    static void warnUnverifiedTlsOnce() {
         if (TLS_WARNED.compareAndSet(false, true)) {
-            System.err.println("smartwire: WARNING - TLS is encrypting this "
+            // #352: a library must not write to System.err; the application
+            // routes or silences java.util.logging.
+            LOG.warning("smartwire: WARNING - TLS is encrypting this "
                 + "connection but NOT verifying the server certificate, so it "
                 + "is not protected against an active man-in-the-middle. Fix: "
                 + "sslVerify=ca&sslRootCert=<pem>, pinning the appliance "
@@ -360,7 +362,9 @@ public final class WireConnection {
         } else {
             principalName="(via Windows SSPI helper)";
         }
-        System.out.println("  auth=KRB5 (principal="+principalName+")");
+        // #352: not System.out (it corrupts the data of an application that
+        // writes to stdout). FINE keeps the principal out of the default log.
+        LOG.fine("auth=KRB5 (principal="+principalName+")");
     }
 
     /**
@@ -434,7 +438,7 @@ public final class WireConnection {
                     throw new IOException("GSS auth: the server sent AUTH_OK without an AP-REP, so it did not "
                         +"prove its identity; kerberos=true requires mutual authentication, refusing the connection");
                 }else{
-                    System.err.println("smartwire: WARNING - the server ended the Kerberos exchange without an AP-REP, "
+                    LOG.warning("smartwire: WARNING - the server ended the Kerberos exchange without an AP-REP, "
                         +"so its identity is not verified (set kerberos=true to refuse such a server)");
                 }
                 krbCompleted=true;
@@ -457,7 +461,7 @@ public final class WireConnection {
      *  authenticator, which are the secret parts. */
     static void authTrace(String what, byte[] t){
         if(!Boolean.getBoolean("smartwire.authTrace")) return;
-        System.err.println("smartwire authTrace: "+what+(t==null?"":": "+tokenShape(t)));
+        LOG.info("smartwire authTrace: "+what+(t==null?"":": "+tokenShape(t)));
     }
 
     static String tokenShape(byte[] t){
@@ -700,7 +704,7 @@ public final class WireConnection {
             else if(r=='E') throw new IOException("version negotiation: authentication failed: "+readErrorBody()+" (frame 'E')");
             else throw new IOException("version negotiation: bad byte "+r);
         }
-        System.out.println("  negotiated CP_VERSION="+hsVersion);
+        LOG.fine("negotiated CP_VERSION="+hsVersion);   // #352: log, not stdout
 
         // 2. send database
         send(cat(i16(HSV2_DB), str(db))); expectN("send_database");
@@ -777,7 +781,7 @@ public final class WireConnection {
             String enc=Base64.getEncoder().encodeToString(md.digest());
             while(enc.endsWith("=")) enc=enc.substring(0,enc.length()-1);
             send(str(enc));
-            System.out.println("  auth="+(code==AUTH_REQ_MD5?"MD5":"SHA256"));
+            LOG.fine("auth="+(code==AUTH_REQ_MD5?"MD5":"SHA256"));   // #352: log, not stdout
         } else throw new IOException("unsupported auth code "+code);
 
         // process auth response until 'Z' (ReadyForQuery)
