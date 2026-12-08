@@ -751,6 +751,9 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   if (!is.null(con$ext_load_err)) {
     local_err <- con$ext_load_err
     con$ext_load_err <- NULL; con$ext_refused <- NULL   # the log-file refusal is secondary
+    # The server rolled the statement back; inside BEGIN the transaction is
+    # now failed even when no 'E' came, so a later COMMIT gets 25P02/40000.
+    if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     stop(.sw_error(paste0("external table load failed: ", local_err,
                           if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
                    st$results, st$err_sqlstate))
