@@ -2,6 +2,10 @@
 
 ## 0.2.8 (December 2026)
 
+- **New: TCP keepalive on by default (#257).** The driver finds a dead
+  connection in about 2 minutes (60 s idle, 4 probes 15 s apart). The
+  properties `tcpKeepAlive`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval` and
+  `tcpKeepAliveCount` change it. See the README, section "TCP keepalive".
 - **Fixed: a failed local-file load closed the session (#292).** The driver
   answered a missing, refused or unreadable load file with an error frame
   that was longer than NPS reads. NPS read the rest as a new command and

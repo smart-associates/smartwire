@@ -74,6 +74,9 @@ public final class WireConnection {
     /** The caller set kerberos=true: Kerberos is required, so a bare AUTH_OK
      *  with no completed mutual exchange is fatal (#42). */
     public boolean kerberos;
+    /** #257: TCP keepalive of the session socket (see applyKeepAlive). */
+    public boolean tcpKeepAlive = true;
+    public int tcpKeepAliveIdle = 60, tcpKeepAliveInterval = 15, tcpKeepAliveCount = 4;
 
     void send(byte[] payload) throws IOException {
         // wire = [int32 totalLen][payload]; totalLen counts the 4 len bytes
@@ -676,6 +679,7 @@ public final class WireConnection {
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
         sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        applyKeepAlive(sock);   // #257: before the first byte, so the whole session has it
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
 
@@ -818,6 +822,55 @@ public final class WireConnection {
     public static final int MAX_NOTICE_BYTES=1<<20;
 
     public boolean isTls(){ return sock instanceof javax.net.ssl.SSLSocket; }
+
+    /** #257: the options that the last applyKeepAlive could not set; logged once per JVM. */
+    private static final java.util.Set<String> keepAliveWarned = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * #257: NPS sends no signal when a connection dies. A pool or a long
+     * pause between statements (or a firewall that drops idle flows) then
+     * finds the loss only at the next statement, and a blocking read can wait
+     * for hours (Linux default idle: 7200 s). TCP keepalive finds a dead peer
+     * at almost no cost: with idle 60 s, interval 15 s and count 4, in about
+     * 2 minutes. A heartbeat query is not used: it adds server load.
+     * The options go on the plain socket; a TLS layer later uses the same one.
+     * The JDK sets TCP_KEEPIDLE, TCP_KEEPINTERVAL and TCP_KEEPCOUNT only where
+     * the platform supports them (jdk.net.ExtendedSocketOptions: Linux and
+     * macOS on JDK 11+, Windows from JDK 22). Where an option is missing, the
+     * OS default applies, and the driver logs it once at WARNING.
+     */
+    void applyKeepAlive(Socket s) throws IOException {
+        if(!tcpKeepAlive){ s.setKeepAlive(false); return; }
+        s.setKeepAlive(true);
+        java.util.Set<java.net.SocketOption<?>> have=s.supportedOptions();
+        try {
+            setKeepAliveOption(s, have, jdk.net.ExtendedSocketOptions.TCP_KEEPIDLE, tcpKeepAliveIdle);
+            setKeepAliveOption(s, have, jdk.net.ExtendedSocketOptions.TCP_KEEPINTERVAL, tcpKeepAliveInterval);
+            setKeepAliveOption(s, have, jdk.net.ExtendedSocketOptions.TCP_KEEPCOUNT, tcpKeepAliveCount);
+        } catch(LinkageError noJdkNet){
+            // A trimmed runtime (jlink) without the jdk.net module: keepalive
+            // stays on with the OS values; the connection must not fail.
+            if(keepAliveWarned.add("jdk.net"))
+                LOG.warning("this Java runtime has no jdk.net module, so the driver cannot set the TCP keepalive"
+                    +" idle, interval and count; TCP keepalive is on, with the OS defaults ("+noJdkNet+")");
+        }
+    }
+
+    private static void setKeepAliveOption(Socket s, java.util.Set<java.net.SocketOption<?>> have,
+                                           java.net.SocketOption<Integer> o, int v) {
+        if(!have.contains(o)){
+            if(keepAliveWarned.add(o.name()))
+                LOG.warning(o.name()+" cannot be set on this JDK or platform ("+System.getProperty("os.name")+", Java "
+                    +System.getProperty("java.version")+"); TCP keepalive is on, with the OS default for this value");
+            return;
+        }
+        try { s.setOption(o, v); }
+        catch(IOException | RuntimeException e){
+            // Keepalive stays on with the OS value; the connection works.
+            if(keepAliveWarned.add(o.name()+"!"))
+                LOG.warning("could not set "+o.name()+"="+v+" on the session socket: "+e+"; the OS default applies");
+        }
+    }
 
     public void sendCancel() throws IOException {
         if(!haveBackendKey) throw new IOException("cancel: the server sent no BackendKeyData ('K') in the handshake");

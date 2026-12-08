@@ -40,6 +40,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
   biz.smartassociates.smartwire.jdbc.proto.ExtLoadFrame292Test
+  biz.smartassociates.smartwire.jdbc.proto.KeepAlive257Test
+  biz.smartassociates.smartwire.jdbc.KeepAliveParams257Test
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLinkTest
   biz.smartassociates.smartwire.jdbc.proto.DbosDescriptorBoundsTest
   biz.smartassociates.smartwire.jdbc.proto.ServerLengthBoundsTest
@@ -87,6 +89,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Commit282E2E:SMARTWIRE_TEST_HOSTS"
   # #292: a failed local-file load keeps the session (missing file, refused path, read error mid-file, transaction).
   "biz.smartassociates.smartwire.jdbc.proto.ExtLoad292E2E:SMARTWIRE_TEST_HOSTS"
+  # #257: TCP keepalive on by default, the properties, off, and under TLS (options read back).
+  "biz.smartassociates.smartwire.jdbc.KeepAlive257E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

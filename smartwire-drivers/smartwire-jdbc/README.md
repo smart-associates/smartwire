@@ -257,6 +257,38 @@ The driver reads the column types from `_v_relation_column` for every
 batch (one small catalog query), so the next batch sees a change of the table.
 The driver does not cache them: a stale type is not sure to fail the load.
 
+## TCP keepalive (#257)
+
+NPS sends no signal when a connection dies. Without keepalive, a pooled or
+idle connection finds the loss only at the next statement, and a read can
+wait for hours. The driver turns TCP keepalive on for every connection. With
+the default values, the operating system finds a dead peer in about
+2 minutes (60 s idle, then 4 probes 15 s apart). The driver sends no
+heartbeat query.
+
+| Property | Default | Range | Meaning |
+|---|---|---|---|
+| `tcpKeepAlive` | `true` | `true`, `false` | `false` turns keepalive off |
+| `tcpKeepAliveIdle` | `60` | 1..32767 | seconds of silence before the first probe |
+| `tcpKeepAliveInterval` | `15` | 1..32767 | seconds between probes |
+| `tcpKeepAliveCount` | `4` | 1..127 | probes with no answer before the OS drops the connection |
+
+```
+jdbc:smartwire://nps-host:5480/DEV?user=u&tcpKeepAliveIdle=120
+```
+
+A bad value fails the connect with SQLSTATE HY024 before any socket opens.
+The driver sets the three values through `jdk.net.ExtendedSocketOptions`.
+The JDK supports them on Linux and macOS (Java 11 and later) and on Windows
+from Java 22. Where the JDK or the platform cannot set a value, keepalive
+stays on with the operating-system value for it (Windows: 2 hours idle). The
+driver then logs one WARNING that names the value. A Java runtime without
+the `jdk.net` module gives the same result.
+
+A connection that keepalive finds dead is a lost connection: the statement
+in flight fails with SQLSTATE 08006, and a COMMIT in flight reports that its
+outcome is unknown (08007).
+
 ## One-click DBeaver setup
 
 The jar self-registers with DBeaver -- no hand-typed class name or URL
