@@ -92,6 +92,35 @@ defmodule SmartWire do
 
   # ---- public API ------------------------------------------------------------
 
+  # (#534) Every key that connect/1 reads. A key that is not here is a typo or
+  # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
+  # `securitylevl: 3` connected with no certificate check and no error.
+  @connect_keys [:host, :port, :database, :user, :password, :security_level,
+                 :require_forward_secrecy, :local_data_dir, :timeout, :tcp_keepalive,
+                 :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
+                 :ssl_verify, :ssl_root_cert]
+
+  @doc false
+  def unknown_option_error(opts) do
+    case for({k, _} <- opts, k not in @connect_keys, do: k) do
+      [] ->
+        :ok
+
+      unknown ->
+        parts =
+          Enum.map(unknown, fn k ->
+            best = Enum.max_by(@connect_keys, &String.jaro_distance(to_string(&1), to_string(k)))
+            hint =
+              if String.jaro_distance(to_string(best), to_string(k)) >= 0.8,
+                do: " (did you mean #{inspect(best)}?)", else: ""
+            inspect(k) <> hint
+          end)
+
+        {:error, "unknown connect option#{if length(unknown) > 1, do: "s"}: " <>
+                   Enum.join(parts, ", ") <> "; nothing was sent"}
+    end
+  end
+
   @doc """
   Open a connection. Options: `:host` (required), `:database` (required),
   `:user` (required), `:password` (required), `:port` (default 5480),
@@ -99,7 +128,9 @@ defmodule SmartWire do
   2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
   any network I/O, #238), `:local_data_dir` (default none), `:timeout`
   (milliseconds a read may wait, default 30_000),
-  `:require_forward_secrecy` (default false).
+  `:require_forward_secrecy` (default false), `:ssl_verify` and
+  `:ssl_root_cert`. An unknown key returns `{:error, message}` before any network
+  I/O (#534), with a "did you mean" hint when a known key is close.
 
   TCP keepalive (#257): NPS sends no signal when a connection dies, and the
   OS default (7200 s idle on Linux) leaves a dead peer of an idle connection
@@ -144,6 +175,10 @@ defmodule SmartWire do
                   "(or the security level allows cleartext); the connection was closed before authentication."
 
   def connect(opts) do
+    with :ok <- unknown_option_error(opts), do: connect_checked(opts)
+  end
+
+  defp connect_checked(opts) do
     host = Keyword.fetch!(opts, :host)
     port = Keyword.get(opts, :port, 5480)
     database = Keyword.fetch!(opts, :database)
