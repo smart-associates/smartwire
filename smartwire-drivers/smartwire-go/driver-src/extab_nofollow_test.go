@@ -69,37 +69,22 @@ func runLoad(t *testing.T, root, name string) (*conn, []byte, error) {
 
 func assertLoadRefused(t *testing.T, label, name string, cn *conn, w []byte, err error) {
 	t.Helper()
-	if err == nil || !cn.bad {
-		t.Fatalf("%s: load not refused (err=%v bad=%v)", label, err, cn.bad)
+	// #292: the refusal keeps the session (no error from the transfer, the
+	// connection is not bad) and records the local reason for 'Z'.
+	if err != nil || cn.bad || cn.extLoadErr == "" {
+		t.Fatalf("%s: load not refused (err=%v bad=%v reason=%q)", label, err, cn.bad, cn.extLoadErr)
 	}
 	if bytes.Contains(w, []byte("OUTSIDE-SECRET")) {
 		t.Fatalf("%s: the outside file was sent to the server", label)
 	}
-	f := w[4:]
-	if !bytes.HasPrefix(f, []byte{0, 0, 0, EXTAB_SOCK_ERROR}) {
-		t.Fatalf("%s: no ERROR frame (DONE reports a successful empty load): % x", label, f)
-	}
-	// The frame must hold only the fixed text and the name the server sent:
-	// no reason, no resolved path (a file-system probing oracle).
-	mlen := int(binary.BigEndian.Uint16(f[4:6]))
-	msg := string(f[6 : 6+mlen])
-	olen := int(binary.BigEndian.Uint16(f[6+mlen : 8+mlen]))
-	obj := string(f[8+mlen : 8+mlen+olen])
-	if msg != extTabRefusedFrameText {
-		t.Fatalf("%s: frame text %q, want only %q", label, msg, extTabRefusedFrameText)
-	}
-	if obj != name || len(f) != 8+mlen+olen {
-		t.Fatalf("%s: frame object %q (want %q), %d bytes total", label, obj, name, len(f))
-	}
-	// Exact bytes: client version, ERROR, fixed text, server name. No DONE.
-	want := []byte{0, 0, 0, 1, 0, 0, 0, EXTAB_SOCK_ERROR}
-	for _, s := range []string{extTabRefusedFrameText, name} {
-		want = append(want, byte(len(s)>>8), byte(len(s)))
-		want = append(want, s...)
-	}
+	// Exact bytes: client version, then the fixed 12-byte ERROR frame. No
+	// DONE (it reports a successful empty load), no reason text and no file
+	// name (a file-system probing oracle, #51).
+	want := append([]byte{0, 0, 0, 1}, extabErrorFrame...)
 	if !bytes.Equal(w, want) {
 		t.Fatalf("%s: frame\n% x\nwant\n% x", label, w, want)
 	}
+	cn.stopLoadGuard()
 }
 
 func setup(t *testing.T) (root, outside string) {

@@ -51,10 +51,6 @@ func pathInside(root, real string) bool {
 // path, not the open-error path.
 var errExtTabRefused = errors.New("external-table path refused")
 
-// extTabRefusedFrameText is the only reason text that a refusal sends to the
-// server in the EXTAB ERROR frame (#51). The detailed reason stays local.
-const extTabRefusedFrameText = "external table path refused by client policy"
-
 // extTabRoot returns the canonical localdatadir, or "" when it is unset or
 // cannot be resolved.
 func (cn *conn) extTabRoot() string {

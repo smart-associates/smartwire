@@ -500,6 +500,12 @@ type conn struct {
 	// GH #5: a containment refusal recorded mid-statement, surfaced at 'Z'.
 	extRefused string
 
+	// #292: the local reason of a failed load, the guard of the wait for the
+	// server's answer, and an 'x' abort seen in the open response.
+	extLoadErr  string
+	loadGuard   *loadGuard
+	respAborted bool
+
 	// Cancellation key data for use with CancelRequest messages.
 	processID int
 	secretKey int
@@ -1258,18 +1264,30 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 // connection when it returns to the pool, not only at its next use (#29).
 func (cn *conn) IsValid() bool { return !cn.bad }
 
-// sendExtabError answers the server's load request with ERROR + message +
-// object, each string with an int16 length (#29).
-func (cn *conn) sendExtabError(msg, obj string) {
-	frame := []byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_ERROR)}
-	for _, s := range []string{msg, obj} {
-		if len(s) > 32767 {
-			s = s[:32767]
-		}
-		frame = append(frame, byte(len(s)>>8), byte(len(s)))
-		frame = append(frame, s...)
+// extabErrorFrame is the client's answer to a load that it cannot finish
+// (#292): the int32 EXTAB_ERROR status, then the int16 2 and "ER", then the
+// int16 2 and "OR". NPS reads exactly 8 bytes after the status, whatever the
+// lengths in them say. The old frame (status, message, file name) was longer,
+// so the server read byte 13 as a new command ("FATAL 1:  Socket command type
+// g unknown") and ended the session. This 12-byte frame gets 'x', the log-file
+// exchange 'e', 'E' "Transaction rolled back by client" and 'Z', and the
+// session stays usable (live, NPS 11.2 and 7.2). The server never shows the
+// two strings, so the local reason stays in the local error only (#51).
+var extabErrorFrame = []byte{0, 0, 0, byte(EXTAB_SOCK_ERROR), 0, 2, 'E', 'R', 0, 2, 'O', 'R'}
+
+// failLoad answers the server's load request with the fixed 12-byte ERROR
+// frame, records the local reason, and starts the guard of the wait. The
+// caller returns at once: nextRespMsg reads the rest of the answer and keeps
+// the connection. A failed write makes the connection bad.
+func (cn *conn) failLoad(reason string) {
+	if cn.extLoadErr == "" {
+		cn.extLoadErr = reason // keep the FIRST reason
 	}
-	_, _ = cn.c.Write(frame)
+	if _, err := cn.c.Write(extabErrorFrame); err != nil {
+		cn.bad = true
+		return
+	}
+	cn.startLoadGuard()
 }
 
 func (cn *conn) xferTable() error {
@@ -1296,51 +1314,57 @@ func (cn *conn) xferTable() error {
 	byteread = blockSize
 	elog.Debugf(chopPath(funName()), "Format=%d Block size=%d Host version=%d ", format.int32(), blockSize, hostversion)
 
-	serverName := filename.string() // string() consumes the buffer: read it once
-	loadFrom := cn.checkedExtTabPath(serverName)
+	loadFrom := cn.checkedExtTabPath(filename.string()) // string() consumes the buffer: read it once
 	if loadFrom == "" {
-		// The version exchange has happened and the server is waiting for data
+		// The version exchange has happened and the server waits for data
 		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
-		// reports an empty, successful load (#51). The server then ends the
-		// session, as for an open failure.
-		// The frame holds a fixed text and the name the server sent: the
-		// detailed reason stays local, so a hostile server cannot use the
-		// refusal to probe the client file system (#51).
-		cn.sendExtabError(extTabRefusedFrameText, serverName)
-		cn.bad = true
-		return elog.Fatalf(chopPath(funName()), "external table load refused: %s", cn.extRefused)
+		// reports an empty, successful load (#51). The frame holds no text:
+		// the detailed reason stays local, so a hostile server cannot use the
+		// refusal to probe the client file system (#51). The refusal reason
+		// is already in cn.extRefused, and nextRespMsg adds it to the error
+		// at 'Z'. The session stays open (#292).
+		cn.failLoad(cn.extRefused)
+		return nil
 	}
 	filehandle, err := cn.openExtTab(loadFrom, false) // #51: no-follow, link count 1, inside root
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
-		cn.sendExtabError(extTabRefusedFrameText, serverName)
-		cn.bad = true
-		return elog.Fatalf(chopPath(funName()), "external table load refused: %v", err)
+		cn.failLoad(err.Error())
+		return nil
 	}
 	if err != nil { // file open failed
-		// The server waits for an answer: ERROR, then the message and the
-		// object, each with an int16 length, the same frame as the server's
-		// own ERROR. Without it the statement hung (#29). The server then
-		// ends the session (live, NPS 7.2 and 11.2), so the connection is
-		// marked bad and database/sql discards it.
-		cn.sendExtabError(err.Error(), loadFrom)
-		cn.bad = true
-		return elog.Fatalf(chopPath(funName()), "external table load failed: %v; the server ends the session", err)
-	} else {
-
-		elog.Debugln(chopPath(funName()), "Successfully opened External file to read: ", filehandle.Name())
-		for blockSize == byteread {
-			data := make([]byte, blockSize)
-			byteread, _ = io.ReadFull(filehandle, data)
-			length := make([]byte, 4)
-			binary.BigEndian.PutUint32(length, uint32(byteread))
-			data = append(append([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DATA)}, length...), data[:byteread]...)
-			written, _ := cn.c.Write(data)
-			elog.Debugln(chopPath(funName()), "No. of bytes sent to BE: ", written)
-		}
-		_, _ = cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
-		elog.Debugln(chopPath(funName()), "sent EXTAB_SOCK_DONE to reader ")
+		// The server waits for an answer. Without it the statement hung
+		// (#29). The 12-byte frame keeps the session (#292): the local
+		// reason goes in the error that nextRespMsg returns at 'Z'.
+		cn.failLoad(fmt.Sprintf("%v (client path %q)", err, loadFrom))
+		return nil
 	}
+	defer filehandle.Close()
+	elog.Debugln(chopPath(funName()), "Successfully opened External file to read: ", filehandle.Name())
+	for blockSize == byteread {
+		data := make([]byte, blockSize)
+		var rerr error
+		byteread, rerr = io.ReadFull(filehandle, data)
+		// A read error in the middle of the file used to end the load
+		// like the end of the file: the server stored a part of the file
+		// and the statement succeeded. Now the load fails and the server
+		// rolls it back (#292). A short last block is the normal end.
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			cn.failLoad(fmt.Sprintf("reading %q: %v", loadFrom, rerr))
+			return nil
+		}
+		length := make([]byte, 4)
+		binary.BigEndian.PutUint32(length, uint32(byteread))
+		data = append(append([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DATA)}, length...), data[:byteread]...)
+		written, werr := cn.c.Write(data)
+		if werr != nil {
+			cn.bad = true
+			return fmt.Errorf("external table load: the write to the server failed: %w", werr)
+		}
+		elog.Debugln(chopPath(funName()), "No. of bytes sent to BE: ", written)
+	}
+	_, _ = cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
+	elog.Debugln(chopPath(funName()), "sent EXTAB_SOCK_DONE to reader ")
 	return nil
 }
 
