@@ -646,7 +646,8 @@ static void sw_read_handshake_error(smartwire_conn *c, char *out, size_t cap)
         if (rc == 0) rc = 1;                /* closed after the text: keep it */
     } else if (rc == 1) {
         rc = sw_read_all_until(c, b + 1, 3, until, &got);
-        int32_t len = be32(b);
+        /* b[1..3] hold no data when the read failed: decode only on success. */
+        int32_t len = rc == 1 ? be32(b) : 0;
         if (rc == 1 && (len == 0 || len == -1)) {
             /* A marker, then the length; or a length-only text of length 0.
              * The server ends the session after a handshake error, so a
