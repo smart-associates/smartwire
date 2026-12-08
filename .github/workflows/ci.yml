@@ -81,6 +81,7 @@ jobs:
           python test/typed_values_453_test.py
           python test/maxerrors_477_test.py
           python test/params_476_test.py
+          python test/interval_real_475_test.py
           python test/auth_error_273_test.py
           python test/tcp_keepalive_257_test.py
           python test/extab_error_292_test.py

@@ -37,6 +37,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import math
 import json as _json
 import uuid as _uuid
 import logging
@@ -78,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.11"
+__version__ = "0.3.12"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -315,7 +316,11 @@ class _Dbos:
         if t == _T_DOUBLE:
             return _trim_float(repr(struct.unpack_from("<d", rec, p)[0]))
         if t == _T_FLOAT:
-            return _trim_float(repr(struct.unpack_from("<f", rec, p)[0]))
+            # #475: REAL is single precision. repr() of the value widened to
+            # a double gave '1.100000023841858'. The server prints 6
+            # significant digits ('1.1', '123457', '1e+30').
+            f = struct.unpack_from("<f", rec, p)[0]
+            return f"{f:.6g}" if math.isfinite(f) else repr(f)
         if t == _T_BOOL:
             return "true" if rec[p] else "false"
         if t == _T_CHAR:                       # fixed width, LATIN9
@@ -348,12 +353,7 @@ class _Dbos:
         if t == _T_INTERVAL:                   # int64 µs + int32 months
             us = struct.unpack_from("<q", rec, p)[0]
             months = struct.unpack_from("<i", rec, p + 8)[0]
-            s = f"{months // 12} years {months % 12} mons " if months else ""
-            days = int(us / 86_400_000_000)    # C-style truncation
-            rem = us - days * 86_400_000_000
-            if days:
-                s += f"{days} days "
-            return s + _fmt_time(abs(rem))
+            return _fmt_interval(us, months)
         if t == _T_TIMETZ:                     # int64 µs + int32 zone secs (west+)
             us = struct.unpack_from("<q", rec, p)[0]
             zone = struct.unpack_from("<i", rec, p + 8)[0]
@@ -435,6 +435,25 @@ def _fmt_decimal(v: int, scale: int) -> str:
     sign, a = ("-", -v) if v < 0 else ("", v)
     digits = str(a).rjust(scale + 1, "0")
     return f"{sign}{digits[:-scale]}.{digits[-scale:]}"
+
+
+def _fmt_interval(us: int, months: int) -> str:
+    """#475: an INTERVAL as the server prints it ('-1 year -1 mon',
+    '1 day', '-01:00:00'). Each part keeps its own sign. The old code
+    floored the months ('-1 mon' gave '-1 years 11 mons') and dropped the
+    sign of the time part ('-1 hour' gave '01:00:00'). Years, months and
+    days divide with truncation toward zero, as C does."""
+    years = int(months / 12)
+    mons = months - 12 * years
+    days = int(us / 86_400_000_000)
+    rem = us - days * 86_400_000_000
+    parts = []
+    for n, unit in ((years, "year"), (mons, "mon"), (days, "day")):
+        if n:
+            parts.append(f"{n} {unit}" + ("" if abs(n) == 1 else "s"))
+    if rem or not parts:
+        parts.append(("-" if rem < 0 else "") + _fmt_time(abs(rem)))
+    return " ".join(parts)
 
 
 def _fmt_time(us: int) -> str:
