@@ -1127,7 +1127,17 @@ final class SmartWireConnection implements Connection {
     @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
     @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
     @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
-    @Override public void setHoldability(int h) { }
+    /**
+     * #598: the driver has only CLOSE_CURSORS_AT_COMMIT. A request for
+     * HOLD_CURSORS_OVER_COMMIT leaves an SQLWarning, as a createStatement
+     * downgrade does (#349); it was ignored with no word.
+     */
+    @Override public void setHoldability(int h) throws SQLException {
+        checkOpen();
+        if (h != ResultSet.HOLD_CURSORS_OVER_COMMIT && h != ResultSet.CLOSE_CURSORS_AT_COMMIT)
+            throw new SQLException("holdability must be HOLD_CURSORS_OVER_COMMIT (1) or CLOSE_CURSORS_AT_COMMIT (2), got " + h, "HY024");
+        downgraded(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, h);
+    }
     @Override public Map<String, Class<?>> getTypeMap() { return java.util.Collections.emptyMap(); }
     @Override public void setTypeMap(Map<String, Class<?>> map) { }
     /** #400: the text that the driver sends for a SQL text with JDBC escapes. */
