@@ -9,7 +9,6 @@ import inspect
 import io
 import logging
 import os
-import struct
 import sys
 import tempfile
 from unittest import mock
@@ -100,11 +99,9 @@ def test_load_outside_root_sends_no_bytes(tmp):
         tail = written[written.rindex(i32(1)) + 4:]
         assert tail.startswith(i32(core.EXTAB_SOCK_ERROR)), written
         assert not tail.startswith(i32(core.EXTAB_SOCK_DONE)), written
-        # The server gets the fixed refusal text and its own file name only:
-        # no resolved path, no local_data_dir (#51).
-        fixed = b"external table path refused by client policy"
-        want = (i32(core.EXTAB_SOCK_ERROR) + struct.pack('!h', len(fixed)) + fixed
-                + struct.pack('!h', len(path.encode())) + path.encode())
+        # The server gets the fixed 12-byte frame only (#292): no resolved
+        # path, no local_data_dir (#51).
+        want = bytes.fromhex("000000020002455200024f52")
         assert bytes(tail) == want, (bytes(tail), want)
         assert stream.read() == b"", "the driver did not read to 'Z'"
     print("ok   'l' outside root: refused, no file bytes, in sync")
