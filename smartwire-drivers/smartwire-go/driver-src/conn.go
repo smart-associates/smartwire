@@ -3324,8 +3324,12 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 		case NzTypeDouble: //double precision 64bits
 			byteBuf := fieldDataP.next(fldlen)
 			bits := binary.LittleEndian.Uint64(fixedField(byteBuf, 8))
-			dest[field_lf] = fmt.Sprintf("%.15g", math.Float64frombits(bits))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			// #374: return the float64 itself. The old "%.15g" string cut
+			// 17-digit values (1.7976931348623157e308 -> 1.79769313486232e+308,
+			// 123456789012345.6 -> 123456789012346). doc.go promises float64,
+			// and REAL already returns float32.
+			dest[field_lf] = math.Float64frombits(bits)
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
