@@ -142,7 +142,10 @@ local({
 # ---- PR #297 review --------------------------------------------------------
 
 # 6. The cancel request goes once more at half of drain_seconds: the server
-# here answers only the second one.
+# here answers only the second one. (#318) This guards the query_timeout path,
+# which the PR #297 review did not change: it also passes on the code before
+# the review. The review changes are guarded in cancel_notes_318_test.R and by
+# tests 8 to 11.
 local({
   f <- fake_proc_start('
     read_query()
@@ -160,7 +163,9 @@ local({
 })
 
 # 7. The server never answers: the driver closes only at the drain deadline
-# (never on silence), after two cancel requests.
+# (never on silence), after two cancel requests. (#318) Like test 6, this
+# guards the query_timeout path, which the review did not change. Test 10 is
+# the one for the lost stream position.
 local({
   f <- fake_proc_start('
     read_query()
