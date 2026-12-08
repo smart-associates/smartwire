@@ -80,6 +80,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Float268E2E:SMARTWIRE_TEST_HOSTS"
   # #228: getColumns types and sizes, foreign keys, version numbers.
   "biz.smartassociates.smartwire.jdbc.Meta228E2E:SMARTWIRE_TEST_HOSTS"
+  # #229: result types of BYTEINT, TIMESTAMP, INTERVAL, TIMETZ; getObject classes; getBoolean.
+  "biz.smartassociates.smartwire.jdbc.Types229E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

@@ -90,9 +90,16 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public boolean getBoolean(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return false;
-        v = v.trim();
-        // NPS renders BOOL as t/f; also accept the usual truthy spellings.
-        return v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true") || v.equals("1");
+        String t = v.trim().toLowerCase(java.util.Locale.ROOT);
+        // NPS renders BOOL as t/f. #229: only a boolean spelling converts
+        // (the set pgjdbc accepts); any other text throws 22018, as the
+        // other getters do since #160. It returned false, a wrong read that
+        // looked like a real false.
+        switch (t) {
+            case "t": case "true": case "1": case "y": case "yes": case "on": return true;
+            case "f": case "false": case "0": case "n": case "no": case "off": return false;
+            default: throw cannotConvert(c, "boolean", v.trim(), "22018", null);
+        }
     }
 
     // #160: a value that does not convert throws SQLException, never a
@@ -176,7 +183,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     private static final java.util.regex.Pattern DATE = java.util.regex.Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})(?:[ T].*)?$");
     /** hh:mm:ss, alone or after the date of a timestamp; a fraction may follow. A zone
      *  offset (TIMETZ) does not match: dropping it would return a wrong time (review). */
-    private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?$");
+    private static final java.util.regex.Pattern TIME = java.util.regex.Pattern.compile("^(?:\\d{4}-\\d{2}-\\d{2}[ T])?(\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?$");
 
     @Override public Date getDate(int c) throws SQLException {
         String v = cell(c);
@@ -194,9 +201,35 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         if (v == null) return null;
         String t = v.trim();
         java.util.regex.Matcher m = TIME.matcher(t);
-        try { if (m.matches()) return Time.valueOf(m.group(1)); }
+        try {
+            if (m.matches()) {
+                Time base = Time.valueOf(m.group(1));
+                // #229: keep the milliseconds of the fraction (java.sql.Time holds no more);
+                // getObject returns this Time, so it must not drop the fraction to whole seconds.
+                String frac = m.group(2);
+                if (frac == null) return base;
+                int ms = Integer.parseInt((frac + "000").substring(0, 3));
+                return new Time(base.getTime() + ms);
+            }
+        }
         catch (IllegalArgumentException e) { throw cannotConvert(c, "Time", t, "22007", e); }
         throw cannotConvert(c, "Time", t, "22007", null);
+    }
+
+    /** #229: hh:mm:ss[.f] then the zone offset +hh[:mm] (NPS writes "03:04:05+01"). */
+    private static final java.util.regex.Pattern TIMETZ =
+        java.util.regex.Pattern.compile("^(\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?)([+-])(\\d{2})(?::?(\\d{2}))?$");
+
+    private java.time.OffsetTime offsetTime(int c, String v) throws SQLException {
+        String t = v.trim();
+        java.util.regex.Matcher m = TIMETZ.matcher(t);
+        if (!m.matches()) throw cannotConvert(c, "OffsetTime", t, "22007", null);
+        try {
+            int h = Integer.parseInt(m.group(3)), mi = m.group(4) == null ? 0 : Integer.parseInt(m.group(4));
+            int sign = "-".equals(m.group(2)) ? -1 : 1;
+            return java.time.OffsetTime.of(java.time.LocalTime.parse(m.group(1)),
+                java.time.ZoneOffset.ofHoursMinutes(sign * h, sign * mi));
+        } catch (RuntimeException e) { throw cannotConvert(c, "OffsetTime", t, "22007", e); }
     }
 
     @Override public Timestamp getTimestamp(int c) throws SQLException {
@@ -216,13 +249,19 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         String v = cell(c);
         if (v == null) return null;
         switch (meta.oid(c)) {
-            case 21: case 23: return getInt(c);                        // int2/int4
+            case 21: case 23: case 2500: return getInt(c);             // int2/int4/byteint (#229)
             case 20: return getLong(c);                                // int8
             case 700: return getFloat(c);                              // float4
             case 701: return getDouble(c);                             // float8
             case 1700: return getBigDecimal(c);                        // numeric
             case 16: return getBoolean(c);                             // bool
-            default: return v;                                         // text/date/time as String
+            // #229: the class that getColumnClassName names, so a tool that
+            // casts getObject to it does not fail with ClassCastException.
+            case 1082: return getDate(c);                              // date
+            case 1083: return getTime(c);                              // time
+            case 1114: case 1184: return getTimestamp(c);              // timestamp
+            case 1266: return offsetTime(c, v);                        // timetz
+            default: return v;                                         // text, interval as String
         }
     }
 
