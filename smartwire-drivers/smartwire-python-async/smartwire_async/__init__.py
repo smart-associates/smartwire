@@ -72,7 +72,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -307,15 +307,15 @@ class _Dbos:
             return bytes(self._varying(rec, p))
         if t == _T_DATE:                       # int32 days since 2000-01-01
             days = struct.unpack_from("<i", rec, p)[0]
-            y, m, d = _j2date(days + _date2j(2000, 1, 1))
-            return f"{y:04d}-{m:02d}-{d:02d}"
+            # #452: 4-digit year and the BC marker; see _iso_date.
+            return _iso_date(days)
         if t == _T_TIME:
             return _fmt_time(struct.unpack_from("<q", rec, p)[0])
         if t == _T_TIMESTAMP:                  # int64 µs since 2000-01-01
             us = struct.unpack_from("<q", rec, p)[0]
             days, rem = divmod(us, 86_400_000_000)  # Python divmod floors
-            y, m, d = _j2date(days + _date2j(2000, 1, 1))
-            return f"{y:04d}-{m:02d}-{d:02d} {_fmt_time(rem)}"
+            date_text, bc = _iso_date_parts(days)
+            return f"{date_text} {_fmt_time(rem)}{bc}"
         if t == _T_INTERVAL:                   # int64 µs + int32 months
             us = struct.unpack_from("<q", rec, p)[0]
             months = struct.unpack_from("<i", rec, p + 8)[0]
@@ -417,6 +417,23 @@ def _fmt_time(us: int) -> str:
 # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm needs
 # C-style truncation toward zero; Python's // floors, so use int(a/b) —
 # every operand here is small enough for exact float division.
+def _iso_date_parts(days_since_2000: int) -> Tuple[str, str]:
+    """#452: the date text and the BC suffix of a dbos day number, as the
+    server prints them. _j2date gives the astronomical year (0 = 1 BC,
+    -43 = 44 BC). The old f"{y:04d}" gave "-043-03-15" for 44 BC, so a BC
+    date read as garbage or as an AD date. The year always has 4 digits,
+    and a BC year keeps the server's " BC" marker (as sync #340)."""
+    y, m, d = _j2date(days_since_2000 + _date2j(2000, 1, 1))
+    if y <= 0:
+        return f"{1 - y:04d}-{m:02d}-{d:02d}", " BC"
+    return f"{y:04d}-{m:02d}-{d:02d}", ""
+
+
+def _iso_date(days_since_2000: int) -> str:
+    text, bc = _iso_date_parts(days_since_2000)
+    return text + bc
+
+
 def _tdiv(a: int, b: int) -> int:
     return int(a / b)
 
