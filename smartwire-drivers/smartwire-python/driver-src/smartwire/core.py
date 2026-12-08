@@ -5910,29 +5910,23 @@ def EncodeTimeOnly(tm, fusec, timetz_zone):
     if (tm[1] < 0) or (tm[1] > 59):
         return ""
 
-    fusec = fusec / 1000000
+    # #375: write the form the server writes for a literal: HH:MM:SS, the
+    # fraction without trailing zeros, and the offset ALWAYS (+HH or
+    # +HH:MM, also +00). Before, a zero offset and zero seconds were left
+    # out, so a table value ('23:59:59') and a literal ('23:59:59+00')
+    # differed, and the offset of a table value was lost.
+    str = "{0:02d}:{1:02d}:{2:02d}".format(tm[0], tm[1], tm[2])
+    frac = "{0:06d}".format(int(fusec)).rstrip("0")
+    if frac:
+        str += "." + frac
 
-    str = "{0:02d}:{1:02d}"
-    str = str.format(tm[0], tm[1])
-
-    # fractional seconds?
-    if fusec != 0:
-        fusec += tm[2]
-        str_sec = ":{0:09.6f}"
-        str = str + str_sec.format(fusec)
-    elif tm[2] != 0:
-        str_sec = ":{0:02d}"
-        str = str + str_sec.format(tm[2])
-
-    if timetz_zone != 0:
-        # The zone is seconds WEST of UTC. The old template hard-coded "+"
-        # and formatted the signed hour into it, so any zone west of UTC
-        # rendered as malformed text like "12:00+-5:30". Render the sign
-        # explicitly and always include minutes, like every other port.
-        hour = -int(timetz_zone / 3600)
-        minute = int(abs(int(timetz_zone / 60)) % 60)
-        sign = "-" if (hour < 0 or (hour == 0 and timetz_zone > 0)) else "+"
-        str = str + "{0}{1:02d}:{2:02d}".format(sign, abs(hour), minute)
+    # The zone is seconds WEST of UTC: the sign of the offset is reversed.
+    east = -int(timetz_zone)
+    sign = "-" if east < 0 else "+"
+    east = abs(east)
+    str += "{0}{1:02d}".format(sign, east // 3600)
+    if (east % 3600) // 60:
+        str += ":{0:02d}".format((east % 3600) // 60)
 
     return str
 
