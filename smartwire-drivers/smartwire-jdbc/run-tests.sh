@@ -80,6 +80,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Meta504Test
   biz.smartassociates.smartwire.jdbc.Meta506Test
   biz.smartassociates.smartwire.jdbc.Meta505Test
+  biz.smartassociates.smartwire.jdbc.Meta545Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -157,6 +158,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta506E2E:SMARTWIRE_TEST_HOSTS"
   # #505: TYPE_NAME without size and in getTypeInfo; external tables in getTables.
   "biz.smartassociates.smartwire.jdbc.Meta505E2E:SMARTWIRE_TEST_HOSTS"
+  # #545: NULL sort flags; every metadata cell has the class its metadata names.
+  "biz.smartassociates.smartwire.jdbc.Meta545E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

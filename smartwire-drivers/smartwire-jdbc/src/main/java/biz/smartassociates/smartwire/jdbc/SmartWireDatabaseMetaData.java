@@ -109,7 +109,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public boolean supportsCorrelatedSubqueries() { return true; }
     @Override public boolean supportsUnion() { return true; }
     @Override public boolean supportsUnionAll() { return true; }
-    @Override public boolean nullsAreSortedHigh() { return true; }
+    // #545: NPS sorts NULL low: first in ASC, last in DESC (live, 7.2 and 11.2).
+    @Override public boolean nullsAreSortedHigh() { return false; }
+    @Override public boolean nullsAreSortedLow() { return true; }
     @Override public boolean supportsNonNullableColumns() { return true; }
     @Override public boolean supportsMinimumSQLGrammar() { return true; }
     @Override public boolean supportsCoreSQLGrammar() { return true; }
@@ -146,10 +148,31 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     // ---- catalogue reflection ----------------------------------------------
 
+    /**
+     * #545: the JDBC type of each metadata column that is not a String (the
+     * javadoc of each DatabaseMetaData method). Before, every column was
+     * VARCHAR, so (Integer) getObject("DATA_TYPE") threw ClassCastException.
+     * A JDBC "short" column is int2: getObject gives Integer, as JDBC maps SMALLINT.
+     */
+    private static final java.util.Map<String, Integer> COLUMN_OIDS = new java.util.HashMap<>();
+    static {
+        for (String c : new String[]{"DATA_TYPE", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "NUM_PREC_RADIX",
+                "NULLABLE", "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "PRECISION",
+                "LENGTH", "MAX_LEN"})
+            COLUMN_OIDS.put(c, 23);
+        for (String c : new String[]{"SOURCE_DATA_TYPE", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "DEFERRABILITY",
+                "SEARCHABLE", "MINIMUM_SCALE", "MAXIMUM_SCALE", "TYPE", "SCOPE", "PSEUDO_COLUMN", "PROCEDURE_TYPE",
+                "COLUMN_TYPE", "FUNCTION_TYPE", "SCALE", "RADIX"})
+            COLUMN_OIDS.put(c, 21);
+        for (String c : new String[]{"CARDINALITY", "PAGES"}) COLUMN_OIDS.put(c, 20);
+        for (String c : new String[]{"CASE_SENSITIVE", "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE", "AUTO_INCREMENT", "NON_UNIQUE"})
+            COLUMN_OIDS.put(c, 16);
+    }
+
     /** Build a client-side result set (no server round trip). */
     private static ResultSet local(String[] cols, java.util.List<String[]> rows) {
         int[] oids = new int[cols.length];
-        java.util.Arrays.fill(oids, Wire.OID_VARCHAR);
+        for (int i = 0; i < cols.length; i++) oids[i] = COLUMN_OIDS.getOrDefault(cols[i], Wire.OID_VARCHAR);
         WireConnection.Result r = new WireConnection.Result(cols, oids);
         r.rows.addAll(rows);
         return new SmartWireResultSet(null, r);
