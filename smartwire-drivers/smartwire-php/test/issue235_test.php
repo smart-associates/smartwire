@@ -211,6 +211,30 @@ check($nz->tlsInfo() === null, 'a closed connection has no TLS info');
 $nz->close();
 check(true, 'a second close() is safe');
 
+/* ---- 2. a NUL byte in the SQL text is refused before the send ---- */
+[$nz, $pid, $log] = open($lib);
+try {
+    $cases = [
+        'query' => fn() => $nz->query("SELECT 1 AS A\0, 2 AS B"),
+        'queryMulti' => fn() => $nz->queryMulti("SELECT 1 AS A\0; SELECT 2 AS B"),
+        'queryParams' => fn() => $nz->queryParams("SELECT 1 AS A\0, ? AS B", ['2']),
+        'queryParams with no params' => fn() => $nz->queryParams("SELECT 1 AS A\0, 2 AS B", []),
+        'execute' => fn() => $nz->execute("SELECT 1 AS A\0, 2 AS B"),
+    ];
+    foreach ($cases as $name => $fn) {
+        $m = mark($log);
+        $e = raises($fn);
+        check($e !== null && str_contains($e->getMessage(), 'NUL byte'),
+              "$name refuses a NUL byte in the SQL text (" . ($e ? $e->getMessage() : 'no error') . ')');
+        check(sent_since($log, $m) === [], "$name sends nothing for SQL with a NUL byte");
+    }
+    // The connection stays usable after a refusal.
+    check($nz->query('SELECT 1 AS A, 2 AS B') === [['A' => '1', 'B' => '2']],
+          'the connection answers after a NUL refusal');
+} finally {
+    finish($nz, $pid, $log);
+}
+
 if ($failed) {
     fwrite(STDERR, "$failed check(s) FAILED\n");
     exit(1);

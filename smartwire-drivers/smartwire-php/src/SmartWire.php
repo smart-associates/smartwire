@@ -408,6 +408,7 @@ final class SmartWire
     {
         $this->notices = [];
         $this->requireOpen();
+        self::refuseNulInSql($sql);
         return $this->afterCall(
             fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
     }
@@ -425,6 +426,7 @@ final class SmartWire
     {
         $this->notices = [];
         $this->requireOpen();
+        self::refuseNulInSql($sql);
         return $this->afterCall(function () use ($sql): array {
             $ffi = self::$ffi;
             $results = [];
@@ -527,6 +529,7 @@ final class SmartWire
         // call is refused below before anything is sent.
         $this->notices = [];
         $this->requireOpen();
+        self::refuseNulInSql($sql);
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
@@ -625,6 +628,25 @@ final class SmartWire
     {
         if ($this->conn === null) {
             throw new SmartWireException('connection closed');
+        }
+    }
+
+    /**
+     * (#235) Refuse SQL text with a NUL byte before anything is sent. FFI
+     * passes a PHP string to a `const char *` parameter as is, and
+     * libsmartwire reads it only to the first NUL: "SELECT 1 AS a\0, 2 AS b"
+     * ran as "SELECT 1 AS a" with no error, and queryMulti() dropped every
+     * statement after the NUL. The C API takes no length, so this layer is
+     * the last one that knows the true length. A NUL has no meaning in NPS
+     * SQL text, so a refusal loses nothing.
+     */
+    private static function refuseNulInSql(string $sql): void
+    {
+        if (strpos($sql, "\0") !== false) {
+            throw new SmartWireException(
+                'the SQL text contains a NUL byte at offset ' . strpos($sql, "\0")
+                . ', which would truncate the statement on the wire; nothing was sent'
+            );
         }
     }
 
