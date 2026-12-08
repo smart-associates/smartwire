@@ -897,7 +897,7 @@ public sealed class WireProtocol : IDisposable
             LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _cancelSent = false; }
+            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
             _inStep = false;
             NpsResult? result;
             bool late;
@@ -917,6 +917,10 @@ public sealed class WireProtocol : IDisposable
                 bool drainTimedOut;
                 lock (_runLock) drainTimedOut = _drainTimedOut;
                 Dispose();
+                if (drainTimedOut && _loadGuardFired)
+                    throw new SmartWireException(
+                        $"the server did not answer the failed external-table load within {CancelDrainBound.TotalSeconds:0} s; "
+                      + "the driver sent a cancel request at half of that time and at the end, and the connection is closed", e);
                 if (drainTimedOut)
                     throw new SmartWireException(
                         $"the server did not end the cancelled statement within {CancelDrainBound.TotalSeconds:0} s "
@@ -1352,6 +1356,7 @@ public sealed class WireProtocol : IDisposable
         _stmtCommitIgnored = null;
         SawAbortState = false;
         _extRefused = null; // a refusal belongs to one statement only
+        _extLoadFailed = false;
         _dbos = null; // descriptor is per-statement
         Stream? unloadFile = null;
         try
@@ -1473,6 +1478,16 @@ public sealed class WireProtocol : IDisposable
                         string emsg = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
                         _stmtCommitIgnored = null; // #282: the notice belongs to one statement
                         DrainToReady();
+                        // #292: the answer to the EXTAB_SOCK_ERROR frame. The
+                        // local reason leads, then the server text. The stream
+                        // is in step, so the connection stays open.
+                        if (_extLoadFailed && _extRefused is not null)
+                        {
+                            string local = _extRefused;
+                            _extRefused = null;
+                            _extLoadFailed = false;
+                            throw new SmartWireException($"{local}; server: {emsg}");
+                        }
                         // #155: a containment refusal of this statement goes
                         // into this error; it must not fail the next statement.
                         if (_extRefused is not null)
@@ -1502,6 +1517,10 @@ public sealed class WireProtocol : IDisposable
                         break;
                     case 'x':
                         ReadN(4);
+                        // #292: after our EXTAB_SOCK_ERROR frame the server
+                        // sends 'x', the log-file exchange 'e', 'E' and 'Z'.
+                        // Read on to 'Z' and keep the connection.
+                        if (_extLoadFailed) break;
                         throw new SmartWireException("external table: cancelled by server (parser abort)");
                     case 'e':
                         ExtReceiveLogFile();
@@ -1997,8 +2016,8 @@ public sealed class WireProtocol : IDisposable
             return;
         }
         // A file that cannot be opened or read (#29) is answered with
-        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The server
-        // then ends the session, so ExtLoadFailed closes the connection.
+        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The reply
+        // loop then reads the server answer and keeps the connection (#292).
         FileStream file;
         try
         {
@@ -2065,55 +2084,100 @@ public sealed class WireProtocol : IDisposable
     }
 
     /// <summary>(#51) A load refused by LocalDataDir. The server gets the
-    /// EXTAB_SOCK_ERROR frame with a fixed text and its own file name only: the
-    /// detailed reason (resolved path, the root) would let a hostile server probe
-    /// the client file system. The caller gets the detail. Always throws.</summary>
+    /// fixed 12-byte EXTAB_SOCK_ERROR frame only: the detailed reason
+    /// (resolved path, the root) would let a hostile server probe the client
+    /// file system. The local reason stays in the local error, which the
+    /// statement raises when the server answers (#292).</summary>
     private void ExtLoadRefused(string path, string localReason)
     {
-        _extRefused = null;
-        try { ExtLoadFailed(path, new IOException(RefusalText)); }
-        catch (SmartWireException)
-        {
-            throw new SmartWireException(
-                $"external table load refused: {localReason}; the server ended the session, the connection is closed");
-        }
+        _extRefused = $"external table load refused: {localReason}";
+        SendExtErrorFrame();
     }
 
-    internal const string RefusalText = "external table path refused by client policy";
+    /// <summary>#292: the whole EXTAB_SOCK_ERROR frame: int32 status 2, then
+    /// int16 2 "ER" and int16 2 "OR". Measured live on NPS 11.2 and 7.2: the
+    /// server reads exactly 8 bytes after the status, whatever their length
+    /// fields say. A longer frame (message and file name) made it read the
+    /// rest as a new command ('Socket command type g unknown') and end the
+    /// session.</summary>
+    internal static readonly byte[] ExtErrorFrame =
+        { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' };
 
-    /// <summary>(#29) The client file cannot be opened or read. Send
-    /// EXTAB_SOCK_ERROR: int32 status, then the message and the object (the file
-    /// name), each as int16 length + bytes (capped at 32767). The server answers
-    /// with an ERROR and ends the session, so read to the end of the stream,
-    /// close the connection (every later call fails at once with "connection is
-    /// closed") and throw the file error. Always throws.</summary>
+    private bool _extLoadFailed;
+    private bool _loadGuardFired;
+
+    /// <summary>(#29, #292) The client file cannot be opened or read. Send the
+    /// 12-byte EXTAB_SOCK_ERROR frame and record the local reason. The caller
+    /// returns to the reply loop, which reads the server answer ('x', 'e',
+    /// 'E', 'Z') and raises the local reason with the server text. The
+    /// connection stays open.</summary>
     private void ExtLoadFailed(string path, Exception cause)
     {
         // .NET's own text for a missing file ("Could not find file ...") has no
         // OS error text, so lead with the POSIX wording the other drivers send.
-        string why = cause.Message == RefusalText ? RefusalText : cause switch
+        string why = cause switch
         {
             FileNotFoundException or DirectoryNotFoundException => $"No such file or directory ({cause.Message})",
             UnauthorizedAccessException => $"Permission denied ({cause.Message})",
             _ => cause.Message,
         };
-        byte[] msg = CapExtStr(why), obj = CapExtStr(path);
-        _s.Write(I32(EXTAB_SOCK_ERROR));
-        _s.Write(I16((ushort)msg.Length)); _s.Write(msg);
-        _s.Write(I16((ushort)obj.Length)); _s.Write(obj);
+        _extRefused = $"external table load failed: {why} (file '{path}')";
+        SendExtErrorFrame();
+    }
+
+    private void SendExtErrorFrame()
+    {
+        _extLoadFailed = true;
+        _s.Write(ExtErrorFrame);
         _s.Flush();
-        try
+        StartLoadGuard();
+    }
+
+    /// <summary>#292: the server may not answer the frame (a stuck load).
+    /// Send a cancel request at half of CancelDrainBound and at the full time,
+    /// then close the connection (the #188 order: cancel first, close last).
+    /// The guard acts only for its own statement and only while the reply is
+    /// not read to 'Z'. Query() stops its timers at its end.</summary>
+    private void StartLoadGuard()
+    {
+        long runId;
+        lock (_runLock)
         {
-            // Let the server read the frame and answer before the close, so a
-            // reset cannot drop it. It ends the session: EOF ends the loop.
-            if (_tcp is not null) _tcp.ReceiveTimeout = 5000;
-            var sink = new byte[512];
-            while (_s.Read(sink, 0, sink.Length) > 0) { }
+            if (!_running || _drainTimer is not null) return;
+            runId = _runId;
+            _resendTimer = new Timer(_ => GuardCancel(runId, CancelDrainBound / 2), null, CancelDrainBound / 2, Timeout.InfiniteTimeSpan);
+            _drainTimer = new Timer(_ =>
+            {
+                lock (_runLock) if (!_running || runId != _runId || _inStep) return;
+                GuardCancel(runId, CancelDrainBound);
+                lock (_runLock)
+                {
+                    if (!_running || runId != _runId || _inStep) return;
+                    _drainTimedOut = true;
+                    _loadGuardFired = true;
+                    try { _s.Dispose(); } catch (Exception) { /* closing */ }
+                    try { _tcp?.Dispose(); } catch (Exception) { /* closing */ }
+                }
+                string w = $"smartwire: WARNING - the server did not answer the failed external-table load within {CancelDrainBound.TotalSeconds:0} s; closing the connection (a close under a running statement can restart NPS 7.2, #188)";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }, null, CancelDrainBound, Timeout.InfiniteTimeSpan);
         }
-        catch (Exception) { /* reset or timeout: the connection is closed below either way */ }
-        Dispose();
-        throw new SmartWireException(
-            $"external table load failed: {why} (file '{path}'); the server ended the session, the connection is closed");
+    }
+
+    private void GuardCancel(long runId, TimeSpan at)
+    {
+        lock (_runLock) if (!_running || runId != _runId || _inStep) return;
+        string w = $"smartwire: WARNING - the server has not answered the failed external-table load after {at.TotalSeconds:0.#} s; sending a cancel request";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
+        try { CancelRunning(runId); }
+        catch (Exception e)
+        {
+            string w2 = $"smartwire: WARNING - the cancel request failed: {e.Message}";
+            Console.Error.WriteLine(w2);
+            SessionSettings.Debug?.Invoke(w2);
+        }
     }
 
     private static byte[] CapExtStr(string s)

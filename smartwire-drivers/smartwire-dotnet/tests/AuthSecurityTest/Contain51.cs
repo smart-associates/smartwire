@@ -39,10 +39,10 @@ internal static class Contain51
     /// <summary>Client bytes after the 'P' query and the version int32.</summary>
     private static bool SentError(byte[] w) => Contains(w, BE(2)) && !Contains(w, Encoding.UTF8.GetBytes("SECRET"));
     // The server gets the fixed refusal text only, never the reason or the root.
-    private static bool SentFixedRefusal(byte[] w) => SentError(w)
-        && Contains(w, Encoding.UTF8.GetBytes(SmartAssociates.SmartWire.Protocol.WireProtocol.RefusalText))
-        && !Contains(w, Encoding.UTF8.GetBytes("symbolic link")) && !Contains(w, Encoding.UTF8.GetBytes("hard links"))
-        && !Contains(w, Encoding.UTF8.GetBytes("LocalDataDir"));
+    // #292: the server gets the fixed 12-byte frame only, never the reason or the root.
+    private static bool SentFixedRefusal(byte[] w) => Contains(w, new byte[] { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' })
+        && !Contains(w, Encoding.UTF8.GetBytes("refused")) && !Contains(w, Encoding.UTF8.GetBytes("symbolic link"))
+        && !Contains(w, Encoding.UTF8.GetBytes("hard links")) && !Contains(w, Encoding.UTF8.GetBytes("LocalDataDir"));
     private static bool Contains(byte[] h, byte[] n)
     {
         for (int i = 0; i + n.Length <= h.Length; i++)
