@@ -17,9 +17,20 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     private final WireConnection.Result result;
 
     /** Review M4: keeps only the column names and types, never the rows. */
-    SmartWireResultSetMetaData(WireConnection.Result result) { this.result = new WireConnection.Result(result.colNames, result.oids); }
+    SmartWireResultSetMetaData(WireConnection.Result result) { this.result = result.shape(); }
 
     int oid(int column) { return result.oids[column - 1]; }
+
+    /**
+     * #281: the declared modifier of column c without the server header
+     * (see WireConnection.typmodHeaderOf), or -1 when the column has none or
+     * the header of the session is not known.
+     */
+    private int mod(int c) {
+        if (result.typmods == null || result.typmodHeader < 0) return -1;
+        int m = result.typmods[c - 1];
+        return m < 0 ? -1 : m - result.typmodHeader;
+    }
 
     @Override public int getColumnCount() { return result.colNames.length; }
     @Override public String getColumnName(int c) { return result.colNames[c - 1]; }
@@ -52,6 +63,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 2522: return Types.NCHAR;                 // nchar
             case 2530: return Types.NVARCHAR;              // nvarchar
             case 25: return Types.LONGVARCHAR;             // text
+            case 2568: return Types.VARBINARY;             // varbinary (measured: NPS 7.2 and 11.2)
             default: return Types.OTHER;
         }
     }
@@ -79,6 +91,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 2522: return "NCHAR";
             case 2530: return "NVARCHAR";
             case 25: return "TEXT";
+            case 2568: return "VARBINARY";
             default: return "OTHER";
         }
     }
@@ -99,17 +112,66 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
         }
     }
 
-    // Best-effort defaults — the wire row descriptor does not carry these.
+    // Best-effort defaults: the row descriptor does not carry these.
     @Override public boolean isAutoIncrement(int c) { return false; }
     @Override public boolean isCaseSensitive(int c) { return true; }
     @Override public boolean isSearchable(int c) { return true; }
     @Override public boolean isCurrency(int c) { return false; }
     @Override public int isNullable(int c) { return columnNullableUnknown; }
     @Override public boolean isSigned(int c) { int t = getColumnType(c); return t == Types.TINYINT || t == Types.INTEGER || t == Types.SMALLINT || t == Types.BIGINT || t == Types.REAL || t == Types.DOUBLE || t == Types.NUMERIC; }
-    @Override public int getColumnDisplaySize(int c) { return 0; }
     @Override public String getSchemaName(int c) { return ""; }
-    @Override public int getPrecision(int c) { return 0; }
-    @Override public int getScale(int c) { return 0; }
+
+    /**
+     * #281: precision from the row descriptor. NUMERIC: the declared digits;
+     * the character and binary types: the declared length; date and time
+     * types: the length of the text form; the other numbers: their digits
+     * (the same values as PostgreSQL JDBC). 0 means "not known": a NUMERIC
+     * computed with no declared size, INTERVAL, TEXT, or a session without
+     * a measured header. The row descriptor carries no NOT NULL flag, so
+     * isNullable stays columnNullableUnknown.
+     */
+    @Override public int getPrecision(int c) {
+        int m = mod(c);
+        switch (oid(c)) {
+            case 1700: return m < 0 ? 0 : (m >>> 16) & 0xFFFF;
+            case 18: case 1042: case 1043: case 2522: case 2530: case 2568: return Math.max(m, 0);
+            case 2500: return 3;
+            case 21: return 5;
+            case 23: return 10;
+            case 20: return 19;
+            case 700: return 8;
+            case 701: return 17;
+            case 16: return 1;
+            case 1082: return 10;                            // yyyy-mm-dd
+            case 1083: return 15;                            // hh:mm:ss.ffffff
+            case 1266: return 21;                            // hh:mm:ss.ffffff+hh:mm
+            case 1114: case 1184: return 26;                 // yyyy-mm-dd hh:mm:ss.ffffff
+            default: return 0;
+        }
+    }
+
+    /** #281: NUMERIC: the declared scale; time types: 6 (microseconds); else 0. */
+    @Override public int getScale(int c) {
+        switch (oid(c)) {
+            case 1700: { int m = mod(c); return m < 0 ? 0 : m & 0xFFFF; }
+            case 1083: case 1266: case 1114: case 1184: return 6;
+            default: return 0;
+        }
+    }
+
+    /** #281: the most characters of the text form; 0 when not known. */
+    @Override public int getColumnDisplaySize(int c) {
+        switch (oid(c)) {
+            case 1700: {
+                int p = getPrecision(c), s = getScale(c);
+                return p == 0 ? 0 : p + 1 + (s > 0 ? 1 : 0);   // sign, digits, decimal point
+            }
+            case 2500: case 21: case 23: case 20: return getPrecision(c) + 1;   // sign
+            case 700: return 15;
+            case 701: return 25;
+            default: return getPrecision(c);
+        }
+    }
     @Override public String getTableName(int c) { return ""; }
     @Override public String getCatalogName(int c) { return ""; }
     @Override public boolean isReadOnly(int c) { return true; }
