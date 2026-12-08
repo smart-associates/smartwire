@@ -107,14 +107,19 @@ decrypt recorded sessions.
    appliance certificate). Verification stops an active attacker. It does not
    add forward secrecy.
 
-A later driver version adds two functions for this risk:
+Release 0.2.8 adds two functions for this risk:
 
-- A WARNING in the driver log when a session uses a key exchange that has no
-  forward secrecy.
-- An opt-in option, `require_forward_secrecy`, that refuses such a session.
-  The default stays as it is: the driver connects to NPS 7.2.
+- A WARNING in the driver log, once for each connection, when a session uses a
+  key exchange that has no forward secrecy.
+- An opt-in option, `require_forward_secrecy`, that refuses such a session
+  before any login byte. It also refuses a cleartext session. The default
+  stays as it is: the driver connects to NPS 7.2. Against NPS 7.2 the option
+  always refuses, because that appliance offers no forward-secret suite.
 
-We do not give a date for this version yet.
+Release 0.2.8 also sets a TLS 1.2 floor in every driver and removes OpenSSL
+`@SECLEVEL=0` (Issue #179). The per-driver table below records the drivers
+before that change. A refusal of the protocol version names the fix: set
+`enable_tls_v12 = true` in `postgresql.conf` (NPS 7.x) and restart.
 
 ## What each driver offers
 

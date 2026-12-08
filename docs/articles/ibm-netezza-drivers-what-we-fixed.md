@@ -22,10 +22,10 @@ them were live-tested on NPS 7.2.1.11 and NPS 11.2.1.10 appliances.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.16 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
-| `smartwire-go` 12.0.12+smart.10 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.4 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.6 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-python` 1.17.6+smart.21 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-go` 12.0.12+smart.13 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
+| `smartwire-sqlalchemy` 11.1.1+smart.5 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 1.2+smart.11 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says

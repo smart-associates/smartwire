@@ -272,10 +272,16 @@ every upgrade and add a certificate check to post-upgrade validation.
 checking first.** A 7.2 rack we tested refused the handshake with `unsupported
 protocol` *before any certificate was considered*. At that time the client
 permitted legacy protocol versions and low-strength parameters, and a
-permissive OpenSSL configuration did not help either. Since #179 the C library
-(and the PHP driver, which uses it) offers TLS 1.2 or later only, at OpenSSL
-security level 1. Against such a rack it fails with "the server offers no TLS
-1.2"; the server-side fix below is then the only way to get TLS.
+permissive OpenSSL configuration did not help either.
+
+Since release 0.2.8 (#179), **every driver offers TLS 1.2 or later only**, and
+none uses OpenSSL security level 0. Both appliance generations that we measured
+accept this setting, and both refuse TLS 1.0 and TLS 1.1. Against a 7.x rack
+that is not configured for TLS 1.2, the driver refuses the connection and the
+error names the fix: "set enable_tls_v12 = true in postgresql.conf (NPS 7.x)
+and restart". The server-side change below is then the only way to get TLS. If
+the server answers the TLS request with bytes that are not TLS, the error says
+to check the host and port. A client cannot lower the floor.
 
 The cause is that NPS 7.x has explicit per-protocol switches in
 `$NZ_DATA_DIR/postgresql.conf`, and on that rack **none of them were set**. A
@@ -323,8 +329,27 @@ the fix. To allow static RSA in one JVM:
 
 Use one `=`: the file then overrides only that property. Two `==` replace the
 whole `java.security` file. The example list is from Temurin 17; copy the list
-from your own JVM. Static RSA has no forward secrecy (see #134), so prefer
+from your own JVM. Static RSA has no forward secrecy (see the next paragraph), so prefer
 NPS 11.x where you can.
+
+**NPS 7.2 sessions have no forward secrecy (#134).** NPS 7.2 negotiates static
+RSA key exchange (`AES256-SHA256`). Anyone who records the traffic and later
+obtains the server's private key can decrypt it. NPS 11.2 negotiates ECDHE,
+which has forward secrecy. A client cannot change this: the 7.2 appliance
+accepts no forward-secret suite. Each driver therefore does two things:
+
+- It logs one warning for each connection whose session has no forward secrecy.
+  The warning names the protocol and the cipher.
+- The option `require_forward_secrecy` (`requireForwardSecrecy` in JDBC and PHP,
+  `RequireForwardSecrecy` in .NET) refuses such a session. The driver
+  closes the connection before it sends any login byte. The option also
+  refuses a cleartext session. Against NPS 7.2 it always refuses, so use it
+  only for NPS 11.x.
+
+Verification does not add forward secrecy. Read
+[`../docs/security/tls-and-post-quantum.md`](../docs/security/tls-and-post-quantum.md)
+for the mitigations, and for why no driver can use a post-quantum key exchange
+with today's appliances.
 
 **Verification stays opt-in in the drivers, permanently.** Appliances in the
 field have the broken default. Turning verification on by default would break
