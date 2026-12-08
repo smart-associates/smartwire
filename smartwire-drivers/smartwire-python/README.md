@@ -39,7 +39,7 @@ when your SQL text sends them.
   raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate`
   08007). The server may have committed: read the data again before you
   run the transaction again (#242).
-- `COMMIT`, `COMMIT WORK` or `END` as SQL text that the server answers with
+- `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
   the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
   (#243). This also applies to a COMMIT inside multi-statement text.
 - `conn.autocommit = True` with an open transaction commits it. If the
