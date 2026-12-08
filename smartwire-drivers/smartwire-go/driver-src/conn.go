@@ -2924,9 +2924,30 @@ func timetz_out_timetzadt(time_arg *TimeTzADT) string {
 	tm.tm_min = int(time / 60)
 	tm.tm_sec = int(time % 60)
 
-	tz := time_arg.zone
+	// #374: EncodeTimeOnly wrote no offset for zone 0 (23:59:59+00:00 came
+	// back as 23:59:59), dropped ":00" seconds and wrote "+05" without its
+	// minutes. Write HH:MM:SS[.ffffff]+HH:MM always. NPS stores the zone in
+	// seconds WEST of UTC, so the sign flips.
+	str := fmt.Sprintf("%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec)
+	if fusec != 0 {
+		str += "." + strings.TrimRight(fmt.Sprintf("%06d", fusec), "0")
+	}
+	off, sign := -time_arg.zone, "+"
+	if off < 0 {
+		off, sign = -off, "-"
+	}
+	return str + fmt.Sprintf("%s%02d:%02d", sign, off/3600, off%3600/60)
+}
 
-	return EncodeTimeOnly(&tm, float64(fusec), tz)
+// formatYMD374 gives the ISO date text with a 4-digit year, and " BC" for
+// a year <= 0 (#374). j2date gives the astronomical year: 0 is 1 BC, -43
+// is 44 BC. The old "%02d" gave "01-01-01" for year 1 and "-43-03-15" for
+// 44 BC, which no parser reads as the right date.
+func formatYMD374(y, m, d int) (string, string) {
+	if y <= 0 {
+		return fmt.Sprintf("%04d-%02d-%02d", 1-y, m, d), " BC"
+	}
+	return fmt.Sprintf("%04d-%02d-%02d", y, m, d), ""
 }
 
 /* EncodeTimeOnly()
@@ -3341,17 +3362,19 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 
 		case NzTypeInt: //int32
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4)))
+			// #374: int64 for every integer type, the database/sql
+			// convention and what the text row decoder already returns.
+			dest[field_lf] = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt2: //int16
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2)))
+			dest[field_lf] = int64(int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2))))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt1: //int8
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int8(fixedField(byteBuf, 1)[0])
+			dest[field_lf] = int64(int8(fixedField(byteBuf, 1)[0]))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeDouble: //double precision 64bits
@@ -3380,7 +3403,8 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				byteBuf := fieldDataP[:fldlen]
 				workspace = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 				j2date((workspace + date2j(2000, 1, 1)), &date_value.year, &date_value.month, &date_value.day)
-				dest[field_lf] = fmt.Sprintf("%02d-%02d-%02d", date_value.year, date_value.month, date_value.day)
+				ymd, bc := formatYMD374(date_value.year, date_value.month, date_value.day)
+				dest[field_lf] = ymd + bc
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 				//fldlen = memsize
 			}
@@ -3464,10 +3488,12 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				// 1000x for any fraction with leading zeros. Render microseconds
 				// %06d with trailing zeros trimmed, exactly like the C reference
 				// (fmt_time_us) and the Rust/JDBC/.NET ports.
-				tsStr := fmt.Sprintf("%02d-%02d-%02d %02d:%02d:%02d", timestamp_value.year, timestamp_value.month, timestamp_value.day, timestamp_value.hour, timestamp_value.minute, timestamp_value.second)
+				ymd, bc := formatYMD374(timestamp_value.year, timestamp_value.month, timestamp_value.day)
+				tsStr := fmt.Sprintf("%s %02d:%02d:%02d", ymd, timestamp_value.hour, timestamp_value.minute, timestamp_value.second)
 				if us := timestamp_value.fraction / 1000; us != 0 {
 					tsStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
 				}
+				tsStr += bc
 				dest[field_lf] = tsStr
 				fldlen = memsize
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
@@ -3511,8 +3537,10 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			break
 
 		case NzTypeBool:
-			dest[field_lf] = fieldDataP.byte()
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			// #374: a Go bool, as the text row decoder gives. The raw byte
+			// (uint8 1/0) read as a number in a Scan into interface{}.
+			dest[field_lf] = fieldDataP.byte() != 0
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 		}
 		cur_field++
 	}
