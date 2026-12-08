@@ -106,6 +106,21 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
 - With `options(warn = 2)`, the warnings of the cancel and close steps
   become messages, so that they cannot stop a close halfway.
 
+## TCP keepalive (#257)
+
+The R driver does not set TCP keepalive, and it has no `tcp_keepalive_idle`,
+`tcp_keepalive_interval` or `tcp_keepalive_count` option. Base R
+`socketConnection()` has no way to set `SO_KEEPALIVE`, `TCP_KEEPIDLE`,
+`TCP_KEEPINTVL` or `TCP_KEEPCNT`, and this driver uses only base R. The
+socket keeps the operating system default: no keepalive probe at all.
+
+- The driver finds a dead peer on an idle connection only at the next
+  statement. A system-wide keepalive setting (for example
+  `net.ipv4.tcp_keepalive_time` on Linux) does not help: it applies only
+  to sockets that set `SO_KEEPALIVE`.
+- Keep a firewall or NAT idle timeout above your longest gap between
+  statements. After a long gap, open a new connection.
+
 ## Kerberos
 
 **Not supported, on purpose.** Kerberos authentication requires calling
