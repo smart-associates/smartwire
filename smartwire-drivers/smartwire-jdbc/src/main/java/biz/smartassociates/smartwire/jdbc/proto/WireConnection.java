@@ -910,6 +910,22 @@ public final class WireConnection {
      * macOS on JDK 11+, Windows from JDK 22). Where an option is missing, the
      * OS default applies, and the driver logs it once at WARNING.
      */
+    /**
+     * #599: the cause and the remedy when jdk.net cannot be loaded. On the
+     * module path the runtime has jdk.net, but this jar is an automatic
+     * module, so the module system does not resolve jdk.net. The old text
+     * said the runtime had no jdk.net, which was false there.
+     */
+    static String jdkNetMessage(boolean runtimeHasJdkNet){
+        String what="the driver cannot set the TCP keepalive idle, interval and count;"
+            +" TCP keepalive is on, with the OS defaults";
+        return runtimeHasJdkNet
+            ? "the jdk.net module is not resolved (the driver runs on the module path); "+what
+              +". Add --add-modules jdk.net to the java command to use the keepalive properties"
+            : "this Java runtime has no jdk.net module (a trimmed jlink image); "+what
+              +". Add jdk.net to the image to use the keepalive properties";
+    }
+
     void applyKeepAlive(Socket s) throws IOException {
         if(!tcpKeepAlive){ s.setKeepAlive(false); return; }
         s.setKeepAlive(true);
@@ -922,8 +938,7 @@ public final class WireConnection {
             // A trimmed runtime (jlink) without the jdk.net module: keepalive
             // stays on with the OS values; the connection must not fail.
             if(keepAliveWarned.add("jdk.net"))
-                LOG.warning("this Java runtime has no jdk.net module, so the driver cannot set the TCP keepalive"
-                    +" idle, interval and count; TCP keepalive is on, with the OS defaults ("+noJdkNet+")");
+                LOG.warning(jdkNetMessage(java.lang.module.ModuleFinder.ofSystem().find("jdk.net").isPresent())+" ("+noJdkNet+")");
         }
     }
 

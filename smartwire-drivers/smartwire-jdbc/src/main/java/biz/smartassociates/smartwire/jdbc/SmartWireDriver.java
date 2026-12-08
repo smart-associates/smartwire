@@ -493,8 +493,9 @@ public class SmartWireDriver implements Driver {
     @Override public int getMajorVersion() { return DriverVersion.part(0); }
     @Override public int getMinorVersion() { return DriverVersion.part(1); }
     @Override public boolean jdbcCompliant() { return false; }
-    @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException {
-        throw new SQLFeatureNotSupportedException();
+    /** #599: the parent of every driver logger, so a tool can set the driver log level. */
+    @Override public Logger getParentLogger() {
+        return Logger.getLogger("biz.smartassociates.smartwire.jdbc");
     }
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
