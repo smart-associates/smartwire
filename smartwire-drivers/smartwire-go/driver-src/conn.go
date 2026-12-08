@@ -3362,7 +3362,14 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				}
 				workspace = int64(binary.LittleEndian.Uint64(fieldDataP[:fldlen]))
 				time2struct(workspace, &time_value)
-				dest[field_lf] = fmt.Sprintf("%02d:%02d:%02d", int(time_value.hour), int(time_value.minute), int(time_value.second))
+				timeStr := fmt.Sprintf("%02d:%02d:%02d", int(time_value.hour), int(time_value.minute), int(time_value.second))
+				// #374: time2struct drops the microseconds, so 23:59:59.999999
+				// came back as 23:59:59. Add them as TIMESTAMP does: %06d with
+				// the trailing zeros trimmed.
+				if us := workspace % 1000000; us != 0 {
+					timeStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
+				}
+				dest[field_lf] = timeStr
 				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 				fldlen = memsize
 			}
