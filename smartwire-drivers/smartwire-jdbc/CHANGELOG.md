@@ -2,6 +2,13 @@
 
 ## 0.2.8 (December 2026)
 
+- **Fixed: a failed local-file load closed the session (#292).** The driver
+  answered a missing, refused or unreadable load file with an error frame
+  that was longer than NPS reads. NPS read the rest as a new command and
+  ended the session. The driver now sends the fixed 12-byte frame, reads the
+  server answer to its end and keeps the session. The error gives the local
+  reason and the server text. When the server does not end the load, the
+  driver sends a cancel at 5 s, a second cancel at 10 s, and then closes.
 - **New, opt-in: batch fast path (#184).** The connection property
   `batchExternalTable=true` (default `false`) sends a `PreparedStatement`
   batch of `INSERT INTO t [(cols)] VALUES (?, ..., ?)` as one external-table

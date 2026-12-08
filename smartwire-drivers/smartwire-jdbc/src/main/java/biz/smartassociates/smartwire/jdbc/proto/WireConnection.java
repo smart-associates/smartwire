@@ -1208,7 +1208,7 @@ public final class WireConnection {
         // Rule F: synchronized, so two threads on one session never mix a
         // send with the read of another query. A cancel uses its own socket
         // and close() takes no lock, so neither waits for a running query.
-        if(!isOpen()) throw new IOException("connection is closed");   // (#29) a load error ends the session
+        if(!isOpen()) throw new IOException("connection is closed");   // rule F: a broken link closed it
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
@@ -1231,6 +1231,11 @@ public final class WireConnection {
         lastCommandTags.clear();
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         extAborted=false;
+        // #292: a failed load records its reason for the call that had it.
+        // The connection now stays open after a failed load, so a reason
+        // that an earlier call left must never fail this healthy call.
+        extRefused=null;
+        loadWatchdog=null;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
         // Unload target file: opened when the server announces it ('u'),
@@ -1319,6 +1324,13 @@ public final class WireConnection {
                 drainToReady();
                 setReading(false);    // #188
                 synced=true;
+                // #292: after a failed local-file load the server answers
+                // 'E' "Transaction rolled back by client". That text alone
+                // does not say why, so the local reason comes first. The
+                // prefix stays "query error:": the server answered, and
+                // committed nothing of this statement (#249 rules).
+                if(extRefused!=null){ String why=extRefused; extRefused=null;
+                    throw new IOException("query error: "+why+"; the server answered: "+emsg); }
                 throw new IOException("query error: "+emsg);
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
@@ -1382,9 +1394,25 @@ public final class WireConnection {
         }
         } catch (IOException e) {
             if(!synced) closeQuietly();
+            // #292: the link broke after a failed load (or the load watchdog
+            // closed it). Report the local reason with the I/O error, and
+            // clear it, so that no later call can report it.
+            if(extRefused!=null){
+                String why=extRefused; extRefused=null;
+                LoadWatchdog g=loadWatchdog;
+                String wd = g!=null && g.expired
+                    ? "; the server did not end the failed load within "+g.ms+" ms after two cancel requests, so the driver closed the connection"
+                    : "";
+                throw new IOException(why+wd+"; "+e.getMessage(), e);
+            }
             throw e;
         } finally {
             setReading(false);
+            // #292: stop the watchdog of a failed load. This waits for a
+            // cancel send in progress to end (EOF of its socket), so a late
+            // cancel cannot reach the next statement (#188 F2 addendum 3).
+            LoadWatchdog g=loadWatchdog;
+            if(g!=null){ loadWatchdog=null; g.finish(); }
             // Never leak the unload file handle on an error path.
             if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
         }
@@ -1615,11 +1643,6 @@ public final class WireConnection {
         ExtRefusedException(String m) { super(m); }
     }
 
-    /** Fixed text of the EXTAB error frame for a refused load. The detailed
-     *  reason stays in the local exception: a hostile server must not learn the
-     *  resolved path, the root or the OS error from the frame. */
-    static final String EXT_REFUSED_MSG="external table path refused by client policy";
-
     /**
      * (#51) With localDataDir set, validate the file that was just opened by
      * NOFOLLOW_LINKS: not a symlink, a FIFO or a regular file with link count 1
@@ -1703,6 +1726,14 @@ public final class WireConnection {
     /** Tests: runs after the walk opened the root, so a test can swap a
      *  directory in the race window (#122). */
     static Runnable extTestAfterRoot;
+    /** Tests (#292): wraps the opened load file, so a test can make a read fail after one block. */
+    static java.util.function.UnaryOperator<java.io.InputStream> extTestLoadIn;
+
+    /** #292: after the EXTAB_SOCK_ERROR frame, the server must end the load
+     *  within this time. At half of it the driver sends a cancel, at the full
+     *  time a second cancel, and then it closes the session (#188 order).
+     *  The same value as the #188 drain deadline. Tests shorten it. */
+    public static volatile long loadDrainDeadlineMs = 10_000;
 
     /**
      * (#122) Open p, which lies below a subdirectory of the canonical root, by
@@ -1800,13 +1831,13 @@ public final class WireConnection {
         // refused with the ERROR frame before any allocation; a negative value
         // used to raise NegativeArraySizeException, 0 an empty DONE load.
         if(blockSize<1 || blockSize>MAX_LOAD_BLOCK)
-            { extLoadSend(fn.toString(), "load: bad block size "+blockSize, "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
+            { extLoadSend(fn.toString(), "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
         MemLoad m=memLoad;
         if(m!=null){
             // #184: a fast-path load. Only its own token gets its rows, and
             // only once; any other name is refused, never opened as a file.
             if(!m.token.equals(fn.toString()) || m.served())
-                { extLoadSend(fn.toString(), EXT_REFUSED_MSG, "the server asked for '"+fn+"', which is not the in-memory load of this batch"); return; }
+                { extLoadSend(fn.toString(), "the server asked for '"+fn+"', which is not the in-memory load of this batch"); return; }
             m.markServed();
             byte[] hdr=new byte[8];
             hdr[3]=EXTAB_SOCK_DATA;
@@ -1819,22 +1850,21 @@ public final class WireConnection {
             out.flush();
             return;
         }
-        // A refusal (GH #5, #51) answers with EXTAB_SOCK_ERROR and the fixed
-        // text, never DONE: DONE reads as an empty file and an autocommit load
-        // would commit 0 rows. The server then ends the session, so
-        // extLoadSend closes the socket and throws the detailed reason.
+        // A refusal (GH #5, #51) answers with EXTAB_SOCK_ERROR, never DONE:
+        // DONE reads as an empty file and an autocommit load would commit 0
+        // rows. extLoadSend records the detailed reason and returns; the
+        // query loop reads the server's answer to 'Z' (#292).
         java.io.File file;
         try {
             file=checkedExtTabFile(new java.io.File(fn.toString()));
         } catch (IOException refuse) {
-            extLoadSend(fn.toString(), EXT_REFUSED_MSG, refuse.getMessage()); return;
+            extLoadSend(fn.toString(), refuse.getMessage()); return;
         }
         // A file that cannot be opened or read (#29) is answered with
-        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file). The
-        // server then ends the session, so extLoadFailed closes the socket.
+        // EXTAB_SOCK_ERROR, never DONE (DONE reads as an empty file).
         java.io.InputStream in2;
-        try { in2=openExtIn(file); }
-        catch (ExtRefusedException e) { extLoadSend(fn.toString(), EXT_REFUSED_MSG, e.getMessage()); return; }
+        try { in2=openExtIn(file); if(extTestLoadIn!=null) in2=extTestLoadIn.apply(in2); }
+        catch (ExtRefusedException e) { extLoadSend(fn.toString(), e.getMessage()); return; }
         catch (IOException e) { extLoadFailed(fn.toString(), e); return; }
         try {
             byte[] buf=new byte[blockSize];
@@ -1857,42 +1887,109 @@ public final class WireConnection {
         out.flush();
     }
 
-    /** (#29) The client file cannot be opened or read. Send EXTAB_SOCK_ERROR:
-     *  int32 status, then the message and the object (the file name), each
-     *  as int16 length + bytes (capped at 32767). The server answers with an
-     *  ERROR and ends the session, so read to the end of the stream, close
-     *  the socket (every later call fails at once with "connection is
-     *  closed") and throw the file error. Always throws. */
+    /** (#29) The client file cannot be opened or read. See extLoadSend. */
     private void extLoadFailed(String file, IOException cause) throws IOException {
         String why=cause.getMessage()!=null ? cause.getMessage() : cause.toString();
-        extLoadSend(file, why, why);
+        extLoadSend(file, why);
     }
 
-    /** Send the ERROR frame with `frameMsg` (what the server sees) and throw
-     *  `why` (what the caller sees). Always throws. */
-    private void extLoadSend(String file, String frameMsg, String why) throws IOException {
-        byte[] msg=capExtStr(frameMsg), obj=capExtStr(file);
-        out.write(new byte[]{0,0,0,EXTAB_SOCK_ERROR});
-        out.write(new byte[]{(byte)(msg.length>>>8),(byte)msg.length}); out.write(msg);
-        out.write(new byte[]{(byte)(obj.length>>>8),(byte)obj.length}); out.write(obj);
+    /**
+     * #292: the EXTAB_SOCK_ERROR answer to a load request. Exactly 12 bytes:
+     * the int32 status and two strings of 2 bytes ("ER", "OR"), each with an
+     * int16 length. Live NPS 7.2 and 11.2 read exactly 8 bytes after the
+     * status. The old frame (status + message + file name) was longer: the
+     * server answered the load and then read byte 13 as a new command
+     * ("FATAL 1: Socket command type g unknown") and ended the session.
+     * With these 12 bytes the server sends 'x', the log file 'e', 'E'
+     * "Transaction rolled back by client" and 'Z', and the session runs the
+     * next query. 12 zero bytes and a 10-byte frame made the server wait.
+     * Raw-wire probes: GH #292. The frame carries no path and no OS error
+     * text (#51): a hostile server must not probe the client's files.
+     */
+    static final byte[] EXT_LOAD_ERROR_FRAME={0,0,0,EXTAB_SOCK_ERROR, 0,2,'E','R', 0,2,'O','R'};
+
+    /**
+     * #292: answer a failed load with EXT_LOAD_ERROR_FRAME, record the local
+     * reason `why` and return. The query loop then reads the rest of the
+     * answer with its normal framing ('x', 'e', 'E', 'Z'), so the connection
+     * stays in step and open. The 'E' (or a broken link) reports the local
+     * reason with the server text. No close here: the server still runs the
+     * statement, and a close then restarts NPS 7.2 (#188). A watchdog covers
+     * a server that does not end the load (see LoadWatchdog).
+     */
+    private void extLoadSend(String file, String why) throws IOException {
+        if(extRefused==null) extRefused="external table load failed: "+why+" (file '"+file+"')";
+        out.write(EXT_LOAD_ERROR_FRAME);
         out.flush();
-        try {
-            // Let the server read the frame and answer before the close, so
-            // a reset cannot drop it. It ends the session: EOF ends the loop.
-            sock.setSoTimeout(5000);
-            while(in.read()>=0) { }
-        } catch (IOException ignore) {
-            // reset or timeout: the socket is closed below either way
-        } finally {
-            try { sock.close(); } catch (IOException ignore) { }
-        }
-        throw new IOException("external table load failed: "+why
-            +" (file '"+file+"'); the server ended the session, the connection is closed");
+        long gen=busyGeneration();
+        if(gen>=0 && loadWatchdog==null) loadWatchdog=new LoadWatchdog(gen);
     }
 
-    private static byte[] capExtStr(String s){
-        byte[] b=s.getBytes(StandardCharsets.UTF_8);
-        return b.length>32767 ? java.util.Arrays.copyOf(b,32767) : b;
+    private LoadWatchdog loadWatchdog;
+
+    /**
+     * #292: after the error frame the server must end the statement itself.
+     * When it does not, escalate as the #188 cancel does: a cancel request
+     * at half of loadDrainDeadlineMs, another at the full deadline, and only
+     * then the close. Live NPS 11.2: a cancel alone did not end a load that
+     * waited for more frame bytes, so the close stays the last step. Every
+     * step is for query `gen` only: when that query has read its 'Z', the
+     * watchdog sends nothing and closes nothing. It takes no query lock.
+     */
+    private final class LoadWatchdog implements Runnable {
+        final long gen, ms;
+        private boolean stop;
+        volatile boolean expired;
+        private final Thread thread;
+
+        LoadWatchdog(long gen){
+            this.gen=gen; this.ms=loadDrainDeadlineMs;
+            thread=new Thread(this, "smartwire-load-watchdog");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        @Override public void run(){
+            if(!pause(ms/2)) return;
+            LOG.warning("the server has not ended the failed external-table load after "+ms/2
+                +" ms; the driver sends a cancel request");
+            cancelOnce();
+            if(!pause(ms-ms/2)) return;
+            cancelOnce();
+            expired=true;   // before the close: the reader sees it after its read fails
+            if(abortIfBusy(gen))
+                LOG.warning("the server did not end the failed external-table load within "+ms
+                    +" ms after two cancel requests; the driver closed the connection");
+            else expired=false;
+        }
+
+        /** Wait t ms; true when the query still waits for its 'Z' then. */
+        private synchronized boolean pause(long t){
+            long until=System.nanoTime()+t*1_000_000L;
+            while(!stop){
+                long left=(until-System.nanoTime())/1_000_000L;
+                if(left<=0) return busyGeneration()==gen;
+                try { wait(left); } catch(InterruptedException e){ return false; }
+            }
+            return false;
+        }
+
+        private void cancelOnce(){
+            synchronized(this){ if(stop) return; }
+            if(busyGeneration()!=gen) return;
+            try { sendCancel(); }
+            catch(IOException | RuntimeException e){
+                LOG.warning("the cancel request after the failed external-table load failed: "+e.getMessage());
+            }
+        }
+
+        /** Stop, and wait for a cancel send in progress to end. */
+        void finish(){
+            synchronized(this){ stop=true; notifyAll(); }
+            if(thread==Thread.currentThread()) return;
+            try { thread.join(cancelDeadlineMs+1000L); }
+            catch(InterruptedException e){ Thread.currentThread().interrupt(); }
+        }
     }
 
     /** Fill buf as far as possible from the stream; returns bytes read (0 at EOF). */
