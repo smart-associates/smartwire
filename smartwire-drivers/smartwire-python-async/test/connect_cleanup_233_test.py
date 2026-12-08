@@ -192,6 +192,77 @@ async def t_cancel_in_bootstrap():
         await server.wait_closed()
 
 
+async def t_bootstrap_guard():
+    """Review S3: the #233 guard for a cancel in the session bootstrap must
+    fire. The fake sends BackendKeyData, receives the bootstrap statement,
+    and answers it (an error, then 'Z') only after the cancel request.
+    The drain then ends in step, and only the guard closes the socket:
+    without it the socket stays open (a leak)."""
+    pid, key = 4242, 777
+    got_p = asyncio.Event()
+    cancel_seen = asyncio.Event()
+    eof = asyncio.Event()
+    state = {"eof_before_cancel": None}
+
+    def qframe(ch, body):
+        return ch.encode() + b"\xff\xff\xff\xff" + struct.pack(">i", len(body)) + body
+
+    async def serve(reader, writer):
+        try:
+            head = await reader.readexactly(4)
+            if struct.unpack(">i", head)[0] == 16:          # a CancelRequest
+                code, p, k = struct.unpack(">iii", await reader.readexactly(12))
+                check((code, p, k) == (80877102, pid, key), f"the cancel request names the session: {p} {k}")
+                state["eof_before_cancel"] = eof.is_set()
+                cancel_seen.set()
+                return
+            await reader.readexactly(struct.unpack(">i", head)[0] - 4)
+            for i in range(8):
+                if i:
+                    n = struct.unpack(">i", await reader.readexactly(4))[0]
+                    await reader.readexactly(n - 4)
+                if i < 7:
+                    writer.write(N)
+                else:
+                    writer.write(auth(0) + b"K" + b"\0" * 8 + struct.pack(">ii", pid, key)
+                                 + b"Z" + b"\0" * 8)
+                await writer.drain()
+            check(await reader.readexactly(5) == b"P\xff\xff\xff\xff", "the bootstrap statement")
+            await reader.readuntil(b"\0")
+            got_p.set()
+            await cancel_seen.wait()
+            writer.write(qframe("E", b"ERROR:  Query was cancelled.\n\0") + qframe("Z", b""))
+            await writer.drain()
+            await reader.read()            # returns b"" at EOF
+            eof.set()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            eof.set()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        task = asyncio.ensure_future(sw.connect(host="127.0.0.1", port=port, database="SWTEST",
+                                                user="u", password="p"))
+        await asyncio.wait_for(got_p.wait(), 5)
+        task.cancel()
+        try:
+            await task
+            check(False, "bootstrap guard: connect() must be cancelled")
+        except asyncio.CancelledError:
+            pass
+        await asyncio.wait_for(cancel_seen.wait(), 5)
+        check(state["eof_before_cancel"] is False, "bootstrap guard: no EOF before the cancel request")
+        try:
+            await asyncio.wait_for(eof.wait(), 3)
+        except asyncio.TimeoutError:
+            check(False, "bootstrap guard: no EOF after the drain: the socket leaked")
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 async def main():
     await run_case("timeout, silent server", [], "timeout")
     await run_case("cancel, silent server", [], "cancel")
@@ -207,6 +278,7 @@ async def main():
                    "error", "password authentication failed")
     await t_security_level()
     await t_cancel_in_bootstrap()
+    await t_bootstrap_guard()
     print(f"connect_cleanup_233_test: {checks} checks passed")
 
 

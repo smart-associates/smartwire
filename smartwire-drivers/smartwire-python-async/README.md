@@ -77,6 +77,10 @@ the tag `ROLLBACK` or the notice `COMMIT ignored` raises with `sqlstate`
 before you run the transaction again. The driver sends nothing on the dead
 connection. `commit()` on a closed connection raises.
 
+When a `commit()` is cancelled (a task cancel or `asyncio.wait_for`), treat
+the outcome as unknown: the COMMIT may still complete on the server while
+the driver drains its answer. Read the data again before you retry.
+
 ## Cancel and timeout
 
 `asyncio.wait_for(conn.query(sql), timeout)` and a task cancel stop the

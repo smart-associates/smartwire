@@ -444,6 +444,15 @@ class Connection:
         # #246: the COMMIT and ROLLBACK tags of the last call. They show what
         # the server did when the link goes down in the middle of an answer.
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
+        # #246 review B1: the server answered a COMMIT of the last call with
+        # the notice "COMMIT ignored" (it rolled back). Kept on the
+        # connection, so that a link lost after the tag, before 'Z', still
+        # reads as rolled back and never as committed.
+        self._commit_ignored = False
+        # #246 review S4: counts _exec calls, so that commit() reads the
+        # tags only when its own COMMIT ran (a refused call leaves the tags
+        # of an earlier call).
+        self._exec_seq = 0
         # #156 (class F): one call at a time. A second task fails fast with
         # "connection busy" BEFORE it writes, so answers never interleave.
         self._busy = False
@@ -738,6 +747,8 @@ class Connection:
     async def _exec(self, sql: str) -> List[Result]:
         """The transaction gate and one simple query. The caller holds _busy."""
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
+        self._commit_ignored = False
+        self._exec_seq += 1
         if self._tx_failed:
             # #156: the server would ignore the statement (*ABORT STATE*),
             # and a COMMIT would roll back. Send nothing that can read as
@@ -762,7 +773,17 @@ class Connection:
         driver did not see): the transaction is rolled back, so raise
         sqlstate 40000. When the link is lost before every COMMIT and
         ROLLBACK statement got its tag, the server may have committed:
-        raise CommitOutcomeUnknownError (08007), and send nothing more."""
+        raise CommitOutcomeUnknownError (08007), and send nothing more.
+
+        One COMMIT statement whose tag COMMIT arrived before the link was
+        lost is committed: log a WARNING and return (review S1).
+        Multi-statement text keeps the raise: statements after the COMMIT
+        may not have run.
+
+        A procedure body (CREATE PROCEDURE ... END; END_PROC) counts its END
+        as a COMMIT statement. That is harmless: the server sends no
+        COMMIT or ROLLBACK tag for it, so only the class of a lost-link
+        error changes (08007 in place of the plain error)."""
         try:
             results = await self._run(sql)
         except asyncio.CancelledError:
@@ -772,6 +793,17 @@ class Connection:
                 raise
             done = getattr(e, "results", None)
             tags = self._tx_end_tags
+            if self._commit_ignored:
+                # Review B1: the notice "COMMIT ignored" came with the tag
+                # COMMIT, then the link failed before 'Z'. The server rolled
+                # back; the tag COMMIT must not read as committed.
+                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT), then the"
+                                     f" answer failed ({e})", sqlstate="40000", results=done) from e
+            if (commits == 1 and rollbacks == 0 and tags["COMMIT"] == 1 and tags["ROLLBACK"] == 0
+                    and _statement_count(sql) == 1):
+                _log.warning("smartwire_async: COMMIT in the SQL text was committed, then the"
+                             " answer failed: %r", e)
+                return done or [Result(command_tag="COMMIT")]
             if tags["ROLLBACK"] > rollbacks:
                 raise SmartWireError(f"COMMIT was answered with ROLLBACK, then the statement failed"
                                      f" ({e}): the transaction is rolled back, not committed",
@@ -1025,6 +1057,7 @@ class Connection:
                         self._tx_end_tags[head] += 1   # #246: what the server did
                         if head == "COMMIT" and any("COMMIT ignored" in n for n in res.notices):
                             commit_ignored = True
+                            self._commit_ignored = True   # #246 review B1
                         self._in_tx = self._tx_failed = False
                     results.append(res)        # #156: this statement is complete
                     res = Result()
@@ -1103,28 +1136,40 @@ class Connection:
         have committed. The driver never sends ROLLBACK on a dead socket."""
         if self._closed:
             # #246: a lost link already ended the transaction state. Without
-            # this check commit() returned as if it committed.
+            # this check commit() returned as if it committed. A retry after
+            # a failed commit() gets here too: never 40000 (review S4).
             raise SmartWireError("connection closed: commit() sent nothing")
         if not self._in_tx:
             return
         if self._tx_failed:
             await self.query_all("ROLLBACK")
             raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
+        seq = self._exec_seq
         try:
             await self.query_all("COMMIT")
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            # _exec has classified a ROLLBACK tag (40000) and a lost link
-            # before the tag (08007), see _run_commit_text.
+            # _exec has classified a ROLLBACK tag or the notice "COMMIT
+            # ignored" (40000) and a lost link before the tag (08007), see
+            # _run_commit_text.
             if isinstance(e, SmartWireError) and e.sqlstate in ("40000", "08007"):
                 raise
+            if self._exec_seq == seq:
+                # Review S4: COMMIT was not sent (the connection is busy or
+                # closed). The tags belong to an earlier call; raise as is.
+                raise
+            if self._commit_ignored:
+                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                                     sqlstate="40000") from e
             if self._tx_end_tags["COMMIT"]:
                 # The tag COMMIT arrived, then the link failed: the server
                 # committed. A dead connection fails at its next use.
                 _log.warning("smartwire_async: COMMIT was committed, then the answer failed: %r", e)
                 return
-            if self._in_tx and not self._closed:
+            if self._closed:
+                raise   # review S4: never 40000 for a closed connection
+            if self._in_tx:
                 await self.query_all("ROLLBACK")
             raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
                                  sqlstate="40000") from e
@@ -1615,6 +1660,18 @@ def _placeholder_positions(sql: str) -> list:
 
 
 _TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
+_TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
+
+
+def _statement_count(sql: str) -> int:
+    """#246: the number of statements of the SQL text (pieces between ';'
+    outside literals and comments that hold a keyword). 0 when the text
+    cannot be split: the caller then treats it as more than one."""
+    try:
+        cuts = _code_positions(sql, ";")
+    except SmartWireError:
+        return 0
+    return sum(1 for k in [0] + [k + 1 for k in cuts] if _first_keyword(sql[k:]))
 
 
 def _tx_end_statements(sql: str) -> Tuple[int, int]:
@@ -1629,10 +1686,15 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
         return (0, 0)
     try:
         cuts = _code_positions(sql, ";")
-        starts = [0] + [k + 1 for k in cuts]
-        keywords = [_first_keyword(sql[k:]) for k in starts]
     except SmartWireError:
-        keywords = [_first_keyword(sql)]
+        # The text cannot be split (for example a nested comment, which NPS
+        # accepts and the splitter refuses). The count may only miss a case,
+        # never invent a 40000 (review S2, as smartwire-python): the COMMIT
+        # count is the first keyword only, and the ROLLBACK count is every
+        # ROLLBACK or ABORT word, also in comments and literals.
+        commits = 1 if _first_keyword(sql) in ("COMMIT", "END") else 0
+        return (commits, len(_TX_ROLLBACK_WORD_RE.findall(sql)))
+    keywords = [_first_keyword(sql[k:]) for k in [0] + [k + 1 for k in cuts]]
     commits = sum(1 for k in keywords if k in ("COMMIT", "END"))
     rollbacks = sum(1 for k in keywords if k in ("ROLLBACK", "ABORT"))
     return (commits, rollbacks)

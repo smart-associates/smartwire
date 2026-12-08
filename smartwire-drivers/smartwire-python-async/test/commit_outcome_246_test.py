@@ -67,7 +67,9 @@ class FakeNps:
       "tag_eof"   tag COMMIT, then close before 'Z'
       "error"     a server error answer
       "ignored"   the NPS answer for an aborted transaction: the notice
-                  "COMMIT ignored" and the tag COMMIT (#282)"""
+                  "COMMIT ignored" and the tag COMMIT (#282)
+      "ignored_eof" the notice "COMMIT ignored" and the tag COMMIT, then
+                  close before 'Z' (review B1)"""
 
     def __init__(self, commit_mode="ok"):
         self.sent = []
@@ -82,6 +84,9 @@ class FakeNps:
                 return tag("COMMIT"), None
             if m == "rollback":
                 return tag("ROLLBACK"), None
+            if m == "ignored_eof":
+                n = b"NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries\n\0"
+                return frame("N", n) + tag("COMMIT"), "eof"
             if m == "ignored":
                 n = b"NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries\n\0"
                 return frame("N", n) + tag("COMMIT"), None
@@ -170,6 +175,8 @@ def lost_link(mode):
         check(nps.sent[-1] == "COMMIT", f"{mode}: no ROLLBACK on a dead socket: {nps.sent}")
         check(not conn.in_transaction, f"{mode}: the transaction state is ended")
         await expect(conn.query("SELECT 1"), None, f"{mode}: the connection is closed")
+        # S4: a retry of commit() on the closed connection is never 40000.
+        await expect(conn.commit(), None, f"{mode}: commit() retry on the closed connection")
     return t
 
 
@@ -264,7 +271,66 @@ async def t_commit_ignored(conn, nps):
         check(not conn.in_transaction, f"{sql!r}: COMMIT ignored ends the transaction")
 
 
+# ---- 5. review fixes of PR #283 ----------------------------------------------
+
+async def t_ignored_eof_api(conn, nps):
+    # B1: the notice and the tag COMMIT arrived, then the link failed
+    # before 'Z'. The server rolled back: never "committed".
+    await conn.begin()
+    await expect(conn.commit(), "40000", "commit(): COMMIT ignored, then EOF before 'Z'")
+
+
+async def t_ignored_eof_text(conn, nps):
+    await conn.query("BEGIN")
+    await expect(conn.query("COMMIT"), "40000", "text COMMIT: COMMIT ignored, then EOF before 'Z'")
+
+
+async def t_text_tag_eof_single(conn, nps):
+    # S1: one text COMMIT whose tag COMMIT arrived, then a lost link: the
+    # server committed. Return with a WARNING, as commit() does.
+    await conn.query("BEGIN")
+    r = await conn.query("COMMIT")
+    check(r.command_tag == "COMMIT", f"text COMMIT tag then EOF returns the COMMIT result: {r}")
+
+
+async def t_text_tag_eof_multi(conn, nps):
+    # S1: multi-statement text keeps the raise (later statements may not
+    # have run), and it is not 40000 (the tag was COMMIT).
+    await conn.query("BEGIN")
+    e = await expect(conn.query_all("INSERT INTO t VALUES (1); COMMIT"), None,
+                     "multi-statement text COMMIT, tag COMMIT then EOF")
+    check("closed" in str(e), f"the plain link error: {e}")
+
+
+async def t_busy_retry(conn, nps):
+    # S4: a commit() that sends nothing (the connection is busy) must not
+    # read the tags of an earlier call. Old tags with COMMIT made it
+    # return as committed.
+    await conn.begin()
+    conn._tx_end_tags["COMMIT"] = 1     # the tags of an earlier call
+    conn._busy = True
+    try:
+        e = await expect(conn.commit(), None, "commit() on a busy connection")
+        check("busy" in str(e), f"the busy error, as is: {e}")
+    finally:
+        conn._busy = False
+    check(nps.sent == ["BEGIN"], f"nothing sent: {nps.sent}")
+
+
+def t_splitter():
+    # S2: when the text cannot be split (NPS accepts a nested comment, the
+    # splitter refuses it), every ROLLBACK word counts, so that a ROLLBACK
+    # tag never reads as a COMMIT answered with ROLLBACK.
+    f = smartwire_async._tx_end_statements
+    check(f("END; /* a /* b */ */ ROLLBACK") == (1, 1), f"nested comment: {f('END; /* a /* b */ */ ROLLBACK')}")
+    check(f("COMMIT; ROLLBACK /* x /* y */ */") == (1, 1), "nested comment at the end")
+    check(f("COMMIT; ROLLBACK; commit work; END") == (3, 1), "split text counts each statement")
+    check(f("SELECT 'commit; rollback'") == (0, 0), "words in a literal do not count")
+    check(f("INSERT INTO t VALUES (1)") == (0, 0), "no COMMIT word: fast path")
+
+
 async def main():
+    t_splitter()
     await with_conn(lost_link("eof"), "eof")
     await with_conn(lost_link("reset"), "reset")
     await with_conn(t_tag_then_eof, "tag_eof")
@@ -276,6 +342,11 @@ async def main():
     await with_conn(t_text_ok)
     await with_conn(t_text_eof, "eof")
     await with_conn(t_commit_ignored, "ignored")
+    await with_conn(t_ignored_eof_api, "ignored_eof")
+    await with_conn(t_ignored_eof_text, "ignored_eof")
+    await with_conn(t_text_tag_eof_single, "tag_eof")
+    await with_conn(t_text_tag_eof_multi, "tag_eof")
+    await with_conn(t_busy_retry)
     print(f"commit_outcome_246_test: {checks} checks passed")
 
 
