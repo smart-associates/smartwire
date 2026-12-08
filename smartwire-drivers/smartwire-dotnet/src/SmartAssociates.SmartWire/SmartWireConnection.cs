@@ -617,8 +617,8 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
-                int e = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                i = e < 0 ? n : e + 2;
+                int e = SkipBlockComment(sql, i);
+                i = e < 0 ? n : e;
             }
             else if (ch == ';') { parts.Add(sql[start..i]); start = ++i; }
             else i++;
@@ -633,6 +633,23 @@ public sealed class SmartWireConnection : DbConnection
         return kws;
     }
 
+    /// <summary>#290: NPS accepts nested comments, so a comment ends at the
+    /// "*/" that matches its own "/*", not at the first "*/". Without the
+    /// depth count, "/* /* x */ COMMIT; */ ROLLBACK" shows a COMMIT that the
+    /// user never sent. Returns the index after the comment, or -1 when it
+    /// is not closed. The caller must point at a "/*".</summary>
+    private static int SkipBlockComment(string s, int i)
+    {
+        int depth = 0, n = s.Length;
+        while (i < n)
+        {
+            if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0) { depth++; i += 2; }
+            else if (string.CompareOrdinal(s, i, "*/", 0, 2) == 0) { i += 2; if (--depth == 0) return i; }
+            else i++;
+        }
+        return -1;
+    }
+
     private static bool IsBlankOrComment(string p)
     {
         int i = 0, n = p.Length;
@@ -640,7 +657,7 @@ public sealed class SmartWireConnection : DbConnection
         {
             if (char.IsWhiteSpace(p[i])) i++;
             else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) { int e = p.IndexOf('\n', i); i = e < 0 ? n : e + 1; }
-            else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = p.IndexOf("*/", i + 2, StringComparison.Ordinal); i = e < 0 ? n : e + 2; }
+            else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = SkipBlockComment(p, i); i = e < 0 ? n : e; }
             else return false;
         }
         return true;
@@ -739,9 +756,9 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
-                int e = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                int e = SkipBlockComment(sql, i);
                 if (e < 0) return "";
-                i = e + 2;
+                i = e;
             }
             else break;
         }
