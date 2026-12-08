@@ -1005,6 +1005,25 @@ static long dbos_field_pos(const nz_dbos *d, const unsigned char *rec,
     return (long)p;
 }
 
+/* (#308) The shortest text that reads back as the same number. A fixed
+ * "%.15g" (double) or "%g" (float) cut digits, so the value read back as a
+ * different number with no error. Try 1 digit, 2 digits, ... up to `maxp`
+ * (17 for a double, 9 for a float: the most that can ever be needed) and
+ * stop at the first text that converts back exactly. 0.1 stays "0.1".
+ * For a float, the test converts back with strtof, so the value is judged as
+ * a float. NaN and infinity have no number to compare: they keep "%g". */
+static void sw_fmt_real(char *t, size_t cap, double v, int maxp)
+{
+    if (v - v != 0) {                   /* NaN or infinity: no libm needed */
+        snprintf(t, cap, "%g", v);
+        return;
+    }
+    for (int p = 1; p <= maxp; p++) {
+        snprintf(t, cap, "%.*g", p, v);
+        if (maxp == 9 ? strtof(t, NULL) == (float)v : strtod(t, NULL) == v) return;
+    }
+}
+
 /* Decode one field into buf; returns 0, -1 on OOM, or DBOS_RANGE when the
  * field does not fit inside the rlen bytes of the record (#36). */
 #define DBOS_RANGE (-2)
@@ -1048,13 +1067,13 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
     case T_DOUBLE: {
         double v; uint64_t u = (uint64_t)le64(rec + pos);
         memcpy(&v, &u, 8);
-        snprintf(t, sizeof t, "%.15g", v);
+        sw_fmt_real(t, sizeof t, v, 17);
         return buf_puts(b, t);
     }
     case T_FLOAT: {
         float v; uint32_t u = (uint32_t)le32(rec + pos);
         memcpy(&v, &u, 4);
-        snprintf(t, sizeof t, "%g", (double)v);
+        sw_fmt_real(t, sizeof t, (double)v, 9);
         return buf_puts(b, t);
     }
     case T_BOOL: return buf_puts(b, rec[pos] ? "true" : "false");
