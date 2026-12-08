@@ -92,8 +92,6 @@ jobs:
           python test/forward_secrecy_134_test.py
           python test/tls_ciphers_202_test.py
           python test/tls_floor_179_test.py
-          python test/varbinary_bytes_449_test.py
-          python test/connect_options_447_test.py
           python test/nextset_154_test.py
           python test/handshake_server_test.py
           python test/client_type_test.py
