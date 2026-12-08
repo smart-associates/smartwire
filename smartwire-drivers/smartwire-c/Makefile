@@ -166,6 +166,18 @@ build/null_handle_275_test: test/null_handle_275_test.c src/smartwire.c include/
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/null_handle_275_test.c -ldl -lpthread
 
+# (#287) Unity build: a load whose ERROR frame gets no server close (or
+# whose write fails) sends the cancel BEFORE it closes the socket.
+build/ext_abandon_287_test: test/ext_abandon_287_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/ext_abandon_287_test.c -ldl -lpthread
+
+# (#273) Unity build: the reason of a refused login in the bare, framed and
+# length-only forms, never read past the frame, one bounded deadline.
+build/auth_error_273_test: test/auth_error_273_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/auth_error_273_test.c -ldl -lpthread
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -215,14 +227,16 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
        build/forward_secrecy_test build/tls_floor_test build/cancel_test \
-       build/recover_264_test build/null_handle_275_test
+       build/recover_264_test build/null_handle_275_test \
+       build/ext_abandon_287_test build/auth_error_273_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
 	./build/protocol_sync_test && ./build/forward_secrecy_test && \
 	./build/tls_floor_test && ./build/cancel_test && \
-	./build/recover_264_test && ./build/null_handle_275_test
+	./build/recover_264_test && ./build/null_handle_275_test && \
+	./build/ext_abandon_287_test && ./build/auth_error_273_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
