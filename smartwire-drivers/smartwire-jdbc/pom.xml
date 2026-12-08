@@ -35,6 +35,22 @@
   <!-- Zero runtime dependencies: JDBC is in the JDK. -->
 
   <build>
+    <!-- #228: driver-version.properties gets the pom version at build time,
+         so DatabaseMetaData.getDriverVersion and Driver.getMajorVersion
+         report the real version (they were fixed texts, "0.1.0").
+         Only that file is filtered; session-settings.json is copied as is. -->
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>false</filtering>
+        <excludes><exclude>**/driver-version.properties</exclude></excludes>
+      </resource>
+      <resource>
+        <directory>src/main/resources</directory>
+        <filtering>true</filtering>
+        <includes><include>**/driver-version.properties</include></includes>
+      </resource>
+    </resources>
     <plugins>
       <!-- Sets Main-Class so `java -jar smartwirejdbc.jar` (install-dbeaver,
            uninstall-dbeaver, version, help) works without any extra classpath
@@ -197,6 +213,14 @@
                 <java classname="biz.smartassociates.smartwire.jdbc.ExtBatch184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Batch184Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Commit249Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Float268Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Meta228Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Types229Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>

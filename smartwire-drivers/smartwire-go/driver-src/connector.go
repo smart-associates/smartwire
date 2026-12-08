@@ -81,6 +81,14 @@ func NewConnector(dsn string) (*Connector, error) {
 	if err := parseOpts(dsn, o); err != nil {
 		return nil, err
 	}
+	// #226: a key or a security value that the driver does not know fails
+	// here, before any network I/O, and does not give a cleartext session.
+	if err := checkConnKeys(o); err != nil {
+		return nil, err
+	}
+	if err := checkSecurityConfig(o); err != nil {
+		return nil, err
+	}
 
 	// Use the "fallback" application name if necessary
 	if fallback, ok := o["fallback_application_name"]; ok {

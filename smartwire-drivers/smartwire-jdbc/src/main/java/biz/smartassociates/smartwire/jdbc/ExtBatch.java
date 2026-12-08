@@ -352,7 +352,11 @@ final class ExtBatch {
                 // parser reads a float; not proven to round the same.
                 return small || k == Float.class ? v.toString() : null;
             case DOUBLE:
-                return small || k == Integer.class || k == Float.class || k == Double.class ? v.toString() : null;
+                // S3 (review of #278): a Float gets the text the loop sends
+                // (#268: the exact double of an extreme float), so both paths
+                // store the same value.
+                if (k == Float.class) return SmartWirePreparedStatement.floatNumberText((Float) v);
+                return small || k == Integer.class || k == Double.class ? v.toString() : null;
             case BOOLEAN:
                 return k == Boolean.class ? (((Boolean) v) ? "T" : "F") : null;
             case DATE: {

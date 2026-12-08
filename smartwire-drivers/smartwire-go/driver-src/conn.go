@@ -555,6 +555,12 @@ type conn struct {
 	respGen   uint64
 	respErr   error
 	respAbort bool
+	// respCommit: the statement is COMMIT or END as text, or Tx.Commit, and
+	// its first command tag is not read yet (#250).
+	respCommit bool
+	// commitIgnored is the text of a "COMMIT ignored" notice of the
+	// statement whose command tag is not read yet (#282).
+	commitIgnored string
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
 	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
@@ -730,6 +736,15 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
+	// #226: NewConnector checks this too; a Connector made in another way
+	// must not reach the dial with an unknown key, an invalid sslmode or
+	// securityLevel, or a root certificate that does not exist.
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkRootCert} {
+		if err = check(o); err != nil {
+			elog.Fatalf(chopPath(funName()), err.Error())
+			return nil, err
+		}
+	}
 
 	cn.c, err = dial(ctx, c.dialer, o)
 	if err != nil {
@@ -743,6 +758,11 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	cn.buf = bufio.NewReader(cn.c)
 	err = cn.startup(o)
 	if err != nil {
+		// Review of PR #272 (N7): close the socket. Before, a failed
+		// handshake or login left it open until the garbage collector
+		// closed it. No statement runs during the startup, so the #188
+		// rule (cancel and drain before a close) does not apply.
+		cn.c.Close()
 		return nil, err
 	}
 
@@ -851,6 +871,15 @@ func (s *scanner) SkipSpaces() (rune, bool) {
 // The parsing code is based on conninfo_parse from libpq's fe-connect.c
 func parseOpts(name string, o values) error {
 	s := newScanner(name)
+	// Review of PR #272 (N4): an unquoted password ends at the first space.
+	// The next word is then a part of the password, so an error about it
+	// must not show it. afterBarePassword is true while that word is read.
+	afterBarePassword := false
+	errBarePassword := func() error {
+		return fmterrorf("connection string: the word after the password value is not a valid " +
+			"key=value pair, so the password probably contains a space; quote the password " +
+			"(password='...', with \\' for a quote); the word is not shown because it can be a part of the password")
+	}
 
 	for {
 		var (
@@ -878,16 +907,28 @@ func parseOpts(name string, o values) error {
 
 		// The current character should be =
 		if r != '=' || !ok {
+			if afterBarePassword {
+				return errBarePassword()
+			}
 			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
+		}
+
+		// N4: check the word after a bare password here, before any branch
+		// stores it. The end-of-text branch below stored it as a key, and
+		// the unknown-key error showed it (security review of PR #272).
+		key := string(keyRunes)
+		if afterBarePassword && !connKeys[key] {
+			return errBarePassword()
 		}
 
 		// Skip any whitespace after the =
 		if r, ok = s.SkipSpaces(); !ok {
 			// If we reach the end here, the last value is just an empty string as per libpq.
-			o[string(keyRunes)] = ""
+			o[key] = ""
 			break
 		}
 
+		afterBarePassword = key == "password" && r != '\''
 		if r != '\'' {
 			for !unicode.IsSpace(r) {
 				if r == '\\' {
@@ -919,9 +960,17 @@ func parseOpts(name string, o values) error {
 			}
 		}
 
-		o[string(keyRunes)] = string(valRunes)
+		o[key] = string(valRunes)
 	}
 
+	// #226: doc.go (as in IBM nzgo) documents the key additionalLogPath,
+	// but the code read only additionalLogFile, so the documented key did
+	// nothing. additionalLogFile wins when both are set.
+	if _, ok := o["additionalLogFile"]; !ok {
+		if v, ok := o["additionalLogPath"]; ok {
+			o["additionalLogFile"] = v
+		}
+	}
 	err := elog.Initialize(o["logLevel"], o["logPath"], o["additionalLogFile"])
 	if err != nil {
 		return err
@@ -1031,6 +1080,8 @@ func (cn *conn) Commit() (err error) {
 		return err
 	}
 	cn.txnStatus = txnStatusIdle
+	// A ROLLBACK tag gives errCommitRolledBack (40000) at 'Z' (#250), so it
+	// does not reach this check.
 	if commandTag != "COMMIT" {
 		cn.bad = true
 		return elog.Fatalf(chopPath(funName()), "unexpected command tag %s", commandTag)
@@ -1570,6 +1621,8 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 	if _, _, err := cn.startStatement(query); err != nil {
 		return nil, err
 	}
+	// #250: a describe ("... ANALYZE") commits nothing.
+	cn.respCommit = false
 	elog.Infoln("Processing query:", query)
 	buffer := &writeBuf{
 		buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},
@@ -3655,15 +3708,12 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			 *      2	Preferred Secured session
 			 *      3	Only Secured session
 			 */
-			level := cn.opts["securityLevel"]
-			// #134 AMENDMENT 2: require_forward_secrecy demands TLS, so
-			// "prefer unsecured" (0, the default) asks for TLS like
-			// "prefer secured" (2). Level 1 was refused before the dial.
-			if req, _ := requireForwardSecrecy(cn.opts); req {
-				if n, _ := strconv.Atoi(strings.TrimSpace(level)); n == 0 {
-					level = "2"
-				}
-			}
+			// #134 AMENDMENT 2 and #226: require_forward_secrecy and an
+			// sslmode that demands TLS turn "prefer unsecured" (0, the
+			// default) into "prefer secured" (2). With level 0 the server
+			// answered 'N' and sslmode=require gave a cleartext session.
+			// Level 1 with such a setting was refused before the dial.
+			level := requestedSecurityLevel(cn.opts)
 			message = HSV2Msg{
 				opcode:  information,
 				payload: level,
@@ -3750,7 +3800,10 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				// voided the one guarantee the option makes -- including when
 				// sslmode requested certificate verification, which then never
 				// ran. Fail closed instead.
-				if secLevel, _ := strconv.Atoi(cn.opts["securityLevel"]); secLevel >= 3 {
+				// Review of PR #272: B1 (read the trimmed value) and N7
+				// (close the socket on each refusal; no statement runs yet).
+				if secLevel, _ := strconv.Atoi(securityLevelOf(cn.opts)); secLevel >= 3 {
+					_ = cn.c.Close()
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"securityLevel=3 requires a secured session; refusing to " +
@@ -3759,6 +3812,7 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				// The same holds when the caller asked for verification:
 				// sslmode=verify-ca or verify-full, or a root certificate.
 				if tlsVerificationRequested(cn.opts) {
+					_ = cn.c.Close()
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"certificate verification was requested (sslmode " +
@@ -3769,6 +3823,15 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				if req, _ := requireForwardSecrecy(cn.opts); req {
 					_ = cn.c.Close()
 					return false, errForwardSecrecyNeedsTLS()
+				}
+				// #226: sslmode=require demands TLS too. No statement runs
+				// yet, so the socket closes at once (no #188 cancel needed).
+				if tlsDemanded(cn.opts) {
+					_ = cn.c.Close()
+					return false, fmterrorf(
+						"server (or an on-path attacker) refused TLS ('N') but " +
+							"sslmode=require requests an encrypted session; refusing to " +
+							"continue in cleartext")
 				}
 				if information == HSV2_SSL_NEGOTIATE {
 					elog.Infoln(chopPath(funName()), "Attempting Unsecured session")
