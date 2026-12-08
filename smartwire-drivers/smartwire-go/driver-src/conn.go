@@ -1020,10 +1020,10 @@ func (cn *conn) checkIsInTransaction(intxn bool) error {
 }
 
 func (cn *conn) Begin() (_ driver.Tx, err error) {
-	return cn.begin("")
+	return cn.begin(false)
 }
 
-func (cn *conn) begin(mode string) (_ driver.Tx, err error) {
+func (cn *conn) begin(readOnly bool) (_ driver.Tx, err error) {
 	if cn.bad {
 		return nil, driver.ErrBadConn
 	}
@@ -1049,6 +1049,21 @@ func (cn *conn) begin(mode string) (_ driver.Tx, err error) {
 	if cn.txnStatus != txnStatusIdleInTransaction {
 		cn.bad = true
 		return nil, elog.Fatalf(chopPath(funName()), "unexpected transaction status %v", cn.txnStatus)
+	}
+	if readOnly {
+		// GH #429: NPS has no BEGIN READ ONLY, so the driver makes the open
+		// transaction read-only. If the server refuses, the driver ends the
+		// transaction and returns the error: a writable transaction must
+		// never stand in for a read-only one.
+		if _, _, err := cn.simpleExec("SET TRANSACTION READ ONLY"); err != nil {
+			if cn.bad {
+				return nil, err
+			}
+			if rbErr := cn.rollback(); rbErr != nil {
+				return nil, fmt.Errorf("pq: cannot start a read-only transaction: %w (rollback: %v)", err, rbErr)
+			}
+			return nil, fmt.Errorf("pq: cannot start a read-only transaction: %w", err)
+		}
 	}
 	return cn, nil
 }
