@@ -551,6 +551,18 @@ static ssize_t sw_read_until(smartwire_conn *c, void *buf, size_t n, long long u
             else if (e == SSL_ERROR_SYSCALL && (errno == EINTR || errno == EAGAIN ||
                                                 errno == EWOULDBLOCK)) {}
             else if (e == SSL_ERROR_SYSCALL && (errno == 0 || errno == ECONNRESET)) { rc = 0; break; }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+            /* OpenSSL 3 reports a TCP close with no close_notify as
+             * SSL_ERROR_SSL with this reason, and errno stays 0. It is a
+             * close, not a fault: rc 0 spares the caller a needless cancel
+             * and a "read error: Success" text. Clear it from the queue. */
+            else if (e == SSL_ERROR_SSL &&
+                     ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                ERR_clear_error();
+                rc = 0;
+                break;
+            }
+#endif
             else if (e != SSL_ERROR_WANT_READ) { rc = -2; break; }
         } else
 #endif
