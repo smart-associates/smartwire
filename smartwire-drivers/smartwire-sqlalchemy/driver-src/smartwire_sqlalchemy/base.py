@@ -283,8 +283,13 @@ class TIME(sqltypes.TIME):
         super(TIME, self).__init__(timezone=timezone)
         self.precision = precision
 
-class TIMETZ(sqltypes.TypeEngine):
+class TIMETZ(TIME):
+    # A TIME WITH TIME ZONE. It is a TIME with timezone=True, so a reflected
+    # TIMETZ column is a time column, not a TIMESTAMP (#435).
     __visit_name__ = "TIMETZ"
+
+    def __init__(self, timezone=True, precision=None):
+        super(TIMETZ, self).__init__(timezone=True, precision=precision)
 
 class ST_GEOMETRY(sqltypes.TypeEngine):
     __visit_name__ = "ST_GEOMETRY"
@@ -353,9 +358,9 @@ ischema_names = {
     "date": DATE,
     "timestamp": TIMESTAMP,
     "timestamp": DATETIME,
-    "time with time zone": TIMETZ,
     "time": TIME,
-    "time with time zone": TIME,
+    # One key only: a second "time with time zone" key gave TIME (#435).
+    "time with time zone": TIMETZ,
     "time without time zone": TIME,
 
     "interval": INTERVAL,
@@ -767,7 +772,7 @@ oid_datatype_map = {
     1083: (TIME, False),
     1184: (TIMESTAMP, False),
     1186: (INTERVAL, False),
-    1266: (TIMESTAMP, False),
+    1266: (TIMETZ, False),  # timetz; it was TIMESTAMP (#435)
     1700: (sqltypes.Numeric, False),
     2500: (BYTEINT, False),
     2522: (sqltypes.NCHAR, True),

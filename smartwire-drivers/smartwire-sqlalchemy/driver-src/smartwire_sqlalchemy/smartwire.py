@@ -155,6 +155,10 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             sqltypes.Time: _netezzaTime_smartwire,
             sqltypes.DateTime: _netezzaDateTime_smartwire,
             sqltypes.String: _netezzaString_smartwire,
+            # Enum is a String. Without its own entry it adapted to
+            # _netezzaString_smartwire, whose constructor refuses the Enum
+            # arguments (TypeError '_enums'). Keep Enum as Enum (#435).
+            sqltypes.Enum: sqltypes.Enum,
             sqltypes.CHAR: _netezzaString_smartwire,
             sqltypes.VARCHAR: _netezzaString_smartwire
         }

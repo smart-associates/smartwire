@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.14`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.15`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.14-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.15-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,15 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.15 (December 2026) — TIMETZ reflection and Enum (#435)
+
+- A `TIMETZ` column reflects as `TIMETZ`, a `TIME` with `timezone=True`.
+  Before, it reflected as `TIMESTAMP`. The duplicate `"time with time
+  zone"` key of `ischema_names` is gone. `sqlalchemy.Enum` works as a
+  non-native `VARCHAR`; before, every use raised `TypeError ... '_enums'`
+  (#435). Tests: `test/timetz_enum_435_test.py`,
+  `test/timetz_enum_435_live.py`.
 
 ## smart.14 (December 2026) — no multi-row VALUES (#434)
 

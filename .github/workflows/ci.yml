@@ -254,6 +254,7 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/reflection_names_432_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/types_ddl_433_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/multivalues_434_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/timetz_enum_435_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
