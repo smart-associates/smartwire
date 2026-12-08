@@ -51,5 +51,18 @@ check(isempty(seen), "tcp_keepalive=false must not set keepalive, got $seen")
 err = try SmartWire.connect(host="127.0.0.1", port=1, database="X", user="u", tcp_keepalive_idle=0); nothing catch e; e end
 check(err isa SmartWire.SmartWireError && occursin("tcp_keepalive_idle", err.msg), "idle=0 must be refused, got $(repr(err))")
 
+for kw in (:tcp_keepalive_interval => 0, :tcp_keepalive_count => 0, :tcp_keepalive_count => 2^40, :tcp_keepalive_idle => 2^40)
+    local err = try SmartWire.connect(host="127.0.0.1", port=1, database="X", user="u"; [kw]...) ; nothing catch e; e end
+    check(err isa SmartWire.SmartWireError && occursin(String(first(kw)), err.msg), "$kw must be refused with SmartWireError, got $(repr(err))")
+end
+# A throwing helper must not leak the socket.
+let srv = listen(ip"127.0.0.1", 0), port = getsockname(srv)[2], sock = Ref{Any}(nothing)
+    SmartWire._KEEPALIVE_OBSERVER[] = s -> (sock[] = s; error("boom"))
+    @async accept(srv)
+    err = try SmartWire.connect(host="127.0.0.1", port=port, database="X", user="u"); nothing catch e; e end
+    check(err !== nothing && sock[] !== nothing && !isopen(sock[]), "socket must be closed when set_keepalive! throws")
+    close(srv)
+end
+
 failures == 0 || exit(1)
 println("ok #257 TCP keepalive: on by default 60/15/4, off with tcp_keepalive=false")

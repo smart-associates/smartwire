@@ -571,11 +571,18 @@ function connect(; host::String, database::String, user::String,
         for (n, v) in (("tcp_keepalive_idle", tcp_keepalive_idle),
                        ("tcp_keepalive_interval", tcp_keepalive_interval),
                        ("tcp_keepalive_count", tcp_keepalive_count))
-            (v isa Bool || v < 1) && throw(SmartWireError("$n must be a positive integer, got $(repr(v)); nothing was sent"))
+            (v isa Bool || v < 1 || v > typemax(Int32)) && throw(SmartWireError("$n must be an integer from 1 to $(typemax(Int32)), got $(repr(v)); nothing was sent"))
         end
     end
     sock = Sockets.connect(host, port)
-    tcp_keepalive && set_keepalive!(sock, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count)
+    if tcp_keepalive
+        try
+            set_keepalive!(sock, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count)
+        catch
+            Base.close(sock)    # do not leak the socket when the options fail
+            rethrow()
+        end
+    end
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
