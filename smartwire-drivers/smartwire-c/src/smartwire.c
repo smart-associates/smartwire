@@ -1866,6 +1866,16 @@ static int sw_blank(const char *s)
     return 1;
 }
 
+/* (#251) A COMMIT sent as SQL text: COMMIT, COMMIT WORK, END. */
+static int sw_is_commit(const char *sql)
+{
+    return sw_first_keyword_is(sql, "COMMIT") || sw_first_keyword_is(sql, "END");
+}
+#define SW_COMMIT_UNKNOWN "commit outcome unknown: the answer to COMMIT broke off " \
+                          "(SQLSTATE 08007)"
+#define SW_COMMIT_ROLLED_BACK "the transaction was rolled back, not committed: the " \
+                              "server answered COMMIT with ROLLBACK (SQLSTATE 40000)"
+
 #define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
                        "failed; roll back (SQLSTATE 25P02)"
 
@@ -2008,7 +2018,12 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
     /* Part of the message may be sent: the server may run it (#264). */
-    if (werr) { sw_abandon(c); return -1; }
+    if (werr) {
+        /* (#251) The server may have received the COMMIT and committed. */
+        if (sw_is_commit(sql)) sw_err_prefix(c, SW_COMMIT_UNKNOWN);
+        sw_abandon(c);
+        return -1;
+    }
 
     /* res = the result of the statement being read; NULL between statements.
      * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
@@ -2020,6 +2035,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
      * whole: the stream is in step, so cancel and drain, and keep the
      * connection. Every other failure lost the position. */
     int at_boundary = 0;
+    int ntags = 0;             /* CommandComplete tags read so far (#251) */
 
     for (;;) {
         int r = read_byte(c);
@@ -2265,6 +2281,16 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             else if (strcmp(tag, "COMMIT") == 0 || strcmp(tag, "ROLLBACK") == 0) {
                 c->in_tx = 0; c->tx_failed = 0;
             }
+            /* (#251) The first tag answers the first statement. A COMMIT
+             * answered with ROLLBACK was rolled back (a server-side abort
+             * the client did not see): it must never read as success. */
+            int first_tag = ntags++ == 0;
+            if (first_tag && strcmp(tag, "ROLLBACK") == 0 && sw_is_commit(sql)) {
+                sw_stmt_error(c, &have_err, "%s", SW_COMMIT_ROLLED_BACK);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                continue;
+            }
             if (strcmp(tag, "*ABORT STATE*") == 0) {
                 /* The server ignored this statement: it must never read as
                  * success. Normally refused before the send (tx_failed); this
@@ -2366,6 +2392,9 @@ fail:
     results_clear(c);
     /* (#264) Never close while the server may still run the statement:
      * at a boundary cancel and drain; else cancel, then close. */
+    /* (#251) The COMMIT may or may not have taken effect: never report it
+     * as rolled back (or as committed). */
+    if (sw_is_commit(sql)) sw_err_prefix(c, SW_COMMIT_UNKNOWN);
     if (at_boundary && sw_recover(c) == 0) return -1;
     sw_abandon(c);
     return -1;

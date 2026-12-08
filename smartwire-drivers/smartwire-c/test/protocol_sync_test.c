@@ -58,7 +58,7 @@ static void fr_select(fbuf *f, const char *col, const char *val)
 
 typedef struct { const char *sql; fbuf ans; } script_row;
 
-static script_row S[64];
+static script_row S[96];
 static int NS;
 
 static fbuf *answer(const char *sql)
@@ -166,6 +166,12 @@ static void build_script(void)
         fr_s(f, 'E', "ERROR:  commit failed\n"); fr_Z(f);
     /* review finding 6: a leading ';' before ROLLBACK */
     f = answer("; ROLLBACK"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
+    /* (#251) a COMMIT that the server answers with the tag ROLLBACK (a
+     * server-side abort the client did not see; offline only, see #243) */
+    f = answer("COMMIT -- rb"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
+    f = answer("END -- rb"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
+    f = answer("SELECT 7 AS a; ROLLBACK");
+        fr_select(f, "A", "7"); fr_s(f, 'C', "ROLLBACK"); fr_Z(f);
     f = answer("NOTICE FLOOD");
         for (int i = 0; i < 105; i++) { char m[32]; sprintf(m, "NOTICE:  n%d\n", i); fr_s(f, 'N', m); }
         fr_s(f, 'C', "GROOM"); fr_Z(f);
@@ -194,6 +200,8 @@ static void serve(int fd, int logfd)
         }
         sql[n] = 0;
         dprintf(logfd, "%s\n", sql);
+        /* (#251) the server ends the session after it reads COMMIT */
+        if (strcmp(sql, "COMMIT -- drop") == 0) _exit(0);
         fbuf unknown = {0};
         fbuf *a = &unknown;
         for (int i = 0; i < NS; i++) if (strcmp(S[i].sql, sql) == 0) { a = &S[i].ans; break; }
@@ -582,6 +590,35 @@ static void new_api_cases(void)
     CHECK(!r && closing_calls == 1 && strstr(smartwire_error(C), "Divide by 0") &&
           smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE, "R3_failed_call_reason_readable [%s]",
           smartwire_error(C));
+    stop();
+
+    /* (#251) A COMMIT answered with the tag ROLLBACK was not committed. */
+    const char *rb[] = { "COMMIT -- rb", "END -- rb" };
+    for (int i = 0; i < 2; i++) {
+        start();
+        smartwire_result_free(smartwire_query(C, "BEGIN"));
+        r = smartwire_query(C, rb[i]);
+        CHECK(!r && strstr(smartwire_error(C), "rolled back, not committed") &&
+              strstr(smartwire_error(C), "SQLSTATE 40000") &&
+              smartwire_transaction_status(C) == SMARTWIRE_TX_IDLE,
+              "T251_%s_is_an_error [%s]", rb[i], smartwire_error(C));
+        smartwire_result_free(r);
+        CHECK(q_value("SELECT 42", "42"), "T251_%s_then_in_step", rb[i]);
+        stop();
+    }
+    /* a ROLLBACK tag that answers a ROLLBACK statement is not an error */
+    start();
+    CHECK(q_value("SELECT 7 AS a; ROLLBACK", "7"), "T251_select_then_rollback_ok");
+    stop();
+    /* (#251) The server closes the socket after it reads COMMIT: the
+     * outcome is unknown (08007), never "rolled back". */
+    start();
+    smartwire_result_free(smartwire_query(C, "BEGIN"));
+    r = smartwire_query(C, "COMMIT -- drop");
+    CHECK(!r && strstr(smartwire_error(C), "commit outcome unknown") &&
+          strstr(smartwire_error(C), "SQLSTATE 08007") &&
+          !strstr(smartwire_error(C), "rolled back"),
+          "T251_lost_connection_outcome_unknown [%s]", smartwire_error(C));
     stop();
 
     /* last: before the fix these calls dereference NULL and crash */

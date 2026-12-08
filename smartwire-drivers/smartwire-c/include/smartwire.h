@@ -328,6 +328,12 @@ void smartwire_close(smartwire_conn *c);
  *     place and returns NULL with "SQLSTATE 40000". NPS answers COMMIT with a
  *     success tag there, but commits nothing.
  *   - A statement that NPS answers with the tag "*ABORT STATE*".
+ * Changed in 0.2.9:
+ *   - (#251) A COMMIT, COMMIT WORK or END that the server answers with the
+ *     tag ROLLBACK returns NULL with "rolled back, not committed ...
+ *     (SQLSTATE 40000)". A COMMIT whose answer breaks off (a lost
+ *     connection, a broken message) returns NULL with "commit outcome
+ *     unknown ... (SQLSTATE 08007)": it may or may not have committed.
  * A multi-statement string gives ONE result, by this rule:
  *   - the result of the LAST statement that returns rows (a SELECT, also
  *     with 0 rows); if no statement returns rows, the result of the last
