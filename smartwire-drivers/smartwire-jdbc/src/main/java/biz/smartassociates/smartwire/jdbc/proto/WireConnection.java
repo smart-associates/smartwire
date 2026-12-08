@@ -1653,13 +1653,28 @@ public final class WireConnection {
                 int status=readI32();
                 if(status==EXTAB_SOCK_DATA){
                     byte[] block=readN(readLen(0, MAX_EXT_BLOCK, "unload block length"));
-                    if(f!=null) f.write(block);   // refused: drain to nowhere, fail at 'Z' 
+                    if(f!=null){                  // refused: drain to nowhere, fail at 'Z'
+                        // #351: a local write error (disk full, quota, I/O)
+                        // must not leave this loop. A throw here closed the
+                        // socket mid-query, and that can restart NPS 7.2
+                        // (#188). Record it, stop the writes, drain to 'Z'.
+                        try { f.write(block); }
+                        catch (IOException we) {
+                            if(extRefused==null) extRefused="external table unload: local write failed: "+we.getMessage();
+                            try{ f.close(); }catch(IOException ignore){}
+                            f=null;
+                        }
+                    }
                 } else if(status==EXTAB_SOCK_DONE){
                     return;
                 } else if(status==EXTAB_SOCK_ERROR){
                     String emsg=new String(readN(readI16s()),StandardCharsets.UTF_8);
                     String eobj=new String(readN(readI16s()),StandardCharsets.UTF_8);
-                    throw new IOException("external table unload failed: "+emsg+" ("+eobj+")");
+                    // #351: the error frame ends the block stream, but the
+                    // server still sends its answer and 'Z'. Record the error
+                    // and read on to 'Z' (#188: never close mid-query).
+                    if(extRefused==null) extRefused="external table unload failed: "+emsg+" ("+eobj+")";
+                    return;
                 } else {
                     return;              // unknown status ends the stream (reference behaviour)
                 }
@@ -1935,10 +1950,15 @@ public final class WireConnection {
      * OutOfMemoryError.
      */
     void readExtName(StringBuilder fn, String what) throws IOException {
+        // #351: the server sends the name as UTF-8 bytes (the unload path in
+        // extUnloadInit decodes UTF-8 too). A per-byte (char) cast decoded it
+        // as ISO-8859-1, so a non-ASCII path named a file that did not exist.
+        java.io.ByteArrayOutputStream raw=new java.io.ByteArrayOutputStream();
         int b; while((b=readByte())!=0) {
-            if(fn.length()>=MAX_EXT_NAME) throw malformed(what+" longer than "+MAX_EXT_NAME+" bytes");
-            fn.append((char)b);
+            if(raw.size()>=MAX_EXT_NAME) throw malformed(what+" longer than "+MAX_EXT_NAME+" bytes");
+            raw.write(b);
         }
+        fn.append(new String(raw.toByteArray(),StandardCharsets.UTF_8));
     }
 
     private void extLoadFile() throws IOException {

@@ -208,6 +208,11 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.ExtAbort184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #351: the JVM needs a UTF-8 file-name encoding to test a non-ASCII path -->
+                <java classname="biz.smartassociates.smartwire.jdbc.ExtFiles351Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true">
+                  <env key="LC_ALL" value="C.UTF-8"/>
+                </java>
                 <java classname="biz.smartassociates.smartwire.jdbc.MemLoad184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.ExtBatch184Test"

@@ -40,6 +40,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.ExtTabPathTest
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
   biz.smartassociates.smartwire.jdbc.proto.ExtLoadFrame292Test
+  biz.smartassociates.smartwire.jdbc.ExtFiles351Test
   biz.smartassociates.smartwire.jdbc.proto.KeepAlive257Test
   biz.smartassociates.smartwire.jdbc.KeepAliveParams257Test
   biz.smartassociates.smartwire.jdbc.Meta281Test
