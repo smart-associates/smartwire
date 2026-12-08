@@ -485,20 +485,7 @@ pub(crate) mod tests {
         let probe = std::process::Command::new("openssl").arg("version").output();
         if probe.is_err() { eprintln!("SKIP: no openssl CLI"); return; }
         for (mode, label) in [(SslVerify::Ca, "ca"), (SslVerify::Full, "full")] {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = l.local_addr().unwrap().port();
-            drop(l);
-            let mut srv = std::process::Command::new("openssl")
-                .args(["s_server", "-accept", &format!("127.0.0.1:{port}"), "-nocert",
-                       "-cipher", "aNULL:@SECLEVEL=0", "-tls1_2", "-naccept", "1", "-www"])
-                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                .spawn().unwrap();
-            let mut tcp = None;
-            for _ in 0..50 {
-                if let Ok(t) = std::net::TcpStream::connect(("127.0.0.1", port)) { tcp = Some(t); break; }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let tcp = tcp.expect("openssl s_server did not start");
+            let (mut srv, tcp) = s_server(&["-nocert", "-cipher", "aNULL:@SECLEVEL=0", "-tls1_2", "-www"]);
             let fd = tcp.as_raw_fd();
             let r = SslStream::connect_verified(fd, "127.0.0.1", Box::new(tcp), &mode, None, false);
             let _ = srv.kill();
@@ -530,35 +517,101 @@ pub(crate) mod tests {
         (dir, key, cert)
     }
 
+    /// What `openssl s_server` wrote on stdout and stderr, read by two
+    /// threads so that a full pipe never blocks the child.
+    pub(crate) struct ServerLog {
+        out: std::thread::JoinHandle<String>,
+        err: std::thread::JoinHandle<String>,
+    }
+    impl ServerLog {
+        /// Call after the child has been killed and waited for.
+        pub(crate) fn text(self) -> String {
+            format!("s_server stdout:\n{}\ns_server stderr:\n{}",
+                    self.out.join().unwrap_or_default(), self.err.join().unwrap_or_default())
+        }
+    }
+
     /// Start `openssl s_server` with `args` on a free port and return it with
     /// the first TCP connection to it.
     pub(crate) fn s_server(args: &[&str]) -> (std::process::Child, std::net::TcpStream) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        let mut a = vec!["s_server".to_string(), "-accept".into(), format!("127.0.0.1:{port}"),
-                         "-naccept".into(), "1".into(), "-quiet".into()];
-        a.extend(args.iter().map(|s| s.to_string()));
-        let srv = std::process::Command::new("openssl").args(&a)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn().unwrap();
-        for _ in 0..50 {
-            if let Ok(t) = std::net::TcpStream::connect(("127.0.0.1", port)) { return (srv, t); }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let (srv, tcp, _log) = s_server_logged(args);
+        (srv, tcp)
+    }
+
+    /// (#300) As `s_server`, and it also returns the server log. The start is
+    /// deterministic: the test connects only after the child printed ACCEPT,
+    /// which it does after it bound and listened. The old code probed the
+    /// port in a loop, and the probe could reach a listener of ANOTHER test
+    /// that had picked the same free port (every test picks its port with a
+    /// bind and a drop). That listener allows one connection, so the other
+    /// test then saw the peer close the socket (SSL_get_error 5). The picks
+    /// are now serialised, and a child that cannot bind is started again on a
+    /// new port. The child has no -quiet, because -quiet hides ACCEPT.
+    pub(crate) fn s_server_logged(args: &[&str]) -> (std::process::Child, std::net::TcpStream, ServerLog) {
+        use std::io::{BufRead, BufReader, Read};
+        use std::sync::{mpsc, Mutex};
+        static START: Mutex<()> = Mutex::new(());
+        let _one_start_at_a_time = START.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = String::new();
+        for _attempt in 0..5 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            drop(l);
+            let mut a = vec!["s_server".to_string(), "-accept".into(), format!("127.0.0.1:{port}"),
+                             "-naccept".into(), "1".into()];
+            a.extend(args.iter().map(|s| s.to_string()));
+            let mut srv = std::process::Command::new("openssl").args(&a)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let so = srv.stdout.take().unwrap();
+            let se = srv.stderr.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let out = std::thread::spawn(move || {
+                let mut all = String::new();
+                for line in BufReader::new(so).lines().map_while(|l| l.ok()) {
+                    if line.trim() == "ACCEPT" { let _ = tx.send(()); }
+                    all.push_str(&line); all.push('\n');
+                }
+                all
+            });
+            let err = std::thread::spawn(move || {
+                let mut all = String::new();
+                let _ = BufReader::new(se).read_to_string(&mut all);
+                all
+            });
+            let log = ServerLog { out, err };
+            // The stdout thread ends when the child exits, and then the
+            // sender drops: recv_timeout returns an error at once.
+            if rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok() {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(t) => return (srv, t, log),
+                    Err(e) => {
+                        let _ = srv.kill(); let _ = srv.wait();
+                        last = format!("connect to the listening s_server failed: {e}\n{}", log.text());
+                        continue;
+                    }
+                }
+            }
+            let _ = srv.kill();
+            let _ = srv.wait();
+            last = format!("{a:?}\n{}", log.text());
         }
-        panic!("openssl s_server did not start: {a:?}");
+        panic!("openssl s_server did not start after 5 tries: {last}");
     }
 
     fn tls_to(args: &[&str], mode: &SslVerify, root: Option<&str>) -> Result<SslStream> {
         tls_to_fs(args, mode, root, false)
     }
     fn tls_to_fs(args: &[&str], mode: &SslVerify, root: Option<&str>, require_fs: bool) -> Result<SslStream> {
-        let (mut srv, tcp) = s_server(args);
+        let (mut srv, tcp, log) = s_server_logged(args);
         let fd = tcp.as_raw_fd();
         let r = SslStream::connect_verified(fd, "localhost", Box::new(tcp), mode, root, require_fs);
         let _ = srv.kill();
         let _ = srv.wait();
+        // (#300) A failed handshake shows what the server said.
+        let text = log.text();
+        if r.is_err() { eprintln!("{args:?}: {text}"); }
         r
     }
 
@@ -664,6 +717,28 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_dir_all(d1);
         let _ = std::fs::remove_dir_all(d2);
+    }
+
+    /// (#300) Many servers start at once, as the parallel tests do. Each
+    /// client must reach ITS OWN server: a handshake that fails with
+    /// "SSL_get_error 5" means that the client reached another test's
+    /// listener, or a server that was not ready.
+    #[test]
+    fn parallel_server_starts_each_reach_their_own_server() {
+        if !have_openssl() { eprintln!("SKIP: no openssl CLI"); return; }
+        let (dir, key, cert) = make_cert("par", 2048, "sha256");
+        let hs: Vec<_> = (0..12).map(|i| {
+            let (key, cert) = (key.clone(), cert.clone());
+            std::thread::spawn(move || {
+                for round in 0..3 {
+                    let r = tls_to(&["-key", &key, "-cert", &cert, "-tls1_2", "-cipher", "AES256-SHA256"],
+                                   &SslVerify::None, None);
+                    assert!(r.is_ok(), "thread {i} round {round}: {:?}", r.err());
+                }
+            })
+        }).collect();
+        for h in hs { h.join().unwrap(); }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // ---- (#134) forward secrecy ------------------------------------------------

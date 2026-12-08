@@ -1367,6 +1367,11 @@ public final class WireConnection {
                 readN(readI32());
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
+                // #320 (choice): a load that the driver refused locally and that
+                // reaches 'Z' with no 'E' throws WITHOUT the "query error:" prefix.
+                // The server never sent an error, so it never confirmed a rollback.
+                // #249/#282 (serverAnswered) must read this as outcome unknown.
+                // Do not add the prefix here. LoadOutcome320Test guards this.
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new IOException(m); }
                 // #184: an abort with no ERROR after it must not read as success.
@@ -1517,6 +1522,9 @@ public final class WireConnection {
                 String wd = g!=null && g.expired
                     ? "; the server did not end the failed load within "+g.ms+" ms after two cancel requests, so the driver closed the connection"
                     : "";
+                // #320 (choice): no "query error:" prefix, for the same reason as
+                // the 'Z' case above. The link broke, so the server did not answer
+                // and the outcome of the load is unknown.
                 throw new IOException(why+wd+"; "+e.getMessage(), e);
             }
             throw e;

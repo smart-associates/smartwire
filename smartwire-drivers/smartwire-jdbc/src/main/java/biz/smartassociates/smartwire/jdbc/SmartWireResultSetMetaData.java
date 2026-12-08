@@ -135,7 +135,12 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
         int m = mod(c);
         switch (oid(c)) {
             case 1700: return m < 0 ? 0 : (m >>> 16) & 0xFFFF;
-            case 18: case 1042: case 1043: case 2522: case 2530: case 2568: return Math.max(m, 0);
+            // #320: OID 18 is the single-byte "char" of the catalogs. It has no
+            // length modifier (typmod -1) and always holds one byte, so the
+            // precision is 1, not 0 ("not known"). The other character types
+            // with no modifier stay 0: their length is really not known.
+            case 18: return m < 0 ? 1 : m;
+            case 1042: case 1043: case 2522: case 2530: case 2568: return Math.max(m, 0);
             case 2500: return 3;
             case 21: return 5;
             case 23: return 10;
@@ -160,6 +165,10 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
         }
     }
 
+    // #320: VARBINARY needs no special display size. Measured live on NPS 7.2
+    // and 11.2 (2026-12-08): the server sends the raw bytes, one text byte for
+    // each data byte (2 bytes came back as 2 characters, not as 4 hex digits).
+    // So the display size of VARBINARY(n) is n, the same as its precision.
     /** #281: the most characters of the text form; 0 when not known. */
     @Override public int getColumnDisplaySize(int c) {
         switch (oid(c)) {

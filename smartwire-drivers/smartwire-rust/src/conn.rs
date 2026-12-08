@@ -1598,9 +1598,18 @@ impl Connection {
                 // and do NOT return here: returning left the 'Z' in the
                 // stream, so every later query read the answer of the query
                 // before it.
-                b'I' => { self.read_body()?; }
+                b'I' => {
+                    self.read_body()?;
+                    // (#293) A new statement began without a 'C' tag, so the
+                    // COMMIT tag no longer owns a later notice.
+                    last_tag_commit = false;
+                }
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
+                    // (#293) A statement that returns rows starts here. A
+                    // "commit ignored" text after this point is its own
+                    // notice, not the answer of an earlier COMMIT.
+                    last_tag_commit = false;
                     let mut p = Cursor::new(&body);
                     let n = p.i16()?;
                     if n < 0 { return Err(malformed(format!("negative column count {n}"))); }
@@ -3844,6 +3853,25 @@ mod tests {
         input.extend(ready());
         let (_server, mut c) = scripted(&input);
         c.query_all("BEGIN; COMMIT; INSERT INTO t VALUES (1)").expect("the notice belongs to the INSERT");
+    }
+
+    /// (#293) A statement after COMMIT that sends rows ('T') or an empty
+    /// answer ('I') and no 'C' tag must end the scope of the COMMIT tag. Its
+    /// own "commit ignored" text is a user notice, not the COMMIT's answer.
+    #[test]
+    fn notice_after_a_statement_without_a_tag_is_not_the_commits() {
+        let mut rows_frames = one_int_column();
+        rows_frames.extend(select_rows(&["1"]));
+        for (what, between) in [("rows without tag", rows_frames), ("empty query", empty_query())] {
+            let mut input = tag("BEGIN");
+            input.extend(tag("COMMIT"));
+            input.extend(between);
+            input.extend(notice("NOTICE:  a user text that says COMMIT ignored"));
+            input.extend(ready());
+            let (_server, mut c) = scripted(&input);
+            c.query_all("BEGIN; COMMIT; SELECT 1")
+                .unwrap_or_else(|e| panic!("{what}: the notice is not the COMMIT's: {}", e.0));
+        }
     }
 
     /// The notice after the COMMIT tag (the other order) is checked at 'Z'.
