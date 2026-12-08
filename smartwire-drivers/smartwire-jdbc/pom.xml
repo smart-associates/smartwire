@@ -16,11 +16,45 @@
 
   <name>SmartWire JDBC Driver (Smart Associates)</name>
   <description>Pure-Java Type 4 JDBC driver for IBM Netezza (NPS) — no ODBC required.</description>
-  <url>https://smart-associates.biz</url>
+  <url>https://github.com/smart-associates/smartwire</url>
+  <inceptionYear>2026</inceptionYear>
+
+  <!-- #352: Maven Central refuses a deployment without licenses, developers
+       and scm. The licence text is the repository MIT LICENSE. -->
+  <organization>
+    <name>Smart Associates Limited</name>
+    <url>https://smart-associates.biz</url>
+  </organization>
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <name>Smart Associates</name>
+      <organization>Smart Associates Limited</organization>
+      <organizationUrl>https://smart-associates.biz</organizationUrl>
+    </developer>
+  </developers>
+  <scm>
+    <connection>scm:git:https://github.com/smart-associates/smartwire.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/smart-associates/smartwire.git</developerConnection>
+    <url>https://github.com/smart-associates/smartwire</url>
+  </scm>
+  <issueManagement>
+    <system>GitHub</system>
+    <url>https://github.com/smart-associates/smartwire/issues</url>
+  </issueManagement>
 
   <properties>
     <maven.compiler.source>11</maven.compiler.source>
     <maven.compiler.target>11</maven.compiler.target>
+    <!-- #352: release 11 makes javac check the Java 11 API too, so a call to a
+         Java 12+ method fails the build, not a user on Java 11. -->
+    <maven.compiler.release>11</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- Declared so antrun's <skip>${skipTests}</skip> on run-offline-checks
          resolves to a boolean by default; -DskipTests still overrides it, and
@@ -77,6 +111,9 @@
                  real build version. -->
             <manifestEntries>
               <Implementation-Version>${project.version}</Implementation-Version>
+              <!-- #352: a stable module name for module-path users. Without it
+                   Java derives one from the file name, and that name changes. -->
+              <Automatic-Module-Name>biz.smartassociates.smartwire.jdbc</Automatic-Module-Name>
             </manifestEntries>
           </archive>
         </configuration>
@@ -180,6 +217,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Meta404Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Pool349Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.WireCap161Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.EmptyQuery149Test"
@@ -263,6 +302,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.Quiet352Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Central352Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>
@@ -291,4 +332,65 @@
       </plugin>
     </plugins>
   </build>
+
+  <!-- #352: Maven Central needs a sources jar, a javadoc jar and a GPG
+       signature for each file. These plugins are NOT in the offline Maven
+       cache, so they live in a profile that CI and `mvn -o package` never run.
+       Release step (online, with the signing key in the gpg agent):
+         mvn -Prelease clean verify
+       Add -Dgpg.keyname=<key id> to choose a key. Without -Prelease the build
+       is unchanged. Upload to Central (the publishing plugin or the portal) is
+       a separate owner step. -->
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <release>11</release>
+              <encoding>UTF-8</encoding>
+              <docencoding>UTF-8</docencoding>
+              <additionalJOptions><additionalJOption>-J-Dfile.encoding=UTF-8</additionalJOption></additionalJOptions>
+              <!-- The existing comments are plain prose, not strict javadoc. -->
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals><goal>sign</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

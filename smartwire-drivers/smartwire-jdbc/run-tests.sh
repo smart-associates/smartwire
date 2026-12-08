@@ -60,6 +60,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Meta347Test
   biz.smartassociates.smartwire.jdbc.Props348Test
   biz.smartassociates.smartwire.jdbc.Props381Test
+  biz.smartassociates.smartwire.jdbc.Central352Test
   biz.smartassociates.smartwire.jdbc.proto.Quiet352Test
   biz.smartassociates.smartwire.jdbc.Large401Test
   biz.smartassociates.smartwire.jdbc.Contract402Test
@@ -67,6 +68,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Meta404Test
   biz.smartassociates.smartwire.jdbc.Temporal359Test
   biz.smartassociates.smartwire.jdbc.Escape400Test
+  biz.smartassociates.smartwire.jdbc.Pool349Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -124,6 +126,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Props348E2E:SMARTWIRE_TEST_HOSTS"
   # #359: java.time getObject and setObject, Calendar overloads, BC values.
   "biz.smartassociates.smartwire.jdbc.Temporal359E2E:SMARTWIRE_TEST_HOSTS"
+  # #349: isValid on a stalled relay, SQLSTATE of server errors, setReadOnly, setCatalog, getSchema.
+  "biz.smartassociates.smartwire.jdbc.Pool349E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
