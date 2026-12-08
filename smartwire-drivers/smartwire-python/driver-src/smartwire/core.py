@@ -932,6 +932,19 @@ _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
 
 
+def _external_in_code(sql):
+    """#344: True when the keyword EXTERNAL is SQL code, not text inside a
+    string literal, a quoted identifier or a comment."""
+    matches = list(_EXTERNAL_RE.finditer(sql))
+    if not matches:
+        return False
+    try:
+        code = set(_code_positions(sql))
+    except ProgrammingError:
+        return False
+    return any(m.start() in code for m in matches)
+
+
 class Cursor():
     """A cursor object is returned by the :meth:`~Connection.cursor` method of
     a connection. It has the following attributes and methods:
@@ -1083,7 +1096,7 @@ class Cursor():
             # what this server generation accepts from the announced client
             # type (see the REMOTESOURCE_AUTOADAPT comment above for the why).
             if (REMOTESOURCE_AUTOADAPT and isinstance(operation, str)
-                    and _EXTERNAL_RE.search(operation)
+                    and _external_in_code(operation)
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
@@ -1255,7 +1268,24 @@ class Cursor():
                 return operation
             target = 'python' if major >= 11 else 'odbc'
 
+        # #344: the regex alone also matched text inside string literals,
+        # quoted identifiers and comments, so a stored value such as
+        # 'set remotesource python' became 'set remotesource odbc'. Rewrite
+        # a match only when the keyword REMOTESOURCE is SQL code (the #80
+        # lexer). execute() checks that EXTERNAL is SQL code too.
+        try:
+            code = set(_code_positions(operation))
+        except ProgrammingError:
+            # The lexer refuses the text (an unterminated literal). Send it
+            # as it is: the server reports the syntax error.
+            return operation
+
+        def _is_code(pos):
+            return pos in code and operation[pos] not in "'\""
+
         def _replace(m):
+            if not _is_code(m.start()):
+                return m.group(0)
             quote = m.group(2) or ''
             return m.group(1) + quote + target + quote
 
