@@ -555,6 +555,9 @@ type conn struct {
 	respGen   uint64
 	respErr   error
 	respAbort bool
+	// respCommit: the statement is COMMIT or END as text, or Tx.Commit, and
+	// its first command tag is not read yet (#250).
+	respCommit bool
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
 	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
@@ -1045,6 +1048,8 @@ func (cn *conn) Commit() (err error) {
 		return err
 	}
 	cn.txnStatus = txnStatusIdle
+	// A ROLLBACK tag gives errCommitRolledBack (40000) at 'Z' (#250), so it
+	// does not reach this check.
 	if commandTag != "COMMIT" {
 		cn.bad = true
 		return elog.Fatalf(chopPath(funName()), "unexpected command tag %s", commandTag)
@@ -1584,6 +1589,8 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 	if _, _, err := cn.startStatement(query); err != nil {
 		return nil, err
 	}
+	// #250: a describe ("... ANALYZE") commits nothing.
+	cn.respCommit = false
 	elog.Infoln("Processing query:", query)
 	buffer := &writeBuf{
 		buf: []byte{'P', '\x00', '\x00', '\x00', byte(cn.commandNumber)},

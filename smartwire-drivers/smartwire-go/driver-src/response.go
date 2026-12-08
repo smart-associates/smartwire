@@ -108,6 +108,17 @@ func errTxRolledBack() error {
 		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed"}
 }
 
+// errCommitRolledBack is the error for a COMMIT that the server answered
+// with the tag ROLLBACK (#250): the server rolled the transaction back, for
+// example after an abort that the driver did not see. Before, Tx.Commit
+// returned a generic error and closed the connection, and COMMIT as SQL
+// text returned success, so the application believed that the data was
+// committed.
+func errCommitRolledBack() error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the server answered COMMIT with ROLLBACK: the transaction was rolled back, not committed"}
+}
+
 // errTxRolledBackRest is errTxRolledBack for COMMIT followed by more SQL
 // in one text: the driver sends only ROLLBACK.
 func errTxRolledBackRest() error {
@@ -214,10 +225,15 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	cn.respGen++
 	cn.respErr = nil
 	cn.respAbort = false
+	kw := firstKeyword(query)
+	// #250: END (and END WORK, END TRANSACTION) is a COMMIT. The first
+	// command tag of the answer tells whether the server committed.
+	cn.respCommit = kw == "COMMIT" || kw == "END"
 	if cn.txnStatus == txnStatusInFailedTransaction {
-		switch firstKeyword(query) {
+		cn.respCommit = false
+		switch kw {
 		case "ROLLBACK":
-		case "COMMIT":
+		case "COMMIT", "END":
 			if hasMoreSQLAfterCommit(query) {
 				return "ROLLBACK", errTxRolledBackRest(), nil
 			}
@@ -314,6 +330,15 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 		case 'C':
 			b := cn.recvBody()
 			tag = b.string()
+			// #250: the server answers a COMMIT with ROLLBACK when it rolled
+			// the transaction back. That is an error, never a success. Only
+			// the first tag answers the COMMIT: "COMMIT; ROLLBACK" is fine.
+			if cn.respCommit {
+				cn.respCommit = false
+				if head, _, _ := strings.Cut(tag, " "); strings.EqualFold(head, "ROLLBACK") && cn.respErr == nil {
+					cn.respErr = errCommitRolledBack()
+				}
+			}
 			cn.applyCommandTag(tag)
 			return typ, nil, tag, nil
 		case 'Z':
