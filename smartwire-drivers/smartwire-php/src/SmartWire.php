@@ -93,7 +93,7 @@ final class SmartWire
 {
     /* Version surface for package verification — the installer's smoke test
        reads this to prove which SmartWire.php actually landed on disk. */
-    public const VERSION = '0.1.0';
+    public const VERSION = '0.2.8';
 
     /** (#175) Transaction states, as smartwire_transaction_status() gives them. */
     public const TX_IDLE = 0;     // no transaction open

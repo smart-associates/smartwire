@@ -23,7 +23,7 @@ instead — this INSTALL.md covers the OS packages (rpm/deb/pkg/msi).
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-rust-0.1.0.rpm
+sudo rpm -i smartwire-rust-0.2.8.rpm
 ```
 
 Expected: exit code 0. Verify: `rpm -ql smartwire-rust` lists exactly
@@ -32,7 +32,7 @@ Expected: exit code 0. Verify: `rpm -ql smartwire-rust` lists exactly
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-rust-0.1.0.deb
+sudo dpkg -i smartwire-rust-0.2.8.deb
 ```
 
 Expected: `Setting up smartwire-rust (0.1.0) ...`. Verify with
@@ -41,13 +41,13 @@ Expected: `Setting up smartwire-rust (0.1.0) ...`. Verify with
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-rust-0.1.0.pkg -target /
+sudo installer -pkg smartwire-rust-0.2.8.pkg -target /
 ```
 
 ### MSI (Windows)
 
 ```powershell
-msiexec /i smartwire-rust-0.1.0.msi /qn /norestart /l*v install.log
+msiexec /i smartwire-rust-0.2.8.msi /qn /norestart /l*v install.log
 ```
 
 Expected exit code `0` (or `3010` — reboot required; see the JDBC driver's
