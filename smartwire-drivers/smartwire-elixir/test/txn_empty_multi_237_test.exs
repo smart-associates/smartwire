@@ -22,6 +22,10 @@ defmodule FakeNps237 do
       msg("D", <<0x80, byte_size(value) + 4::signed-32>> <> value) <> ctag("SELECT")
   end
 
+  # 'u' with its marker, 10 + 16 header bytes, and the file name
+  def unload_start(path),
+    do: "u" <> <<0xFF, 0xFF, 0xFF, 0xFF>> <> :binary.copy(<<0>>, 26) <> <<byte_size(path)::signed-32>> <> path
+
   def notice(t), do: msg("N", "NOTICE:  " <> t <> "\n" <> <<0>>)
   def err(t), do: msg("E", "ERROR:  " <> t <> "\n" <> <<0>>)
 
@@ -77,6 +81,8 @@ defmodule FakeNps237 do
     if op == 1000, do: :ok, else: (:gen_tcp.send(s, "N"); login(s, ""))
   end
 
+  defp loop(s, st, <<0, 0, 0, 0, rest::binary>>), do: loop(s, st, rest)
+
   defp loop(s, st, buf) do
     case :binary.match(buf, <<0>>) do
       {i, 1} ->
@@ -130,6 +136,20 @@ defmodule FakeNps237 do
       sql == "xbad" -> {"x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32>> <> "N" <> <<0xFF, 0xFF, 0xFF, 0xFF, -5::signed-32>>, false}
       # a row descriptor that says 1 column and has no column: a MatchError
       sql == "badt" -> {msg("T", <<1::16>>) <> ctag("SELECT"), true}
+      # 'U' before 'u': the position in the stream is unknown
+      sql == "ubefore" -> {"U" <> <<0xFF, 0xFF, 0xFF, 0xFF>> <> ctag("SELECT"), true}
+      # 'u' with a negative file-name length: a non-Error exception mid-message
+      sql == "ubadlen" -> {"u" <> <<0xFF, 0xFF, 0xFF, 0xFF>> <> :binary.copy(<<0>>, 26) <> <<-5::signed-32>>, true}
+      # a frame of an unknown type with a length that cannot be right
+      sql == "unknownbad" -> {"q" <> <<0xFF, 0xFF, 0xFF, 0xFF, -1::signed-32>>, true}
+      # an unload whose data block stream ends with an error block, then E
+      sql == "unloadfail" ->
+        {unload_start("/dev/null") <> "U" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32, 2::signed-32, 3::16>> <> "bad" <>
+           <<3::16>> <> "obj" <> err("unload failed"), false}
+      # (F1) an unload to a file that cannot be opened: the data still streams
+      sql == "unloadbad" ->
+        {unload_start("/nonexistent_sw237/x.dat") <> "U" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32, 1::signed-32, 3::signed-32>> <>
+           "abc" <> <<3::signed-32>> <> ctag("SELECT"), true}
       # a whole frame of an unknown type, then the normal end
       sql == "unknownq" -> {msg("q", "zz") <> ctag("SELECT"), true}
       # a row before its row descriptor, then the normal end
@@ -290,7 +310,11 @@ for {bad, what, want, keep} <- [
       {"xframe", "an 'x' frame", "external table: cancelled by server (parser abort)", true},
       {"unknownq", "an unknown frame", "unexpected message type 113", true},
       {"dfirst", "'D' before 'T'", "'D' before 'T'", true},
-      {"badt", "a malformed 'T' frame (MatchError)", nil, false}
+      {"badt", "a malformed whole 'T' frame (MatchError)", "malformed server message: 'T'", true},
+      {"unloadfail", "an unload error block", "external table unload failed: bad (obj)", true},
+      {"ubefore", "'U' before 'u'", "'U' before 'u'", false},
+      {"unknownbad", "an unknown frame with a bad length", "unexpected message type 113 with length -1", false},
+      {"ubadlen", "a 'u' frame with a negative length (not an Error)", "", false}
     ] do
   {:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
   {:ok, _} = SmartWire.query(c, "begin")
@@ -298,9 +322,12 @@ for {bad, what, want, keep} <- [
   r = SmartWire.query(c, bad)
   check.(match?({:error, m} when is_binary(m), r), "#{what}: an error expected, got #{inspect(r)}")
 
+  check.(String.starts_with?(elem(r, 1), want), "#{what}: an error that starts with #{inspect(want)} expected, got #{inspect(r)}")
+  # S1: the cancel goes out before any close, and before any drain
+  check.("CANCEL" in FakeNps237.seen(st), "#{what}: the driver must send the cancel request: #{inspect(FakeNps237.seen(st))}")
+
   if keep do
-    check.(r == {:error, want}, "#{what}: error #{inspect(want)} and an open connection expected, got #{inspect(r)}")
-    check.("CANCEL" in FakeNps237.seen(st), "#{what}: the driver must send the cancel request: #{inspect(FakeNps237.seen(st))}")
+    check.(not String.ends_with?(elem(r, 1), "closed"), "#{what}: the connection must stay open, got #{inspect(r)}")
     check.(SmartWire.transaction_status(c) == :failed, "#{what}: the open transaction must be :failed")
     {:ok, _} = SmartWire.query(c, "rollback")
   else
@@ -311,6 +338,19 @@ for {bad, what, want, keep} <- [
   SmartWire.close(c)
   IO.puts("ok #237 #{what}: #{if keep, do: "cancel, drain, connection kept", else: "connection closed"}; no stale answer")
 end
+
+# 11. (F1) An unload to a file that cannot be opened: the driver keeps the
+# protocol, sends the data to the null device, and reports the failure at
+# 'Z'. No cancel and no close: the connection stays usable.
+{:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+FakeNps237.clear(st)
+r = SmartWire.query(c, "unloadbad")
+check.(match?({:error, "cannot open /nonexistent_sw237/x.dat: " <> _}, r) and not String.ends_with?(elem(r, 1), "closed"),
+       "unload open error: the error at 'Z' with an open connection expected, got #{inspect(r)}")
+check.(FakeNps237.seen(st) == ["unloadbad"], "unload open error: no cancel expected: #{inspect(FakeNps237.seen(st))}")
+check.(match?({:ok, %{rows: [["1"]]}}, SmartWire.query(c, "select 1 as a")), "unload open error: the next query must return 1")
+SmartWire.close(c)
+IO.puts("ok #237 an unload file that cannot be opened: error at 'Z', connection kept")
 
 # 10. The drain after a boundary failure does not reach 'Z': the driver closes
 # only after the cancel request and the full drain deadline.
@@ -323,7 +363,8 @@ el = System.monotonic_time(:millisecond) - t0
 check.(match?({:error, "external table: cancelled by server (parser abort); the drain" <> _}, r) and
          String.ends_with?(elem(r, 1), "the connection is closed"),
        "stuck drain: a close after the drain expected, got #{inspect(r)}")
-check.("CANCEL" in FakeNps237.seen(st), "stuck drain: the cancel must come before the close: #{inspect(FakeNps237.seen(st))}")
+check.(Enum.count(FakeNps237.seen(st), &(&1 == "CANCEL")) == 2,
+       "stuck drain: the cancel, and once more at half the deadline, before the close: #{inspect(FakeNps237.seen(st))}")
 check.(el >= 1_400, "stuck drain: the close must wait for the drain deadline, took #{el} ms")
 next_ok.(c, "a stuck drain")
 SmartWire.close(c)

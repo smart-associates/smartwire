@@ -332,13 +332,14 @@ defmodule SmartWire do
         cond do
           !Process.get({__MODULE__, :cancelled}) and Process.get({__MODULE__, :busy}) ->
             # (#237, as C sw_close_broken) The SQL was sent, but a failure
-            # inside a message before 'Z' (a malformed frame, a local file
-            # error in an external-table exchange) left the stream at an
-            # unknown position. Close, so that no later call reads the answer
+            # inside a message before 'Z' (a length that cannot be right, a
+            # message out of order in an external-table exchange) left the
+            # stream at an unknown position. Close, so that no later call reads the answer
             # of this one. The server rolls back an open transaction when the
             # session ends. A failure at a message boundary is recovered
-            # before it gets here (recover_at_boundary/2).
-            close_now(conn)
+            # before it gets here (recover_at_boundary/2). Our rule (stricter
+            # than C): cancel before any close, as the statement may still run.
+            cancel_then_close(conn)
             {:error, "#{e.message}; the connection is closed"}
 
           !Process.get({__MODULE__, :cancelled}) ->
@@ -361,7 +362,7 @@ defmodule SmartWire do
         # is in step, so a caller error (such as SQL that is not a binary)
         # raises as before.
         if Process.get({__MODULE__, :busy}) do
-          close_now(conn)
+          cancel_then_close(conn)
           {:error, "#{Exception.message(e)}; the connection is closed"}
         else
           reraise e, __STACKTRACE__
@@ -369,6 +370,14 @@ defmodule SmartWire do
     after
       end_statement(conn)
     end
+  end
+
+  # (#237 review S1) The stream position is unknown, so no drain is possible.
+  # The statement may still run, and a close under it restarts NPS 7.2: send
+  # the cancel request first (it waits until the server has applied it).
+  defp cancel_then_close(conn) do
+    if conn.backend, do: send_cancel(conn)
+    close_now(conn)
   end
 
   @doc """
@@ -1167,13 +1176,18 @@ defmodule SmartWire do
 
       ?T ->
         body = read_body(conn)
-        <<n::16, rest::binary>> = body
+
         {cols, _} =
-          Enum.reduce(1..n//1, {[], rest}, fn _, {acc, bin} ->
-            [name, bin] = :binary.split(bin, <<0>>)
-            <<oid::signed-32, _typlen::16, _mod::32, _fmt::8, bin::binary>> = bin
-            {[{name, oid} | acc], bin}
+          whole_frame(conn, "T", fn ->
+            <<n::16, rest::binary>> = body
+
+            Enum.reduce(1..n//1, {[], rest}, fn _, {acc, bin} ->
+              [name, bin] = :binary.split(bin, <<0>>)
+              <<oid::signed-32, _typlen::16, _mod::32, _fmt::8, bin::binary>> = bin
+              {[{name, oid} | acc], bin}
+            end)
           end)
+
         recv_loop(conn, %Result{columns: Enum.reverse(cols), rows: []}, dbos, count, unload)
 
       ?D ->
@@ -1182,31 +1196,37 @@ defmodule SmartWire do
         body = read_body(conn)
         res || recover_at_boundary(conn, "'D' before 'T'")
         n = length(res.columns)
-        bm_bytes = div(n + 7, 8)
-        <<bm::binary-size(bm_bytes), rest::binary>> = body
+
         {row, _} =
-          Enum.reduce(0..(n - 1), {[], rest}, fn i, {acc, bin} ->
-            present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
-            if present == 1 do
-              <<incl::signed-32, bin::binary>> = bin
-              vlen = incl - 4
-              <<v::binary-size(vlen), bin::binary>> = bin
-              {[v | acc], bin}
-            else
-              {[nil | acc], bin}
-            end
+          whole_frame(conn, "D", fn ->
+            bm_bytes = div(n + 7, 8)
+            <<bm::binary-size(bm_bytes), rest::binary>> = body
+
+            Enum.reduce(0..(n - 1), {[], rest}, fn i, {acc, bin} ->
+              present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
+              if present == 1 do
+                <<incl::signed-32, bin::binary>> = bin
+                vlen = incl - 4
+                <<v::binary-size(vlen), bin::binary>> = bin
+                {[v | acc], bin}
+              else
+                {[nil | acc], bin}
+              end
+            end)
           end)
+
         recv_loop(conn, %{res | rows: [Enum.reverse(row) | res.rows]}, dbos, count, unload)
 
       ?X ->
         # dbos tuple descriptor (real-table scans use dbos, not 'D')
-        recv_loop(conn, res, SmartWire.Dbos.parse(read_body(conn)), count, unload)
+        body = read_body(conn)
+        recv_loop(conn, res, whole_frame(conn, "X", fn -> SmartWire.Dbos.parse(body) end), count, unload)
 
       ?Y ->
         body = read_body(conn)
         res || recover_at_boundary(conn, "'Y' before 'T'")
         dbos || recover_at_boundary(conn, "'Y' before 'X'")
-        row = SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns))
+        row = whole_frame(conn, "Y", fn -> SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns)) end)
         recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
 
       ?C ->
@@ -1284,12 +1304,24 @@ defmodule SmartWire do
   # read to 'Z' within the drain deadline, keep the connection and raise the
   # failure. If the drain fails, close (the statement then had the full drain
   # deadline to end) and say so. Either way an open transaction is failed.
+  # A decode failure in a frame whose body is already read whole is at a
+  # message boundary (#237 review S1): recover, do not close.
+  defp whole_frame(conn, type, fun) do
+    fun.()
+  rescue
+    e -> recover_at_boundary(conn, "malformed server message: '#{type}': #{Exception.message(e)}")
+  end
+
   defp recover_at_boundary(conn, msg) do
     if tx_open?(conn), do: set_tx(conn, 1, 1)
     if conn.backend, do: send_cancel(conn)
 
-    unless Process.get({__MODULE__, :deadline}),
-      do: Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + drain_ms())
+    unless Process.get({__MODULE__, :deadline}) do
+      now = System.monotonic_time(:millisecond)
+      Process.put({__MODULE__, :deadline}, now + drain_ms())
+      # as #188: a first cancel can be lost, so send it once more at half time
+      if conn.backend, do: Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+    end
 
     try do
       drain_to_ready(conn)
@@ -1477,7 +1509,8 @@ defmodule SmartWire do
         <<l2::16>> = read_n(conn, 2)
         eobj = read_n(conn, l2)
         File.close(f)
-        raise Error, message: "external table unload failed: #{emsg} (#{eobj})"
+        # (#237 review S1) the error block is read whole: a message boundary
+        recover_at_boundary(conn, "external table unload failed: #{emsg} (#{eobj})")
       true ->
         File.close(f) # unknown status ends the stream (reference behaviour)
     end
@@ -1743,7 +1776,13 @@ defmodule SmartWire do
         f
 
       {:error, reason} ->
-        raise Error, message: "cannot open #{target}: #{:file.format_error(reason)}"
+        # (#237 review F1) The server streams the data or the log next. A
+        # raise here would end the call inside the exchange, and the close
+        # after it restarts NPS 7.2. Keep the protocol as for a refusal:
+        # write to the null device and fail the statement at 'Z'.
+        ext_refuse("cannot open #{target}: #{:file.format_error(reason)}")
+        {:ok, f} = File.open(null_device(), [:append, :binary])
+        f
     end
   end
 
