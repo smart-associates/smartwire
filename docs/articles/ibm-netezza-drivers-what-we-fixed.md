@@ -507,15 +507,6 @@ encoding (`nzpy/core.py` lines 2097-2103). The code points of the encoding
 change 8 byte values, so the original bytes cannot be recovered. VARBINARY
 and ST_GEOMETRY now return `bytes`.
 
-**The same type has different Python types on different paths (nzpy).** A
-query on a table returns NUMERIC as `str` (`nzpy/core.py` lines 2250-2251),
-and DATE and TIMESTAMP as `str` (lines 2147-2155 and 2195-2214). A query with
-no table returns `Decimal`, `date` and `time`. Code that compares the NUMERIC
-text gets wrong answers with no error: `'10.00' < '9.00'`. The cursor
-description also has 2 items per column (lines 762-772), and PEP 249 requires
-7, so code that reads the precision raised `IndexError`. Every path now
-returns one Python type for each NPS type, and the description has 7 items.
-
 **Bound values in the DEBUG log (nzpy).** At log level DEBUG, nzpy writes the
 whole buffer that it sends to the server (`nzpy/core.py` line 1833). The
 driver puts the bound parameters into the SQL text on the client, so a
