@@ -2,7 +2,8 @@
 
 This note tells you what TLS protection a smartwire connection gets today.
 It covers the TLS version, the key exchange, and post-quantum key exchange
-(ML-KEM). The measurements are from 2026-12-07 (Issue #134).
+(ML-KEM). The appliance measurements are from 2026-12-07, and the driver
+measurements are from 2026-12-08 (Issue #134).
 
 Two different settings have the name "security level". This note always
 uses the full name:
@@ -14,8 +15,10 @@ uses the full name:
 
 ## Summary
 
-1. Each smartwire driver with TLS offers TLS 1.3. Most drivers also offer the
-   hybrid post-quantum group X25519MLKEM768 when the TLS library supports it.
+1. Each smartwire driver with TLS offers TLS 1.3. No driver limits the key
+   exchange groups. Thus each driver offers the hybrid post-quantum group
+   X25519MLKEM768 when its TLS library offers it by default. Read
+   [Conditions for post-quantum key exchange](#conditions-for-post-quantum-key-exchange).
 2. The two appliances we measured (NPS 7.2.1.11 and NPS 11.2.1.10) do not
    accept TLS 1.3. A client that offers only TLS 1.3 gets a handshake
    failure from both. A client that offers TLS 1.3 and TLS 1.2 gets TLS 1.2.
@@ -118,45 +121,175 @@ Release 0.2.8 adds two functions for this risk:
 
 Release 0.2.8 also sets a TLS 1.2 floor in every driver and removes OpenSSL
 `@SECLEVEL=0` (Issue #179). The per-driver table below records the drivers
-before that change. A refusal of the protocol version names the fix: set
+after that change. A refusal of the protocol version names the fix: set
 `enable_tls_v12 = true` in `postgresql.conf` (NPS 7.x) and restart.
 
 ## What each driver offers
 
-We ran each driver against a test endpoint that answers the NPS handshake and
-records the TLS ClientHello. The test system was Linux x86_64 with OpenSSL
-3.5.9, the Go 1.27.4 toolchain, OpenJDK 17.0.21, .NET 8 and Erlang/OTP 26.
-Each driver ran with smartwire `securityLevel` 3. We recorded each
-OpenSSL-based driver two times:
+We measured each driver on 2026-12-08, with the code of release 0.2.8
+(Issue #134). We used two methods:
+
+1. **ClientHello record.** Each driver connected with smartwire
+   `securityLevel` 3 to the test endpoint
+   `scripts/tls-hello/fake_nps_tls.py`. The endpoint answers the NPS
+   handshake and records the TLS ClientHello of the driver.
+2. **ML-KEM-only server.** A local OpenSSL 3.5.9 server
+   (`openssl s_server -tls1_3 -groups X25519MLKEM768`) accepts only TLS 1.3
+   and only the group X25519MLKEM768. A TLS library that can use that group
+   connects. Every other TLS library gets a `handshake failure` alert. We
+   used this method for the .NET, Erlang/OTP and Java TLS libraries, with
+   their default settings and with the settings that the driver sets.
+
+The test system was Linux x86_64 (RHEL 9 family) with OpenSSL 3.5.9, the
+Go 1.27.4 toolchain, .NET 8.0.34, Erlang/OTP 26 (`ssl` 11.1.4), OpenJDK
+17.0.21 and Eclipse Temurin 27.0.1.1. We ran each OpenSSL-based driver two
+times:
 
 - With the RHEL 9 `DEFAULT` system crypto policy. This policy does not list
-  ML-KEM groups and sets a TLS 1.2 minimum.
-- With the OpenSSL 3.5 built-in defaults (no system policy). These defaults
-  put X25519MLKEM768 first.
+  ML-KEM groups.
+- With an empty OpenSSL configuration file (`OPENSSL_CONF` set to an empty
+  file). OpenSSL 3.5 then uses its built-in defaults, which put
+  X25519MLKEM768 first.
 
-| Driver | TLS library | TLS 1.3 offered | X25519MLKEM768 offered | Lowest version offered |
-|---|---|---|---|---|
-| smartwire-python, smartwire-sqlalchemy, smartwire-pyida (Python path) | Python `ssl` (OpenSSL) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 |
-| smartwire-python-async, smartwire-airbyte, smartwire-singer, smartwire-arrow | Python `ssl` (OpenSSL), OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 with the RHEL 9 policy. TLS 1.0 with OpenSSL defaults. |
-| smartwire-go | Go `crypto/tls` | Yes | Yes if you build your application with Go 1.24 or later and its `go.mod` file says `go 1.24` or later. No if `go.mod` says `go 1.23` or earlier. Measured with the Go 1.27.4 toolchain and `go.mod` lines `go 1.21`, `go 1.23`, `go 1.24` and `go 1.27`. | TLS 1.2 |
-| smartwire-jdbc, smartwire-pyida (JDBC path) | Java JSSE | Yes | No with JDK 17. Newer JDKs not measured. | TLS 1.2 |
-| smartwire-dotnet | `SslStream` (OpenSSL on Linux) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 |
-| smartwire-c, smartwire-php | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.0 |
-| smartwire-rust | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.0 |
-| smartwire-julia | OpenSSL, OpenSSL `@SECLEVEL=0` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 with the RHEL 9 policy. TLS 1.0 with OpenSSL defaults. |
-| smartwire-ruby | Ruby `openssl`, OpenSSL `@SECLEVEL=1` (Issue #179) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 (Issue #179) |
-| smartwire-perl | `IO::Socket::SSL` (OpenSSL), OpenSSL `@SECLEVEL=1` (Issue #179) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 policy. | TLS 1.2 (Issue #179) |
-| smartwire-elixir | Erlang/OTP `ssl` | Yes, from the version with the Issue #134 fix. Before that fix: No. | No with OTP 26 | TLS 1.2 (Issue #179) |
-| smartwire-r | none | Not applicable. The R driver has no TLS and refuses `security_level` 2 and 3. | Not applicable | Not applicable |
+No driver sets the list of key exchange groups. Each driver offers the
+groups that its TLS library offers by default.
 
-Notes:
+| Driver | TLS library | TLS 1.3 offered | X25519MLKEM768 offered | Lowest version offered | First TLS 1.2 suite offered |
+|---|---|---|---|---|---|
+| smartwire-python, smartwire-sqlalchemy, smartwire-pyida (Python path) | Python `ssl` (OpenSSL) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-python-async, smartwire-airbyte, smartwire-singer, smartwire-arrow | Python `ssl` (OpenSSL), OpenSSL `@SECLEVEL=1` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-go | Go `crypto/tls` (does not use OpenSSL) | Yes | Yes, with both OpenSSL settings, if you build your application with Go 1.24 or later and its `go.mod` file says `go 1.24` or later. No if `go.mod` says `go 1.23` or earlier. | TLS 1.2 | `ECDHE-ECDSA-AES128-GCM-SHA256` (see [Cipher suite order](#cipher-suite-order-with-tls-12)) |
+| smartwire-jdbc, smartwire-pyida (JDBC path) | Java JSSE | Yes | No with JDK 17. Yes with JDK 27. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-dotnet on Linux | `SslStream` (OpenSSL) | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-dotnet on Windows | `SslStream` (SChannel) | Not measured | No by default. Read [Windows](#windows-schannel). | Not measured | Not measured |
+| smartwire-c, smartwire-php | OpenSSL, OpenSSL `@SECLEVEL=1` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-rust | OpenSSL, OpenSSL `@SECLEVEL=1` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-julia | OpenSSL | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-ruby | Ruby `openssl`, OpenSSL `@SECLEVEL=1` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-perl | `IO::Socket::SSL` (OpenSSL), OpenSSL `@SECLEVEL=1` | Yes | Yes with OpenSSL 3.5 defaults. No with the RHEL 9 `DEFAULT` policy. | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-elixir | Erlang/OTP `ssl` | Yes | No with OTP 26. Read [Erlang/OTP](#erlangotp-elixir). | TLS 1.2 | `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| smartwire-r | none | Not applicable. The R driver has no TLS and refuses `security_level` 2 and 3. | Not applicable | Not applicable | Not applicable |
 
-1. An OpenSSL-based driver offers X25519MLKEM768 only with OpenSSL 3.5 or
-   later, and only if the system crypto policy allows the group.
-2. A driver that offers TLS 1.0 still gets TLS 1.2 from both appliances,
-   because the two appliances we measured refuse TLS 1.0 and TLS 1.1.
-3. We did not measure the Windows and macOS TLS libraries. On Windows,
-   smartwire-dotnet uses SChannel.
+Results against the ML-KEM-only server:
+
+| TLS library and settings | With the RHEL 9 `DEFAULT` policy | With OpenSSL 3.5 defaults |
+|---|---|---|
+| `openssl s_client` 3.5.9 | refused | connects, group X25519MLKEM768 |
+| .NET 8 `SslStream`, default settings | refused | connects, TLS 1.3 |
+| .NET 8 `SslStream`, the smartwire-dotnet suite list | refused | connects, TLS 1.3 |
+| Erlang/OTP 26 `ssl`, default settings | refused | refused |
+| Erlang/OTP 26 `ssl`, the smartwire-elixir `versions` and `ciphers` | refused | refused |
+| OpenJDK 17.0.21, default settings and the smartwire-jdbc protocol list | refused | refused |
+| Temurin 27.0.1.1, default settings and the smartwire-jdbc protocol list | connects, TLS 1.3 | connects, TLS 1.3 |
+
+Erlang/OTP and Java do not use the OpenSSL TLS settings. Thus the OpenSSL
+configuration does not change their result.
+
+## Conditions for post-quantum key exchange
+
+A smartwire connection can use X25519MLKEM768 only when all of these
+conditions are true:
+
+1. The appliance accepts TLS 1.3 and the group X25519MLKEM768. NPS 7.2 and
+   NPS 11.2 accept only TLS 1.2. Thus this condition is false for every
+   appliance that we measured.
+2. The TLS library of the driver offers the group. The sections below give
+   the condition for each TLS library.
+
+### OpenSSL (Python, C, PHP, Rust, Julia, Ruby, Perl, .NET on Linux)
+
+1. OpenSSL must be version 3.5 or later. OpenSSL 3.0 to 3.4 have no ML-KEM
+   (for example Ubuntu 24.04 ships OpenSSL 3.0).
+2. The system configuration must allow the group. On RHEL 9 the `DEFAULT`
+   crypto policy sets this group list for OpenSSL, with no ML-KEM group:
+   `X25519:secp256r1:X448:secp521r1:secp384r1:ffdhe2048:ffdhe3072:ffdhe4096:ffdhe6144:ffdhe8192`.
+   The system administrator controls this setting with
+   `update-crypto-policies`. The drivers do not change it.
+
+### Go
+
+The application must be built with Go 1.24 or later, and its `go.mod` file
+must say `go 1.24` or later. We measured the Go 1.27.4 toolchain with the
+`go.mod` lines `go 1.21`, `go 1.23`, `go 1.24` and `go 1.27` on 2026-12-07,
+and with `go 1.24` again on 2026-12-08. Go `crypto/tls` does not use OpenSSL, so the
+OpenSSL version and the RHEL crypto policy do not change the result.
+
+### Java (JDBC)
+
+JDK 27 is the first OpenJDK release that offers X25519MLKEM768 by default.
+[JEP 527: Post-Quantum Hybrid Key Exchange for TLS 1.3](https://openjdk.org/jeps/527)
+has the status Closed / Delivered with Release 27. The JEP says: "TLS 1.3
+clients will offer the X25519MLKEM768 and x25519 key shares". JDK 27 reached
+General Availability on 15 September 2026
+([JDK 27 project page](https://openjdk.org/projects/jdk/27/)). JDK 17 does
+not offer the group, and the driver cannot add it on JDK 17.
+
+We measured Temurin 27.0.1.1 two times: with its own `java.security` file,
+and with the RHEL 9 Java policy file
+(`/etc/crypto-policies/back-ends/java.config`) added. Both offered
+X25519MLKEM768 first.
+
+**Caution:** the Temurin 27 `java.security` file disables the static RSA
+suites (`TLS_RSA_*` in `jdk.tls.disabledAlgorithms`). NPS 7.2 accepts only
+static RSA suites. Thus a JDK with that setting cannot connect to NPS 7.2
+over TLS. smartwire-jdbc then gives an error that names the JVM setting
+(Issue #216).
+
+### .NET
+
+On Linux, `SslStream` uses OpenSSL. The OpenSSL conditions above apply.
+
+#### Windows (SChannel)
+
+On Windows, `SslStream` uses SChannel. Microsoft documents that the
+SChannel ML-KEM groups (`x25519_mlkem768`, `secp256r1_mlkem768`,
+`secp384r1_mlkem1024`) are "disabled by default, and must be enabled". The
+minimum builds are 26100.8514 for Windows 11 24H2 and 25H2, and 29550 for
+Windows Server 2025. An administrator enables a group with a group policy
+("ECC Curve Order") or with the TLS cmdlets (for example
+`Enable-TlsEccCurve`). Source:
+[TLS Supported Groups in Windows 11 versions 24H2, Windows Server 2025, and later](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-supported-groups-in-windows-11-24h2-and-later).
+We did not measure Windows or macOS.
+
+### Erlang/OTP (Elixir)
+
+1. OTP 26 has no ML-KEM group (measured: OTP 26, `ssl` 11.1.4).
+2. OTP 28.3 (`ssl` 11.5) adds X25519MLKEM768, but does not offer it by
+   default ([OTP 28.3 release notes](https://www.erlang.org/patches/otp-28.3),
+   OTP-19767).
+3. OTP 29.0 (`ssl` 11.7) makes X25519MLKEM768 "the most preferred key
+   exchange group in the default configuration"
+   ([OTP 29.0 release notes](https://www.erlang.org/patches/otp-29.0),
+   OTP-20070).
+4. The OTP `crypto` application gets ML-KEM from OpenSSL 3.5 or later
+   ([crypto release notes](https://www.erlang.org/doc/apps/crypto/notes.html),
+   OTP-19657).
+
+smartwire-elixir sets `versions` and `ciphers`. It does not set
+`supported_groups` or `eccs`. Thus with OTP 29.0 or later the driver offers
+the OTP default groups. We did not measure OTP 28 or OTP 29.
+
+## Cipher suite order with TLS 1.2
+
+With TLS 1.2 the appliance selects the cipher suite. Both appliances that we
+measured select an AES-256 suite (see the first table). The client order
+can change the result only on a server that follows the client preference.
+
+The ClientHello records show this order:
+
+1. Every driver except smartwire-go offers AES-256 suites before the
+   AES-128 suites of the same key exchange. The first TLS 1.2 suite is
+   `ECDHE-ECDSA-AES256-GCM-SHA384`. The first TLS 1.3 suite is
+   `TLS_AES_256_GCM_SHA384`. In the static RSA suites that NPS 7.2 needs,
+   `AES256-GCM-SHA384` and `AES256-SHA256` come before their AES-128 forms.
+2. smartwire-go offers AES-128 first (`ECDHE-ECDSA-AES128-GCM-SHA256`, and
+   `TLS_AES_128_GCM_SHA256` for TLS 1.3). Go `crypto/tls` sets this order
+   itself. The Go documentation of `tls.Config.CipherSuites` says: "The
+   order of the list is ignored. Note that TLS 1.3 ciphersuites are not
+   configurable." Thus the driver cannot change the order. AES-128-GCM has
+   no known practical weakness.
+
+We did not change a cipher list for this item.
 
 ## Check a driver yourself
 
