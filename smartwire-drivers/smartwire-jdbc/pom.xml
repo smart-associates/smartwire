@@ -330,4 +330,65 @@
       </plugin>
     </plugins>
   </build>
+
+  <!-- #352: Maven Central needs a sources jar, a javadoc jar and a GPG
+       signature for each file. These plugins are NOT in the offline Maven
+       cache, so they live in a profile that CI and `mvn -o package` never run.
+       Release step (online, with the signing key in the gpg agent):
+         mvn -Prelease clean verify
+       Add -Dgpg.keyname=<key id> to choose a key. Without -Prelease the build
+       is unchanged. Upload to Central (the publishing plugin or the portal) is
+       a separate owner step. -->
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <release>11</release>
+              <encoding>UTF-8</encoding>
+              <docencoding>UTF-8</docencoding>
+              <additionalJOptions><additionalJOption>-J-Dfile.encoding=UTF-8</additionalJOption></additionalJOptions>
+              <!-- The existing comments are plain prose, not strict javadoc. -->
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals><goal>sign</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
