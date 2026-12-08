@@ -59,7 +59,12 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
             char_varchar_encoding='latin9', logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None, session=None,
             require_forward_secrecy=False, tcp_keepalive_idle=60,
-            tcp_keepalive_interval=15, tcp_keepalive_count=4):
+            tcp_keepalive_interval=15, tcp_keepalive_count=4,
+            text_values=False):
+    # text_values (#342): False (the default) gives table results typed:
+    # Decimal for NUMERIC, date, time and datetime for DATE, TIME and
+    # TIMESTAMP, as a query with no table gives. True gives the str form of
+    # smart.28 and older. A BC DATE or TIMESTAMP raises DataError when typed.
     # tcp_keepalive (#257): True (the default) turns TCP keepalive on, with
     # tcp_keepalive_idle seconds of idle time before the first probe,
     # tcp_keepalive_interval seconds between probes and tcp_keepalive_count
@@ -110,7 +115,8 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       require_forward_secrecy=require_forward_secrecy,
                       tcp_keepalive_idle=tcp_keepalive_idle,
                       tcp_keepalive_interval=tcp_keepalive_interval,
-                      tcp_keepalive_count=tcp_keepalive_count)
+                      tcp_keepalive_count=tcp_keepalive_count,
+                      text_values=text_values)
 
 
 apilevel = "2.0"

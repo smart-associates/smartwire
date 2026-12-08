@@ -21,21 +21,31 @@ class _netezzaNumeric_smartwire(sqltypes.Numeric):
         else:
             return processors.to_float
 
+def _from_text(convert):
+    """smartwire-python #342: the driver gives date, time and datetime
+    objects (str only with text_values=True). SQLAlchemy's str_to_*
+    processors raise TypeError on an object, so convert text only."""
+    def process(value):
+        if isinstance(value, str):
+            return convert(value)
+        return value
+    return process
+
 class _netezzaTimestamp_smartwire(sqltypes.TIMESTAMP):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_datetime
+        return _from_text(processors.str_to_datetime)
 
 class _netezzaDateTime_smartwire(sqltypes.DateTime):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_datetime
+        return _from_text(processors.str_to_datetime)
 
 class _netezzaDate_smartwire(sqltypes.Date):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_date
+        return _from_text(processors.str_to_date)
 
 class _netezzaTime_smartwire(sqltypes.Time):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_time
+        return _from_text(processors.str_to_time)
 
 class NetezzaExecutionContext_smartwire(NetezzaExecutionContext):
     pass
