@@ -176,6 +176,25 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 150; kill 'KILL', getppid();
     check("@seen[-2,-1]" eq 'ROLLBACK SELECT 42', "begin: ROLLBACK must follow, got: @seen");
     print "ok #188 cancel after BEGIN completed: the driver sent ROLLBACK\n";
 }
+{   # 4b. (#237) a timeout cancels a statement inside the caller's transaction.
+    # The server aborts the transaction, so the drain must mark it failed: the
+    # next statement is refused before the send, and COMMIT is not success.
+    my ($port, $pid, $r) = fake('SLOW');
+    my $c = conn($port);
+    $c->query('begin');
+    my (undef, $err) = with_alarm(0.5, sub { $c->query('SLOW') });
+    check($err eq "timeout\n", "tx: timeout expected, got: $err");
+    check($c->transaction_status eq 'failed', 'tx: the cancelled statement must leave the transaction failed, got '
+          . $c->transaction_status);
+    my $res = eval { $c->query('SELECT 42') };
+    check(!$res && $@ =~ /25P02/, "tx: the next statement must be refused with 25P02 ($@)");
+    my $ok = eval { $c->query('ROLLBACK'); 1 };
+    check($ok && $c->transaction_status eq 'idle', "tx: ROLLBACK must end the transaction ($@)");
+    $c->disconnect;
+    my @seen = map { /^seen (.*)/ ? $1 : () } @{ report($pid, $r) };
+    check("@seen[-3..-1]" eq 'begin SLOW ROLLBACK', "tx: SELECT 42 must not be sent: @seen");
+    print "ok #237 a cancelled statement inside a transaction marks it failed\n";
+}
 {   # 5. cancel() from a timer as the statement ends by itself (F2 addendum 3).
     my ($port, $pid, $r) = fake('QUICK');
     my $c = conn($port);

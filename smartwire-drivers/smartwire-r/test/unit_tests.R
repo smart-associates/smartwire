@@ -199,4 +199,9 @@ local({
   close(s$ss); close(s$srv); close(s$con$s)
   cat("ok external-table names capped #95\n")
 })
+# (#237, #238) The fake-appliance tests are in their own files. The CI step
+# that runs this file does not name them, so this file runs them.
+for (t in c("empty_sql_237_test.R", "tx_state_237_test.R", "multi_stmt_237_test.R",
+           "error_class_237_test.R", "connect_238_test.R"))
+  source(file.path(dirname(src_path), "..", "test", t), local = new.env())
 cat("[OK] unit tests\n")
