@@ -19,6 +19,7 @@
 
 require 'socket'
 require 'timeout'
+require 'date' # (#487) DateTime parameters in literal
 require 'digest'
 require 'base64'
 require 'openssl'
@@ -452,10 +453,13 @@ module SmartWire
     #   sent. COMMIT then sends ROLLBACK in its place and raises
     #   TransactionRolledBackError (SQLSTATE 40000). A COMMIT that the server
     #   answers with an error also ends with ROLLBACK and that error.
-    # - A multi-statement text gives ONE result: the result of the LAST
-    #   statement that returns rows; nil when no statement returns rows. Use
-    #   #query_multi to read the result of every statement. If any statement
-    #   fails, the call raises the first error.
+    # - A multi-statement text gives the ONE row set it returns, or nil when
+    #   no statement returns rows. (#487) When two or more statements return
+    #   rows, the call raises Error and Error#results holds every result in
+    #   order: one return value cannot carry them, and a silent drop of a row
+    #   set reads as a complete answer. The server ran all the statements.
+    #   Use #query_multi to read the result of every statement. If any
+    #   statement fails, the call raises the first error.
     #
     # Timeout and interrupt (#188): an asynchronous exception (Timeout::Error
     # from Timeout.timeout, Interrupt, Thread#raise) reaches the driver only
@@ -469,7 +473,16 @@ module SmartWire
     # the connection. In an external-table exchange the position is not
     # known, so there the driver closes at once.
     def query(sql)
-      execute(sql).reverse.find(&:row_set?)
+      results = execute(sql)
+      sets = results.select(&:row_set?)
+      if sets.size > 1
+        e = Error.new("the SQL text gave #{sets.size} row sets and query returns one; " \
+                      'the server ran every statement; Error#results holds all results ' \
+                      '(use query_multi to read them)')
+        e.results = results
+        raise e
+      end
+      sets.first
     end
 
     # (#237) Run a SQL text and return one Result per statement, in order
@@ -1191,6 +1204,8 @@ module SmartWire
     public
 
     # DDL/DML helper: the affected-row count (0 when the tag carries none).
+    # For a multi-statement text this is the count of the LAST statement
+    # (#487); use #query_multi for the count of each statement.
     def do(sql)
       query(sql)
       [last_update_count, 0].max
@@ -1984,6 +1999,11 @@ module SmartWire
     def literal(v)
       case v
       when nil then 'NULL'
+      # (#487) Time#to_s and DateTime#to_s drop the fraction of a second, and
+      # the server refuses the ISO "T" form of DateTime. Send the wall-clock
+      # time with all six digits of microseconds. NPS TIMESTAMP has no zone,
+      # so the offset is not sent (the server ignored it before too).
+      when Time, DateTime then "'#{v.strftime('%Y-%m-%d %H:%M:%S.%6N')}'"
       when true then 'true'
       when false then 'false'
       when Integer then ' ' + v.to_s
