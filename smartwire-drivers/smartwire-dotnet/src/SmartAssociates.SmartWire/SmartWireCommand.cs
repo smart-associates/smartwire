@@ -120,6 +120,9 @@ public sealed class SmartWireCommand : DbCommand
         // Refuse it here with a clear error and send nothing.
         if (string.IsNullOrWhiteSpace(sql))
             throw new SmartWireException("CommandText is empty: there is no SQL statement to run");
+        // #488: refuse SET DATESTYLE before the send.
+        if (SmartWireConnection.SetsDatestyle(sql))
+            throw new SmartWireException(SmartWireConnection.DatestyleRefused);
         var conn = Conn;
         var wire = conn.Wire;
         // 9.6.1: never leave a timeout unenforced in silence

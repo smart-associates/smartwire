@@ -1813,6 +1813,9 @@ public sealed class WireProtocol : IDisposable
         try { root = Path.TrimEndingDirectorySeparator(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root); }
         catch { /* not a link, or unresolvable: use the lexical form */ }
 
+        // #466: a relative name resolves against LocalDataDir, not the process
+        // working directory. All drivers use the same rule.
+        if (!Path.IsPathRooted(candidate)) candidate = Path.Combine(root, candidate);
         string resolved;
         try
         {
@@ -1895,8 +1898,8 @@ public sealed class WireProtocol : IDisposable
             _ => throw new SmartWireException(
                 $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
         };
-        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000;
-        return (write ? O_WRONLY | O_CREAT | O_APPEND : 0) | O_CLOEXEC | noFollow;
+        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
+        return (write ? O_WRONLY | O_CREAT : 0) | O_CLOEXEC | noFollow; // #466: no append
     }
 
     /// <summary>
@@ -1930,8 +1933,10 @@ public sealed class WireProtocol : IDisposable
                 return null;
             }
             if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
-            var fs = write ? new FileStream(path, FileMode.Append, FileAccess.Write) : File.OpenRead(path);
+            var fs = write ? new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write) : File.OpenRead(path);
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            // #466: an unload replaces the file, truncated after the checks.
+            if (write && fs.CanSeek) fs.SetLength(0);
             return fs;
         }
 
@@ -1980,7 +1985,10 @@ public sealed class WireProtocol : IDisposable
                 return null;
             }
             var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
-            if (write && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
+            // #466 (owner decision): an unload replaces the file. Append made a
+            // repeated export duplicate the rows. The truncate comes after the
+            // checks, so a refused file (a hard link) keeps its content.
+            if (write && stream.CanSeek) stream.SetLength(0);
             return stream;
         }
         catch
@@ -2070,7 +2078,13 @@ public sealed class WireProtocol : IDisposable
     /// nowhere and the statement fails at ReadyForQuery.</summary>
     private Stream OpenExtWrite(string target)
     {
-        if (LocalDataDir is null) return new FileStream(target, FileMode.Append, FileAccess.Write);
+        if (LocalDataDir is null)
+        {
+            // #466: an unload replaces the file (a FIFO is not truncated).
+            var plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+            if (plain.CanSeek) plain.SetLength(0);
+            return plain;
+        }
         FileStream? fs;
         string? why;
         try { fs = OpenContained(target, write: true, out why); }
