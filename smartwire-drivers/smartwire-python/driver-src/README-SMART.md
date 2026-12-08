@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.38`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.39`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.38-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.39-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
+
+- #489: an INTERVAL column from a table now gives the same text as the server (`iv::varchar`). Before, the month and time parts were split with a floor division, so `-3 mons` read as `9 mons` and `-00:00:01` read as `-1 day +23:59:59`. The time part is now always `HH:MM:SS` with the fraction only when it is not zero (`01:00:00`, not `01:00`), as the server writes it. Upstream: nzpy 76434bb `nzpy/core.py:2933-2934`.
 
 ## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
 
