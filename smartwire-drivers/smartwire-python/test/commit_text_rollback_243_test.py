@@ -203,8 +203,9 @@ def test_multi_text_commit_tag_then_failure_still_raises():
     _fail_at_z(srv, lambda: socket.timeout("timed out"))
     try:
         cur.execute("INSERT INTO t VALUES (2); COMMIT")
-    except socket.timeout:
-        pass
+    except core.OperationalError as exc:
+        # #446: the timeout reaches the caller as OperationalError.
+        assert isinstance(exc.__cause__, socket.timeout), exc.__cause__
     else:
         raise AssertionError("multi-statement text returned")
     print("ok   multi-statement text: the failure after the tag raises")
