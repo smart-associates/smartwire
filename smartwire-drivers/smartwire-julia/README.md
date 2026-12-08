@@ -127,3 +127,7 @@ IBM Netezza engineering. Driver #8 (the final one) of our native-drivers
 programme: Python, Go, Java/JDBC, Rust, .NET, Perl, Ruby, Elixir, R, Julia.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## TCP keepalive (#257)
+
+`connect` turns TCP keepalive on by default: first probe after 60 s idle, then every 15 s, and the connection drops after 4 lost probes. Options: `tcp_keepalive` (default `true`; `false` turns it off), `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count` (positive integers). libuv sets only the idle time, so the driver sets the interval and the count with `setsockopt` on Linux and macOS. On Windows the interval and the count keep the system values.
