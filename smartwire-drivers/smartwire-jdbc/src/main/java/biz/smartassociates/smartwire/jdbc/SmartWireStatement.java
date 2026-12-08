@@ -156,10 +156,18 @@ class SmartWireStatement implements Statement {
         } catch (IOException e) {
             // #188 (F2): the cancel and the drain did not end the statement in
             // time, so the drain deadline closed the session.
-            if (connection.drainAborted(run))
+            if (connection.drainAborted(run)) {
+                // S2 (review of #278): the drain close can cut a COMMIT of the
+                // text. Its answer is lost, so the outcome is unknown (08007).
+                if (SmartWireConnection.commitTextOnly(sql))
+                    throw new SQLNonTransientConnectionException(failPrefix + "commit outcome unknown: the statement"
+                        + " did not end within " + SmartWireConnection.drainDeadlineMs / 1000.0 + " s after the cancel"
+                        + " request, so the driver closed the connection; whether the COMMIT took effect is not known ("
+                        + e.getMessage() + ")", "08007", e);
                 throw new SQLNonTransientConnectionException(failPrefix + "the statement did not end within "
                     + SmartWireConnection.drainDeadlineMs / 1000.0 + " s after the cancel request, so the driver closed"
                     + " the connection (" + e.getMessage() + ")", "08006", e);
+            }
             connection.awaitCancels();   // a cancel counts once its send ended (addendum 4)
             boolean cancelled = connection.wasCancelled(run);
             // #188: a cancel that hit BEGIN or COMMIT: the driver rolls back, so the transaction state is certain.
@@ -176,10 +184,24 @@ class SmartWireStatement implements Statement {
                 throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
+            // #249: the connection failed during a COMMIT or END of the text.
+            // The answer is lost, so the outcome is unknown, never "rolled back".
+            if (connection.isClosed() && SmartWireConnection.commitTextOnly(sql))
+                throw SmartWireConnection.commitOutcomeUnknown(e);
             // Rule F: the wire layer closed the session (its read position was unknown).
             if (connection.isClosed())
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage()
                     + "; the connection is closed", "08006", e);
+            // S4 (review of #278): the server answered the text with an error
+            // before a COMMIT of it ended (no COMMIT tag came). The server
+            // committed nothing, so the outcome is known: 40000, as commit().
+            if (SmartWireConnection.serverAnswered(e) && SmartWireConnection.commitTextOnly(sql)
+                    && !"COMMIT".equals(connection.lastTxTag())) {
+                String ran = ranBefore();
+                connection.endRefusedCommit();
+                throw new SQLException(failPrefix + "the transaction was not committed: the server answered with an"
+                    + " error before the COMMIT ended (" + e.getMessage() + ")" + ran, "40000", e);
+            }
             throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);

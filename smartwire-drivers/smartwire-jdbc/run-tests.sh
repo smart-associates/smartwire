@@ -76,6 +76,14 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.StaticRsaE2E:SMARTWIRE_TEST_HOSTS"
   # #184: batchExternalTable fast path: type matrix against the loop, all-or-nothing, transactions, timeout.
   "biz.smartassociates.smartwire.jdbc.Batch184E2E:SMARTWIRE_TEST_HOSTS"
+  # #268: extreme REAL, DOUBLE and NUMERIC binds stored and read back exactly.
+  "biz.smartassociates.smartwire.jdbc.Float268E2E:SMARTWIRE_TEST_HOSTS"
+  # #228: getColumns types and sizes, foreign keys, version numbers.
+  "biz.smartassociates.smartwire.jdbc.Meta228E2E:SMARTWIRE_TEST_HOSTS"
+  # #229: result types of BYTEINT, TIMESTAMP, INTERVAL, TIMETZ; getObject classes; getBoolean.
+  "biz.smartassociates.smartwire.jdbc.Types229E2E:SMARTWIRE_TEST_HOSTS"
+  # #282 (#249): a COMMIT that the server answers with "COMMIT ignored" throws 40000.
+  "biz.smartassociates.smartwire.jdbc.Commit282E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
