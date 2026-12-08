@@ -135,6 +135,12 @@ struct smartwire_conn {
      * ready again. */
     int ext_refused;
     char ext_refused_err[512];
+    /* (#292) A load that failed on the client: the 12-byte ERROR frame went
+     * out, and the server's answer ('x', 'e', 'E', 'Z') is still to be read.
+     * ext_load_local is the local reason; ext_load_srv is the server text. */
+    int ext_load_failed;
+    char ext_load_local[512];
+    char ext_load_srv[256];
     /* (#29) Set when the server ended the session after our load ERROR
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
@@ -386,7 +392,9 @@ static int sw_check_deadlines(smartwire_conn *c)
     }
     if (q->drain_at && now >= q->drain_at) {
         nz_set_err(c, "%s, and the server did not end the statement within "
-                      "%d ms (two cancel requests sent)", q->timed_out ?
+                      "%d ms (two cancel requests sent)", c->ext_load_failed ?
+                      "the load failed on the client (ERROR frame sent)" :
+                      q->timed_out ?
                       "the statement timed out and was cancelled" :
                       "the statement was cancelled", sw_drain_ms);
         return -1;
@@ -1694,69 +1702,46 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
     }
 }
 
-/* (#29) A load that cannot read its client file must answer the server, or
- * the statement waits for ever. Frame: int32 ERROR, then the message and the
- * object (the file name), each with an int16 length. The server answers
- * "Transaction rolled back by client" and ENDS the session (NPS 7.2 and
- * 11.2), so read to its close, so that no byte stays unread, then close the
- * socket and mark the connection closed. DONE would read as an empty file. */
-#define EXT_REFUSED_MSG "external table path refused by client policy"
-
-/* (#287) The wait for the server close after the ERROR frame. A variable,
- * so that a unity test can make it short. */
-static int sw_ext_close_ms = 5000;
+/* (#29, #292) A load that cannot read its client file must answer the
+ * server, or the statement waits for ever. The answer is the FIXED 12-byte
+ * frame int32 ERROR, int16 2 "ER", int16 2 "OR" (live NPS 7.2 and 11.2, #292).
+ * The server reads exactly 8 bytes after the status, whatever the lengths
+ * say: a longer frame (message and file name) leaves its tail in the stream,
+ * and the server reads that tail as a new command, answers "Socket command
+ * type g unknown" and closes the session. So the frame carries no path and
+ * no errno text (#51). The local reason stays in c->err. DONE would read as an
+ * empty file.
+ *
+ * The server then answers 'x', 'e' (log files), 'E' and 'Z', and the session
+ * stays open. This function does NOT read that answer: it records the failure
+ * (ext_load_failed) and returns, so that the statement loop reads the answer
+ * with its own framing and puts the local reason and the server text in one
+ * error. It also starts the drain deadline of the statement: a server that
+ * stays silent gets a cancel at half of it, and the connection is abandoned
+ * (cancel first, then close: #264, #287) at the end of it.
+ * Returns 0, or -1 when the frame could not be sent: the stream position is
+ * unknown then, so the cancel goes out before the close (#287). */
+static const unsigned char EXT_ERROR_FRAME[12] = {
+    0, 0, 0, EXTAB_ERROR, 0, 2, 'E', 'R', 0, 2, 'O', 'R'
+};
 static void sw_abandon(smartwire_conn *c);
 static void sw_close_broken(smartwire_conn *c);
 
-static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
+static int ext_load_error(smartwire_conn *c)
 {
-    size_t ml = strlen(what), ol = strlen(obj);
-    if (ml > 32767) ml = 32767;
-    if (ol > 32767) ol = 32767;
     char keep[512];
     snprintf(keep, sizeof keep, "%s", c->err);   /* a write error must not hide the file error */
-    int server_closed = 0;
-    unsigned char *fr = malloc(4 + 2 + ml + 2 + ol);
-    if (fr) {
-        put_i32(fr, EXTAB_ERROR);
-        fr[4] = (unsigned char)(ml >> 8); fr[5] = (unsigned char)ml;
-        memcpy(fr + 6, what, ml);
-        fr[6 + ml] = (unsigned char)(ol >> 8); fr[7 + ml] = (unsigned char)ol;
-        memcpy(fr + 8 + ml, obj, ol);
-        if (raw_write(c, fr, 8 + ml + ol) == 0) {
-            /* (#188, #287) ONE deadline for the whole wait, for a blocking
-             * and a non-blocking socket. The bytes are discarded: the server
-             * ends the session after this frame. */
-            long long until = sw_now_ms() + sw_ext_close_ms;
-            unsigned char sink[256];
-            /* The deadline is checked on every pass (and in sw_read_until):
-             * a server that keeps sending bytes cannot hold this loop. An
-             * end at the deadline is r = -1, so the cancel goes out. */
-            ssize_t r = -1;
-            while (sw_now_ms() < until && (r = sw_read_until(c, sink, sizeof sink, until)) > 0)
-                r = -1;
-            server_closed = r == 0;
-        }
-        free(fr);
+    if (raw_write(c, EXT_ERROR_FRAME, sizeof EXT_ERROR_FRAME)) {
+        snprintf(c->err, sizeof c->err, "%s", keep);
+        sw_abandon(c);
+        return -1;
     }
     snprintf(c->err, sizeof c->err, "%s", keep);
-    if (server_closed) {
-        /* The server ended the session itself: no statement runs, so a
-         * close needs no cancel. */
-        if (c->fd >= 0) close(c->fd);
-        c->fd = -1;
-        /* The server rolls back an open transaction when the session ends,
-         * so reset in_tx and tx_failed, and say "connection closed", as
-         * every other close of a broken stream does. */
-        sw_close_broken(c);
-        return;
-    }
-    /* (#287) The write failed, or the server did not close within the
-     * deadline: the load statement may still run on the server, and NPS
-     * 7.2 restarts the whole system when a client closes its socket under a
-     * running statement (#188). So send the cancel first and wait until the
-     * server closes the cancel socket; only then close (sw_abandon). */
-    sw_abandon(c);
+    snprintf(c->ext_load_local, sizeof c->ext_load_local, "%s", keep);
+    c->ext_load_srv[0] = 0;
+    c->ext_load_failed = 1;
+    if (c->q && !c->q->drain_at) c->q->drain_at = sw_now_ms() + sw_drain_ms;
+    return 0;
 }
 
 /* (#95) A NUL-terminated external-table name from the server. A hostile or
@@ -1795,30 +1780,26 @@ static int ext_load_file(smartwire_conn *c)
     int32_t block;
     if (read_i32(c, &block)) { free(name.p); return -1; }
     if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
-        /* Refused. Answer with the EXTAB error frame, never DONE: DONE reads as
+        /* Refused. Answer with the 12-byte EXTAB error frame, never DONE: DONE reads as
          * an empty file and an autocommit load would commit 0 rows. The frame
-         * carries a fixed message and the name the server sent, never the
-         * resolved path or the root (a probing oracle for a hostile server).
-         * The detailed reason stays in c->err for the caller. */
-        ext_load_error(c, EXT_REFUSED_MSG, name.p ? name.p : "");
+         * is fixed: no text, no name, never the resolved path or the root (a
+         * probing oracle for a hostile server). The detailed reason stays in
+         * c->err for the caller. */
         free(name.p);
-        return -1;
+        return ext_load_error(c);
     }
     int violation;
     FILE *f = ext_open_checked(c, name.p ? name.p : "", 1, &violation);   /* GH #51 */
     if (!f && violation) {
         /* Policy refusal: answer with the EXTAB error frame (never DONE, which
          * the server reads as an empty file), as for an unreadable file. */
-        ext_load_error(c, EXT_REFUSED_MSG, name.p ? name.p : "");
         free(name.p);
-        return -1;
+        return ext_load_error(c);
     }
     if (!f) {
-        char why[256]; snprintf(why, sizeof why, "%s", strerror(errno));
-        nz_set_err(c, "load: cannot open %s: %s", name.p, why);
-        ext_load_error(c, why, name.p ? name.p : "");   /* (#29) */
+        nz_set_err(c, "load: cannot open %s: %s", name.p, strerror(errno));
         free(name.p);
-        return -1;
+        return ext_load_error(c);                      /* (#29, #292) */
     }
     char fname[1024];
     snprintf(fname, sizeof fname, "%s", name.p ? name.p : "");
@@ -1839,10 +1820,9 @@ static int ext_load_file(smartwire_conn *c)
         }
         if (got < (size_t)block) {                      /* short block = EOF or error */
             if (ferror(f)) {                            /* (#29) a read failed */
-                char why[256]; snprintf(why, sizeof why, "%s", strerror(errno));
-                nz_set_err(c, "load: read error on %s: %s", fname, why);
-                ext_load_error(c, why, fname);
-                free(buf); fclose(f); return -1;
+                nz_set_err(c, "load: read error on %s: %s", fname, strerror(errno));
+                free(buf); fclose(f);
+                return ext_load_error(c);
             }
             break;
         }
@@ -1909,6 +1889,9 @@ static void sw_close_broken(smartwire_conn *c)
     c->closed = 1;
     c->in_tx = 0;
     c->tx_failed = 0;
+    /* Do not say it twice: a path that closed already (the failed write of
+     * the load ERROR frame) goes on to the statement's fail label. */
+    if (strstr(c->err, "; connection closed")) return;
     size_t n = strlen(c->err);
     if (n + 1 < sizeof c->err)
         snprintf(c->err + n, sizeof c->err - n, "; connection closed");
@@ -2193,6 +2176,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     /* (#264 review S1) A refusal belongs to the statement that recorded it.
      * Since #264 a connection can outlive a statement that never reached
      * its own 'Z' check, so never let a refusal carry over to this one. */
+    c->ext_load_failed = 0;               /* (#292) likewise */
     c->ext_refused = 0;
     c->ext_refused_err[0] = 0;
     c->update_count = -1;
@@ -2276,6 +2260,20 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (!body) goto fail;
             free(body);
             if (unload) { fclose(unload); unload = NULL; }
+            /* (#292) The load failed on the client and the server has now
+             * answered to its end: the error is the local reason plus the
+             * server text, and the session stays open. An open transaction
+             * is failed. */
+            int load_failed_now = 0;
+            if (c->ext_load_failed) {
+                char local[512];
+                snprintf(local, sizeof local, "%s", c->ext_load_local);
+                nz_set_err(c, "%s; server: %s", local,
+                           c->ext_load_srv[0] ? c->ext_load_srv : "no error text");
+                c->ext_load_failed = 0;
+                load_failed_now = have_err = 1;
+                if (c->in_tx) c->tx_failed = 1;
+            }
             /* A statement with rows but no tag still counts (not seen live). */
             if (res) {
                 if (have_err) smartwire_result_free(res);
@@ -2290,7 +2288,13 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
-                nz_set_err(c, "%s", c->ext_refused_err);
+                if (load_failed_now) {
+                    char ref[256];
+                    snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
+                    sw_err_append(c, "; also: %s", ref);
+                }
+                else
+                    nz_set_err(c, "%s", c->ext_refused_err);
                 return -1;
             }
             /* (#153 review) The server answered COMMIT itself with an error
@@ -2571,7 +2575,14 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
-            sw_stmt_error(c, &have_err, "%s", nl);
+            /* (#292) After our load ERROR frame, this is the server's own
+             * text. The local reason stays first in the error; the two
+             * join at 'Z'. */
+            if (c->ext_load_failed) {
+                if (!c->ext_load_srv[0])
+                    snprintf(c->ext_load_srv, sizeof c->ext_load_srv, "%s", nl);
+            } else
+                sw_stmt_error(c, &have_err, "%s", nl);
             free(body);
             if (c->in_tx) c->tx_failed = 1;             /* (#153) */
             ignored[0] = 0;                             /* (#282) */
@@ -2606,6 +2617,9 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
         } else if (r == 'x') {
             unsigned char skip[4];
             if (read_n(c, skip, 4)) goto fail;
+            /* (#292) The answer to our load ERROR frame is 'x', 'e', 'E',
+             * 'Z': read on, the session stays open. */
+            if (c->ext_load_failed) continue;
             nz_set_err(c, "external table: cancelled by server (parser abort)");
             at_boundary = 1;           /* (#264) the abort was read whole */
             goto fail;
@@ -2636,6 +2650,14 @@ fail:
     if (unload) fclose(unload);
     smartwire_result_free(res);
     results_clear(c);
+    /* (#292) The answer to the failed load did not end well: keep the local
+     * reason in front of what went wrong. */
+    if (c->ext_load_failed) {
+        char was[512];
+        snprintf(was, sizeof was, "%s", c->err);
+        nz_set_err(c, "%s; %s", c->ext_load_local, was);
+        c->ext_load_failed = 0;
+    }
     /* (#264) Never close while the server may still run the statement:
      * at a boundary cancel and drain; else cancel, then close. */
     /* (#251) The COMMIT may or may not have taken effect: never report it
