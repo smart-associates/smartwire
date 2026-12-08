@@ -104,12 +104,87 @@ public final class WireConnection {
      *  ahead), so a lying length cannot force a large allocation (#67). */
     byte[] readN(int n) throws IOException {
         if(n<0 || n>MAX_MESSAGE_BYTES) throw malformed("wire length "+n+" out of range 0.."+MAX_MESSAGE_BYTES);
-        byte[] b=new byte[Math.min(n, 1<<20)]; int off=0;
-        while(off<n){
-            if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
-            int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
+        int off=0;
+        try {
+            java.util.function.IntConsumer hook=readNHookForTests;
+            if(hook!=null) hook.accept(n);
+            byte[] b=new byte[Math.min(n, 1<<20)];
+            while(off<n){
+                if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
+                int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
+            }
+            return b;
+        } catch(OutOfMemoryError e){
+            oomSkip=n-off;   // #473: the unread rest of this body; drainAfterOom skips it
+            throw e;
         }
-        return b;
+    }
+
+    /** Tests (#473): runs at the start of readN with the length; it can throw OutOfMemoryError. */
+    public static volatile java.util.function.IntConsumer readNHookForTests;
+
+    /** #473: bytes of a message body that an OutOfMemoryError left unread. */
+    private long oomSkip;
+    /** #473: an OutOfMemoryError ended a query before its 'Z'. */
+    private boolean oomPending;
+
+    /**
+     * #473: an OutOfMemoryError while a result arrives. Before, the driver
+     * closed the socket at once, while the server still sent rows: on NPS
+     * 7.2 a client close under a running query restarts the appliance
+     * (#188). Now the driver sends a cancel request and reads the rest of
+     * the answer up to 'Z' without keeping it (skips, no allocation), within
+     * deadlineMs. True when the session is in step again (the caller keeps
+     * it); false when the drain failed, and the caller closes as the last
+     * step. The reader is at a message boundary, or inside a body whose
+     * unread length readN recorded.
+     */
+    public boolean drainAfterOom(long deadlineMs){
+        long skip=oomSkip; oomSkip=0;
+        if(!oomPending) return true;   // the 'Z' was read: the session is in step
+        oomPending=false;
+        try { if(haveBackendKey) sendCancel(); }
+        catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+        long until=System.nanoTime()+deadlineMs*1_000_000L;
+        try {
+            skipBytes(skip, until);
+            while(true){
+                int t=timedRead(until);
+                if("ZITDCENPLXY".indexOf(t)<0) return false;   // an unframed message (external table): give up
+                skipBytes(4, until);
+                byte[] lb=new byte[4];
+                for(int i=0;i<4;i++) lb[i]=(byte)timedRead(until);
+                int len=((lb[0]&0xFF)<<24)|((lb[1]&0xFF)<<16)|((lb[2]&0xFF)<<8)|(lb[3]&0xFF);
+                if(len<0 || len>MAX_MESSAGE_BYTES) return false;
+                skipBytes(len, until);
+                if(t=='Z') return true;
+            }
+        } catch(IOException | RuntimeException | OutOfMemoryError e){
+            // Any failure of the drain (also a second OutOfMemoryError): the caller closes.
+            LOG.warning("the drain after the OutOfMemoryError failed: "+e);
+            return false;
+        } finally {
+            try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(0); } catch(IOException ignore){ }
+        }
+    }
+
+    private int timedRead(long until) throws IOException {
+        long left=(until-System.nanoTime())/1_000_000L;
+        if(left<=0) throw new IOException("the drain deadline passed");
+        sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+        return readByte();
+    }
+
+    private void skipBytes(long n, long until) throws IOException {
+        byte[] buf=new byte[8192];
+        while(n>0){
+            long left=(until-System.nanoTime())/1_000_000L;
+            if(left<=0) throw new IOException("the drain deadline passed");
+            sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+            int r=in.read(buf,0,(int)Math.min(buf.length,n));
+            if(r<0) throw new EOFException();
+            n-=r;
+        }
     }
     /** Read an int32 length and require lo <= n <= hi. */
     int readLen(int lo, int hi, String what) throws IOException {
@@ -1616,6 +1691,9 @@ public final class WireConnection {
                 // and the outcome of the load is unknown.
                 throw new IOException(why+wd+"; "+e.getMessage(), e);
             }
+            throw e;
+        } catch(OutOfMemoryError e){
+            oomPending=!synced;   // #473: the answer is not read to its 'Z'; drainAfterOom reads the rest
             throw e;
         } finally {
             setReading(false);

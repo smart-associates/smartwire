@@ -75,6 +75,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Cancel465Test
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
+  biz.smartassociates.smartwire.jdbc.Oom473Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -146,6 +147,7 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
   # #463: sslVerify=ca with no securityLevel asks for TLS; wrong cert refused; missing file named; empty sslRootCert unset.
   "biz.smartassociates.smartwire.jdbc.Tls463E2E:SMARTWIRE_TEST_CERTS"
+  # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
