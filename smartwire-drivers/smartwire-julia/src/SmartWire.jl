@@ -1932,6 +1932,12 @@ literal(v::Real) = throw(SmartWireError(
 # the closing quote and any trailing predicate an application relies on
 # for authorization. That's a NUL-truncation injection vector, so it is
 # refused rather than passed through.
+# (#456) Bytes go as a hex literal. Any other collection has no SQL literal:
+# string(UInt8[0,255,1]) is Julia text ("UInt8[0x00, ..."), and sending it
+# would store wrong data without an error.
+literal(v::Vector{UInt8}) = "x'" * bytes2hex(v) * "'"
+literal(v::Union{AbstractVector,Tuple,AbstractDict,AbstractSet}) = throw(SmartWireError(
+    "a $(typeof(v)) parameter has no SQL literal; send one value, or a Vector{UInt8} for bytes"))
 function literal(v)
     s = string(v)
     occursin('\0', s) && throw(SmartWireError("parameter value contains a NUL byte, which would truncate the query on the wire"))
@@ -2458,7 +2464,9 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
                 t == T_VARFIXEDCHAR ? rpad(s, flen) : s
             elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
                 s = String(varying(rec, pos))                    # UTF-8 on the wire
-                t == T_NCHAR ? rpad(s, flen ÷ 4) : s             # size = bytes, 4/char
+                # (#456) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
+                # characters, not 4 * n bytes. flen ÷ 4 padded NCHAR(6) to 1.
+                t == T_NCHAR ? rpad(s, flen) : s
             elseif t in (T_BINARY, T_VARBINARY, T_GEOMETRY)
                 String(copy(varying(rec, pos)))                  # raw bytes
             elseif t == T_DATE                                   # days since 2000-01-01
@@ -2471,15 +2479,11 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
                 days = fld(us, 86_400_000_000)                   # floor: rem >= 0
                 rem_us = us - days * 86_400_000_000
                 y, m, dd = j2date(days + date2j(2000, 1, 1))
-                fmt_date(y, m, dd) * " " * fmt_time(rem_us)
+                fmt_date(y, m, dd, fmt_time(rem_us))
             elseif t == T_INTERVAL                               # µs + months
                 us = le64(rec, pos)
                 months = le32(rec, pos + 8)
-                s = months != 0 ? "$(div(months,12)) years $(mod(months,12)) mons " : ""
-                days = div(us, 86_400_000_000)
-                rem_us = rem(us, 86_400_000_000)
-                s *= days != 0 ? "$days days " : ""
-                s * fmt_time(abs(rem_us))
+                fmt_interval(us, months)
             elseif t == T_TIMETZ                                 # µs + zone secs (west+)
                 us = le64(rec, pos)
                 zone = le32(rec, pos + 8)
@@ -2512,7 +2516,33 @@ end
 
 trim_float(v) = (s = string(v); endswith(s, ".0") ? s[1:end-2] : s)
 
-fmt_date(y, m, d) = lpad(y, 4, '0') * "-" * lpad(m, 2, '0') * "-" * lpad(d, 2, '0')
+# (#456) A year before 1 prints as the server prints it: "0044-03-15 BC". The
+# year from j2date is astronomical (0 is 1 BC). A time of day goes before BC.
+# lpad(-43, 4, '0') gave "0-43-03-15", which no caller can parse.
+function fmt_date(y, m, d, time=nothing)
+    bc = y <= 0
+    s = lpad(bc ? 1 - y : y, 4, '0') * "-" * lpad(m, 2, '0') * "-" * lpad(d, 2, '0')
+    time === nothing || (s *= " " * time)
+    bc ? s * " BC" : s
+end
+
+# (#456) An interval as NPS prints it: "-1 day -02:00:00", "1 year 2 mons".
+# Each part keeps its own sign. The time part went through abs() before, so
+# the caller read -1 day +2 h.
+function fmt_interval(us, months)
+    parts = String[]
+    if months != 0
+        y = div(months, 12); m = rem(months, 12)
+        y != 0 && push!(parts, "$y " * (abs(y) == 1 ? "year" : "years"))
+        m != 0 && push!(parts, "$m " * (abs(m) == 1 ? "mon" : "mons"))
+    end
+    days = div(us, 86_400_000_000)
+    rem_us = rem(us, 86_400_000_000)
+    days != 0 && push!(parts, "$days " * (abs(days) == 1 ? "day" : "days"))
+    (rem_us != 0 || isempty(parts)) &&
+        push!(parts, (rem_us < 0 ? "-" : "") * fmt_time(abs(rem_us)))
+    join(parts, " ")
+end
 
 function fmt_decimal(v::Int128, scale::Int)
     scale == 0 && return string(v)
