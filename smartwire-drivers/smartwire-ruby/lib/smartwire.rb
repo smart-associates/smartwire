@@ -893,6 +893,15 @@ module SmartWire
       @user = user
       @last_update_count = -1
       @port = port
+      # (#238) The server knows levels 0..3 only. It answers a higher level
+      # with a raw 'E', and a negative level was sent as a huge unsigned
+      # number that the server took as 0 (cleartext). Refuse every other
+      # value here, before any network I/O. Integer only: 2.0 or '2' is a
+      # caller error, never a level.
+      unless security_level.is_a?(Integer) && security_level.between?(0, 3)
+        raise Error, "security_level must be an Integer from 0 to 3 (0 prefer unsecured, 1 only " \
+                     "unsecured, 2 prefer TLS, 3 only TLS), got #{security_level.inspect}"
+      end
       if @require_forward_secrecy
         # #134: the option needs TLS. Level 1 never asks for it: refuse before
         # any I/O. Level 0 asks for TLS like level 2 (prefer secured).
@@ -1026,8 +1035,11 @@ module SmartWire
         when 'K' then @backend_pid, @backend_key = read_n(8).unpack('l>l>') # #188
         when 'Z' then break
         when 'E'
-          e = @rbuf.bytesize > @rpos ? take(@rbuf.bytesize - @rpos) : (@s.readpartial(500) rescue '')
-          raise Error, "authentication failed: #{e.split("\0").first.to_s.strip}"
+          # (#238) Read the whole 'E' in its real form. The old code split the
+          # framed form at its first NUL (a marker byte) and reported an empty
+          # reason, so a wrong database name read as "authentication failed: ".
+          raise Error, "authentication failed for user '#{user}' on database '#{database}': " \
+                       "#{read_error_body}"
         end
       end
 
@@ -1345,8 +1357,54 @@ module SmartWire
     # appliance's own message and costing four rounds of guessing before
     # the real cause (visible in that discarded text) was found by hand.
     # Reused at every handshake/auth "unexpected frame" site below.
+    #
+    # (#238) NPS sends this 'E' in three forms, so the reader peeks first:
+    # - raw text up to a NUL, with no length (live: "EIncorrect request
+    #   type\0" after SSL_NEGOTIATE, and the wrong-password answer);
+    # - marker 0x00000000 or 0xFFFFFFFF, int32 length, text (live: after
+    #   AUTH_OK, a wrong database name);
+    # - int32 length, text (the form the GSS path is tested with).
+    # The old code read every 'E' as the last form. On raw text it read four
+    # text bytes as a length and blocked for ever (security_level 4 hung).
+    # An empty text still says what failed: never "failed: " with nothing.
+    MAX_ERROR_TEXT = 1 << 20
     def read_error_body
-      read_body.split("\0").first.to_s.strip
+      text = read_handshake_error
+      text = text.force_encoding('UTF-8').scrub.split("\0").first.to_s.strip
+      return text unless text.empty?
+
+      'the server gave no reason (check the database name, the user name and the password)'
+    end
+
+    def read_handshake_error
+      begin
+        fill(4)
+      rescue Error
+        nil # a short raw text and then EOF: read what is there
+      end
+      head = @rbuf.byteslice(@rpos, 4).to_s
+      return read_raw_error_text if head.bytesize < 4 || !head.start_with?("\0".b, "\xFF".b)
+
+      len = read_i32
+      len = read_i32 if [0, -1].include?(len) # that was the marker
+      raise Error, "error message length #{len} out of range" if len.negative? || len > MAX_ERROR_TEXT
+
+      read_n(len)
+    end
+
+    def read_raw_error_text
+      text = +''.b
+      while text.bytesize < MAX_ERROR_TEXT
+        b = begin
+          read_byte
+        rescue Error
+          break # the server closed after the text without a NUL
+        end
+        break if b == "\0"
+
+        text << b
+      end
+      text
     end
 
     def expect_n(step)

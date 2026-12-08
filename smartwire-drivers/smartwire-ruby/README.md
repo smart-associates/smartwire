@@ -37,6 +37,10 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 | Forward-secrecy check (`require_forward_secrecy:`, #134) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
+Connect errors (#238): `security_level:` must be an Integer from 0 to 3. Any
+other value raises `SmartWire::Error` before any network I/O. A failed login
+gives the server reason, for example `Database "X" does not exist.`.
+
 Transactions, empty SQL and multi-statement SQL (#237): NPS sends no
 transaction status, and after an error inside a transaction it ignores every
 later statement without an error. The driver follows the transaction itself.
