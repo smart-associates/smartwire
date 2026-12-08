@@ -206,4 +206,38 @@ sub val { my ($c, $sql) = @_; my $r = $c->query($sql); return $r->{rows}[0][0] }
     print "ok #237 DBI commit fails for a failed transaction and commits a good one\n";
 }
 
+# ---- 2. empty SQL text ----------------------------------------------------------
+{
+    my ($port, $pid, $r) = fake();
+    my $c = conn($port);
+    for my $empty ('', "  \n\t ") {
+        my $ok = eval { $c->query($empty); 1 };
+        check(!$ok && $@ =~ /empty SQL statement: nothing was sent/, "empty SQL must raise: $@");
+        check($c->{s}, 'empty SQL must not close the connection');
+    }
+    check(val($c, 'select 1 as a') eq '1', 'the statement after an empty one must return its own result');
+    check(val($c, 'select 2 as a') eq '2', 'the second statement must return its own result');
+    # A comment-only text reaches the server, which answers EmptyQueryResponse
+    # ('I' + length + NUL, then 'Z'). The driver must read all of it.
+    my $res = eval { $c->query('-- only a comment') };
+    check(!$@ && !defined $res, "a comment-only text must give no result and no error: $@");
+    check(val($c, 'select 3 as a') eq '3', "after 'I' the next statement must return its own result");
+    check(val($c, 'select 4 as a') eq '4', "after 'I' the stream must stay in step");
+    $c->disconnect;
+    my $seen = after_set(report($pid, $r));
+    check("@$seen" eq 'select 1 as a select 2 as a -- only a comment select 3 as a select 4 as a',
+          "nothing may be sent for an empty text: @$seen");
+    print "ok #237 empty SQL is refused before the send; 'I' keeps the stream in step\n";
+}
+{
+    my ($port, $pid, $r) = fake();
+    my $dbh = DBI->connect("dbi:SmartWire:host=127.0.0.1;port=$port;database=D", 'u', 'p',
+                           { RaiseError => 0, PrintError => 0 });
+    check(!$dbh->do(''), 'DBI do of an empty text must fail');
+    check(($dbh->errstr // '') =~ /empty SQL/, 'DBI: the error must name the empty SQL: ' . ($dbh->errstr // ''));
+    check($dbh->selectrow_array('select 7 as a') eq '7', 'DBI: the next statement must work');
+    $dbh->disconnect; report($pid, $r);
+    print "ok #237 DBI do of an empty text fails and the session stays usable\n";
+}
+
 exit($fail ? 1 : 0);

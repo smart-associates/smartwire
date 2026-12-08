@@ -533,6 +533,11 @@ sub query {
     my ($self, $sql) = @_;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
+    # #237: NPS answers an empty or blank text with EmptyQueryResponse. That
+    # is never what the caller meant (an empty variable, a bad split), so
+    # refuse it here and send nothing.
+    Carp::croak('empty SQL statement: nothing was sent to the server')
+        unless defined $sql && $sql =~ /\S/;
     # #237: in a failed transaction the server ignores every statement but
     # still answers with a tag, and it answers COMMIT with "COMMIT" while it
     # rolls back. So refuse the statement here and send nothing, and make
@@ -617,7 +622,14 @@ sub _run_query {
             $self->_body;
             return $res;
         }
-        elsif ($r eq 'I') { return $res }    # EmptyQueryResponse: no length
+        elsif ($r eq 'I') {
+            # #237: EmptyQueryResponse (a comment-only text). Live NPS 7.2
+            # and 11.2 frame it like every other message: marker, int32
+            # length 1, one NUL, and then 'Z' follows. The old code returned
+            # here and left the body and the 'Z' in the stream, so the next
+            # call failed ("unexpected message type 0x00"). It gives no result.
+            $self->_body;
+        }
         elsif ($r eq 'T') {                  # row descriptor
             my $body = $self->_body;
             my $pos  = 0;
@@ -714,8 +726,7 @@ sub _drain_to_ready {
     while (1) {
         my $r = $self->_next_type;
         $self->_read(4);
-        next if $r eq 'I';
-        $self->_body;
+        $self->_body;    # #237: 'I' has a length and a body too
         if ($r eq 'Z') { $self->{busy} = 0; return }
     }
 }
