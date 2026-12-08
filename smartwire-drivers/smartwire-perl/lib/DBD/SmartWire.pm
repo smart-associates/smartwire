@@ -33,7 +33,7 @@ use warnings;
 use DBI ();
 use Smart::Wire::Client ();
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.8';
 our $drh;    # singleton driver handle
 
 sub driver {

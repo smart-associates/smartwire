@@ -34,7 +34,10 @@ func TestPreTlsNIsFatalWhenVerificationRequested(t *testing.T) {
 		{"verify-full", values{"sslmode": "verify-full"}, true},
 		{"sslrootcert", values{"sslmode": "require", "sslrootcert": "/tmp/ca.pem"}, true},
 		{"securityLevel 3", values{"securityLevel": "3"}, true},
-		{"securityLevel 2 no verify", values{"securityLevel": "2", "sslmode": "require"}, false},
+		// #226: sslmode=require demands TLS, so a cleartext answer is fatal.
+		{"sslmode require", values{"securityLevel": "2", "sslmode": "require"}, true},
+		{"securityLevel 2 no sslmode", values{"securityLevel": "2"}, false},
+		{"sslmode disable", values{"sslmode": "disable"}, false},
 		{"default", values{}, false},
 	} {
 		cn := &conn{c: newFeedConn([]byte("N")), opts: tc.opts}

@@ -261,6 +261,43 @@ try {
               && str_contains($msg, SmartWire::MIN_LIBRARY_VERSION . ' or later'),
               "old library: clear SmartWireException ($msg)");
     }
+
+    /* 7. (0.2.8) a library that has every bound function except
+     * smartwire_set_query_timeout (#188) gives the same clear error and
+     * names that function. The stub exports every other CDEF name; FFI only
+     * resolves the symbols, so the stub bodies are never called. */
+    $cdef = (new ReflectionClassConstant(SmartWire::class, 'CDEF'))->getValue();
+    preg_match_all('/\b(smartwire_[a-z_]+)\s*\(/', $cdef, $fm);
+    $names = array_values(array_unique($fm[1]));
+    check(in_array('smartwire_set_query_timeout', $names, true),
+          'CDEF binds smartwire_set_query_timeout');
+    $src = 'const char *smartwire_libversion(void) { return "0.2.7"; }' . "\n";
+    foreach ($names as $n) {
+        if ($n !== 'smartwire_libversion' && $n !== 'smartwire_set_query_timeout') {
+            $src .= "void $n(void) {}\n";
+        }
+    }
+    file_put_contents("$stubDir/stub2.c", $src);
+    $ccOut = [];
+    exec('cc -shared -fPIC -o ' . escapeshellarg("$stubDir/libnotimeout.so") . ' '
+         . escapeshellarg("$stubDir/stub2.c") . ' 2>&1', $ccOut, $ccRc);
+    check($ccRc === 0, 'build the no-timeout stub (' . implode(' ', $ccOut) . ')');
+    if ($ccRc === 0) {
+        $msg = '';
+        try {
+            SmartWire::connect('127.0.0.1', 'DB', 'u', 'p', 1, 0, "$stubDir/libnotimeout.so");
+        } catch (SmartWireException $e) {
+            $msg = $e->getMessage();
+        } catch (Throwable $e) {
+            $msg = get_class($e) . ': ' . $e->getMessage();
+        }
+        check(str_contains($msg, 'is too old') && str_contains($msg, 'version 0.2.7')
+              && str_contains($msg, 'no smartwire_set_query_timeout()')
+              && str_contains($msg, SmartWire::MIN_LIBRARY_VERSION . ' or later'),
+              "library without smartwire_set_query_timeout: clear SmartWireException ($msg)");
+    }
+    @unlink("$stubDir/libnotimeout.so");
+    @unlink("$stubDir/stub2.c");
     @unlink("$stubDir/libold.so");
     @unlink("$stubDir/stub.c");
     @rmdir($stubDir);

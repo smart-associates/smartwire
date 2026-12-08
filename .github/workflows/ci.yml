@@ -86,6 +86,13 @@ jobs:
           python test/exttab_name_cap_123_test.py
           python test/session_settings_102_test.py
           python test/unload_open_195_test.py
+          python test/commit_outcome_242_test.py
+          python test/commit_text_rollback_243_test.py
+          python test/security_level_231_test.py
+          python test/exttab_log_230_test.py
+          python test/closed_log_text_244_test.py
+          python test/readme_release_245_test.py
+          python test/commit_ignored_282_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -366,6 +373,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
       # (#188) query timeout: cancel request and drain, not a socket close
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
+      # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
+      - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites

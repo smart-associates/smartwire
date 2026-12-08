@@ -25,7 +25,7 @@ auto-configuration step.
 ### RPM (RHEL/Rocky/AlmaLinux/Fedora)
 
 ```bash
-sudo rpm -i smartwire-jdbc-0.1.0.rpm
+sudo rpm -i smartwire-jdbc-0.2.8.rpm
 ```
 
 **Expected output**: no error lines; the command returns to a prompt with
@@ -42,7 +42,7 @@ packaging release checklist).
 ### DEB (Debian/Ubuntu)
 
 ```bash
-sudo dpkg -i smartwire-jdbc-0.1.0.deb
+sudo dpkg -i smartwire-jdbc-0.2.8.deb
 ```
 
 **Expected output**: `Setting up smartwire-jdbc (0.1.0) ...` with no `Errors
@@ -57,10 +57,10 @@ Expected: a line starting `ii  smartwire-jdbc  0.1.0`. The leading `ii` (not
 
 ### MSI (Windows)
 
-Double-click `smartwire-jdbc-0.1.0.msi`, or silently:
+Double-click `smartwire-jdbc-0.2.8.msi`, or silently:
 
 ```powershell
-msiexec /i smartwire-jdbc-0.1.0.msi /qn /norestart /l*v install.log
+msiexec /i smartwire-jdbc-0.2.8.msi /qn /norestart /l*v install.log
 ```
 
 **Expected output** (silent install): the command returns immediately;
