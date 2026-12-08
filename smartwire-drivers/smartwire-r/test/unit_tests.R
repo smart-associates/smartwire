@@ -203,6 +203,6 @@ local({
 # that runs this file does not name them, so this file runs them.
 for (t in c("empty_sql_237_test.R", "tx_state_237_test.R", "multi_stmt_237_test.R",
            "error_class_237_test.R", "connect_238_test.R",
-           "cancel_close_263_test.R"))
+           "cancel_close_263_test.R", "commit_outcome_255_test.R"))
   source(file.path(dirname(src_path), "..", "test", t), local = new.env())
 cat("[OK] unit tests\n")

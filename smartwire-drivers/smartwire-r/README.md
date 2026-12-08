@@ -51,6 +51,14 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   itself ignores such statements and answers them as if they worked.
 - `COMMIT` of a failed transaction: the driver sends `ROLLBACK` in its place
   and fails with SQLSTATE 40000 ("rolled back, not committed").
+- A `COMMIT` (also `COMMIT WORK`, also not the first statement of the text)
+  that the server answers with the tag `ROLLBACK` fails with SQLSTATE 40000.
+- When the connection fails before the answer to a `COMMIT` of the text
+  arrives, the call fails with SQLSTATE 08007 ("commit outcome unknown"):
+  the server may have committed. The driver sends nothing more, and later
+  calls fail with "connection is closed". When the `COMMIT` tag arrived
+  before the failure, the `COMMIT` is committed. Other link failures give
+  SQLSTATE 08006 and `e$results` of the statements that completed.
 - Empty or blank SQL fails with "empty SQL statement", and the driver sends
   nothing.
 - A multi-statement text: `sw_query()` gives the rows of the LAST statement
@@ -59,8 +67,9 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   fails with the first error. `e$results` holds the results before the
   failure.
 - Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
-  `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`
-  or `"40000"` for the transaction errors above, and `NULL` otherwise.
+  `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`,
+  `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file,
+  and `NULL` otherwise.
 
 ## Long statements, timeouts, interrupts and close
 

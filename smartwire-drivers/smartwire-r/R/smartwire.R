@@ -356,21 +356,78 @@ sw_close <- function(con) {
 # (#237) TRUE when the first keyword of the SQL text is kw, after blanks, ';',
 # "--" comments and slash-star comments, without regard to case. Used only to
 # let ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
-# transaction: the server decides everything else.
+# transaction: the server decides everything else. (#255) It uses the
+# statement scanner below, so nested comments count as NPS counts them.
 .sw_first_keyword_is <- function(sql, kw) {
-  s <- sql
-  repeat {
-    s <- sub("^[ \t\n\r\f\v;]+", "", s)   # "; ROLLBACK" = empty statement + ROLLBACK
-    if (startsWith(s, "--")) { s <- sub("^--[^\n]*", "", s); next }
-    if (startsWith(s, "/*")) {
-      e <- regexpr("*/", substring(s, 3L), fixed = TRUE)
-      if (e < 0) return(FALSE)
-      s <- substring(s, e + 4L)
-      next
+  k <- .sw_statement_keywords(sql)
+  length(k) >= 1L && identical(k[1], toupper(kw))
+}
+
+# (#255) The first keyword (upper case) of each statement of a SQL text, in
+# order; "" for a statement that does not start with a word. Statements are
+# split at ';' outside '...' literals, "..." identifiers (both with doubled
+# quotes), "--" comments and nested slash-star comments (live NPS 7.2 and
+# 11.2 accept nested comments, and an empty statement gets no answer at
+# all, so it is not counted). NULL when the text cannot be counted for sure:
+# an open literal or comment, or a procedure body (BEGIN_PROC holds ';').
+# Each statement that runs gets one tag 'C', so the tags tell which
+# statement the server answers. A NULL makes the driver miss a check, never
+# invent one.
+.sw_statement_keywords <- function(sql) {
+  b <- .sw_utf8_bytes(sql)
+  b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
+  s <- rawToChar(b)
+  if (grepl("begin_proc", s, ignore.case = TRUE)) return(NULL)
+  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n", s, perl = TRUE)[[1]]
+  pos <- if (m[1] == -1L) integer(0) else as.integer(m)
+  tok <- if (length(pos)) regmatches(s, list(m))[[1]] else character(0)
+  kws <- character(0)
+  kw <- NA_character_                    # first keyword of the current statement
+  from <- 1L                             # start of the current code segment
+  state <- "code"; depth <- 0L
+  # Look at the code from `from` to `to`: the first word starts a statement.
+  seg <- function(to) {
+    if (is.na(kw) && to >= from) {
+      t <- sub("^[ \t\r\n\f\v]+", "", substr(s, from, to))
+      if (nzchar(t)) {
+        w <- regmatches(t, regexpr("^[A-Za-z_][A-Za-z0-9_]*", t))
+        kw <<- if (length(w)) toupper(w) else ""
+      }
     }
-    break
   }
-  grepl(paste0("^", kw, "([^A-Za-z0-9_]|$)"), s, ignore.case = TRUE)
+  for (i in seq_along(pos)) {
+    p <- pos[i]; t <- tok[i]
+    if (state == "code") {
+      if (t == ";") {
+        seg(p - 1L)
+        if (!is.na(kw)) kws <- c(kws, kw)
+        kw <- NA_character_; from <- p + 1L
+      } else if (t == "'" || t == '"') {
+        seg(p - 1L)
+        if (is.na(kw)) kw <- ""          # a statement that starts with a literal
+        state <- t
+      } else if (t == "--") {
+        seg(p - 1L); state <- "line"
+      } else if (t == "/*") {
+        seg(p - 1L); state <- "block"; depth <- 1L
+      }                                  # "*/" or a new line in code: no change
+    } else if (state == "line") {
+      if (t == "\n") { state <- "code"; from <- p + 1L }
+    } else if (state == "block") {
+      if (t == "/*") depth <- depth + 1L
+      else if (t == "*/") {
+        depth <- depth - 1L
+        if (depth == 0L) { state <- "code"; from <- p + 2L }
+      }
+    } else if (t == state) {             # the closing quote ('' reopens at once)
+      state <- "code"; from <- p + 1L
+    }
+  }
+  if (state == "line") state <- "code"   # a "--" comment may end the text
+  if (state != "code") return(NULL)
+  seg(nchar(s))
+  if (!is.na(kw)) kws <- c(kws, kw)
+  kws
 }
 
 .SW_ABORTED_MSG <- paste("the transaction is aborted because an earlier statement",
@@ -486,6 +543,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   st$err_sqlstate <- NULL                # its SQLSTATE, when the driver knows it
   st$unload_fh <- NULL
   st$cancelled <- NULL                   # (#263) why the driver sent a cancel request
+  # (#255) The statements of the text, and how many of them the server has
+  # answered with a tag: the next tag answers statement n_done + 1.
+  st$kws <- .sw_statement_keywords(sql)
+  st$n_done <- 0L
   con$update_count <- -1L
   on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
   # (#237) Until 'Z' is read, the stream position is unknown. When the send or
@@ -500,9 +561,11 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   con$deadline <- if (is.null(con$query_timeout)) NULL else Sys.time() + con$query_timeout
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL }, add = TRUE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
-  writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
-             .sw_utf8_bytes(sql), as.raw(0)), con$s)
-  flush(con$s)
+  tryCatch({
+    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)), con$s)
+    flush(con$s)
+  }, error = function(e) .sw_lost(con, st, e))
   con$framing_ok <- TRUE
 
   # (#263) Read the answer. An interrupt (Ctrl-C) or the query_timeout stops
@@ -515,15 +578,21 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     why <- tryCatch({ .sw_answer(con, st); NULL },
                     interrupt = function(i) "interrupted",
                     smartwire_timeout = function(e)
-                      sprintf("the query_timeout of %s s passed", format(con$query_timeout)))
+                      sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
+                    error = function(e) e)
     if (is.null(why)) break
+    if (inherits(why, "error")) {
+      # (#255) The answer broke (end of file, a short read, a protocol
+      # error). Stop with what is known of each statement.
+      r <- .sw_lost(con, st, why)
+      if (!is.null(r)) return(r)
+    }
     if (!is.null(st$cancelled) || !isTRUE(con$framing_ok)) {
       if (is.null(st$cancelled)) .sw_cancel(con)
       .sw_shutdown_after_cancel(con)
-      stop(.sw_error(paste0("the statement was cancelled (", if (is.null(st$cancelled)) why
-                            else st$cancelled, "), and its answer did not end ",
-                            "in time; the connection is closed"),
-                     st$results, "57014"))
+      .sw_lost(con, st, simpleError(paste0(
+        "the statement was cancelled (", if (is.null(st$cancelled)) why else st$cancelled,
+        "), and its answer did not end in time; the connection is closed")), "57014")
     }
     st$cancelled <- why
     .sw_cancel(con)
@@ -571,6 +640,51 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   .sw_quiet_drain(con)
   .sw_sock_close(con)
   con$closed <- TRUE; con$busy <- FALSE
+}
+
+# (#255) The first keyword of the statement that the next tag answers, or NA
+# when the text cannot be counted (see .sw_statement_keywords()).
+.sw_cur_kw <- function(st) {
+  i <- st$n_done + 1L
+  if (is.null(st$kws) || i > length(st$kws)) NA_character_ else st$kws[i]
+}
+
+# Keep the FIRST error of the call (#237).
+.sw_set_err <- function(st, msg, sqlstate = NULL) {
+  if (is.null(st$err)) { st$err <- msg; st$err_sqlstate <- sqlstate }
+}
+
+# (#255) The link failed (or the cancelled answer did not end) before 'Z'.
+# The connection is unusable: the error says what is known.
+#   - a 40000 found before the failure stays the error;
+#   - a COMMIT of the text has no tag yet: the server may have committed or
+#     not: "commit outcome unknown", 08007. Nothing more is sent: the link
+#     is dead;
+#   - every statement has its tag (only 'Z' is missing): the work is done,
+#     COMMIT included. Returns the results, with a warning;
+#   - else a link error (08006, or the given sqlstate) with the results of
+#     the statements before it.
+.sw_lost <- function(con, st, e, sqlstate = "08006") {
+  con$closed <- TRUE
+  lost <- conditionMessage(e)
+  if (identical(st$err_sqlstate, "40000"))
+    stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
+                   st$results, "40000"))
+  pending <- if (is.null(st$kws) || st$n_done >= length(st$kws)) character(0)
+             else st$kws[(st$n_done + 1L):length(st$kws)]
+  if (is.null(st$err) && "COMMIT" %in% pending)
+    stop(.sw_error(paste0("commit outcome unknown: the connection failed before the ",
+                          "answer to COMMIT arrived (", lost, "); the server may have ",
+                          "committed or rolled back (SQLSTATE 08007)"),
+                   st$results, "08007"))
+  if (is.null(st$err) && !is.null(st$kws) && length(st$kws) >= 1L &&
+      st$n_done >= length(st$kws)) {
+    warning("smartwire: every statement completed (a COMMIT is committed), then ",
+            "the connection failed before ReadyForQuery: ", lost, call. = FALSE)
+    return(st$results)
+  }
+  stop(.sw_error(if (is.null(st$err)) lost else paste0(st$err, " (then the connection failed: ", lost, ")"),
+                 st$results, if (is.null(st$err)) sqlstate else st$err_sqlstate))
 }
 
 # (#263) Read the messages of an answer to 'Z'. Each standard message is read
@@ -665,6 +779,14 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     st$rows[[length(st$rows) + 1L]] <- .dbos_decode(st$dbos, body, length(st$cols))
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
+    # (#255) The tag answers statement n_done + 1. When that statement is a
+    # COMMIT and the tag is ROLLBACK, the server rolled the transaction back
+    # (an abort that the driver did not see): never success.
+    if (identical(.sw_cur_kw(st), "COMMIT") &&
+        identical(toupper(sub(" .*", "", tag)), "ROLLBACK"))
+      .sw_set_err(st, paste("the server answered COMMIT with ROLLBACK: the transaction",
+                            "was rolled back, not committed (SQLSTATE 40000)"), "40000")
+    st$n_done <- st$n_done + 1L
     # (#237) The transaction state follows the tags in stream order, so
     # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
     # COMMIT WORK and ROLLBACK WORK give the bare tags.
