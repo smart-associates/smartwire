@@ -48,7 +48,7 @@ public class SmartWirePreparedStatementLiteralTest {
                 check(e.getMessage().contains("NaN and infinity"), "refusal message for " + v + ": " + e.getMessage());
             }
         }
-        check(SmartWirePreparedStatement.literal(12.5d).equals(" 12.5"), "control: finite double renders");
+        check(SmartWirePreparedStatement.literal(12.5d).equals(" CAST('12.5' AS DOUBLE PRECISION)"), "control: finite double renders");
         // #268: past 38 plain digits the value goes as a cast of its exact text.
         check(SmartWirePreparedStatement.literal(Double.MAX_VALUE).equals(" CAST('" + Double.MAX_VALUE + "' AS DOUBLE PRECISION)"), "control: max double renders");
     }
@@ -75,7 +75,7 @@ public class SmartWirePreparedStatementLiteralTest {
         check(SmartWirePreparedStatement.literal(5L).equals(" 5"), "long with a leading space");
         check(SmartWirePreparedStatement.literal(new java.math.BigDecimal("-1.50")).equals(" -1.50"),
                 "decimal with a leading space");
-        check(SmartWirePreparedStatement.literal(-2.5d).equals(" -2.5"), "double with a leading space");
+        check(SmartWirePreparedStatement.literal(-2.5d).equals(" CAST('-2.5' AS DOUBLE PRECISION)"), "double with a leading space");
         check(SmartWirePreparedStatement.literal(true).equals("true"), "boolean stays bare");
     }
 

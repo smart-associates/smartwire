@@ -2,6 +2,15 @@
 
 ## 0.2.8 (December 2026)
 
+- **Fixed: three PreparedStatement setters changed the value or its type (#358).**
+  `setTime` now sends the milliseconds (before: `10:11:12.345` was stored as
+  `10:11:12`). `setDouble` now always sends `CAST('<text>' AS DOUBLE
+  PRECISION)`, so `SELECT ? / 3` is DOUBLE PRECISION, not NUMERIC 0.333333.
+  `setObject(i, x, targetSqlType)` and `setObject(i, x, type, scale)` now
+  convert x to the target type; a value that does not convert fails with
+  SQLSTATE 22018 (22007 for a date or time), and an unsupported type with
+  `SQLFeatureNotSupportedException`. `setObject` with a `LocalDate`,
+  `LocalTime` or `LocalDateTime` binds a DATE, TIME or TIMESTAMP.
 - **Fixed: result columns reported precision 0 (#281).**
   `ResultSetMetaData.getPrecision`, `getScale` and `getColumnDisplaySize`
   now give the declared NUMERIC(p,s) and the character and binary lengths
