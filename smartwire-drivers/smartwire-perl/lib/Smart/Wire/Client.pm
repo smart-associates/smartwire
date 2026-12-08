@@ -1027,6 +1027,10 @@ sub _run_query {
                 # own. The load failed: report the local reason, and keep the
                 # connection. The server rolled back an open transaction.
                 $self->{tx_failed} = 1 if $self->{in_tx};
+                # #329: set the same flags as the 'E' path, or query_multi names
+                # the wrong statement (it reads failed_statement).
+                $self->{server_error} = 1;
+                $self->{failed_statement} = @results + 1;
                 Carp::croak(_load_fail_text($lf, undef));
             }
             push @results, $res if $res;    # rows but no tag (not seen live)

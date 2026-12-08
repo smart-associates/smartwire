@@ -150,6 +150,25 @@ sub read_sql { my ($m) = @_; my $sql = ''; while ($sql !~ /\0$/) { my $g = sysre
     });
     print "ok #329 BEGIN + guard close: closed_in_transaction\n";
 }
+# ---- 2. Z-only path: the failed statement is named for query_multi
+{
+    my $sc = sub {
+        my ($m, $rep, $rd) = @_;
+        read_sql($m);
+        syswrite($m, ok_tag('SELECT 1') =~ s/Z.*\z//sr);    # tag of statement 1 only
+        syswrite($m, l_request("$tmp/pl329_missing3.txt"));
+        $rd->($m, 4); syswrite($m, pack('N', 1) . pack('l>', 4096)); $rd->($m, 12);
+        syswrite($m, answer_z_only());
+    };
+    run($sc, sub {
+        my ($self) = @_;
+        eval { $self->query_multi('SELECT 1; INSERT INTO t SELECT * FROM EXTERNAL x') };
+        check($@ =~ /statement 2 of the text failed/ && $@ =~ /external table load failed/,
+              "Z-only: query_multi names statement 2: $@");
+        check($self->{server_error}, 'Z-only: server_error is set');
+    });
+    print "ok #329 Z-only path: failed statement named\n";
+}
 # ---- 3. read error after a DATA block: DATA, then the fixed frame, no DONE
 {
     no warnings 'redefine';
