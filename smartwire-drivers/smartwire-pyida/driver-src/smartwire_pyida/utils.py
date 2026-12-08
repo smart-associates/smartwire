@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: quote_identifier, quote_names,
 # quote_string and sql_literal, the one place where a name or a value becomes
-# SQL.
+# SQL; set_autocommit no longer drives IdaDataBase (#232).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -162,8 +162,13 @@ def set_verbose(is_verbose):
 
 def set_autocommit(is_autocommit):
     """
-    Set the environment variable “AUTCOMMIT” to ‘TRUE’ or ‘FALSE’. If it is set 
-    to ‘TRUE’, all operations are committed automatically.
+    Set the environment variable “AUTOCOMMIT” to ‘True’ or ‘False’.
+
+    Smart Associates (#232): kept only for old code that calls it. The
+    variable has no effect on an IdaDataBase: each connection keeps the
+    autocommit mode that its constructor got. IdaDataBase no longer calls
+    this function, because a process-wide value let the last connection
+    opened decide the commit of all of them.
     """
     if is_autocommit is True:
         os.environ['AUTOCOMMIT'] = 'True'
