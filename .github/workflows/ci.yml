@@ -455,6 +455,8 @@ jobs:
         with: {version: "1"}
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/logfile_522_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/local_data_dir_51_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl

@@ -2347,8 +2347,30 @@ function ext_receive_log(c::Connection)
     # A refusal must NOT return early: the log stream is already in flight and
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
-    log_to = checked_ext_path(c, joinpath(dir, String(name) * suffix))
-    io = open_ext_write(c, log_to)
+    log_path = joinpath(dir, String(name) * suffix)
+    # (#522) With local_data_dir set, the server's log directory (/tmp by
+    # default) lies outside it. Containment would refuse it and fail a load
+    # that the server had already committed, so a retry would load the rows
+    # twice. Write the same base name INSIDE local_data_dir instead. A log file
+    # is a courtesy: when it cannot be written, skip it with a warning and never
+    # fail the load (the Go #333 rule).
+    c.local_data_dir === nothing || (log_path = joinpath(c.local_data_dir, basename(log_path)))
+    prev_refused = c.ext_refused
+    log_to = checked_ext_path(c, log_path)
+    io = try
+        open_ext_write(c, log_to)
+    catch e
+        # An open that fails (a directory with that name, no rights): the log
+        # stream is in flight, so drain it into the null device below.
+        c.ext_refused = prev_refused
+        @warn "smartwire: the server's log file \"$log_path\" was not written: $(sprint(showerror, e))"
+        open(Sys.iswindows() ? "NUL" : "/dev/null", "a")
+    end
+    if c.ext_refused !== prev_refused
+        why = c.ext_refused
+        c.ext_refused = prev_refused          # a log problem must not fail the load
+        @warn "smartwire: the server's log file \"$log_path\" was not written: $why"
+    end
     try
         while true
             n = read_i32(c)
