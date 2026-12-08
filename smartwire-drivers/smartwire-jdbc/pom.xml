@@ -213,6 +213,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true">
                   <env key="LC_ALL" value="C.UTF-8"/>
                 </java>
+                <java classname="biz.smartassociates.smartwire.jdbc.LogOutside350Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.MemLoad184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.ExtBatch184Test"
@@ -240,6 +242,10 @@
                 <java classname="biz.smartassociates.smartwire.jdbc.Meta320Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Binary331Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.proto.Decode357Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Meta347Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Props348Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>

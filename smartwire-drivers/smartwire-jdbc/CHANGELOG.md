@@ -2,6 +2,20 @@
 
 ## 0.2.8 (December 2026)
 
+- **Fixed: wrong INTERVAL, BC date and NCHAR values from table rows (#357).**
+  A negative interval kept its sign only in the day part, and lost it
+  completely with no day part. A BC date or timestamp read as year 0 or a
+  negative year, and `getDate` returned the AD date for 1 BC. NCHAR(n)
+  padded to n/4 characters. Now `getString` gives the server text
+  (`-04:05:06`, `0044-03-15 BC`, `abc` + 7 blanks for NCHAR(10)), and
+  `getDate`, `getTimestamp` and `getObject` throw SQLSTATE 22007 for a BC
+  value. The interval text now has no zero parts (`1 day`, not
+  `1 days 00:00:00`), as the server prints it.
+- **Changed: metadata matches names with case (#347).** `getTables`,
+  `getColumns`, `getSchemas`, `getProcedures`, `getPrimaryKeys` and the key
+  calls compare the name as NPS stores it. Before, a quoted lower-case table
+  and its upper-case namesake gave the columns and keys of both. A caller
+  that passed `t` for the table `T` must now pass `T`, as JDBC requires.
 - **Changed: an unknown connection property key is now refused (#348).**
   Keys match without case, so `sslverify=full` and `securitylevel=3` now
   work. Before, the driver ignored them and logged in without TLS. A key
