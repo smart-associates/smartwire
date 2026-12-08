@@ -40,8 +40,8 @@ $nz->close();
 ```
 
 `connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS),
-`libPath`, `localDataDir`, `sslVerify` and `sslRootCert`. `connectKerberos()`
-takes the same last four.
+`libPath`, `localDataDir`, `sslVerify`, `sslRootCert` and
+`requireForwardSecrecy`. `connectKerberos()` takes the same last five.
 
 `localDataDir` turns on external-table file containment. The appliance names
 the client file for each external-table load, unload and log transfer. With
@@ -69,6 +69,37 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
 ```
 
 Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
+
+## TLS forward secrecy (#134) and the TLS floor (#179)
+
+NPS 7.2 picks TLS 1.2 `AES256-SHA256`: a static RSA key exchange. Anyone who
+records such a session and later gets the appliance's RSA private key can
+decrypt it. NPS 11.2 picks `ECDHE-RSA-AES256-GCM-SHA384`, which is forward
+secret.
+
+```php
+$nz = SmartWire::connect($host, 'DB', $user, $password, securityLevel: 3,
+                         requireForwardSecrecy: true);
+// NPS 7.2: SmartWireException "TLS session has no forward secrecy (protocol
+// TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..."
+print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forward_secret' => true]
+```
+
+- Default (`requireForwardSecrecy: false`): the driver connects, and
+  libsmartwire writes ONE warning per connection to stderr. `tlsInfo()` gives
+  the same fact (`forward_secret`), or `null` on a cleartext connection.
+- `requireForwardSecrecy: true`: libsmartwire closes a non-forward-secret
+  session after the TLS handshake, BEFORE it sends the user name, the
+  password or a Kerberos token. The option also demands TLS. At
+  `securityLevel: 0` it asks for TLS like level 2. When the server declines
+  TLS, connect() throws before any login byte, and `securityLevel: 1` throws
+  before any network I/O.
+- libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
+  (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
+- These calls need libsmartwire 0.2.8 or later (`SmartWire::MIN_LIBRARY_VERSION`),
+  which has `smartwire_connect_opts_flags` (#134). With an older library,
+  every connect throws a `SmartWireException` that names the library path,
+  its version and the missing function.
 
 ## Query timeout (#188)
 

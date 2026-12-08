@@ -109,12 +109,20 @@ build/anon_tls_test: test/anon_tls_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/anon_tls_test.c $(LDLIBS)
 
-# (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
-# AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
+build/forward_secrecy_test: test/forward_secrecy_test.c test/fake_tls_appliance.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/forward_secrecy_test.c $(LDLIBS)
+
+build/tls_floor_test: test/tls_floor_test.c test/fake_tls_appliance.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/tls_floor_test.c $(LDLIBS)
+
 build/cancel_test: test/cancel_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/cancel_test.c -ldl -lpthread
 
+# (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
+# AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
 build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/krb_mutual_test.c -ldl
@@ -162,6 +170,9 @@ build/krb_e2e: test/krb_e2e.c build/libsmartwire.a
 # are actually ENFORCED (GH #3, GH #5). Needs SMARTWIRE_TEST_HOSTS and the
 # appliance certificates on disk, so it is opt-in like krb_e2e above rather
 # than part of either default target: `make build/verify_e2e`.
+build/tls_policy_e2e: test/tls_policy_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/tls_policy_e2e.c build/libsmartwire.a $(LDLIBS)
+
 build/cancel_e2e: test/cancel_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/cancel_e2e.c build/libsmartwire.a $(LDLIBS) -lpthread
 
@@ -184,12 +195,13 @@ build/protocol_sync_e2e: test/protocol_sync_e2e.c build/libsmartwire.a
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
-       build/cancel_test
+       build/forward_secrecy_test build/tls_floor_test build/cancel_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
-	./build/protocol_sync_test && ./build/cancel_test
+	./build/protocol_sync_test && ./build/forward_secrecy_test && \
+	./build/tls_floor_test && ./build/cancel_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

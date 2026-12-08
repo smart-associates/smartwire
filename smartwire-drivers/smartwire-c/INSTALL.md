@@ -75,7 +75,7 @@ does this for you).
 #include <stdio.h>
 
 int main(void) {
-    char err[256];
+    char err[512];
     smartwire_conn *c = smartwire_connect("your-appliance-host", 5480,
                             "DEVELOPMENT", "admin", "yourpassword", 0,
                             err, sizeof err);

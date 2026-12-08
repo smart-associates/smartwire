@@ -270,9 +270,12 @@ every upgrade and add a certificate check to post-upgrade validation.
 
 **On NPS 7.x you may have to enable TLS 1.2 explicitly — this one is worth
 checking first.** A 7.2 rack we tested refused the handshake with `unsupported
-protocol` *before any certificate was considered*, and it was not the client's
-fault: we permit legacy protocol versions and low-strength parameters
-deliberately, and a permissive OpenSSL configuration did not help either.
+protocol` *before any certificate was considered*. At that time the client
+permitted legacy protocol versions and low-strength parameters, and a
+permissive OpenSSL configuration did not help either. Since #179 the C library
+(and the PHP driver, which uses it) offers TLS 1.2 or later only, at OpenSSL
+security level 1. Against such a rack it fails with "the server offers no TLS
+1.2"; the server-side fix below is then the only way to get TLS.
 
 The cause is that NPS 7.x has explicit per-protocol switches in
 `$NZ_DATA_DIR/postgresql.conf`, and on that rack **none of them were set**. A

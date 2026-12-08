@@ -55,4 +55,29 @@ for (v, name) in (("1.0", "TLS 1.0"), ("1.1", "TLS 1.1"))
     println("ok #179 $name-only server refused, the error names the fix")
 end
 
+# Non-TLS bytes after 'S' (a plaintext 'E' frame, a proxy, the wrong port):
+# OpenSSL says "wrong version number" or "record layer failure". That is not a
+# TLS version problem, so the error must not name enable_tls_v12.
+let
+    proc = open(`python3 -I $HELPER --cipher AES256-SHA256 --tls plain`, "r")
+    first = readline(proc)
+    startswith(first, "PORT ") || error("helper did not start: $first")
+    port = parse(Int, split(first)[2])
+    err = nothing
+    try
+        c = SmartWire.connect(; host="127.0.0.1", port=port, database="D", user="u",
+                              password="p", security_level=2)
+        SmartWire.close(c)
+    catch e
+        err = e
+    end
+    readline(proc)
+    wait(proc)
+    msg = err === nothing ? "no error" : sprint(showerror, err)
+    check(!occursin("enable_tls_v12", msg), "non-TLS answer: the error must not name enable_tls_v12, got: $msg")
+    check(occursin("non-TLS bytes after accepting TLS; check the host and port", msg),
+          "non-TLS answer: the error must say to check the host and port, got: $msg")
+    println("ok #179 non-TLS bytes after S: no enable_tls_v12 text, the error names host and port")
+end
+
 exit(failures == 0 ? 0 : 1)

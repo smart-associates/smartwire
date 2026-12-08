@@ -3090,13 +3090,48 @@ static int tls_require_peer_cert(smartwire_conn *c)
     return 0;
 }
 
+/* (#134) 1 when the session key exchange is forward secret, else 0.
+ * TLS 1.3 has only (EC)DHE key exchanges (OpenSSL reports NID_kx_any).
+ * In TLS 1.2 a static RSA key exchange (NID_kx_rsa, for example
+ * AES256-SHA256, which NPS 7.2 picks) and the PSK/SRP exchanges keep no
+ * ephemeral key: whoever gets the server's long-term key can decrypt a
+ * recorded session. So only the ephemeral exchanges count as forward secret. */
+static int tls_session_forward_secret(SSL *ssl)
+{
+    if (SSL_version(ssl) >= TLS1_3_VERSION) return 1;
+    const SSL_CIPHER *ci = SSL_get_current_cipher(ssl);
+    if (!ci) return 0;
+    switch (SSL_CIPHER_get_kx_nid(ci)) {
+    case NID_kx_ecdhe: case NID_kx_dhe:
+    case NID_kx_ecdhe_psk: case NID_kx_dhe_psk:
+    case NID_kx_any:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* (#134) Emitted once per CONNECTION, unlike the unverified-TLS warning:
+ * each session is a separate recording risk, and the owner decision is one
+ * warning per connection. stderr is the channel the library already uses for
+ * its other TLS warning; the program can read the same fact from
+ * smartwire_tls_forward_secret(). No secret is written. */
+static void warn_no_forward_secrecy(SSL *ssl)
+{
+    fprintf(stderr, "smartwire: WARNING - TLS session without forward secrecy "
+            "(%s %s): a recorded session can be decrypted later with the "
+            "server's RSA key; set require_forward_secrecy "
+            "(SMARTWIRE_REQUIRE_FORWARD_SECRECY) to refuse such sessions\n",
+            SSL_get_version(ssl), SSL_get_cipher_name(ssl));
+}
+
 #endif /* !SMARTWIRE_NO_TLS */
 
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
                     const char *user, const char *password, int use_krb5,
                     int security_level, const char *ssl_verify,
                     const char *ssl_root_cert, const char *local_data_dir,
-                    char *errbuf, size_t errlen)
+                    unsigned int flags, char *errbuf, size_t errlen)
 {
 #define FAIL(...) do { \
         snprintf(errbuf, errlen, __VA_ARGS__); \
@@ -3106,12 +3141,29 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     smartwire_conn *c = NULL;
     int fd = -1;
     if (port <= 0) port = 5480;
+    /* (#134 amendment) The flag demands TLS: cleartext is worse than a
+     * non-forward-secret TLS session. security_level 1 never asks for TLS,
+     * so refuse it before any network I/O. */
+#define SW_FS_NEEDS_TLS "require_forward_secrecy needs a TLS session, but the " \
+        "server declined TLS (or the security level allows cleartext); the " \
+        "connection was closed before authentication."
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 1) {
+        snprintf(errbuf, errlen, "%s (security_level 1 never asks for TLS; "
+                 "use security_level 3)", SW_FS_NEEDS_TLS);
+        return NULL;
+    }
+    /* (#134 amendment 2) At "prefer unsecured" the server would answer 'N'
+     * even when it offers TLS, and the flag would refuse a server that can
+     * do TLS. So ask for TLS like "prefer secured" (2). */
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 0)
+        security_level = 2;
 #ifdef SMARTWIRE_NO_TLS
     /* Accepted and ignored in the zero-dependency build: there is no TLS path
      * to verify, and the server-requires-TLS case already fails explicitly
      * below. Keeping the parameters means one signature for both variants. */
     (void)ssl_verify;
     (void)ssl_root_cert;
+    (void)flags;   /* the cleartext checks of the flag below apply in both builds */
 #endif
 
     /* resolve + connect */
@@ -3190,8 +3242,8 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         /* GH #3. Verification is OPT-IN, and the reason is compatibility rather
          * than preference: appliances ship SELF-SIGNED certificates, so
          * verifying by default would break every existing security_level 2/3
-         * connection the moment someone upgraded the library. Security level 0
-         * accepts the weak certs old NPS 7 racks present. */
+         * connection the moment someone upgraded the library. Security level 1
+         * still accepts the RSA-1024/MD5 certificate of a stock NPS 7 rack (#179). */
         int verify_mode = tls_verify_mode(ssl_verify, ssl_root_cert);
         if (verify_mode < 0)
             FAIL("ssl_verify must be \"none\", \"ca\" or \"full\" (got \"%s\"). "
@@ -3201,36 +3253,33 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                  ssl_verify);
         c->ssl_ctx = SSL_CTX_new(TLS_client_method());
         if (!c->ssl_ctx) FAIL("SSL_CTX_new failed");
-        /* Talk to appliances as they actually are, not as a modern default
-         * assumes. Measured live: one 7.2 rack offers a protocol version that
-         * OpenSSL 3 declines outright ("unsupported protocol") before any
-         * certificate is even considered, so the connection failed at
-         * securityLevel 2/3 and the caller's only remaining option was
-         * PLAINTEXT. Refusing legacy TLS here does not produce a more secure
-         * connection, it produces an unencrypted one.
+        /* (#179) The floor is TLS 1.2 and OpenSSL security level 1.
+         * Measured 2026-12-07 on both lab appliances (NPS 7.2 and 11.2):
+         * both negotiate TLS 1.2, both REFUSE TLS 1.0 and 1.1, and both
+         * connect at security level 1 and 2. Level 0 and TLS 1.0 were set
+         * for an old 7.2 rack that offered nothing better; that rack had no
+         * enable_tls_v12 in postgresql.conf (TLS-CERTIFICATES.md section 5
+         * gives the fix on the server side).
          *
-         * security level 0 permits the small RSA/DH parameters and MD5/SHA-1
-         * signatures these racks use; the explicit minimum version re-enables
-         * the older protocol versions that OpenSSL 3 and distribution crypto
-         * policies disable by default. Both are deliberate compatibility
-         * choices, and neither weakens VERIFICATION: ssl_verify still decides
-         * whether the certificate is checked. What they buy is that the
-         * encrypted path is available at all on every generation. */
-        SSL_CTX_set_security_level(c->ssl_ctx, 0);
-        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_VERSION);
-        /* @SECLEVEL=0 in the cipher string is also required: on distributions
-         * whose default cipher list has the level baked in, set_security_level()
-         * alone leaves no acceptable ciphersuite for these servers. */
+         * Level 1 still accepts the stock NPS 7.x certificate (RSA 1024 with
+         * an MD5 signature), with ssl_verify "none" and with the certificate
+         * pinned ("ca"); tls_floor_test proves both. It refuses RSA keys
+         * below 1024 bits, suites below 80 bits and the anonymous (aNULL)
+         * suites. None of these choices changes VERIFICATION: ssl_verify
+         * still decides whether the certificate is checked. */
+        SSL_CTX_set_security_level(c->ssl_ctx, 1);
+        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION);
+        /* @SECLEVEL=1 in the cipher string as well: on distributions whose
+         * default cipher list has a level baked in, set_security_level()
+         * alone does not decide the level. */
         /* (#40) "ALL" alone includes the anonymous (aNULL) suites. An
          * anonymous suite sends no Certificate message, so SSL_VERIFY_PEER has
-         * nothing to reject and ssl_verify was silently bypassed. SECLEVEL=0
-         * relaxes key, hash and protocol strength only, never authentication.
-         * ssl_verify=none asks for encryption without authentication, so it
-         * keeps the anonymous suites an old appliance may need; !eNULL keeps
-         * encryption mandatory in every mode. */
+         * nothing to reject and ssl_verify was silently bypassed. The cipher
+         * list therefore excludes aNULL whenever verification is requested;
+         * !eNULL keeps encryption mandatory in every mode. */
         SSL_CTX_set_cipher_list(c->ssl_ctx, verify_mode == TLS_VERIFY_NONE
-                                ? "ALL:!eNULL:@SECLEVEL=0"
-                                : "ALL:!aNULL:!eNULL:@SECLEVEL=0");
+                                ? "ALL:!eNULL:@SECLEVEL=1"
+                                : "ALL:!aNULL:!eNULL:@SECLEVEL=1");
         if (verify_mode == TLS_VERIFY_NONE) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
             warn_unverified_tls_once();
@@ -3316,12 +3365,47 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 unsigned long ec = ERR_peek_last_error();
                 char ebuf[256] = "";
                 if (ec) ERR_error_string_n(ec, ebuf, sizeof ebuf);
-                FAIL("TLS handshake failed with %s%s%s. Old appliances offer "
-                     "legacy protocol versions and weak DH/RSA parameters that "
-                     "modern OpenSSL declines by default; if this reports an "
-                     "unsupported protocol or a key/DH size, the client policy "
-                     "is refusing the server rather than the server refusing us.",
-                     host, ec ? ": " : "", ebuf);
+                /* (#179) The fix comes FIRST and the text stays short, so a
+                 * caller's 256-byte errbuf still holds it. A protocol-version
+                 * failure (by reason code, or by text for a reason this
+                 * OpenSSL names differently) means the server offers nothing
+                 * from TLS 1.2 up. */
+                int reason = ec ? ERR_GET_REASON(ec) : 0;
+                /* (#179 review) "wrong version number" and "record layer
+                 * failure" mean that the server sent non-TLS bytes after 'S'
+                 * (a cleartext error frame, a proxy, the wrong port), not an
+                 * old TLS version: enable_tls_v12 does not fix that. The
+                 * same split as the other drivers. Checked FIRST. */
+                int not_tls = reason == SSL_R_WRONG_VERSION_NUMBER
+                    || reason == SSL_R_WRONG_SSL_VERSION
+                    || reason == SSL_R_PACKET_LENGTH_TOO_LONG
+                    || reason == SSL_R_HTTP_REQUEST
+#ifdef SSL_R_RECORD_LAYER_FAILURE
+                    || reason == SSL_R_RECORD_LAYER_FAILURE
+#endif
+                    || strstr(ebuf, "wrong version number")
+                    || strstr(ebuf, "record layer failure")
+                    || strstr(ebuf, "packet length too long")
+                    || strstr(ebuf, "http request");
+                int proto_err = !not_tls && (reason == SSL_R_UNSUPPORTED_PROTOCOL
+                    || reason == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION
+                    || reason == SSL_R_NO_PROTOCOLS_AVAILABLE
+                    || reason == SSL_R_VERSION_TOO_LOW
+                    || strstr(ebuf, "unsupported protocol")
+                    || strstr(ebuf, "protocol version")
+                    || strstr(ebuf, "no protocols available")
+                    || strstr(ebuf, "version too low"));
+                if (not_tls)
+                    FAIL("TLS handshake failed: the server answered with non-TLS "
+                         "bytes after accepting TLS; check the host and port "
+                         "(%s:%d). OpenSSL: %s", host, port, ebuf);
+                if (proto_err)
+                    FAIL("TLS handshake failed: the server offers no TLS 1.2 "
+                         "(NPS 7.x: set enable_tls_v12 = true in postgresql.conf "
+                         "and restart; see TLS-CERTIFICATES.md). OpenSSL: %s",
+                         ebuf);
+                FAIL("TLS handshake failed with %s. OpenSSL: %s",
+                     host, ec ? ebuf : "(no detail)");
             }
         }
         /* (#40) Defence in depth behind the cipher list: with verification
@@ -3329,6 +3413,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * peer certificate that verified. */
         if (verify_mode != TLS_VERIFY_NONE && tls_require_peer_cert(c))
             FAIL("%s", c->err);
+        /* (#134) Forward secrecy, checked HERE: after the handshake and
+         * before step 4 sends the user name and step 5 the password or the
+         * Kerberos token. A refusal closes the socket with nothing sent. */
+        if (!tls_session_forward_secret(c->ssl)) {
+            if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY)
+                FAIL("TLS session has no forward secrecy (protocol %s, cipher "
+                     "%s); require_forward_secrecy refuses it. No authentication "
+                     "message was sent.",
+                     SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl));
+            warn_no_forward_secrecy(c->ssl);
+        }
 #endif
     } else if (sec == 'N') {
         /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
@@ -3346,6 +3441,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
                  "requires a secured session; refusing to continue in "
                  "cleartext", why);
+        /* (#134 amendment) the same for require_forward_secrecy, before
+         * the USER message */
+        if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) FAIL("%s", SW_FS_NEEDS_TLS);
     } else {
         FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
     }
@@ -3496,14 +3594,29 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
     /* Password auth stays the default and the zero-configuration path: nothing
      * Kerberos-related is loaded or attempted for this entry point. */
     return nz_connect(host, port, database, user, password, 0,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
 {
+    return smartwire_connect_opts_flags(o, 0, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
+                    unsigned int flags, char *errbuf, size_t errlen)
+{
     if (!o) {
         snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        return NULL;
+    }
+    /* An unknown bit is a protection this library does not have: fail
+     * instead of connecting without it. */
+    if (flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY) {
+        snprintf(errbuf, errlen, "smartwire_connect_opts_flags: unknown flag "
+                 "bits 0x%x (this library knows 0x%x)",
+                 flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY,
+                 SMARTWIRE_REQUIRE_FORWARD_SECRECY);
         return NULL;
     }
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
@@ -3511,7 +3624,7 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
     return nz_connect(o->host, o->port, o->database, o->user,
                       o->kerberos ? NULL : o->password, o->kerberos,
                       o->security_level, o->ssl_verify, o->ssl_root_cert,
-                      o->local_data_dir, errbuf, errlen);
+                      o->local_data_dir, flags, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
@@ -3522,7 +3635,7 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
      * an IP address or short name yields "Server not found in Kerberos
      * database" from the KDC, which krb_fail explains. */
     return nz_connect(host, port, database, user, NULL, 1,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 void smartwire_close(smartwire_conn *c)
@@ -3587,6 +3700,36 @@ char *smartwire_tls_peer_cert_pem(smartwire_conn *c)
     if (bio) BIO_free(bio);
     X509_free(cert);
     return out;
+#endif
+}
+
+const char *smartwire_tls_protocol(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_version(c->ssl) : NULL;
+#endif
+}
+
+const char *smartwire_tls_cipher(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_cipher_name(c->ssl) : NULL;
+#endif
+}
+
+int smartwire_tls_forward_secret(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return -1;
+#else
+    return c && c->ssl ? tls_session_forward_secret(c->ssl) : -1;
 #endif
 }
 

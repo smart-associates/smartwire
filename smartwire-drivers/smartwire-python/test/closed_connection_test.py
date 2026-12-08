@@ -195,8 +195,10 @@ def test_every_socket_file_is_wrapped():
             assert chunk.rstrip().endswith("_usock"), name
             assert "_ExactFile(" in chunk[-60:], (
                 "%s: a makefile() result is not wrapped in _ExactFile" % name)
-    assert sites == 2, sites
-    print("ok   both makefile() sites are wrapped in _ExactFile")
+    # The connect, the TLS upgrade, and the new reader after a socket
+    # timeout at a message boundary (#188).
+    assert sites == 3, sites
+    print("ok   all 3 makefile() sites are wrapped in _ExactFile")
 
 
 def test_timeout_zero_is_refused_before_any_socket():

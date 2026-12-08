@@ -94,6 +94,20 @@ sub _warn_unverified_tls_once {
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
 
+use constant TLS_VERSIONS => 'SSLv23:!SSLv2:!SSLv3:!TLSv1:!TLSv1_1';    # TLS 1.2 and later
+use constant TLS_CIPHERS  => 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:'
+                           . 'AES128-SHA256:AES256-SHA:AES128-SHA@SECLEVEL=1';
+use constant TLS_FLOOR_FIX => 'set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart';
+# Only a real version refusal names the fix. "wrong version number" and
+# "record layer failure" mean the server sent non-TLS bytes after 'S' (a
+# plaintext 'E' frame, a proxy, the wrong port), not an old TLS version.
+use constant TLS_VERSION_FAILURE =>
+    qr/protocol version|unsupported protocol|version too low|no protocols available/i;
+use constant TLS_NOT_TLS =>
+    qr/wrong version number|record layer failure|packet length too long|http request/i;
+use constant TLS_NOT_TLS_TEXT =>
+    'the server answered with non-TLS bytes after accepting TLS; check the host and port';
+
 # #134: true when a TLS session with this protocol and OpenSSL cipher name
 # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3 only an ephemeral
 # (EC)DHE key exchange has it; RSA key exchange (for example AES256-SHA256,
@@ -198,9 +212,11 @@ sub connect {
         # against a passive observer but NO protection against an active
         # man-in-the-middle, so it warns once per process.
         #
-        # SECLEVEL=0 accepts the weak certificates old NPS 7 racks present
-        # (OpenSSL's modern defaults reject them outright). That governs
-        # PARAMETER STRENGTH, not whether the certificate is checked.
+        # #179: TLS 1.2 is the floor and the OpenSSL security level is 1,
+        # never 0. The static-RSA AES suites stay in the list: NPS 7.2
+        # negotiates AES256-SHA256. A rack that offers only TLS 1.0 is refused
+        # with the fix. The security level governs PARAMETER STRENGTH, not
+        # whether the certificate is checked.
         my $mode = lc($o{ssl_verify} // 'none');
         $mode =~ s/^\s+|\s+$//g;
         my $root = $o{ssl_root_cert};
@@ -214,7 +230,7 @@ sub connect {
           . "appliance certificate.")
             unless $mode =~ /^(none|ca|full)$/;
 
-        my %ssl = (SSL_cipher_list => 'DEFAULT@SECLEVEL=0');
+        my %ssl = (SSL_version => TLS_VERSIONS, SSL_cipher_list => TLS_CIPHERS);
         if ($mode eq 'none') {
             $ssl{SSL_verify_mode} = IO::Socket::SSL::SSL_VERIFY_NONE();
             _warn_unverified_tls_once();
@@ -240,6 +256,11 @@ sub connect {
         }
         unless (IO::Socket::SSL->start_SSL($self->{s}, %ssl)) {
             my $err = IO::Socket::SSL::errstr();
+            Carp::croak("TLS handshake failed: " . TLS_NOT_TLS_TEXT . " ($err).")
+                if $err =~ TLS_NOT_TLS;
+            Carp::croak("TLS handshake failed: the server offers no TLS 1.2 or later ($err). "
+                . "This driver needs TLS 1.2: on the appliance, " . TLS_FLOOR_FIX . '.')
+                if $err =~ TLS_VERSION_FAILURE;
             Carp::croak("TLS handshake failed: $err") if $mode eq 'none';
             Carp::croak(
                 "TLS certificate verification failed for $o{host} (ssl_verify=$mode): $err. "

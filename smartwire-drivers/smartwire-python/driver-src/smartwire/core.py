@@ -1388,6 +1388,17 @@ def _add_notice(cursor, notice):
         total -= len(notices.pop(0))
 
 
+class _DiscardFile(object):
+    """#195: the sink of an unload whose file could not be opened. It reads
+    nothing back and keeps no byte; the statement fails after 'Z'."""
+
+    def write(self, data):
+        return len(data)
+
+    def close(self):
+        pass
+
+
 def _is_tls_socket(sock):
     import ssl
     return isinstance(sock, ssl.SSLSocket)
@@ -1756,6 +1767,10 @@ class Connection():
 
             if unix_sock is None and host is not None:
                 self._usock.connect((host, port))
+                # #188: the cancel dials the address of this socket, not a
+                # new DNS lookup of the host name (unbounded, and
+                # round-robin DNS can reach another server).
+                self._cancel_target = tuple(self._usock.getpeername()[:2])
             elif unix_sock is not None:
                 self._usock.connect(unix_sock)
 
@@ -2142,34 +2157,81 @@ class Connection():
         was sent, False when no statement of this connection runs."""
         return self._cancel_run(None)
 
+    # #188: the number of cancel sends that are in flight. The end of each
+    # statement waits until it is 0 (as Go's finish()), so a cancel that
+    # comes late cannot hit the next statement.
+    _cancel_inflight = 0
+    _pending_interrupt = None
+
+    def _cancel_cv(self):
+        """The Condition on _cancel_lock (made on first use, and again when
+        a test replaces _cancel_lock)."""
+        lock = self._cancel_lock
+        cv = self.__dict__.get("_cancel_cv_pair")
+        if cv is None or cv[0] is not lock:
+            with _EXEC_LOCK_INIT:
+                cv = self.__dict__.get("_cancel_cv_pair")
+                if cv is None or cv[0] is not lock:
+                    cv = (lock, threading.Condition(lock))
+                    self.__dict__["_cancel_cv_pair"] = cv
+        return cv[1]
+
+    def _cancel_done(self, cv):
+        with cv:
+            self._cancel_inflight -= 1
+            cv.notify_all()
+
+    def _wait_cancels(self, cv):
+        """Caller holds cv: wait until no cancel send is in flight, for
+        CANCEL_CONNECT_TIMEOUT at most."""
+        end = _monotonic() + self.CANCEL_CONNECT_TIMEOUT
+        while self._cancel_inflight > 0:
+            left = end - _monotonic()
+            if left <= 0:
+                self.log.warning("a cancel request is still in flight after "
+                                 "%s s: the next statement can get it",
+                                 self.CANCEL_CONNECT_TIMEOUT)
+                return
+            cv.wait(left)
+
     def _cancel_run(self, cursor):
         # cursor None: any run of this connection; else only a run of that
         # cursor (s.9.6.4).
-        with self._cancel_lock:
+        cv = self._cancel_cv()
+        with cv:
             if self._running is None or (
                     cursor is not None and self._running_cursor is not cursor):
                 return False        # s.9.9.4: nothing runs, key or not
             self._require_cancel_key("cancel()")
             ticket = self._cancel_ticket()
-        return self._send_cancel(ticket)
+            self._cancel_inflight += 1
+        try:
+            return self._send_cancel(ticket)
+        finally:
+            self._cancel_done(cv)
 
     def _cancel_if_running(self, seq):
         # The timer thread: cancel only the run that started it (s.9.6.2).
-        with self._cancel_lock:
+        cv = self._cancel_cv()
+        with cv:
             if self._running != seq:
                 return
-            self._timed_out = seq
             ticket = self._cancel_ticket()
+            self._cancel_inflight += 1
         try:
             self._send_cancel(ticket)
         except Exception as exc:
             # s.9.9.3: the statement runs on, and a later error of it is
             # not a timeout.
-            with self._cancel_lock:
-                if self._timed_out == seq:
-                    self._timed_out = None
             self.log.warning("query_timeout: the cancel was not sent, the "
                              "statement runs on: %s", exc)
+        else:
+            # #188: a timeout counts only after a successful send. The end
+            # of the statement waits for this send, so it sees the flag.
+            with cv:
+                self._timed_out = seq
+        finally:
+            self._cancel_done(cv)
 
     def _require_cancel_key(self, what):
         if self._backend_key_data is None:
@@ -2203,17 +2265,39 @@ class Connection():
                 "and can cancel its statements (no data is exposed)")
         target = self._cancel_target
         s = None
+        # #188: one 5 s deadline for connect, send and the wait for EOF.
+        deadline = _monotonic() + self.CANCEL_CONNECT_TIMEOUT
+        addr = target[0] if len(target) == 1 else target
+
+        def left():
+            rest = deadline - _monotonic()
+            if rest <= 0:
+                raise socket.timeout("timed out")
+            return rest
         try:
             if len(target) == 1:
-                addr = target[0]
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(self.CANCEL_CONNECT_TIMEOUT)
+                s.settimeout(left())
                 s.connect(addr)
             else:
-                addr = target
-                s = socket.create_connection(
-                    addr, timeout=self.CANCEL_CONNECT_TIMEOUT)
+                # The target is the numeric peer address of the main
+                # socket: one address, no DNS lookup.
+                s = socket.create_connection(addr, timeout=left())
             s.sendall(packet)
+            # #188 (as libpq): the server closes the cancel socket after it
+            # has applied the cancel. Wait for that EOF, so that a late
+            # cancel cannot hit the next statement of this connection.
+            try:
+                while True:
+                    s.settimeout(left())
+                    if not s.recv(64):
+                        break
+            except socket.timeout:
+                self.log.warning("cancel request for backend pid %s: the "
+                                 "server did not close the cancel socket "
+                                 "in %s s", pid, self.CANCEL_CONNECT_TIMEOUT)
+            except OSError:
+                pass  # a reset: the server closed the socket
         except socket.error as exc:
             self.log.warning("cancel request to %s failed: %s", addr, exc)
             raise InterfaceError("cancel request failed", exc)
@@ -2430,7 +2514,48 @@ class Connection():
         this raises ConnectionClosedError()
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
+
+        #188: when a statement runs on another thread, close() first
+        cancels it and waits until it reached ReadyForQuery (at most
+        DRAIN_SECONDS; the cancel is sent once more at half of it). NPS 7.2
+        restarts when a socket closes under a running query.
         """
+        lock = self._wait_for_running_statement()
+        try:
+            self._close_now()
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _wait_for_running_statement(self):
+        """Returns the busy lock, held, or None."""
+        cancel_lock = getattr(self, "_cancel_lock", None)
+        if cancel_lock is None or getattr(self, "_sock", None) is None:
+            return None
+        lock = self._exec_lock()
+        if lock.acquire(blocking=False):
+            return lock     # no statement runs on another thread
+        half = DRAIN_SECONDS / 2.0
+        for attempt in (1, 2):
+            with cancel_lock:
+                running = getattr(self, "_running", None) is not None
+            if running:
+                self.log.warning("close() while a statement runs on another "
+                                 "thread: the driver cancels it (attempt %d) "
+                                 "and waits for its end", attempt)
+                try:
+                    self._cancel_run(None)
+                except Exception as exc:
+                    self.log.warning("close(): the cancel was not sent: %s",
+                                     exc)
+            if lock.acquire(timeout=half):
+                return lock
+        self.log.warning("close(): the statement on another thread did not "
+                         "end in %s s: the socket is closed under it",
+                         DRAIN_SECONDS)
+        return None
+
+    def _close_now(self):
         try:
             # Byte1('X') - Identifies the message as a terminate message.
             # Int32(4) - Message length, including self.
@@ -2692,8 +2817,9 @@ class Connection():
         try:
             response = self._execute_wire(cursor, query, vals)
         except BaseException as exc:
+            pending = None
             if self._sent and not self._at_z:
-                self._recover_stream(exc)
+                pending = self._recover_stream(exc, query)
             elif (self._sock is not None
                   and isinstance(exc, (ConnectionClosedError, OSError))):
                 # EOF or a socket error outside an answer (for example the
@@ -2715,6 +2841,8 @@ class Connection():
                 self._track_tx()
                 if self.in_transaction:
                     self._tx_failed = True
+            if pending is not None and pending is not exc:
+                raise pending
             raise
         if self._track_tx():
             if self.in_transaction:
@@ -2725,20 +2853,43 @@ class Connection():
                 "rollback()")
         return response
 
-    def _recover_stream(self, exc):
-        """Rule F and F2: an exception came between the send and the 'Z'.
-        When the stream is at a message boundary (a complete message was
-        read, e.g. a decode error, or an interrupt between messages), drain
-        to 'Z' for at most DRAIN_SECONDS. Otherwise, or when the drain
-        fails, close the connection."""
+    def _recover_stream(self, exc, query=None):
+        """Rule F and F2 (#188): an exception came between the send and the
+        'Z'. When the stream is at a message boundary (an interrupt or a
+        socket timeout between messages, or a decode error of a complete
+        message): (1) send the CancelRequest and wait until the server
+        closes the cancel socket, (2) drain to 'Z' for at most
+        DRAIN_SECONDS, (3) close only if that fails. NPS 7.2 restarts the
+        whole system when a client closes its socket while a query runs.
+        A position that is not known (a partial message, an I/O error)
+        still closes at once."""
+        self._pending_interrupt = None
         if self._sock is None:
-            return
+            return None
         drained = False
         why = "the stream position is unknown"
-        if self._pos_known and not isinstance(
-                exc, (OSError, ConnectionClosedError)):
+        timed_out = isinstance(exc, socket.timeout)
+        if self._pos_known and (timed_out or not isinstance(
+                exc, (OSError, ConnectionClosedError))):
             try:
-                drained = self._drain_to_z()
+                if timed_out:
+                    self._reopen_reader()
+                self._cancel_for_drain(exc)
+                resend = None
+                if getattr(self, "_backend_key_data", None) is not None:
+                    # F2 addendum 4: a cancel can be lost (sent before the
+                    # backend started the query). If 'Z' has not come at
+                    # half the drain deadline, send it once more.
+                    resend = threading.Timer(DRAIN_SECONDS / 2.0,
+                                             self._resend_cancel, (exc,))
+                    resend.daemon = True
+                    resend.start()
+                try:
+                    drained = self._drain_to_z()
+                finally:
+                    if resend is not None:
+                        resend.cancel()
+                        resend.join()
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
                 why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
@@ -2746,12 +2897,137 @@ class Connection():
             self.log.warning("statement interrupted by %r; the answer was "
                              "read to its end, the connection stays usable",
                              exc)
-            return
+            self._rollback_interrupted_tx_control(query)
+            return self._pending_interrupt
         self.log.warning("statement interrupted by %r and %s: the "
                          "connection is closed", exc, why)
         self._close_quietly()
         self.in_transaction = False
         self._tx_failed = False
+        return self._pending_interrupt
+
+    def _resend_cancel(self, exc):
+        self.log.warning("no ReadyForQuery at half the drain deadline (%s "
+                         "s): the cancel is sent once more",
+                         DRAIN_SECONDS / 2.0)
+        self._cancel_for_drain(exc)
+
+    def _note_interrupt(self, ki, where):
+        """#188: a second Ctrl-C during the recovery. A close now would
+        close mid-query (NPS 7.2 restarts), so the driver notes it,
+        finishes the recovery within its deadline, then raises it."""
+        self.log.warning("a second interrupt (%r) %s: the driver finishes "
+                         "the drain first, then raises it", ki, where)
+        if self._pending_interrupt is None:
+            self._pending_interrupt = ki
+
+    def _reopen_reader(self):
+        """After a socket timeout the socket file refuses every later read
+        ("cannot read from timed out object"). The timeout came at a
+        message boundary, so its buffer is empty: a new file on the same
+        socket continues the stream."""
+        if not isinstance(self._usock, socket.socket):
+            return  # a test double: its reader still works
+        f = _ExactFile(self._usock.makefile(mode="rwb"))
+        self._sock = f
+        self._read, self._write, self._flush = f.read, f.write, f.flush
+
+    def _cancel_for_drain(self, exc):
+        """#188 step 1: cancel the running query before the drain. The send
+        waits until the server closes the cancel socket (5 s at most), so a
+        late cancel cannot hit the next statement."""
+        if self._backend_key_data is None:
+            self.log.warning("statement interrupted by %r: the server sent "
+                             "no cancel key, so the driver drains without a "
+                             "cancel", exc)
+            return
+        lock = getattr(self, "_cancel_lock", None)
+        if lock is not None:
+            with lock:
+                ticket = self._cancel_ticket()
+        else:
+            ticket = self._cancel_ticket()
+        try:
+            self._send_cancel(ticket)
+        except KeyboardInterrupt as ki:
+            self._note_interrupt(ki, "in the cancel wait")
+        except Exception as cancel_exc:
+            self.log.warning("statement interrupted by %r: the cancel was "
+                             "not sent (%s); the driver drains", exc,
+                             cancel_exc)
+
+    def _start_watchdog(self, seconds):
+        """Rule F2: ONE absolute deadline. A socket timeout bounds only the
+        wait for the next byte, so a server that trickles bytes could hold
+        a read without end. At the deadline the watchdog shuts the socket
+        down: the blocked read gets EOF and the caller closes."""
+        sock = self._usock
+        expired = threading.Event()
+
+        def _expire():
+            expired.set()
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                pass
+        watchdog = threading.Timer(seconds, _expire)
+        watchdog.daemon = True
+        watchdog.start()
+        return watchdog, expired
+
+    @staticmethod
+    def _stop_watchdog(watchdog, expired):
+        """Stop the watchdog and wait for it. Returns True when it fired:
+        then the socket is shut down, whatever the read got."""
+        watchdog.cancel()
+        watchdog.join()
+        return expired.is_set()
+
+    def _rollback_interrupted_tx_control(self, query):
+        """#188: the interrupt hit the driver's own BEGIN or COMMIT. When a
+        transaction is still open after the drain, roll it back (bounded by
+        DRAIN_SECONDS), so the transaction state is never left half done.
+        If that fails, close the connection."""
+        if not (isinstance(query, str)
+                and query.strip().lower() in ("begin", "commit")):
+            return
+        self._track_tx()
+        if not self.in_transaction:
+            return
+        sock = self._usock
+        try:
+            old_timeout = sock.gettimeout()
+        except Exception:
+            old_timeout = None
+        try:
+            try:
+                sock.settimeout(DRAIN_SECONDS)
+            except Exception:
+                pass
+            watchdog, expired = self._start_watchdog(DRAIN_SECONDS)
+            try:
+                self._send_rollback()
+            finally:
+                fired = self._stop_watchdog(watchdog, expired)
+            if fired:
+                raise OperationalError("the ROLLBACK did not finish in %s s"
+                                       % DRAIN_SECONDS)
+            self.log.warning("the interrupt hit %s: the open transaction "
+                             "is rolled back", query.strip().upper())
+        except BaseException as rb_exc:
+            self.log.warning("ROLLBACK after an interrupted %s failed (%r): "
+                             "the connection is closed",
+                             query.strip().upper(), rb_exc)
+            if self._sock is not None:
+                self._close_quietly()
+            self.in_transaction = False
+            self._tx_failed = False
+        finally:
+            try:
+                if self._sock is not None:
+                    sock.settimeout(old_timeout)
+            except Exception:
+                pass
 
     def _drain_to_z(self):
         """Read and discard messages to 'Z'. Command tags are still
@@ -2764,60 +3040,66 @@ class Connection():
             old_timeout = sock.gettimeout()
         except Exception:
             old_timeout = None
-        # Rule F2: ONE absolute deadline for the whole drain. A socket
-        # timeout bounds only the wait for the next byte, so a server that
-        # trickles bytes could hold the drain without end. At the deadline
-        # a watchdog shuts the socket down: the blocked read gets EOF, the
-        # drain fails, and the caller closes the connection.
-        expired = threading.Event()
-
-        def _expire():
-            expired.set()
-            try:
-                socket.socket.shutdown(sock, socket.SHUT_RDWR)
-            except Exception:
-                pass
-        watchdog = threading.Timer(DRAIN_SECONDS, _expire)
-        watchdog.daemon = True
-        watchdog.start()
+        watchdog, expired = self._start_watchdog(DRAIN_SECONDS)
+        at_z = False
         try:
             while True:
                 left = deadline - _monotonic()
                 if left <= 0 or expired.is_set():
-                    return False
+                    break
                 try:
                     sock.settimeout(left)
                 except Exception:
                     pass
-                self._pos_known = True
-                code = self._read(1)
-                self._pos_known = False
-                self._read(4)
-                if code in (READY_FOR_QUERY, b"L"):
-                    if expired.is_set():
-                        return False  # the socket is already shut down
-                    self._at_z = True
-                    self._pos_known = True
-                    return True
-                if code in (b"0", b"A"):
+                try:
+                    result = self._drain_one()
+                except KeyboardInterrupt as ki:
+                    if not self._pos_known:
+                        raise   # a partial message: the caller closes
+                    self._note_interrupt(ki, "during the drain")
                     continue
-                if code == b"Y":
-                    self._read(4)
-                    self._read(i_unpack(self._read(4))[0])
+                if result is None:
                     continue
-                if code in (COMMAND_COMPLETE, ERROR_RESPONSE, ROW_DESCRIPTION,
-                            DATA_ROW, b"X", NOTICE_RESPONSE, b"I", b"P"):
-                    body = self._read(i_unpack(self._read(4))[0])
-                    if code == COMMAND_COMPLETE:
-                        self._record_tag(body)
-                    continue
-                return False
+                at_z = result
+                break
         finally:
-            watchdog.cancel()
+            fired = self._stop_watchdog(watchdog, expired)
             try:
                 sock.settimeout(old_timeout)
             except Exception:
                 pass
+        if not at_z or fired:
+            return False    # a fired watchdog shut the socket down
+        self._at_z = True
+        self._pos_known = True
+        return True
+
+    def _drain_one(self):
+        """Read one message of the drain. Returns True at 'Z', False for a
+        message without a fixed frame here, None to go on. _pos_known is
+        True only between whole messages."""
+        self._pos_known = True
+        code = self._read(1)
+        self._pos_known = False
+        self._read(4)
+        if code in (READY_FOR_QUERY, b"L"):
+            return True
+        if code in (b"0", b"A"):
+            self._pos_known = True
+            return None
+        if code == b"Y":
+            self._read(4)
+            self._read(i_unpack(self._read(4))[0])
+            self._pos_known = True
+            return None
+        if code in (COMMAND_COMPLETE, ERROR_RESPONSE, ROW_DESCRIPTION,
+                    DATA_ROW, b"X", NOTICE_RESPONSE, b"I", b"P"):
+            body = self._read(i_unpack(self._read(4))[0])
+            if code == COMMAND_COMPLETE:
+                self._record_tag(body)
+            self._pos_known = True
+            return None
+        return False
 
     def _track_tx(self):
         """Follow the transaction tags of the last SQL text. Returns True
@@ -2927,11 +3209,15 @@ class Connection():
             server = self.error
         finally:
             if lock is not None:
-                with lock:
-                    self._running = None
-                    self._running_cursor = None
                 if timer is not None:
                     timer.cancel()
+                cv = self._cancel_cv()
+                with cv:
+                    self._running = None
+                    self._running_cursor = None
+                    # #188: a cancel() or timer send that started before
+                    # this point must finish before the next statement.
+                    self._wait_cancels(cv)
         self._finish_result_sets(cursor, failed=server is not None)
         # A timeout only when the timer fired AND the server reports the
         # cancel: during a failed cancel the flag is set, and an unrelated
@@ -3121,11 +3407,31 @@ class Connection():
                     buf = bytearray(i_pack(0))
                     self._write(buf)
                     self._flush()
-                except Exception:
-                    self.log.warning("Error while opening file")
+                except Exception as exc:
+                    # #195: the server waits for this status before it
+                    # sends the data. Before, a failed open sent nothing (a
+                    # hang) and a later 'U' used an unset file handle. Every
+                    # reference port (Go, JDBC, C, .NET) knows only status
+                    # 0, so do as for a refused path (#37): ack 0, send the
+                    # data to nowhere, and raise after 'Z' with the file
+                    # name and the OS error.
+                    self.log.warning("unload: cannot open the file %r: %s",
+                                     fname, exc)
+                    self._ext_refuse("unload: cannot open the file %r: %s"
+                                     % (fname, exc))
+                    fh = _DiscardFile()
+                    self._write(bytearray(i_pack(0)))
+                    self._flush()
 
             if response == b"U":  # handle unload data
+                if fh is None:
+                    # 'U' without an open from 'u': read the data to keep
+                    # the stream in step, keep nothing, and fail at 'Z'.
+                    self._ext_refuse("unload: the server sent data without "
+                                     "naming a file first")
+                    fh = _DiscardFile()
                 self.receiveAndWriteDatatoExternal(fname, fh)
+                fh = None
 
             if response == b"l":
                 self.xferTable()

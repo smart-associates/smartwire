@@ -597,20 +597,24 @@ defmodule SmartWire do
   # years ago. Encryption without verification is what is actually reachable on
   # an untouched appliance, so it stays the default, and the operator is warned
   # once per process rather than silently reassured.
+  @tls_floor_fix "set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"
+
   defp upgrade_tls(%__MODULE__{sock: tcp} = conn, connect_opts) do
     # Idempotent: under a Mix app :ssl is already up (extra_applications),
     # but plain `elixir script.exs` runs need it started explicitly.
     {:ok, _} = Application.ensure_all_started(:ssl)
-    # Old NPS 7 racks negotiate legacy TLS versions and RSA-key-exchange
-    # cipher suites that OTP's modern defaults no longer offer — the
-    # appliance answers the default ClientHello with handshake_failure.
-    # Offer the full range explicitly; verify_none also skips the
-    # signature-strength checks their weak self-signed certs would fail.
-    # TLS 1.3 is offered first (#134): an appliance that supports it gets it,
-    # and an appliance that does not (NPS 7.2 and 11.2 today) still picks
-    # TLS 1.2. The TLS 1.3 suites come in through the same cipher list.
-    versions = [:"tlsv1.3", :"tlsv1.2", :"tlsv1.1", :tlsv1]
-    ciphers = Enum.flat_map(versions, &:ssl.cipher_suites(:all, &1)) |> Enum.uniq()
+    # NPS 7.2 negotiates TLS 1.2 with static-RSA AES suites (AES256-SHA256)
+    # that OTP's default list no longer offers, so the list is built from :all.
+    # #179: TLS 1.2 is the floor, and the suites that OpenSSL security level 1
+    # with DEFAULT drops (RC4, DES, 3DES, MD5) are removed. A rack that offers
+    # only TLS 1.0 is refused with the fix. TLS 1.3 is offered first (#134).
+    versions = [:"tlsv1.3", :"tlsv1.2"]
+
+    ciphers =
+      versions
+      |> Enum.flat_map(&:ssl.cipher_suites(:all, &1))
+      |> Enum.uniq()
+      |> Enum.reject(&(&1.cipher in [:rc4_128, :des_cbc, :"3des_ede_cbc"] or &1.mac == :md5))
     mode =
       connect_opts
       |> Keyword.get(:ssl_verify, "none")
@@ -650,20 +654,53 @@ defmodule SmartWire do
         check_forward_secrecy(ssl, Keyword.get(connect_opts, :require_forward_secrecy, false))
         %{conn | transport: :ssl, sock: ssl}
 
-      {:error, why} when mode == "none" ->
-        raise Error, message: "TLS handshake failed: #{inspect(why)}"
-
       {:error, why} ->
-        raise Error,
-          message:
-            "TLS certificate verification failed for #{conn.host} (ssl_verify=#{mode}): " <>
-              "#{inspect(why)}. Appliances ship certificates that no system trust store " <>
-              "contains - pass ssl_root_cert pointing at the appliance certificate (copy " <>
-              "it from <data-dir>/security/server-cert.pem). A stock appliance certificate " <>
-              "has no subjectAltName and is long expired, so neither ca nor full can pass " <>
-              "against one until it is rotated - use ssl_verify: \"none\" to encrypt " <>
-              "without verifying, which is what an untouched appliance supports."
+        if tls_not_tls?(why) do
+          raise Error,
+            message:
+              "TLS handshake failed: the server answered with non-TLS bytes after accepting " <>
+                "TLS; check the host and port (#{inspect(why)})."
+        end
+
+        if tls_version_failure?(why) do
+          raise Error,
+            message:
+              "TLS handshake failed: the server offers no TLS 1.2 or later (#{inspect(why)}). " <>
+                "This driver needs TLS 1.2: on the appliance, #{@tls_floor_fix}."
+        end
+
+        tls_failed(why, mode, conn.host)
     end
+  end
+
+  # Only a protocol_version alert, sent by either side, means the server has
+  # no TLS 1.2 or later (#179). No text match: an unrelated error must never
+  # get the enable_tls_v12 advice.
+  defp tls_version_failure?({:tls_alert, {:protocol_version, _}}), do: true
+  defp tls_version_failure?({:tls_alert, :protocol_version}), do: true
+  defp tls_version_failure?(_why), do: false
+
+  # Non-TLS bytes after 'S' (a plaintext 'E' frame, a proxy, the wrong port):
+  # OTP reports an unexpected_message alert with unsupported_record_type.
+  defp tls_not_tls?({:tls_alert, {:unexpected_message, msg}}),
+    do: to_string(msg) =~ "unsupported_record_type"
+
+  defp tls_not_tls?(_why), do: false
+
+  defp tls_failed(why, "none", _host) do
+    raise Error, message: "TLS handshake failed: #{inspect(why)}"
+  end
+
+  defp tls_failed(why, mode, host) do
+    raise Error,
+      message:
+        "TLS certificate verification failed for #{host} (ssl_verify=#{mode}): " <>
+          "#{inspect(why)}. Appliances ship certificates that no system trust store " <>
+          "contains - pass ssl_root_cert pointing at the appliance certificate (copy " <>
+          "it from <data-dir>/security/server-cert.pem). A stock appliance certificate " <>
+          "has no subjectAltName and is long expired, so neither ca nor full can pass " <>
+          "against one until it is rotated - use ssl_verify: \"none\" to encrypt " <>
+          "without verifying, which is what an untouched appliance supports."
   end
 
   @doc """
