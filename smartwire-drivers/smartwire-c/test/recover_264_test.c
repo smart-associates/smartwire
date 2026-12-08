@@ -188,6 +188,23 @@ static void serve_main(int fd, const unsigned char *h)
                 if (frame_s(fd, 'N', "NOTICE:  tick\n")) return;
                 sleep_ms(50);
             }
+        } else if (strcmp(sql, "REFUSEX") == 0) {
+            /* (review S1) an unload to a path outside local_data_dir (the
+             * library records a refusal and acks), then an 'x' abort */
+            static const char path[] = "/etc/sw264_refused.dat";
+            unsigned char u[5 + 26 + 4 + sizeof path] = { 'u', 0xFF, 0xFF, 0xFF, 0xFF };
+            put_i32(u + 31, (uint32_t)(sizeof path - 1));
+            memcpy(u + 35, path, sizeof path - 1);
+            unsigned char ack[4];
+            unsigned char x[9] = { 'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 };
+            if (wr(fd, u, 35 + sizeof path - 1) || rd(fd, ack, 4) || wr(fd, x, 9) ||
+                cancelled_tail(fd, slow(fd, 3000))) return;
+        } else if (strcmp(sql, "LONGNAME") == 0) {
+            /* (review S2) a load request whose file name has no end */
+            static unsigned char l[9 + 65537];
+            memset(l, 'a', sizeof l);
+            l[0] = 'l'; memset(l + 1, 0xFF, 4); memset(l + 5, 0, 4);
+            if (wr(fd, l, sizeof l) || cancelled_tail(fd, slow(fd, 3000))) return;
         } else if (strncmp(sql, "SLOW ", 5) == 0) {
             int how = slow(fd, atoi(sql + 5));
             if (how == 2) return;
@@ -401,6 +418,71 @@ static void test_close_of_broken_conn_cancels_first(void)
           "close of a broken connection: no close while the statement ran [%s]", fake_log);
 }
 
+/* (review S1) A refusal and an 'x' in one statement: the recovery reports
+ * the refusal with this statement and clears it, so the NEXT call returns
+ * its own answer, never the old refusal. */
+static void test_refusal_then_x_does_not_leak(void)
+{
+    char v[600], err[256] = "";
+    fake_start();
+    smartwire_opts o = {0};
+    o.host = "127.0.0.1"; o.port = fake_port; o.database = "DB";
+    o.user = "u264"; o.password = "pw"; o.local_data_dir = "build";
+    smartwire_conn *c = smartwire_connect_opts(&o, err, sizeof err);
+    if (!c) fprintf(stderr, "connect: %s\n", err);
+    assert(c);
+    one_value(c, "REFUSEX", v, sizeof v);
+    CHECK(strstr(v, "parser abort") && strstr(v, "also:") && !strstr(v, "connection closed"),
+          "refusal + 'x': one error names both, the connection stays [%s]", v);
+    CHECK(strcmp(one_value(c, "SELECT 42", v, sizeof v), "42") == 0,
+          "refusal + 'x': the next query returns its own answer, not the old refusal (%s)", v);
+    CHECK(strcmp(one_value(c, "SELECT 43", v, sizeof v), "43") == 0,
+          "refusal + 'x': and the one after it (%s)", v);
+    smartwire_close(c);
+    fake_stop();
+    CHECK(log_count("CLOSE mid-statement") == 0, "refusal + 'x': no close mid-statement");
+}
+
+/* (review S2) A file name longer than 64 KiB: cancel, then close. */
+static void test_long_name_cancels_before_close(void)
+{
+    char v[600];
+    fake_start();
+    smartwire_conn *c = open_conn();
+    one_value(c, "LONGNAME", v, sizeof v);
+    CHECK(strstr(v, "longer than 65536") && strstr(v, "connection closed"),
+          "long name: the call fails and closes [%s]", v);
+    fake_stop();                                   /* BEFORE smartwire_close */
+    smartwire_close(c);
+    CHECK(log_count("CANCEL ok") == 1 && log_count("CLOSE mid-statement") == 0 &&
+          log_count("MAIN END") == 1 && log_pos("CANCEL ok", 0) < log_pos("MAIN END", 0),
+          "long name: the cancel came before the close [%s]", fake_log);
+}
+
+/* (review S4) A write that fails (a dead socket) while the server may run a
+ * statement: cancel, then close; a COMMIT reports outcome unknown (08007). */
+static void test_write_failure_cancels_before_close(void)
+{
+    fake_start();
+    smartwire_conn *c = open_conn();
+    static const char sql[] = "SLOW 3000";
+    unsigned char m[5 + sizeof sql];
+    m[0] = 'P'; memset(m + 1, 0xFF, 4); memcpy(m + 5, sql, sizeof sql);
+    assert(raw_write(c, m, sizeof m) == 0);        /* a statement runs */
+    sleep_ms(100);
+    sw_test_fail_write = 1;                        /* the next write fails */
+    smartwire_result *r = smartwire_query(c, "COMMIT");
+    const char *e = smartwire_error(c);
+    CHECK(!r && strncmp(e, "commit outcome unknown", 22) == 0 && strstr(e, "SQLSTATE 08007") &&
+          strstr(e, "injected") && strstr(e, "connection closed") && !strstr(e, "rolled back"),
+          "write failure on COMMIT: outcome unknown, closed [%s]", e);
+    fake_stop();                                   /* BEFORE smartwire_close */
+    smartwire_close(c);
+    CHECK(log_count("CANCEL ok") == 1 && log_count("CLOSE mid-statement") == 0 &&
+          log_count("MAIN END") == 1 && log_pos("CANCEL ok", 0) < log_pos("MAIN END", 0),
+          "write failure: the cancel came before the close [%s]", fake_log);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -410,6 +492,9 @@ int main(void)
     test_garbage_cancels_before_close();
     test_drain_fails_cancel_then_close();
     test_close_of_broken_conn_cancels_first();
+    test_refusal_then_x_does_not_leak();
+    test_long_name_cancels_before_close();
+    test_write_failure_cancels_before_close();
     if (failures) { fprintf(stderr, "recover_264_test: %d FAILED\n", failures); return 1; }
     printf("recover_264_test: all ok\n");
     return 0;

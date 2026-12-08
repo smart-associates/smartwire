@@ -329,15 +329,22 @@ void smartwire_close(smartwire_conn *c);
  *     success tag there, but commits nothing.
  *   - A statement that NPS answers with the tag "*ABORT STATE*".
  * Changed in 0.2.9:
- *   - (#251) A COMMIT, COMMIT WORK or END that the server answers with the
- *     tag ROLLBACK returns NULL with "rolled back, not committed ...
- *     (SQLSTATE 40000)". A COMMIT whose answer breaks off (a lost
- *     connection, a broken message) returns NULL with "commit outcome
- *     unknown ... (SQLSTATE 08007)": it may or may not have committed.
- *   - (#282) A COMMIT whose answer carries a notice that contains "COMMIT
- *     ignored" (any case) returns NULL with "rolled back, not committed ...
- *     (SQLSTATE 40000): <notice text>". NPS sends that notice with the tag
- *     COMMIT when the server aborted the transaction and rolled it back.
+ *   - (#251) SQL text that STARTS with COMMIT, COMMIT WORK or END, and
+ *     whose first statement the server answers with the tag ROLLBACK,
+ *     returns NULL with "rolled back, not committed ... (SQLSTATE 40000)".
+ *     The library does not split SQL text into statements, so this rule
+ *     looks only at the first statement: in "SELECT 1; COMMIT" a ROLLBACK
+ *     tag of the COMMIT is not checked (NPS does not send that tag; the
+ *     "COMMIT ignored" rule below covers the case that NPS does send).
+ *     SQL text that starts with COMMIT or END and whose answer breaks off
+ *     (a lost connection, a broken message) returns NULL with "commit
+ *     outcome unknown ... (SQLSTATE 08007)": it may or may not have
+ *     committed.
+ *   - (#282) A COMMIT anywhere in the SQL text whose own answer carries a
+ *     notice that contains "COMMIT ignored" (any case) returns NULL with
+ *     "rolled back, not committed ... (SQLSTATE 40000): <notice text>".
+ *     NPS sends that notice with the tag COMMIT when the server aborted the
+ *     transaction and rolled it back.
  * A multi-statement string gives ONE result, by this rule:
  *   - the result of the LAST statement that returns rows (a SELECT, also
  *     with 0 rows); if no statement returns rows, the result of the last

@@ -418,8 +418,17 @@ static int sw_wait_io(smartwire_conn *c, short ev)
 
 /* ---- transport (message envelope is BIG-endian) --------------------------- */
 
+/* (#264 review S4) Set only by unity tests: the next raw_write() fails as
+ * a dead socket does. Always 0 in the library. */
+static int sw_test_fail_write;
+
 static int raw_write(smartwire_conn *c, const void *buf, size_t n)
 {
+    if (sw_test_fail_write) {
+        sw_test_fail_write = 0;
+        nz_set_err(c, "write: %s (injected by a test)", strerror(EPIPE));
+        return -1;
+    }
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
@@ -1574,11 +1583,10 @@ static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
         if (b < 0) return -1;
         if (b == 0) return 0;
         if (name->len >= EXT_MAX_NAME) {
+            /* (#264 review S2) No close here: the caller's fail path
+             * sends the cancel first, then closes (sw_abandon). */
             nz_set_err(c, "protocol error: external-table %s name longer than %d "
-                       "bytes (malformed message); connection closed", what, EXT_MAX_NAME);
-            if (c->fd >= 0) close(c->fd);
-            c->fd = -1;
-            c->closed = 1;
+                       "bytes (malformed message)", what, EXT_MAX_NAME);
             return -1;
         }
         if (buf_putc(name, (char)b)) { nz_set_err(c, "out of memory"); return -1; }
@@ -1806,6 +1814,16 @@ static int sw_recover(smartwire_conn *c)
     /* The statement failed: an open transaction is failed too. */
     if (c->in_tx) c->tx_failed = 1;
     if (*srv) sw_err_append(c, "; server: %s", srv);
+    /* (#264 review S1) A refusal recorded in this statement is part of its
+     * failure. Report it here and clear it: the connection stays open, and
+     * a refusal left set would fail the NEXT healthy call. */
+    if (c->ext_refused) {
+        char ref[256];
+        snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
+        sw_err_append(c, "; also: %s", ref);
+        c->ext_refused = 0;
+        c->ext_refused_err[0] = 0;
+    }
     if (crc) sw_err_append(c, " (no cancel was sent: %s)", cwhy);
     sw_err_append(c, "%s", "; the rest of the answer was read to its end, and the "
                            "connection stays open");
@@ -1983,6 +2001,11 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
 static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
 {
     c->err[0] = 0;
+    /* (#264 review S1) A refusal belongs to the statement that recorded it.
+     * Since #264 a connection can outlive a statement that never reached
+     * its own 'Z' check, so never let a refusal carry over to this one. */
+    c->ext_refused = 0;
+    c->ext_refused_err[0] = 0;
     c->update_count = -1;
     results_clear(c);
     if (!internal) notices_clear(c);
