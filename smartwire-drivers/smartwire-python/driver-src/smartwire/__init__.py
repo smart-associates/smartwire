@@ -10,6 +10,7 @@ from smartwire.core import (ArrayContentNotHomogenousError,
                        IntegrityError, InterfaceError, InternalError,
                        Interval, LogOptions, NotSupportedError,
                        OperationalError, PGEnum, QueryTimeoutError, PGJson, PGJsonb,
+                       TransactionAbortedError, TransactionRolledBackError,
                        PGText, PGTsvector, PGVarchar, ProgrammingError,
                        Time, TimeFromTicks, Timestamp, TimestampFromTicks,
                        Warning)
@@ -55,7 +56,17 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
             application_name=None, max_prepared_statements=1000,
             datestyle='ISO', logLevel=0, tcp_keepalive=True,
             char_varchar_encoding='latin9', logOptions=LogOptions.Inherit,
-            pgOptions=None, kerberos=False, local_data_dir=None, session=None):
+            pgOptions=None, kerberos=False, local_data_dir=None, session=None,
+            require_forward_secrecy=False):
+    # require_forward_secrecy (#134): False (the default) connects to a TLS
+    # session without forward secrecy (TLS 1.2 with RSA key exchange, as
+    # NPS 7.2 negotiates) and logs one WARNING for the connection. True
+    # refuses such a session: the driver closes the socket before any login
+    # byte (user name, password, Kerberos token) is sent. The option also
+    # demands TLS: a cleartext session (the server declines TLS) is refused
+    # before any login byte, and securityLevel 1 is refused before any
+    # network I/O. At securityLevel 0 the option asks for TLS (as level 2). Strings 'true'/'false' (for example from a URL) are
+    # accepted.
     # session (#102): {setting name: value}, the highest source of the
     # session settings in docs/session-settings.md.
     # local_data_dir (#37): confine the client files that the server names in
@@ -84,7 +95,8 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       max_prepared_statements, datestyle, logLevel,
                       tcp_keepalive, char_varchar_encoding,
                       logOptions, pgOptions, kerberos, local_data_dir,
-                      session=session)
+                      session=session,
+                      require_forward_secrecy=require_forward_secrecy)
 
 
 apilevel = "2.0"

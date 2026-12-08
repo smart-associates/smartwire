@@ -132,3 +132,37 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   modified in smart.3 — URL scheme + the SQLAlchemy 2.0 processors import —
   but the header was missed).
 
+
+## Transactions (#157, December 2026) — needs smartwire-python with #146
+
+- The dialect sends no `BEGIN` text. `set_isolation_level` sent `BEGIN` on
+  connect and on every pool return. The next user of the pooled
+  connection inherited that open transaction; AUTOCOMMIT writes in it were
+  rolled back at the next pool return.
+- `do_begin` sends nothing and keeps the mode. It set `autocommit=False`,
+  so `execution_options(isolation_level="AUTOCOMMIT")` was undone and the
+  work was rolled back.
+- `create_engine(isolation_level=...)` is used. The base dialect dropped it.
+- Isolation levels: `AUTOCOMMIT` sets the driver's `autocommit=True`; every
+  other valid level sets `autocommit=False`. NPS runs every transaction as
+  SERIALIZABLE, so `get_isolation_level()` reports `AUTOCOMMIT` or
+  `SERIALIZABLE`. An unknown level raises `ArgumentError`.
+- The driver (#146, #154) sends `BEGIN` before the first statement of each
+  transaction. Its `TransactionAbortedError` and `TransactionRolledBackError`
+  are not disconnects: the pool keeps the connection.
+- Tests: `test/transactions_157_test.py` (offline) and
+  `test/transactions_157_live.py` (NPS 7.2 and 11.2, SQLAlchemy 1.4 and 2.0).
+- #186: `is_disconnect` is True for the driver's `ConnectionClosedError` and
+  for the `InterfaceError` texts of a lost socket ("communication error",
+  "malformed server message", "connection closed"). SQLAlchemy then drops
+  the dead connection; before, the pool gave it out again. Failed
+  transactions and other `InterfaceError`s ("Cursor closed") are not
+  disconnects. The raw socket errors that the driver can raise first
+  (`ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`,
+  `socket.timeout`) are disconnects too: the dialect raises them as
+  `ConnectionClosedError`, because SQLAlchemy asks `is_disconnect` only for
+  DBAPI errors. File errors of `local_data_dir` and "connection busy" are
+  not disconnects. `do_close` skips a connection the driver closed already.
+  Tests: `test/transactions_157_driver_test.py` (the real
+  driver on a scripted server) and the DROP SESSION check in
+  `test/transactions_157_live.py`.

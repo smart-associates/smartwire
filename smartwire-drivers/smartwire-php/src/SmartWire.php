@@ -28,8 +28,62 @@
 
 namespace SmartAssociates\SmartWire;
 
-/** Thrown on any connection or query failure — carries smartwire's message. */
-class SmartWireException extends \RuntimeException {}
+/**
+ * Thrown on any connection or query failure — carries smartwire's message.
+ * (#175) getSqlState() gives the SQLSTATE when smartwire names one: '25P02'
+ * for a statement in a failed transaction, '40000' for a COMMIT that the
+ * library turned into a ROLLBACK. It is null for other errors: NPS sends no
+ * SQLSTATE in its error messages. getResults() gives the results of the
+ * statements before the failed one of a queryMulti() call.
+ */
+class SmartWireException extends \RuntimeException
+{
+    private ?string $sqlState;
+    /** @var list<SmartWireResult> */
+    private array $results;
+
+    public function __construct(string $message = '', ?string $sqlState = null,
+                                array $results = [], ?\Throwable $previous = null)
+    {
+        parent::__construct($message, 0, $previous);
+        $this->sqlState = $sqlState;
+        $this->results = $results;
+    }
+
+    public function getSqlState(): ?string { return $this->sqlState; }
+
+    /** @return list<SmartWireResult> */
+    public function getResults(): array { return $this->results; }
+}
+
+/** (#175) The result of one statement of a queryMulti() call. */
+final class SmartWireResult
+{
+    private array $rows;
+    private array $columns;
+    private ?string $tag;
+    private int $updateCount;
+
+    public function __construct(array $rows, array $columns, ?string $tag, int $updateCount)
+    {
+        $this->rows = $rows;
+        $this->columns = $columns;
+        $this->tag = $tag;
+        $this->updateCount = $updateCount;
+    }
+
+    /** @return list<array<string,?string>> rows keyed by column name, as query() gives them */
+    public function getRows(): array { return $this->rows; }
+
+    /** @return list<string> the column names in order; [] for DDL/DML */
+    public function getColumns(): array { return $this->columns; }
+
+    /** The command tag ("SELECT", "INSERT 0 5", "EXPLAIN"), or null for comment-only SQL. */
+    public function getTag(): ?string { return $this->tag; }
+
+    /** The affected-row count of this statement, or -1 when its tag carries none. */
+    public function getUpdateCount(): int { return $this->updateCount; }
+}
 
 /**
  * One NPS connection. Backed by an opaque smartwire handle; one in-flight
@@ -41,8 +95,19 @@ final class SmartWire
        reads this to prove which SmartWire.php actually landed on disk. */
     public const VERSION = '0.1.0';
 
+    /** (#175) Transaction states, as smartwire_transaction_status() gives them. */
+    public const TX_IDLE = 0;     // no transaction open
+    public const TX_ACTIVE = 1;   // a BEGIN is open
+    public const TX_FAILED = 2;   // a statement failed in it; only ROLLBACK is sent
+
     /** The FFI\CData smartwire_conn* handle. */
     private $conn;
+
+    /** @var list<string> (#175) the notices of the last query call */
+    private array $notices = [];
+
+    /** @var callable|null (#175) called once per notice after each query call */
+    private $noticeHandler = null;
 
     /** Shared FFI binding to smartwire (created once per process). */
     private static ?\FFI $ffi = null;
@@ -81,7 +146,23 @@ final class SmartWire
         int smartwire_col_oid(const smartwire_result *r, int col);
         const char *smartwire_value(const smartwire_result *r, int row, int col);
         void smartwire_result_free(smartwire_result *r);
+        smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql);
+        smartwire_result *smartwire_next_result(smartwire_conn *c);
+        const char *smartwire_result_tag(const smartwire_result *r);
+        long long smartwire_result_update_count(const smartwire_result *r);
+        int smartwire_transaction_status(const smartwire_conn *c);
+        int smartwire_notice_count(const smartwire_conn *c);
+        const char *smartwire_notice(const smartwire_conn *c, int i);
+        smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
+                            unsigned int flags, char *errbuf, size_t errlen);
+        const char *smartwire_tls_protocol(const smartwire_conn *c);
+        const char *smartwire_tls_cipher(const smartwire_conn *c);
+        int smartwire_tls_forward_secret(const smartwire_conn *c);
+        void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
         C;
+
+    /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
+    private const FLAG_REQUIRE_FORWARD_SECRECY = 0x1;
 
     private function __construct($conn) { $this->conn = $conn; }
 
@@ -105,6 +186,18 @@ final class SmartWire
      *        TLS: a cleartext answer to the TLS request fails the connect.
      * @param string|null $sslRootCert PEM file with the appliance certificate
      *        or its issuing CA. Setting it implies 'ca'.
+     * @param bool $requireForwardSecrecy (#134) refuse a TLS session without
+     *        forward secrecy. NPS 7.2 picks TLS 1.2 AES256-SHA256, a static
+     *        RSA key exchange: a recorded session can be decrypted later with
+     *        the server's RSA key. When true, smartwire closes such a session
+     *        before it sends the user name or the password, and connect()
+     *        throws an error that names the protocol and the cipher. It also
+     *        demands TLS: at $securityLevel 0 it asks for TLS like level 2;
+     *        when the server declines TLS, connect() throws before any login
+     *        byte; $securityLevel 1 throws before any network I/O. When false
+     *        (default), smartwire
+     *        connects and writes one WARNING per connection to stderr;
+     *        tlsInfo() gives the same fact.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
@@ -112,7 +205,8 @@ final class SmartWire
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
-                                   ?string $sslRootCert = null): self
+                                   ?string $sslRootCert = null,
+                                   bool $requireForwardSecrecy = false): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -120,6 +214,7 @@ final class SmartWire
             'security_level' => $securityLevel, 'kerberos' => 0,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
+            'require_forward_secrecy' => $requireForwardSecrecy,
         ], $libPath, 'connect failed');
     }
 
@@ -132,7 +227,7 @@ final class SmartWire
     private static function connectOpts(array $o, ?string $libPath, string $fallback): self
     {
         if (self::$ffi === null) {
-            self::$ffi = \FFI::cdef(self::CDEF, $libPath ?? self::libraryPath());
+            self::$ffi = self::load($libPath ?? self::libraryPath());
         }
         $ffi = self::$ffi;
         $opts = $ffi->new('smartwire_opts');     // zeroed: every unset field = old behaviour
@@ -164,7 +259,8 @@ final class SmartWire
             $opts->kerberos = $o['kerberos'];
             // errbuf is written by smartwire on failure — 512 bytes matches its cap.
             $errbuf = $ffi->new('char[512]');
-            $conn = $ffi->smartwire_connect_opts(\FFI::addr($opts), $errbuf, 512);
+            $flags = empty($o['require_forward_secrecy']) ? 0 : self::FLAG_REQUIRE_FORWARD_SECRECY;
+            $conn = $ffi->smartwire_connect_opts_flags(\FFI::addr($opts), $flags, $errbuf, 512);
             if ($conn === null || \FFI::isNull($conn)) {
                 // Surface smartwire's own message verbatim — never swallow it or
                 // substitute a generic message, since the specific reason
@@ -208,6 +304,8 @@ final class SmartWire
      * @param string|null $localDataDir external-table containment; see connect().
      * @param string|null $sslVerify see connect().
      * @param string|null $sslRootCert see connect().
+     * @param bool $requireForwardSecrecy see connect(). With it, no Kerberos
+     *        token leaves the client on a non-forward-secret session.
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -215,7 +313,8 @@ final class SmartWire
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
-                                   ?string $sslRootCert = null): self
+                                   ?string $sslRootCert = null,
+                                   bool $requireForwardSecrecy = false): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -226,7 +325,41 @@ final class SmartWire
             'security_level' => $securityLevel, 'kerberos' => 1,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
+            'require_forward_secrecy' => $requireForwardSecrecy,
         ], $libPath, 'kerberos connect failed');
+    }
+
+    /** Oldest libsmartwire that has every function in CDEF. */
+    public const MIN_LIBRARY_VERSION = '0.2.8';
+
+    /**
+     * Bind CDEF to the library. FFI::cdef resolves EVERY function at once,
+     * so an older libsmartwire (for example without
+     * smartwire_connect_opts_flags, #134) fails every connect with a bare
+     * "Failed resolving C function". Turn that into an error that names the
+     * library, the missing function and the minimum version.
+     */
+    private static function load(string $path): \FFI
+    {
+        try {
+            return \FFI::cdef(self::CDEF, $path);
+        } catch (\FFI\Exception $e) {
+            if (!preg_match("/Failed resolving C function '([^']+)'/", $e->getMessage(), $m)) {
+                throw $e;
+            }
+            $found = 'an unknown version';
+            try {
+                $v = \FFI::cdef('const char *smartwire_libversion(void);', $path)->smartwire_libversion();
+                $found = 'version ' . (self::cstr($v) ?? '?');
+            } catch (\FFI\Exception $e2) {
+                // older than smartwire_libversion itself: keep "an unknown version"
+            }
+            throw new SmartWireException(sprintf(
+                'libsmartwire at %s (%s) is too old: it has no %s(). smartwire-php needs '
+                . 'libsmartwire %s or later; install the matching libnz package, or set '
+                . 'SMARTWIRE_LIB or $libPath to a newer library.',
+                $path, $found, $m[1], self::MIN_LIBRARY_VERSION), null, [], $e);
+        }
     }
 
     /* Resolve smartwire from where the libnz PACKAGE installs it, per platform.
@@ -260,13 +393,126 @@ final class SmartWire
      * Run a SQL statement.
      * @return list<array<string,?string>> rows keyed by column name
      *         (values are strings; null = SQL NULL). Empty for DDL/DML —
-     *         see updateCount().
-     * @throws SmartWireException on server or I/O error (the connection stays
-     *         usable — smartwire drains to ready).
+     *         see updateCount(). For a multi-statement text: the rows of the
+     *         last statement that returns rows, else the last result; use
+     *         queryMulti() for every result.
+     * @throws SmartWireException on a server error: smartwire reads the
+     *         answer to ReadyForQuery, so the connection stays usable. On an
+     *         I/O error, or an answer that smartwire cannot decode, smartwire
+     *         CLOSES the connection (the message ends with "; connection
+     *         closed") and every later call throws "connection closed".
+     *         Also thrown, with nothing sent, for empty or blank SQL and for
+     *         a statement in a failed transaction (see transactionStatus()).
      */
     public function query(string $sql): array
     {
-        return $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql);
+        $this->notices = [];
+        return $this->afterCall(
+            fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
+    }
+
+    /**
+     * (#175) Run a SQL text that may hold several statements and return one
+     * SmartWireResult per statement, in order ("SELECT 1; SELECT 2" gives
+     * two). query() of the same text gives only one result.
+     * @return list<SmartWireResult>
+     * @throws SmartWireException when a statement fails. NPS runs no
+     *         statement after the failed one. getResults() on the exception
+     *         gives the results of the statements before it.
+     */
+    public function queryMulti(string $sql): array
+    {
+        $this->notices = [];
+        return $this->afterCall(function () use ($sql): array {
+            $ffi = self::$ffi;
+            $results = [];
+            // Read to the NULL, then check the error: smartwire hands out
+            // the results of statements 1..k-1 before the error of statement k.
+            $r = $ffi->smartwire_query_multi($this->conn, $sql);
+            while (!self::isNullPtr($r)) {
+                $results[] = $this->toResult($r);
+                $r = $ffi->smartwire_next_result($this->conn);
+            }
+            $err = self::cstr($ffi->smartwire_error($this->conn));
+            if ($err !== null && $err !== '') {
+                throw self::failure($err, $sql, $results);
+            }
+            if ($results === []) {
+                // smartwire always gives at least one result on success.
+                throw new SmartWireException("smartwire returned no result (sql: $sql)");
+            }
+            return $results;
+        });
+    }
+
+    /**
+     * (#175) The notices of the last query call, oldest first: EXPLAIN plans,
+     * SHOW answers, GROOM progress, "already a transaction in progress" and
+     * so on, as the server text ("NOTICE:  ...\n"). smartwire keeps the newest
+     * 100 notices of a call, at most 1 MiB. Every query call clears them, also
+     * a call that is refused before anything is sent.
+     * @return list<string>
+     */
+    public function notices(): array
+    {
+        return $this->notices;
+    }
+
+    /**
+     * (#175) Call $handler(string $notice) once for each notice, after every
+     * query call. The handler runs after smartwire has read the whole answer
+     * and updated the transaction state, and before the call returns or
+     * throws. An exception from the handler is logged at WARNING (error_log)
+     * and dropped: it never replaces the server error or changes the state.
+     * null removes the handler.
+     */
+    public function setNoticeHandler(?callable $handler): void
+    {
+        $this->noticeHandler = $handler;
+    }
+
+    /**
+     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
+     * no transaction status, so smartwire keeps it from the command tags and
+     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
+     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
+     * A closed connection is TX_IDLE (the server rolls back an open
+     * transaction when the session ends).
+     */
+    /**
+     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
+     * statement runs longer, libsmartwire sends the NPS cancel request on a
+     * new socket, reads the rest of the answer to the end (at most 10 s),
+     * and closes the connection only if that fails: NPS 7.2 restarts the
+     * whole system when a client closes its socket while a query runs. The
+     * call then throws "query timed out after N ms and was cancelled: ..."
+     * and the connection stays usable. A transaction that the cancelled call
+     * itself opened is rolled back; one you opened earlier stays failed
+     * (TX_FAILED) until your ROLLBACK.
+     *
+     * There is no cancel() method: PHP runs one call at a time, so no PHP
+     * code can run while a query call waits. The timeout is the way to stop
+     * a statement from PHP.
+     */
+    public function setQueryTimeout(int $milliseconds): void
+    {
+        if ($this->conn === null) {
+            throw new SmartWireException('connection closed');
+        }
+        // The C parameter is an int: FFI cuts a bigger PHP int to 32 bits,
+        // and 3000000000 becomes negative (measured).
+        if ($milliseconds < 0 || $milliseconds > 2147483647) {
+            throw new SmartWireException('the query timeout must be 0 (none) to 2147483647 milliseconds');
+        }
+        self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
+    }
+
+    public function transactionStatus(): int
+    {
+        if ($this->conn === null) {
+            return self::TX_IDLE;
+        }
+        return (int) self::$ffi->smartwire_transaction_status($this->conn);
     }
 
     /**
@@ -277,6 +523,9 @@ final class SmartWire
     public function queryParams(string $sql, array $params): array
     {
         $ffi = self::$ffi;
+        // (#175) Clear the notices of the previous call first, also when this
+        // call is refused below before anything is sent.
+        $this->notices = [];
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
@@ -318,8 +567,8 @@ final class SmartWire
             }
         }
         try {
-            $res = $ffi->smartwire_query_params($this->conn, $sql, $n, $arr);
-            return $this->collect($res, $sql);
+            return $this->afterCall(
+                fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
         }
@@ -330,6 +579,31 @@ final class SmartWire
     {
         $this->query($sql);
         return max(0, $this->updateCount());
+    }
+
+    /**
+     * (#134) The TLS session of this connection, or null when it is not TLS
+     * (or the connection is closed):
+     * ['protocol' => 'TLSv1.2', 'cipher' => 'AES256-SHA256',
+     *  'forward_secret' => false]. forward_secret is true for TLS 1.3 and
+     * TLS 1.2 ECDHE/DHE, false for a static RSA key exchange.
+     * @return array{protocol: string, cipher: string, forward_secret: bool}|null
+     */
+    public function tlsInfo(): ?array
+    {
+        if ($this->conn === null) {
+            return null;
+        }
+        $ffi = self::$ffi;
+        $fs = (int) $ffi->smartwire_tls_forward_secret($this->conn);
+        if ($fs < 0) {
+            return null;
+        }
+        return [
+            'protocol' => (string) self::cstr($ffi->smartwire_tls_protocol($this->conn)),
+            'cipher' => (string) self::cstr($ffi->smartwire_tls_cipher($this->conn)),
+            'forward_secret' => $fs === 1,
+        ];
     }
 
     /** Affected-row count from the last statement's command tag (-1 if none). */
@@ -349,14 +623,19 @@ final class SmartWire
     /** Turn a smartwire smartwire_result* into PHP rows and free it; throw on NULL. */
     private function collect($res, string $sql): array
     {
-        $ffi = self::$ffi;
         // A failed statement returns a NULL smartwire_result*, which PHP FFI may
         // surface as either PHP null or a CData NULL pointer — treat both as
         // the error signal and read smartwire's message.
-        if ($res === null || \FFI::isNull($res)) {
-            throw new SmartWireException(self::cstr($ffi->smartwire_error($this->conn))
-                . " (sql: $sql)");
+        if (self::isNullPtr($res)) {
+            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
         }
+        return $this->toResult($res)->getRows();
+    }
+
+    /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
+    private function toResult($res): SmartWireResult
+    {
+        $ffi = self::$ffi;
         try {
             $ncols = $ffi->smartwire_ncols($res);
             $nrows = $ffi->smartwire_nrows($res);
@@ -375,10 +654,87 @@ final class SmartWire
                 }
                 $rows[] = $row;
             }
-            return $rows;
+            return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
+                                       (int) $ffi->smartwire_result_update_count($res));
         } finally {
             $ffi->smartwire_result_free($res);
         }
+    }
+
+    /**
+     * (#175) Run one query call, then take its notices and give them to the
+     * notice handler. The finally block runs after the C call has returned,
+     * so smartwire has read to ReadyForQuery and set the transaction state
+     * before any user code runs. The handler is PHP code called from PHP,
+     * never an FFI callback: a PHP exception thrown out of an FFI callback is
+     * a fatal error, which would leave the C connection marked busy.
+     */
+    private function afterCall(callable $call)
+    {
+        try {
+            return $call();
+        } finally {
+            $this->takeNotices();
+        }
+    }
+
+    private function takeNotices(): void
+    {
+        $notices = [];
+        if ($this->conn !== null) {
+            $ffi = self::$ffi;
+            $n = (int) $ffi->smartwire_notice_count($this->conn);
+            for ($i = 0; $i < $n; $i++) {
+                $t = self::cstr($ffi->smartwire_notice($this->conn, $i));
+                if ($t !== null) {
+                    $notices[] = $t;
+                }
+            }
+        }
+        $this->notices = $notices;
+        $handler = $this->noticeHandler;
+        if ($handler === null) {
+            return;
+        }
+        foreach ($notices as $t) {
+            try {
+                $handler($t);
+            } catch (\Throwable $e) {
+                // A user handler never replaces the server error and never
+                // skips the state update. error_log, not trigger_error: a
+                // framework error handler can turn a PHP warning into an
+                // exception, which would escape from here.
+                error_log('SmartWire WARNING: the notice handler threw '
+                          . get_class($e) . ': ' . $e->getMessage());
+            }
+        }
+    }
+
+    /**
+     * (#175) The exact error texts that libsmartwire itself writes for a
+     * failed transaction (smartwire.c: SW_ABORTED_MSG and the COMMIT
+     * refusal), mapped to their SQLSTATE. The match is on the WHOLE text, not
+     * a search: a server error message can hold user data (a value in a
+     * constraint error), so "SQLSTATE 25P02" inside it must never set a
+     * driver state. NPS server errors start with "ERROR:", so they never
+     * equal one of these texts.
+     */
+    private const DRIVER_SQLSTATES = [
+        'the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
+        'the server ignored the statement: the transaction is aborted because an earlier statement failed; roll back (SQLSTATE 25P02)' => '25P02',
+        'the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)' => '40000',
+    ];
+
+    /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
+    private static function failure(string $err, string $sql, array $results): SmartWireException
+    {
+        $state = self::DRIVER_SQLSTATES[$err] ?? null;
+        return new SmartWireException("$err (sql: $sql)", $state, $results);
+    }
+
+    private static function isNullPtr($p): bool
+    {
+        return $p === null || \FFI::isNull($p);
     }
 
     /**

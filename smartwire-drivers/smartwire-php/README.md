@@ -40,8 +40,8 @@ $nz->close();
 ```
 
 `connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS),
-`libPath`, `localDataDir`, `sslVerify` and `sslRootCert`. `connectKerberos()`
-takes the same last four.
+`libPath`, `localDataDir`, `sslVerify`, `sslRootCert` and
+`requireForwardSecrecy`. `connectKerberos()` takes the same last five.
 
 `localDataDir` turns on external-table file containment. The appliance names
 the client file for each external-table load, unload and log transfer. With
@@ -69,6 +69,115 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
 ```
 
 Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
+
+## TLS forward secrecy (#134) and the TLS floor (#179)
+
+NPS 7.2 picks TLS 1.2 `AES256-SHA256`: a static RSA key exchange. Anyone who
+records such a session and later gets the appliance's RSA private key can
+decrypt it. NPS 11.2 picks `ECDHE-RSA-AES256-GCM-SHA384`, which is forward
+secret.
+
+```php
+$nz = SmartWire::connect($host, 'DB', $user, $password, securityLevel: 3,
+                         requireForwardSecrecy: true);
+// NPS 7.2: SmartWireException "TLS session has no forward secrecy (protocol
+// TLSv1.2, cipher AES256-SHA256); require_forward_secrecy refuses it. ..."
+print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forward_secret' => true]
+```
+
+- Default (`requireForwardSecrecy: false`): the driver connects, and
+  libsmartwire writes ONE warning per connection to stderr. `tlsInfo()` gives
+  the same fact (`forward_secret`), or `null` on a cleartext connection.
+- `requireForwardSecrecy: true`: libsmartwire closes a non-forward-secret
+  session after the TLS handshake, BEFORE it sends the user name, the
+  password or a Kerberos token. The option also demands TLS. At
+  `securityLevel: 0` it asks for TLS like level 2. When the server declines
+  TLS, connect() throws before any login byte, and `securityLevel: 1` throws
+  before any network I/O.
+- libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
+  (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
+- These calls need libsmartwire 0.2.8 or later (`SmartWire::MIN_LIBRARY_VERSION`),
+  which has `smartwire_connect_opts_flags` (#134). With an older library,
+  every connect throws a `SmartWireException` that names the library path,
+  its version and the missing function.
+
+## Query timeout (#188)
+
+```php
+$nz->setQueryTimeout(30000);   // ms; 0 = none (default)
+$nz->query('CALL long_job()'); // after 30 s: SmartWireException
+// "query timed out after 30000 ms and was cancelled: ERROR:  Query was cancelled."
+$nz->query('SELECT 42');       // the connection stays usable
+```
+
+NPS 7.2 restarts the whole system when a client closes its socket while a
+query runs. So libsmartwire sends the NPS cancel request on a new socket,
+reads the rest of the answer (at most 10 s), and closes the connection only
+if that fails. A transaction that the cancelled call itself opened is rolled
+back; one that you opened earlier stays `TX_FAILED` until your ROLLBACK.
+There is no `cancel()` method: PHP runs one call at a time, so no PHP code can
+run while a query call waits.
+
+## Multi-statement results, notices and transactions (#175)
+
+These methods need libsmartwire 0.2.8 or later (#153). An older library
+fails at the first connect with an FFI error that names the missing
+function.
+
+`queryMulti()` returns one `SmartWireResult` per statement, in order. Each
+result has `getRows()`, `getColumns()`, `getTag()` (for example `"INSERT 0 5"`;
+null for comment-only SQL) and `getUpdateCount()` (-1 when the tag has no
+count). When statement k fails, NPS runs no later statement. The
+`SmartWireException` then holds the results of statements 1 to k-1 in
+`getResults()`:
+
+```php
+foreach ($nz->queryMulti('SELECT 1 AS a; SELECT 2 AS b') as $r) {
+    var_dump($r->getTag(), $r->getRows());
+}
+```
+
+`notices()` returns the notices of the last query call, oldest first. NPS
+sends EXPLAIN plans, SHOW answers, GROOM progress and warnings such as
+"already a transaction in progress" as notices, not as rows. The driver
+keeps the newest 100 notices of a call, at most 1 MiB. `setNoticeHandler(fn)`
+calls `fn(string $notice)` for each notice, after the call has read the whole
+answer and updated the transaction state. The driver logs an exception from
+the handler at WARNING with `error_log()` and drops it. A handler exception
+never replaces the server error.
+
+`transactionStatus()` returns `SmartWire::TX_IDLE`, `TX_ACTIVE` (after
+`BEGIN`) or `TX_FAILED` (a statement failed in the open transaction). NPS
+ignores every statement in a failed transaction but answers it with a success
+tag, so the driver does not send it:
+
+- Any statement except `ROLLBACK` throws a `SmartWireException` with
+  `getSqlState() === '25P02'`.
+- `COMMIT` sends `ROLLBACK` in its place and throws with
+  `getSqlState() === '40000'`. The transaction is then closed (`TX_IDLE`).
+
+`getSqlState()` is null for other errors: NPS sends no SQLSTATE in its error
+messages.
+
+Behaviour changes that came with libsmartwire 0.2.8 (#153):
+
+- `query()` of a multi-statement text returns the rows of the LAST statement
+  that returns rows (a SELECT, also with 0 rows). If no statement returns
+  rows, it returns the result of the last statement. `updateCount()` is the
+  last non-negative row count of any statement: `INSERT ... (1 row); SELECT
+  ...` gives the SELECT rows and `updateCount() === 1`. This is the old
+  behaviour for every text that worked before. The change: two
+  row-returning statements (`SELECT 1; SELECT 2`) failed before with "row
+  descriptor 'T' after 1 row(s)" and left the connection out of step. Now
+  `query()` returns the rows of the last SELECT only. Use `queryMulti()` to
+  get every result.
+- `query('')` and SQL of only white space throw. Nothing is sent.
+- A statement in a failed transaction, and `COMMIT` of a failed
+  transaction, throw (see above). Before, they returned success.
+
+Offline test: `php -d ffi.enable=1 test/multi_result_test.php`. Live test:
+`test/multi_result_e2e.php` with `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`,
+`SMARTWIRE_TEST_PASSWORD` and `SMARTWIRE_TEST_DB`.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 

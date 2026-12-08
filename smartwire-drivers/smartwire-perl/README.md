@@ -22,15 +22,42 @@ my $n = $dbh->do('UPDATE customers SET active = false WHERE id = 42');
 ```
 
 The DSN also accepts `ssl_verify` (`none` default, `ca`, `full`),
-`ssl_root_cert` and `local_data_dir`. These keys and `security_level` can
-also come from the connect attributes with the `sw_` prefix. An unknown DSN
-key fails the connect.
+`ssl_root_cert`, `local_data_dir` and `require_forward_secrecy`. These keys
+and `security_level` can also come from the connect attributes with the `sw_`
+prefix. An unknown DSN key fails the connect.
+
+Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
+(`AES256-SHA256`). A recorded session of that kind can be decrypted later with
+the server's RSA key. The driver gives one `warn` per such connection. Set
+`require_forward_secrecy=1` to refuse the session: the driver closes the
+socket before any authentication byte and the connect fails with the protocol
+and cipher. The key also needs a TLS session. With it, `security_level` 0 asks
+for TLS as level 2 does, level 1 is refused before any network I/O, and a
+server that declines TLS is refused before any authentication byte.
+`Smart::Wire::Client->connect` takes the same option.
 
 ```perl
 my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
     . 'security_level=3;ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem',
     'admin', 'secret', { RaiseError => 1, sw_local_data_dir => '/srv/nzdata' });
 ```
+
+Cancel and timeout (#188): `$sth->cancel` (DBI) and `$client->cancel` ask
+the server to stop the running statement, which then fails with
+`Query was cancelled.`. Call them from an alarm handler that does not die.
+The usual timeout, `local $SIG{ALRM} = sub { die "timeout\n" }; alarm N`,
+also works: a die during a statement does not close the socket, because
+NPS 7.2 restarts when a client closes mid-query. The driver sends the NPS
+cancel request on a new connection (in plaintext, as NPS requires; it
+carries only the session key), reads the answer to its end within 10 s,
+rolls back a transaction that a cancelled `BEGIN` or `COMMIT` left open,
+and then dies with the original error. Only if that fails does it close the
+connection. If the statement has not ended after 5 s, the driver sends the
+cancel request once more, because a first cancel can be lost. The cancel
+request goes to the connected peer address, not to a new DNS lookup. The
+driver has no other thread. `disconnect` from an alarm handler while a
+statement runs sends the cancel request, and the connection closes when the
+statement has ended.
 
 ## Direct client
 

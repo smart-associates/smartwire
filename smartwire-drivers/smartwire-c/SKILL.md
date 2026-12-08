@@ -22,6 +22,14 @@ smartwire_value` — UTF-8, NULL = SQL NULL) → `smartwire_result_free` / `smar
 `smartwire_update_count`, `smartwire_error`. DDL/DML return an EMPTY result (0 cols),
 NULL return = error (connection stays usable after server errors — the
 library drains to ReadyForQuery).
+(#153) `smartwire_query_multi` + `smartwire_next_result` return one result per
+statement (`smartwire_query` returns the last row-returning result, and the last non-negative count); `smartwire_result_tag`,
+`smartwire_result_update_count`; `smartwire_notice_count` / `smartwire_notice` /
+`smartwire_set_notice_callback` for EXPLAIN, SHOW and other notices;
+`smartwire_transaction_status`. Empty SQL is refused; after an error inside
+BEGIN every statement but ROLLBACK is refused (25P02) and COMMIT becomes
+ROLLBACK plus an error (40000). EmptyQueryResponse 'I' carries a length (1)
+like every other frame on NPS 7.2 and 11.2.
 
 ## Design decisions (locked)
 - **Announce as ODBC (client type 2) — the universal client type.** One code path for
@@ -44,6 +52,7 @@ library drains to ReadyForQuery).
 make                       # build/libsmartwire.so + build/libsmartwire.a
 make check                 # offline checks: error-frame decode, exported version
 make test                  # check + live E2E + TLS against both lab generations
+make build/protocol_sync_e2e # opt-in (#153): SMARTWIRE_TEST_HOSTS/_USER/_PASSWORD/_DB
 make build/verify_e2e      # opt-in: proves ssl_verify + exttab containment are enforced
                            #   SMARTWIRE_TEST_HOSTS="a,b" ./build/verify_e2e
 make build/krb_e2e         # opt-in: needs a kinit'd ticket and a Kerberos-mapped user
@@ -54,7 +63,8 @@ cc -DSMARTWIRE_NO_TLS ...  # zero-dependency build (TLS requests then error clea
 Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
 SHA-256): full type matrix (D + dbos), injection-safe params, update
 counts, external tables round-trip + log files, TLS levels 2+3 (OpenSSL
-verify-none + security level 0 for NPS 7's weak certs), error-drain.
+verify-none; since #179 TLS 1.2+ at OpenSSL security level 1, which still
+accepts NPS 7's RSA-1024/MD5 certs), error-drain.
 Compiles -Wall -Wextra clean.
 
 IBM®, Netezza®, and PureData® are trademarks or registered trademarks of International Business Machines Corporation in the United States, other countries, or both. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.

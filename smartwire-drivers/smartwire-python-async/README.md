@@ -69,6 +69,59 @@ answers `COMMIT` with a rollback, with no error. The driver therefore:
 - answers `COMMIT` (API or SQL text) with a `ROLLBACK` and raises with
   `sqlstate` `40000`.
 
+## Cancel and timeout
+
+`asyncio.wait_for(conn.query(sql), timeout)` and a task cancel stop the
+caller at once. The driver then does these steps in a background task:
+
+1. It sends the NPS cancel request for the running statement (a new
+   plaintext connection to the same port, with the session key from the
+   login). NPS ends the statement with `Query was cancelled.`
+2. It reads the rest of the answer, for at most 10 s.
+3. It closes the connection only if step 2 fails.
+
+The connection stays busy until these steps end. The next call on it waits
+for them and then runs. If a `transaction()` block was cancelled, the driver
+rolls the transaction back after the drain. `close()` during a running
+statement also cancels and drains first.
+
+The reason: NPS 7.2 aborts the backend and restarts the whole system when a
+client closes its socket while a query runs.
+
+Run `await conn.close()` before the event loop ends. At the end of
+`asyncio.run()` the loop cancels every task that still runs, also a drain.
+The driver must then close the socket while a query may still run, and it
+logs a WARNING. A protocol or decode error
+still closes the connection at once, because the stream position is unknown.
+
+## TLS version floor
+
+The driver offers TLS 1.2 and TLS 1.3 only, with OpenSSL security level 1.
+It still offers `AES256-SHA256`, the suite that NPS 7.2 negotiates. An NPS
+7.x rack that sets only `ssl = true` offers only SSLv3 or TLS 1.0, so the
+TLS connection fails with an error that names the fix: set
+`enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and restart NPS.
+The driver never goes on in cleartext after a failed TLS handshake.
+
+## TLS forward secrecy
+
+After the TLS handshake the driver checks the session. TLS 1.3 and an
+ECDHE or DHE key exchange have forward secrecy. NPS 7.2 negotiates
+`TLSv1.2 AES256-SHA256`, which uses RSA key transport: anyone who later
+gets the server's RSA key can decrypt a recorded session. NPS 11.2
+negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
+
+- Default: the driver connects and logs one WARNING per connection
+  (logger `smartwire_async`).
+- `require_forward_secrecy=True`: the driver refuses such a session and
+  closes the socket before the login sends a user name, a password or a
+  Kerberos token.
+- The option demands TLS. At the default `security_level=0` it asks the
+  server for TLS, as level 2 does. When the server declines TLS, the
+  driver refuses before any login byte. With `security_level=1` (never TLS) it refuses
+  before any network I/O. Cleartext is worse than TLS without forward
+  secrecy.
+
 ## Kerberos authentication
 
 ```python

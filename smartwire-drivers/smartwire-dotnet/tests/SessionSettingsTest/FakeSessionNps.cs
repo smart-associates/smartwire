@@ -91,6 +91,12 @@ internal sealed class FakeSessionNps : IDisposable
                     CancelSeen.Wait(10000);
                     reply = "E:ERROR:  Query was cancelled.";
                 }
+                if (reply == "HANGABORT")
+                {
+                    // NPS 7.2 answers a cancelled CALL with this error.
+                    CancelSeen.Wait(10000);
+                    reply = "E:ERROR:  Current transaction block is aborted.  Must issue ROLLBACK to continue.";
+                }
                 if (reply is not null && reply.StartsWith("NN:"))
                 {
                     int count = int.Parse(reply[3..]);

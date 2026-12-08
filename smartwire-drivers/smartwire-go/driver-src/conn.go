@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -556,6 +557,13 @@ type conn struct {
 	respAbort bool
 	// notices of the last statement (at most maxNotices), and the optional
 	// callback for each notice (Connector.SetNoticeHandler).
+	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
+	// respOpen for the watchCancel goroutine (it must not read respOpen),
+	// so that a cancel request goes out only while a statement runs.
+	haveCancelKey   bool
+	stmtRunning     atomic.Bool
+	tlsCancelWarned atomic.Bool
+
 	// openRows: the rows that own the open response (GH #152 review).
 	openRows      *rows
 	notices       []string
@@ -715,6 +723,13 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		return nil, err
 	}
 	cn.handlePgpass(o)
+
+	// #134: a bad require_forward_secrecy value, or the option with a
+	// security level that never attempts TLS, fails before any network I/O.
+	if err = checkForwardSecrecyConfig(o); err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
+	}
 
 	cn.c, err = dial(ctx, c.dialer, o)
 	if err != nil {
@@ -1001,7 +1016,15 @@ func (cn *conn) Commit() (err error) {
 
 	_, commandTag, err := cn.simpleExec("COMMIT")
 	if err != nil {
-		if cn.isInTransaction() {
+		// F2 addendum 2: a cancel that lands during COMMIT can leave the
+		// transaction open after the answer reached 'Z'. Roll it back, with
+		// a deadline, and close the connection only if that fails.
+		if cn.isInTransaction() && !cn.bad {
+			if rerr := cn.rollbackWithin(cancelDialTimeout); rerr != nil {
+				elog.Fatalf(chopPath(funName()), "ROLLBACK after the failed COMMIT: %v", rerr)
+				cn.bad = true
+			}
+		} else if cn.isInTransaction() {
 			cn.bad = true
 		}
 		elog.Fatalf(chopPath(funName()), err.Error())
@@ -1055,6 +1078,14 @@ func (cn *conn) rollback() (err error) {
 		return err
 	}
 	return nil
+}
+
+// rollbackWithin sends ROLLBACK with a deadline of d on the socket.
+func (cn *conn) rollbackWithin(d time.Duration) error {
+	_ = cn.c.SetDeadline(time.Now().Add(d))
+	err := cn.rollback()
+	_ = cn.c.SetDeadline(time.Time{})
+	return err
 }
 
 func (cn *conn) gname() string {
@@ -1551,7 +1582,7 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
-	cn.respOpen = true
+	cn.setRespOpen(true)
 
 	for {
 		typ, body, _, err := cn.nextRespMsg()
@@ -1587,6 +1618,15 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 }
 
 func (cn *conn) Close() (err error) {
+	// #188 F2 addendum 4: a statement runs on another goroutine. Closing
+	// the socket under a running query restarts NPS 7.2, so cancel it and
+	// wait for its answer to 'Z' first; close at once only after the drain
+	// deadline.
+	if cn.stmtRunning.Load() && cn.haveCancelKey {
+		if !cn.cancelAndDrain() {
+			elog.Fatalf(chopPath(funName()), "the running statement did not end within %v after the cancel; closing the connection", cancelDrainTimeout)
+		}
+	}
 	// Skip cn.bad return here because we always want to close a connection.
 	defer cn.errRecover(&err)
 	// Ensure that cn.c.Close is always run. Since error handling is done with
@@ -3367,10 +3407,14 @@ func (cn *conn) Conn_processAuthResponse() (status bool, err error) {
 			if err != nil {
 				return fail(err)
 			}
-			areq := x.int32()
-			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", areq)
-			areq = x.int32()
-			elog.Debugf(chopPath(funName()), "Backend response KEY  %d \n", areq)
+			// #182: keep the BackendKeyData (int32 pid, int32 key) for the
+			// cancel request. Before, it was read and dropped, so a cancel
+			// went out with zero keys and never stopped a query. The key
+			// is not logged: with the pid it can cancel this session.
+			cn.processID = x.int32()
+			cn.secretKey = x.int32()
+			cn.haveCancelKey = true
+			elog.Debugf(chopPath(funName()), "Backend response PID  %d \n", cn.processID)
 
 		case 'Z':
 			elog.Debugln(chopPath(funName()), "Authentication Successful")
@@ -3587,6 +3631,9 @@ All other cases of client and server combination will be taken care of.
 No fall back options for preferred cases.
 */
 func (cn *conn) Conn_secure_session() (bool, error) {
+	if _, err := requireForwardSecrecy(cn.opts); err != nil {
+		return false, err
+	}
 
 	var upgrade func(conn net.Conn) (net.Conn, error)
 	var err error
@@ -3608,9 +3655,18 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			 *      2	Preferred Secured session
 			 *      3	Only Secured session
 			 */
+			level := cn.opts["securityLevel"]
+			// #134 AMENDMENT 2: require_forward_secrecy demands TLS, so
+			// "prefer unsecured" (0, the default) asks for TLS like
+			// "prefer secured" (2). Level 1 was refused before the dial.
+			if req, _ := requireForwardSecrecy(cn.opts); req {
+				if n, _ := strconv.Atoi(strings.TrimSpace(level)); n == 0 {
+					level = "2"
+				}
+			}
 			message = HSV2Msg{
 				opcode:  information,
-				payload: cn.opts["securityLevel"],
+				payload: level,
 			}
 
 		case HSV2_SSL_CONNECT:
@@ -3637,6 +3693,10 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 			// sslmode=verify-ca and a deliberately wrong sslrootcert.
 			upgraded, uerr := upgrade(cn.c)
 			if uerr != nil {
+				// #179: a protocol-version failure names its own fix.
+				if hint := tlsVersionHint(uerr); hint != "" {
+					return false, fmterrorf("TLS upgrade failed: %v%s", uerr, hint)
+				}
 				// And the failure must be RETURNED, not logged at debug and
 				// discarded. A certificate that does not verify is the whole
 				// point of asking for verification; swallowing it here left the
@@ -3651,6 +3711,13 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 						"encrypt without verifying", uerr)
 			}
 			cn.c = upgraded
+			// #134: read the negotiated protocol and cipher before any
+			// authentication message, and refuse or warn on a session with
+			// no forward secrecy.
+			if err := cn.checkForwardSecrecy(); err != nil {
+				_ = cn.c.Close()
+				return false, err
+			}
 			elog.Debugf(chopPath(funName()), "Secured Connect Success")
 			information = 0 //if upgrade success come out of the loop
 		}
@@ -3697,6 +3764,11 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 							"certificate verification was requested (sslmode " +
 							"verify-ca or verify-full, or sslrootcert); refusing to " +
 							"continue in cleartext")
+				}
+				// #134 amendment: require_forward_secrecy demands TLS.
+				if req, _ := requireForwardSecrecy(cn.opts); req {
+					_ = cn.c.Close()
+					return false, errForwardSecrecyNeedsTLS()
 				}
 				if information == HSV2_SSL_NEGOTIATE {
 					elog.Infoln(chopPath(funName()), "Attempting Unsecured session")

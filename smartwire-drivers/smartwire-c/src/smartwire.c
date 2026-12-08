@@ -32,14 +32,19 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>   /* strncasecmp */
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SMARTWIRE_NO_TLS
@@ -91,6 +96,19 @@ enum {
 
 /* ---- structs ------------------------------------------------------------- */
 
+/* (#188) The deadlines of one running statement. sw_run_ex() keeps one on
+ * its stack and points c->q at it; reads outside a statement (the login)
+ * have no deadline. */
+typedef struct {
+    long long timeout_at;      /* monotonic ms; 0 = no timeout */
+    long long drain_at;        /* monotonic ms; 0 = no cancel yet */
+    int timeout_ms;
+    int timed_out;             /* the timeout sent the cancel */
+    int user_cancelled;        /* smartwire_cancel() ran during the statement */
+    int resent;                /* the second CancelRequest went out (addendum 4) */
+    unsigned start_epoch;
+} sw_qstate;
+
 typedef struct { /* per-statement dbos descriptor from the 'X' message */
     int nulls_allowed, fixed_fields_size, num_fields;
     int32_t *ftype, *fsize, *foffset, *fphys, *ffixed;
@@ -121,7 +139,66 @@ struct smartwire_conn {
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
     int closed;
+
+    /* (#153) Transaction state, kept from the command tags. NPS sends
+     * ReadyForQuery with an EMPTY body (no transaction-status byte), and after
+     * an error inside a transaction it answers every later statement with the
+     * tag "*ABORT STATE*" and no error, and COMMIT with the tag "COMMIT" while
+     * it rolls back. Only the client can know that the transaction failed. */
+    int in_tx;
+    int tx_failed;
+
+    /* (#153) One result per statement of the last call, in order. A multi-
+     * statement string gives several; smartwire_next_result() hands them out. */
+    smartwire_result **results;
+    int nresults, result_pos;
+    /* (#153) The error of statement k in a multi-statement string, held back
+     * by smartwire_query_multi() until the caller has read results 1..k-1. */
+    char deferred_err[512];
+    int has_deferred_err;
+
+    /* (#153) NoticeResponse texts of the last call (EXPLAIN plans, SHOW
+     * answers, "already a transaction in progress", ...): a ring of the
+     * newest SW_MAX_NOTICES, plus an optional callback for every notice. */
+    char *notices[100];
+    int notice_start, nnotices;
+    size_t notice_bytes;       /* total text kept, at most SW_MAX_NOTICE_BYTES */
+    smartwire_notice_fn notice_fn;
+    void *notice_arg;
+    /* (#153) Set while a query call runs, including its notice callbacks. A
+     * callback that calls back into this connection is refused, so it cannot
+     * read or change the state of the call that is still running. */
+    int busy;
+    int notices_dropped;       /* notices of the last call that were not kept */
+
+    /* (#188) Cancel and timeout. peer, have_key, be_pid and be_key are set
+     * once at login and never change, so smartwire_cancel() may read them
+     * from another thread. The atomics are the only state shared with it. */
+    struct sockaddr_storage peer;
+    socklen_t peerlen;
+    int have_key;
+    uint32_t be_pid, be_key;   /* BackendKeyData ('K'); never logged */
+    int query_timeout_ms;      /* 0 = none */
+    sw_qstate *q;              /* the running statement, or NULL */
+    atomic_uint cancel_epoch;  /* +1 for each smartwire_cancel() request */
+    /* (#188, F2 addendum 3) The cancel lock. It guards ONLY these fields,
+     * never the socket: smartwire_cancel() checks stmt_no under it just
+     * before it sends, and the end of every call waits under it until no
+     * CancelRequest is in flight. So a cancel never reaches a later
+     * statement. */
+    pthread_mutex_t cancel_mu;
+    pthread_cond_t cancel_cv;
+    unsigned long stmt_seq;    /* statements sent so far */
+    unsigned long stmt_no;     /* the running statement; 0 = idle */
+    int cancel_inflight;       /* CancelRequests whose EOF read has not ended */
+    /* (#188 review) After the login the socket is NON-BLOCKING, so a read is
+     * tried first and poll() runs only when no data is there. A read outside
+     * a statement waits at most io_timeout_ms (0 = no limit). */
+    int nonblocking;
+    int io_timeout_ms;
 };
+#define SW_MAX_NOTICES 100
+#define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
 /* Record an external-table containment refusal without disturbing the wire. */
 static void ext_refuse(smartwire_conn *c)
@@ -137,6 +214,8 @@ struct smartwire_result {
     char **names;
     int32_t *oids;
     char ***rows;  /* rows[r][c] — malloc'd UTF-8, NULL = SQL NULL */
+    char *tag;     /* (#153) command tag of this statement, NULL if none */
+    long long update_count;   /* (#153) from the tag; -1 when it has none */
 };
 
 /* ---- small helpers ------------------------------------------------------- */
@@ -149,6 +228,194 @@ static void nz_set_err(smartwire_conn *c, const char *fmt, ...)
     va_end(ap);
 }
 
+/* ---- cancel and timeout (#188) -------------------------------------------- */
+
+/* NPS 7.2 aborts the backend and restarts the WHOLE system when a client
+ * closes its socket while a statement runs. So a timeout or a cancel never
+ * closes the socket first: (1) send the CancelRequest on a new socket and
+ * wait until the server closes it, (2) read the answer to 'Z' within ONE
+ * deadline, (3) close only when (1) or (2) fails. */
+static void put_i32(unsigned char *p, uint32_t v);
+static int sw_drain_ms = 10000;       /* the whole drain after a cancel */
+static int sw_cancel_io_ms = 5000;    /* connect + write + read to EOF */
+
+static long long sw_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Wait until fd is ready for ev, at most until the absolute time `until`.
+ * Returns 0 when ready, -1 on timeout or error. */
+static int sw_poll_until(int fd, short ev, long long until)
+{
+    for (;;) {
+        long long left = until - sw_now_ms();
+        if (left <= 0) { errno = ETIMEDOUT; return -1; }   /* not a stale errno */
+        struct pollfd p = { fd, ev, 0 };
+        int r = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
+        if (r > 0) return (p.revents & (POLLERR | POLLNVAL)) && !(p.revents & ev) ? -1 : 0;
+        if (r < 0 && errno != EINTR) return -1;
+    }
+}
+
+/* Send the 16-byte CancelRequest (int32 16, int32 80877102, pid, key) in
+ * PLAINTEXT on a NEW socket, then read that socket to EOF: the server closes
+ * it after it applied the cancel (libpq does the same). Only then may the
+ * next statement go out; else a late cancel can stop the NEXT statement.
+ * NPS has no TLS cancel, so on a TLS session the key goes in the clear: an
+ * observer can cancel statements of this session but read no data. Touches
+ * only fields that never change after login. Returns 0 or -1 with err. */
+static int sw_cancel_request(const smartwire_conn *c, char *err, size_t errlen)
+{
+    if (!c->have_key) {
+        snprintf(err, errlen, "the server sent no cancel key (BackendKeyData), "
+                 "so the statement cannot be cancelled");
+        return -1;
+    }
+    long long until = sw_now_ms() + sw_cancel_io_ms;
+    int fd = socket(c->peer.ss_family, SOCK_STREAM, 0);
+    if (fd < 0) { snprintf(err, errlen, "cancel socket: %s", strerror(errno)); return -1; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    const char *step = "connect";
+    if (connect(fd, (const struct sockaddr *)&c->peer, c->peerlen) < 0) {
+        if (errno != EINPROGRESS || sw_poll_until(fd, POLLOUT, until)) goto fail;
+        int soerr = 0; socklen_t sl = sizeof soerr;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) || soerr) {
+            errno = soerr ? soerr : errno;
+            goto fail;
+        }
+    }
+    unsigned char m[16];
+    put_i32(m, 16); put_i32(m + 4, 80877102); put_i32(m + 8, c->be_pid); put_i32(m + 12, c->be_key);
+    step = "write";
+    for (size_t off = 0; off < sizeof m; ) {
+        ssize_t w = write(fd, m + off, sizeof m - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !sw_poll_until(fd, POLLOUT, until)) continue;
+        goto fail;
+    }
+    step = "wait for the server to close the cancel socket";
+    for (;;) {
+        unsigned char b[64];
+        ssize_t r = read(fd, b, sizeof b);
+        if (r == 0) break;                         /* EOF: the cancel is applied */
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        if (r < 0 && errno == ECONNRESET) break;   /* closed as well */
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !sw_poll_until(fd, POLLIN, until)) continue;
+        goto fail;
+    }
+    close(fd);
+    return 0;
+fail:
+    snprintf(err, errlen, "cancel request (%s) failed within %d ms: %s", step,
+             sw_cancel_io_ms, errno ? strerror(errno) : "timed out");
+    close(fd);
+    return -1;
+}
+
+/* The clock of cancel_cv: CLOCK_MONOTONIC where the platform can set it
+ * (a wall-clock jump must not stretch or cut the wait). */
+#ifdef __APPLE__
+#define SW_CV_CLOCK CLOCK_REALTIME
+#else
+#define SW_CV_CLOCK CLOCK_MONOTONIC
+#endif
+
+/* With cancel_mu held: wait until cond() is false or ms have passed. */
+static void sw_cv_wait_ms(smartwire_conn *c, int (*cond)(const smartwire_conn *), int ms)
+{
+    struct timespec until;
+    clock_gettime(SW_CV_CLOCK, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    while (cond(c) && pthread_cond_timedwait(&c->cancel_cv, &c->cancel_mu, &until) == 0) {}
+}
+static int sw_has_inflight(const smartwire_conn *c) { return c->cancel_inflight > 0; }
+static void sw_wait_inflight(smartwire_conn *c, int ms) { sw_cv_wait_ms(c, sw_has_inflight, ms); }
+
+/* (#188) The deadlines of a running statement, checked before every read
+ * with the clock only (no system call):
+ * - a smartwire_cancel() that was really sent starts the drain deadline;
+ * - the timeout sends the CancelRequest and starts the drain deadline;
+ * - (F2 addendum 4) a cancel can be LOST (sent before the backend started
+ *   the query, or ignored). Then the query runs on. So at HALF the drain
+ *   deadline without 'Z', the CancelRequest goes out once more; the socket
+ *   is closed only at the full deadline (NPS 7.2 restarts on a close under
+ *   a running query, so that is the last resort).
+ * Rows that keep coming do not move the deadline. Returns 0, or -1 with
+ * c->err set when the drain failed (the caller then closes). */
+static int sw_check_deadlines(smartwire_conn *c)
+{
+    sw_qstate *q = c->q;
+    if (!q) return 0;
+    long long now = sw_now_ms();
+    if (!q->drain_at && atomic_load(&c->cancel_epoch) != q->start_epoch) {
+        q->user_cancelled = 1;
+        q->drain_at = now + sw_drain_ms;
+    }
+    if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
+        char why[256];
+        q->timed_out = 1;
+        /* A failed send does not close at once: the resend at half the
+         * drain deadline is the second chance. */
+        (void)sw_cancel_request(c, why, sizeof why);
+        q->drain_at = sw_now_ms() + sw_drain_ms;
+        return 0;
+    }
+    if (q->drain_at && !q->resent && now >= q->drain_at - sw_drain_ms / 2) {
+        char why[256];
+        q->resent = 1;
+        (void)sw_cancel_request(c, why, sizeof why);
+        now = sw_now_ms();
+    }
+    if (q->drain_at && now >= q->drain_at) {
+        nz_set_err(c, "%s, and the server did not end the statement within "
+                      "%d ms (two cancel requests sent)", q->timed_out ?
+                      "the statement timed out and was cancelled" :
+                      "the statement was cancelled", sw_drain_ms);
+        return -1;
+    }
+    return 0;
+}
+
+/* Wait until the socket has data (ev = POLLIN) or room (POLLOUT). In a
+ * statement: wait in steps of at most 200 ms and run the deadlines between
+ * them (that is how a smartwire_cancel() from another thread is seen).
+ * Outside a statement: wait at most io_timeout_ms (0 = no limit). */
+static int sw_wait_io(smartwire_conn *c, short ev)
+{
+    if (c->fd < 0) { nz_set_err(c, "connection closed"); return -1; }
+    sw_qstate *q = c->q;
+    if (!q) {
+        struct pollfd p = { c->fd, ev, 0 };
+        for (;;) {
+            int r = poll(&p, 1, c->io_timeout_ms > 0 ? c->io_timeout_ms : -1);
+            if (r > 0) return 0;
+            if (r == 0) { nz_set_err(c, "read timed out after %d ms", c->io_timeout_ms); return -1; }
+            if (errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+        }
+    }
+    for (;;) {
+        if (sw_check_deadlines(c)) return -1;
+        long long now = sw_now_ms();
+        long long until = now + 200;
+        if (q->drain_at && q->drain_at < until) until = q->drain_at;
+        if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
+            until = q->drain_at - sw_drain_ms / 2;
+        if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
+        if (until < now) until = now;
+        struct pollfd p = { c->fd, ev, 0 };
+        int r = poll(&p, 1, (int)(until - now));
+        if (r > 0) return 0;
+        if (r < 0 && errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+    }
+}
+
 /* ---- transport (message envelope is BIG-endian) --------------------------- */
 
 static int raw_write(smartwire_conn *c, const void *buf, size_t n)
@@ -157,7 +424,14 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     if (c->ssl) {
         while (n) {
             int w = SSL_write(c->ssl, buf, (int)n);
-            if (w <= 0) { nz_set_err(c, "SSL_write failed"); return -1; }
+            if (w <= 0) {
+                int e = SSL_get_error(c->ssl, w);
+                if (e == SSL_ERROR_WANT_WRITE && !sw_wait_io(c, POLLOUT)) continue;
+                if (e == SSL_ERROR_WANT_READ && !sw_wait_io(c, POLLIN)) continue;
+                if (!*c->err || (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ))
+                    nz_set_err(c, "SSL_write failed");
+                return -1;
+            }
             buf = (const char *)buf + w; n -= (size_t)w;
         }
         return 0;
@@ -167,7 +441,8 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
         ssize_t w = write(c->fd, buf, n);
         if (w < 0) {
             if (errno == EINTR) continue;
-            nz_set_err(c, "write: %s", strerror(errno));
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !sw_wait_io(c, POLLOUT)) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) nz_set_err(c, "write: %s", strerror(errno));
             return -1;
         }
         buf = (const char *)buf + w; n -= (size_t)w;
@@ -175,21 +450,35 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     return 0;
 }
 
+/* (#188 review) Read first, poll only when no data is there: no extra
+ * system call per read. The deadlines are checked with the clock. */
 static int read_n(smartwire_conn *c, void *buf, size_t n)
 {
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
+            if (sw_check_deadlines(c)) return -1;
             int r = SSL_read(c->ssl, buf, (int)n);
-            if (r <= 0) { nz_set_err(c, "SSL_read failed"); return -1; }
+            if (r <= 0) {
+                int e = SSL_get_error(c->ssl, r);
+                if (e == SSL_ERROR_WANT_READ) { if (sw_wait_io(c, POLLIN)) return -1; continue; }
+                if (e == SSL_ERROR_WANT_WRITE) { if (sw_wait_io(c, POLLOUT)) return -1; continue; }
+                nz_set_err(c, "SSL_read failed");
+                return -1;
+            }
             buf = (char *)buf + r; n -= (size_t)r;
         }
         return 0;
     }
 #endif
     while (n) {
+        if (sw_check_deadlines(c)) return -1;
         ssize_t r = read(c->fd, buf, n);
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (sw_wait_io(c, POLLIN)) return -1;
+            continue;
+        }
         if (r <= 0) { nz_set_err(c, "connection closed mid-message"); return -1; }
         buf = (char *)buf + r; n -= (size_t)r;
     }
@@ -748,7 +1037,9 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
 
 static smartwire_result *result_new(void)
 {
-    return calloc(1, sizeof(smartwire_result));
+    smartwire_result *r = calloc(1, sizeof(smartwire_result));
+    if (r) r->update_count = -1;
+    return r;
 }
 
 static int result_add_row(smartwire_result *r, char **row)
@@ -774,6 +1065,7 @@ void smartwire_result_free(smartwire_result *r)
     for (int c = 0; c < r->ncols; c++) free(r->names[c]);
     free(r->names);
     free(r->oids);
+    free(r->tag);
     free(r);
 }
 
@@ -784,6 +1076,73 @@ int smartwire_col_oid(const smartwire_result *r, int col) { return (int)r->oids[
 const char *smartwire_value(const smartwire_result *r, int row, int col) { return r->rows[row][col]; }
 long long smartwire_update_count(const smartwire_conn *c) { return c->update_count; }
 const char *smartwire_error(const smartwire_conn *c) { return c->err; }
+const char *smartwire_result_tag(const smartwire_result *r) { return r ? r->tag : NULL; }
+long long smartwire_result_update_count(const smartwire_result *r) { return r ? r->update_count : -1; }
+
+int smartwire_transaction_status(const smartwire_conn *c)
+{
+    if (!c) return SMARTWIRE_TX_IDLE;
+    return c->tx_failed ? SMARTWIRE_TX_FAILED
+         : c->in_tx     ? SMARTWIRE_TX_ACTIVE : SMARTWIRE_TX_IDLE;
+}
+
+/* ---- notices (#153) ---------------------------------------------------------- */
+
+static void notices_clear(smartwire_conn *c)
+{
+    c->notices_dropped = 0;
+    for (int i = 0; i < c->nnotices; i++)
+        free(c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
+    c->notice_start = c->nnotices = 0;
+    c->notice_bytes = 0;
+}
+
+/* Keep the newest SW_MAX_NOTICES: GROOM and long scripts can send thousands,
+ * and the caller wants the end of the stream (the plan, the summary). */
+static void notice_drop_oldest(smartwire_conn *c)
+{
+    char *old = c->notices[c->notice_start];
+    c->notice_bytes -= strlen(old);
+    free(old);
+    c->notices[c->notice_start] = NULL;
+    c->notice_start = (c->notice_start + 1) % SW_MAX_NOTICES;
+    c->nnotices--;
+    c->notices_dropped++;
+}
+
+/* Bounded by count AND by bytes: a server can send many large notices. */
+static void notice_add(smartwire_conn *c, const char *text)
+{
+    size_t len = strlen(text);
+    if (len > SW_MAX_NOTICE_BYTES) len = SW_MAX_NOTICE_BYTES;   /* keep the head */
+    char *copy = malloc(len + 1);
+    /* Out of memory: the notice is lost. Count it, so that
+     * smartwire_notices_dropped() shows that the list is not complete. */
+    if (!copy) { c->notices_dropped++; return; }
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    while (c->nnotices && (c->nnotices == SW_MAX_NOTICES ||
+                           c->notice_bytes + len > SW_MAX_NOTICE_BYTES))
+        notice_drop_oldest(c);
+    c->notices[(c->notice_start + c->nnotices++) % SW_MAX_NOTICES] = copy;
+    c->notice_bytes += len;
+}
+
+int smartwire_notice_count(const smartwire_conn *c) { return c ? c->nnotices : 0; }
+int smartwire_notices_dropped(const smartwire_conn *c) { return c ? c->notices_dropped : 0; }
+
+const char *smartwire_notice(const smartwire_conn *c, int i)
+{
+    if (!c || i < 0 || i >= c->nnotices) return NULL;
+    return c->notices[(c->notice_start + i) % SW_MAX_NOTICES];
+}
+
+void smartwire_set_notice_callback(smartwire_conn *c, smartwire_notice_fn fn, void *arg)
+{
+    if (!c) return;
+    c->notice_fn = fn;
+    c->notice_arg = arg;
+}
 
 /* ---- external tables ---------------------------------------------------------
  * The appliance streams table data over THIS socket; the client reads/writes
@@ -1167,7 +1526,15 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
             struct timeval tv = {5, 0};              /* never wait for ever for the close */
             setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             unsigned char sink[1];
+            /* (#188) No statement deadline here: 5 s bound the wait for the
+             * close (SO_RCVTIMEO for a blocking socket, io_timeout_ms for
+             * the non-blocking one). */
+            sw_qstate *q = c->q;
+            c->q = NULL;
+            c->io_timeout_ms = 5000;
             while (read_n(c, sink, 1) == 0) {}       /* until the server closes */
+            c->io_timeout_ms = 0;
+            c->q = q;
         }
         snprintf(c->err, sizeof c->err, "%s", keep);
         free(fr);
@@ -1318,45 +1685,224 @@ static int ext_receive_log(smartwire_conn *c)
 
 /* ---- query channel ------------------------------------------------------------ */
 
-/* After a server error: consume the stream up to ReadyForQuery so the
- * connection stays usable for the next statement. */
-static int drain_to_ready(smartwire_conn *c)
+/* (#153) After the SQL is sent, a failure before 'Z' (I/O, a frame that cannot
+ * be decoded, an unknown message, an external-table abort) leaves the stream
+ * at an unknown position. Every later call fails with "connection closed"
+ * instead of reading an old answer. The server rolls back an open
+ * transaction when the session ends, so the transaction flags are cleared. */
+static void sw_close_broken(smartwire_conn *c)
 {
-    for (;;) {
-        int r = read_byte(c);
-        if (r < 0) return -1;
-        unsigned char marker[4];
-        if (read_n(c, marker, 4)) return -1;
-        if (r == 'I') continue;
-        int32_t len;
-        unsigned char *body = read_body(c, &len);
-        if (!body) return -1;
-        free(body);
-        if (r == 'Z') return 0;
-    }
+    c->closed = 1;
+    c->in_tx = 0;
+    c->tx_failed = 0;
+    size_t n = strlen(c->err);
+    if (n + 1 < sizeof c->err)
+        snprintf(c->err + n, sizeof c->err - n, "; connection closed");
 }
 
-smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
+/* (#153) Free the results of the previous call that the caller did not take. */
+static void results_clear(smartwire_conn *c)
+{
+    for (int i = c->result_pos; i < c->nresults; i++) smartwire_result_free(c->results[i]);
+    free(c->results);
+    c->results = NULL;
+    c->nresults = c->result_pos = 0;
+    c->has_deferred_err = 0;
+    c->deferred_err[0] = 0;
+}
+
+static int results_push(smartwire_conn *c, smartwire_result *r)
+{
+    smartwire_result **nr = realloc(c->results, sizeof *nr * (size_t)(c->nresults + 1));
+    if (!nr) return -1;
+    c->results = nr;
+    c->results[c->nresults++] = r;
+    return 0;
+}
+
+/* (#153) The first keyword of the SQL text, after blanks, ';', -- comments and
+ * slash-star comments, matched without regard to case. Used only to let
+ * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+ * transaction: the server decides everything else. */
+static int sw_first_keyword_is(const char *s, const char *kw)
+{
+    for (;;) {
+        /* ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK. */
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v' ||
+               *s == ';') s++;
+        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
+        if (s[0] == '/' && s[1] == '*') {
+            const char *e = strstr(s + 2, "*/");
+            if (!e) return 0;
+            s = e + 2;
+            continue;
+        }
+        break;
+    }
+    size_t n = strlen(kw);
+    if (strncasecmp(s, kw, n) != 0) return 0;
+    char nx = s[n];
+    return !(nx == '_' || (nx >= '0' && nx <= '9') ||
+             (nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z'));
+}
+
+static int sw_blank(const char *s)
+{
+    for (; *s; s++)
+        if (!(*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v'))
+            return 0;
+    return 1;
+}
+
+#define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
+                       "failed; roll back (SQLSTATE 25P02)"
+
+/* Record the FIRST statement error of a call; later ones are consequences. */
+static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, const char *arg)
+{
+    if (*have_err) return;
+    *have_err = 1;
+    nz_set_err(c, fmt, arg);
+}
+
+/*
+ * (#153) Run one SQL string and collect one result per statement into
+ * c->results, in order. Returns 0, or -1 with c->err set. On a server error in
+ * statement k the results of statements 1..k-1 stay in c->results, and the
+ * stream is read to ReadyForQuery, so the connection stays in step.
+ */
+static int sw_run_ex(smartwire_conn *c, const char *sql, int internal);
+static int sw_run_core(smartwire_conn *c, const char *sql, int internal);
+
+static int sw_run(smartwire_conn *c, const char *sql) { return sw_run_ex(c, sql, 0); }
+
+/* (#188) Prefix c->err with what the cancel did. */
+static void sw_err_prefix(smartwire_conn *c, const char *pre)
+{
+    char was[512];
+    snprintf(was, sizeof was, "%s", c->err);
+    nz_set_err(c, "%s: %s", pre, was);
+}
+
+/* (#188) Run one statement under its timeout and cancel deadlines. The core
+ * reads the answer as always; sw_wait_readable() sends the cancel when the
+ * timeout passes and ends the drain at its deadline. Afterwards:
+ * - a cancelled statement reports why it failed;
+ * - a statement that ended before the cancel took effect keeps its result;
+ * - a transaction that THIS call opened (a cancel that hit "BEGIN; ...")
+ *   is rolled back with a deadline, so no half-done transaction is left.
+ *   A transaction the caller opened earlier stays FAILED: the caller ends it
+ *   (#153 rules), so later statements never run outside it by surprise. */
+static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
+{
+    sw_qstate q;
+    memset(&q, 0, sizeof q);
+    /* A ROLLBACK the library sends itself always has a deadline. */
+    q.timeout_ms = internal ? sw_drain_ms : c->query_timeout_ms;
+    sw_qstate *outer = c->q;
+    int in_tx_before = c->in_tx;
+    /* (addendum 4) Read the start epoch under the cancel lock, BEFORE the
+     * statement is marked as running: a cancel sent after that point bumps
+     * the epoch later and is seen; none can fall between the two. */
+    pthread_mutex_lock(&c->cancel_mu);
+    q.start_epoch = atomic_load(&c->cancel_epoch);
+    if (!outer) c->stmt_no = ++c->stmt_seq;    /* smartwire_cancel() may send now */
+    pthread_mutex_unlock(&c->cancel_mu);
+    if (q.timeout_ms > 0) q.timeout_at = sw_now_ms() + q.timeout_ms;
+    c->q = &q;
+    int rc = sw_run_core(c, sql, internal);
+    c->q = outer;
+    if (!outer) {
+        /* (F2 addendum 3) The statement is over: no new cancel is sent for
+         * it, and every cancel already on its way finishes its EOF read
+         * (the server has then applied it) before the next statement can
+         * go out. At most the cancel deadline. */
+        pthread_mutex_lock(&c->cancel_mu);
+        c->stmt_no = 0;
+        pthread_cond_broadcast(&c->cancel_cv);  /* a waiting smartwire_close() */
+        sw_wait_inflight(c, sw_cancel_io_ms + 1000);
+        pthread_mutex_unlock(&c->cancel_mu);
+    }
+    if (!(q.timed_out || q.user_cancelled) || rc == 0 || c->closed) return rc;
+
+    char pre[128];
+    if (q.timed_out)
+        snprintf(pre, sizeof pre, "query timed out after %d ms and was cancelled", q.timeout_ms);
+    else
+        snprintf(pre, sizeof pre, "statement cancelled by smartwire_cancel()");
+    sw_err_prefix(c, pre);
+    if (c->in_tx && !in_tx_before) {
+        char why[512];
+        snprintf(why, sizeof why, "%s", c->err);
+        int rbrc = sw_run_ex(c, "ROLLBACK", 1);
+        results_clear(c);
+        nz_set_err(c, "%s; the transaction this call opened is %s", why,
+                   rbrc ? "NOT rolled back (the ROLLBACK failed)" : "rolled back");
+        if (!rbrc) { c->in_tx = 0; c->tx_failed = 0; }
+    }
+    return rc;
+}
+
+/* internal = 1: a ROLLBACK the library sends for the caller's COMMIT. Its
+ * notices are ADDED to those of the caller's call, not put in their place
+ * (#153 review: a failed COMMIT lost its own notices). */
+static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
 {
     c->err[0] = 0;
     c->update_count = -1;
-    if (c->closed) { nz_set_err(c, "connection closed"); return NULL; }   /* (#29) */
+    results_clear(c);
+    if (!internal) notices_clear(c);
+    if (c->closed) { nz_set_err(c, "connection closed"); return -1; }   /* (#29) */
+
+    /* (#153) NPS answers an empty or blank string with EmptyQueryResponse.
+     * That is never what the caller meant (an empty variable, a bad split),
+     * so refuse it here and send nothing. */
+    if (sw_blank(sql)) {
+        nz_set_err(c, "empty SQL statement: nothing was sent to the server");
+        return -1;
+    }
+
+    /* (#153) In a failed transaction the server ignores every statement and
+     * still answers with a tag, and it answers COMMIT with "COMMIT" while it
+     * rolls back. So refuse the statement here, and make COMMIT a ROLLBACK
+     * that reports a failure: nothing may read as committed. */
+    if (c->tx_failed && !sw_first_keyword_is(sql, "ROLLBACK")) {
+        if (sw_first_keyword_is(sql, "COMMIT")) {
+            int rc = sw_run_ex(c, "ROLLBACK", 1);
+            results_clear(c);
+            if (rc) {
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                nz_set_err(c, "COMMIT refused: the transaction failed, and the "
+                              "ROLLBACK sent in its place failed too: %s", why);
+            } else {
+                nz_set_err(c, "the transaction was rolled back, not committed: "
+                              "a statement in it failed (SQLSTATE 40000)");
+            }
+            return -1;
+        }
+        nz_set_err(c, "%s", SW_ABORTED_MSG);
+        return -1;
+    }
     dbos_free(&c->dbos);                                /* per-statement */
 
     /* ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message */
     size_t slen = strlen(sql);
     unsigned char *msg = malloc(slen + 6);
-    if (!msg) { nz_set_err(c, "out of memory"); return NULL; }
+    if (!msg) { nz_set_err(c, "out of memory"); return -1; }
     msg[0] = 'P'; memset(msg + 1, 0xFF, 4);
     memcpy(msg + 5, sql, slen);
     msg[slen + 5] = 0;
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
-    if (werr) return NULL;
+    if (werr) { sw_close_broken(c); return -1; }       /* part may be sent */
 
-    smartwire_result *res = result_new();
+    /* res = the result of the statement being read; NULL between statements.
+     * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
+     * "SELECT 1; SELECT 2" gives P T D C P T D C Z). */
+    smartwire_result *res = NULL;
     FILE *unload = NULL;
-    if (!res) { nz_set_err(c, "out of memory"); return NULL; }
+    int have_err = 0;          /* a statement error is recorded in c->err */
 
     for (;;) {
         int r = read_byte(c);
@@ -1369,21 +1915,57 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             free(body);
+            if (unload) { fclose(unload); unload = NULL; }
+            /* A statement with rows but no tag still counts (not seen live). */
+            if (res) {
+                if (have_err) smartwire_result_free(res);
+                else if (results_push(c, res)) {
+                    smartwire_result_free(res); res = NULL;
+                    nz_set_err(c, "out of memory"); return -1;
+                }
+                res = NULL;
+            }
             /* GH #5: the server is ready again, so the connection is back in
              * sync and a recorded containment refusal can now be surfaced as
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
                 nz_set_err(c, "%s", c->ext_refused_err);
-                goto fail;
+                return -1;
             }
-            return res;
-        } else if (r == 'I') {                          /* EmptyQuery: no length */
-            return res;
+            /* (#153 review) The server answered COMMIT itself with an error
+             * while the transaction is still open by our tags. NPS (like
+             * PostgreSQL) ends the transaction there; follow JDBC #140 and
+             * send ROLLBACK, so client and server agree that it is over. A
+             * failed ROLLBACK closes the connection (rule F). */
+            if (have_err && c->in_tx && !c->closed && sw_first_keyword_is(sql, "COMMIT")) {
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                int rbrc = sw_run_ex(c, "ROLLBACK", 1);
+                results_clear(c);
+                nz_set_err(c, "%s; the transaction is rolled back%s", why,
+                           rbrc ? " (the ROLLBACK failed; connection closed)" : "");
+                c->in_tx = 0;
+                c->tx_failed = 0;
+            }
+            return have_err ? -1 : 0;
+        } else if (r == 'I') {
+            /* (#153) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
+             * every other message: marker, int32 length 1, one NUL byte, and
+             * then 'Z' follows. The old code returned here and left the body
+             * and the 'Z' in the stream, so every later call read the answer
+             * of the call before it. It gives no result. */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
         } else if (r == 'T') {                          /* row descriptor */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
+            if (!res && !(res = result_new())) {
+                free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             /* (#36) Every count, name and fixed field comes from the wire and
              * is checked against the body length before it is read. Rows that
              * already exist were allocated for the current ncols, and
@@ -1431,6 +2013,12 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             }
             free(body);
         } else if (r == 'D') {                          /* PG-style row */
+            /* (#153 review) Rows need the column count of a row descriptor.
+             * A row without one is a broken stream (rule F), never a result. */
+            if (!res) {
+                nz_set_err(c, "protocol error: data row 'D' before a row descriptor 'T'");
+                goto fail;
+            }
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1485,6 +2073,10 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
         } else if (r == 'Y') {                          /* dbos data tuple */
+            if (!res) {                                 /* (#153 review), as 'D' */
+                nz_set_err(c, "protocol error: dbos tuple 'Y' before a row descriptor 'T'");
+                goto fail;
+            }
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1548,29 +2140,65 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
+            const char *tag = (const char *)body;
+            /* (#153) Transaction state follows the tags, in stream order, so
+             * "BEGIN; SELECT 1/0" ends with an open, failed transaction.
+             * BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags. */
+            if (strcmp(tag, "BEGIN") == 0) { c->in_tx = 1; c->tx_failed = 0; }
+            else if (strcmp(tag, "COMMIT") == 0 || strcmp(tag, "ROLLBACK") == 0) {
+                c->in_tx = 0; c->tx_failed = 0;
+            }
+            if (strcmp(tag, "*ABORT STATE*") == 0) {
+                /* The server ignored this statement: it must never read as
+                 * success. Normally refused before the send (tx_failed); this
+                 * catches a failed transaction the client did not see. */
+                c->in_tx = 1; c->tx_failed = 1;
+                sw_stmt_error(c, &have_err, "the server ignored the statement: %s",
+                              SW_ABORTED_MSG);
+                smartwire_result_free(res); res = NULL;
+                free(body);
+                continue;
+            }
+            if (!res && !(res = result_new())) {
+                free(body); nz_set_err(c, "out of memory"); goto fail;
+            }
             long long v;
-            if (sscanf((const char *)body, "INSERT %*d %lld", &v) == 1)
-                c->update_count = v;
-            else if (sscanf((const char *)body, "UPDATE %lld", &v) == 1 ||
-                     sscanf((const char *)body, "DELETE %lld", &v) == 1)
-                c->update_count = v;
-            free(body);
+            if (sscanf(tag, "INSERT %*d %lld", &v) == 1)
+                res->update_count = v;
+            else if (sscanf(tag, "UPDATE %lld", &v) == 1 ||
+                     sscanf(tag, "DELETE %lld", &v) == 1)
+                res->update_count = v;
+            res->tag = (char *)body;                    /* the result owns it */
+            /* After a statement error the server runs nothing more (live: "SELECT
+             * 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a
+             * later result pass as part of a failed call. */
+            if (have_err) smartwire_result_free(res);
+            else if (results_push(c, res)) {
+                smartwire_result_free(res); res = NULL;
+                nz_set_err(c, "out of memory"); goto fail;
+            }
+            res = NULL;
         } else if (r == 'E') {
-            /* Server error. Drain to ReadyForQuery BEFORE returning, or the
-             * connection desyncs one message per statement (found live). */
+            /* Server error. Keep reading to ReadyForQuery BEFORE returning, or
+             * the connection desyncs one message per statement (found live).
+             * The loop does that, and it keeps the notices on the way. */
             int32_t len;
             unsigned char *body = read_body(c, &len);
-            if (body) {
-                char *nl = (char *)body;
-                nl[strcspn(nl, "\r\n")] = 0;
-                nz_set_err(c, "%s", nl);
-                free(body);
-            }
-            drain_to_ready(c);
-            smartwire_result_free(res);
-            if (unload) fclose(unload);
-            return NULL;
-        } else if (r == 'N' || r == 'P' || r == 'L') {  /* notice/portal/log */
+            if (!body) goto fail;
+            char *nl = (char *)body;
+            nl[strcspn(nl, "\r\n")] = 0;
+            sw_stmt_error(c, &have_err, "%s", nl);
+            free(body);
+            if (c->in_tx) c->tx_failed = 1;             /* (#153) */
+            /* The failed statement's partial rows are not a result. */
+            smartwire_result_free(res); res = NULL;
+        } else if (r == 'N') {                          /* (#153) NoticeResponse */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            notice_add(c, (const char *)body);          /* text up to its NUL */
+            free(body);
+        } else if (r == 'P' || r == 'L') {              /* portal/log */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
@@ -1600,8 +2228,142 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
     }
 
 fail:
+    /* An I/O or protocol failure before 'Z': the stream position is unknown,
+     * so no result of this call is trustworthy, and the next call would read
+     * the rest of this answer as its own. Close the connection (#153). */
     if (unload) fclose(unload);
     smartwire_result_free(res);
+    results_clear(c);
+    sw_close_broken(c);
+    return -1;
+}
+
+/* (#153 review) Start of every public query call, BEFORE any refusal: a
+ * refused call must not leave the notices, results or error of the call
+ * before it readable as its own. Returns -2 for a re-entrant call from a
+ * notice callback (nothing is changed: the running call owns the state). */
+static int sw_begin_call(smartwire_conn *c, const char *sql)
+{
+    if (c->busy) return -2;
+    c->err[0] = 0;
+    c->update_count = -1;
+    results_clear(c);
+    notices_clear(c);
+    if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    return 0;
+}
+
+/* (#153) Run sql under the re-entry guard, then give each kept notice to the
+ * callback. The callbacks run only AFTER the answer was read to 'Z' (or the
+ * connection was closed) and the transaction state is final, so a callback
+ * sees the finished state and cannot interrupt the stream. Returns 0 or -1
+ * with c->err set. */
+static int sw_exec(smartwire_conn *c, const char *sql)
+{
+    c->busy = 1;
+    int rc = sw_run(c, sql);
+    if (c->notice_fn)
+        for (int i = 0; i < c->nnotices && c->fd >= 0; i++)   /* stop after a close */
+            c->notice_fn(c->notice_arg, c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
+    c->busy = 0;
+    return rc;
+}
+
+/* The result a caller gets when the SQL ran but produced no statement result
+ * (comment-only SQL): an empty result, as before #153. */
+static smartwire_result *sw_take(smartwire_conn *c, int i)
+{
+    smartwire_result *r = c->results[i];
+    c->results[i] = NULL;
+    c->update_count = r->update_count;
+    return r;
+}
+
+/* (#153 review) The rule of smartwire_query() for a multi-statement string,
+ * chosen so that no old caller loses rows or a count in silence. It is what
+ * the library did before #153 whenever that worked (measured live):
+ *   - the result is the LAST statement result that has a row descriptor
+ *     (a SELECT, also with 0 rows); with none, the last result;
+ *   - smartwire_update_count() is the LAST non-negative count of any
+ *     statement ("INSERT ...; SELECT ..." gives the INSERT count). */
+static smartwire_result *sw_pick_for_query(smartwire_conn *c)
+{
+    long long count = -1;
+    int pick = c->nresults - 1;
+    for (int i = 0; i < c->nresults; i++)
+        if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
+    for (int i = c->nresults - 1; i >= 0; i--)
+        if (c->results[i]->ncols > 0) { pick = i; break; }
+    smartwire_result *r = sw_take(c, pick);
+    c->update_count = count;
+    return r;
+}
+
+smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
+{
+    if (!c) return NULL;
+    int brc = sw_begin_call(c, sql);
+    if (brc == -2) return NULL;                         /* re-entrant: refused */
+    if (brc) return NULL;
+    smartwire_result *r = NULL;
+    if (sw_exec(c, sql)) {
+        /* as before #153: the count of the statements before the error */
+        long long count = -1;
+        for (int i = 0; i < c->nresults; i++)
+            if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
+        results_clear(c);
+        c->update_count = count;
+    } else if (c->nresults == 0) {
+        r = result_new();
+        if (!r) nz_set_err(c, "out of memory");
+    } else {
+        r = sw_pick_for_query(c);
+        results_clear(c);
+    }
+    return r;
+}
+
+smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
+{
+    if (!c) return NULL;
+    int brc = sw_begin_call(c, sql);
+    if (brc) return NULL;                               /* re-entrant or NULL sql */
+    smartwire_result *r = NULL;
+    int rc = sw_exec(c, sql);
+    if (rc && c->nresults == 0) {
+        c->update_count = -1;
+    } else {
+        if (rc) {
+            /* Statement k failed: hand out 1..k-1 first, then the error. */
+            snprintf(c->deferred_err, sizeof c->deferred_err, "%s", c->err);
+            c->has_deferred_err = 1;
+            c->err[0] = 0;
+        }
+        if (c->nresults == 0) {
+            r = result_new();
+            if (!r) nz_set_err(c, "out of memory");
+        } else {
+            c->result_pos = 1;
+            r = sw_take(c, 0);
+        }
+    }
+    return r;
+}
+
+smartwire_result *smartwire_next_result(smartwire_conn *c)
+{
+    if (!c || c->busy) return NULL;                     /* re-entrant: refused */
+    if (c->result_pos < c->nresults) {
+        smartwire_result *r = sw_take(c, c->result_pos);
+        c->result_pos++;
+        return r;
+    }
+    c->update_count = -1;
+    if (c->has_deferred_err) {
+        nz_set_err(c, "%s", c->deferred_err);
+        c->has_deferred_err = 0;
+        c->deferred_err[0] = 0;
+    }
     return NULL;
 }
 
@@ -1698,6 +2460,13 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
                            int nparams, const char *const *params)
 {
     nz_buf out = {0};
+    if (!c) return NULL;
+    /* (#153 review) clear the state of the last call BEFORE any refusal */
+    if (sw_begin_call(c, sql)) return NULL;
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return NULL;
+    }
     if (sw_render_params(c, sql, nparams, params, &out) != 0) {
         free(out.p);
         return NULL;
@@ -2321,13 +3090,48 @@ static int tls_require_peer_cert(smartwire_conn *c)
     return 0;
 }
 
+/* (#134) 1 when the session key exchange is forward secret, else 0.
+ * TLS 1.3 has only (EC)DHE key exchanges (OpenSSL reports NID_kx_any).
+ * In TLS 1.2 a static RSA key exchange (NID_kx_rsa, for example
+ * AES256-SHA256, which NPS 7.2 picks) and the PSK/SRP exchanges keep no
+ * ephemeral key: whoever gets the server's long-term key can decrypt a
+ * recorded session. So only the ephemeral exchanges count as forward secret. */
+static int tls_session_forward_secret(SSL *ssl)
+{
+    if (SSL_version(ssl) >= TLS1_3_VERSION) return 1;
+    const SSL_CIPHER *ci = SSL_get_current_cipher(ssl);
+    if (!ci) return 0;
+    switch (SSL_CIPHER_get_kx_nid(ci)) {
+    case NID_kx_ecdhe: case NID_kx_dhe:
+    case NID_kx_ecdhe_psk: case NID_kx_dhe_psk:
+    case NID_kx_any:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* (#134) Emitted once per CONNECTION, unlike the unverified-TLS warning:
+ * each session is a separate recording risk, and the owner decision is one
+ * warning per connection. stderr is the channel the library already uses for
+ * its other TLS warning; the program can read the same fact from
+ * smartwire_tls_forward_secret(). No secret is written. */
+static void warn_no_forward_secrecy(SSL *ssl)
+{
+    fprintf(stderr, "smartwire: WARNING - TLS session without forward secrecy "
+            "(%s %s): a recorded session can be decrypted later with the "
+            "server's RSA key; set require_forward_secrecy "
+            "(SMARTWIRE_REQUIRE_FORWARD_SECRECY) to refuse such sessions\n",
+            SSL_get_version(ssl), SSL_get_cipher_name(ssl));
+}
+
 #endif /* !SMARTWIRE_NO_TLS */
 
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
                     const char *user, const char *password, int use_krb5,
                     int security_level, const char *ssl_verify,
                     const char *ssl_root_cert, const char *local_data_dir,
-                    char *errbuf, size_t errlen)
+                    unsigned int flags, char *errbuf, size_t errlen)
 {
 #define FAIL(...) do { \
         snprintf(errbuf, errlen, __VA_ARGS__); \
@@ -2337,12 +3141,29 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     smartwire_conn *c = NULL;
     int fd = -1;
     if (port <= 0) port = 5480;
+    /* (#134 amendment) The flag demands TLS: cleartext is worse than a
+     * non-forward-secret TLS session. security_level 1 never asks for TLS,
+     * so refuse it before any network I/O. */
+#define SW_FS_NEEDS_TLS "require_forward_secrecy needs a TLS session, but the " \
+        "server declined TLS (or the security level allows cleartext); the " \
+        "connection was closed before authentication."
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 1) {
+        snprintf(errbuf, errlen, "%s (security_level 1 never asks for TLS; "
+                 "use security_level 3)", SW_FS_NEEDS_TLS);
+        return NULL;
+    }
+    /* (#134 amendment 2) At "prefer unsecured" the server would answer 'N'
+     * even when it offers TLS, and the flag would refuse a server that can
+     * do TLS. So ask for TLS like "prefer secured" (2). */
+    if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 0)
+        security_level = 2;
 #ifdef SMARTWIRE_NO_TLS
     /* Accepted and ignored in the zero-dependency build: there is no TLS path
      * to verify, and the server-requires-TLS case already fails explicitly
      * below. Keeping the parameters means one signature for both variants. */
     (void)ssl_verify;
     (void)ssl_root_cert;
+    (void)flags;   /* the cleartext checks of the flag below apply in both builds */
 #endif
 
     /* resolve + connect */
@@ -2357,6 +3178,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         freeaddrinfo(ai);
         FAIL("connect %s:%d: %s", host, port, strerror(errno));
     }
+    struct sockaddr_storage peer;
+    socklen_t peerlen = ai->ai_addrlen <= sizeof peer ? (socklen_t)ai->ai_addrlen : (socklen_t)sizeof peer;
+    memcpy(&peer, ai->ai_addr, peerlen);
     freeaddrinfo(ai);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -2365,6 +3189,18 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
     c->update_count = -1;
+    c->peer = peer;                    /* (#188) the cancel socket dials this */
+    c->peerlen = peerlen;
+    pthread_mutex_init(&c->cancel_mu, NULL);
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+#ifndef __APPLE__
+        pthread_condattr_setclock(&ca, SW_CV_CLOCK);
+#endif
+        pthread_cond_init(&c->cancel_cv, &ca);
+        pthread_condattr_destroy(&ca);
+    }
     if (local_data_dir) {
         /* Own the string: the caller's opts struct is often stack memory that
          * is gone by the time an external-table statement runs. */
@@ -2406,8 +3242,8 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         /* GH #3. Verification is OPT-IN, and the reason is compatibility rather
          * than preference: appliances ship SELF-SIGNED certificates, so
          * verifying by default would break every existing security_level 2/3
-         * connection the moment someone upgraded the library. Security level 0
-         * accepts the weak certs old NPS 7 racks present. */
+         * connection the moment someone upgraded the library. Security level 1
+         * still accepts the RSA-1024/MD5 certificate of a stock NPS 7 rack (#179). */
         int verify_mode = tls_verify_mode(ssl_verify, ssl_root_cert);
         if (verify_mode < 0)
             FAIL("ssl_verify must be \"none\", \"ca\" or \"full\" (got \"%s\"). "
@@ -2417,36 +3253,33 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                  ssl_verify);
         c->ssl_ctx = SSL_CTX_new(TLS_client_method());
         if (!c->ssl_ctx) FAIL("SSL_CTX_new failed");
-        /* Talk to appliances as they actually are, not as a modern default
-         * assumes. Measured live: one 7.2 rack offers a protocol version that
-         * OpenSSL 3 declines outright ("unsupported protocol") before any
-         * certificate is even considered, so the connection failed at
-         * securityLevel 2/3 and the caller's only remaining option was
-         * PLAINTEXT. Refusing legacy TLS here does not produce a more secure
-         * connection, it produces an unencrypted one.
+        /* (#179) The floor is TLS 1.2 and OpenSSL security level 1.
+         * Measured 2026-12-07 on both lab appliances (NPS 7.2 and 11.2):
+         * both negotiate TLS 1.2, both REFUSE TLS 1.0 and 1.1, and both
+         * connect at security level 1 and 2. Level 0 and TLS 1.0 were set
+         * for an old 7.2 rack that offered nothing better; that rack had no
+         * enable_tls_v12 in postgresql.conf (TLS-CERTIFICATES.md section 5
+         * gives the fix on the server side).
          *
-         * security level 0 permits the small RSA/DH parameters and MD5/SHA-1
-         * signatures these racks use; the explicit minimum version re-enables
-         * the older protocol versions that OpenSSL 3 and distribution crypto
-         * policies disable by default. Both are deliberate compatibility
-         * choices, and neither weakens VERIFICATION: ssl_verify still decides
-         * whether the certificate is checked. What they buy is that the
-         * encrypted path is available at all on every generation. */
-        SSL_CTX_set_security_level(c->ssl_ctx, 0);
-        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_VERSION);
-        /* @SECLEVEL=0 in the cipher string is also required: on distributions
-         * whose default cipher list has the level baked in, set_security_level()
-         * alone leaves no acceptable ciphersuite for these servers. */
+         * Level 1 still accepts the stock NPS 7.x certificate (RSA 1024 with
+         * an MD5 signature), with ssl_verify "none" and with the certificate
+         * pinned ("ca"); tls_floor_test proves both. It refuses RSA keys
+         * below 1024 bits, suites below 80 bits and the anonymous (aNULL)
+         * suites. None of these choices changes VERIFICATION: ssl_verify
+         * still decides whether the certificate is checked. */
+        SSL_CTX_set_security_level(c->ssl_ctx, 1);
+        SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION);
+        /* @SECLEVEL=1 in the cipher string as well: on distributions whose
+         * default cipher list has a level baked in, set_security_level()
+         * alone does not decide the level. */
         /* (#40) "ALL" alone includes the anonymous (aNULL) suites. An
          * anonymous suite sends no Certificate message, so SSL_VERIFY_PEER has
-         * nothing to reject and ssl_verify was silently bypassed. SECLEVEL=0
-         * relaxes key, hash and protocol strength only, never authentication.
-         * ssl_verify=none asks for encryption without authentication, so it
-         * keeps the anonymous suites an old appliance may need; !eNULL keeps
-         * encryption mandatory in every mode. */
+         * nothing to reject and ssl_verify was silently bypassed. The cipher
+         * list therefore excludes aNULL whenever verification is requested;
+         * !eNULL keeps encryption mandatory in every mode. */
         SSL_CTX_set_cipher_list(c->ssl_ctx, verify_mode == TLS_VERIFY_NONE
-                                ? "ALL:!eNULL:@SECLEVEL=0"
-                                : "ALL:!aNULL:!eNULL:@SECLEVEL=0");
+                                ? "ALL:!eNULL:@SECLEVEL=1"
+                                : "ALL:!aNULL:!eNULL:@SECLEVEL=1");
         if (verify_mode == TLS_VERIFY_NONE) {
             SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
             warn_unverified_tls_once();
@@ -2532,12 +3365,47 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 unsigned long ec = ERR_peek_last_error();
                 char ebuf[256] = "";
                 if (ec) ERR_error_string_n(ec, ebuf, sizeof ebuf);
-                FAIL("TLS handshake failed with %s%s%s. Old appliances offer "
-                     "legacy protocol versions and weak DH/RSA parameters that "
-                     "modern OpenSSL declines by default; if this reports an "
-                     "unsupported protocol or a key/DH size, the client policy "
-                     "is refusing the server rather than the server refusing us.",
-                     host, ec ? ": " : "", ebuf);
+                /* (#179) The fix comes FIRST and the text stays short, so a
+                 * caller's 256-byte errbuf still holds it. A protocol-version
+                 * failure (by reason code, or by text for a reason this
+                 * OpenSSL names differently) means the server offers nothing
+                 * from TLS 1.2 up. */
+                int reason = ec ? ERR_GET_REASON(ec) : 0;
+                /* (#179 review) "wrong version number" and "record layer
+                 * failure" mean that the server sent non-TLS bytes after 'S'
+                 * (a cleartext error frame, a proxy, the wrong port), not an
+                 * old TLS version: enable_tls_v12 does not fix that. The
+                 * same split as the other drivers. Checked FIRST. */
+                int not_tls = reason == SSL_R_WRONG_VERSION_NUMBER
+                    || reason == SSL_R_WRONG_SSL_VERSION
+                    || reason == SSL_R_PACKET_LENGTH_TOO_LONG
+                    || reason == SSL_R_HTTP_REQUEST
+#ifdef SSL_R_RECORD_LAYER_FAILURE
+                    || reason == SSL_R_RECORD_LAYER_FAILURE
+#endif
+                    || strstr(ebuf, "wrong version number")
+                    || strstr(ebuf, "record layer failure")
+                    || strstr(ebuf, "packet length too long")
+                    || strstr(ebuf, "http request");
+                int proto_err = !not_tls && (reason == SSL_R_UNSUPPORTED_PROTOCOL
+                    || reason == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION
+                    || reason == SSL_R_NO_PROTOCOLS_AVAILABLE
+                    || reason == SSL_R_VERSION_TOO_LOW
+                    || strstr(ebuf, "unsupported protocol")
+                    || strstr(ebuf, "protocol version")
+                    || strstr(ebuf, "no protocols available")
+                    || strstr(ebuf, "version too low"));
+                if (not_tls)
+                    FAIL("TLS handshake failed: the server answered with non-TLS "
+                         "bytes after accepting TLS; check the host and port "
+                         "(%s:%d). OpenSSL: %s", host, port, ebuf);
+                if (proto_err)
+                    FAIL("TLS handshake failed: the server offers no TLS 1.2 "
+                         "(NPS 7.x: set enable_tls_v12 = true in postgresql.conf "
+                         "and restart; see TLS-CERTIFICATES.md). OpenSSL: %s",
+                         ebuf);
+                FAIL("TLS handshake failed with %s. OpenSSL: %s",
+                     host, ec ? ebuf : "(no detail)");
             }
         }
         /* (#40) Defence in depth behind the cipher list: with verification
@@ -2545,6 +3413,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * peer certificate that verified. */
         if (verify_mode != TLS_VERIFY_NONE && tls_require_peer_cert(c))
             FAIL("%s", c->err);
+        /* (#134) Forward secrecy, checked HERE: after the handshake and
+         * before step 4 sends the user name and step 5 the password or the
+         * Kerberos token. A refusal closes the socket with nothing sent. */
+        if (!tls_session_forward_secret(c->ssl)) {
+            if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY)
+                FAIL("TLS session has no forward secrecy (protocol %s, cipher "
+                     "%s); require_forward_secrecy refuses it. No authentication "
+                     "message was sent.",
+                     SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl));
+            warn_no_forward_secrecy(c->ssl);
+        }
 #endif
     } else if (sec == 'N') {
         /* The answer byte arrives in CLEARTEXT, before any TLS exists, so an
@@ -2562,6 +3441,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
                  "requires a secured session; refusing to continue in "
                  "cleartext", why);
+        /* (#134 amendment) the same for require_forward_secrecy, before
+         * the USER message */
+        if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) FAIL("%s", SW_FS_NEEDS_TLS);
     } else {
         FAIL("secure_session: byte 0x%02x (security_level %d)", sec, security_level);
     }
@@ -2648,7 +3530,15 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         unsigned char skip[8];
         if (r != 'R' && r != 'N' && r != 'E' && read_n(c, skip, 8)) FAIL("%s", c->err);
         if (r == 'R') { if (read_n(c, skip, 4)) FAIL("%s", c->err); }
-        else if (r == 'K') { if (read_n(c, skip, 8)) FAIL("%s", c->err); }
+        else if (r == 'K') {
+            /* (#188) BackendKeyData: int32 pid, int32 key. The cancel request
+             * needs both. The key is a credential: it is never logged. */
+            unsigned char k[8];
+            if (read_n(c, k, 8)) FAIL("%s", c->err);
+            c->be_pid = (uint32_t)be32(k);
+            c->be_key = (uint32_t)be32(k + 4);
+            c->have_key = 1;
+        }
         else if (r == 'Z') break;
         else if (r == 'E') {
             char e[256] = {0};
@@ -2669,6 +3559,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             e[strcspn(e, "\r\n")] = 0;
             FAIL("authentication failed: %s", e);
         }
+    }
+
+    /* (#188 review) From here on the socket is non-blocking: read_n tries
+     * the read first and polls only when no data is there, so a statement
+     * deadline costs no extra system call per read. raw_write waits for
+     * room the same way. */
+    {
+        int fl = fcntl(c->fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(c->fd, F_SETFL, fl | O_NONBLOCK) < 0)
+            FAIL("fcntl O_NONBLOCK: %s", strerror(errno));
+        c->nonblocking = 1;
     }
 
     /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
@@ -2693,14 +3594,29 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
     /* Password auth stays the default and the zero-configuration path: nothing
      * Kerberos-related is loaded or attempted for this entry point. */
     return nz_connect(host, port, database, user, password, 0,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
 {
+    return smartwire_connect_opts_flags(o, 0, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
+                    unsigned int flags, char *errbuf, size_t errlen)
+{
     if (!o) {
         snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        return NULL;
+    }
+    /* An unknown bit is a protection this library does not have: fail
+     * instead of connecting without it. */
+    if (flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY) {
+        snprintf(errbuf, errlen, "smartwire_connect_opts_flags: unknown flag "
+                 "bits 0x%x (this library knows 0x%x)",
+                 flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY,
+                 SMARTWIRE_REQUIRE_FORWARD_SECRECY);
         return NULL;
     }
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
@@ -2708,7 +3624,7 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
     return nz_connect(o->host, o->port, o->database, o->user,
                       o->kerberos ? NULL : o->password, o->kerberos,
                       o->security_level, o->ssl_verify, o->ssl_root_cert,
-                      o->local_data_dir, errbuf, errlen);
+                      o->local_data_dir, flags, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
@@ -2719,19 +3635,46 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
      * an IP address or short name yields "Server not found in Kerberos
      * database" from the KDC, which krb_fail explains. */
     return nz_connect(host, port, database, user, NULL, 1,
-                      security_level, NULL, NULL, NULL, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
 }
 
 void smartwire_close(smartwire_conn *c)
 {
     if (!c) return;
+    /* (#153 review) From a notice callback the running call still uses c,
+     * and the caller still holds it. So close the socket and mark the
+     * connection closed, but do NOT free: smartwire_error() stays readable
+     * and every later call fails with "connection closed". The callbacks run
+     * after the read to 'Z', so no query is in flight on the socket. The
+     * caller's own smartwire_close() frees the handle. */
+    if (c->busy) {
+        if (c->fd >= 0) close(c->fd);
+        c->fd = -1;
+        c->closed = 1;
+        c->in_tx = 0;                  /* the server rolls back an open one */
+        c->tx_failed = 0;
+        return;
+    }
+    /* (#188 review) A smartwire_cancel() in another thread may still use
+     * the cancel lock and the peer address: wait until it has finished
+     * (bounded by its 5 s deadline) before the mutex and the handle go.
+     * Closing while another thread is INSIDE a call on c is not allowed (the
+     * header says so): to stop that call, use smartwire_cancel(), and close
+     * after the call has returned. */
+    pthread_mutex_lock(&c->cancel_mu);
+    sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
+    pthread_mutex_unlock(&c->cancel_mu);
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);
 #endif
     if (c->fd >= 0) close(c->fd);
     dbos_free(&c->dbos);
+    results_clear(c);                                   /* (#153) */
+    notices_clear(c);
     free(c->local_data_dir);
+    pthread_cond_destroy(&c->cancel_cv);
+    pthread_mutex_destroy(&c->cancel_mu);
     free(c);
 }
 
@@ -2760,7 +3703,66 @@ char *smartwire_tls_peer_cert_pem(smartwire_conn *c)
 #endif
 }
 
+const char *smartwire_tls_protocol(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_version(c->ssl) : NULL;
+#endif
+}
+
+const char *smartwire_tls_cipher(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return NULL;
+#else
+    return c && c->ssl ? SSL_get_cipher_name(c->ssl) : NULL;
+#endif
+}
+
+int smartwire_tls_forward_secret(const smartwire_conn *c)
+{
+#ifdef SMARTWIRE_NO_TLS
+    (void)c;
+    return -1;
+#else
+    return c && c->ssl ? tls_session_forward_secret(c->ssl) : -1;
+#endif
+}
+
 void smartwire_free_string(char *s) { free(s); }
+
+void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms)
+{
+    if (c) c->query_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+}
+
+int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)
+{
+    char dummy[8];
+    if (!errbuf || !errlen) { errbuf = dummy; errlen = sizeof dummy; }
+    errbuf[0] = 0;
+    if (!c) { snprintf(errbuf, errlen, "smartwire_cancel: connection is NULL"); return -1; }
+    /* Nothing runs: send nothing, so a cancel can never reach a LATER
+     * statement. (A statement that starts in the next microseconds is not
+     * cancelled; call again.) */
+    pthread_mutex_lock(&c->cancel_mu);
+    if (!c->stmt_no) { pthread_mutex_unlock(&c->cancel_mu); return 1; }
+    c->cancel_inflight++;
+    pthread_mutex_unlock(&c->cancel_mu);
+    int rc = sw_cancel_request(c, errbuf, errlen);
+    pthread_mutex_lock(&c->cancel_mu);
+    /* (addendum 4) Only a cancel that really went out counts: the running
+     * call starts its drain deadline when it sees the new epoch. */
+    if (rc == 0) atomic_fetch_add(&c->cancel_epoch, 1);
+    c->cancel_inflight--;
+    pthread_cond_broadcast(&c->cancel_cv);
+    pthread_mutex_unlock(&c->cancel_mu);
+    return rc ? -1 : 0;
+}
 
 /* See smartwire.h — deliberately a function, not a macro, so it survives into
  * the built library and can be probed after installation. */
