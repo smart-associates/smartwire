@@ -98,6 +98,15 @@ function fake_server($srv, string $pem, int $crypto, string $ciphers, string $re
     $bytes = 0;
     $s = stream_socket_accept($srv, 10);
     if (!$s) exit(2);
+    /* No PHP read buffer. The client sends SSL_CONNECT and its ClientHello
+     * without a wait between them (the appliance does not answer SSL_CONNECT).
+     * A buffered fread() of the SSL_CONNECT frame can take the ClientHello
+     * into the PHP buffer as well when both are in the socket. OpenSSL reads
+     * the file descriptor, not that buffer, so it then waits for a ClientHello
+     * that never comes, until default_socket_timeout (60 s) closes the socket:
+     * "unexpected eof while reading" at the client, hs=0 at the server. Without
+     * the buffer, each fread() takes only the bytes it asks for. */
+    stream_set_read_buffer($s, 0);
     try {
         for (;;) {                                // cleartext prelude
             $len = unpack('N', read_n($s, 4))[1];
