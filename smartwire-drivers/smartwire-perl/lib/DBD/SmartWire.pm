@@ -163,6 +163,9 @@ sub _end_tx {
                : ''));
     }
     if ($client->transaction_status eq 'idle') {
+        # #481: with AutoCommit off and no statement since the last end, there
+        # is no work to end. That is normal DBI use, so do not warn.
+        return 1 if $dbh->{sw_autocommit_off};
         warn lc($sql) . " ineffective with AutoCommit enabled\n" if $dbh->FETCH('Warn');
         return 1;
     }
@@ -195,17 +198,30 @@ sub disconnect {
 sub STORE {
     my ($dbh, $attr, $val) = @_;
     if ($attr eq 'AutoCommit') {
-        # this channel is always auto-commit; accept true, refuse false honestly
-        return 1 if $val;
-        return $dbh->set_err($DBI::stderr,
-            'DBD::SmartWire: AutoCommit=0 not supported (issue BEGIN/COMMIT SQL explicitly)');
+        # #481: AutoCommit=0 (also from begin_work and connect attributes) was
+        # refused, but DBI with RaiseError off went on, and every statement
+        # autocommitted while commit and rollback returned 1. Now AutoCommit=0
+        # is real: execute sends BEGIN before the first statement of each unit
+        # of work, and commit or rollback ends it. The #237 rules then apply:
+        # 25P02 after an error until rollback, 40000 for COMMIT of a failed
+        # transaction.
+        if (!$val) { $dbh->{sw_autocommit_off} = 1; return 1 }
+        # DBI: a switch from off to on commits the pending work. If that
+        # COMMIT fails, AutoCommit stays off, so the caller sees the error
+        # and still controls the transaction.
+        if ($dbh->{sw_autocommit_off} && $dbh->{sw_client} && $dbh->{sw_client}{s}
+            && $dbh->{sw_client}->transaction_status ne 'idle') {
+            _end_tx($dbh, 'COMMIT') or return;
+        }
+        $dbh->{sw_autocommit_off} = 0;
+        return 1;
     }
     return $dbh->SUPER::STORE($attr, $val);
 }
 
 sub FETCH {
     my ($dbh, $attr) = @_;
-    return 1 if $attr eq 'AutoCommit';
+    return $dbh->{sw_autocommit_off} ? 0 : 1 if $attr eq 'AutoCommit';
     return $dbh->SUPER::FETCH($attr);
 }
 
@@ -236,6 +252,13 @@ sub execute {
     my $dbh    = $sth->{Database};
     my $client = $dbh->{sw_client};
     my $res    = eval {
+        # #481: AutoCommit off and no open transaction: open one first, unless
+        # the statement itself starts or ends a transaction.
+        if ($dbh->{sw_autocommit_off} && $client->transaction_status eq 'idle'
+            && !grep { Smart::Wire::Client::_first_keyword_is($sth->{Statement}, $_) }
+                     qw(BEGIN START COMMIT END ROLLBACK ABORT)) {
+            $client->query('BEGIN');
+        }
         @bind ? $client->query_params($sth->{Statement}, @bind)
               : $client->query($sth->{Statement});
     };
@@ -378,6 +401,15 @@ An unknown DSN key fails the connect with an error.
         { RaiseError => 1, sw_ssl_verify => 'full',
           sw_ssl_root_cert => '/etc/nz/ca.pem',
           sw_local_data_dir => '/srv/nzdata' });
+
+=head1 TRANSACTIONS
+
+AutoCommit is on by default. With C<< { AutoCommit => 0 } >> or after
+C<begin_work>, the driver sends BEGIN before the first statement of each
+unit of work, and C<commit> or C<rollback> ends it (#481). After an error in
+the transaction, each later statement fails with SQLSTATE 25P02 until
+C<rollback>, and C<commit> fails with SQLSTATE 40000. Statements that NPS
+refuses inside a transaction block must run with AutoCommit on.
 
 =head1 AUTHOR
 
