@@ -521,6 +521,22 @@ class _StreamAbandoned(Exception):
     query and drains the answer to ReadyForQuery."""
 
 
+def _check_query_timeout(value, source):
+    """#448: query_timeout must be a finite number of seconds in the range
+    of the query_timeout row of the session-settings catalog (the same
+    limits as the session-setting path). 0 means no limit."""
+    row = session_settings.load_catalog().get("query_timeout") or {}
+    low = row.get("min", 0)
+    high = row.get("max")
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or value < low
+            or (high is not None and value > high)):
+        raise ProgrammingError(
+            "query_timeout (from %s) must be a number of seconds from %s to "
+            "%s (0 means no limit), not %r; the statement was not sent"
+            % (source, low, high, value))
+
+
 def _as_operational(exc, conn=None):
     """#446: a socket timeout or a lost link during a statement, as a DB-API
     error. The caller chains the original exception. When the driver closed
@@ -3868,6 +3884,18 @@ class Connection():
         except StopIteration as stop:
             return stop.value
 
+    def _timeout_source(self, cursor):
+        """#448: where the query_timeout of this statement comes from. The
+        session-setting source applies only while the connection still has
+        the value of the session setting."""
+        if getattr(cursor, "query_timeout", None) is not None:
+            return "cursor.query_timeout"
+        source = getattr(self, "_query_timeout_source", None)
+        if source and getattr(self, "query_timeout", 0) == getattr(
+                self, "_session_query_timeout", None):
+            return source
+        return "connection.query_timeout"
+
     def _execute_wire_gen(self, cursor, query, vals, stream_rows):
 
         self.error = None
@@ -3892,16 +3920,20 @@ class Connection():
         # into the SQL text, so log the SQL before Prepare and only the type
         # and length of each value.
         log_text = query
+        # #448: check the timeout before anything is sent (Prepare can send
+        # a describe). Before, -1 or nan cancelled every statement at once,
+        # and a str killed the timer thread, so no timeout ran.
+        timeout = getattr(cursor, "query_timeout", None)
+        if timeout is None:
+            timeout = getattr(self, "query_timeout", 0)
+        _check_query_timeout(timeout, self._timeout_source(cursor))
+
         if vals is None:
             vals = ()
             log_params = None
         else:
             log_params = _describe_params(vals)
             query = self.Prepare(cursor, query, vals)
-
-        timeout = getattr(cursor, "query_timeout", None)
-        if timeout is None:
-            timeout = getattr(self, "query_timeout", 0)
         lock = getattr(self, "_cancel_lock", None)
         if timeout and lock is not None:
             # s.9.6.1: never leave a timeout unenforced in silence.
@@ -4011,9 +4043,7 @@ class Connection():
             raise QueryTimeoutError(
                 "query timeout expired: the statement ran longer than %s s "
                 "and was cancelled (query_timeout from %s); server: %s"
-                % (timeout, self._query_timeout_source
-                   if getattr(cursor, "query_timeout", None) is None
-                   else "cursor.query_timeout",
+                % (timeout, self._timeout_source(cursor),
                    _server_text(server_error)))
         if load_guard_fired:
             # #292: the server did not end the failed load after two

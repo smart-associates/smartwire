@@ -16,6 +16,7 @@
     {"rule_order": 80, "is_active": true, "match": "password authentication failed", "sqlstate": "28P01", "class": "OperationalError", "source": "live run of issue #337 on NPS 7.2 and 11.2"},
     {"rule_order": 90, "is_active": true, "match": "relation does not exist", "sqlstate": "42P01", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
     {"rule_order": 100, "is_active": true, "match": "already exists", "sqlstate": "42P07", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
-    {"rule_order": 110, "is_active": true, "match": "expecting a keyword", "sqlstate": "42601", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"}
+    {"rule_order": 110, "is_active": true, "match": "expecting a keyword", "sqlstate": "42601", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 120, "is_active": true, "match": "query was cancelled", "sqlstate": "57014", "class": "OperationalError", "source": "issue #448, live cancel on NPS 11.2, 2026-12-08; 57014 is query_canceled, as in the Rust and Go drivers"}
   ]
 }

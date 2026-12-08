@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.38`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.39`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.38-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.39-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.39 (December 2026) — cancel is an OperationalError; query_timeout is checked (#448)
+
+- #448: a statement that `cancel()` stops raises `ServerOperationalError` (an `OperationalError`, SQLSTATE 57014, rule 120 of `error-rules.json`; it is also a `ProgrammingError` for one release, as the other #337 classes). `connection.query_timeout` and `cursor.query_timeout` must be a finite number of seconds in the range of the `query_timeout` catalog row (0 to 2147483; 0 means no limit). Another value raises `ProgrammingError` at `execute()`, and nothing is sent. The timeout message names its source: `cursor.query_timeout`, `connection.query_timeout` or the session setting.
 
 ## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
 
