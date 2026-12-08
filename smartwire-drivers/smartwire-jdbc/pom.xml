@@ -192,6 +192,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.ExtAbort184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.MemLoad184Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>
