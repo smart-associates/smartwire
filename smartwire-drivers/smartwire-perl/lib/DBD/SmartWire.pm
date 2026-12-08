@@ -129,12 +129,32 @@ sub prepare {
     return $outer;
 }
 
-sub commit   { 1 }    # auto-commit channel: no-op (warn suppressed by design)
-sub rollback { 1 }
+# The channel is auto-commit, but a caller can open a transaction with BEGIN
+# SQL. #237: commit and rollback then end THAT transaction. The old no-op
+# commit returned 1 after an error in the transaction, while the server
+# rolled the work back: silent data loss. Now commit sends COMMIT and fails
+# ("rolled back, not committed") for a failed transaction. With no open
+# transaction both stay a no-op that returns true.
+sub _end_tx {
+    my ($dbh, $sql) = @_;
+    my $client = $dbh->{sw_client} or return $dbh->set_err($DBI::stderr, 'connection is closed');
+    return 1 if $client->transaction_status eq 'idle';
+    my $ok = eval { $client->query($sql); 1 };
+    return 1 if $ok;
+    (my $e = $@) =~ s/ at \S+ line \d+.*//s;
+    return $dbh->set_err($DBI::stderr, $e);
+}
+sub commit   { _end_tx($_[0], 'COMMIT') }
+sub rollback { _end_tx($_[0], 'ROLLBACK') }
 
 sub ping {
     my $dbh = shift;
-    my $res = eval { $dbh->{sw_client}->query('SELECT 1') };
+    my $client = $dbh->{sw_client} or return 0;
+    # #237: in a failed transaction the driver refuses every statement but
+    # ROLLBACK, so SELECT 1 cannot go. The server answered the last statement,
+    # so the session is alive: report that and send nothing.
+    return $client->{s} ? 1 : 0 if $client->transaction_status eq 'failed';
+    my $res = eval { $client->query('SELECT 1') };
     return $res ? 1 : 0;
 }
 
