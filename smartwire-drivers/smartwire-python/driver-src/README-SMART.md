@@ -66,6 +66,10 @@ against:
 
 - #340: a DATE or TIMESTAMP from a table has a 4-digit year (`0001-01-01`, not `01-01-01`), and a BC value keeps the server's ` BC` marker (`0044-03-15 BC`, not `-43-03-15`). A BC DATE from a query with no table raises `DataError`: Python `datetime.date` cannot hold a BC date. Read it as text with `to_char(col, 'YYYY-MM-DD BC')`.
 
+## smart.24 (December 2026) — VARBINARY returns bytes (#341)
+
+- #341: VARBINARY and ST_GEOMETRY values are `bytes`, with all 256 byte values intact. Before, they were `str`, decoded as LATIN9. Code that expects `str` must change.
+
 ## smart.2 additions (July 2026)
 
 1. **Parameterized queries (qmark) now work on NPS 7.** nzpy interpolates
