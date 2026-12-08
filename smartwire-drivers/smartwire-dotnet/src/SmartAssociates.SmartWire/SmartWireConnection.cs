@@ -13,6 +13,9 @@ namespace SmartAssociates.SmartWire;
 /// <c>Username</c>/<c>User</c>, <c>Password</c>,
 /// <c>SecurityLevel</c> (0 prefer unsecured [default], 1 only unsecured,
 /// 2 prefer TLS, 3 only TLS).
+/// Open() refuses an unknown key, a part with no '=', and a bad value of
+/// Port, SecurityLevel, SslVerify or RequireForwardSecrecy before any
+/// network I/O (#227). The known keys are in <see cref="KnownKeys"/>.
 ///
 /// Kerberos: triggers automatically the moment the appliance's hba rule asks
 /// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
@@ -124,7 +127,7 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => false,
                 _ when krb.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when krb.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: Kerberos must be true or false, got '{krb}'"),
+                _ => throw new SmartWireException("connection string: Kerberos must be true or false"),
             };
             // #107: REMOTESOURCE 'jdbc'/'dotnet' -> 'odbc' (default true), because
             // the driver announces ODBC. false sends the SQL as written.
@@ -134,7 +137,7 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => true,
                 _ when rsr.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when rsr.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: RemoteSourceRewrite must be true or false, got '{rsr}'"),
+                _ => throw new SmartWireException("connection string: RemoteSourceRewrite must be true or false"),
             };
             // #134: refuse a TLS session without forward secrecy, and refuse
             // a cleartext session too (the key demands TLS).
@@ -144,10 +147,21 @@ public sealed class SmartWireConnection : DbConnection
                 null or "" => false,
                 _ when rfs.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
                 _ when rfs.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException($"connection string: RequireForwardSecrecy must be true or false, got '{rfs}'"),
+                _ => throw new SmartWireException("connection string: RequireForwardSecrecy must be true or false"),
             };
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
-            int port = int.Parse(p.GetValueOrDefault("port") ?? "5480");
+            // #227: check the numbers before any I/O. SecurityLevel=9 was sent
+            // to the server as is, and the driver then blamed the answer
+            // ("malformed server message"); "abc" gave a bare parse error.
+            int port = ParseIntKey(p, "port", "Port", 5480, 1, 65535,
+                "Port must be a whole number from 1 to 65535");
+            int securityLevel = ParseIntKey(p, "securitylevel", "SecurityLevel", 0, 0, 3,
+                "SecurityLevel must be 0, 1, 2 or 3 (0 prefer unsecured, 1 only unsecured, 2 prefer TLS, 3 only TLS)");
+            // #227: refuse a bad SslVerify value here too, so every security
+            // key is checked before the session settings and the dial.
+            var sv = p.GetValueOrDefault("sslverify");
+            if (!string.IsNullOrEmpty(sv) && sv.Trim().ToLowerInvariant() is not ("none" or "ca" or "full"))
+                throw new SmartWireException("connection string: SslVerify must be none, ca or full");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
             // #102: resolve and check every session setting BEFORE the socket
             // opens, so a configuration error costs no connection.
@@ -159,7 +173,7 @@ public sealed class SmartWireConnection : DbConnection
                 p.GetValueOrDefault("username") ?? p.GetValueOrDefault("user")
                     ?? throw new SmartWireException("connection string: Username is required"),
                 p.GetValueOrDefault("password"),   // #119: null when absent, refused if the server asks for one
-                int.Parse(p.GetValueOrDefault("securitylevel") ?? "0"),
+                securityLevel,
                 p.GetValueOrDefault("kerberosusername"),
                 p.GetValueOrDefault("kerberospassword"),
                 p.GetValueOrDefault("kerberosdomain"),
@@ -247,22 +261,155 @@ public sealed class SmartWireConnection : DbConnection
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
-    /// <summary>Parse "Key=Value;Key=Value" into a case-insensitive map.</summary>
-    private static Dictionary<string, string> Parse(string cs)
+    /// <summary>#227: every connection string key that the driver reads, in
+    /// the spelling of the documentation. Keys that start with "Session."
+    /// are session settings; SessionSettings checks their names.</summary>
+    internal static readonly string[] KnownKeys =
+    {
+        "Host", "Port", "Database", "Username", "User", "Password",
+        "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
+        "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
+        "RemoteSourceRewrite", "LocalDataDir",
+    };
+
+    private static readonly HashSet<string> KnownKeySet =
+        new(KnownKeys.Select(k => k.ToLowerInvariant()));
+
+    /// <summary>
+    /// Parse "Key=Value;Key=Value" into a case-insensitive map.
+    /// #227 quoting rule (as in ADO.NET DbConnectionStringBuilder): a value
+    /// that contains ';' must be in double quotes or in single quotes, for
+    /// example Password="a;b" or Password='a;b'. Inside the quotes, write
+    /// the quote character two times for one quote ("a""b" is a"b). A value
+    /// with no quote at its start is read up to the next ';' and trimmed.
+    /// No error message contains a value or the text of a part, because an
+    /// unquoted password with ';' splits into parts: errors give the part
+    /// number only.
+    /// </summary>
+    internal static Dictionary<string, string> Parse(string cs)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in cs.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        int i = 0, n = cs.Length, partNo = 0;
+        while (i < n)
         {
-            int eq = part.IndexOf('=');
-            if (eq <= 0) continue;
-            string key = part[..eq].Trim().ToLowerInvariant();
+            // Skip blanks and empty parts (";;", a ';' at the end).
+            if (char.IsWhiteSpace(cs[i]) || cs[i] == ';') { i++; continue; }
+            partNo++;
+            int partStart = i;
+            int eq = -1;
+            while (i < n && cs[i] != ';' && cs[i] != '=') i++;
+            if (i < n && cs[i] == '=') eq = i;
+            string rawKey = cs[partStart..(eq < 0 ? i : eq)].Trim();
+            // #227: a part with no key or no '=' was dropped in silence, so
+            // "SecurityLevel3" gave a cleartext session. Refuse it. The text
+            // of the part is never in the error: it can be a password tail.
+            if (eq < 0 || rawKey.Length == 0)
+                throw new SmartWireException(
+                    $"connection string: part {partNo} is not a Key=Value pair. "
+                  + "Put a value that contains ';' in quotes, for example Password=\"a;b\"");
+            string key = rawKey.ToLowerInvariant();
+            // #227: an unknown key was ignored, so a typing error in a
+            // security key (SecurtyLevel=3) silently gave the default, a
+            // cleartext session. Refuse it before any network I/O.
+            // The error names the key only when it is a plain name close to
+            // a known key (a typing error). Any other unknown "key" can be
+            // the tail of an unquoted password, so it is never echoed.
+            if (!KnownKeySet.Contains(key) && !key.StartsWith("session.", StringComparison.Ordinal))
+            {
+                string? near = IsPlainName(rawKey) ? NearestKnownKey(key) : null;
+                throw new SmartWireException(
+                    (near is not null
+                        ? $"unknown connection string key '{rawKey}' (part {partNo}); did you mean {near}?"
+                        : $"an unknown connection string key at part {partNo}")
+                  + " Known keys: " + string.Join(", ", KnownKeys)
+                  + ", and Session.<name> for a session setting. "
+                  + "Put a value that contains ';' in quotes, for example Password=\"a;b\"");
+            }
+            i = eq + 1;
+            while (i < n && cs[i] != ';' && char.IsWhiteSpace(cs[i])) i++;
+            string value;
+            if (i < n && (cs[i] == '"' || cs[i] == '\''))
+            {
+                char q = cs[i++];
+                var sb = new System.Text.StringBuilder();
+                bool closed = false;
+                while (i < n)
+                {
+                    if (cs[i] == q)
+                    {
+                        if (i + 1 < n && cs[i + 1] == q) { sb.Append(q); i += 2; continue; }
+                        i++;
+                        closed = true;
+                        break;
+                    }
+                    sb.Append(cs[i++]);
+                }
+                if (!closed)
+                    throw new SmartWireException(
+                        $"connection string: the quoted value of key '{rawKey}' (part {partNo}) has no closing quote");
+                while (i < n && cs[i] != ';' && char.IsWhiteSpace(cs[i])) i++;
+                if (i < n && cs[i] != ';')
+                    throw new SmartWireException(
+                        $"connection string: text follows the closing quote of key '{rawKey}' (part {partNo})");
+                value = sb.ToString();
+            }
+            else
+            {
+                int vs = i;
+                while (i < n && cs[i] != ';') i++;
+                value = cs[vs..i].Trim();
+            }
             // #102 9.2: a session setting given twice is an error, never last-wins
             if (key.StartsWith("session.", StringComparison.Ordinal) && map.ContainsKey(key))
                 throw new SmartWireException(
-                    $"session setting '{part[..eq].Trim()["session.".Length..]}' is given twice in the connection string (as '{key}' and '{key}')");
-            map[key] = part[(eq + 1)..].Trim();
+                    IsPlainName(rawKey)
+                        ? $"session setting '{rawKey["session.".Length..]}' is given twice in the connection string (as '{key}' and '{key}')"
+                        : $"a session setting is given twice in the connection string (part {partNo})");
+            map[key] = value;
         }
         return map;
+    }
+
+    /// <summary>#227: the known key at an edit distance of at most 2
+    /// (case is ignored), or null. Only such a key is a typing error that
+    /// the error message may name.</summary>
+    private static string? NearestKnownKey(string key)
+    {
+        foreach (var k in KnownKeys)
+            if (EditDistance(key, k.ToLowerInvariant()) <= 2) return k;
+        return null;
+    }
+
+    private static int EditDistance(string a, string b)
+    {
+        if (Math.Abs(a.Length - b.Length) > 2) return 3;
+        var d = new int[a.Length + 1, b.Length + 1];
+        for (int x = 0; x <= a.Length; x++) d[x, 0] = x;
+        for (int y = 0; y <= b.Length; y++) d[0, y] = y;
+        for (int x = 1; x <= a.Length; x++)
+            for (int y = 1; y <= b.Length; y++)
+                d[x, y] = Math.Min(Math.Min(d[x - 1, y] + 1, d[x, y - 1] + 1),
+                                   d[x - 1, y - 1] + (a[x - 1] == b[y - 1] ? 0 : 1));
+        return d[a.Length, b.Length];
+    }
+
+    /// <summary>#227: a key that is safe to echo in an error: letters,
+    /// digits, '_' and '.', at most 64 characters.</summary>
+    private static bool IsPlainName(string k) =>
+        k.Length is > 0 and <= 64 && k.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '.');
+
+    /// <summary>#227: read a whole-number key, with a default when the key
+    /// is absent, and refuse a value that is not a number in [min, max].
+    /// The error names the key and the allowed values.</summary>
+    private static int ParseIntKey(Dictionary<string, string> p, string key, string name,
+                                   int dflt, int min, int max, string rule)
+    {
+        if (!p.TryGetValue(key, out var raw)) return dflt;
+        if (int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                         System.Globalization.CultureInfo.InvariantCulture, out int v)
+            && v >= min && v <= max)
+            return v;
+        throw new SmartWireException($"connection string: {rule}");
     }
 
     // ---- not supported in this increment (honest throws) -------------------

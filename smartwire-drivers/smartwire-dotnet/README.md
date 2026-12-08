@@ -28,6 +28,21 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 `Password`, `SecurityLevel` (0 prefer unsecured, 1 only unsecured,
 2 prefer TLS, 3 require TLS).
 
+Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
+full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
+`KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
+`RemoteSourceRewrite`, `LocalDataDir` and `Session.<name>`. Keys are not
+case-sensitive. `Open()` refuses an unknown key and a bad value of
+`Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
+connects (#227). The error names the key and the allowed values, so a
+typing error never gives a cleartext session. The error names an
+unknown key only when it is close to a known key (a typing error), and it
+never shows a value.
+
+A value that contains `;` must be in quotes, as in ADO.NET:
+`Password="a;b"` or `Password='a;b'`. Inside the quotes, write the quote
+character two times for one quote (`Password="a""b"` gives `a"b`).
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
