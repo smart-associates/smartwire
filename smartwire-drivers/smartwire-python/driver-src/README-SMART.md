@@ -322,6 +322,10 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - **#187, empty SQL:** empty or blank SQL (`''`, `'   '`, `None`) raises `ProgrammingError` on the client and sends nothing. Before, NPS answered with EmptyQueryResponse, and the driver gave a fake empty row `[]` and a false empty notice. Comment-only SQL still goes to the server; it gives no row, no notice and description None.
 - **#154, parameters:** a SELECT with `?` parameters gets a describe round-trip (`<query> ANALYZE`). It ran on the caller's cursor, so `SELECT ? AS a; SELECT 2 AS b` with `(1,)` gave the description of the describe and a phantom `[None]` row. The describe now runs on a private cursor, and a statement list gets no describe: NPS applies `ANALYZE` to the last statement only and runs the statements before it (live, NPS 7.2 and 11.2). Before, `SELECT ?; INSERT ...` failed with `found "ANALYZE"`.
 
+## smart.22 (December 2026) — release 0.2.9
+
+- **#242, lost connection during COMMIT:** `commit()` raised `TransactionRolledBackError` ("the transaction is rolled back", `sqlstate` 40000) for every failure, also when the connection was lost during the COMMIT round trip. Then nobody knows the outcome: the server may have committed before the link went down. A caller that trusted the error ran the transaction again and loaded the data twice. Now a lost connection, a reset, a broken pipe or a timeout inside the COMMIT answer raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate` 08007). Read the data again before you run the transaction again. The driver sends no ROLLBACK on the dead socket. `TransactionRolledBackError` stays where the outcome is known: an error answer from the server, a failed transaction, or the tag ROLLBACK. When the COMMIT tag arrived before the link was lost, the server committed and `commit()` returns. Test: `test/commit_outcome_242_test.py`.
+
 ## smart.21 (December 2026) — release 0.2.8 (#220)
 
 The wheel is rebuilt from the source with these fixes. The smart.20 wheel did not contain them.

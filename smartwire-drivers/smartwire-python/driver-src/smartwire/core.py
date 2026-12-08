@@ -399,9 +399,27 @@ class TransactionAbortedError(InternalError):
 
 class TransactionRolledBackError(OperationalError):
     """commit() did not commit (#154): a statement of the transaction failed,
-    or COMMIT failed, and the transaction is rolled back. COMMIT as SQL text
-    in a failed transaction raises it too."""
+    or the server answered COMMIT with an error or with ROLLBACK, and the
+    transaction is rolled back. COMMIT as SQL text in a failed transaction
+    raises it too. A lost connection during COMMIT raises
+    CommitOutcomeUnknownError instead (#242): the outcome is not known."""
     sqlstate = "40000"
+
+
+class CommitOutcomeUnknownError(OperationalError):
+    """#242: the connection was lost during the COMMIT round trip (EOF, a
+    reset, a broken pipe, a timeout inside the answer). The server may
+    have committed before the link went down, and the answer was lost with
+    it, so nobody can know the outcome. Read the data again before you run
+    the transaction again. sqlstate 08007 (connection failure during
+    transaction resolution), as in JDBC."""
+    sqlstate = "08007"
+
+
+def _link_lost(exc):
+    """#242: True for an exception that means the link to the server is
+    lost or out of step: EOF, a socket error or a socket timeout."""
+    return isinstance(exc, (ConnectionClosedError, EOFError, OSError))
 
 
 class ArrayContentNotSupportedError(NotSupportedError):
@@ -1592,6 +1610,8 @@ class Connection():
     ProgrammingError = property(lambda self: self._getError(ProgrammingError))
     NotSupportedError = property(
         lambda self: self._getError(NotSupportedError))
+    CommitOutcomeUnknownError = property(
+        lambda self: self._getError(CommitOutcomeUnknownError))
 
     def __enter__(self):
         return self
@@ -2453,7 +2473,9 @@ class Connection():
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         With no open transaction it sends nothing. A failed transaction is
-        rolled back, and TransactionRolledBackError is raised.
+        rolled back, and TransactionRolledBackError is raised. When the
+        connection is lost during the COMMIT round trip, the outcome is
+        unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
         if not self.in_transaction:
@@ -2466,7 +2488,10 @@ class Connection():
         try:
             self.execute(self._cursor, "commit", None)
         except Exception as exc:
-            # State unknown: end it, so that the next statement starts clean.
+            if self._commit_failed(exc):
+                return  # the server's COMMIT tag arrived: committed
+            # A server error answer: the server did not commit. End the
+            # transaction, so that the next statement starts clean.
             if self._sock is not None and self.in_transaction:
                 try:
                     self.execute(self._cursor, "rollback", None)
@@ -2485,6 +2510,42 @@ class Connection():
             raise OperationalError(
                 "COMMIT did not end the transaction (last transaction tag "
                 "%r)" % self._last_tx_tag)
+
+    def _commit_failed(self, exc):
+        """#242: classify an exception of the COMMIT round trip. Returns
+        True when the server committed, False for a server error answer on
+        a live connection (the caller then rolls back and raises
+        TransactionRolledBackError), and raises for the other outcomes.
+
+        The tags of this answer decide first, because they are what the
+        server did: the tag COMMIT means committed, the tag ROLLBACK means
+        rolled back. Without a tag, a lost link (or a connection that the
+        stream recovery closed) means that the answer is lost: the server
+        may have committed, so the outcome is unknown. A ROLLBACK is never
+        sent then: the socket is dead."""
+        tag = self._last_tx_tag
+        if tag == b"COMMIT":
+            # The server committed before the failure. Report the commit;
+            # a dead connection raises at its next use.
+            self.in_transaction = False
+            self._tx_failed = False
+            self.log.warning("COMMIT was committed, then the statement "
+                             "failed (%r)", exc)
+            return True
+        if tag == b"ROLLBACK":
+            raise TransactionRolledBackError(
+                "COMMIT was answered with ROLLBACK, then the statement "
+                "failed (%s): the transaction is rolled back, not committed"
+                % _server_text(exc)) from exc
+        if self._sock is None or _link_lost(exc):
+            self.log.warning("the connection was lost during COMMIT (%r): "
+                             "the commit outcome is unknown", exc)
+            raise CommitOutcomeUnknownError(
+                "the connection was lost during COMMIT (%s): the commit "
+                "outcome is unknown; the server may have committed the "
+                "transaction. Read the data again before you retry"
+                % _server_text(exc)) from exc
+        return False
 
     def _send_rollback(self):
         """Send ROLLBACK; raise unless its own answer has the ROLLBACK tag

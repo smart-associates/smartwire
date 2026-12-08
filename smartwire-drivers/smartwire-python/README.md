@@ -35,6 +35,10 @@ when your SQL text sends them.
   `TransactionRolledBackError` (an `OperationalError`, `sqlstate` 40000).
   Nothing is committed. `COMMIT` or `COMMIT WORK` as SQL text in a failed
   transaction does the same.
+- When the connection is lost during the COMMIT round trip, `commit()`
+  raises `CommitOutcomeUnknownError` (an `OperationalError`, `sqlstate`
+  08007). The server may have committed: read the data again before you
+  run the transaction again (#242).
 - `conn.autocommit = True` with an open transaction commits it. If the
   transaction failed, the driver rolls it back, raises
   `TransactionRolledBackError`, and `autocommit` stays False (as JDBC
