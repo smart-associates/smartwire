@@ -407,7 +407,8 @@ internal static class Offline
         using (var c = new SmartWireConnection(Cs(f, ";Session.priority=medium")))
         {
             var e = T.Err(c.Open);
-            T.Check(e.Contains("invalid value 'medium'") && f.SqlSeen().Count == 0, "bad value fails before connect: " + e);
+            // Review of PR #279: a connection string value is never shown.
+            T.Check(e.Contains("invalid value") && !e.Contains("medium") && f.SqlSeen().Count == 0, "bad value fails before connect: " + e);
         }
 
         // section 8: a failed SET fails the connection and closes the socket

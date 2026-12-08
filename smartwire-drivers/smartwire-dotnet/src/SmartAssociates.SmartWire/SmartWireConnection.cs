@@ -294,6 +294,7 @@ public sealed class SmartWireConnection : DbConnection
     internal static Dictionary<string, string> Parse(string cs)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var seenParts = new Dictionary<string, int>(StringComparer.Ordinal);
         int i = 0, n = cs.Length, partNo = 0;
         while (i < n)
         {
@@ -321,7 +322,9 @@ public sealed class SmartWireConnection : DbConnection
             // the tail of an unquoted password, so it is never echoed.
             if (!KnownKeySet.Contains(key) && !key.StartsWith("session.", StringComparison.Ordinal))
             {
-                string? near = IsPlainName(rawKey) ? NearestKnownKey(key) : null;
+                // Review of PR #279: a name of 1 to 3 characters ("Hst") can
+                // be a short password tail, so it is never echoed.
+                string? near = IsPlainName(rawKey) && rawKey.Length >= 4 ? NearestKnownKey(key) : null;
                 throw new SmartWireException(
                     (near is not null
                         ? $"unknown connection string key '{rawKey}' (part {partNo}); did you mean {near}?"
@@ -330,6 +333,21 @@ public sealed class SmartWireConnection : DbConnection
                   + ", and Session.<name> for a session setting. "
                   + "Put a value that contains ';' in quotes, for example Password=\"a;b\"");
             }
+            // Review of PR #279: a Session.<name> key with a name that is not
+            // plain can be a password tail; refuse it, and never echo it.
+            if (key.StartsWith("session.", StringComparison.Ordinal) && !IsPlainName(rawKey))
+                throw new SmartWireException(
+                    $"connection string: the Session.<name> key at part {partNo} has a name with characters other than letters, digits, '_', '.' and '-'");
+            // Review of PR #279: a repeated key won last, so
+            // "SecurityLevel=3;...;SecurityLevel=0" (or an unquoted password
+            // "x;SecurityLevel=0") gave a cleartext session. Refuse a repeat
+            // of any key. User and Username are the same key.
+            string canon = key == "user" ? "username" : key;
+            if (!key.StartsWith("session.", StringComparison.Ordinal) && seenParts.TryGetValue(canon, out int firstPart))
+                throw new SmartWireException(
+                    $"connection string: key '{KnownKeys.First(k => k.Equals(rawKey, StringComparison.OrdinalIgnoreCase))}' "
+                  + $"is given twice (parts {firstPart} and {partNo}); give each key once");
+            seenParts[canon] = partNo;
             i = eq + 1;
             while (i < n && cs[i] != ';' && char.IsWhiteSpace(cs[i])) i++;
             string value;
@@ -398,10 +416,10 @@ public sealed class SmartWireConnection : DbConnection
         return d[a.Length, b.Length];
     }
 
-    /// <summary>#227: a key that is safe to echo in an error: letters,
-    /// digits, '_' and '.', at most 64 characters.</summary>
+    /// <summary>#227: a plain key name: letters, digits, '_', '.' and '-'
+    /// (session setting aliases such as Time-Zone), at most 64 characters.</summary>
     private static bool IsPlainName(string k) =>
-        k.Length is > 0 and <= 64 && k.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '.');
+        k.Length is > 0 and <= 64 && k.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '.' or '-');
 
     /// <summary>#227: read a whole-number key, with a default when the key
     /// is absent, and refuse a value that is not a number in [min, max].
@@ -475,8 +493,13 @@ public sealed class SmartWireConnection : DbConnection
         {
             _notices = Array.Empty<string>();
             string kw = FirstKeyword(sql);
-            // #248: COMMIT, COMMIT WORK and END all end the transaction with a commit.
+            // #248: COMMIT, COMMIT WORK and END all end the transaction with a
+            // commit. Review of PR #279: check every statement of a
+            // multi-statement text, not only the first one.
+            var kws = StatementKeywords(sql);
             bool commitText = kw is "COMMIT" or "END";
+            bool anyCommit = kws.Any(k => k is "COMMIT" or "END");
+            bool anyBegin = kws.Any(k => k is "BEGIN" or "START");
             bool wasInTx = _inTx;
             if (_txFailed)
             {
@@ -491,6 +514,7 @@ public sealed class SmartWireConnection : DbConnection
                 if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
             }
             T r;
+            Wire.ClearLastSent();
             try
             {
                 r = send(sql);
@@ -501,53 +525,125 @@ public sealed class SmartWireConnection : DbConnection
                 // The COMMIT can have landed before the loss, so nobody knows
                 // the outcome: never say "rolled back". The transaction
                 // object must not say so later either.
-                bool commitLost = Wire.IsClosed && commitText && wasInTx;
+                bool commitLost = Wire.IsClosed && anyCommit && (wasInTx || anyBegin);
                 if (commitLost) _apiTx?.Ended("COMMIT-UNKNOWN");
                 // #155 rule G: the state first, then the user's handler.
                 if (Wire.IsClosed) WireClosed();
                 // A client-side refusal at 'Z': the server statement ran, so
                 // follow its tags, but the transaction did not fail.
-                else if (Wire.LastRefusedInStep) Track();
+                else if (Wire.LastRefusedInStep) { MarkRolledBackCommits(kws); Track(); }
                 else
                 {
                     // "BEGIN; bad" ends with the BEGIN applied, and then failed.
                     if (_inTx) _txFailed = true;
+                    MarkRolledBackCommits(kws);
                     Track();
                     if (_inTx) _txFailed = true;
                 }
                 PublishNotices();
                 RollbackAfterCancel(sql);
                 if (commitLost) throw CommitOutcomeUnknown(e);
+                // #282: "COMMIT ignored; ...; error": the COMMIT also failed.
+                if (!Wire.IsClosed && Wire.LastIgnoredCommits.Count > 0)
+                    throw new SmartWireException(RolledBackNotCommitted + ": the server ignored the COMMIT: "
+                        + Wire.LastIgnoredCommits[0] + "; then a later statement failed: " + e.Message, "40000", e);
                 throw;
             }
+            // Review of PR #279: mark the transaction object as rolled back
+            // BEFORE Track(). Track() sees the tag COMMIT and records
+            // "COMMIT", and the first record wins, so a later tx.Commit()
+            // would return OK with nothing committed.
+            string? rolledBack = MarkRolledBackCommits(kws);
             bool ignored = Track();
             if (ignored) { _inTx = true; _txFailed = true; }
             PublishNotices();
             if (ignored)
                 throw new SmartWireException("the server ignored the statement: " + AbortedText, "25P02");
-            // #248: the server answered the COMMIT with the tag ROLLBACK (it
-            // aborted the transaction on its side). Track() ended the
-            // transaction state, so without this check the COMMIT read as a
-            // success. The first tag is the answer to the first statement.
-            if (commitText && Wire.LastTags.Count > 0 && Wire.LastTags[0] == "ROLLBACK")
-                throw new SmartWireException(RolledBackNotCommitted + ": the server answered COMMIT with ROLLBACK", "40000");
-            // #282: NPS 7.2 and 11.2 answer the COMMIT of an aborted
-            // transaction with the tag COMMIT and the NOTICE "transaction is
-            // aborted, COMMIT ignored; now accepting queries", and they roll
-            // back. The driver misses the abort when it did not see the
-            // failed statement, so the notice is the only sign. Keep the
-            // notice text in the error.
-            if (commitText)
-            {
-                string? commitIgnored = Wire.LastNotices.FirstOrDefault(
-                    nt => nt.Contains("COMMIT ignored", StringComparison.OrdinalIgnoreCase));
-                if (commitIgnored is not null)
-                    throw new SmartWireException(
-                        RolledBackNotCommitted + ": the server ignored the COMMIT: " + commitIgnored, "40000");
-            }
+            if (rolledBack is not null)
+                throw new SmartWireException(RolledBackNotCommitted + ": " + rolledBack, "40000");
             return r;
         }
         finally { Monitor.Exit(Wire.IoLock); }
+    }
+
+    /// <summary>
+    /// #248, #282: find a COMMIT of the last query text that the server
+    /// rolled back, and mark the API transaction as rolled back. Two signs:
+    /// (1) the COMMIT statement got the tag ROLLBACK (#248); (2) the COMMIT
+    /// tag came with the NOTICE "COMMIT ignored" (#282: NPS 7.2 and 11.2
+    /// answer the COMMIT of an aborted transaction so, and roll back). The
+    /// wire records sign 2 per statement. Sign 1 needs the statement of each
+    /// tag: when the statement count and the tag count differ, only the
+    /// first statement is checked. Returns the reason, or null.
+    /// </summary>
+    private string? MarkRolledBackCommits(List<string> kws)
+    {
+        string? why = null;
+        if (Wire.LastIgnoredCommits.Count > 0)
+            why = "the server ignored the COMMIT: " + Wire.LastIgnoredCommits[0];
+        else
+        {
+            var tags = Wire.LastTags;
+            int n = kws.Count == tags.Count ? tags.Count : Math.Min(1, Math.Min(kws.Count, tags.Count));
+            for (int i = 0; i < n && why is null; i++)
+                if (kws[i] is "COMMIT" or "END" && tags[i] == "ROLLBACK")
+                    why = "the server answered COMMIT with ROLLBACK";
+        }
+        if (why is not null) _apiTx?.Ended("ROLLBACK");
+        return why;
+    }
+
+    /// <summary>The first keyword of each statement of a SQL text, in
+    /// order. ';' separates statements outside quotes and comments. A part
+    /// with only blanks and comments is no statement (the server sends no
+    /// tag for it).</summary>
+    internal static List<string> StatementKeywords(string sql)
+    {
+        var parts = new List<string>();
+        int start = 0, i = 0, n = sql.Length;
+        while (i < n)
+        {
+            char ch = sql[i];
+            if (ch is '\'' or '"')
+            {
+                int e = i + 1;
+                while (e < n && !(sql[e] == ch && (e + 1 >= n || sql[e + 1] != ch))) e += sql[e] == ch ? 2 : 1;
+                i = e + 1;
+            }
+            else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
+            {
+                int e = sql.IndexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+            }
+            else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
+            {
+                int e = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = e < 0 ? n : e + 2;
+            }
+            else if (ch == ';') { parts.Add(sql[start..i]); start = ++i; }
+            else i++;
+        }
+        parts.Add(sql[start..]);
+        var kws = new List<string>();
+        foreach (var p in parts)
+        {
+            if (IsBlankOrComment(p)) continue;
+            kws.Add(FirstKeyword(p));
+        }
+        return kws;
+    }
+
+    private static bool IsBlankOrComment(string p)
+    {
+        int i = 0, n = p.Length;
+        while (i < n)
+        {
+            if (char.IsWhiteSpace(p[i])) i++;
+            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) { int e = p.IndexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = p.IndexOf("*/", i + 2, StringComparison.Ordinal); i = e < 0 ? n : e + 2; }
+            else return false;
+        }
+        return true;
     }
 
     /// <summary>F2 addendum 2: the ROLLBACK after a cancelled BEGIN or
@@ -707,10 +803,12 @@ public sealed class SmartWireConnection : DbConnection
             // or the notice "COMMIT ignored" (#248, #282); the message is final.
             throw;
         }
-        catch (Exception e) when (Wire.IsClosed)
+        catch (Exception e) when (Wire.IsClosed && Wire.LastSent)
         {
-            // #248: the socket is closed, so a ROLLBACK cannot be sent and the
-            // outcome of the COMMIT is not known. Never claim a rollback.
+            // #248: the socket is closed after the COMMIT went out, so a
+            // ROLLBACK cannot be sent and the outcome of the COMMIT is not
+            // known. Never claim a rollback. A COMMIT that was never sent is
+            // not "outcome unknown": the closed session rolled back.
             throw CommitOutcomeUnknown(e);
         }
         catch (Exception e)

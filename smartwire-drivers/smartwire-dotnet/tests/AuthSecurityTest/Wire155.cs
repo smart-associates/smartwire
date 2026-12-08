@@ -150,7 +150,7 @@ internal static class Wire155
                         ns.Flush();
                         return;
                     }
-                    if (CommitMode is "drop" or "commit-then-drop" && IsCommitText(sql))
+                    if (CommitMode is "drop" or "commit-then-drop" && sql.Split(';').Any(IsCommitText))
                     {
                         lock (_lk)
                         {

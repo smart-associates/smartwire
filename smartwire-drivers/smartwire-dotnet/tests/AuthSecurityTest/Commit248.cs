@@ -55,6 +55,43 @@ internal static class Commit248
             T.Check(c.Notices.Any(n => n.Contains("COMMIT ignored")), $"#282 {how}: the notice is in conn.Notices");
             T.Check(Scalar(c, "SELECT 5") == "5", $"#282 {how}: the connection works after the error");
         }
+        // Review of PR #279 (blocker): after COMMIT SQL text that got the
+        // notice, the API transaction is rolled back: tx.Commit() must not
+        // return OK, and tx.Rollback() must not say "already committed".
+        foreach (var op in new[] { "Commit", "Rollback" })
+        {
+            using var f = new Nps { CommitMode = "ignored-notice" };
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            NonQuery(c, "INSERT INTO T VALUES (11)");
+            string e = NonQuery(c, "COMMIT");
+            T.Check(e.StartsWith("[40000]"), $"#282 COMMIT text in an API transaction gives 40000: {e}");
+            string after = Err(op == "Commit" ? tx.Commit : tx.Rollback);
+            T.Check(op == "Commit" ? after.StartsWith("[40000]") && after.Contains("rolled the transaction back") : after == "OK",
+                $"#282 tx.{op}() after the ignored COMMIT text: {after}");
+            T.Check(!f.Table.Contains(11), $"#282 tx.{op}(): nothing committed");
+        }
+        // Review of PR #279 (S2): a COMMIT that is not the first statement.
+        foreach (var mode in new[] { "ignored-notice", "rollback-tag" })
+        {
+            using var f = new Nps { CommitMode = mode };
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            string e = NonQuery(c, "INSERT INTO T VALUES (12); COMMIT");
+            T.Check(e.StartsWith("[40000]") && e.Contains("rolled back, not committed"),
+                $"#248/#282 ({mode}): 'INSERT; COMMIT' gives 40000: {e}");
+            T.Check(!c.InTransaction && !f.Table.Contains(12), $"#248/#282 ({mode}): 'INSERT; COMMIT': nothing committed");
+            string after = Err(tx.Commit);
+            T.Check(after.StartsWith("[40000]"), $"#248/#282 ({mode}): tx.Commit() after it is not OK: {after}");
+        }
+        {
+            // A ROLLBACK statement after a good COMMIT is no rolled-back COMMIT.
+            using var f = new Nps();
+            using var c = Open(f);
+            string e = NonQuery(c, "BEGIN; INSERT INTO T VALUES (13); COMMIT; ROLLBACK");
+            T.Check(!e.StartsWith("["), $"#248: 'BEGIN; INSERT; COMMIT; ROLLBACK' is no error: {e}");
+            T.Check(f.Table.Contains(13), "#248: the good COMMIT committed");
+        }
         // Control: a COMMIT answered with COMMIT still succeeds.
         {
             using var f = new Nps();
@@ -110,6 +147,31 @@ internal static class Commit248
             T.Check(after.StartsWith("[08007]") && after.Contains("commit outcome unknown"),
                 $"#248 B: {op}() after the lost COMMIT SQL gives 08007: {after}");
             T.Check(Err(tx.Dispose) == "OK", $"#248 B: Dispose() after the lost COMMIT SQL does not throw");
+        }
+        // Review of PR #279 (S2): a lost connection during "INSERT; COMMIT"
+        // is 08007, and a later tx.Commit() does not claim a rollback.
+        {
+            using var f = new Nps { CommitMode = "drop" };
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            string e = Time(() => NonQuery(c, "INSERT INTO T VALUES (14); COMMIT"));
+            T.Check(e.StartsWith("[08007]"), $"#248: a lost connection during 'INSERT; COMMIT' gives 08007: {e}");
+            string after = Err(tx.Commit);
+            T.Check(after.StartsWith("[08007]") && !after.Contains("rolled the transaction back"),
+                $"#248: tx.Commit() after it gives 08007: {after}");
+        }
+        // Review of PR #279 (N5): a COMMIT that was never sent is not
+        // "outcome unknown", even when the socket is closed.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            var tx = c.BeginTransaction();
+            NonQuery(c, "INSERT INTO T VALUES (15)");
+            c.TxSendHook = sql => { if (sql == "COMMIT") { c.Wire.Dispose(); throw new IOException("closed before the send"); } };
+            string e = Err(tx.Commit);
+            c.TxSendHook = null;
+            T.Check(e.StartsWith("[40000]") && !e.Contains("outcome unknown"), $"#248: a COMMIT never sent gives 40000, not 08007: {e}");
+            T.Check(!f.Seen().Contains("COMMIT"), "#248: the COMMIT was not sent");
         }
         // A lost connection during a statement that is not a COMMIT keeps
         // its old error (not 08007).

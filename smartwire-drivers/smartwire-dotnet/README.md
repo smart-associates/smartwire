@@ -42,6 +42,14 @@ never shows a value.
 A value that contains `;` must be in quotes, as in ADO.NET:
 `Password="a;b"` or `Password='a;b'`. Inside the quotes, write the quote
 character two times for one quote (`Password="a""b"` gives `a"b`).
+Each key may appear once: `Open()` refuses a repeated key (`User` and
+`Username` count as one key), so a later `SecurityLevel=0` cannot undo an
+earlier `SecurityLevel=3`.
+
+Upgrade note (0.2.9): a value that starts with `"` or `'` is now a quoted
+value. A password such as `"abc"` now loses its quotes, and a password
+such as `"abc` (no closing quote) is refused. Write such a password in
+the other quote character, or double the quote: `Password='"abc"'`.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

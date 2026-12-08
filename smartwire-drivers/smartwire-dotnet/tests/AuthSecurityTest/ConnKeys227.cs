@@ -18,8 +18,14 @@ internal static class ConnKeys227
         try
         {
             int port = ((IPEndPoint)l.LocalEndpoint).Port;
+            // A key that the test gives replaces the base key (keys must not
+            // repeat): extra "Password=...", "User=..." or "Port=..." drops
+            // the base key.
+            string user = extra.StartsWith("User=") ? "" : "Username=alice;";
+            string pass = extra.StartsWith("Password") ? "" : "Password=x;";
+            string portKey = extra.StartsWith("Port=") ? "" : $"Port={port};";
             using var c = new SmartWireConnection(
-                $"Host=127.0.0.1;Port={port};Database=DB;Username=alice;Password=x;{extra}");
+                $"Host=127.0.0.1;{portKey}Database=DB;{user}{pass}{extra}");
             string msg = "";
             // A dial gets no answer from the listener: the handshake read
             // would block, so the open runs on a task with a time limit.
@@ -111,10 +117,50 @@ internal static class ConnKeys227
         }
         {
             var (msg, _) = TryOpen($"Password=ab;{Secret}");
-            T.Check(msg.Contains("part 7 is not a Key=Value pair"), $"#227 the error gives the part number: {msg}");
+            T.Check(msg.Contains("part 6 is not a Key=Value pair"), $"#227 the error gives the part number: {msg}");
             (msg, _) = TryOpen($"Password=ab;c d{Secret}=x");
-            T.Check(msg.Contains("an unknown connection string key at part 7"),
+            T.Check(msg.Contains("an unknown connection string key at part 6"),
                 $"#227 a key that is not a plain name is not echoed: {msg}");
+        }
+
+        // Review of PR #279: a repeated key is refused (it won last before:
+        // "SecurityLevel=3;...;SecurityLevel=0" gave cleartext).
+        foreach (var (kv, key) in new[]
+        {
+            ("SecurityLevel=3;SecurityLevel=0", "SecurityLevel"),
+            ("SslVerify=full;sslverify=none", "SslVerify"),
+            ("SslRootCert=/a.pem;SslRootCert=/b.pem", "SslRootCert"),
+            ("RequireForwardSecrecy=true;RequireForwardSecrecy=false", "RequireForwardSecrecy"),
+            ("Kerberos=true;Kerberos=false", "Kerberos"),
+            ("Password=x;SecurityLevel=3;SecurityLevel=0", "SecurityLevel"),
+            ("User=bob;Username=eve", "Username"),
+        })
+        {
+            var (msg, dialled) = TryOpen(kv);
+            T.Check(msg.Contains($"key '{key}' is given twice"), $"#227 a repeated {key} is refused: {msg}");
+            T.Check(!dialled, $"#227 a repeated {key}: refused before any network I/O");
+        }
+        // An unquoted password with ';' that hides a security key behind a
+        // key the string already has: refused as a repeat, value not shown.
+        {
+            var (msg, _) = TryOpen("Password=s3cr;SecurityLevel=0;SecurityLevel=3");
+            T.Check(msg.Contains("is given twice") && !msg.Contains("s3cr"), $"#227 password tail 'SecurityLevel=0' is refused: {msg}");
+        }
+        // A short unknown key (under 4 characters) is never echoed: it can
+        // be a short password tail.
+        {
+            var (msg, _) = TryOpen("Password=s3cr;Hst=x");
+            T.Check(msg.Contains("an unknown connection string key at part 6") && !msg.Contains("Hst"),
+                $"#227 a short unknown key is not echoed: {msg}");
+        }
+        // A Session.<name> key whose name is not plain: refused, not echoed.
+        // A bad session value from the connection string is not shown.
+        {
+            var (msg, dialled) = TryOpen("Password=ab;Session.x y=1");
+            T.Check(msg.Contains("Session.<name> key at part 6") && !msg.Contains("x y"), $"#227 a non-plain session key is not echoed: {msg}");
+            T.Check(!dialled, "#227 a non-plain session key: refused before any network I/O");
+            (msg, _) = TryOpen($"Session.priority={Secret}");
+            T.Check(msg.Contains("invalid value") && !msg.Contains("Tail7"), $"#227 a bad session value is not shown: {msg}");
         }
 
         // Quoted values: ';' and doubled quotes are kept, the quotes go.
