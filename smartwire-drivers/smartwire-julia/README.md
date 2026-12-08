@@ -50,6 +50,26 @@ thread, so a `Timer` can cancel a TLS statement. TLS uses the system libssl
 and POSIX calls (`dup`, `fcntl`), so TLS works on Linux and macOS only, not on
 Windows.
 
+Transactions (#237): NPS does not report the transaction state, so the driver
+keeps it. After a statement fails inside a transaction, every later statement
+throws `SmartWireError` with SQLSTATE 25P02 and is not sent, until `ROLLBACK`.
+`COMMIT` of such a transaction sends `ROLLBACK` in its place and throws "the
+transaction was rolled back, not committed" (SQLSTATE 40000). NPS itself
+answers that COMMIT with a success tag and stores nothing.
+
+Empty SQL and multi-statement strings (#237): an empty or blank SQL text
+throws and sends nothing. `query` with several statements returns ONE result:
+the last statement that returns rows, or else the last statement.
+`update_count` is the last row count of any statement. `query_multi(conn, sql)`
+returns one `Result` per statement, in order. When statement k fails, the
+`SmartWireError` holds the results of statements 1 to k-1 in its `results`
+field.
+
+Connect errors (#238): `security_level` must be an integer from 0 to 3. Any
+other value (also a `Bool`) throws before any network I/O. A refused login
+shows the full server text, for example `Database "X" does not exist.` or
+`Password authentication failed for user 'U'`, with the user and database.
+
 TLS floor (#179): the driver offers TLS 1.2 and later only, at OpenSSL
 security level 1. Both NPS 7.2 and NPS 11.2 refuse TLS 1.0 and 1.1. A stock
 NPS 7.x certificate (RSA 1024, MD5 signature) still connects with

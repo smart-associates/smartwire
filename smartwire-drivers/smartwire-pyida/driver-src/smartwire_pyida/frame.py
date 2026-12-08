@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 # Modified by Smart Associates Limited, 2026: the package is smartwire_pyida
 # (upstream: nzpyida). Also: the table and schema names of
-# the catalog queries are SQL literals (smartwire_pyida.utils.quote_string).
+# the catalog queries are SQL literals (smartwire_pyida.utils.quote_string);
+# the _autocommit docstring names the mode of the connection (#232).
 #-----------------------------------------------------------------------------
 # Copyright (c) 2015-2023, IBM Corp.
 # All rights reserved.
@@ -2539,8 +2540,9 @@ class IdaDataFrame(object):
 
     def _autocommit(self):
         """
-        Autocommit the connection. If the environment variable ‘AUTOCOMMIT’ is
-        set to True, the function commits the changes.
+        Autocommit the connection. If the IdaDataBase of this frame is in
+        autocommit mode, the function commits the changes (#232: the mode of
+        the connection, not the environment variable ‘AUTOCOMMIT’).
 
         Notes
         -----

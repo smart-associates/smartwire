@@ -59,6 +59,18 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+Transactions (#237): the channel is auto-commit. Open a transaction with
+`$dbh->do('BEGIN')`; `$dbh->commit` and `$dbh->rollback` then end it (with no
+open transaction they do nothing and return true). NPS reports no
+transaction status, so the driver keeps it from the statements. After an
+error in a transaction the server ignores every later statement. The driver
+then refuses each statement except `ROLLBACK` before it is sent ("the
+transaction is aborted ... (SQLSTATE 25P02)"). A `COMMIT` of a failed
+transaction is sent as `ROLLBACK` and fails with "the transaction was rolled
+back, not committed ... (SQLSTATE 40000)". `$client->transaction_status`
+gives `idle`, `active` or `failed`. An empty or blank SQL text fails before
+anything is sent.
+
 ## Direct client
 
 ```perl
@@ -67,7 +79,17 @@ my $c = Smart::Wire::Client->connect(host => 'nps-host',
     database => 'DEVELOPMENT', user => 'admin', password => 'secret');
 my $res = $c->query('SELECT id, name FROM customers');
 # $res->{columns} = [{name=>...,oid=>...},...]; $res->{rows} = [[...],...]
+
+# A text with several statements: one result per statement, in order (#237).
+my $all = $c->query_multi('SELECT 1 AS a; SELECT 2 AS b');
+# $all->[0]{rows}[0][0] == 1; $all->[1]{rows}[0][0] == 2
 ```
+
+`query` of a text with several statements gives only the last result that
+has columns (DBI `execute` and `do` do the same). Use `query_multi` to get
+every result. The server stops at the first failed statement, and
+`query_multi` then fails with "statement K of the text failed: ...". The
+statements before it ran, and outside a transaction they are committed.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
