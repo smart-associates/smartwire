@@ -564,6 +564,80 @@ fn is_single_commit(sql: &str) -> bool {
              ["COMMIT"] | ["COMMIT", "WORK"] | ["COMMIT", "TRANSACTION"])
 }
 
+/// (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+/// only. After a SQL SET DATESTYLE the server sends dates in another text
+/// form, and the reads would fail or give wrong values. Refuse the statement
+/// before anything is sent.
+fn refuse_set_datestyle(sql: &str) -> Result<()> {
+    if sets_datestyle(sql) {
+        return Err(Error("[0A000] SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP \
+                          text in the ISO style only, and another DateStyle makes it decode \
+                          dates wrongly (#488); format a date in SQL with TO_CHAR; nothing was sent".into()));
+    }
+    Ok(())
+}
+
+/// (#488) True when a statement of `sql` is SET [SESSION | LOCAL] DATESTYLE.
+/// Statements split at a ';' outside literals, quoted identifiers and
+/// comments.
+fn sets_datestyle(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let skip = |mut i: usize| -> usize {
+        while i < b.len() {
+            if b[i].is_ascii_whitespace() || b[i] == b';' { i += 1; }
+            else if b[i..].starts_with(b"--") {
+                i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            } else if b[i..].starts_with(b"/*") {
+                i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            } else { break; }
+        }
+        i
+    };
+    let word = |i: usize| -> (String, usize) {
+        let i = skip(i);
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+        (sql[i..j].to_ascii_uppercase(), j)
+    };
+    let mut i = 0;
+    let mut start = true;
+    while i < b.len() {
+        if start {
+            i = skip(i);
+            if i >= b.len() { return false; }
+            start = false;
+            let (w, j) = word(i);
+            if w == "SET" {
+                let (mut w, j) = word(j);
+                if w == "SESSION" || w == "LOCAL" { w = word(j).0; }
+                if w == "DATESTYLE" { return true; }
+            }
+        }
+        let c = b[i];
+        if c == b'\'' || c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == c {
+                    if j + 1 < b.len() && b[j + 1] == c { j += 2; continue; }
+                    break;
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else if c == b';' {
+            start = true;
+            i += 1;
+        } else if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+        } else if b[i..].starts_with(b"/*") {
+            i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
 fn first_keyword_is(sql: &str, kw: &str) -> bool {
@@ -624,7 +698,10 @@ impl Connection {
                 return None;
             }
         };
-        let p = std::path::Path::new(candidate);
+        // (#466) A relative name resolves against local_data_dir, not the
+        // process working directory. All drivers use the same rule.
+        let joined = root.join(candidate);   // join keeps an absolute candidate as it is
+        let p = joined.as_path();
         let base = match p.file_name() {
             Some(b) => b.to_string_lossy().into_owned(),
             None => {
@@ -674,7 +751,10 @@ impl Connection {
                 let r = if load {
                     std::fs::File::open(path)
                 } else {
-                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    // (#466) An unload replaces the file: append made a
+                    // repeated export duplicate the rows.
+                    std::fs::OpenOptions::new().create(true).write(true).open(path)
+                        .and_then(|f| { extopen::truncate_regular(&f)?; Ok(f) })
                 };
                 r.map_err(OpenFail::Io)
             }
@@ -1193,7 +1273,7 @@ impl Connection {
         // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
         // tuples keep the stored encoding — see decode paths) + ISO dates.
         c.query("set nz_encoding to 'utf8'")?;
-        c.query("set DateStyle to 'ISO'")?;
+        c.run("set DateStyle to 'ISO'")?;   // (#488) the only DateStyle the guard lets pass
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
@@ -1244,6 +1324,7 @@ impl Connection {
     /// connection stays usable: use [`Connection::query_all`] for such SQL.
     /// Statements without rows may come with it (`INSERT ...; SELECT ...`).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        refuse_set_datestyle(sql)?;
         let results = self.run(sql)?;
         let sets = results.iter().filter(|r| r.rows.is_some()).count();
         if sets > 1 {
@@ -1276,6 +1357,7 @@ impl Connection {
     /// transaction (see [`Connection::transaction_failed`]), the failure
     /// aborts it, and their changes are lost at the rollback.
     pub fn query_all(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        refuse_set_datestyle(sql)?;
         self.run(sql)
     }
 
@@ -2845,6 +2927,68 @@ mod tests {
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"X").unwrap();
         assert!(c.ext_refused.is_none());
+    }
+
+    // ---- (#466) an unload replaces the file; a relative name lands in the root
+    fn unload_once(c: &mut Connection, server: &mut std::os::unix::net::UnixStream, name: &str, data: &[u8]) {
+        unload_input(server, name);
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(data).unwrap();
+    }
+
+    #[test]
+    fn unload_replaces_file_466() {
+        let t = Tree::new("466");
+        let target = t.root.join("out.txt");
+        for with_root in [true, false] {
+            std::fs::write(&target, b"OLD-ROW\nOLD-ROW\n").unwrap();
+            for _ in 0..2 {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = if with_root { t.conn(client) } else { fake_conn(client) };
+                unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+                assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"ROW\n", "root={with_root}");
+        }
+    }
+
+    #[test]
+    fn relative_unload_name_under_root_466() {
+        let t = Tree::new("466r");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        unload_once(&mut c, &mut server, "rel466.txt", b"ROW\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(std::fs::read(t.root.join("rel466.txt")).unwrap(), b"ROW\n");
+        assert!(!std::path::Path::new("rel466.txt").exists(), "written in the working directory");
+    }
+
+    // ---- (#488) SET DATESTYLE is refused before the send
+    #[test]
+    fn set_datestyle_refused_488() {
+        for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
+                  "  /* c */ Set  DateStyle = ISO", "select 1; SET DATESTYLE TO SQL",
+                  "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german",
+                  "select 1 /* a */; set datestyle to sql"] {
+            assert!(sets_datestyle(q), "not detected: {q}");
+        }
+        for q in ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1",
+                  "SET TIME ZONE 'UTC'", "select datestyle from t",
+                  "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE",
+                  "select ';'; select 'set datestyle'"] {
+            assert!(!sets_datestyle(q), "false refusal: {q}");
+        }
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        for e in [c.query("SET DATESTYLE TO 'GERMAN'").err(), c.query_all("set datestyle to sql").err(),
+                  c.execute("set datestyle to sql").err()] {
+            let e = e.expect("SET DATESTYLE must be refused");
+            assert!(e.0.contains("DATESTYLE") && e.0.contains("#488"), "{}", e.0);
+        }
+        drop(c);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).unwrap();
+        assert!(sent.is_empty(), "bytes sent: {sent:?}");
     }
 
     fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
