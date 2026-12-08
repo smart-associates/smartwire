@@ -22,9 +22,20 @@ my $n = $dbh->do('UPDATE customers SET active = false WHERE id = 42');
 ```
 
 The DSN also accepts `ssl_verify` (`none` default, `ca`, `full`),
-`ssl_root_cert`, `local_data_dir` and `require_forward_secrecy`. These keys
+`ssl_root_cert`, `local_data_dir`, `require_forward_secrecy` and the four
+`tcp_keepalive*` keys. These keys
 and `security_level` can also come from the connect attributes with the `sw_`
 prefix. An unknown DSN key fails the connect.
+
+TCP keepalive (#257): NPS sends no signal when a connection dies, so the driver
+turns on TCP keepalive by default. The first probe goes after 60 s idle, then
+one every 15 s, and the connection counts as dead after 4 missed probes (about
+2 minutes). The options are named as in the Python driver: `tcp_keepalive`
+(`0` turns it off), `tcp_keepalive_idle`, `tcp_keepalive_interval` and
+`tcp_keepalive_count`. They go to `Smart::Wire::Client->connect`, the DSN or the
+`sw_` connect attributes. Linux and macOS set all three values. Windows: Perl
+has no socket option for them, so only SO_KEEPALIVE is set, the Windows
+default applies (2 h idle) and the driver warns.
 
 Forward secrecy (#134): NPS 7.2 negotiates TLS 1.2 with RSA key exchange
 (`AES256-SHA256`). A recorded session of that kind can be decrypted later with
@@ -142,6 +153,16 @@ External tables example (`REMOTESOURCE 'odbc'`):
 $c->do("CREATE EXTERNAL TABLE '/data/out.dat' " .
        "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t");
 ```
+
+A failed load of a local file (a missing file, an unreadable file, a refused
+path) does not close the connection. The driver sends the server the fixed
+12-byte EXTAB_ERROR frame, which holds no path and no error text. The statement
+then dies with the local reason and the server text, for example
+`external table load failed: cannot open /data/in.dat: No such file or
+directory (file '/data/in.dat'); server: Transaction rolled back by client`.
+The next statement runs on the same connection. If the server does not end the
+failed load, the driver sends a cancel at half of `$Smart::Wire::Client::DRAIN_SECONDS`
+(10 s) and another at the full deadline, then closes the connection.
 
 CPAN publication coming soon. Until then: `use lib` this repo's `lib/`.
 

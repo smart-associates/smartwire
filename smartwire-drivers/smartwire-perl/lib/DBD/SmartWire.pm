@@ -59,11 +59,13 @@ our $imp_data_size = 0;
 # dropped in silence (#87).
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir
-    require_forward_secrecy);
+    require_forward_secrecy tcp_keepalive tcp_keepalive_idle
+    tcp_keepalive_interval tcp_keepalive_count);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir
-    require_forward_secrecy);
+    require_forward_secrecy tcp_keepalive tcp_keepalive_idle
+    tcp_keepalive_interval tcp_keepalive_count);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -96,6 +98,10 @@ sub connect {
             ssl_root_cert  => $p{ssl_root_cert},
             local_data_dir => $p{local_data_dir},
             require_forward_secrecy => $p{require_forward_secrecy},
+            tcp_keepalive          => $p{tcp_keepalive},
+            tcp_keepalive_idle     => $p{tcp_keepalive_idle},
+            tcp_keepalive_interval => $p{tcp_keepalive_interval},
+            tcp_keepalive_count    => $p{tcp_keepalive_count},
         );
     };
     if (!$client) {
@@ -350,10 +356,19 @@ also needs a TLS session. With it, security_level 0 asks for TLS as level 2
 does, level 1 is refused before any network I/O, and a server that declines
 TLS is refused before any authentication byte.
 
+=item tcp_keepalive, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count
+
+TCP keepalive (#257). On by default: the first probe after 60 s idle, then a
+probe every 15 s, and the connection counts as dead after 4 missed probes (about
+2 minutes). Set C<tcp_keepalive=0> to turn it off. Each of the other three is
+an integer from 1 up to 32767 (the count up to 127). Linux and macOS set all
+three. Windows has no such Perl socket option: only SO_KEEPALIVE is set and the
+Windows default applies; the driver warns.
+
 =back
 
-security_level, ssl_verify, ssl_root_cert, local_data_dir and
-require_forward_secrecy can also come
+security_level, ssl_verify, ssl_root_cert, local_data_dir,
+require_forward_secrecy and the tcp_keepalive options can also come
 from the connect attributes with the C<sw_> prefix. A DSN value wins.
 An unknown DSN key fails the connect with an error.
 

@@ -51,6 +51,9 @@ sub run_load {
     eval { $self->_ext_load_file; 1 } or $err = $@;
     alarm 0;
     if (defined $err && $err eq "TIMEOUT\n") { kill 'KILL', $pid; waitpid $pid, 0; return ($err, '', $self) }
+    # #292: a failed load keeps the connection and records the local reason.
+    $err //= $self->{load_fail}{msg} if $self->{load_fail};
+    $self->{kept_open} = $self->{s} ? 1 : 0;
     close $cli if $self->{s};
     waitpid $pid, 0;
     open my $in, '<', "$file.got" or die;
@@ -66,9 +69,9 @@ for my $bs (0, -1, 16 * 1024 * 1024 + 1) {
     my ($err, $got, $self) = run_load($bs);
     check(!(defined $err && $err eq "TIMEOUT\n"), "block_size $bs: the driver must not loop");
     check(defined $err && $err =~ /invalid block size/, "block_size $bs: must croak the block size error, got: " . ($err // 'no error'));
-    check(length($got) >= 4 && unpack('N', $got) == 2, "block_size $bs: must answer EXTAB_SOCK_ERROR");
-    check(index($got, 'dummy-data') < 0, "block_size $bs: no file data sent");
-    check(!$self->{s}, "block_size $bs: connection must be closed");
+        check(index($got, 'dummy-data') < 0, "block_size $bs: no file data sent");
+    check($self->{kept_open}, "block_size $bs: the connection stays open (#292)");
+    check($got eq "\0\0\0\2\0\2ER\0\2OR", "block_size $bs: the exact 12-byte frame, got " . unpack('H*', $got));
     print "ok block_size $bs refused\n";
 }
 
