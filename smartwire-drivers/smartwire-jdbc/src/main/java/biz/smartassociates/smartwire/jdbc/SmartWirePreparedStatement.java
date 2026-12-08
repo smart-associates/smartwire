@@ -406,6 +406,16 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     // ---- execution (render, then run through the simple-query path) --------
 
     // #160: render() runs before the Statement guard; it needs its own.
+    /**
+     * #404: the column data of the current result, or null before an execute. The
+     * driver cannot know the columns of a statement it has not run, and JDBC
+     * allows null for that. It threw before, and tools (Spring, DBeaver) handle null.
+     */
+    @Override public ResultSetMetaData getMetaData() throws SQLException {
+        checkOpen();
+        ResultSet rs = getResultSet();
+        return rs == null ? null : rs.getMetaData();
+    }
     @Override public ResultSet executeQuery() throws SQLException { return executeQueryText(rendered()); }
     @Override public int executeUpdate() throws SQLException { return executeUpdateText(rendered()); }
     // #402: JDBC says these throw on a PreparedStatement. They ran the other SQL
