@@ -12,17 +12,19 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-11-11): all 18 installers are current, build 90, version 0.2.7.**
-> Build 90 adds #119: JDBC and .NET give a clear error when the server asks
-> for a password and the connection has none. Build 89 added #107: the JDBC and .NET drivers announce client type ODBC,
-> so `kerberos=true` passes with a verified server (AP-REP) on NPS 7.2 and
-> 11.2, and they rewrite `REMOTESOURCE 'jdbc'`/`'dotnet'` to `'odbc'`. It
-> also carries the security audit run 6 fixes (#107 to #115) and #116. Built
-> on Linux (`.rpm`/`.deb`), the Windows host (`.msi`, WiX 5.0.2) and the Mac
-> (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
+> **Rebuild status (2026-12-08): all 18 installers are current, build 93, version 0.2.8.**
+> Build 93 is release 0.2.8: the TLS 1.2 floor (#179), the forward-secrecy
+> warning and `require_forward_secrecy` option (#134), cancel and drain before
+> close (#188), the JDBC fixes #137, #138, #140, #142, #160, #161, #183, #185
+> and #216, the .NET TLS fix #180, and the PHP multi-result fix #175.
+> See "Release 0.2.8" in
+> [`../smartwire-drivers/README.md`](../smartwire-drivers/README.md).
+> `smartwire-php` 0.2.8 needs `smartwire` (libsmartwire) 0.2.8 or later.
+> Built on Linux (`.rpm`/`.deb`), the Windows host (`.msi`, WiX 5.0.2) and the
+> Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 18 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-90.log`).
+> (`packaging/proof/transcripts/installers-build-93.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
@@ -48,7 +50,7 @@ explanation instead.
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.1.msi -Algorithm SHA256`
+On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.8.msi -Algorithm SHA256`
 
 ## These packages are NOT code-signed
 
