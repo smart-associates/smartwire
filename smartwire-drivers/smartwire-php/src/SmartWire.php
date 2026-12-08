@@ -175,6 +175,10 @@ final class SmartWire
             const char *ssl_verify;
             const char *ssl_root_cert;
             const char *local_data_dir;
+            int         tcp_keepalive;
+            int         tcp_keepalive_idle;
+            int         tcp_keepalive_interval;
+            int         tcp_keepalive_count;
         } smartwire_opts;
         smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                             char *errbuf, size_t errlen);

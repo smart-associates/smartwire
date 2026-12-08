@@ -3557,11 +3557,88 @@ static void warn_no_forward_secrecy(SSL *ssl)
 
 #endif /* !SMARTWIRE_NO_TLS */
 
+/* (#257) TCP keepalive of the login socket. 0 in a field = the default. */
+typedef struct { int on, idle, interval, count; } sw_keepalive;
+#define SW_KA_IDLE_DEFAULT 60
+#define SW_KA_INTERVAL_DEFAULT 15
+#define SW_KA_COUNT_DEFAULT 4
+
+/* Resolve the option fields: 0 = default; <0 or past the range = an error
+ * (-1 with err). The ranges are those of the Python driver (#306). */
+static int sw_keepalive_resolve(const smartwire_opts *o, sw_keepalive *k, char *err, size_t errlen)
+{
+    k->on = !o || o->tcp_keepalive >= 0;
+    k->idle = o && o->tcp_keepalive_idle ? o->tcp_keepalive_idle : SW_KA_IDLE_DEFAULT;
+    k->interval = o && o->tcp_keepalive_interval ? o->tcp_keepalive_interval : SW_KA_INTERVAL_DEFAULT;
+    k->count = o && o->tcp_keepalive_count ? o->tcp_keepalive_count : SW_KA_COUNT_DEFAULT;
+    if (k->idle < 1 || k->idle > 32767) {
+        snprintf(err, errlen, "tcp_keepalive_idle %d is out of range (1 to 32767 seconds)", k->idle);
+        return -1;
+    }
+    if (k->interval < 1 || k->interval > 32767) {
+        snprintf(err, errlen, "tcp_keepalive_interval %d is out of range (1 to 32767 seconds)", k->interval);
+        return -1;
+    }
+    if (k->count < 1 || k->count > 127) {
+        snprintf(err, errlen, "tcp_keepalive_count %d is out of range (1 to 127)", k->count);
+        return -1;
+    }
+    return 0;
+}
+
+/* Set the options on fd. Off sets SO_KEEPALIVE to 0. A failed setsockopt is
+ * an error (-1 with err), never a silent skip. A platform without an option
+ * keeps the OS value for a default, and fails for a value the caller chose. */
+static int sw_keepalive_apply(int fd, const sw_keepalive *k, int idle_set, int intvl_set,
+                              int cnt_set, char *err, size_t errlen)
+{
+    int on = k->on ? 1 : 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) < 0) {
+        snprintf(err, errlen, "TCP keepalive: setsockopt SO_KEEPALIVE: %s", strerror(errno));
+        return -1;
+    }
+    if (!on) return 0;
+    struct { const char *name; int opt; int val; int chosen; } o[3] = {
+#if defined(TCP_KEEPIDLE)
+        { "TCP_KEEPIDLE", TCP_KEEPIDLE, k->idle, idle_set },
+#elif defined(TCP_KEEPALIVE)
+        { "TCP_KEEPALIVE", TCP_KEEPALIVE, k->idle, idle_set },      /* macOS: the idle time */
+#else
+        { "TCP_KEEPIDLE", -1, k->idle, idle_set },
+#endif
+#if defined(TCP_KEEPINTVL)
+        { "TCP_KEEPINTVL", TCP_KEEPINTVL, k->interval, intvl_set },
+#else
+        { "TCP_KEEPINTVL", -1, k->interval, intvl_set },
+#endif
+#if defined(TCP_KEEPCNT)
+        { "TCP_KEEPCNT", TCP_KEEPCNT, k->count, cnt_set },
+#else
+        { "TCP_KEEPCNT", -1, k->count, cnt_set },
+#endif
+    };
+    for (int i = 0; i < 3; i++) {
+        if (o[i].opt < 0) {
+            if (!o[i].chosen) continue;                 /* the OS default stays */
+            snprintf(err, errlen, "TCP keepalive: this platform has no %s, so a "
+                     "non-default value cannot be set", o[i].name);
+            return -1;
+        }
+        if (setsockopt(fd, IPPROTO_TCP, o[i].opt, &o[i].val, sizeof o[i].val) < 0) {
+            snprintf(err, errlen, "TCP keepalive: setsockopt %s=%d: %s",
+                     o[i].name, o[i].val, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
                     const char *user, const char *password, int use_krb5,
                     int security_level, const char *ssl_verify,
                     const char *ssl_root_cert, const char *local_data_dir,
-                    unsigned int flags, char *errbuf, size_t errlen)
+                    unsigned int flags, const smartwire_opts *kopts,
+                    char *errbuf, size_t errlen)
 {
 #define FAIL(...) do { \
         snprintf(errbuf, errlen, __VA_ARGS__); \
@@ -3579,6 +3656,10 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         return NULL;
     }
     if (port <= 0) port = 5480;
+    /* (#257) Check the keepalive values before any network I/O. kopts is
+     * NULL for the positional entry points: the defaults. */
+    sw_keepalive ka;
+    if (sw_keepalive_resolve(kopts, &ka, errbuf, errlen)) return NULL;
     /* (#134 amendment) The flag demands TLS: cleartext is worse than a
      * non-forward-secret TLS session. security_level 1 never asks for TLS,
      * so refuse it before any network I/O. */
@@ -3622,6 +3703,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     freeaddrinfo(ai);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    /* (#257) Keepalive is on unless the caller turns it off. An idle link
+     * that dies is found by the OS, and the next read fails instead of
+     * waiting for ever. */
+    {
+        char kerr[256];
+        if (sw_keepalive_apply(fd, &ka, kopts && kopts->tcp_keepalive_idle,
+                               kopts && kopts->tcp_keepalive_interval,
+                               kopts && kopts->tcp_keepalive_count, kerr, sizeof kerr)) {
+            FAIL("%s", kerr);
+        }
+    }
 
     c = calloc(1, sizeof *c);
     if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
@@ -4025,7 +4117,7 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
     /* Password auth stays the default and the zero-configuration path: nothing
      * Kerberos-related is loaded or attempted for this entry point. */
     return nz_connect(host, port, database, user, password, 0,
-                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, NULL, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
@@ -4055,7 +4147,7 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
     return nz_connect(o->host, o->port, o->database, o->user,
                       o->kerberos ? NULL : o->password, o->kerberos,
                       o->security_level, o->ssl_verify, o->ssl_root_cert,
-                      o->local_data_dir, flags, errbuf, errlen);
+                      o->local_data_dir, flags, o, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,
@@ -4066,7 +4158,7 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
      * an IP address or short name yields "Server not found in Kerberos
      * database" from the KDC, which krb_fail explains. */
     return nz_connect(host, port, database, user, NULL, 1,
-                      security_level, NULL, NULL, NULL, 0, errbuf, errlen);
+                      security_level, NULL, NULL, NULL, 0, NULL, errbuf, errlen);
 }
 
 void smartwire_close(smartwire_conn *c)

@@ -166,6 +166,38 @@ typedef struct {
      * default, which lets a man-in-the-middle choose these paths.
      */
     const char *local_data_dir;
+
+    /*
+     * TCP keepalive (#257). NPS sends no signal when a connection dies, so an
+     * idle connection (a pool, a gap between statements, a firewall or NAT
+     * that drops idle flows) learns of the loss only at the next statement,
+     * and a blocking read can wait for a long time. Keepalive finds a dead
+     * peer at almost no cost. It is ON by default, with the same names and
+     * defaults as the Python driver. memset(&o, 0, sizeof o) gives the
+     * defaults, so a caller that never sets these fields gets keepalive.
+     *
+     *   tcp_keepalive           0 or 1: on (default); -1: off
+     *   tcp_keepalive_idle      seconds of idle time before the first probe;
+     *                           0 = 60; allowed 1..32767
+     *   tcp_keepalive_interval  seconds between probes; 0 = 15; 1..32767
+     *   tcp_keepalive_count     probes without an answer before the OS drops
+     *                           the link; 0 = 4; 1..127
+     *
+     * A dead peer is then found in about 2 minutes (60 + 4 x 15 s). A statement
+     * in flight reports a lost connection; a COMMIT in flight reports that
+     * its outcome is unknown. A value out of range fails the connect.
+     *
+     * Platform limits: Linux sets all three with TCP_KEEPIDLE, TCP_KEEPINTVL
+     * and TCP_KEEPCNT. macOS sets the idle time with TCP_KEEPALIVE and the
+     * other two with TCP_KEEPINTVL and TCP_KEEPCNT. A platform that lacks one
+     * of these options cannot honour a non-default value for it: the connect
+     * fails with a clear error, and the default is applied without it (the OS
+     * value stays). This library has no Windows port.
+     */
+    int tcp_keepalive;
+    int tcp_keepalive_idle;
+    int tcp_keepalive_interval;
+    int tcp_keepalive_count;
 } smartwire_opts;
 
 /*

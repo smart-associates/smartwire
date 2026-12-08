@@ -58,6 +58,38 @@ smartwire_close(c);
 | UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
 
+## TCP keepalive (#257)
+
+NPS sends no signal when a connection dies. The library turns TCP keepalive on
+by default, so the OS finds a dead peer in about 2 minutes. Set the fields of
+`smartwire_opts` (a zeroed struct gives the defaults):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tcp_keepalive` | 0 (on) | `-1` turns keepalive off. |
+| `tcp_keepalive_idle` | 60 | Seconds of idle time before the first probe (1 to 32767). |
+| `tcp_keepalive_interval` | 15 | Seconds between probes (1 to 32767). |
+| `tcp_keepalive_count` | 4 | Probes without an answer before the OS drops the link (1 to 127). |
+
+`smartwire_connect()` and `smartwire_connect_kerberos()` use the defaults. A
+value out of range fails the connect. Linux sets all three values. macOS sets
+the idle time with `TCP_KEEPALIVE`. A platform that lacks an option fails the
+connect for a non-default value of it, and keeps the OS value for a default.
+A statement in flight on a link that keepalive found dead reports a lost
+connection; a COMMIT reports that its outcome is unknown.
+
+## Failed local-file load (#292)
+
+When the library cannot read the client file of a load (or `local_data_dir`
+refuses it), it sends the fixed 12-byte ERROR frame (no path, no errno text),
+reads the answer of the server to its end and keeps the connection. The error
+holds the local reason and the server text.
+
+## Float text (#308)
+
+DOUBLE PRECISION and REAL values come back as the shortest text that reads
+back as the same number (up to 17 and 9 significant digits).
+
 ## TLS floor (#179)
 
 The library offers TLS 1.2 and later only, at OpenSSL security level 1. Both
