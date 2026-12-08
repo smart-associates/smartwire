@@ -38,10 +38,10 @@ server — or an on-path attacker — answers that TLS is unavailable. Kerberos
 (GSSAPI) authentication is supported where the language allows it. See each
 driver's README.
 
-**TLS in release 0.2.8:** every driver offers TLS 1.2 or later only, and none
-uses OpenSSL security level 0. NPS 7.x needs `enable_tls_v12 = true` in
-`postgresql.conf`. NPS 7.2 sessions have no forward secrecy: each driver logs
-one warning, and `require_forward_secrecy` refuses them. The JDBC driver on a
+**TLS in release 0.2.8:** every driver that supports TLS offers TLS 1.2 or
+later only, and none uses OpenSSL security level 0. The R driver has no TLS.
+NPS 7.x needs `enable_tls_v12 = true` in `postgresql.conf`. NPS 7.2 sessions
+have no forward secrecy: each driver with TLS logs one warning, and `require_forward_secrecy` refuses them. The JDBC driver on a
 JDK that disables `TLS_RSA_*` needs a security-properties file for NPS 7.x.
 See [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES.md).
 

@@ -186,13 +186,14 @@ Release 0.2.8 changes these things for customers.
 **TLS**
 
 - Every driver with TLS offers TLS 1.2 or later only. OpenSSL security level 0
-  is gone. Both NPS 7.2 and NPS 11.2 accept this setting.
+  is gone. The R driver has no TLS: base R sockets cannot do it, so it refuses
+  security levels 2 and 3. Both NPS 7.2 and NPS 11.2 accept this setting.
 - NPS 7.x may need `enable_tls_v12 = true` in `postgresql.conf`. If a server
   refuses the protocol version, the error names the fix: "set enable_tls_v12 =
   true in postgresql.conf (NPS 7.x) and restart". If a server answers with
   bytes that are not TLS, the error says to check the host and port.
 - NPS 7.2 negotiates static RSA (`AES256-SHA256`), which has no forward
-  secrecy. NPS 11.2 negotiates ECDHE. Each driver logs one warning for each
+  secrecy. NPS 11.2 negotiates ECDHE. Each driver with TLS logs one warning for each
   connection that has no forward secrecy. The option `require_forward_secrecy`
   refuses such a session before any login byte. It also refuses a cleartext
   session.
