@@ -1,0 +1,9 @@
+{
+ "_note": "Runner registry. {repo} is the repository root, {target} the 0600 target file, {corpus} corpus.json. enabled=false keeps a runner listed but not run by default.",
+ "runners": [
+  {"name": "python", "enabled": true, "timeout_s": 300,
+   "cmd": ["python3", "{here}/runners/run_python.py", "{target}", "{corpus}"]},
+  {"name": "jdbc", "enabled": true, "timeout_s": 300,
+   "cmd": ["java", "-cp", "{repo}/smartwire-drivers/smartwire-jdbc/dist/smartwirejdbc.jar", "{here}/runners/RunJdbc.java", "{target}", "{corpus}"]}
+ ]
+}
