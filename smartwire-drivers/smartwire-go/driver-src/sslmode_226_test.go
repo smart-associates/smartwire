@@ -300,8 +300,8 @@ func TestRefusalsCloseTheSocket226(t *testing.T) {
 }
 
 // #284: a misspelled key directly after an unquoted password names both
-// causes and keeps the "did you mean" hint, which shows only a known key.
-func TestMisspelledKeyAfterPasswordKeepsHint284(t *testing.T) {
+// causes, and gives no hint derived from the word (security review).
+func TestMisspelledKeyAfterPasswordNamesBothCauses284(t *testing.T) {
 	elog.Initialize("OFF", "", "")
 	for _, dsn := range []string{
 		"host=h user=u password=p sslmod=require dbname=d",
@@ -312,8 +312,9 @@ func TestMisspelledKeyAfterPasswordKeepsHint284(t *testing.T) {
 			t.Fatalf("%s: no error", dsn)
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, `did you mean "sslmode"`) {
-			t.Fatalf("%s: no hint for the misspelled key: %v", dsn, err)
+		// No hint: a hint from a word that can be a password part leaks it.
+		if strings.Contains(msg, "sslmod") || strings.Contains(msg, "did you mean") {
+			t.Fatalf("%s: the error shows or hints at the word: %v", dsn, err)
 		}
 		if !strings.Contains(msg, "misspelled") || !strings.Contains(msg, "quote") {
 			t.Fatalf("%s: the error does not name both causes: %v", dsn, err)
@@ -321,7 +322,7 @@ func TestMisspelledKeyAfterPasswordKeepsHint284(t *testing.T) {
 	}
 	// The URL form: ParseURL sorts the keys, so sslmod follows password.
 	if _, err := NewConnector("postgres://u:p@h/d?sslmod=require"); err == nil ||
-		!strings.Contains(err.Error(), "sslmode") {
+		!strings.Contains(err.Error(), "misspelled") {
 		t.Fatalf("URL form: err=%v", err)
 	}
 }

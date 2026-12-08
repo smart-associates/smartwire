@@ -877,16 +877,12 @@ func parseOpts(name string, o values) error {
 	afterBarePassword := false
 	// #284: the word after the password value is either a misspelled key or a
 	// part of an unquoted password. The text names both causes and never shows
-	// the word. A "did you mean" hint shows only a known key, never the word.
-	errBarePassword := func(word string) error {
-		hint := ""
-		if word != "" {
-			if k := nearestConnKey(word); k != "" {
-				hint = " (did you mean \"" + k + "\"?)"
-			}
-		}
+	// the word. It gives no "did you mean" hint: a hint computed from the word
+	// would tell how close a password fragment is to a key name (security
+	// review of PR #301).
+	errBarePassword := func() error {
 		return fmterrorf("connection string: the word after the password value is not a known key: " +
-			"a key name is misspelled" + hint + ", or the password contains a space and must be quoted " +
+			"a key name is misspelled, or the password contains a space and must be quoted " +
 			"(password='...', with \\' for a quote); the word is not shown because it can be a part of the password")
 	}
 
@@ -917,7 +913,7 @@ func parseOpts(name string, o values) error {
 		// The current character should be =
 		if r != '=' || !ok {
 			if afterBarePassword {
-				return errBarePassword("")
+				return errBarePassword()
 			}
 			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
 		}
@@ -927,7 +923,7 @@ func parseOpts(name string, o values) error {
 		// the unknown-key error showed it (security review of PR #272).
 		key := string(keyRunes)
 		if afterBarePassword && !connKeys[key] {
-			return errBarePassword(key)
+			return errBarePassword()
 		}
 
 		// Skip any whitespace after the =
