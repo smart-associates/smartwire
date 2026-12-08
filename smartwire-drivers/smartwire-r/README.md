@@ -43,7 +43,8 @@ sw_close(con)
 ## Transactions, empty SQL and multi-statement text
 
 NPS sends no transaction status, so the driver keeps it from the command
-tags. `sw_transaction_status(con)` gives `"idle"`, `"active"` or `"failed"`.
+tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
+`"closed"` (the connection is closed or broken).
 
 - After a statement fails inside `BEGIN ... `, every later statement but
   `ROLLBACK` fails with SQLSTATE 25P02, and the driver sends nothing. NPS
@@ -55,8 +56,11 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"` or `"failed"`.
 - A multi-statement text: `sw_query()` gives the rows of the LAST statement
   that returns rows. `sw_query_multi()` gives one result per statement, in
   order (`data`, `tag`, `update_count`). When a statement fails, the call
-  fails with the first error. The error of `sw_query_multi()` has class
-  `smartwire_error`, and `e$results` holds the results before the failure.
+  fails with the first error. `e$results` holds the results before the
+  failure.
+- Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
+  `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`
+  or `"40000"` for the transaction errors above, and `NULL` otherwise.
 
 ## Kerberos
 

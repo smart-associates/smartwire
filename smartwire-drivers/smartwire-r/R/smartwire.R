@@ -175,7 +175,11 @@ sw_connect <- function(host, database, user, password,
   con
 }
 
-sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
+sw_close <- function(con) {
+  try(close(con$s), silent = TRUE)
+  con$closed <- TRUE                     # later calls fail with "connection is closed"
+  invisible(TRUE)
+}
 
 # SQL text -> the UTF-8 bytes to put on the wire, encoded EXACTLY ONCE.
 #
@@ -235,8 +239,11 @@ sw_close <- function(con) { try(close(con$s), silent = TRUE); invisible(TRUE) }
 #   "failed"  a statement failed inside the open transaction; the driver
 #             refuses every statement but ROLLBACK, and turns COMMIT into
 #             ROLLBACK with an error (SQLSTATE 40000)
+#   "closed"  the connection is closed or broken; the server rolled back any
+#             open transaction when the session ended
 sw_transaction_status <- function(con) {
-  if (isTRUE(con$tx_failed)) "failed" else if (isTRUE(con$in_tx)) "active" else "idle"
+  # A closed connection has no transaction: never report a stale state.
+  if (isTRUE(con$closed)) "closed" else if (isTRUE(con$tx_failed)) "failed" else if (isTRUE(con$in_tx)) "active" else "idle"
 }
 
 # Run a SQL statement. Row-returning statements give a data.frame of
@@ -271,9 +278,13 @@ sw_query <- function(con, sql) {
 # The rules of sw_query() for empty SQL and failed transactions apply here too.
 sw_query_multi <- function(con, sql) .sw_run(con, sql)
 
-.sw_error <- function(message, results = list())
+# Every error of sw_query()/sw_query_multi() has this class. results = the
+# results of the statements before the failure; sqlstate = the SQLSTATE where
+# the driver knows one (25P02, 40000), else NULL.
+.sw_error <- function(message, results = list(), sqlstate = NULL)
   structure(class = c("smartwire_error", "error", "condition"),
-            list(message = message, call = NULL, results = results))
+            list(message = message, call = NULL, results = results,
+                 sqlstate = sqlstate))
 
 # One statement's rows as the data.frame that sw_query() returns.
 .sw_frame <- function(cols, oids, rows) {
@@ -284,15 +295,25 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   df
 }
 
-.sw_run <- function(con, sql) {
-  if (isTRUE(con$closed)) stop("connection is closed", call. = FALSE)  # (#29)
+# (PR #261 review) Every error that leaves a query call has the class
+# "smartwire_error", also an I/O or protocol error from a helper, so one
+# handler catches them all. Such an error carries no results: after it, no
+# result of the call is trustworthy.
+.sw_run <- function(con, sql)
+  tryCatch(.sw_run_core(con, sql), error = function(e) {
+    if (inherits(e, "smartwire_error")) stop(e)
+    stop(.sw_error(conditionMessage(e)))
+  })
+
+.sw_run_core <- function(con, sql) {
+  if (isTRUE(con$closed)) stop(.sw_error("connection is closed"))  # (#29)
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
   # here and send nothing.
   if (!is.character(sql) || length(sql) != 1L || is.na(sql))
-    stop("sql must be one character string (not NA)", call. = FALSE)
+    stop(.sw_error("sql must be one character string (not NA)"))
   if (.sw_blank(sql))
-    stop("empty SQL statement: nothing was sent to the server", call. = FALSE)
+    stop(.sw_error("empty SQL statement: nothing was sent to the server"))
   # (#237) In a failed transaction NPS ignores every statement and still
   # answers with a tag ("*ABORT STATE*"), and it answers COMMIT with "COMMIT"
   # while it rolls back. So refuse the statement here and send nothing, and
@@ -302,13 +323,24 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
       rb <- tryCatch({ sw_query(con, "ROLLBACK"); NULL },
                      error = function(e) conditionMessage(e))
       if (!is.null(rb))
-        stop("COMMIT refused: the transaction failed, and the ROLLBACK sent ",
-             "in its place failed too: ", rb, call. = FALSE)
-      stop("the transaction was rolled back, not committed: a statement in it ",
-           "failed (SQLSTATE 40000)", call. = FALSE)
+        stop(.sw_error(paste0("COMMIT refused: the transaction failed, and the ",
+                              "ROLLBACK sent in its place failed too: ", rb),
+                       sqlstate = "40000"))
+      stop(.sw_error(paste("the transaction was rolled back, not committed: a",
+                           "statement in it failed (SQLSTATE 40000)"),
+                     sqlstate = "40000"))
     }
-    stop(.SW_ABORTED_MSG, call. = FALSE)
+    stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
   }
+  # (#237) Until 'Z' is read, the stream position is unknown. When the send or
+  # the read stops early (an I/O error, a protocol error, an interrupt), the
+  # next call would read the rest of this answer as its own result. So mark
+  # the connection closed: every later call then fails at once. The guard is
+  # set BEFORE the send, because a send that stops halfway is the same case.
+  # The socket stays open here: NPS 7.2 restarts when a client closes it
+  # during a query.
+  in_step <- FALSE
+  on.exit(if (!in_step) con$closed <- TRUE, add = TRUE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
              .sw_utf8_bytes(sql), as.raw(0)), con$s)
@@ -324,14 +356,8 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   con$update_count <- -1L
   unload_fh <- NULL
   err <- NULL                            # (#237) the FIRST statement error of this call
+  err_sqlstate <- NULL                   # its SQLSTATE, when the driver knows it
   on.exit(if (!is.null(unload_fh)) try(close(unload_fh), silent = TRUE), add = TRUE)
-  # (#237) Until 'Z' is read, the stream position is unknown. When the read
-  # stops early (an I/O error, a protocol error, an interrupt), the next call
-  # would read the rest of this answer as its own result. So mark the
-  # connection closed: every later call then fails at once. The socket stays
-  # open here, because NPS 7.2 restarts when a client closes it during a query.
-  in_step <- FALSE
-  on.exit(if (!in_step) con$closed <- TRUE, add = TRUE)
 
   repeat {
     r <- .sw_byte(con)
@@ -362,7 +388,7 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
                       if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
         con$in_tx <- FALSE; con$tx_failed <- FALSE
       }
-      if (!is.null(err)) stop(.sw_error(err, results))
+      if (!is.null(err)) stop(.sw_error(err, results, err_sqlstate))
       break
     } else if (ch == "I") {
       # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
@@ -424,7 +450,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
         # Normally refused before the send; this catches a failed
         # transaction that the driver did not see.
         con$in_tx <- TRUE; con$tx_failed <- TRUE
-        if (is.null(err)) err <- paste("the server ignored the statement:", .SW_ABORTED_MSG)
+        if (is.null(err)) {
+          err <- paste("the server ignored the statement:", .SW_ABORTED_MSG)
+          err_sqlstate <- "25P02"
+        }
         next
       }
       parts <- strsplit(trimws(tag), "\\s+")[[1]]
