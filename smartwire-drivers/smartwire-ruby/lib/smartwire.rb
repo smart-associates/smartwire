@@ -53,6 +53,113 @@ module SmartWire
     def sqlstate = '40000'
   end
 
+  # (#252) The connection was lost after a COMMIT went out and before its
+  # answer arrived. The server may have committed or not: the caller must
+  # read the data again before a retry. A retry on a guess can store the
+  # rows twice, and "rolled back" on a guess can lose them.
+  class CommitOutcomeUnknownError < Error
+    def sqlstate = '08007'
+  end
+
+  # (#252) The server closed the connection (EOF on a read). A subclass of
+  # Error, so callers that rescue Error see no change. The driver uses it to
+  # tell a lost link from a protocol error.
+  class ConnectionLostError < Error
+  end
+
+  # (#252) Index just after the /* */ comment that starts at byte i of the
+  # binary string s, or nil when it does not end. NPS nests block comments
+  # ("/* a /* b */ c */" is one comment), so the scan counts the depth: the
+  # first "*/" does not end an outer comment.
+  def self.skip_block_comment(s, i)
+    depth = 0
+    n = s.bytesize
+    while i < n
+      if s.getbyte(i) == 47 && s.getbyte(i + 1) == 42 # /*
+        depth += 1
+        i += 2
+      elsif s.getbyte(i) == 42 && s.getbyte(i + 1) == 47 # */
+        depth -= 1
+        i += 2
+        return i if depth.zero?
+      else
+        i += 1
+      end
+    end
+    nil
+  end
+
+  # (#252) The first word (upper case) of each statement of a SQL text, in
+  # order. Empty statements give no entry; a statement that starts with no
+  # word gives ''. The driver counts COMMIT and ROLLBACK statements with it,
+  # to tie the tags of the answer to them. The scan must never invent a
+  # statement, so ';' splits only outside '...' literals (doubled quotes; a
+  # backslash is no escape on NPS), "..." identifiers, -- comments, nested
+  # /* */ comments, and a BEGIN_PROC ... END_PROC body of CREATE [OR
+  # REPLACE] PROCEDURE. Returns nil when the scan is not sure: an
+  # unterminated literal or comment, a body with no END_PROC, or BEGIN_PROC
+  # in any other statement. The caller then uses a smaller rule.
+  def self.statement_heads(sql)
+    s = sql.to_s.b
+    n = s.bytesize
+    heads = []
+    words = [] # the first words of the current statement (at most 4)
+    in_proc = false
+    i = 0
+    while i < n
+      c = s.getbyte(i)
+      if [39, 34].include?(c) # ' or "
+        k = i + 1
+        loop do
+          k = s.index(c.chr, k)
+          return nil if k.nil?
+
+          if s.getbyte(k + 1) == c
+            k += 2
+            next
+          end
+          break
+        end
+        words << '' if words.empty?
+        i = k + 1
+      elsif c == 45 && s.getbyte(i + 1) == 45 # --
+        k = s.index("\n", i)
+        i = k.nil? ? n : k + 1
+      elsif c == 47 && s.getbyte(i + 1) == 42 # /*
+        i = skip_block_comment(s, i) or return nil
+      elsif c == 59 # ;
+        unless in_proc
+          heads << words.first unless words.empty?
+          words = []
+        end
+        i += 1
+      elsif (c | 0x20).between?(97, 122) || c == 95 || c >= 128 # a word
+        j = i + 1
+        j += 1 while j < n && (w = s.getbyte(j)) && ((w | 0x20).between?(97, 122) || w == 95 || w == 36 ||
+                                                     w.between?(48, 57) || w >= 128)
+        word = s.byteslice(i, j - i).upcase
+        if word == 'BEGIN_PROC' && !in_proc
+          head = words.first(4)
+          head = [head[0], *head[3..]] if head[1] == 'OR' && head[2] == 'REPLACE'
+          return nil unless head[0] == 'CREATE' && head[1] == 'PROCEDURE'
+
+          in_proc = true
+        elsif word == 'END_PROC' && in_proc
+          in_proc = false
+        end
+        words << word if words.size < 4
+        i = j
+      else
+        words << '' if words.empty? && ![32, 9, 10, 13, 12, 11].include?(c)
+        i += 1
+      end
+    end
+    return nil if in_proc
+
+    heads << words.first unless words.empty?
+    heads
+  end
+
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
   # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3, only an
   # ephemeral (EC)DHE key exchange has it; RSA key exchange (for example
@@ -377,6 +484,9 @@ module SmartWire
     def run_query(sql)
       driver_error = false
       unload_file = nil
+      sent = false     # (#252) the whole statement text went out
+      e_seen = false   # (#252) the server answered with an error
+      verdict = nil    # (#252) a COMMIT that the server rolled back: 40000
       raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
 
       # (#237) NPS answers an empty or blank text with EmptyQueryResponse.
@@ -394,6 +504,13 @@ module SmartWire
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
+      # (#252) Only now can the server run a COMMIT of this text. A write
+      # that fails leaves no whole message on the server, so that COMMIT did
+      # not run: never "outcome unknown" for it.
+      sent = true
+      ends = tx_end_statements(sql)
+      tx_tags = Hash.new(0) # COMMIT and ROLLBACK tags of this answer
+      ntags = 0
 
       results = []
       res = nil # the result of the statement being read; nil between statements
@@ -409,7 +526,13 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
-          results << res if res && !pending # rows but no tag (not seen live)
+          results << res if res && !pending && !verdict # rows but no tag (not seen live)
+          # (#252) The rolled-back COMMIT is the first thing the caller must
+          # know: it decides whether the data is stored.
+          if verdict
+            verdict.results = results
+            raise verdict
+          end
           # GH #5: the server is ready again, so the connection is back in sync
           # and a recorded containment refusal can now be surfaced as this
           # statement's failure.
@@ -473,6 +596,21 @@ module SmartWire
           note_tx_tag(tag)
           parse_command_tag(tag)
           text = tag.split("\0").first.to_s.strip
+          ntags += 1
+          up = text.upcase
+          tx_tags[up] += 1 if %w[COMMIT ROLLBACK].include?(up)
+          if up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
+            # (#252) The server answered a COMMIT with ROLLBACK: it aborted
+            # the transaction on its own side. That is never success. The
+            # tag already ended the transaction state (note_tx_tag).
+            verdict ||= TransactionRolledBackError.new(
+              'the transaction was rolled back, not committed: the server answered COMMIT ' \
+              'with ROLLBACK (SQLSTATE 40000)'
+            )
+            res = nil
+            @dbos = nil
+            next
+          end
           if text == '*ABORT STATE*'
             # (#237) The server ignored this statement because the
             # transaction is aborted. It must never read as success. Normally
@@ -485,7 +623,7 @@ module SmartWire
           res ||= Result.new
           res.tag = text
           res.update_count = @last_update_count
-          results << res unless pending
+          results << res unless pending || verdict
           res = nil
           @dbos = nil # the next statement sends its own descriptor
         when 'E'
@@ -494,8 +632,15 @@ module SmartWire
           # runs no statement after a failed one ("SELECT 1; SELECT 1/0;
           # SELECT 3" gives T D C E Z), so the error ends the call.
           emsg = read_body.split("\0").first.to_s.strip
+          e_seen = true
           @tx_failed = true if @in_tx # (#237) NPS aborts the transaction
           drain_to_ready
+          # (#252) A COMMIT earlier in this text was rolled back: report that
+          # first, the later error is a consequence.
+          if verdict
+            verdict.results = results
+            raise verdict
+          end
           end_failed_commit(sql, emsg) # raises when this was a COMMIT in a transaction
           err = Error.new(emsg)
           err.results = results
@@ -520,8 +665,21 @@ module SmartWire
           raise Error, format('unexpected message type 0x%02x', r.ord)
         end
       end
-    rescue *DRIVER_ERRORS
+    rescue *DRIVER_ERRORS => e
       driver_error = true
+      raise if e.equal?(verdict)
+
+      # (#252) A rolled-back COMMIT stays the answer, also when the link is
+      # lost or a drain fails after it.
+      if verdict
+        verdict.results = results
+        raise verdict
+      end
+      return results if sent && !e_seen && link_lost?(e) && commit_outcome_after_loss(sql, e, ends, tx_tags, ntags)
+
+      # (#252) The statements before the break ran: a COMMIT among them is
+      # committed. Give their results to the caller, as for a server error.
+      e.results ||= results if sent && e.is_a?(Error) && results
       raise
     ensure
       unload_file&.close # never leak the handle on an error path
@@ -589,6 +747,67 @@ module SmartWire
       end
     end
 
+    # (#252) The COMMIT and ROLLBACK statements of a SQL text:
+    # {commits:, rollbacks:, count:} where count is the number of statements,
+    # or nil when the scan is not sure. Then only the first statement counts.
+    # A text that does not contain the words is not scanned (a large INSERT
+    # text costs nothing).
+    def tx_end_statements(sql)
+      return { commits: 0, rollbacks: 0, count: nil } unless sql.match?(/commit|rollback/i)
+
+      heads = SmartWire.statement_heads(sql)
+      if heads.nil?
+        return { commits: first_keyword?(sql, 'COMMIT') ? 1 : 0,
+                 rollbacks: first_keyword?(sql, 'ROLLBACK') ? 1 : 0, count: nil }
+      end
+
+      { commits: heads.count('COMMIT'), rollbacks: heads.count('ROLLBACK'), count: heads.size }
+    end
+
+    # (#252) True when this ROLLBACK tag answers a COMMIT. Each COMMIT or
+    # ROLLBACK statement gets exactly one tag COMMIT or ROLLBACK, so more
+    # ROLLBACK tags than ROLLBACK statements means that the server rolled a
+    # COMMIT back. When the scan is not sure, only the first tag of a text
+    # that starts with COMMIT counts. The rule can miss a case, never invent
+    # one.
+    def commit_rolled_back?(sql, ends, tx_tags, ntags)
+      return false if ends[:commits].zero?
+      return ntags == 1 && first_keyword?(sql, 'COMMIT') if ends[:count].nil?
+
+      tx_tags['ROLLBACK'] > ends[:rollbacks]
+    end
+
+    # (#252) The link broke: the server closed it, or the socket failed. A
+    # protocol error (an unknown message) is not a lost link.
+    def link_lost?(e)
+      e.is_a?(ConnectionLostError) || e.is_a?(IOError) || e.is_a?(SystemCallError) ||
+        e.is_a?(OpenSSL::SSL::SSLError)
+    end
+
+    # (#252) The link was lost after the text went out. A COMMIT with no tag
+    # yet may have committed on the server: raise CommitOutcomeUnknownError.
+    # When the tag of every statement arrived, the work is done: return true
+    # (the caller returns the results). Otherwise return false (the caller
+    # raises the original error).
+    def commit_outcome_after_loss(sql, e, ends, tx_tags, ntags)
+      return false if ends.nil? || ends[:commits].zero?
+
+      answered = tx_tags['COMMIT'] + tx_tags['ROLLBACK']
+      if answered < ends[:commits] + ends[:rollbacks]
+        warn "smartwire: WARNING - the connection was lost during COMMIT (#{e.message}); " \
+             'the commit outcome is unknown'
+        raise CommitOutcomeUnknownError,
+              "commit outcome unknown: the connection was lost before the server answered COMMIT (#{e.message}); " \
+              'the server may have committed the transaction. Read the data again before you retry ' \
+              '(SQLSTATE 08007)'
+      end
+      return false unless ends[:count] && ntags >= ends[:count]
+
+      warn "smartwire: WARNING - the connection was lost after the server answered COMMIT (#{e.message}); " \
+           'the transaction is committed'
+      true
+    end
+
     def note_tx_tag(tag)
       t = tag.split("\0").first.to_s.strip.upcase
       @tx_tag = t if %w[BEGIN COMMIT ROLLBACK].include?(t)
@@ -608,26 +827,27 @@ module SmartWire
     # -- comments and /* */ comments, is kw (any case). Used only to let
     # ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
     # transaction: the server decides everything else.
+    # (#252) NPS nests /* */ comments: "/* a /* b */ COMMIT */ ROLLBACK" is a
+    # ROLLBACK. The scan skips the whole nested comment, so it never reads a
+    # word inside it as the first keyword.
     def first_keyword?(sql, kw)
-      s = sql.to_s
+      s = sql.to_s.b
       i = 0
       loop do
-        i += 1 while i < s.length && (s[i] =~ /\s/ || s[i] == ';')
+        i += 1 while i < s.bytesize && (s[i] =~ /\s/ || s[i] == ';')
         if s[i, 2] == '--'
           nl = s.index("\n", i)
           return false if nl.nil?
 
           i = nl + 1
         elsif s[i, 2] == '/*'
-          e = s.index('*/', i + 2)
-          return false if e.nil?
-
-          i = e + 2
+          i = SmartWire.skip_block_comment(s, i)
+          return false if i.nil?
         else
           break
         end
       end
-      !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_])/i)
+      !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_$])/i)
     end
 
     # (#237) A statement in a failed transaction. COMMIT: send ROLLBACK in
@@ -1201,7 +1421,8 @@ module SmartWire
           # Ask only for the missing bytes: never read past what is needed.
           @rbuf << @s.readpartial(n - (@rbuf.bytesize - @rpos))
         rescue EOFError
-          raise Error, (@rbuf.bytesize == @rpos ? 'connection closed by server' : 'connection closed mid-message')
+          # (#252) ConnectionLostError: the link is lost, not a protocol error.
+          raise ConnectionLostError, (@rbuf.bytesize == @rpos ? 'connection closed by server' : 'connection closed mid-message')
         end
       end
     end

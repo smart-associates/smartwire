@@ -58,6 +58,14 @@ statement, in order, each with `tag` and `update_count`. If a statement fails,
 the call raises its error, and `error.results` holds the results of the
 statements before it.
 
+COMMIT outcome (#252): a `COMMIT` that the server answers with `ROLLBACK`
+raises `SmartWire::TransactionRolledBackError` (`sqlstate` 40000), also as a
+later statement of a multi-statement text. When the connection is lost after
+the `COMMIT` went out and before its answer arrived, the driver raises
+`SmartWire::CommitOutcomeUnknownError` (`sqlstate` 08007): the server may have
+committed, so read the data again before you retry. A `COMMIT` tag that
+arrived before the loss means committed.
+
 ```ruby
 first, second = c.query_multi('SELECT 1 AS a; SELECT 2 AS b')
 ```
