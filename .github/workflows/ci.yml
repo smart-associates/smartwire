@@ -64,6 +64,7 @@ jobs:
           python test/abandon_log_288_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
+          python test/auth_error_273_test.py
           python test/commit_outcome_246_test.py
           python test/connect_cleanup_233_test.py
       - name: smartwire-python offline tests

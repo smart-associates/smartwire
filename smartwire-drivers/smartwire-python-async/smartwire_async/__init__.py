@@ -60,6 +60,13 @@ _FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server de
                  " (or the security level allows cleartext); the connection was closed before"
                  " authentication.")
 _DRAIN_SECONDS = 10.0
+_HS_ERROR_SECONDS = 5.0     # #273: one deadline for the whole read of a handshake error text
+_HS_ERROR_MAX = 1024        # #273: text kept; the rest is not read
+_HS_ERROR_LEN_MAX = 1 << 20  # #273: a larger length is corrupt
+
+
+class _HsErrorLength(Exception):
+    """#273: the length of a handshake error text is out of range."""
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
@@ -555,16 +562,69 @@ class Connection:
         return await self._read_n(await self._read_i32())
 
     async def _read_error_body(self) -> str:
-        """A handshake/auth step that expects a specific frame and gets 'E'
-        instead is being handed the server's own explanation of why — read
-        the ErrorResponse body and surface it, instead of reporting only
-        the frame letter. Live case: GSS auth against a user pinned to AUTH
-        LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
-        the appliance's own message and costing four rounds of guessing
-        before the real cause (visible in that discarded text) was found by
-        hand. Reused at every handshake/auth "unexpected frame" site below."""
-        body = await self._read_body()
-        return body.split(b"\0")[0].decode("utf-8", "replace").strip()
+        """The text after a handshake or login 'E' (#273). NPS sends it in
+        three forms (live NPS 7.2 and 11.2):
+          bare:        text up to a NUL, with no length (a bad password);
+          framed:      a 4-byte marker (0x00000000 or 0xFFFFFFFF), an int32
+                       length, the text (a wrong database name);
+          length-only: an int32 length, the text.
+        The old readers took one form for all. The login loop read 500 bytes
+        and split at the first NUL: the framed form starts with the zero
+        marker, so the reason was empty. The other sites read a length: bare
+        text gave a garbage length and a blocked read. Text never starts with
+        0x00 or 0xFF (0xFF is never valid UTF-8), and a length always starts
+        with 0x00, so the first byte decides. The reader never reads past the
+        frame. ONE deadline (_HS_ERROR_SECONDS) bounds the whole read, so a
+        silent server cannot block the caller."""
+        text = bytearray()
+        problem = ""
+        try:
+            await asyncio.wait_for(self._read_error_parts(text), _HS_ERROR_SECONDS)
+        except asyncio.TimeoutError:
+            problem = f" (the server sent no more within {_HS_ERROR_SECONDS:g} s)"
+        except _HsErrorLength as e:
+            problem = f" ({e})"
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass                       # closed inside or after the text: keep what came
+        why = bytes(text).split(b"\0")[0].decode("utf-8", "replace")
+        why = why.splitlines()[0].strip() if why.strip() else ""
+        # An empty text must still say that the server gave no reason.
+        return (why or "the server gave no reason") + problem
+
+    async def _read_error_parts(self, text: bytearray) -> None:
+        r = self._r
+        first = await r.readexactly(1)
+        if first[0] not in (0x00, 0xFF):
+            # bare: one byte at a time, so no byte after the NUL is read
+            text += first
+            while len(text) < _HS_ERROR_MAX:
+                b = await r.readexactly(1)
+                if b == b"\0":
+                    return
+                text += b
+            return
+        head = first + await r.readexactly(3)
+        length = struct.unpack(">i", head)[0]
+        if length in (0, -1):
+            # A marker, then the length; or a length-only text of length 0.
+            # The server ends the session after a handshake error, so a close
+            # here is the length-0 form: no text.
+            try:
+                length = struct.unpack(">i", await r.readexactly(4))[0]
+            except asyncio.IncompleteReadError as e:
+                if e.partial:
+                    raise
+                return
+        if length < 0 or length > _HS_ERROR_LEN_MAX:
+            raise _HsErrorLength("the error message length is out of range")
+        want = min(length, _HS_ERROR_MAX)
+        # Chunks, not readexactly: when the deadline ends the read, the part
+        # that came stays in `text`.
+        while len(text) < want:
+            chunk = await r.read(want - len(text))
+            if not chunk:
+                return                 # closed inside the text: keep what came
+            text += chunk
 
     async def _expect_n(self, step: str) -> None:
         r = await self._read_byte()
@@ -2178,9 +2238,9 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
         elif r == ord("Z"):
             break
         elif r == ord("E"):
-            e = await c._r.read(500)
-            raise SmartWireError("authentication failed: "
-                               + e.split(b"\0")[0].decode("utf-8", "replace").strip())
+            # #273: a wrong database name gives the framed form, a bad
+            # password the bare form: _read_error_body reads both.
+            raise SmartWireError("authentication failed: " + await c._read_error_body())
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
