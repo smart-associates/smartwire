@@ -678,7 +678,14 @@ public final class WireConnection {
                 +" but securityLevel=1 (only unsecured) never asks for TLS; nothing was sent to the server.");
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
-        sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        // #381: loginTimeout bounds the TCP connect and each read of the
+        // login. A timeout here closes the socket before any query runs.
+        if(loginTimeoutMs>0){
+            sock=new Socket();
+            sock.connect(new java.net.InetSocketAddress(host,port), loginTimeoutMs);
+            sock.setSoTimeout(loginTimeoutMs);
+        } else sock=new Socket(host,port);
+        sock.setTcpNoDelay(true);
         applyKeepAlive(sock);   // #257: before the first byte, so the whole session has it
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
@@ -795,6 +802,10 @@ public final class WireConnection {
         // UTF-8; if a server ever refused it we would fall back to the LATIN9
         // rule (CHAR/VARCHAR = LATIN9, everything else UTF-8) that applies
         // under the default database encoding — see Latin9 and decodeText().
+        // #381: the login is over. Clear the read timeout BEFORE the first
+        // query: a read timeout mid-query closes the socket, and that can
+        // restart NPS 7.2 (#188). Query time limits use cancel and drain.
+        if(loginTimeoutMs>0) sock.setSoTimeout(0);
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
         setDateStyleAndProbeTypmod();
@@ -1213,9 +1224,7 @@ public final class WireConnection {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.utf8(v);
-                if(d.type[i]==NZ_NCHAR){              // NCHAR pads to declared width in CHARS
-                    if(s.length()<flen/4) s=s+" ".repeat(flen/4-s.length());   // size is bytes (4/char max)
-                }
+                if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
                 break;
             }
@@ -1225,9 +1234,7 @@ public final class WireConnection {
                 break;
             }
             case NZ_DATE: {              // int32 days since 2000-01-01 → civil date
-                long jd=leI32(rec,p)+date2j(2000,1,1);
-                int[] ymd=j2date(jd);
-                row[i]=String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2]);
+                row[i]=fmtDate(leI32(rec,p));
                 break;
             }
             case NZ_TIME: {              // int64 microseconds since midnight
@@ -1235,22 +1242,11 @@ public final class WireConnection {
                 break;
             }
             case NZ_TIMESTAMP: {         // int64 microseconds since 2000-01-01 00:00
-                long us=leI64(rec,p);
-                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
-                if(rem<0){ rem+=86_400_000_000L; days--; }
-                int[] ymd=j2date(days+date2j(2000,1,1));
-                // fmtTime already renders the fractional seconds
-                row[i]=String.format("%04d-%02d-%02d %s",ymd[0],ymd[1],ymd[2],fmtTime(rem));
+                row[i]=fmtTimestamp(leI64(rec,p));
                 break;
             }
             case NZ_INTERVAL: {          // int64 microseconds + int32 months
-                long us=leI64(rec,p); int months=leI32(rec,p+8);
-                StringBuilder sb=new StringBuilder();
-                if(months!=0) sb.append(months/12).append(" years ").append(months%12).append(" mons ");
-                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
-                if(days!=0) sb.append(days).append(" days ");
-                sb.append(fmtTime(Math.abs(rem)));
-                row[i]=sb.toString();
+                row[i]=fmtInterval(leI64(rec,p),leI32(rec,p+8));
                 break;
             }
             case NZ_TIMETZ: {            // int64 microseconds + int32 zone seconds (west positive)
@@ -1284,6 +1280,54 @@ public final class WireConnection {
 
     /** Drop a trailing ".0" so whole floats render like the PG text format. */
     private static String trimFloat(String s){ return s.endsWith(".0") ? s.substring(0,s.length()-2) : s; }
+
+    /** #357: NCHAR(n) pads to n characters. The descriptor size of an
+     *  NCHAR column is the declared width in characters (measured on NPS 7.2
+     *  and 11.2: NCHAR(10) gives 10; see also #376). The old flen/4 padded
+     *  NCHAR(10) to 2 characters. The count is in code points, not UTF-16
+     *  units, so an emoji (a surrogate pair) counts as one character. */
+    static String padNchar(String s,int width){
+        int n=s.codePointCount(0,s.length());
+        return n<width ? s+" ".repeat(width-n) : s;
+    }
+
+    /** #357: the civil date as NPS prints it. j2date gives the astronomical
+     *  year (0 = 1 BC, -43 = 44 BC). The old "%04d" printed "0000" and "-043"
+     *  with no era, so getDate read year 0 as the AD date 0001-01-01. Now a
+     *  year at or below 0 prints as "yyyy-mm-dd BC", as the server does, and
+     *  the " BC" guards of getDate and getTimestamp fire. */
+    static String fmtDate(long daysSince2000){
+        int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
+        return ymd[0]>0 ? String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
+                        : String.format("%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+    }
+
+    /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
+    static String fmtTimestamp(long us){
+        long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+        if(rem<0){ rem+=86_400_000_000L; days--; }
+        String d=fmtDate(days);
+        boolean bc=d.endsWith(" BC");
+        if(bc) d=d.substring(0,d.length()-3);
+        // fmtTime already renders the fractional seconds
+        return d+" "+fmtTime(rem)+(bc?" BC":"");
+    }
+
+    /** #357: an interval as NPS prints it ("-1 day -02:00:00", "-04:05:06").
+     *  The old code printed fmtTime(Math.abs(rem)), so the sign of the time
+     *  part was lost, and with no day part the whole value turned positive. */
+    static String fmtInterval(long us,int months){
+        StringBuilder sb=new StringBuilder();
+        if(months!=0){
+            int y=months/12, m=months%12;
+            if(y!=0) sb.append(y).append(Math.abs(y)==1?" year ":" years ");
+            if(m!=0) sb.append(m).append(Math.abs(m)==1?" mon ":" mons ");
+        }
+        long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+        if(days!=0) sb.append(days).append(Math.abs(days)==1?" day ":" days ");
+        if(rem!=0 || sb.length()==0) sb.append(rem<0?"-":"").append(fmtTime(Math.abs(rem)));
+        return sb.toString().trim();
+    }
 
     private static String fmtTime(long micros){
         long s=micros/1_000_000L, frac=micros%1_000_000L;
@@ -1653,13 +1697,28 @@ public final class WireConnection {
                 int status=readI32();
                 if(status==EXTAB_SOCK_DATA){
                     byte[] block=readN(readLen(0, MAX_EXT_BLOCK, "unload block length"));
-                    if(f!=null) f.write(block);   // refused: drain to nowhere, fail at 'Z' 
+                    if(f!=null){                  // refused: drain to nowhere, fail at 'Z'
+                        // #351: a local write error (disk full, quota, I/O)
+                        // must not leave this loop. A throw here closed the
+                        // socket mid-query, and that can restart NPS 7.2
+                        // (#188). Record it, stop the writes, drain to 'Z'.
+                        try { f.write(block); }
+                        catch (IOException we) {
+                            if(extRefused==null) extRefused="external table unload: local write failed: "+we.getMessage();
+                            try{ f.close(); }catch(IOException ignore){}
+                            f=null;
+                        }
+                    }
                 } else if(status==EXTAB_SOCK_DONE){
                     return;
                 } else if(status==EXTAB_SOCK_ERROR){
                     String emsg=new String(readN(readI16s()),StandardCharsets.UTF_8);
                     String eobj=new String(readN(readI16s()),StandardCharsets.UTF_8);
-                    throw new IOException("external table unload failed: "+emsg+" ("+eobj+")");
+                    // #351: the error frame ends the block stream, but the
+                    // server still sends its answer and 'Z'. Record the error
+                    // and read on to 'Z' (#188: never close mid-query).
+                    if(extRefused==null) extRefused="external table unload failed: "+emsg+" ("+eobj+")";
+                    return;
                 } else {
                     return;              // unknown status ends the stream (reference behaviour)
                 }
@@ -1683,6 +1742,8 @@ public final class WireConnection {
      *  paths. Unset, behaviour is unchanged; set, the driver reads and writes
      *  only inside this directory. */
     public String localDataDir = null;
+    /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
+    public int loginTimeoutMs = 0;
 
     /** Resolve a server-supplied exttab path and confirm it stays inside
      *  localDataDir. Uses canonical paths so "..", symlinks and absolute-path
@@ -1935,10 +1996,15 @@ public final class WireConnection {
      * OutOfMemoryError.
      */
     void readExtName(StringBuilder fn, String what) throws IOException {
+        // #351: the server sends the name as UTF-8 bytes (the unload path in
+        // extUnloadInit decodes UTF-8 too). A per-byte (char) cast decoded it
+        // as ISO-8859-1, so a non-ASCII path named a file that did not exist.
+        java.io.ByteArrayOutputStream raw=new java.io.ByteArrayOutputStream();
         int b; while((b=readByte())!=0) {
-            if(fn.length()>=MAX_EXT_NAME) throw malformed(what+" longer than "+MAX_EXT_NAME+" bytes");
-            fn.append((char)b);
+            if(raw.size()>=MAX_EXT_NAME) throw malformed(what+" longer than "+MAX_EXT_NAME+" bytes");
+            raw.write(b);
         }
+        fn.append(new String(raw.toByteArray(),StandardCharsets.UTF_8));
     }
 
     private void extLoadFile() throws IOException {
@@ -2162,7 +2228,14 @@ public final class WireConnection {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
             sink=openExtOut(f);                  // GH #51
         } catch (IOException refuse) {
-            if(extRefused==null) extRefused=refuse.getMessage();
+            // #350: the server sends the log AFTER the load, so the rows are
+            // already in (and, with autocommit, committed). A failure here
+            // made a committed load throw, and a retry loaded the rows twice.
+            // The log is diagnostics only: discard it and warn. The data file
+            // checks in extLoadFile and extUnloadInit still refuse and fail.
+            addNotice("WARNING: external table: the driver discarded the server log file '"
+                +fn+suffix+"': "+refuse.getMessage()
+                +" Set LOGDIR inside localDataDir to keep the log.");
         }
         try(java.io.OutputStream fo=sink){
             while(true){

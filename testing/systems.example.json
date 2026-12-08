@@ -1,0 +1,40 @@
+{
+ "_note": "Copy to testing/systems.local.json (mode 0600; git-ignored) or point SMARTWIRE_TEST_SYSTEMS at your copy. All values here are placeholders.",
+ "systems": [
+  {
+   "name": "lab72",
+   "generation": "7.2",
+   "host": "<host-or-address>",
+   "port": 5480,
+   "database": "<login database, also the fallback test database>",
+   "user": "<user>",
+   "password": "<password>",
+   "notes": "restarts if a client closes mid-query: short queries only",
+   "test_database": "SMARTWIRE_DEV"
+  },
+  {
+   "name": "lab112",
+   "generation": "11.2",
+   "host": "<host-or-address>",
+   "port": 5480,
+   "database": "SYSTEM",
+   "user": "<admin user>",
+   "password": "<password>",
+   "notes": "",
+   "test_database": "SMARTWIRE_DEV"
+  }
+ ],
+ "kerberos": {
+  "principal": "<principal>",
+  "password": "<password>",
+  "hosts": ["<host>"],
+  "ccache": "FILE:<path>",
+  "note": "run Kerberos tools with env -u LD_LIBRARY_PATH"
+ },
+ "policy": {
+  "test_database": "SMARTWIRE_DEV",
+  "create": "the database and the SWDIFF_* tables may be created",
+  "data_size": "small: thousands of rows, not millions",
+  "nps72": "short queries only"
+ }
+}

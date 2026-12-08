@@ -19,7 +19,8 @@ import java.sql.Types;
  *
  * <p>Identity mapping: JDBC "catalog" = Netezza DATABASE, JDBC "schema" =
  * Netezza SCHEMA (ADMIN by default). Unquoted identifiers fold to upper case
- * on NPS, so patterns are matched case-insensitively via UPPER().
+ * on NPS. #347: names and patterns match the name as NPS stores it (with
+ * case), as JDBC requires; a quoted lower-case "t" and T are two tables.
  *
  * <p>#142: the catalog argument selects the database whose catalog views are
  * read ({@code "DB".._v_table}, live-checked on 7.2 and 11.2). Before, every
@@ -249,10 +250,13 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         }
     }
 
-    /** SQL literal for a LIKE pattern (JDBC % patterns pass through). */
+    /** SQL literal for a LIKE pattern (JDBC % patterns pass through).
+     *  #347: no UPPER(). JDBC says a pattern matches the name as stored, and
+     *  NPS stores a quoted lower-case name as written. With UPPER() the
+     *  tables "swj2_case" and SWJ2_CASE gave the columns of both. */
     private static String like(String col, String pattern) {
         if (pattern == null || pattern.isEmpty() || pattern.equals("%")) return "";
-        return " AND UPPER(" + col + ") LIKE UPPER('" + pattern.replace("'", "''") + "')";
+        return " AND " + col + " LIKE '" + pattern.replace("'", "''") + "'";
     }
 
     @Override
@@ -434,8 +438,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","KEY_SEQ","PK_NAME"};
         return mappedCatalog(catalog, "_v_relation_keydata",
             "SELECT relation, attname, conseq, constraintname, database, schema FROM " + FROM
-            + " WHERE contype='p'" + (table != null ? " AND UPPER(relation)=UPPER('" + table.replace("'","''") + "')" : "")
-            + (schema != null ? " AND UPPER(schema)=UPPER('" + schema.replace("'","''") + "')" : "")
+            + " WHERE contype='p'" + eq("relation", table) + eq("schema", schema)
             + " ORDER BY conseq",
             cols,
             r -> new String[]{ r[4], r[5], r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
@@ -463,9 +466,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 r[14] == null || r[14].isEmpty() ? null : r[14], String.valueOf(deferrability(r[12], r[13])) });
     }
 
-    /** A filter on the name as stored, without case (as getPrimaryKeys), or nothing for null. */
+    /** A filter on the name exactly as stored, or nothing for null.
+     *  #347: an exact name (getPrimaryKeys, the key calls) matches with case;
+     *  UPPER() on both sides joined a table with its other-case namesake. */
     private static String eq(String col, String value) {
-        return value == null ? "" : " AND UPPER(" + col + ")=UPPER('" + value.replace("'", "''") + "')";
+        return value == null ? "" : " AND " + col + "='" + value.replace("'", "''") + "'";
     }
 
     /** #228: the UPDT_TYPE / DEL_TYPE text of the catalog as a JDBC rule. */
