@@ -30,13 +30,20 @@ IBM-derived forks). Optional TLS certificate verification (`ssl_verify` /
 containment are implemented in **most but not all** drivers — the per-driver
 capability matrix in
 [`smartwire-drivers/README.md`](smartwire-drivers/README.md) is the audited
-source of truth; notably the nzpy-derived `smartwire-python` (and therefore
-`smartwire-sqlalchemy`), PHP, and Elixir do not yet have containment, and see
-the matrix for which drivers verify certificates. When a driver is asked for
+source of truth. Notably, Elixir refuses every write below a subdirectory of
+`local_data_dir`, and R is not contained against a swapped directory. The
+matrix also shows which drivers verify certificates. When a driver is asked for
 `security_level=3` ("only secured"), every driver now fails closed if the
 server — or an on-path attacker — answers that TLS is unavailable. Kerberos
 (GSSAPI) authentication is supported where the language allows it. See each
 driver's README.
+
+**TLS in release 0.2.8:** every driver offers TLS 1.2 or later only, and none
+uses OpenSSL security level 0. NPS 7.x needs `enable_tls_v12 = true` in
+`postgresql.conf`. NPS 7.2 sessions have no forward secrecy: each driver logs
+one warning, and `require_forward_secrecy` refuses them. The JDBC driver on a
+JDK that disables `TLS_RSA_*` needs a security-properties file for NPS 7.x.
+See [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES.md).
 
 **On TLS:** appliances ship an expired factory certificate, so verification is
 **opt-in and off by default** — a broken default must never stop you connecting.

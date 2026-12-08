@@ -17,7 +17,7 @@ project name is used as the identity of anything shipped.
 |---|---|---|---|---|
 | **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.21) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
 | **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.5) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
-| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.10) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
+| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.13) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
 | **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.11) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
 | **Rust** (crate `smartwire`, lib `smartwire_rs`) | `smartwire-rust` | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
@@ -132,6 +132,22 @@ airbyte** integrations do not yet plumb it through
 ([#13](https://github.com/smart-associates/smartwire/issues/13)). Where it is
 missing, treat the transport as at best encrypted but unauthenticated.
 
+**Other known limits (release 0.2.8):**
+
+- **Elixir has no guard process for cancel.** The socket belongs to the process
+  that called `connect/1`. If that process, or a process that runs a statement,
+  is killed during a query, the socket closes under the query. An NPS 7.2 system
+  then restarts. Call `SmartWire.cancel(conn)` or `SmartWire.close(conn)` from
+  another process.
+- **The .NET query timeout uses a thread-pool timer.** Under thread-pool
+  starvation the timer can fire late. It never cancels the wrong statement.
+- **A failed unload still receives the data.** The driver reads the rest of the
+  data stream and discards it, so the connection stays in step. A large failed
+  unload therefore still costs the transfer.
+- **No post-quantum key exchange.** Today's appliances accept TLS 1.2 only, so
+  no driver can use a post-quantum key exchange with them. See
+  [`../docs/security/tls-and-post-quantum.md`](../docs/security/tls-and-post-quantum.md).
+
 **TLS certificates — read this before turning verification on.** Appliances ship
 a certificate that **expired years ago** (2008 on 7.x, 2025 on 11.x), served from
 a kit template that `nzstart` restores on every start, so verified TLS is
@@ -162,6 +178,55 @@ platform has none, the driver refuses that write; a file directly in
 | Perl, Ruby | allowed where `/proc/self/fd` exists (Linux); refused elsewhere |
 | Elixir | refused on every platform (Erlang has no `openat`) |
 | R | not contained against a swapped directory; accepted limit ([#51](https://github.com/smart-associates/smartwire/issues/51)) |
+
+## Release 0.2.8
+
+Release 0.2.8 changes these things for customers.
+
+**TLS**
+
+- Every driver with TLS offers TLS 1.2 or later only. OpenSSL security level 0
+  is gone. Both NPS 7.2 and NPS 11.2 accept this setting.
+- NPS 7.x may need `enable_tls_v12 = true` in `postgresql.conf`. If a server
+  refuses the protocol version, the error names the fix: "set enable_tls_v12 =
+  true in postgresql.conf (NPS 7.x) and restart". If a server answers with
+  bytes that are not TLS, the error says to check the host and port.
+- NPS 7.2 negotiates static RSA (`AES256-SHA256`), which has no forward
+  secrecy. NPS 11.2 negotiates ECDHE. Each driver logs one warning for each
+  connection that has no forward secrecy. The option `require_forward_secrecy`
+  refuses such a session before any login byte. It also refuses a cleartext
+  session.
+- JDBC on a JDK that disables `TLS_RSA_*` (Temurin and most JDKs other than
+  RHEL OpenJDK) cannot use TLS to NPS 7.x. The error names the fix. Start the
+  JVM with `-Djava.security.properties=<file>`. See the JDBC README and
+  [`TLS-CERTIFICATES.md`](TLS-CERTIFICATES.md).
+- `smartwire-python` now connects with TLS to NPS 7.2 on stock Python 3.10 and
+  later (#202).
+
+**Cancel and close**
+
+- Every driver that has cancel or timeout now cancels the query and drains the
+  reply before it closes the socket (#188). A close during a running query
+  restarts an NPS 7.2 system. Elixir has a limit: see above.
+
+**Transactions and results**
+
+- Transactions are real in `smartwire-python` and `smartwire-sqlalchemy`
+  (#146, #154, #157), in JDBC (#140), in Go (#152) and in .NET (#155).
+- Multi-statement SQL returns every result set in `smartwire-python` (#154)
+  and JDBC (#150). In C, `smartwire_query_multi` and `smartwire_next_result`
+  return every result, and an empty or multi-statement string no longer
+  desyncs the connection (#153). JDBC returns server notices through
+  `getWarnings()` (#151). PHP exposes multi-result, notices and transaction
+  status (#175).
+
+**Python packages**
+
+| Package | Version |
+|---|---|
+| `smartwire-python` | 1.17.6+smart.21 |
+| `smartwire-sqlalchemy` | 11.1.1+smart.5 |
+| `smartwire-pyida` | 1.2+smart.11 |
 
 ## Blog links (share format)
 
