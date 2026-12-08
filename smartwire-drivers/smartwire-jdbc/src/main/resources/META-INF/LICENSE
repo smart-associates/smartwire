@@ -1,0 +1,89 @@
+MIT License
+
+Copyright (c) 2026 Smart Associates Limited
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+---
+
+Scope of the MIT terms above
+----------------------------
+
+The MIT licence above covers the code Smart Associates Limited authored in
+this repository: fourteen of the seventeen drivers under `smartwire-drivers/`,
+the packaging and installer tooling under `packaging/`, the documentation, and
+all other original content.
+
+Three components are derivative works of third-party IBM code and are NOT
+covered by the MIT terms. They are governed by their own upstream licences,
+which are NOT all the same licence:
+
+  1. smartwire-drivers/smartwire-python/
+     Derived from IBM/nzpy 1.17.6 (upstream commit 76434bb).
+     Licence: Apache License 2.0.
+     Distributed as the wheel `smartwire_python-1.17.6+smart.21`.
+
+  2. smartwire-drivers/smartwire-sqlalchemy/
+     Derived from IBM/nzalchemy master commit a844fbe (sqlalchemy-netezza,
+     post-11.1.1).
+     Licence: Apache License 2.0.
+     Distributed as the wheel `smartwire_sqlalchemy-11.1.1+smart.5`
+     (which also bundles the smartwire_python wheel as a runtime dependency).
+
+  3. smartwire-drivers/smartwire-go/driver-src/
+     Derived from IBM/nzgo v12.0.12 (upstream master commit 8c25d58).
+     Licence: a permissive MIT/BSD-style licence — NOT Apache-2.0. Its text
+     traces to lib/pq's licence (Copyright (c) 2011-2013 'pq' Contributors;
+     portions Copyright (C) 2011 Blake Mizerany) with an added IBM copyright
+     line (Copyright (c) 2019 IBM Corp.), and is carried verbatim at
+     smartwire-drivers/smartwire-go/driver-src/LICENSE.md.
+     Distributed as Go module source, version 12.0.12+smart.14.
+
+Each of the three retains its upstream licence text and copyright notices.
+For the two Apache-2.0 components, the complete Apache License 2.0 text is
+included inside the distributed wheel itself (at
+`<distribution>-<version>.dist-info/licenses/LICENSE`), as Apache-2.0 §4(a)
+requires, and every file Smart Associates modified carries a per-file
+modification notice as Apache-2.0 §4(b) requires. The nzgo-derived component's
+licence imposes no per-file modification-notice requirement and carries none;
+its change log is in its README-SMART.md.
+
+See NOTICE for the full third-party licence inventory, the per-component list
+of modified files, and the provenance statement for each.
+
+Naming
+------
+
+The three components above are distributed under Smart Associates names
+(`smartwire-python`, `smartwire-sqlalchemy`, `smartwire-go`), not under their
+upstream project names. Apache-2.0 §6 and the MIT/BSD-style licence covering
+nzgo each license the CODE and expressly grant no right to the licensor's
+names or marks, so no distributed artifact, package name, import name, module
+path, or registered driver name in this repository uses an upstream project
+name. Upstream names appear only where they must: in attribution, provenance,
+and licence notices.
+
+Trademarks
+----------
+
+IBM, Netezza, and PureData are trademarks or registered trademarks of
+International Business Machines Corporation in the United States, other
+countries, or both. Smart Associates Limited is not affiliated with,
+endorsed by, or sponsored by IBM. These marks are used only to describe
+compatibility.
