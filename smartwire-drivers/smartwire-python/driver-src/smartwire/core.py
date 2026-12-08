@@ -5891,189 +5891,49 @@ def time2struct(time):
     return time_value
 
 
+def _trunc_divmod(n, d):
+    # A division that truncates toward zero, as the server does. Python's
+    # // and % floor, so -3 months gave year 0, month 9 (#489).
+    q = abs(n) // d
+    if n < 0:
+        q = -q
+    return q, n - q * d
+
+
+def _unit(value, name, plural, before):
+    # The server writes "+" before a positive field that follows a negative
+    # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
+    text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
+    return text if value in (1, -1) else text + plural
+
+
 def IntervalToText(interval_time, interval_month):
-    fsec = 0
+    """Return the server text of an INTERVAL (microseconds, months).
 
-    tm, fsec = interval2tm(interval_time, interval_month, fsec)
-
-    fsec = fsec / 1000000
-
-    return EncodeTimeSpan(tm, fsec)
-
-
-def interval2tm(interval_time, interval_month, fsec):
-    tmpVal = 0
-    time = []
-
-    if interval_month != 0:
-        year = int(interval_month / 12)
-        mon = interval_month % 12
-    else:
-        year = 0
-        mon = 0
-
-    tmpVal = interval_time // 86400000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 86400000000
-        mday = tmpVal
-    else:
-        mday = 0
-
-    tmpVal = interval_time // 3600000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 3600000000
-        hour = tmpVal
-    else:
-        hour = 0
-
-    tmpVal = interval_time // 60000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 60000000
-        min = tmpVal
-    else:
-        min = 0
-
-    tmpVal = interval_time // 1000000
-
-    if tmpVal != 0:
-        interval_time -= tmpVal * 1000000
-        sec = tmpVal
-    else:
-        sec = 0
-
-    time.append(year)
-    time.append(mon)
-    time.append(mday)
-    time.append(hour)
-    time.append(min)
-    time.append(sec)
-
-    fsec = interval_time
-
-    return time, fsec
-
-
-def EncodeTimeSpan(tm, fsec):
-    # The sign of year and month are guaranteed to match,
-    # since they are stored internally as "month".
-    # But we'll need to check for is_before and is_nonzero
-    # when determining the signs of hour/minute/seconds fields.
-    #
-    is_nonzero = is_before = minus = False
-    str = ""
-
-    if tm[0] != 0:
-        str = "{} year"
-        str = str.format(tm[0])
-        if abs(tm[0]) != 1:
-            str = str + "s"
-        else:
-            str = str + ""
-
-        if tm[0] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if tm[1] != 0:
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if is_before and tm[1] > 0:
-            str = str + "+"
-        else:
-            str = str + ""
-
-        str_mon = "{} mon"
-        str_mon = str_mon.format(tm[1])
-
-        if abs(tm[1]) != 1:
-            str_mon = str_mon + "s"
-        else:
-            str_mon = str_mon + ""
-
-        str = str + str_mon
-
-        if tm[1] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if tm[2] != 0:
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if is_before and tm[2] > 0:
-            str = str + "+"
-        else:
-            str = str + ""
-
-        str_day = "{} day"
-        str_day = str_day.format(tm[2])
-
-        if abs(tm[2]) != 1:
-            str_day = str_day + "s"
-        else:
-            str_day = str_day + ""
-
-        str = str + str_day
-
-        if tm[2] < 0:
-            is_before = True
-
-        is_nonzero = True
-
-    if (not is_nonzero) or (tm[3] != 0) or \
-            (tm[4] != 0) or (tm[5] != 0) or (fsec != 0):
-
-        if tm[3] < 0 or tm[4] < 0 or tm[5] < 0 or fsec < 0:
-            minus = True
-
-        if is_nonzero:
-            str = str + " "
-        else:
-            str = str + ""
-
-        if minus:
-            str = str + "-"
-        else:
-            if is_before:
-                str = str + "+"
-            else:
-                str = str + ""
-
-        str_hr_min = "{0:02d}:{1:02d}"
-        str = str + str_hr_min.format(abs(tm[3]), abs(tm[4]))
-
-        is_nonzero = True
-
-        # fractional seconds?
-
-        if fsec != 0:
-            fsec += tm[5]
-            str_hr_sec = ":{0:09.6f}"
-            str = str + str_hr_sec.format(abs(fsec))
-            is_nonzero = True
-        # otherwise, integer seconds only?
-        elif tm[5] != 0:
-            str_hr_sec = ":{0:02d}"
-            str = str + str_hr_sec.format(abs(tm[5]))
-            is_nonzero = True
-
-    # identically zero? then put in a unitless zero...
-    if not is_nonzero:
-        str = str + "0"
-
-    return str
+    The result is the same text as iv::varchar on NPS 7.2 and 11.2, so the
+    table path and the path with no FROM agree (#489). Each part keeps its
+    own sign: the server truncates toward zero, it does not floor. The time
+    part is always HH:MM:SS, with the fraction only when it is not zero.
+    """
+    year, mon = _trunc_divmod(interval_month, 12)
+    mday, rest = _trunc_divmod(interval_time, 86400000000)
+    parts = []
+    before = False
+    for value, name, plural in ((year, "year", "s"), (mon, "mon", "s"),
+                                (mday, "day", "s")):
+        if value != 0:
+            parts.append(_unit(value, name, plural, before))
+            before = before or value < 0
+    if rest != 0 or not parts:
+        sign = "-" if rest < 0 else ("+" if before else "")
+        usec = abs(rest)
+        secs, frac = divmod(usec, 1000000)
+        text = "%s%02d:%02d:%02d" % (sign, secs // 3600, secs // 60 % 60,
+                                     secs % 60)
+        if frac:
+            text += ("." + "%06d" % frac).rstrip("0")
+        parts.append(text)
+    return " ".join(parts)
 
 
 def abs(n):
