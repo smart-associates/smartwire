@@ -40,7 +40,8 @@ internal static class Contain51
     private static bool SentError(byte[] w) => Contains(w, BE(2)) && !Contains(w, Encoding.UTF8.GetBytes("SECRET"));
     // The server gets the fixed refusal text only, never the reason or the root.
     // #292: the server gets the fixed 12-byte frame only, never the reason or the root.
-    private static bool SentFixedRefusal(byte[] w) => Contains(w, new byte[] { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' })
+    private static bool SentFixedRefusal(byte[] w) => SentError(w)
+        && Contains(w, new byte[] { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' })
         && !Contains(w, Encoding.UTF8.GetBytes("refused")) && !Contains(w, Encoding.UTF8.GetBytes("symbolic link"))
         && !Contains(w, Encoding.UTF8.GetBytes("hard links")) && !Contains(w, Encoding.UTF8.GetBytes("LocalDataDir"));
     private static bool Contains(byte[] h, byte[] n)
@@ -60,6 +61,11 @@ internal static class Contain51
     public static void Run()
     {
         if (OperatingSystem.IsWindows()) { Console.WriteLine("Contain51: skipped on Windows (no symlink rights by default)"); return; }
+        // Issue #355: the guard must fire. A frame that also carries file data
+        // ("SECRET") is not a fixed refusal.
+        var frame = new byte[] { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' };
+        T.Check(SentFixedRefusal(frame) && !SentFixedRefusal(Cat(frame, Encoding.UTF8.GetBytes("SECRET"))),
+            "#51 SentFixedRefusal rejects a frame that leaks file data");
         string baseDir = Path.Combine(Path.GetTempPath(), $"sw51_{Environment.ProcessId}");
         string dir = Path.Combine(baseDir, "allowed"), outDir = Path.Combine(baseDir, "outside");
         Directory.CreateDirectory(dir); Directory.CreateDirectory(outDir);

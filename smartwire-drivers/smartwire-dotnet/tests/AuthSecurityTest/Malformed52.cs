@@ -7,7 +7,7 @@ using SmartAssociates.SmartWire.Protocol;
 // server side of one Query() (or the GSS loop) over an in-memory stream.
 internal static class Malformed52
 {
-    internal sealed class ScriptStream : Stream
+    internal class ScriptStream : Stream
     {
         private readonly MemoryStream _in;
         public readonly MemoryStream Written = new();

@@ -12,6 +12,15 @@ using static Malformed52;
 // (one deadline).
 internal static class Hs273
 {
+    private sealed class TimeoutStream : Malformed52.ScriptStream
+    {
+        private int _t;
+        public int Sets;
+        public TimeoutStream(byte[] b, int t) : base(b) { _t = t; }
+        public override bool CanTimeout => true;
+        public override int ReadTimeout { get => _t; set { _t = value; Sets++; } }
+    }
+
     private static byte[] Text(string s) => Encoding.UTF8.GetBytes(s);
 
     // A loopback fake appliance. Every handshake frame gets 'N', except frame
@@ -92,6 +101,14 @@ internal static class Hs273
             T.Check(m.Contains($"authentication failed: {reason}") && !m.Contains("the server gave no reason"),
                 $"#273 post-login reader, {name}: shows the reason: {m}");
         }
+
+        // Issue #355: the error read must put the stream ReadTimeout back.
+        var ts = new TimeoutStream(Text("FATAL 1:  x\0"), 12345);
+        var w2 = new WireProtocol();
+        w2.UseStream(ts);
+        typeof(WireProtocol).GetMethod("ReadErrorBody", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(w2, null);
+        T.Check(ts.Sets > 0 && ts.ReadTimeout == 12345, $"#355 the error read restores the stream ReadTimeout: {ts.ReadTimeout} after {ts.Sets} sets");
 
         // A close right after 'E' gives an honest "no reason", not a hang.
         string c = Connect(2, E());

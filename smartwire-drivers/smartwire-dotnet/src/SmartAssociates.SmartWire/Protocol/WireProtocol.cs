@@ -181,6 +181,16 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     private string ReadErrorBody()
     {
+        // Issue #355: the read sets _s.ReadTimeout for its own deadline. Put
+        // the old value back, or a later read on this stream keeps the short one.
+        bool timeout = _s.CanTimeout;
+        int old = timeout ? _s.ReadTimeout : 0;
+        try { return ReadErrorBodyCore(); }
+        finally { if (timeout) { try { _s.ReadTimeout = old; } catch (Exception) { /* stream closed */ } } }
+    }
+
+    private string ReadErrorBodyCore()
+    {
         // (#273) The text after a handshake 'E' comes in three forms (live
         // NPS 7.2 and 11.2, byte evidence in #238):
         //   bare:        text up to a NUL, with no length (a bad password, the
