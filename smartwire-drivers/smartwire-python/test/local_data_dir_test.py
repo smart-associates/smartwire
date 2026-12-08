@@ -165,16 +165,21 @@ def test_unload_inside_root_writes(tmp):
 
 
 def test_log_outside_root_writes_nothing(tmp):
+    # #230: a log file outside the root is written inside it, with no
+    # error (the server has already finished the load). Nothing is written
+    # outside the root.
     root = os.path.join(tmp, "root")
     conn, _, stream = _conn(_e_frame(tmp, "srvlog", b"LOGDATA") + READY, root)
     exc = _run(conn)
-    assert exc is not None and "outside" in str(exc), exc
+    assert exc is None, exc
     assert not os.path.exists(os.path.join(tmp, "srvlog.nzlog"))
     assert stream.read() == b""
+    with open(os.path.join(root, "srvlog.nzlog"), "rb") as f:
+        assert f.read() == b"LOGDATA"
     conn, _, _ = _conn(_e_frame(root, "srvlog", b"LOGDATA") + READY, root)
     assert _run(conn) is None
     assert os.path.exists(os.path.join(root, "srvlog.nzlog"))
-    print("ok   'e' outside root: refused; inside root: written")
+    print("ok   'e' outside root: written inside root, nothing outside")
 
 
 def test_final_symlink_load_refused(tmp):
@@ -206,13 +211,16 @@ def test_final_symlink_unload_refused(tmp):
         assert f.read() == b"ORIGINAL"
     assert stream.read() == b""
     # 'e' through a final-component symlink.
+    # 'e' through a final-component symlink: the link is not followed.
+    # #230: the log file is skipped with a notice, not an error.
     os.symlink(outside, os.path.join(root, "srvlog.nzlog"))
     conn, _, _ = _conn(_e_frame(root, "srvlog", b"LOGDATA") + READY, root)
     exc = _run(conn)
-    assert exc is not None and "symlink" in str(exc), exc
+    assert exc is None, exc
     with open(outside, "rb") as f:
         assert f.read() == b"ORIGINAL"
-    print("ok   'u' and 'e' final-component symlink out of root: refused")
+    print("ok   'u' and 'e' final-component symlink out of root: not "
+          "followed")
 
 
 def test_fifo_unload_inside_root(tmp):
