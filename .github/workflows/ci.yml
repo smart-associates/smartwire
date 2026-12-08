@@ -34,6 +34,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: changed driver folders
+    runs-on: ubuntu-latest
+    outputs:
+      all: ${{ steps.d.outputs.all }}
+      list: ${{ steps.d.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - id: d
+        name: list the folders this PR changes (push to main runs every job)
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then echo "all=1" >> "$GITHUB_OUTPUT"; echo "list=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$files"
+          all=0
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|testing/)'; then all=1; fi
+          list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
+          echo "all=$all" >> "$GITHUB_OUTPUT"
+          echo "list= $list" >> "$GITHUB_OUTPUT"
+
   gates:
     name: packaging gates (licence, naming, manifests)
     runs-on: ubuntu-latest
@@ -52,6 +73,8 @@ jobs:
       - run: python -m pytest testing/differential/tests -q -p no:cacheprovider
 
   python:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' python ') || contains(needs.changes.outputs.list, ' python-async ') || contains(needs.changes.outputs.list, ' pyida ') || contains(needs.changes.outputs.list, ' sqlalchemy ') || contains(needs.changes.outputs.list, ' airbyte ') || contains(needs.changes.outputs.list, ' singer ') || contains(needs.changes.outputs.list, ' arrow ') }}
     name: python drivers (async tests, wheels rebuild + match shipped)
     runs-on: ubuntu-latest
     steps:
@@ -275,6 +298,8 @@ jobs:
           EOF
 
   go:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' go ') }}
     name: go driver (build, vet, test, gofmt, cross-compile)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-go}}
@@ -296,6 +321,8 @@ jobs:
           for f in *_manual.go; do go build -o /dev/null "$f"; done
 
   c:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' c ') || contains(needs.changes.outputs.list, ' php ') }}
     name: C library (build + offline checks)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-c}}
@@ -306,6 +333,8 @@ jobs:
       - run: make check
 
   rust:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' rust ') }}
     name: rust driver (cargo test)
     runs-on: ubuntu-latest
     steps:
@@ -316,6 +345,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' jdbc ') }}
     name: JDBC driver (mvn verify = 71 offline checks)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
@@ -360,6 +391,8 @@ jobs:
         run: python3 -m pytest -q packaging/tests/test_native_pins_92.py
 
   dotnet:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' dotnet ') }}
     name: .NET driver (offline error-frame suite)
     runs-on: ubuntu-latest
     steps:
@@ -376,6 +409,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' ruby ') || contains(needs.changes.outputs.list, ' perl ') || contains(needs.changes.outputs.list, ' php ') || contains(needs.changes.outputs.list, ' c ') }}
     name: ruby / perl / php offline suites
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers}}
@@ -453,6 +488,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
 
   other-runtimes:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' julia ') || contains(needs.changes.outputs.list, ' elixir ') || contains(needs.changes.outputs.list, ' r ') }}
     name: julia / elixir / R offline suites
     runs-on: ubuntu-latest
     steps:
