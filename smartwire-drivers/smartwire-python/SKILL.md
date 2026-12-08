@@ -206,6 +206,6 @@ customer value story without internal test detail.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
-## Large results stream (#408, smart.37)
+## Large results stream (#408, smart.38)
 
 `execute()` returns after the first `cursor.fetch_size` rows (default 1000; 0 reads all in `execute()`). Each fetch reads the next batch. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.

@@ -521,6 +521,23 @@ class _StreamAbandoned(Exception):
     query and drains the answer to ReadyForQuery."""
 
 
+def _as_operational(exc, conn=None):
+    """#446: a socket timeout or a lost link during a statement, as a DB-API
+    error. The caller chains the original exception. When the driver closed
+    the connection (the link is dead, or the drain failed), the error is
+    ConnectionClosedError, so that a pool (SQLAlchemy is_disconnect) drops
+    the connection. Otherwise the connection stays usable: OperationalError."""
+    if conn is not None and getattr(conn, "_sock", 1) is None:
+        return ConnectionClosedError(
+            "the connection was lost and is closed: %s: %s"
+            % (type(exc).__name__, exc))
+    if isinstance(exc, socket.timeout):
+        what = "the server did not answer within the socket timeout"
+    else:
+        what = "the connection to the server failed"
+    return OperationalError("%s: %s: %s" % (what, type(exc).__name__, exc))
+
+
 def _link_lost(exc):
     """#242: True for an exception that means the link to the server is
     lost or out of step: EOF, a socket error or a socket timeout."""
@@ -1234,6 +1251,8 @@ class Cursor():
                 raise ConnectionClosedError()
             else:
                 raise e
+        except (OSError, EOFError) as e:
+            raise _as_operational(e, self._c) from e
         return self
 
     def _execute_text_commit(self, operation, args, ends):
@@ -1567,8 +1586,11 @@ class Cursor():
             # open on the socket, read the next batch; an error that the
             # server sent after the rows raises here.
             more = getattr(self._c, "_stream_more", None)
-            if more is None or not more(self):
-                break
+            try:
+                if more is None or not more(self):
+                    break
+            except (OSError, EOFError) as e:
+                raise _as_operational(e, self._c) from e
         if self.ps is None:
             raise ProgrammingError("A query hasn't been issued.")
         elif len(self.ps['row_desc']) == 0:
@@ -2184,7 +2206,13 @@ class Connection():
         # if no logging has been setup by the caller,
         # and no filename is specified
         # then come up with a file name
-        self.log = logging.getLogger("smartwire.Connection["+database+"}]")
+        # #446: database=None (the signature default) raised TypeError
+        # here, and the handshake then sent no database and waited without
+        # end. An empty name lets the server give its reason.
+        if database is None:
+            database = ""
+        self.log = logging.getLogger(
+            "smartwire.Connection[" + database + "}]")
         self.log.setLevel(logLevel)
 
         if logOptions & LogOptions.Logfile:
@@ -2226,6 +2254,19 @@ class Connection():
             raise ProgrammingError(
                 "timeout must be None or a positive number of seconds, "
                 "not %r" % (timeout,))
+        # #446: an infinite timeout raised OverflowError in settimeout().
+        if timeout is not None and not math.isfinite(timeout):
+            raise ProgrammingError(
+                "timeout must be a finite number of seconds, not %r; use "
+                "None for no timeout" % (timeout,))
+        # #446: a port of the wrong type or range raised TypeError or
+        # OverflowError from the socket, not a DB-API error.
+        if unix_sock is None and (not isinstance(port, int)
+                                  or isinstance(port, bool)
+                                  or not 0 < port <= 65535):
+            raise ProgrammingError(
+                "port must be an integer from 1 to 65535, not %r; no "
+                "connection was opened" % (port,))
 
         try:
             if unix_sock is None and host is not None:
@@ -2563,10 +2604,19 @@ class Connection():
         try:
             response = hs.startup(database, securityLevel,
                                   user, password, pgOptions)
-        except BaseException:
+        except BaseException as exc:
             # #134 review: close the TCP session at once on a failed login.
             hs.close_hard()
-            raise
+            if not isinstance(exc, (OSError, EOFError,
+                                    handshake._kerberos.KerberosError,
+                                    handshake._kerberos.KerberosUnavailable)):
+                raise
+            # #446: a read timeout, a reset or a Kerberos failure in the
+            # login phase is an OperationalError (PEP 249), so that code
+            # that catches smartwire.Error (and SQLAlchemy) sees it. The
+            # original exception is the cause.
+            raise OperationalError("login failed: %s: %s"
+                                   % (type(exc).__name__, exc)) from exc
 
         if response is not False:
             # After a TLS upgrade the handshake holds a new socket and a new
