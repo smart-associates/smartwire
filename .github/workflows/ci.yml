@@ -363,6 +363,8 @@ jobs:
       - run: sudo apt-get install -y libdbi-perl
       - run: perl smartwire-perl/test/tx_state_237_test.pl
       - run: perl smartwire-perl/test/security_level_238_test.pl
+      # (#256) COMMIT answered with ROLLBACK (40000), a lost COMMIT (08007)
+      - run: perl smartwire-perl/test/commit_outcome_256_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl

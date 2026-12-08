@@ -434,8 +434,11 @@ sub _fill {
             ? $self->{s}->sysread($self->{rbuf}, $want, length $self->{rbuf})
             : read($self->{s}, $self->{rbuf}, $want, length $self->{rbuf});    # in-memory handle (tests)
         next if !defined $got && $!{EINTR};    # a signal handler returned (cancel)
-        Carp::croak(length($self->{rbuf}) == $self->{rpos}
-            ? 'connection closed by server' : 'connection closed mid-message') unless $got;
+        unless ($got) {
+            $self->{link_lost} = 1;    # #256: EOF or a socket error
+            Carp::croak(length($self->{rbuf}) == $self->{rpos}
+                ? 'connection closed by server' : 'connection closed mid-message');
+        }
     }
 }
 sub _take {
@@ -545,6 +548,94 @@ sub _first_keyword_is {
     return $s =~ /\A\Q$kw\E(?![A-Za-z0-9_])/i ? 1 : 0;
 }
 
+# #256: the server rolled back the transaction that a COMMIT was to end.
+use constant ROLLED_BACK_MSG => 'the transaction was rolled back, not committed: ';
+# #256: the link failed before the answer to COMMIT. The server can have
+# committed or rolled back: the driver cannot know which.
+use constant COMMIT_UNKNOWN_MSG => 'commit outcome unknown: the connection was lost before '
+                                 . 'the server answered COMMIT, so the transaction can be '
+                                 . 'committed or rolled back (SQLSTATE 08007): ';
+
+# #256: the upper-case first keyword of each statement of a SQL text, in
+# order ('' when a statement does not start with a keyword). Returns undef
+# when the text is not certain to split the way the server splits it, so
+# that a caller can only MISS a rolled-back COMMIT, never invent one. It
+# follows the NPS rules (measured live on 7.2 and 11.2): a backslash in a
+# '...' literal is not an escape, /* */ comments nest, and only a CREATE [OR
+# REPLACE] PROCEDURE has a BEGIN_PROC ... END_PROC body whose ';' do not end
+# the statement.
+sub _statement_heads {
+    my ($sql) = @_;
+    return undef unless defined $sql;
+    my (@heads, @w);
+    my $body = 0;
+    my $tok = sub {
+        my $t = shift;
+        push @w, $t if @w < 4;
+        return 1 unless $t eq 'BEGIN_PROC' || $t eq 'END_PROC';
+        my $proc = @w >= 2 && $w[0] eq 'CREATE'
+            && ($w[1] eq 'PROCEDURE' || (@w >= 4 && $w[1] eq 'OR' && $w[2] eq 'REPLACE' && $w[3] eq 'PROCEDURE'));
+        return 0 unless $proc;
+        if ($t eq 'BEGIN_PROC') { return 0 if $body; $body = 1 }
+        else                    { return 0 unless $body; $body = 0 }
+        return 1;
+    };
+    pos($sql) = 0;
+    while (pos($sql) < length $sql) {
+        next if $sql =~ /\G\s+/gc || $sql =~ /\G--[^\n]*/gc;
+        if ($sql =~ /\G\/\*/gc) {
+            my $depth = 1;
+            while ($depth) {
+                next if $sql =~ /\G[^\/*]+/gc;
+                if    ($sql =~ /\G\/\*/gc) { $depth++ }
+                elsif ($sql =~ /\G\*\//gc) { $depth-- }
+                elsif ($sql =~ /\G[\/*]/gc) { }
+                else { return undef }    # an open comment
+            }
+            next;
+        }
+        if ($sql =~ /\G'[^']*(?:''[^']*)*'/gc || $sql =~ /\G"[^"]*(?:""[^"]*)*"/gc) { $tok->(''); next }
+        return undef if $sql =~ /\G['"]/gc;    # an open literal or identifier
+        if ($sql =~ /\G;/gc) {
+            next if $body;
+            push @heads, $w[0] if @w;
+            @w = ();
+            next;
+        }
+        if ($sql =~ /\G([A-Za-z_][A-Za-z0-9_\$]*)/gc) { $tok->(uc $1) or return undef; next }
+        $sql =~ /\G./gcs;
+        $tok->('');
+    }
+    return undef if $body;
+    push @heads, $w[0] if @w;
+    return \@heads;
+}
+
+# #256: does the command tag fit the statement head? A mismatch means that
+# the statement count is not in step with the server, so the check stops.
+sub _tag_fits {
+    my ($head, $tag) = @_;
+    return 1 if $tag eq '*ABORT STATE*' || $head eq '';
+    my ($th) = split ' ', uc $tag;
+    $th //= '';
+    return $th eq 'COMMIT' || $th eq 'ROLLBACK' if $head eq 'COMMIT';
+    return $th eq $head if $head =~ /\A(?:BEGIN|ROLLBACK|INSERT|UPDATE|DELETE)\z/;
+    return 1;
+}
+
+# #256: true when the text has a COMMIT statement that the server has not
+# answered yet.
+sub _commit_unanswered {
+    my ($q, $sql) = @_;
+    my $h = $q->{heads};
+    if ($h && $q->{aligned}) {
+        return scalar grep { $h->[$_] eq 'COMMIT' } $q->{ntags} .. $#$h;
+    }
+    return $q->{ntags} == 0 && _first_keyword_is($sql, 'COMMIT');
+}
+
+sub _strip_at { my $e = shift // ''; chomp $e; $e =~ s/ at \S+ line \d+\.?\z//; return $e }
+
 sub query {
     my ($self, $sql) = @_;
     my $all = $self->_query($sql);
@@ -596,9 +687,17 @@ sub _query {
     $self->{running} = ++$self->{stmt_seq};
     $self->{close_pending} = 0;
     $self->{server_error} = 0;
+    $self->{link_lost} = 0;
+    $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     my @res = eval { $self->_run_query($sql) };
     my $err = $@;
+    my $q = $self->{q};
     my ($old_alarm, $t0, @noted) = (0, 0);
+    # #256: the socket is dead (EOF, reset or a failed write). No statement
+    # can run on a session whose socket the server closed, so close at once:
+    # a cancel and a drain (#188) have nothing to stop, and nothing more may
+    # be sent on a dead socket.
+    $self->_close_quietly if $err && $self->{link_lost};
     if ($err && $self->{busy} && $self->{s}) {
         $t0 = Time::HiRes::time();
         ($old_alarm, @noted) = $self->_recover($sql);
@@ -624,6 +723,38 @@ sub _query {
         $err = "$err; the transaction is rolled back"
              . ($ok ? '' : ' (the ROLLBACK failed; connection closed)') . "\n";
     }
+    # #256: the outcome of a COMMIT in the text. A rolled-back COMMIT (40000)
+    # wins over every later failure, because the caller must not read the
+    # transaction as committed. Then a link lost before the answer to a
+    # COMMIT is 08007: the server can have done either. A COMMIT tag that
+    # arrived before the loss is a commit.
+    my $commit_err;
+    if (defined(my $why = $self->_rolled_back($q, $err))) {
+        @$self{qw(in_tx tx_failed tx_tag)} = (0, 0, 'ROLLBACK');
+        $commit_err = ROLLED_BACK_MSG . $why . ' (SQLSTATE 40000)'
+                    . ($err ? '; then: ' . _strip_at($err) : '') . "\n";
+    }
+    elsif ($err && $self->{link_lost} && $q->{sent} && _commit_unanswered($q, $sql)) {
+        warn "smartwire: WARNING - the connection to $self->{host} was lost during COMMIT: "
+           . "the commit outcome is unknown\n";
+        # The server rolled back or committed: neither "rolled back" nor
+        # "in a transaction" is known, so the state says neither.
+        @$self{qw(in_tx tx_failed closed_in_tx)} = (0, 0, 0);
+        $commit_err = COMMIT_UNKNOWN_MSG . _strip_at($err) . "\n";
+    }
+    elsif ($err && $self->{link_lost} && $q->{heads} && $q->{aligned}
+           && $q->{ntags} == @{ $q->{heads} } && grep({ $_ eq 'COMMIT' } @{ $q->{heads} })) {
+        # Every statement got its tag, the COMMIT tag included: committed.
+        warn "smartwire: WARNING - the connection to $self->{host} was lost after the server "
+           . "answered every statement (the COMMIT committed); the connection is closed\n";
+        $self->{closed_in_tx} = 0;
+        $err = '';
+        @res = ($q->{results});
+    }
+    if ($commit_err) {
+        $self->{failed_statement} = undef;    # query_multi: the whole text
+        $err = $commit_err;
+    }
     # Give the caller back its pending alarm (less the drain time), and raise
     # again each signal that arrived during the drain: the caller's handlers
     # run now that the statement has ended.
@@ -636,6 +767,17 @@ sub _query {
     return $res[0] // [];
 }
 
+# #256: the reason why a COMMIT of the text rolled back, or undef. The
+# ROLLBACK tag counts only when the statement count stayed in step with the
+# server: at 'Z' all statements answered; after an error or a lost link, the
+# tags so far.
+sub _rolled_back {
+    my ($self, $q, $err) = @_;
+    return undef unless defined $q->{rollback_tag} && $q->{aligned};
+    return undef if !$err && $q->{ntags} != @{ $q->{heads} };
+    return 'the server answered COMMIT with ROLLBACK';
+}
+
 sub _run_query {
     my ($self, $sql) = @_;
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
@@ -643,10 +785,15 @@ sub _run_query {
     $self->{busy} = 1;
     $self->{tx_tag} = undef;
     $self->{resync} = undef;              # a partial write: position not known
-    print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0" or Carp::croak("write: $!");
-    $s->flush;
+    my $q = $self->{q} //= { aligned => 1, ntags => 0 };
+    $q->{sent} = 1;    # #256: from here the server can have the text
+    unless ((print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0") && $s->flush) {
+        $self->{link_lost} = 1;
+        Carp::croak("write: $!");
+    }
 
     my ($res, @results);    # #237: one result per statement, in order
+    $q->{results} = \@results;
     $self->{last_update_count} = -1;
     $self->{dbos} = undef;    # descriptor is per-statement
     my $unload_fh;
@@ -721,6 +868,7 @@ sub _run_query {
             my $tag = $self->_body;
             $tag =~ s/\0.*$//s;
             $self->_note_tx_tag($tag);
+            $self->_check_commit_tag($q, $tag);
             if ($tag eq '*ABORT STATE*') {
                 # #237: the server ignored this statement in a failed
                 # transaction. It must never read as success. Normally the
@@ -871,6 +1019,18 @@ sub _recover_drain {
     warn "smartwire: WARNING - the cancelled statement did not end within $DRAIN_SECONDS s; "
        . "closing the connection\n";
     $self->_close_quietly;
+}
+
+# #256: step the statement count with each command tag, and note a COMMIT
+# statement that the server answered with ROLLBACK.
+sub _check_commit_tag {
+    my ($self, $q, $tag) = @_;
+    my $i = $q->{ntags}++;
+    my $h = $q->{heads};
+    return unless $h && $q->{aligned};
+    if ($i > $#$h || !_tag_fits($h->[$i], $tag)) { $q->{aligned} = 0; return }
+    my ($th) = split ' ', uc $tag;
+    $q->{rollback_tag} = $i if $h->[$i] eq 'COMMIT' && ($th // '') eq 'ROLLBACK';
 }
 
 sub _note_tx_tag {
