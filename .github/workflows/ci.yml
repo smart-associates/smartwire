@@ -383,6 +383,14 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tx_state_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/recover_stream_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/connect_errors_238_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/exttab_name_cap_115_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs

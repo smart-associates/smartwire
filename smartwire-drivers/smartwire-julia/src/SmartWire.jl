@@ -75,18 +75,25 @@ const T_INT8=20;   const T_VARFIXEDCHAR=21; const T_GEOMETRY=22
 const T_VARBINARY=23; const T_NCHAR=25; const T_NVARCHAR=26
 const T_JSON=30;   const T_JSONB=31; const T_JSONPATH=32
 
-"The server's error text (or a clear client-side message), verbatim."
-struct SmartWireError <: Exception
-    msg::String
-end
-Base.showerror(io::IO, e::SmartWireError) = print(io, "SmartWireError: ", e.msg)
-
 "A decoded result set. Values are Strings; `missing` = SQL NULL."
 struct Result
     columns::Vector{Tuple{String,Int32}}   # (name, PG-style type OID)
     rows::Vector{Vector{Union{String,Missing}}}
     update_count::Int                      # from the command tag; -1 if none
 end
+
+"""
+The server's error text (or a clear client-side message), verbatim.
+`results` (#237): when statement k of a multi-statement string fails, the
+results of statements 1..k-1, in order. The caller can see what ran before the
+error. Empty for every other error.
+"""
+struct SmartWireError <: Exception
+    msg::String
+    results::Vector{Result}
+end
+SmartWireError(msg::AbstractString) = SmartWireError(String(msg), Result[])
+Base.showerror(io::IO, e::SmartWireError) = print(io, "SmartWireError: ", e.msg)
 
 mutable struct Connection
     sock::TCPSocket
@@ -134,11 +141,18 @@ mutable struct Connection
     # boundary. rbuf[rpos:end] holds the bytes not yet taken.
     rbuf::Vector{UInt8}
     rpos::Int
+    # ---- #237: transaction state, kept by the driver -------------------------
+    # NPS sends ReadyForQuery 'Z' with NO transaction-status byte. After an
+    # error inside a transaction NPS answers every later statement with the tag
+    # "*ABORT STATE*" and no error, and it answers COMMIT with the tag "COMMIT"
+    # while it rolls back. Only the client can know that the transaction failed.
+    in_tx::Bool
+    tx_failed::Bool
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
-            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1)
+            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -292,7 +306,54 @@ four rounds of guessing before the real cause (visible in that discarded
 text) was found by hand. Reused at every handshake/auth "unexpected frame"
 site below.
 """
-read_error_body(c::Connection) = strip(split(String(read_body(c)), '\0')[1])
+function read_error_body(c::Connection)
+    # (#238) The text after a handshake 'E' arrives in three shapes (live
+    # NPS 7.2 and 11.2): unframed text up to a NUL (the secure-session
+    # refusal, a bad password); [marker 0x00000000][int32 length][text] (a
+    # wrong database name, after the login); and [int32 length][text]. The
+    # old readers assumed one shape: "Incorrect request type" read as a
+    # length gave "length 1231971183 out of range", and a one-read take of
+    # the buffered bytes gave "" or "P". Unframed text never starts with a
+    # NUL, and a length below 16 MiB always does, so the first bytes decide.
+    b1 = read_byte(c)
+    body = if b1 != 0x00
+        buf = UInt8[b1]
+        while buf[end] != 0x00 && length(buf) < MAX_HANDSHAKE_ERROR
+            b = try
+                read_byte(c)
+            catch e
+                # The server may close after the text with no NUL: keep it.
+                e isa SmartWireError || rethrow()
+                break
+            end
+            push!(buf, b)
+        end
+        buf
+    else
+        rest = read_n(c, 3)
+        if all(==(0x00), rest)
+            # Four zero bytes: a marker (then a length), or a length-only
+            # text of length 0. The server ends the session after a handshake
+            # error, so EOF here means the length-0 shape: no text. Assumption
+            # (as for every handshake read; connect has no read timeout): a
+            # server that sends four zero bytes and then keeps the socket
+            # open with no more bytes blocks this read.
+            try
+                read_body(c)                               # marker, then length
+            catch e
+                (e isa SmartWireError && e.msg == "connection closed mid-message") || rethrow()
+                UInt8[]
+            end
+        else
+            read_n(c, ntoh(reinterpret(Int32, vcat(UInt8[0x00], rest))[1]))
+        end
+    end
+    text = strip(split(String(body), '\0')[1])
+    # An empty text must still say that the server gave no reason.
+    isempty(text) ? "the server gave no reason" : text
+end
+
+const MAX_HANDSHAKE_ERROR = 65536
 
 function expect_n(c::Connection, step::String)
     r = read_byte(c)
@@ -464,6 +525,15 @@ function connect(; host::String, database::String, user::String,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false)
+    # (#238) Check security_level before any I/O. A value outside 0..3 reached
+    # the server, which answered with an unframed error the driver misread as
+    # "malformed server message: length 1231971183"; -1 connected in
+    # cleartext. A Bool is an Integer in Julia, but `true` is not a level.
+    if security_level isa Bool || !(0 <= security_level <= 3)
+        throw(SmartWireError("security_level must be an integer from 0 to 3 (0 prefer " *
+            "unsecured, 1 only unsecured, 2 prefer TLS, 3 only TLS), got " *
+            "$(repr(security_level)); nothing was sent"))
+    end
     if require_forward_secrecy
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -536,7 +606,9 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
         check_forward_secrecy!(c, require_forward_secrecy)
     elseif sec == UInt8('E')
-        throw(SmartWireError("secure_session: authentication failed: $(read_error_body(c)) (frame 'E', security_level $security_level)"))
+        # (#238) This is the answer to the TLS request, not to a login.
+        throw(SmartWireError("secure_session: the server refused security_level " *
+            "$security_level: $(read_error_body(c)) (frame 'E')"))
     elseif sec != UInt8('N')
         throw(SmartWireError("secure_session: byte $sec (security_level $security_level)"))
     end
@@ -614,14 +686,15 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
             c.has_key = true
         elseif r == UInt8('Z'); break
         elseif r == UInt8('E')
-            # One partial read, NOT read_n(64): the error body is unframed
-            # and usually shorter than 64 bytes, so an exact read either
-            # failed ("connection closed mid-message", losing the server's
-            # reason) or blocked. Same approach as the C port's single
-            # short read.
-            buffered(c) == 0 && fill_buf!(c, 1)
-            e = String(take_buf!(c, buffered(c)))
-            throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
+            # (#238) Not one partial read: that took only the bytes already
+            # buffered, often ONE byte, so a wrong database gave "" and a bad
+            # password gave "P". read_error_body reads the whole text in each
+            # of its shapes. The database and user name the request, so an
+            # empty server reason still says what was refused.
+            why = read_error_body(c)
+            throw(SmartWireError("authentication failed for user '$user' on database " *
+                "'$database': $why" * (why == "the server gave no reason" ?
+                " (the database may not exist, or the user has no access to it)" : "")))
         end
     end
 
@@ -673,8 +746,24 @@ function close(c::Connection)
     close_now(c)
 end
 
+# (#237 review) The stream position of a running statement is lost. Close,
+# but send the CancelRequest first: NPS 7.2 restarts when a client closes its
+# socket under a running query. cancel() waits until the server has applied it.
+function abandon!(c::Connection)
+    c.closed && return
+    try
+        cancel(c)
+    catch e
+        @warn "smartwire: the CancelRequest before the close failed" exception = e
+    end
+    close_now(c)
+end
+
 function close_now(c::Connection)
     c.closed = true
+    # (#237) The server rolls back an open transaction when the session ends.
+    c.in_tx = false
+    c.tx_failed = false
     empty!(c.rbuf); c.rpos = 1
     if c.tls != C_NULL
         @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
@@ -927,8 +1016,141 @@ end
 Run a SQL statement → `Result`. Row-returning statements fill `columns`/
 `rows`; DDL/DML leave them empty and set `update_count`. Server errors
 throw `SmartWireError` (the connection remains usable).
+
+A multi-statement string gives ONE result (#237), by the rule of the C
+driver: the result of the LAST statement that returns rows (a SELECT, also
+with 0 rows); if no statement returns rows, the result of the last statement.
+`update_count` is the LAST non-negative row count of any statement. Use
+`query_multi` to read the result of every statement.
+
+Transactions (#237): NPS does not report the transaction state, so the
+driver keeps it. After a statement fails inside a transaction, every later
+statement throws (SQLSTATE 25P02) and is not sent, until ROLLBACK. COMMIT of
+such a transaction sends ROLLBACK in its place and throws ("rolled back, not
+committed", SQLSTATE 40000). Empty or blank SQL throws and sends nothing.
 """
 function query(c::Connection, sql::String)::Result
+    results = run_call(c, sql)
+    isempty(results) && return Result(Tuple{String,Int32}[], Vector{Union{String,Missing}}[], -1)
+    count = -1
+    for r in results
+        r.update_count >= 0 && (count = r.update_count)
+    end
+    i = findlast(r -> !isempty(r.columns), results)
+    pick = results[something(i, length(results))]
+    Result(pick.columns, pick.rows, count)
+end
+
+"""
+    SmartWire.query_multi(c, sql) -> Vector{Result}
+
+Run a SQL string and return one `Result` per statement, in order (#237).
+"SELECT 1 AS a; SELECT 2 AS b" gives two results, each with its own columns.
+When statement k fails, it throws a `SmartWireError` whose `results` field
+holds the results of statements 1..k-1. The rules of `query` for empty SQL and
+failed transactions also apply.
+"""
+query_multi(c::Connection, sql::String)::Vector{Result} = run_call(c, sql)
+
+const ABORTED_MSG = "the transaction is aborted because an earlier statement " *
+                    "failed; roll back (SQLSTATE 25P02)"
+
+# (#237) NPS answers an empty or blank string with EmptyQueryResponse 'I'.
+# That is never what the caller meant (an empty variable, a bad split), so
+# the driver refuses it and sends nothing.
+sql_blank(sql::AbstractString) = all(isspace, sql)
+
+# (#237) True when the first keyword of the SQL text, after blanks, ';', --
+# comments and /* */ comments, is `kw` (any case). Used only to let ROLLBACK
+# through, and to turn COMMIT into ROLLBACK, in a failed transaction: the
+# server decides everything else. Port of sw_first_keyword_is of the C driver.
+function first_keyword_is(sql::AbstractString, kw::AbstractString)::Bool
+    # A scan over the UTF-8 code units: every delimiter and `kw` are ASCII.
+    b = codeunits(sql)
+    n = length(b)
+    i = 1
+    while true
+        # ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK.
+        while i <= n && (b[i] in (0x20, 0x09, 0x0a, 0x0b, 0x0c, 0x0d) || b[i] == UInt8(';'))
+            i += 1
+        end
+        if i < n && b[i] == UInt8('-') && b[i+1] == UInt8('-')
+            while i <= n && b[i] != UInt8('\n')
+                i += 1
+            end
+        elseif i < n && b[i] == UInt8('/') && b[i+1] == UInt8('*')
+            k = findnext(codeunits("*/"), b, i + 2)
+            k === nothing && return false
+            i = last(k) + 1
+        else
+            break
+        end
+    end
+    k = codeunits(kw)
+    m = length(k)
+    i + m - 1 <= n || return false
+    for j in 1:m
+        uppercase(Char(b[i+j-1])) == uppercase(Char(k[j])) || return false
+    end
+    i + m > n && return true
+    nx = b[i+m]
+    !(nx == UInt8('_') || UInt8('0') <= nx <= UInt8('9') ||
+      UInt8('a') <= nx <= UInt8('z') || UInt8('A') <= nx <= UInt8('Z'))
+end
+
+# (#237) One call: the guards, the statement, and the COMMIT rules.
+function run_call(c::Connection, sql::String)::Vector{Result}
+    c.closed && throw(SmartWireError("connection is closed"))
+    sql_blank(sql) && throw(SmartWireError("empty SQL statement: nothing was sent to the server"))
+    # In a failed transaction the server ignores every statement and still
+    # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
+    # back. So refuse the statement here, and make COMMIT a ROLLBACK that
+    # throws: nothing may read as committed.
+    if c.tx_failed && !first_keyword_is(sql, "ROLLBACK")
+        if first_keyword_is(sql, "COMMIT")
+            why = internal_rollback!(c)
+            why === nothing || throw(SmartWireError("COMMIT refused: the transaction " *
+                "failed, and the ROLLBACK sent in its place failed too: $why; " *
+                "the connection is closed"))
+            throw(SmartWireError("the transaction was rolled back, not committed: " *
+                "a statement in it failed (SQLSTATE 40000)"))
+        end
+        throw(SmartWireError(ABORTED_MSG))
+    end
+    results, err = run_statement(c, sql)
+    err === nothing && return results
+    # The server answered COMMIT itself with an error while the transaction is
+    # still open by the tags. NPS ends the transaction there; send ROLLBACK
+    # (as JDBC #140 and C #153), so client and server agree that it is over.
+    if c.in_tx && !c.closed && first_keyword_is(sql, "COMMIT")
+        why = internal_rollback!(c)
+        err *= why === nothing ? "; the transaction is rolled back" :
+            "; the ROLLBACK after it failed too ($why); the connection is closed"
+    end
+    throw(SmartWireError(err, results))
+end
+
+# (#237) A ROLLBACK the driver sends itself. Returns nothing, or why it failed.
+# A failed ROLLBACK leaves the transaction state unknown, so the connection is
+# closed. That is safe on NPS 7.2: no statement runs at this point.
+function internal_rollback!(c::Connection)
+    why = try
+        _, err = run_statement(c, "ROLLBACK")
+        err
+    catch e
+        e isa InterruptException && rethrow()
+        sprint(showerror, e)
+    end
+    if why === nothing
+        c.in_tx = false; c.tx_failed = false
+    else
+        c.closed || close_now(c)
+    end
+    why
+end
+
+# One statement on the wire, with the #188 running-statement bookkeeping.
+function run_statement(c::Connection, sql::String)
     lock(c.cancel_lock) do
         c.seq += 1
         c.running = c.seq
@@ -944,7 +1166,11 @@ end
 # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
 query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(sql), [0x00])
 
-function run_query(c::Connection, sql::String)::Result
+# Sends one SQL string and reads the answer to 'Z'. Returns (results, err):
+# one Result per statement in order (#237), and the first server error or
+# nothing. A server error does not throw here: the stream is read to 'Z' first,
+# so the connection stays in step, and run_call decides what the caller sees.
+function run_query(c::Connection, sql::String)
     c.tx_tag = nothing
     try
         raw_write(c, query_msg(sql))
@@ -955,34 +1181,59 @@ function run_query(c::Connection, sql::String)::Result
         rethrow()
     end
 
+    # (#237) Each CommandComplete 'C' closes one statement (live NPS 7.2 and
+    # 11.2: "SELECT 1; SELECT 2" gives P T D C P T D C Z). Before #237 the rows
+    # of every statement went into one result under one growing column list.
+    results = Result[]
     columns = Tuple{String,Int32}[]
     rows = Vector{Union{String,Missing}}[]
     count = -1
     dbos = nothing          # descriptor is per-statement
     unload_io = nothing
+    err = nothing           # the FIRST server error; later ones are consequences
+    # (#237 review) True when the stream is at a message boundary: the last
+    # message was read whole. A decode error then leaves the stream in step.
+    pos_known = true
+    done = false            # 'Z' was read: the statement is over
 
     try
         while true
             c.at_boundary = true
             prefetch_message!(c)
             c.at_boundary = false
+            pos_known = false
             r = Char(read_byte(c))
             read_n(c, 4)    # 4-byte marker follows every control byte
+            # Every standard message is read whole before it is decoded, so a
+            # decode error (or a whole message of a type that does not belong
+            # here) leaves the stream at a message boundary.
+            body = UInt8[]
+            if occursin(r, STANDARD_TYPES)
+                body = read_body(c)
+                pos_known = true
+            end
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
+                done = true
                 # GH #5: the server is ready again, so the connection is back in
                 # sync and a recorded refusal can now be surfaced.
                 if c.ext_refused !== nothing
                     why = c.ext_refused
                     c.ext_refused = nothing
-                    read_body(c)
                     throw(SmartWireError(why))
                 end
-                read_body(c)
-                return Result(columns, rows, count)
-            elseif r == 'I' # EmptyQueryResponse: no length field
-                return Result(columns, rows, count)
+                # A statement with rows but no tag still counts (not seen live).
+                err === nothing && (!isempty(columns) || !isempty(rows)) &&
+                    push!(results, Result(columns, rows, count))
+                return (results, err)
+            elseif r == 'I'
+                # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
+                # every other message: marker, int32 length 1, one NUL byte, then
+                # 'Z' follows. The old code returned here and left the body and
+                # the 'Z' in the stream, so every later call read the answer of
+                # the call before it. It gives no result. (The body is read above.)
             elseif r == 'T' # row descriptor
-                body = read_body(c)
+                columns = Tuple{String,Int32}[]   # (#237) a new statement
+                rows = Vector{Union{String,Missing}}[]
                 p = 1
                 n = (Int(body[p]) << 8) | Int(body[p+1]); p += 2
                 for _ in 1:n
@@ -993,7 +1244,6 @@ function run_query(c::Connection, sql::String)::Result
                     push!(columns, (name, oid))
                 end
             elseif r == 'D' # PG-style row: bitmap (MSB first) + len-prefixed values
-                body = read_body(c)
                 n = length(columns)
                 bm = body[1:cld(n, 8)]
                 p = length(bm) + 1
@@ -1007,39 +1257,64 @@ function run_query(c::Connection, sql::String)::Result
                 end
                 push!(rows, row)
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
-                dbos = dbos_parse(read_body(c))
+                dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
-                body = read_body(c)
                 dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
                 push!(rows, dbos_decode(dbos, body, length(columns)))
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
-                tag = split(String(read_body(c)), '\0')[1]
+                tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
-                parts = split(strip(tag))
-                if length(parts) >= 3 && parts[1] == "INSERT"
-                    count = something(tryparse(Int, parts[3]), count)
-                elseif length(parts) >= 2 && parts[1] in ("UPDATE", "DELETE")
-                    count = something(tryparse(Int, parts[2]), count)
+                if strip(tag) == ABORT_STATE_TAG
+                    # (#237) The server ignored this statement: it must never
+                    # read as success. Normally refused before the send
+                    # (tx_failed); this catches a failed transaction the driver
+                    # did not see.
+                    err === nothing && (err = "the server ignored the statement: " * ABORTED_MSG)
+                else
+                    parts = split(strip(tag))
+                    if length(parts) >= 3 && parts[1] == "INSERT"
+                        count = something(tryparse(Int, parts[3]), count)
+                    elseif length(parts) >= 2 && parts[1] in ("UPDATE", "DELETE")
+                        count = something(tryparse(Int, parts[2]), count)
+                    end
+                    # After an error the server runs nothing more, but a later
+                    # result must never pass as part of a failed call.
+                    err === nothing && push!(results, Result(columns, rows, count))
                 end
+                columns = Tuple{String,Int32}[]
+                rows = Vector{Union{String,Missing}}[]
+                count = -1
+                dbos = nothing
             elseif r == 'E'
-                # Server error. Drain to ReadyForQuery BEFORE throwing, or
-                # the connection desyncs one message per statement.
-                emsg = strip(split(String(read_body(c)), '\0')[1])
-                drain_to_ready(c)
-                throw(SmartWireError(emsg))
-            elseif r in ('N', 'P', 'L')   # notice / portal / log
-                read_body(c)
+                # Server error. Keep reading to ReadyForQuery BEFORE the call
+                # fails, or the connection desyncs one message per statement.
+                # The loop does that.
+                emsg = strip(split(String(body), '\0')[1])
+                err === nothing && (err = String(emsg))
+                c.in_tx && (c.tx_failed = true)     # (#237)
+                # The failed statement's partial rows are not a result.
+                columns = Tuple{String,Int32}[]
+                rows = Vector{Union{String,Missing}}[]
+                count = -1
+            elseif r in ('N', 'P', 'L')   # notice / portal / log: body read above
             # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
             elseif r == 'u'
                 unload_io = ext_unload_init(c)
             elseif r == 'U'
                 unload_io === nothing && throw(SmartWireError("'U' before 'u'"))
-                ext_unload_data(c, unload_io)
+                why = ext_unload_data(c, unload_io)
                 unload_io = nothing
+                if why !== nothing
+                    # The error record was read whole: a message boundary.
+                    pos_known = true
+                    throw(SmartWireError(why))
+                end
             elseif r == 'l'
                 ext_load_file(c)
             elseif r == 'x'
                 read_n(c, 4)
+                # The abort was read whole; the server then sends 'E' and 'Z'.
+                pos_known = true
                 throw(SmartWireError("external table: cancelled by server (parser abort)"))
             elseif r == 'e'
                 ext_receive_log(c)
@@ -1051,7 +1326,7 @@ function run_query(c::Connection, sql::String)::Result
         # #188: an interrupt (Ctrl-C, or an InterruptException scheduled by a
         # timer) while the driver waits for the next message: cancel and
         # drain, then raise the interrupt. Anywhere else the read position is
-        # unknown, so the only safe end is a close.
+        # unknown, so the only safe end is a cancel and a close.
         if e isa InterruptException && !c.closed
             if c.close_requested
                 close_now(c)     # close() from another task gave up waiting
@@ -1060,10 +1335,46 @@ function run_query(c::Connection, sql::String)::Result
                 recover!(c, sql)
             else
                 @warn "smartwire: interrupted in the middle of a server message; closing the connection"
-                close_now(c)
+                abandon!(c)
             end
+            throw(e)
         end
-        throw(e)
+        # The statement is over, or the connection is already closed: the
+        # error is the answer (a refusal recorded at 'Z', #29, a closed link).
+        (done || c.closed) && rethrow()
+        # (#237 review) A protocol or decode error between the send and 'Z'.
+        # Before this guard the driver threw and kept the connection with the
+        # rest of the answer unread, so the NEXT call read the answer of this
+        # one. NPS 7.2 restarts when a client closes under a running query,
+        # so a close always comes after the cancel (rule of Python
+        # _recover_stream #188 and C #153).
+        msg = e isa SmartWireError ? e.msg : "protocol error: " * sprint(showerror, e)
+        if err !== nothing
+            # The server already said why the statement failed (an 'E', then
+            # EOF or a broken message): its text is the answer, not the
+            # protocol error that came after it.
+            @warn "smartwire: after the server error, the answer broke off" exception = e
+            msg = err
+        end
+        rolled_back = false
+        if pos_known
+            # At a message boundary: cancel, drain to 'Z' within the drain
+            # deadline, and keep the connection. recover! closes it when the
+            # drain fails, and rolls back a transaction this call opened.
+            rolled_back = recover!(c, sql)
+        else
+            # Inside a message (or the link failed): the position is lost.
+            abandon!(c)
+        end
+        # The statement failed: an open transaction is failed too. A closed
+        # session has no transaction (close_now clears the flags).
+        c.in_tx && (c.tx_failed = true)
+        # As run_call does for a COMMIT: the caller must know that the
+        # transaction this call opened is gone.
+        rolled_back && (msg *= "; the transaction is rolled back")
+        c.closed && !endswith(msg, "the connection is closed") &&
+            (msg *= "; the connection is closed")
+        throw(SmartWireError(msg))
     finally
         c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
@@ -1145,20 +1456,39 @@ function end_statement(c::Connection)
     end
 end
 
+const ABORT_STATE_TAG = "*ABORT STATE*"
+
+# Follows the transaction tags in stream order: tx_tag for the #188 drain, and
+# (#237) in_tx/tx_failed, so "BEGIN; SELECT 1/0" ends with an open, failed
+# transaction. BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags;
+# NPS 7.2 and 11.2 reject START TRANSACTION, END and ABORT (live).
 function note_tx_tag!(c::Connection, tag)
-    w = split(strip(String(tag)))
-    !isempty(w) && w[1] in ("BEGIN", "COMMIT", "ROLLBACK") && (c.tx_tag = String(w[1]))
+    t = strip(String(tag))
+    if t == ABORT_STATE_TAG
+        c.in_tx = true; c.tx_failed = true
+        return
+    end
+    w = split(t)
+    isempty(w) && return
+    if w[1] == "BEGIN"
+        c.in_tx = true; c.tx_failed = false
+    elseif w[1] in ("COMMIT", "ROLLBACK")
+        c.in_tx = false; c.tx_failed = false
+    end
+    w[1] in ("BEGIN", "COMMIT", "ROLLBACK") && (c.tx_tag = String(w[1]))
 end
 
 # A transaction is open after the drain when the cancel hit BEGIN after it
 # completed, or a COMMIT that did not complete.
 rollback_needed(c::Connection, sql::String) =
     c.tx_tag == "BEGIN" ||
-    (startswith(uppercase(lstrip(sql)), "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
+    (first_keyword_is(sql, "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
 
-function recover!(c::Connection, sql::String)
+# Returns true when it sent ROLLBACK and that ROLLBACK ended at 'Z'.
+function recover!(c::Connection, sql::String)::Bool
     c.draining = true
     c.noted_interrupt = false
+    rolled_back = false
     try
         # A second Ctrl-C waits until the drain is over: Julia raises it then.
         disable_sigint() do
@@ -1166,6 +1496,7 @@ function recover!(c::Connection, sql::String)
             why = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
             if why === nothing && rollback_needed(c, sql)
                 why = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
+                rolled_back = why === nothing
             end
             if why !== nothing
                 close_now(c)     # close first, at the deadline; then log
@@ -1177,6 +1508,7 @@ function recover!(c::Connection, sql::String)
     finally
         c.draining = false
     end
+    rolled_back
 end
 
 # Reads to 'Z' within ONE absolute deadline. At half the deadline it sends the
@@ -1199,6 +1531,8 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
             # every standard message, 'I' too (length 1, NUL body), has a length
             body = read_body(c)
             r == 'C' && note_tx_tag!(c, split(String(body), '\0')[1])
+            # (#237) A cancelled statement inside a transaction aborts it.
+            r == 'E' && c.in_tx && (c.tx_failed = true)
             r == 'Z' && return nothing
         end
     catch e
@@ -1316,18 +1650,6 @@ function literal(v)
     s = string(v)
     occursin('\0', s) && throw(SmartWireError("parameter value contains a NUL byte, which would truncate the query on the wire"))
     "'" * replace(s, "'" => "''") * "'"
-end
-
-# After a server error: consume the stream up to ReadyForQuery so the
-# connection stays usable for the next statement.
-function drain_to_ready(c::Connection)
-    while true
-        r = Char(read_byte(c))
-        read_n(c, 4)
-        r == 'I' && continue
-        read_body(c)
-        r == 'Z' && return
-    end
 end
 
 # ---- external tables -------------------------------------------------------------
@@ -1581,7 +1903,7 @@ function ext_unload_data(c::Connection, io)
             if status == EXTAB_DATA
                 write(io, read_n(c, read_i32(c)))
             elseif status == EXTAB_DONE
-                return
+                return nothing
             elseif status == EXTAB_ERROR
                 # (two u16-length-prefixed strings: message + object). The
                 # old l1 parse used only the FIRST byte of the u16 and OR'd a
@@ -1592,9 +1914,11 @@ function ext_unload_data(c::Connection, io)
                 emsg = String(read_n(c, l1))
                 b = read_n(c, 2); l2 = (Int(b[1]) << 8) | Int(b[2])
                 eobj = String(read_n(c, l2))
-                throw(SmartWireError("external table unload failed: $emsg ($eobj)"))
+                # Returned, not thrown: run_query knows that the record was
+                # read whole, so the stream is at a message boundary.
+                return "external table unload failed: $emsg ($eobj)"
             else
-                return                 # unknown status ends the stream
+                return nothing         # unknown status ends the stream
             end
         end
     finally
@@ -1610,7 +1934,8 @@ function read_ext_cname(c::Connection)
     while (b = read_byte(c)) != 0x00
         push!(name, b)
         if length(name) >= MAX_EXT_NAME
-            try close(c) catch end
+            # (#237 review) No close here: run_query cancels first, then
+            # closes (a bare close under a running query restarts NPS 7.2).
             throw(SmartWireError("malformed server message: external table file name longer than $MAX_EXT_NAME bytes; the connection is closed"))
         end
     end
@@ -1692,7 +2017,8 @@ function ext_load_fail(c::Connection, e, path::String; wire_msg::Union{String,No
         for _ in 1:8                   # skip notices ahead of the error
             r = read_byte(c)
             read_n(c, 4)
-            r == UInt8('I') && continue    # 'I' has no length field
+            # Every standard message has a length, 'I' too (live NPS 7.2 and
+            # 11.2: length 1, one NUL byte; #237).
             body = read_body(c)
             if r == UInt8('E')
                 server = strip(split(String(body), '\0')[1])

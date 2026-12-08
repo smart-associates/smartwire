@@ -1,7 +1,9 @@
 # Regression test for #115: the 'l' and 'e' external-table handlers read a
 # server-sent NUL-terminated file name. Without a cap a hostile server makes
 # the client buffer bytes until EOF or memory exhaustion. The driver must
-# refuse at MAX_EXT_NAME bytes and close the connection.
+# refuse at MAX_EXT_NAME bytes. The helper only throws: run_query sends the
+# cancel and then closes the connection (#237 review; recover_stream_237_test
+# checks that through the query path).
 include(joinpath(@__DIR__, "..", "src", "SmartWire.jl"))
 using .SmartWire
 using Sockets
@@ -21,8 +23,8 @@ for (f, head) in ((SW.ext_load_file, zeros(UInt8, 4)),
     try
         f(c); println(stderr, "FAILED: $f returned"); global fails += 1
     catch e
-        if e isa SW.SmartWireError && occursin("longer than", e.msg) && !isopen(c.sock)
-            println("ok $f: refused at the cap, connection closed")
+        if e isa SW.SmartWireError && occursin("longer than", e.msg)
+            println("ok $f: refused at the cap")
         else
             println(stderr, "FAILED: $f: $e"); global fails += 1
         end
