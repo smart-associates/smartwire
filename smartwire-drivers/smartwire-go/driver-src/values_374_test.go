@@ -66,7 +66,7 @@ func TestTimeKeepsMicroseconds374(t *testing.T) {
 		{43200500000, "12:00:00.5"},
 		{3723000000, "01:02:03"},
 	} {
-		if got := fixedRow(t, "time", NzTypeTime, le64(tc.us)); got != tc.want {
+		if got := canonTime428(t, fixedRow(t, "time", NzTypeTime, le64(tc.us)), "TIME"); got != tc.want {
 			t.Fatalf("TIME %d us: got %q, want %q", tc.us, got, tc.want)
 		}
 	}
