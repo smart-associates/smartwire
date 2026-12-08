@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.23`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.24`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.23-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.24-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -305,6 +305,24 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - #38: a parameter of an unknown type now raises `InterfaceError`. Before, its `str()` went into the SQL without quotes. Only `int`, `float`, `Decimal` and `bool` render bare.
 - #39: with `ssl={'ca_certs': ...}` set, a cleartext 'N' reply to the TLS request is fatal at every `securityLevel`.
 - #42: with `kerberos=True`, the server must prove its identity. A failed AP-REP check, a context without the mutual flag, or AUTH_OK without a Kerberos exchange fails the connection.
+
+## smart.24 (December 2026) — data fixes (#340, #341, #343, #344, #345)
+
+- #340: a DATE or TIMESTAMP from a table has a 4-digit year
+  (`0001-01-01`, not `01-01-01`), and a BC value keeps the server's ` BC`
+  marker (`0044-03-15 BC`, not `-43-03-15`). A BC DATE from a query with
+  no table raises `DataError`: Python `datetime.date` cannot hold a BC
+  date. Read it as text with `to_char(col, 'YYYY-MM-DD BC')`.
+- #341: VARBINARY and ST_GEOMETRY values are `bytes`, with all 256 byte
+  values intact. Before, they were `str`, decoded as LATIN9.
+- #343: the DEBUG log shows the SQL text and the type and length of each
+  bound parameter. It never shows the bound values.
+- #344: the REMOTESOURCE rewrite changes only the option in SQL code. Text
+  in string literals, quoted identifiers and comments stays unchanged.
+- #345: a local file error of an unload (disk full on write or close) or
+  of a load log file raises a DB-API error after the server answer. The
+  connection stays open. A write error cancels the statement. A log file
+  error says that the server finished the load, so do not run it again.
 
 ## smart.23 (December 2026) — failed local-file load keeps the session (#292); TCP keepalive (#257)
 

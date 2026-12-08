@@ -175,7 +175,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `create_connect_args` now converts each option by the type of its default
   in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
   `ArgumentError` for a value that is not of that type.
-- Built against smartwire-python 1.17.6+smart.23.
+- Built against smartwire-python 1.17.6+smart.24.
 
 Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
 gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`
