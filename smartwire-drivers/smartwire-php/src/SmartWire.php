@@ -561,7 +561,9 @@ final class SmartWire
      * Run a query with '?' placeholders bound by smartwire's injection-safe
      * client-side interpolation (quotes doubled; NULL entry = SQL NULL).
      * (#235) $params must be a list. true binds as '1', false as '0', an
-     * object with __toString() as its string. An array, any other object
+     * object with __toString() as its string. (#280) A float binds as the
+     * shortest text that reads back as the same float, whatever the
+     * 'precision' ini setting is; NAN, INF and -INF throw. An array, any other object
      * or a resource throws before anything is sent.
      * @param list<?scalar> $params
      * @return list<array<string,?string>> rows keyed by column name, as query()
@@ -860,6 +862,9 @@ final class SmartWire
         if ($p === false) {
             return '0';
         }
+        if (is_float($p)) {
+            return self::floatText($p, $i);
+        }
         if (is_scalar($p)) {
             return (string) $p;
         }
@@ -870,6 +875,65 @@ final class SmartWire
             'parameter %d is %s; only null, bool, int, float, string and objects with '
             . '__toString() can be bound (there is no array binding)',
             $i + 1, get_debug_type($p)));
+    }
+
+    /**
+     * (#280) The shortest text that reads back as exactly the same float.
+     * (string) $p obeys the 'precision' ini setting (14 digits by default),
+     * so 1.2345678901234567 was sent as '1.2345678901235' and a different
+     * number was stored with no error. var_export() and json_encode() obey
+     * 'serialize_precision', which an application can change too. So this
+     * function uses no ini setting: sprintf('%.Ne') is not locale aware and
+     * gives N+1 significant digits, and the loop takes the fewest digits that
+     * read back as $p (17 digits always do for an IEEE double).
+     * The layout is the one that (string) gives: plain decimals for an
+     * exponent from -4 to 14, so 3.0 is '3' and an integer column accepts
+     * it, else a mantissa and 'E+NN'.
+     * NAN, INF and -INF have no NPS numeric literal: refuse them before
+     * anything is sent, as the other smartwire drivers do (#93).
+     */
+    private static function floatText(float $p, int $i): string
+    {
+        if (!is_finite($p)) {
+            throw new SmartWireException(sprintf(
+                'parameter %d is %s; only a finite float can be bound (NPS has no literal for NaN or infinity)',
+                $i + 1, is_nan($p) ? 'NAN' : ($p > 0 ? 'INF' : '-INF')));
+        }
+        if ($p == 0.0) {
+            // sprintf('%e') drops the sign of -0.0; 1/-0.0 is -INF.
+            return fdiv(1.0, $p) < 0 ? '-0' : '0';
+        }
+        for ($digits = 1; $digits <= 17; $digits++) {
+            $e = sprintf('%.' . ($digits - 1) . 'e', $p);
+            if ((float) $e === $p) {
+                break;
+            }
+        }
+        // $e is "-d.ddde+N" or "de-N": split it into sign, digits, exponent.
+        if (!preg_match('/^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/', $e, $m)) {
+            throw new SmartWireException("parameter " . ($i + 1) . ": cannot render the float as a literal ($e)");
+        }
+        $sign = $m[1];
+        $mant = rtrim($m[2] . ($m[3] ?? ''), '0');
+        $exp = (int) $m[4];
+        if ($exp >= -4 && $exp < 15) {
+            if ($exp < 0) {
+                $text = '0.' . str_repeat('0', -$exp - 1) . $mant;
+            } else {
+                $int = str_pad(substr($mant, 0, $exp + 1), $exp + 1, '0');
+                $frac = substr($mant, $exp + 1);
+                $text = $int . ($frac !== '' ? '.' . $frac : '');
+            }
+        } else {
+            $text = $mant[0] . '.' . (strlen($mant) > 1 ? substr($mant, 1) : '0')
+                  . 'E' . ($exp < 0 ? '-' : '+') . abs($exp);
+        }
+        $text = $sign . $text;
+        // A last check: a text that does not read back is never sent.
+        if ((float) $text !== $p) {
+            throw new SmartWireException("parameter " . ($i + 1) . ": the float text $text does not read back exactly");
+        }
+        return $text;
     }
 
     private static function isNullPtr($p): bool
