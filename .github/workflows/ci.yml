@@ -126,6 +126,7 @@ jobs:
           python test/stream_408_test.py
           python test/errors_446_test.py
           python test/cancel_timeout_448_test.py
+          python test/dict_param_480_test.py
           python test/tz_nat_406_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of

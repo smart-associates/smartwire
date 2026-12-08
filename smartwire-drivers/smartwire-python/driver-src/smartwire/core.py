@@ -3295,8 +3295,16 @@ class Connection():
                     "Convert it first, for example "
                     "value.astimezone(datetime.timezone.utc)"
                     ".replace(tzinfo=None)" % pos)
+            # #480: str() of a dict is its Python repr ("{'a': 1}"), not
+            # JSON. The server stored that text, which no reader expects.
+            # The driver cannot know the wanted form, so it refuses.
+            if isinstance(arg, dict):
+                raise NotSupportedError(
+                    "parameter %d is a dict; NPS has no JSON type here and "
+                    "str() would store the Python repr. Pass "
+                    "json.dumps(value) for JSON text" % pos)
             if isinstance(arg, (str, datetime.time, datetime.date,
-                                datetime.datetime, dict)):
+                                datetime.datetime)):
                 # This interpolated text is what actually executes, so quote
                 # characters in the value MUST be escaped — upstream nzpy
                 # doesn't, and a value like "O'Brien" produced broken SQL
