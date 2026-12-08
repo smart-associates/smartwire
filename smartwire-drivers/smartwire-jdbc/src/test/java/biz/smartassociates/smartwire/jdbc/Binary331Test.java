@@ -70,6 +70,12 @@ public class Binary331Test {
         check(m.getColumnType(1) == Types.VARBINARY, "type VARBINARY");
         check("java.lang.String".equals(m.getColumnClassName(2)), "text class unchanged");
 
+        // 4. setBytes literal.
+        check("x'00ff7f'".equals(SmartWirePreparedStatement.literal(new byte[]{0, (byte) 0xff, 0x7f})), "byte[] literal is x'..'");
+        check("x''".equals(SmartWirePreparedStatement.literal(new byte[0])), "empty byte[] literal");
+        String lit = SmartWirePreparedStatement.literal(all);
+        check(lit.length() == 3 + 512 && lit.matches("x'[0-9a-f]+'"), "256-byte literal is pure hex (no quote can break out)");
+
         System.out.println("Binary331Test: " + checks + " checks passed");
     }
 }
