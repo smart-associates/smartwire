@@ -95,11 +95,12 @@ async def test_expect_n_non_error_frame_keeps_old_letter_report() -> None:
 
 
 async def test_load_missing_file_sends_error_frame() -> None:
-    """(#29) A load from a missing client file must answer the server with
-    ERROR + int16-length message + int16-length object, raise the file error
-    and leave the connection closed."""
+    """(#29, #292) A load from a missing client file must answer the server
+    with the fixed 12-byte ERROR frame (no path, no errno), raise the file
+    error with the server text, and keep the connection."""
     fname = "/tmp/sw29_no_such_dir/missing.dat"
     seen = {}
+    marker = b"\0\0\0\0"
 
     async def fake_server(reader, writer):
         await reader.readuntil(b"\0")                    # the 'P' query
@@ -107,13 +108,18 @@ async def test_load_missing_file_sends_error_frame() -> None:
                      + struct.pack(">iii", 1, 0, 16384))  # host version, format, block
         await writer.drain()
         seen["version"] = await reader.readexactly(4)
-        seen["status"] = struct.unpack(">i", await reader.readexactly(4))[0]
-        ml = struct.unpack(">H", await reader.readexactly(2))[0]
-        seen["msg"] = (await reader.readexactly(ml)).decode()
-        ol = struct.unpack(">H", await reader.readexactly(2))[0]
-        seen["obj"] = (await reader.readexactly(ol)).decode()
-        writer.close()                                   # the server ends the session
-        seen["rest"] = None
+        seen["frame"] = await reader.readexactly(12)
+        body = b"Transaction rolled back by client\0"
+        writer.write(b"E" + marker + struct.pack(">i", len(body)) + body
+                     + b"Z" + marker + struct.pack(">i", 0))
+        await writer.drain()
+        await reader.readuntil(b"\0")                    # the next query, same session
+        done = b"SELECT 1\0"
+        writer.write(b"C" + marker + struct.pack(">i", len(done)) + done
+                     + b"Z" + marker + struct.pack(">i", 0))
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        writer.close()
 
     server = await asyncio.start_server(fake_server, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -125,16 +131,13 @@ async def test_load_missing_file_sends_error_frame() -> None:
             raise AssertionError("the load must fail")
         except SmartWireError as e:
             assert "No such file" in str(e), str(e)
-        assert conn._closed, "connection must be marked closed"
-        try:
-            await asyncio.wait_for(conn.query("SELECT 1"), 5)
-            raise AssertionError("a later call must fail at once")
-        except SmartWireError as e:
-            assert str(e) == "connection closed", str(e)
+            assert "Transaction rolled back by client" in str(e), str(e)
+        assert not conn._closed, "connection must stay open"
+        res = await asyncio.wait_for(conn.query("SELECT 1"), 5)
+        assert res.command_tag == "SELECT 1", res
         assert seen["version"] == struct.pack(">i", 1)
-        assert seen["status"] == 2, seen                  # EXTAB_SOCK_ERROR
-        assert "No such file" in seen["msg"], seen
-        assert seen["obj"] == fname, seen
+        assert seen["frame"] == bytes.fromhex("000000020002455200024f52"), seen
+        assert fname.encode() not in seen["frame"], seen
         print("ok test_load_missing_file_sends_error_frame")
     finally:
         server.close()

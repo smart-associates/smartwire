@@ -40,7 +40,9 @@ import hashlib
 import logging
 import operator
 import os as _os
+import numbers
 import re
+import socket as _socket
 import ssl as _ssl
 import sys as _sys
 import struct
@@ -60,6 +62,13 @@ _FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server de
                  " (or the security level allows cleartext); the connection was closed before"
                  " authentication.")
 _DRAIN_SECONDS = 10.0
+_HS_ERROR_SECONDS = 5.0     # #273: one deadline for the whole read of a handshake error text
+_HS_ERROR_MAX = 1024        # #273: text kept; the rest is not read
+_HS_ERROR_LEN_MAX = 1 << 20  # #273: a larger length is corrupt
+
+
+class _HsErrorLength(Exception):
+    """#273: the length of a handshake error text is out of range."""
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
@@ -95,6 +104,17 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 # _kerberos.py and Connection._kerberos_sendauth/_kerberos_gss.
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
+# #292: the client's answer to a load that it cannot finish. NPS reads
+# exactly 8 bytes after the int32 status, whatever the int16 lengths in them
+# say. A longer frame (status + message + file name, as before) made the
+# server read byte 13 as a new command: "FATAL 1:  Socket command type g
+# unknown", and the session ended. 12 zero bytes or a 10-byte frame made the
+# server wait (live raw probes, NPS 11.2). This frame (status, int16 2 "ER",
+# int16 2 "OR") gets 'x', 'e', 'E' "Transaction rolled back by client", 'Z',
+# and the session stays usable (live, NPS 11.2 and 7.2). The server never
+# shows the two strings: the local reason stays in the local error only
+# (#51). The same frame as the smartwire (sync) driver.
+_EXTAB_ERROR_FRAME = b"\x00\x00\x00\x02\x00\x02ER\x00\x02OR"
 _MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
 _MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
 _MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python
@@ -418,6 +438,19 @@ def _j2date(jd: int) -> Tuple[int, int, int]:
     return 100 * (n - 49) + i + li, j + 2 - 12 * li, day
 
 
+class _LoadGuard:
+    """#292: the state of the guard of one failed external table load."""
+
+    def __init__(self, seq: int):
+        self.seq = seq                  # the statement that started it
+        self.stopped = False
+        self.fired = False              # it closed the socket
+        self.sending = False            # a cancel send is under way
+        self.sent = 0                   # cancels sent
+        self.stop_event = asyncio.Event()
+        self.task: Optional[asyncio.Future] = None
+
+
 class Connection:
     """One NPS connection. One in-flight statement at a time — hold it in a
     pool or open one per task for concurrency."""
@@ -477,6 +510,14 @@ class Connection:
         # another server).
         self._peer = writer.get_extra_info("peername")
         self.cancels_sent = 0    # counts only cancel requests really sent
+
+    # #292: the guard of a failed load (see _start_load_guard). Class
+    # defaults, so that a Connection built without __init__ (a test) works.
+    _load_guard: Optional["_LoadGuard"] = None
+    _exec_seq = 0
+    _closed = False
+    _in_step = True
+    _backend_key: Optional[Tuple[int, int]] = None
 
     @property
     def in_transaction(self) -> bool:
@@ -555,16 +596,69 @@ class Connection:
         return await self._read_n(await self._read_i32())
 
     async def _read_error_body(self) -> str:
-        """A handshake/auth step that expects a specific frame and gets 'E'
-        instead is being handed the server's own explanation of why — read
-        the ErrorResponse body and surface it, instead of reporting only
-        the frame letter. Live case: GSS auth against a user pinned to AUTH
-        LOCAL surfaced only "expected 'R' continuation, got 0x45", hiding
-        the appliance's own message and costing four rounds of guessing
-        before the real cause (visible in that discarded text) was found by
-        hand. Reused at every handshake/auth "unexpected frame" site below."""
-        body = await self._read_body()
-        return body.split(b"\0")[0].decode("utf-8", "replace").strip()
+        """The text after a handshake or login 'E' (#273). NPS sends it in
+        three forms (live NPS 7.2 and 11.2):
+          bare:        text up to a NUL, with no length (a bad password);
+          framed:      a 4-byte marker (0x00000000 or 0xFFFFFFFF), an int32
+                       length, the text (a wrong database name);
+          length-only: an int32 length, the text.
+        The old readers took one form for all. The login loop read 500 bytes
+        and split at the first NUL: the framed form starts with the zero
+        marker, so the reason was empty. The other sites read a length: bare
+        text gave a garbage length and a blocked read. Text never starts with
+        0x00 or 0xFF (0xFF is never valid UTF-8), and a length always starts
+        with 0x00, so the first byte decides. The reader never reads past the
+        frame. ONE deadline (_HS_ERROR_SECONDS) bounds the whole read, so a
+        silent server cannot block the caller."""
+        text = bytearray()
+        problem = ""
+        try:
+            await asyncio.wait_for(self._read_error_parts(text), _HS_ERROR_SECONDS)
+        except asyncio.TimeoutError:
+            problem = f" (the server sent no more within {_HS_ERROR_SECONDS:g} s)"
+        except _HsErrorLength as e:
+            problem = f" ({e})"
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass                       # closed inside or after the text: keep what came
+        why = bytes(text).split(b"\0")[0].decode("utf-8", "replace")
+        why = why.splitlines()[0].strip() if why.strip() else ""
+        # An empty text must still say that the server gave no reason.
+        return (why or "the server gave no reason") + problem
+
+    async def _read_error_parts(self, text: bytearray) -> None:
+        r = self._r
+        first = await r.readexactly(1)
+        if first[0] not in (0x00, 0xFF):
+            # bare: one byte at a time, so no byte after the NUL is read
+            text += first
+            while len(text) < _HS_ERROR_MAX:
+                b = await r.readexactly(1)
+                if b == b"\0":
+                    return
+                text += b
+            return
+        head = first + await r.readexactly(3)
+        length = struct.unpack(">i", head)[0]
+        if length in (0, -1):
+            # A marker, then the length; or a length-only text of length 0.
+            # The server ends the session after a handshake error, so a close
+            # here is the length-0 form: no text.
+            try:
+                length = struct.unpack(">i", await r.readexactly(4))[0]
+            except asyncio.IncompleteReadError as e:
+                if e.partial:
+                    raise
+                return
+        if length < 0 or length > _HS_ERROR_LEN_MAX:
+            raise _HsErrorLength("the error message length is out of range")
+        want = min(length, _HS_ERROR_MAX)
+        # Chunks, not readexactly: when the deadline ends the read, the part
+        # that came stays in `text`.
+        while len(text) < want:
+            chunk = await r.read(want - len(text))
+            if not chunk:
+                return                 # closed inside the text: keep what came
+            text += chunk
 
     async def _expect_n(self, step: str) -> None:
         r = await self._read_byte()
@@ -947,24 +1041,41 @@ class Connection:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql)
-        except BaseException:
+        except BaseException as exc:
+            # #292: end the guard of a failed load before the checks below.
+            guard_fired = await self._stop_load_guard()
             # #156 (class F): a cancel, a timeout, a decode error or any other
             # exception before the 'Z' leaves the rest of the answer in the
             # stream. Close the connection. (A server error and the driver's
             # transaction errors are raised in step, after the 'Z'.)
             if not self._in_step:
                 self._abandon()
-            if self._ext_load_error is None:
-                raise
-            # (#29) The server answers our load ERROR frame with "rolled back"
-            # and closes the socket; the file error is the cause.
             why, self._ext_load_error = self._ext_load_error, None
-            self._abandon()
-            raise SmartWireError(why) from None
+            if guard_fired:
+                # #292: the server did not end the failed load after the
+                # cancels, and the guard closed the socket.
+                raise SmartWireError(
+                    f"external table load failed: {why or self._ext_refused}; the server did not"
+                    f" end the failed load within {_DRAIN_SECONDS:g} s after"
+                    f" {self._load_guard_sent} cancel(s), so the connection is closed"
+                    f" ({exc})") from exc
+            if why is not None and isinstance(exc, Exception):
+                # The load failed, and then the answer failed too: both
+                # reasons are real.
+                _log.warning("smartwire_async: external table load failed (%s), and then the"
+                             " answer failed: %r", why, exc)
+            raise
+        finally:
+            await self._stop_load_guard()
 
     async def _query_inner(self, sql: str) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         self._in_step = False    # #156: an answer is pending until its 'Z'
+        # #292: the connection stays open after a failed load, so a reason
+        # of an earlier call must never fail this statement.
+        self._ext_load_error = None
+        self._ext_refused = None
+        await self._stop_load_guard()
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
@@ -986,10 +1097,22 @@ class Connection:
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()
                     self._in_step = True   # #156: the answer is complete
+                    await self._stop_load_guard()   # #292: the answer ended
                     # GH #5: the server is ready again, so the connection is back
                     # in sync and a recorded containment refusal can now be
                     # surfaced as this statement's failure.
                     refused = getattr(self, "_ext_refused", None)
+                    load_error, self._ext_load_error = self._ext_load_error, None
+                    if load_error is not None:
+                        # #292: the 12-byte ERROR frame keeps the session; the
+                        # server ended the load without an 'E'. Report the
+                        # local reason and keep the connection.
+                        if self._in_tx:
+                            self._tx_failed = True
+                        self._ext_refused = None
+                        raise SmartWireError(f"external table load failed: {load_error}"
+                                             f"{'; also: ' + refused if refused else ''};"
+                                             " the server sent no error", results=results)
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
@@ -1086,6 +1209,11 @@ class Connection:
                     if refused is not None:
                         self._ext_refused = None
                         text = f"{text}; also: {refused}"
+                    load_error, self._ext_load_error = self._ext_load_error, None
+                    if load_error is not None:
+                        # #292: the local reason with the server text. The
+                        # 12-byte ERROR frame keeps the session.
+                        text = f"external table load failed: {load_error}; server: {text}"
                     raise SmartWireError(text, results=results)
                 elif ch == "N":
                     # #156: NoticeResponse. EXPLAIN and SHOW give their answer
@@ -1107,7 +1235,13 @@ class Connection:
                     await self._ext_load_file()
                 elif ch == "x":
                     await self._read_n(4)
-                    raise SmartWireError("external table: cancelled by server (parser abort)")
+                    if self._load_guard is None and self._ext_load_error is None:
+                        raise SmartWireError("external table: cancelled by server (parser abort)")
+                    # #292: the answer to our ERROR frame is 'x', 'e', 'E',
+                    # 'Z'. Read on only then (a guard runs): an unload refusal
+                    # sends no frame and has no guard, so a silent server would
+                    # block for ever. Read on: stopping here leaves the rest in the
+                    # stream and costs the connection.
                 elif ch == "e":
                     await self._ext_receive_log()
                 else:
@@ -1563,12 +1697,8 @@ class Connection:
             # and an autocommit load would commit 0 rows (#37). The server gets
             # a fixed text and its own file name only; the detailed reason
             # would let a hostile server probe the client file system (#51).
-            msg = b"external table path refused by client policy"
-            obj = bytes(name)[:32767]
-            self._w.write(struct.pack(">i", _EXTAB_ERROR)
-                          + struct.pack(">H", len(msg)) + msg
-                          + struct.pack(">H", len(obj)) + obj)
-            await self._w.drain()
+            # The server gets the fixed 12-byte frame only (#292).
+            await self._ext_send_load_error()
             return
         try:
             if open_error is not None:
@@ -1594,17 +1724,109 @@ class Connection:
         await self._w.drain()
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
-        # (#29) The server waits for an answer: ERROR, then the message and the
-        # object (the file name), each with an int16 length. DONE would read as
-        # an empty file. query() then reads the server's answer and raises the
-        # file error; the server ends the session.
-        msg = str(e).encode("utf-8", "replace")[:32767]
-        obj = load_from.encode("utf-8", "replace")[:32767]
+        # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
+        # never DONE (DONE reads as an empty file). Return, so that the caller
+        # reads the rest of the server's answer ('x', 'e', 'E', 'Z').
+        # _query_inner raises the file error with the server text after 'Z'
+        # and keeps the connection.
         self._ext_load_error = f"load: cannot read {load_from}: {e}"
-        self._w.write(struct.pack(">i", _EXTAB_ERROR)
-                      + struct.pack(">H", len(msg)) + msg
-                      + struct.pack(">H", len(obj)) + obj)
+        await self._ext_send_load_error()
+
+    async def _ext_send_load_error(self) -> None:
+        """#292: send the fixed 12-byte EXTAB_ERROR frame, then guard the wait
+        for the server's answer (_start_load_guard). The reason (the resolved
+        path, the errno) stays in the local error: sent to a hostile server it
+        would let that server probe the client file system (#51)."""
+        self._w.write(_EXTAB_ERROR_FRAME)
         await self._w.drain()
+        await self._start_load_guard()
+
+    async def _start_load_guard(self) -> None:
+        """#292: the server may wait for more frame bytes (probes E and I of
+        issue #292), and a cancel alone does not end that wait: the server
+        sent 'E' but no 'Z'. So the guard sends a cancel at half of
+        _DRAIN_SECONDS and another at the full deadline, and only then closes
+        the socket (#188: never close without a cancel first, NPS 7.2
+        restarts). The guard acts only for the statement that started it.
+
+        When no cancel can be sent (the server sent no cancel key, or both
+        sends failed), the close at the full deadline is the last resort: the
+        alternative is a read that waits for ever. The guard logs a WARNING
+        that names the #188 risk. The deadline can also fire when the server
+        needs longer for the rollback of a large failed load; the result is
+        then an error and a closed connection."""
+        await self._stop_load_guard()          # an old guard never acts on this statement
+        guard = _LoadGuard(self._exec_seq)
+        guard.task = asyncio.ensure_future(self._load_guard_run(guard))
+        self._load_guard = guard
+
+    def _guard_active(self, guard: "_LoadGuard") -> bool:
+        return (not guard.stopped and not self._closed and not self._in_step
+                and self._exec_seq == guard.seq)
+
+    async def _load_guard_cancel(self, guard: "_LoadGuard", part: str) -> None:
+        if not self._guard_active(guard):
+            return
+        if self._backend_key is None:
+            _log.warning("smartwire_async: external table load: no answer at %s the drain deadline,"
+                         " and the server sent no cancel key: the driver cannot cancel the"
+                         " statement", part)
+            return
+        _log.warning("smartwire_async: external table load: no answer at %s the drain deadline"
+                     " (%.0f s): sending a cancel request", part, _DRAIN_SECONDS)
+        guard.sending = True
+        try:
+            await self._send_cancel()
+            guard.sent += 1
+        except Exception as e:
+            _log.warning("smartwire_async: external table load: the cancel at %s the drain"
+                         " deadline was not sent: %r", part, e)
+        finally:
+            guard.sending = False
+
+    async def _load_guard_run(self, guard: "_LoadGuard") -> None:
+        try:
+            for part in ("half of", "all of"):
+                with contextlib.suppress(asyncio.TimeoutError):
+                    # The sleep ends at once when the guard is stopped.
+                    await asyncio.wait_for(guard.stop_event.wait(), _DRAIN_SECONDS / 2.0)
+                await self._load_guard_cancel(guard, part)
+            if not self._guard_active(guard):
+                return                         # 'Z' came, or a later statement runs
+            guard.fired = True
+            if guard.sent == 0:
+                _log.warning("smartwire_async: external table load: no answer from the server in"
+                             " %.0f s and no cancel could be sent; the driver closes the"
+                             " connection as the last resort (the server may still run the"
+                             " statement; NPS 7.2 can restart, #188)", _DRAIN_SECONDS)
+            else:
+                _log.warning("smartwire_async: external table load: no answer from the server"
+                             " after %d cancel(s) in %.0f s; the connection is closed",
+                             guard.sent, _DRAIN_SECONDS)
+            self._abandon()                    # the reader gets EOF and raises
+        except asyncio.CancelledError:
+            pass
+
+    async def _stop_load_guard(self) -> bool:
+        """#292: end the guard of a failed load. Returns True when it closed
+        the socket; guard.sent keeps the number of cancels that it sent. A
+        cancel send that already started runs to its end first: a cancel
+        that is cut off could stop the NEXT statement (see _send_cancel)."""
+        guard, self._load_guard = self._load_guard, None
+        if guard is None:
+            return False
+        guard.stopped = True
+        guard.stop_event.set()
+        task = guard.task
+        if task is not None and task is not asyncio.current_task():
+            if not guard.sending:
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        self._load_guard_sent = guard.sent
+        return guard.fired
+
+    _load_guard_sent = 0
 
     async def _ext_receive_log(self) -> None:
         n = await self._read_i32()
@@ -1866,17 +2088,93 @@ def _build_ssl_context(ssl_verify, ssl_root_cert):
     return ctx
 
 
+# #257: TCP keepalive tuning. NPS sends no signal when a connection dies.
+# SO_KEEPALIVE alone waits for the OS default before the first probe (7200 s
+# on Linux and macOS), so a dead peer of an idle connection stayed unknown
+# for more than 2 hours. idle 60 s + 4 probes 15 s apart find it in about
+# 2 minutes. The bounds are the Linux limits; a value outside them would
+# fail in setsockopt after the connect. The option names are the same as in
+# the smartwire (sync) driver.
+_TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
+                           ("tcp_keepalive_interval", 15, 32767),
+                           ("tcp_keepalive_count", 4, 127))
+_MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
+
+
+def _check_keepalive_options(values) -> List[int]:
+    """#257: each option is an integer 1..max (bool and str refused), checked
+    before any network I/O."""
+    out = []
+    for (name, _default, top), value in zip(_TCP_KEEPALIVE_DEFAULTS, values):
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or not 1 <= int(value) <= top):
+            raise SmartWireError(f"{name} must be an integer from 1 to {top} (got {value!r});"
+                                 " no connection was opened")
+        out.append(int(value))
+    return out
+
+
+def _set_tcp_keepalive(sock, idle: int, interval: int, count: int,
+                       platform: str = _sys.platform, sockmod=_socket) -> List[str]:
+    """#257: turn SO_KEEPALIVE on, then set idle (s), interval (s) and probe
+    count with the platform calls. Returns the option names that the platform
+    cannot set (they keep the OS default) and logs them at WARNING.
+
+    - Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+    - macOS: TCP_KEEPALIVE is the idle time; TCP_KEEPINTVL and TCP_KEEPCNT.
+    - Windows 10 1709+: the three socket options. Older Windows:
+      SIO_KEEPALIVE_VALS sets idle and interval (in ms); the probe count is
+      fixed by Windows and cannot be set."""
+    sock.setsockopt(sockmod.SOL_SOCKET, sockmod.SO_KEEPALIVE, 1)
+    tcp = sockmod.IPPROTO_TCP
+    idle_opt = getattr(sockmod, "TCP_KEEPIDLE", None)
+    if idle_opt is None and platform == "darwin":
+        idle_opt = getattr(sockmod, "TCP_KEEPALIVE", _MACOS_TCP_KEEPALIVE)
+    wanted = (("tcp_keepalive_idle", idle_opt, idle),
+              ("tcp_keepalive_interval", getattr(sockmod, "TCP_KEEPINTVL", None), interval),
+              ("tcp_keepalive_count", getattr(sockmod, "TCP_KEEPCNT", None), count))
+    missing = [name for name, opt, _v in wanted if opt is None]
+    vals = getattr(sockmod, "SIO_KEEPALIVE_VALS", None)
+    if (platform == "win32" and vals is not None
+            and ("tcp_keepalive_idle" in missing or "tcp_keepalive_interval" in missing)):
+        # Older Windows: one ioctl for on/idle/interval. The asyncio socket
+        # wrapper has no ioctl; use the real socket behind it.
+        getattr(sock, "_sock", sock).ioctl(vals, (1, idle * 1000, interval * 1000))
+        missing = [m for m in missing if m == "tcp_keepalive_count"]
+        wanted = [w for w in wanted if w[0] == "tcp_keepalive_count"]
+    for _name, opt, value in wanted:
+        if opt is not None:
+            sock.setsockopt(tcp, opt, value)
+    if missing:
+        _log.warning("smartwire_async: TCP keepalive: this platform (%s) cannot set %s; the OS"
+                     " default applies", platform, ", ".join(missing))
+    return missing
+
+
 async def connect(*, host: str, database: str, user: str, password: str = None,
                   port: int = 5480, security_level: int = 0,
                   kerberos: bool = False,
                   ssl_verify: str = "none",
                   ssl_root_cert: str = None,
                   local_data_dir: str = None,
-                  require_forward_secrecy: bool = False) -> Connection:
+                  require_forward_secrecy: bool = False,
+                  tcp_keepalive: bool = True,
+                  tcp_keepalive_idle: int = 60,
+                  tcp_keepalive_interval: int = 15,
+                  tcp_keepalive_count: int = 4) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
     connect() closes its socket before the error reaches the caller.
+
+    tcp_keepalive (#257): True (default) turns TCP keepalive on, with
+      tcp_keepalive_idle 60 s, tcp_keepalive_interval 15 s and
+      tcp_keepalive_count 4 probes: a dead NPS of an idle connection shows
+      in about 2 minutes (the OS default is over 2 hours). False leaves the
+      socket as the OS makes it. The three values are integers; a bad value
+      raises SmartWireError before any network I/O. A platform that cannot
+      set a value logs a WARNING and keeps its default. Same names as the
+      smartwire (sync) driver.
 
     ssl_verify (GH #3): "none" (default), "ca" or "full".
       none -- encrypt without verifying the certificate.
@@ -1942,6 +2240,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise SmartWireError(f"security_level must be the integer 0, 1, 2 or 3 (got"
                              f" {security_level!r}); no connection was opened")
     security_level = int(level)
+    # #257: checked before any network I/O.
+    keepalive_tuning = _check_keepalive_options(
+        (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
@@ -1955,8 +2256,12 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     try:
         sock = writer.get_extra_info("socket")
         if sock is not None:
-            import socket as _socket
             sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            if tcp_keepalive:
+                # #257: without the tuning the OS default applies (7200 s
+                # idle on Linux): a dead NPS of an idle connection stays
+                # unknown for over 2 hours.
+                _set_tcp_keepalive(sock, *keepalive_tuning)
         c = Connection(reader, writer, host, database, user)
         c.port = port
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
@@ -2178,9 +2483,9 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
         elif r == ord("Z"):
             break
         elif r == ord("E"):
-            e = await c._r.read(500)
-            raise SmartWireError("authentication failed: "
-                               + e.split(b"\0")[0].decode("utf-8", "replace").strip())
+            # #273: a wrong database name gives the framed form, a bad
+            # password the bare form: _read_error_body reads both.
+            raise SmartWireError("authentication failed: " + await c._read_error_body())
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
