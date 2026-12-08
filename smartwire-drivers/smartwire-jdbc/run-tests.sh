@@ -77,6 +77,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
   biz.smartassociates.smartwire.jdbc.Url509Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
+  biz.smartassociates.smartwire.jdbc.Meta504Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -148,6 +149,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
   # #463: sslVerify=ca with no securityLevel asks for TLS; wrong cert refused; missing file named; empty sslRootCert unset.
   "biz.smartassociates.smartwire.jdbc.Tls463E2E:SMARTWIRE_TEST_CERTS"
+  # #504: REMARKS and COLUMN_DEF from the catalog.
+  "biz.smartassociates.smartwire.jdbc.Meta504E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

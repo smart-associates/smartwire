@@ -298,20 +298,21 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         }
         String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","TABLE_TYPE","REMARKS"};
         java.util.List<String[]> rows = new java.util.ArrayList<>();
+        // #504: REMARKS is the catalog DESCRIPTION (COMMENT ON). It was always NULL.
         try {
             if (wantTables) {
                 WireConnection.Result r = catalogQuery(catalog, "_v_table",
-                    "SELECT database, schema, tablename FROM " + FROM + " WHERE objtype='TABLE'"
+                    "SELECT database, schema, tablename, description FROM " + FROM + " WHERE objtype='TABLE'"
                     + like("schema", schemaPattern) + like("tablename", tableNamePattern)
                     + " ORDER BY tablename");
-                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "TABLE", null});
+                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "TABLE", row[3]});
             }
             if (wantViews) {
                 WireConnection.Result r = catalogQuery(catalog, "_v_view",
-                    "SELECT database, schema, viewname FROM " + FROM + " WHERE 1=1"
+                    "SELECT database, schema, viewname, description FROM " + FROM + " WHERE 1=1"
                     + like("schema", schemaPattern) + like("viewname", tableNamePattern)
                     + " ORDER BY viewname");
-                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", null});
+                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", row[3]});
             }
         } catch (IOException e) {
             throw new SQLException("getTables failed: " + e.getMessage(), e);
@@ -328,7 +329,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "IS_NULLABLE","SCOPE_CATALOG","SCOPE_SCHEMA","SCOPE_TABLE","SOURCE_DATA_TYPE",
             "IS_AUTOINCREMENT","IS_GENERATEDCOLUMN"};
         return mappedCatalog(catalog, "_v_relation_column",
-            "SELECT name, attname, format_type, attnum, attnotnull, schema, database"
+            // #504: DESCRIPTION gives REMARKS and COLDEFAULT gives COLUMN_DEF, as
+            // the catalog text (e.g. 7, 'zz'::"NVARCHAR", NOW()). Both were always NULL.
+            "SELECT name, attname, format_type, attnum, attnotnull, schema, database, description, coldefault"
             + " FROM " + FROM + " WHERE 1=1"
             + like("schema", schemaPattern) + like("name", tableNamePattern) + like("attname", columnNamePattern)
             + " ORDER BY name, attnum",
@@ -344,8 +347,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 boolean notNull = "t".equalsIgnoreCase(r[4]);
                 return new String[]{ r[6], r[5], r[0], r[1],
                     String.valueOf(jdbc), fmt, size, null, digits, "10",
-                    String.valueOf(notNull ? columnNoNulls : columnNullable), null,
-                    null, null, null, isText(jdbc) ? size : null, r[3],
+                    String.valueOf(notNull ? columnNoNulls : columnNullable), r[7],
+                    r[8], null, null, isText(jdbc) ? size : null, r[3],
                     notNull ? "NO" : "YES", null, null, null, null, "NO", "NO" };
             });
     }
