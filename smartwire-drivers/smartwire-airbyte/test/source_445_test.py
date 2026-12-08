@@ -66,6 +66,7 @@ for line in text.splitlines():
     json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 assert N38 in text and N3810 in text, text
 recs = [m["record"]["data"] for m in msgs if m["type"] == "RECORD"]
+assert recs[0]["TS"] == "2020-02-29T12:00:00.5", recs[0]
 assert recs[0]["F"] is None and recs[1]["F"] is None, recs
 assert recs[1]["N"] == -0.5 and recs[1]["M"] == 0, recs
 assert json.loads(text.splitlines()[0], parse_int=str)["record"]["data"]["N"] == N38

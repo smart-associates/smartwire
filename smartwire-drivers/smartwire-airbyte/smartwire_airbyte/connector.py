@@ -287,6 +287,10 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
+    if oid in _TS:
+        # format date-time promises ISO 8601 / RFC 3339 text, which needs
+        # a "T" between the date and the time. NPS sends a space.
+        return v.replace(" ", "T", 1)
     return v
 
 
