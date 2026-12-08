@@ -910,17 +910,21 @@ func parseOpts(name string, o values) error {
 			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
 		}
 
-		// Skip any whitespace after the =
-		if r, ok = s.SkipSpaces(); !ok {
-			// If we reach the end here, the last value is just an empty string as per libpq.
-			o[string(keyRunes)] = ""
-			break
-		}
-
+		// N4: check the word after a bare password here, before any branch
+		// stores it. The end-of-text branch below stored it as a key, and
+		// the unknown-key error showed it (security review of PR #272).
 		key := string(keyRunes)
 		if afterBarePassword && !connKeys[key] {
 			return errBarePassword()
 		}
+
+		// Skip any whitespace after the =
+		if r, ok = s.SkipSpaces(); !ok {
+			// If we reach the end here, the last value is just an empty string as per libpq.
+			o[key] = ""
+			break
+		}
+
 		afterBarePassword = key == "password" && r != '\''
 		if r != '\'' {
 			for !unicode.IsSpace(r) {
@@ -953,7 +957,7 @@ func parseOpts(name string, o values) error {
 			}
 		}
 
-		o[string(keyRunes)] = string(valRunes)
+		o[key] = string(valRunes)
 	}
 
 	// #226: doc.go (as in IBM nzgo) documents the key additionalLogPath,

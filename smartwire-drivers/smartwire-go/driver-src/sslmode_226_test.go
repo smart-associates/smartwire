@@ -199,6 +199,12 @@ func TestUnquotedPasswordIsNotEchoed226(t *testing.T) {
 		"host=h user=u password=abc s3cr=t9 dbname=d",
 		"host=h user=u password=abc s3crt9 dbname=d",
 		"host=h user=u password=abc s3crt9",
+		// Security review: the text ends right after '='. The end-of-text
+		// branch stored the fragment as a key before the check ran, and the
+		// unknown-key error showed it.
+		"host=h user=u password=abc s3cr=",
+		"host=h user=u password=abc s3cr=   ",
+		"password=abc s3cr= host=h",
 	} {
 		_, err := NewConnector(dsn)
 		if err == nil {
