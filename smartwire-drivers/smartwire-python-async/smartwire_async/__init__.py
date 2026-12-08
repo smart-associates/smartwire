@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import logging
 import os as _os
+import re
 import ssl as _ssl
 import sys as _sys
 import struct
@@ -134,6 +135,25 @@ class SmartWireError(Exception):
         self.sqlstate = sqlstate
 
 
+class CommitOutcomeUnknownError(SmartWireError):
+    """#246: the connection was lost during the COMMIT round trip (EOF, a
+    reset, a broken pipe) before the server's COMMIT or ROLLBACK tag
+    arrived. The server may have committed before the link went down, and
+    the answer was lost with it, so nobody can know the outcome. Read the
+    data again before you run the transaction again. sqlstate 08007
+    (connection failure during transaction resolution), the same name and
+    sqlstate as smartwire-python (#242) and JDBC."""
+
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None):
+        super().__init__(message, results=results, sqlstate="08007")
+
+
+def _link_lost(exc: BaseException) -> bool:
+    """#246: True for an exception that means the link to the server is
+    lost: EOF (IncompleteReadError is an EOFError) or a socket error."""
+    return isinstance(exc, (EOFError, OSError))
+
+
 # #156: NPS answers every statement after an error in a transaction with the
 # tag "*ABORT STATE*" and NO error, and answers COMMIT with the tag "COMMIT"
 # while it rolls back. ReadyForQuery has no transaction-status byte. So the
@@ -143,6 +163,9 @@ _ABORT_STATE = "*ABORT STATE*"
 _TX_ABORTED = ("the transaction is aborted because an earlier statement failed; roll back"
                " (rollback() or ROLLBACK) before the next statement")
 _TX_ROLLED_BACK = "the transaction was rolled back, not committed: a statement in it failed"
+_COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outcome is unknown;"
+                   " the server may have committed the transaction. Read the data again before"
+                   " you retry")
 
 
 @dataclass
@@ -417,6 +440,9 @@ class Connection:
         # #156: transaction state, from the command tags (see _ABORT_STATE).
         self._in_tx = False
         self._tx_failed = False
+        # #246: the COMMIT and ROLLBACK tags of the last call. They show what
+        # the server did when the link goes down in the middle of an answer.
+        self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         # #156 (class F): one call at a time. A second task fails fast with
         # "connection busy" BEFORE it writes, so answers never interleave.
         self._busy = False
@@ -710,6 +736,7 @@ class Connection:
 
     async def _exec(self, sql: str) -> List[Result]:
         """The transaction gate and one simple query. The caller holds _busy."""
+        self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         if self._tx_failed:
             # #156: the server would ignore the statement (*ABORT STATE*),
             # and a COMMIT would roll back. Send nothing that can read as
@@ -720,7 +747,45 @@ class Connection:
                 raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
             if kw != "ROLLBACK":
                 raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
-        return await self._run(sql)
+        commits, rollbacks = _tx_end_statements(sql)
+        if not commits:
+            return await self._run(sql)
+        return await self._run_commit_text(sql, commits, rollbacks)
+
+    async def _run_commit_text(self, sql: str, commits: int, rollbacks: int) -> List[Result]:
+        """#246: SQL text with a COMMIT statement (COMMIT, COMMIT WORK, END)
+        gets the checks of commit(). The server answers each COMMIT or
+        ROLLBACK statement with one tag COMMIT or ROLLBACK. When the answer
+        has more ROLLBACK tags than the text has ROLLBACK statements, the
+        server answered a COMMIT with ROLLBACK (a server-side abort that the
+        driver did not see): the transaction is rolled back, so raise
+        sqlstate 40000. When the link is lost before every COMMIT and
+        ROLLBACK statement got its tag, the server may have committed:
+        raise CommitOutcomeUnknownError (08007), and send nothing more."""
+        try:
+            results = await self._run(sql)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if isinstance(e, SmartWireError) and e.sqlstate in ("40000", "08007"):
+                raise
+            done = getattr(e, "results", None)
+            tags = self._tx_end_tags
+            if tags["ROLLBACK"] > rollbacks:
+                raise SmartWireError(f"COMMIT was answered with ROLLBACK, then the statement failed"
+                                     f" ({e}): the transaction is rolled back, not committed",
+                                     sqlstate="40000", results=done) from e
+            if (self._closed or _link_lost(e)) and tags["COMMIT"] + tags["ROLLBACK"] < commits + rollbacks:
+                _log.warning("smartwire_async: the connection to %s was lost during COMMIT (%r):"
+                             " the commit outcome is unknown", self.host, e)
+                if not self._closed:
+                    self._abandon()   # an OSError: the socket is dead
+                raise CommitOutcomeUnknownError(_COMMIT_UNKNOWN.format(e), results=done) from e
+            raise
+        if self._tx_end_tags["ROLLBACK"] > rollbacks:
+            raise SmartWireError("COMMIT was answered with ROLLBACK: the transaction is rolled back,"
+                                 " not committed", sqlstate="40000", results=results)
+        return results
 
     # ---- cancel and drain (#188) --------------------------------------------
 
@@ -956,6 +1021,7 @@ class Connection:
                     elif head == "BEGIN":
                         self._in_tx, self._tx_failed = True, False
                     elif head in ("COMMIT", "ROLLBACK"):
+                        self._tx_end_tags[head] += 1   # #246: what the server did
                         if head == "COMMIT" and any("COMMIT ignored" in n for n in res.notices):
                             commit_ignored = True
                         self._in_tx = self._tx_failed = False
@@ -1027,7 +1093,17 @@ class Connection:
     async def commit(self) -> None:
         """Commit the open transaction. If a statement in it failed, send
         ROLLBACK and raise (sqlstate 40000): nothing reads as committed.
-        With no open transaction, do nothing (auto-commit already ran)."""
+        With no open transaction, do nothing (auto-commit already ran).
+
+        #246: the server answers COMMIT with ROLLBACK (or with the notice
+        "COMMIT ignored", #282) or with an error: raise sqlstate 40000. The
+        connection is lost before the answer's tag arrived: raise
+        CommitOutcomeUnknownError (sqlstate 08007), because the server may
+        have committed. The driver never sends ROLLBACK on a dead socket."""
+        if self._closed:
+            # #246: a lost link already ended the transaction state. Without
+            # this check commit() returned as if it committed.
+            raise SmartWireError("connection closed: commit() sent nothing")
         if not self._in_tx:
             return
         if self._tx_failed:
@@ -1035,9 +1111,18 @@ class Connection:
             raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
         try:
             await self.query_all("COMMIT")
-        except SmartWireError as e:
-            if e.sqlstate == "40000":
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # _exec has classified a ROLLBACK tag (40000) and a lost link
+            # before the tag (08007), see _run_commit_text.
+            if isinstance(e, SmartWireError) and e.sqlstate in ("40000", "08007"):
                 raise
+            if self._tx_end_tags["COMMIT"]:
+                # The tag COMMIT arrived, then the link failed: the server
+                # committed. A dead connection fails at its next use.
+                _log.warning("smartwire_async: COMMIT was committed, then the answer failed: %r", e)
+                return
             if self._in_tx and not self._closed:
                 await self.query_all("ROLLBACK")
             raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
@@ -1525,6 +1610,36 @@ def _placeholder_positions(sql: str) -> list:
     with doubled-quote escapes), -- comments and /* */ comments (#80).
     An unterminated literal, identifier or block comment, or a nested
     /*, raises SmartWireError: the server lexer decides, never a guess."""
+    return _code_positions(sql, "?")
+
+
+_TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
+
+
+def _tx_end_statements(sql: str) -> Tuple[int, int]:
+    """#246: (number of COMMIT statements, number of ROLLBACK statements)
+    of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
+    and ABORT as ROLLBACK. Statements are split at each ';' outside
+    literals, quoted identifiers and comments. When the text cannot be
+    split (an unterminated literal), only its first keyword counts."""
+    # Fast path: most SQL has no COMMIT or END word, and a scan of a large
+    # statement (a long INSERT ... VALUES) costs time on every call.
+    if not _TX_END_WORD_RE.search(sql):
+        return (0, 0)
+    try:
+        cuts = _code_positions(sql, ";")
+        starts = [0] + [k + 1 for k in cuts]
+        keywords = [_first_keyword(sql[k:]) for k in starts]
+    except SmartWireError:
+        keywords = [_first_keyword(sql)]
+    commits = sum(1 for k in keywords if k in ("COMMIT", "END"))
+    rollbacks = sum(1 for k in keywords if k in ("ROLLBACK", "ABORT"))
+    return (commits, rollbacks)
+
+
+def _code_positions(sql: str, chars: str) -> list:
+    """Indexes of each character of `chars` outside literals, quoted
+    identifiers and comments. The rules of _placeholder_positions."""
     pos, i, n = [], 0, len(sql)
     while i < n:
         c = sql[i]
@@ -1551,7 +1666,7 @@ def _placeholder_positions(sql: str) -> list:
                 raise SmartWireError(f"nested /* comment at offset {i}")
             i = k + 2
         else:
-            if c == "?":
+            if c in chars:
                 pos.append(i)
             i += 1
     return pos

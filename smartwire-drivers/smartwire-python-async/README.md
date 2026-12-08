@@ -69,6 +69,14 @@ answers `COMMIT` with a rollback, with no error. The driver therefore:
 - answers `COMMIT` (API or SQL text) with a `ROLLBACK` and raises with
   `sqlstate` `40000`.
 
+A `COMMIT` (API or SQL text, also `COMMIT WORK` and `END`) whose answer has
+the tag `ROLLBACK` or the notice `COMMIT ignored` raises with `sqlstate`
+`40000`: the server rolled back. When the connection is lost before the
+`COMMIT` answer arrives, the driver raises `CommitOutcomeUnknownError`
+(`sqlstate` `08007`): the server may have committed. Read the data again
+before you run the transaction again. The driver sends nothing on the dead
+connection. `commit()` on a closed connection raises.
+
 ## Cancel and timeout
 
 `asyncio.wait_for(conn.query(sql), timeout)` and a task cancel stop the
