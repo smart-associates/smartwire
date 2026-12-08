@@ -19,14 +19,14 @@ public class Float268Test {
 
     public static void main(String[] args) throws Exception {
         // A value that fits a numeric constant keeps the bare form (the #46 leading blank too).
-        lit("ordinary double", 12.5d, " 12.5");
+        lit("ordinary double (#358: always the cast)", 12.5d, " CAST('12.5' AS DOUBLE PRECISION)");
         lit("ordinary float", 0.1f, " 0.1");
         lit("negative float", -123.456f, " -123.456");
         lit("float 1E-10", 1e-10f, " 1.0E-10");
-        lit("double 1/3", 1.0 / 3.0, " 0.3333333333333333");
-        lit("double with 38 plain digits (17 significant, scale 38)", 1.2345678901234567E-22, " " + 1.2345678901234567E-22);
-        lit("double with 38 integer digits", 1.2345678901234567E37, " " + 1.2345678901234567E37);
-        lit("zero", 0.0d, " 0.0");
+        lit("double 1/3", 1.0 / 3.0, " CAST('0.3333333333333333' AS DOUBLE PRECISION)");
+        lit("double with 38 plain digits (17 significant, scale 38)", 1.2345678901234567E-22, " CAST('" + 1.2345678901234567E-22 + "' AS DOUBLE PRECISION)");
+        lit("double with 38 integer digits", 1.2345678901234567E37, " CAST('" + 1.2345678901234567E37 + "' AS DOUBLE PRECISION)");
+        lit("zero", 0.0d, " CAST('0.0' AS DOUBLE PRECISION)");
 
         // Past 38 plain digits: a cast of the exact text to DOUBLE PRECISION.
         lit("Double.MAX_VALUE", Double.MAX_VALUE, " CAST('1.7976931348623157E308' AS DOUBLE PRECISION)");
