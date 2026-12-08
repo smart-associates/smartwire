@@ -1432,9 +1432,14 @@ class Cursor():
             making up a row.  If no more rows are available, an empty sequence
             will be returned.
         """
+        size = self.arraysize if num is None else num
+        # #407: islice raises a bare ValueError for a negative size. Raise
+        # the DB-API error instead.
+        if isinstance(size, int) and not isinstance(size, bool) and size < 0:
+            raise ProgrammingError(
+                "fetchmany size must not be negative: %r" % (size,))
         try:
-            return tuple(
-                islice(self, self.arraysize if num is None else num))
+            return tuple(islice(self, size))
         except TypeError:
             raise ProgrammingError("attempting to use unexecuted cursor")
 
@@ -1479,6 +1484,9 @@ class Cursor():
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
         self._c = None
+        # #407: a closed cursor must not hand out the rows it still holds.
+        self._cached_rows.clear()
+        self._pending_sets = deque()
 
     def __iter__(self):
         """A cursor object is iterable to retrieve the rows from a query.
@@ -1501,6 +1509,10 @@ class Cursor():
         pass
 
     def __next__(self):
+        # #407: PEP 249 says every operation on a closed cursor raises an
+        # Error. execute() already does; fetch must as well.
+        if self._c is None:
+            raise InterfaceError("Cursor closed")
         try:
             return self._cached_rows.popleft()
         except IndexError:
@@ -1512,7 +1524,8 @@ class Cursor():
                 raise StopIteration()
 
     def clear(self):
-        self.arraysize = 1
+        # #407: arraysize is a setting of the application (PEP 249). It
+        # survives execute(); only __init__ sets the default of 1.
         self.ps = None
         self._row_count = -1
         self._cached_rows.clear()
@@ -2826,6 +2839,9 @@ class Connection():
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
+        # #407: a closed connection gives no cursor (PEP 249). Before, the
+        # error came late, at the first execute().
+        self._check_open()
         return Cursor(self)
 
     # Transactions (#146, #154). With autocommit=True (the default) NPS
