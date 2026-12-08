@@ -89,7 +89,8 @@ defmodule SmartWire do
   Open a connection. Options: `:host` (required), `:database` (required),
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
-  2 prefer TLS, 3 only TLS), `:local_data_dir` (default none), `:timeout`
+  2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
+  any network I/O, #238), `:local_data_dir` (default none), `:timeout`
   (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false).
 
@@ -143,7 +144,16 @@ defmodule SmartWire do
     # refuse before any I/O. Level 0 asks for TLS like level 2.
     level = if require_fs and level == 0, do: 2, else: level
 
-    with :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+    # (#238) Only 0..3 exist. Any other value went to the server as is (-1 as
+    # 0xFFFFFFFF), after the TCP connect and the database name. Refuse it
+    # before any network I/O, with a reason the caller can act on.
+    level_ok =
+      if level in 0..3 and is_integer(level),
+        do: :ok,
+        else: {:error, "security_level must be 0, 1, 2 or 3, got #{inspect(level)}; nothing was sent"}
+
+    with :ok <- level_ok,
+         :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true], 10_000) do
