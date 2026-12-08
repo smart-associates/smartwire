@@ -5,8 +5,8 @@ import java.util.*;
 
 /**
  * Live proof for #357: the binary row decoder gives the server text for
- * INTERVAL, DATE, TIMESTAMP and NCHAR, and getDate/getTimestamp refuse a BC
- * value. Each value is stored in table SW357_T (dropped at the end) so the
+ * INTERVAL, DATE, TIMESTAMP and NCHAR, and getDate/getTimestamp return a BC
+ * value with ERA=BC (#359). Each value is stored in table SW357_T (dropped at the end) so the
  * rows come back as dbos tuples; V::VARCHAR(100) is the server text.
  * Env: SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB (default SWTEST).
  */
@@ -46,9 +46,10 @@ public class Decode357E2E {
                             String exp = want.equals("0044-03-15 10:00 BC") ? "0044-03-15 10:00:00 BC" : want;
                             check(label, cs[0] + " " + cs[1] + " -> [" + got + "] server [" + want + "]", exp.equals(got));
                             if (want.endsWith(" BC")) {
-                                check(label, cs[0] + " " + cs[1] + " getDate refuses BC (22007)", throws22007(() -> rs.getDate(1)));
-                                check(label, cs[0] + " " + cs[1] + " getTimestamp refuses BC (22007)", throws22007(() -> rs.getTimestamp(1)));
-                                check(label, cs[0] + " " + cs[1] + " getObject refuses BC (22007)", throws22007(() -> rs.getObject(1)));
+                                // #359 (owner decision): the BC value, with ERA=BC; #357 threw 22007.
+                                check(label, cs[0] + " " + cs[1] + " getDate is BC", isBc(rs.getDate(1)));
+                                check(label, cs[0] + " " + cs[1] + " getTimestamp is BC", isBc(rs.getTimestamp(1)));
+                                check(label, cs[0] + " " + cs[1] + " getObject is BC", isBc((java.util.Date) rs.getObject(1)));
                             }
                         }
                     } finally { exec(c, "DROP TABLE SW357_T IF EXISTS"); }
@@ -59,10 +60,10 @@ public class Decode357E2E {
         System.exit(failed > 0 ? 1 : 0);
     }
 
-    interface Get { Object get() throws SQLException; }
-    static boolean throws22007(Get g) {
-        try { Object o = g.get(); System.out.println("    returned " + o); return false; }
-        catch (SQLException e) { return "22007".equals(e.getSQLState()); }
+    static boolean isBc(java.util.Date d) {
+        GregorianCalendar g = new GregorianCalendar();
+        g.setTime(d);
+        return g.get(Calendar.ERA) == GregorianCalendar.BC;
     }
     static void exec(Connection c, String s) throws SQLException { try (Statement st = c.createStatement()) { st.execute(s); } }
     static void check(String h, String what, boolean ok) {
