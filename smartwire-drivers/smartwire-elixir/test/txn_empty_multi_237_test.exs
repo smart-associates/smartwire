@@ -107,6 +107,11 @@ defmodule FakeNps237 do
     cond do
       String.starts_with?(sql, "set ") -> {ctag("SET VARIABLE"), true}
       sql == "emptyi" -> {msg("I", <<0>>), true}
+      # 'x' (parser abort) with its marker and int32, then the E and Z that
+      # follow it on the wire: a driver that does not close reads them later
+      sql == "xframe" -> {"x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32>> <> err("parser abort"), false}
+      # a row descriptor that says 1 column and has no column: a MatchError
+      sql == "badt" -> {msg("T", <<1::16>>) <> ctag("SELECT"), true}
       sql == "aborttag" -> {notice("current transaction is aborted") <> ctag("*ABORT STATE*"), true}
       String.starts_with?(sql, "rollback") ->
         set.(%{in_tx: false, aborted: false, pending: 0})
@@ -245,4 +250,21 @@ check.(val.("select 5 as a") == [["5"]], "the connection must stay in step")
 IO.puts("ok #237 query_multi returns every result in order; an error in the middle is an error")
 
 SmartWire.close(c)
+
+# 9. A failure before 'Z' that is not a cancel (an 'x' frame, an unknown or
+# malformed frame) leaves the stream at an unknown position. The driver must
+# close the connection, so a later call never reads the answer of an older one.
+for {bad, what} <- [{"xframe", "an 'x' frame"}, {"badt", "a malformed 'T' frame (MatchError)"}] do
+  {:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+  r = SmartWire.query(c, bad)
+  check.(match?({:error, m} when is_binary(m), r) and String.ends_with?(elem(r, 1), "the connection is closed"),
+         "#{what}: an error that ends with 'the connection is closed' expected, got #{inspect(r)}")
+  for _ <- 1..2 do
+    r = SmartWire.query(c, "select 1 as a")
+    check.(match?({:error, "connection is closed"}, r), "after #{what}: 'connection is closed' expected, got #{inspect(r)}")
+  end
+  SmartWire.close(c)
+  IO.puts("ok #237 #{what} closes the connection; later calls get 'connection is closed'")
+end
+
 IO.puts("ALL #237 TESTS PASSED")

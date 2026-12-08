@@ -330,6 +330,15 @@ defmodule SmartWire do
     rescue
       e in Error ->
         cond do
+          !Process.get({__MODULE__, :cancelled}) and Process.get({__MODULE__, :busy}) ->
+            # (#237, as C sw_close_broken) The SQL was sent, but a failure
+            # before 'Z' (an 'x' frame, an unknown or malformed frame, a local
+            # file error) left the stream at an unknown position. Close, so
+            # that no later call reads the answer of this one. The server
+            # rolls back an open transaction when the session ends.
+            close_now(conn)
+            {:error, "#{e.message}; the connection is closed"}
+
           !Process.get({__MODULE__, :cancelled}) ->
             {:error, e.message}
 
@@ -341,6 +350,19 @@ defmodule SmartWire do
 
           true ->
             after_cancel(conn, sql, e.message)
+        end
+
+      e ->
+        # (#237 review) Any other exception (a MatchError on a malformed
+        # frame, a failed File.open) after the send also leaves the stream
+        # out of step: close and return an error. Before the send the stream
+        # is in step, so a caller error (such as SQL that is not a binary)
+        # raises as before.
+        if Process.get({__MODULE__, :busy}) do
+          close_now(conn)
+          {:error, "#{Exception.message(e)}; the connection is closed"}
+        else
+          reraise e, __STACKTRACE__
         end
     after
       end_statement(conn)
