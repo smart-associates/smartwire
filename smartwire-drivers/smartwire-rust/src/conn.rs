@@ -84,6 +84,14 @@ const NZ_JSONPATH: i32 = 32;
 const EXTAB_SOCK_DATA: i32 = 1;
 const EXTAB_SOCK_ERROR: i32 = 2;
 const EXTAB_SOCK_DONE: i32 = 3;
+/// (#292) The whole EXTAB_ERROR frame of a failed load. Measured live on
+/// NPS 11.2 and 7.2: after the int32 status the server reads exactly 8 more
+/// bytes, whatever the two int16 lengths say. A longer frame (the old
+/// message and file name) made the server read byte 13 as a new command
+/// ("Socket command type g unknown") and end the session. These 12 bytes are
+/// the status, int16 2, "ER", int16 2, "OR". The frame carries no path and
+/// no error text (#51); the local reason stays in the local error.
+const EXTAB_ERROR_FRAME: [u8; 12] = [0, 0, 0, 2, 0, 2, b'E', b'R', 0, 2, b'O', b'R'];
 
 /// Driver error: one honest string, source-chained where relevant.
 #[derive(Debug)]
@@ -393,10 +401,11 @@ pub struct Connection {
     /// protocol carried to its normal end with the data discarded, and the
     /// statement failed once the server is ready again.
     ext_refused: Option<String>,
-    /// (#29) A load that could not read its client file. The ERROR frame is
-    /// sent, the statement reads the server's answer, and `query` then fails
-    /// with this message. The server ends the session after the frame, so
-    /// `closed` makes every later call fail at once.
+    /// (#29, #292) A load that could not read its client file. The 12-byte
+    /// ERROR frame is sent, the statement reads the server's answer ('x',
+    /// 'e', 'E', 'Z'), and `query` then fails with this local reason plus the
+    /// server text. The connection stays open. Only a lost link or the guard
+    /// deadline closes it.
     ext_load_error: Option<String>,
     closed: bool,
     /// (#158) NoticeResponse texts of the last statement, oldest first.
@@ -455,9 +464,6 @@ impl Write for ClosedStream {
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
-
-/// Fixed text of the EXTAB error frame for a refused load (never a reason).
-const EXT_REFUSED_MSG: &str = "external table path refused by client policy";
 
 // (#65) Bounds on server-supplied sizes. A violation is a protocol error: the
 // call returns Err and the connection is closed, never a panic.
@@ -1440,13 +1446,24 @@ impl Connection {
         }
         self.reached_ready = false;
         let result = self.query_inner(sql).map(|()| std::mem::take(&mut self.results));
-        // (#29) The load could not read its client file. The server ends the
-        // session after our ERROR frame, so the result of the statement is
-        // its "rolled back" error or the closed socket; the file error is the
-        // cause. Close the stream so the next call fails at once.
+        // (#29, #292) The load could not read its client file. The cause is
+        // the local reason. The server answered the 12-byte ERROR frame with
+        // its own text ("Transaction rolled back by client") and 'Z', so the
+        // stream is in step and the connection stays open. When the answer
+        // did not reach 'Z' (a lost link, or the guard deadline), the stream
+        // position is unknown: close it.
         if let Some(why) = self.ext_load_error.take() {
-            self.close_stream();
-            return Err(Error(why));
+            let server = match &result {
+                Err(e) => format!(" Server: {}", e.0),
+                Ok(_) => String::new(),
+            };
+            if !self.reached_ready {
+                self.close_stream();
+                return Err(Error(format!("{why}.{server} The server did not finish its answer, \
+                                          so the driver closed the connection.")));
+            }
+            self.results.clear();
+            return Err(Error(format!("{why}.{server}")));
         }
         // (#65, #158) An error before 'Z' (a malformed message, an unknown
         // message type, 'D' before 'T', a server cancel, an I/O error) leaves
@@ -1728,7 +1745,13 @@ impl Connection {
                 b'l' => self.ext_load_file()?,
                 b'x' => {
                     self.read_n(4)?;
-                    return Err(Error("external table: cancelled by server (parser abort)".into()));
+                    // (#292) After a failed load the server answers with 'x',
+                    // then the log exchange 'e', then 'E' and 'Z'. Read on to
+                    // 'Z' and keep the connection. Without a failed load,
+                    // 'x' is still a parser abort (#237).
+                    if self.ext_load_error.is_none() {
+                        return Err(Error("external table: cancelled by server (parser abort)".into()));
+                    }
                 }
                 b'e' => self.ext_receive_log_file()?,
                 other => return Err(Error(format!("unexpected message type 0x{other:02x}"))),
@@ -1886,7 +1909,7 @@ impl Connection {
         // (#65) The block size comes from the wire: bound it before the allocation.
         if block_size < 1 || block_size > MAX_EXT_BLOCK {
             let why = format!("load: bad block size {block_size}");
-            return self.ext_load_failed(why.clone(), &why, &path);
+            return self.ext_load_failed(why);
         }
         let block_size = block_size as usize;
         let load_from = match self.checked_ext_path(&path) {
@@ -1899,15 +1922,14 @@ impl Connection {
                 // The detailed reason stays in the local error.
                 let why = self.ext_refused.take()
                     .unwrap_or_else(|| "external-table path refused".to_string());
-                return self.ext_load_failed(why, EXT_REFUSED_MSG, &path);
+                return self.ext_load_failed(why);
             }
         };
         let mut file = match self.open_ext_file(&load_from, true) {
             Ok(f) => f,
             // GH #51: a policy refusal answers with the EXTAB error frame, never DONE.
-            Err(OpenFail::Violation(why)) => return self.ext_load_failed(why, EXT_REFUSED_MSG, &path),
-            Err(OpenFail::Io(e)) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}"),
-                                                  &e.to_string(), &load_from),
+            Err(OpenFail::Violation(why)) => return self.ext_load_failed(why),
+            Err(OpenFail::Io(e)) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}")),
         };
         let mut buf = vec![0u8; block_size];
         loop {
@@ -1916,8 +1938,7 @@ impl Connection {
             while off < block_size {
                 let n = match file.read(&mut buf[off..]) {
                     Ok(n) => n,
-                    Err(e) => return self.ext_load_failed(
-                        format!("load: read error on {load_from}: {e}"), &e.to_string(), &load_from),
+                    Err(e) => return self.ext_load_failed(format!("load: read error on {load_from}: {e}")),
                 };
                 if n == 0 { break; }
                 off += n;
@@ -1934,21 +1955,17 @@ impl Connection {
         Ok(())
     }
 
-    /// (#29) Answer the server's load request with ERROR + message + object,
-    /// each string with an int16 length, the same frame as the server's own
-    /// ERROR. Without it the statement waited for ever. DONE would read as an
-    /// empty file. The statement's loop then reads the server's answer;
-    /// `query` raises `error` and closes the connection.
-    fn ext_load_failed(&mut self, error: String, msg: &str, obj: &str) -> Result<()> {
-        let mut frame = EXTAB_SOCK_ERROR.to_be_bytes().to_vec();
-        for s in [msg, obj] {
-            let b = &s.as_bytes()[..s.len().min(32767)];
-            frame.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            frame.extend_from_slice(b);
-        }
+    /// (#29, #292) Answer the server's load request with the fixed 12-byte
+    /// EXTAB_ERROR frame. Without any answer the statement waited for ever,
+    /// and DONE would read as an empty file. The statement's loop then reads
+    /// the server's answer on to 'Z'; `run_untracked` raises `error` with the
+    /// server text and keeps the connection. A guard on the read deadline
+    /// cancels at half of the drain time and at the full time, then closes.
+    fn ext_load_failed(&mut self, error: String) -> Result<()> {
         self.ext_load_error = Some(error);
-        self.s.write_all(&frame)?;
+        self.s.write_all(&EXTAB_ERROR_FRAME)?;
         self.s.flush()?;
+        if let Some(t) = &self.timer { t.borrow_mut().guard_failed_load(); }
         Ok(())
     }
 
@@ -2627,6 +2644,11 @@ mod tests {
         assert!(c.ext_load_error.as_deref().unwrap_or("").contains("symbolic link"));
     }
 
+    /// (#292) 000000020002455200024f52, the frame that NPS accepts.
+    fn hex12() -> Vec<u8> {
+        vec![0, 0, 0, 2, 0, 2, 0x45, 0x52, 0, 2, 0x4f, 0x52]
+    }
+
     #[test]
     fn load_refusal_frame_is_fixed_text_never_done() {
         // Covers the older containment refusal too: the path is outside the root.
@@ -2634,15 +2656,9 @@ mod tests {
         let outside = t.outside.clone();
         let (r, got, c) = load_from(&t, &outside);
         r.unwrap();
-        let name = outside.to_string_lossy().into_owned();
-        let msg = "external table path refused by client policy";
-        let mut want = 2i32.to_be_bytes().to_vec();                 // EXTAB_ERROR
-        want.extend_from_slice(&(msg.len() as u16).to_be_bytes());
-        want.extend_from_slice(msg.as_bytes());
-        want.extend_from_slice(&(name.len() as u16).to_be_bytes());
-        want.extend_from_slice(name.as_bytes());
+        // (#292) The frame is exactly 12 bytes: status, int16 2 "ER", int16 2 "OR".
         let mut expect = 1i32.to_be_bytes().to_vec();               // client version
-        expect.extend_from_slice(&want);
+        expect.extend_from_slice(&hex12());
         assert_eq!(got, expect, "exact frame bytes");
         assert!(c.ext_load_error.as_deref().unwrap_or("").contains("outside the configured"),
                 "the detailed reason stays local: {:?}", c.ext_load_error);
@@ -2957,12 +2973,23 @@ mod tests {
     /// (#29) A load from a missing client file must answer the server with
     /// ERROR + int16-length message + int16-length object, report the file
     /// error, and leave the connection closed.
-    #[test]
-    fn load_missing_file_sends_error_frame_and_closes() {
-        use std::io::Read;
-        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut c = fake_conn(client);
-        let fname = "/tmp/sw29_no_such_dir/missing.dat";
+    /// (#292) The server's answer to the 12-byte frame, as measured live:
+    /// 'x', the log-file exchange 'e' (an empty directory name and log
+    /// stream here), 'E' "Transaction rolled back by client", 'Z'.
+    fn failed_load_answer() -> Vec<u8> {
+        let mut f = vec![b'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];   // marker + 4 bytes
+        f.extend_from_slice(&[b'e', 0xFF, 0xFF, 0xFF, 0xFF]);
+        f.extend_from_slice(&0i32.to_be_bytes());          // directory name length 0
+        f.extend_from_slice(b"\0");                        // log file name (NUL only)
+        f.extend_from_slice(&1i32.to_be_bytes());          // log type
+        f.extend_from_slice(&0i32.to_be_bytes());          // end of the log stream
+        f.extend(error("ERROR:  Transaction rolled back by client"));
+        f.extend(ready());
+        f
+    }
+
+    /// The request of the server for a load of `fname`.
+    fn load_request(fname: &str) -> Vec<u8> {
         let mut input = vec![b'l', 0xFF, 0xFF, 0xFF, 0xFF]; // 'l' + marker
         input.extend_from_slice(&[0, 0, 0, 0]);             // pad
         input.extend_from_slice(fname.as_bytes());
@@ -2970,29 +2997,165 @@ mod tests {
         input.extend_from_slice(&1i32.to_be_bytes());       // host version
         input.extend_from_slice(&0i32.to_be_bytes());       // format
         input.extend_from_slice(&16384i32.to_be_bytes());   // block size
-        server.write_all(&input).unwrap();
-        server.shutdown(std::net::Shutdown::Write).unwrap(); // the server ends the session
+        input
+    }
 
+    /// (#29, #292) A fake server that reads EXACTLY 12 bytes after the client
+    /// version, as NPS does, and treats every later byte as a new command
+    /// ("Socket command type g unknown": it ends the session). The old frame
+    /// (message and file name) was longer, so this server closes on it; the
+    /// fix sends the 12-byte frame and the session lives on.
+    #[test]
+    fn load_missing_file_sends_12_byte_frame_and_keeps_the_connection() {
+        use std::io::Read;
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(cli);
+        let fname = "/tmp/rs292_no_such_dir/missing.dat";
+        let h = std::thread::spawn(move || {
+            let p1 = read_p(&mut srv);
+            srv.write_all(&load_request(fname)).unwrap();
+            let mut ver = [0u8; 4];
+            srv.read_exact(&mut ver).unwrap();              // the client version
+            let mut frame = [0u8; 12];
+            srv.read_exact(&mut frame).unwrap();            // exactly 12 bytes
+            srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+            let mut stray = [0u8; 1];
+            let stray_ok = matches!(srv.read(&mut stray),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+            srv.set_read_timeout(None).unwrap();
+            if !stray_ok {
+                // A stray byte: NPS ends the session here.
+                return (p1, String::new(), ver, frame, false);
+            }
+            srv.write_all(&failed_load_answer()).unwrap();
+            let p2 = read_p(&mut srv);                      // the SAME session runs the next query
+            srv.write_all(&select_answer("7")).unwrap();
+            (p1, p2, ver, frame, true)
+        });
         let err = c.query("SELECT 1").expect_err("the load must fail");
-        assert!(err.0.contains("No such file"), "file error expected: {}", err.0);
-        assert!(c.closed, "connection must be marked closed");
-        let again = c.query("SELECT 1").expect_err("a later call must fail at once");
-        assert_eq!(again.0, "connection closed");
+        assert!(err.0.contains("No such file"), "the local reason: {}", err.0);
+        assert!(err.0.contains("Transaction rolled back by client"), "the server text: {}", err.0);
+        assert!(!c.closed, "the connection must stay open");
+        assert_eq!(first_value(c.query("SELECT 7")), "7", "the next query runs in step");
+        let (p1, p2, ver, frame, no_stray) = h.join().unwrap();
+        assert!(no_stray, "the client sent a byte after the 12-byte frame");
+        assert_eq!((p1.as_str(), p2.as_str()), ("SELECT 1", "SELECT 7"));
+        assert_eq!(ver, 1i32.to_be_bytes());
+        assert_eq!(frame.to_vec(), hex12());
+    }
 
-        drop(c); // closes the client end, so the server reads to EOF
-        let mut got = Vec::new();
-        server.read_to_end(&mut got).unwrap();
-        let p_len = 5 + "SELECT 1".len() + 1;
-        assert_eq!(&got[0..1], b"P");
-        assert_eq!(&got[p_len..p_len + 4], &1i32.to_be_bytes()); // client version
-        let f = &got[p_len + 4..];
-        assert_eq!(&f[0..4], &2i32.to_be_bytes(), "EXTAB_SOCK_ERROR");
-        let ml = u16::from_be_bytes([f[4], f[5]]) as usize;
-        let msg = String::from_utf8_lossy(&f[6..6 + ml]).into_owned();
-        assert!(msg.contains("No such file"), "message: {msg}");
-        let ol = u16::from_be_bytes([f[6 + ml], f[7 + ml]]) as usize;
-        assert_eq!(&f[8 + ml..8 + ml + ol], fname.as_bytes());
-        assert_eq!(f.len(), 8 + ml + ol, "nothing else written");
+    /// (#292) A transaction: the failed load is a server error, so the
+    /// transaction is marked failed, as for any failed statement.
+    #[test]
+    fn failed_load_in_a_transaction_marks_it_failed() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(load_request("/tmp/rs292_no_such_dir/missing.dat"));
+        input.extend(failed_load_answer());
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query("SELECT 1").unwrap_err();
+        assert!(e.0.contains("No such file"), "{}", e.0);
+        assert!(!c.closed && c.in_transaction() && c.transaction_failed());
+    }
+
+    /// (#292) The server never answers: the guard cancels at half of the
+    /// deadline and at the full deadline, then the driver closes. The error
+    /// keeps the local reason.
+    #[test]
+    fn failed_load_guard_cancels_twice_then_closes() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            use std::io::Read;
+            read_p(&mut srv);
+            srv.write_all(&load_request("/tmp/rs292_no_such_dir/missing.dat")).unwrap();
+            let t0 = std::time::Instant::now();
+            let (cs1, r1) = accept_cancel(&l);
+            let at1 = t0.elapsed();
+            drop(cs1);
+            let (cs2, r2) = accept_cancel(&l);
+            let at2 = t0.elapsed();
+            drop(cs2);
+            // no answer at all; the client closes
+            let mut rest = Vec::new();
+            let _ = srv.read_to_end(&mut rest);
+            (r1, r2, at1, at2)
+        });
+        let e = c.query("SELECT 1").expect_err("no answer must fail");
+        assert!(e.0.contains("No such file"), "{}", e.0);
+        assert!(e.0.contains("closed the connection"), "{}", e.0);
+        assert!(c.closed, "the guard closes at the full deadline");
+        let (r1, r2, at1, at2) = h.join().unwrap();
+        assert_eq!((r1, r2), (CANCEL_REQ, CANCEL_REQ));
+        // drain = 1 s: first cancel at about 0.5 s, second at about 1 s
+        assert!(at1 >= std::time::Duration::from_millis(400) && at1 < std::time::Duration::from_millis(900), "{at1:?}");
+        assert!(at2 >= std::time::Duration::from_millis(900) && at2 < std::time::Duration::from_millis(2500), "{at2:?}");
+    }
+
+    /// (#292) Live, on each appliance in SMARTWIRE_TEST_HOSTS (user and
+    /// password in SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD, database
+    /// in SMARTWIRE_TEST_DB, default SWTEST). A failed local-file load keeps
+    /// the session. It creates the table SW292_RS_T and drops it at the end.
+    /// Run: `cargo test live_292 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_292_failed_load_keeps_the_session() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        let dir = std::env::temp_dir().join(format!("rs292_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.dat");
+        let good = dir.join("good.dat");
+        std::fs::write(&good, "1\n2\n3\n").unwrap();
+        let load = |f: &std::path::Path| format!(
+            "INSERT INTO SW292_RS_T SELECT * FROM EXTERNAL '{}' (a INT) USING (REMOTESOURCE 'odbc' DELIMITER '|')",
+            f.display());
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let mut c = Connection::connect(&opts).unwrap();
+            c.execute("DROP TABLE SW292_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW292_RS_T (A INT)").unwrap();
+            let count = |c: &mut Connection| first_value(c.query("SELECT COUNT(*) FROM SW292_RS_T"));
+
+            // 1. A missing file, autocommit.
+            let t0 = std::time::Instant::now();
+            let e = c.query(&load(&missing)).unwrap_err();
+            println!("[{host}] missing file: {}", e.0);
+            assert!(e.0.contains("No such file") && e.0.contains("Transaction rolled back by client"), "{host}: {}", e.0);
+            assert!(!c.closed, "{host}: the session stays open");
+            assert_eq!(first_value(c.query("SELECT 7")), "7", "{host}: the same session runs on");
+            assert_eq!(count(&mut c), "0", "{host}: no row stored");
+            assert!(t0.elapsed().as_secs() < 5, "{host}: no deadline wait: {:?}", t0.elapsed());
+
+            // 2. Inside a transaction: failed, and ROLLBACK ends it.
+            c.begin().unwrap();
+            c.execute("INSERT INTO SW292_RS_T VALUES (1)").unwrap();
+            assert!(c.query(&load(&missing)).is_err(), "{host}");
+            assert!(c.transaction_failed(), "{host}");
+            c.rollback().unwrap();
+            assert_eq!(count(&mut c), "0", "{host}: the row of the failed transaction is not stored");
+
+            // 3. A refusal by local_data_dir: the same frame, the session kept.
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let mut o2 = opts.clone();
+            o2.local_data_dir = Some(root.to_string_lossy().into_owned());
+            let mut c2 = Connection::connect(&o2).unwrap();
+            let e = c2.query(&load(&good)).unwrap_err();
+            println!("[{host}] refused: {}", e.0);
+            assert!(e.0.contains("outside") && e.0.contains("Transaction rolled back by client"), "{host}: {}", e.0);
+            assert!(!c2.closed, "{host}");
+            assert_eq!(first_value(c2.query("SELECT 8")), "8", "{host}: usable after the refusal");
+
+            // 4. Control: a good load stores 3 rows.
+            assert_eq!(c.execute(&load(&good)).unwrap(), 3, "{host}");
+            c.execute("DROP TABLE SW292_RS_T").unwrap();
+            println!("[{host}] PASS: 12-byte frame, session kept, SW292_RS_T dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- (#65) malformed server frames return Err, never panic --------------
