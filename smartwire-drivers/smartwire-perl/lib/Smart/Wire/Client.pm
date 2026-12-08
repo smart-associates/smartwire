@@ -147,8 +147,77 @@ use constant FS_NEEDS_TLS =>
   . '(or the security level allows cleartext); the connection was closed before '
   . 'authentication.';
 
+# ---- TCP keepalive (#257) -----------------------------------------------------
+# NPS sends no signal when a connection dies. SO_KEEPALIVE alone waits for the
+# OS default before the first probe (7200 s on Linux and macOS), so a dead peer
+# of an idle connection stayed unknown for more than 2 hours. Idle 60 s plus 4
+# probes 15 s apart find it in about 2 minutes. The names and defaults are those
+# of the Python driver. The bounds are the Linux limits: a larger value would
+# fail in setsockopt after the connect.
+use constant TCP_KEEPALIVE_OPTIONS => (
+    [tcp_keepalive_idle => 60, 32767], [tcp_keepalive_interval => 15, 32767],
+    [tcp_keepalive_count => 4, 127]);
+use constant MACOS_TCP_KEEPALIVE => 0x10;    # <netinet/tcp.h>
+
+# Check the keepalive options before any network I/O. Returns undef when
+# keepalive is off, or [idle, interval, count] when it is on.
+sub _keepalive_options {
+    my %o = @_;
+    my $on = defined $o{tcp_keepalive} ? _bool_option('tcp_keepalive', $o{tcp_keepalive}) : 1;
+    my @v;
+    for my $d (TCP_KEEPALIVE_OPTIONS) {
+        my ($name, $default, $top) = @$d;
+        my $x = $o{$name} // $default;
+        Carp::croak("$name must be an integer from 1 to $top (got '$x'); no connection was opened")
+            unless !ref $x && $x =~ /\A\s*\+?(\d+)\s*\z/ && $1 >= 1 && $1 <= $top;
+        push @v, $1 + 0;
+    }
+    return $on ? \@v : undef;
+}
+
+# The numeric value of a Socket constant, or undef where the platform has none.
+sub _socket_const {
+    my ($name, $sockmod) = @_;
+    my $f = $sockmod->can($name) or return undef;
+    return eval { $f->() };
+}
+
+# Turn keepalive on and set idle (s), interval (s) and probe count on a TCP
+# socket. Returns the option names that the platform cannot set; they keep
+# the OS default, and a warning names them.
+#   Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+#   macOS: TCP_KEEPALIVE is the idle time (0x10 when Socket lacks the name);
+#          TCP_KEEPINTVL and TCP_KEEPCNT.
+#   Windows: Perl's Socket module has none of the three, and Perl has no
+#   WSAIoctl for SIO_KEEPALIVE_VALS. So only SO_KEEPALIVE is set and the
+#   Windows default applies (2 h idle, 1 s interval).
+sub _set_tcp_keepalive {
+    my ($sock, $idle, $interval, $count, $os, $sockmod) = @_;
+    $os //= $^O;
+    $sockmod //= 'Socket';
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_KEEPALIVE(), 1)
+        or Carp::croak("setsockopt SO_KEEPALIVE: $!");
+    my $tcp = Socket::IPPROTO_TCP();
+    my $idle_opt = _socket_const('TCP_KEEPIDLE', $sockmod);
+    $idle_opt = _socket_const('TCP_KEEPALIVE', $sockmod) // MACOS_TCP_KEEPALIVE
+        if !defined $idle_opt && $os eq 'darwin';
+    my @want = (['tcp_keepalive_idle', $idle_opt, $idle],
+                ['tcp_keepalive_interval', _socket_const('TCP_KEEPINTVL', $sockmod), $interval],
+                ['tcp_keepalive_count', _socket_const('TCP_KEEPCNT', $sockmod), $count]);
+    my @missing;
+    for my $w (@want) {
+        my ($name, $opt, $v) = @$w;
+        if (!defined $opt) { push @missing, $name; next }
+        setsockopt($sock, $tcp, $opt, $v) or Carp::croak("setsockopt $name: $!");
+    }
+    warn "smartwire: WARNING - TCP keepalive: this platform ($os) cannot set "
+       . join(', ', @missing) . "; the OS default applies\n" if @missing;
+    return @missing;
+}
+
 sub connect {
     my ($class, %o) = @_;
+    my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $lvl = $o{security_level} // 0;
     # #238: the level goes on the wire as an unsigned 32-bit number, so -1
@@ -190,6 +259,8 @@ sub connect {
         Proto    => 'tcp',
     ) or Carp::croak("connect $o{host}: $!");
     $sock->sockopt(Socket::TCP_NODELAY(), 1);
+    # #257: a dead peer of an idle connection is found by keepalive probes.
+    _set_tcp_keepalive($sock, @$keepalive) if $keepalive;
     binmode $sock;
     $self->{s} = $sock;
     # #188: the cancel request dials the connected peer address, not a new

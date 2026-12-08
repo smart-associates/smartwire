@@ -377,6 +377,8 @@ jobs:
       - run: perl smartwire-perl/test/connect_error_273_test.pl
       # (#292) a failed local-file load: the fixed 12-byte frame, a kept connection, the guard
       - run: perl smartwire-perl/test/extab_load_fail_292_test.pl
+      # (#257) TCP keepalive on by default: options read back from the socket
+      - run: perl smartwire-perl/test/tcp_keepalive_257_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
