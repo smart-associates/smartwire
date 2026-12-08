@@ -573,8 +573,24 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
         log.debug("-->")
         if not type_.precision:
             return "FLOAT"
-        else:
-            return "FLOAT(%(precision)s)" % {"precision": type_.precision}
+        # NPS refuses FLOAT(p) for p > 15 ("precision for FLOAT must be less
+        # than 16"). pandas gives Float(53) for float64. A precision above 15
+        # needs a double, so emit DOUBLE PRECISION (#433).
+        if type_.precision > 15:
+            return "DOUBLE PRECISION"
+        return "FLOAT(%(precision)s)" % {"precision": type_.precision}
+
+    def visit_text(self, type_, **kw):
+        log.debug("-->")
+        # NPS has no TEXT type. pandas gives Text for a string column. Use a
+        # VARCHAR with the given length, or dialect.text_length. NPS refuses
+        # a longer value with an error, so no data is cut off (#433).
+        return "VARCHAR(%d)" % (type_.length or self.dialect.text_length)
+
+    def visit_unicode_text(self, type_, **kw):
+        log.debug("-->")
+        # As visit_text, for national characters (#433).
+        return "NVARCHAR(%d)" % (type_.length or self.dialect.text_length)
 
     def visit_FLOAT4(self, type_, **kw):
         log.debug("-->")
@@ -658,7 +674,9 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
 
     def visit_large_binary(self, type_, **kw):
         log.debug("-->")
-        return self.visit_BYTEA(type_, **kw)
+        # NPS refuses BYTEA. VARBINARY is the NPS binary type, and it needs a
+        # length (#433).
+        return "VARBINARY(%d)" % (type_.length or self.dialect.binary_length)
 
 class NetezzaIdentifierPreparer(compiler.IdentifierPreparer):
     reserved_words = RESERVED_WORDS
@@ -779,6 +797,12 @@ class NetezzaDialect(default.DefaultDialect):
     supports_default_values = True
     supports_empty_insert = False
     supports_multivalues_insert = True
+    # Default lengths for Text, UnicodeText and LargeBinary with no length
+    # (#433). NPS limits a row to 65535 bytes, so the maximum column length
+    # (64000) would allow only one such column per table. Set these on
+    # engine.dialect to change them.
+    text_length = 4000
+    binary_length = 32000
     default_paramstyle = "qmark"
     ischema_names = ischema_names
     requires_name_normalize = True

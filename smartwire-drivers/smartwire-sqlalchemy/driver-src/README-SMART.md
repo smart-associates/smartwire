@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.12`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.13`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.12-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.13-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,17 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.13 (December 2026) — generic types give valid NPS DDL (#433)
+
+- Generic types compile to DDL that NPS accepts (#433). `Float(p)` with
+  p > 15 (pandas float64 gives `Float(53)`) is `DOUBLE PRECISION`. `Text`
+  is `VARCHAR(n)` and `UnicodeText` is `NVARCHAR(n)`, with n the given
+  length or `dialect.text_length` (default 4000). `LargeBinary` is
+  `VARBINARY(n)`, with n the given length or `dialect.binary_length`
+  (default 32000). NPS limits a row to 65535 bytes; change the defaults on
+  `engine.dialect` when a table needs other lengths. Tests:
+  `test/types_ddl_433_test.py`, `test/types_433_live.py`.
 
 ## smart.12 (December 2026) — reflected names match the columns (#432)
 
