@@ -63,7 +63,14 @@ sub fake {
             unless (defined $rep) { print {$w} "UNSCRIPTED\n"; exit 0 }
             if (ref $rep) {
                 syswrite($n, $rep->[0]) if length $rep->[0];
-                close $n; close $w; exit 0;
+                close $n;
+                if ($rep->[1] eq 'CLOSE_CANCEL') {    # then take the cancel request
+                    my $cc = $ls->accept;
+                    my $got = '';
+                    sysread($cc, $got, 16) if $cc;
+                    print {$w} 'CANCEL:' . unpack('H*', $got) . "\n";
+                }
+                close $w; exit 0;
             }
             syswrite($n, $rep);
         }
@@ -71,7 +78,8 @@ sub fake {
     close $w;
     exit 0;
 }
-sub seen { my ($pid, $r) = @_; waitpid($pid, 0); local $/; my $t = <$r> // ''; return [ map { s/^SQL://r } grep { /^SQL:/ } split /\n/, $t ] }
+our $LAST_FAKE_LOG = '';
+sub seen { my ($pid, $r) = @_; waitpid($pid, 0); local $/; my $t = <$r> // ''; $LAST_FAKE_LOG = $t; return [ map { s/^SQL://r } grep { /^SQL:/ } split /\n/, $t ] }
 sub client { Smart::Wire::Client->connect(host => '127.0.0.1', port => $_[0], database => 'D', user => 'u', password => 'p') }
 sub post_login { my $all = shift; return [ @$all[2 .. $#$all] ] }    # drop the two SET texts
 
@@ -189,6 +197,66 @@ sub post_login { my $all = shift; return [ @$all[2 .. $#$all] ] }    # drop the 
     my $ok = eval { $c->query('COMMIT'); 1 };
     check(!$ok && $@ =~ /40000/ && $@ !~ /08007/, "a ROLLBACK tag before the loss keeps 40000: $@");
     seen($pid, $r);
+}
+
+# 7b. Review of PR #295 (blocker): every tag arrived, but a new transaction
+#     was open at the loss. The server rolled that one back: an error, and
+#     closed_in_transaction is true.
+{
+    my ($port, $pid, $r) = fake(tag('BEGIN') . Z(),
+        [tag('INSERT 0 1') . tag('COMMIT') . tag('BEGIN') . tag('INSERT 0 1'), 'CLOSE']);
+    my $c = client($port);
+    $c->query('BEGIN');
+    my $ok = eval { $c->query('INSERT INTO T VALUES (1); COMMIT; BEGIN; INSERT INTO T VALUES (2)'); 1 };
+    check(!$ok, 'a transaction open at the loss is an error, not a commit');
+    check($c->closed_in_transaction, 'closed_in_transaction is true for the open transaction');
+    seen($pid, $r);
+}
+
+# 7c. Review of PR #295 (S1): the server answered COMMIT with an error, and
+#     the link failed on the driver's own ROLLBACK. The outcome is known
+#     (rolled back): no 08007.
+{
+    my ($port, $pid, $r) = fake(tag('BEGIN') . Z(), msg('E', "ERROR:  commit failed\n\0") . Z(), ['', 'CLOSE']);
+    my $c = client($port);
+    $c->query('BEGIN');
+    my $ok = eval { $c->query('COMMIT'); 1 };
+    check(!$ok && $@ !~ /08007/ && $@ =~ /rolled back/, "a failed COMMIT then a lost ROLLBACK is no 08007: $@");
+    seen($pid, $r);
+}
+
+# 7d. Review of PR #295 (S2): a write to a peer that has closed gives an
+#     error, and SIGPIPE does not kill the process.
+{
+    # the write itself, on a live client whose peer has gone
+    my ($port, $pid, $r) = fake([tag('BEGIN') . Z(), 'CLOSE']);    # answers, then closes
+    my $kid = fork // die $!;
+    if (!$kid) {
+        my $c = client($port);
+        $c->query('BEGIN');
+        Time::HiRes::sleep(0.3);    # the fake has closed its socket
+        my $big = 'select ' . ('1' x (4 << 20));
+        my $ok = eval { $c->query($big); 1 };
+        exit($ok ? 3 : 0);
+    }
+    waitpid($kid, 0);
+    my $st = $?;
+    check(($st & 127) == 0 && ($st >> 8) == 0, sprintf('a write to a closed peer errors, no SIGPIPE death (signal %d, exit %d)', $st & 127, $st >> 8));
+    seen($pid, $r);
+}
+
+# 7e. Review of PR #295 (N1): a lost link while the statement runs sends
+#     the cancel request (no drain) before the close: after a TLS error or a
+#     reset from a middlebox the server can still run the statement.
+{
+    my ($port, $pid, $r) = fake(tag('BEGIN') . Z(), ['', 'CLOSE_CANCEL']);
+    my $c = client($port);
+    $c->query('BEGIN');
+    my $ok = eval { $c->query('COMMIT'); 1 };
+    check(!$ok && $@ =~ /08007/, "the lost COMMIT still gives 08007: $@");
+    seen($pid, $r);
+    check($LAST_FAKE_LOG =~ /^CANCEL:(\w+)$/m && $1 eq unpack('H*', pack('l> l> l> l>', 16, 80877102, 7, 9)),
+          "the cancel request with the session key reached the server: $LAST_FAKE_LOG");
 }
 
 # 8. DBI: commit with no open transaction warns; commit answered with

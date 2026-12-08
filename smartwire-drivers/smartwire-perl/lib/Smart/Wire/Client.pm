@@ -405,6 +405,7 @@ sub last_update_count { $_[0]{last_update_count} }
 
 sub _send {
     my ($self, $payload) = @_;
+    local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
     my $msg = pack('N', length($payload) + 4) . $payload;
     my $s = $self->{s};
@@ -713,6 +714,12 @@ sub query_multi {
 
 sub _query {
     my ($self, $sql) = @_;
+    # Review of PR #295: a write to a socket that the server has closed
+    # raises SIGPIPE, and its default action kills the whole process. Ignore
+    # it here, so the write fails with EPIPE and the caller gets an error.
+    # The scope covers the query write, the #237 and #188 ROLLBACK writes and
+    # the external-table upload writes.
+    local $SIG{PIPE} = 'IGNORE';
     $self->{failed_statement} = undef;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
@@ -741,12 +748,20 @@ sub _query {
     my @res = eval { $self->_run_query($sql) };
     my $err = $@;
     my $q = $self->{q};
+    # Review of PR #295: read these now. The #237 ROLLBACK below runs a
+    # nested query that sets them again for its own text.
+    my ($lost, $srv_err) = @$self{qw(link_lost server_error)};
+    my $open_at_loss = $self->{in_tx};
     my ($old_alarm, $t0, @noted) = (0, 0);
-    # #256: the socket is dead (EOF, reset or a failed write). No statement
-    # can run on a session whose socket the server closed, so close at once:
-    # a cancel and a drain (#188) have nothing to stop, and nothing more may
-    # be sent on a dead socket.
-    $self->_close_quietly if $err && $self->{link_lost};
+    # #256: the socket is dead (EOF, reset or a failed write). Nothing more
+    # may be sent on it, so close it without a drain (#188). Review of PR
+    # #295: first send the cancel request on its own connection (no drain):
+    # after a TLS error or a reset from a middlebox the server can still run
+    # the statement.
+    if ($err && $lost) {
+        $self->_send_cancel if $self->{busy} && defined $self->{backend_pid};
+        $self->_close_quietly;
+    }
     if ($err && $self->{busy} && $self->{s}) {
         $t0 = Time::HiRes::time();
         ($old_alarm, @noted) = $self->_recover($sql);
@@ -785,7 +800,9 @@ sub _query {
         $commit_err = ROLLED_BACK_MSG . $why . ' (SQLSTATE 40000)'
                     . ($err ? '; then: ' . _strip_at($err) : '') . "\n";
     }
-    elsif ($err && $self->{link_lost} && $q->{sent} && _commit_unanswered($q, $sql)) {
+    # Review of PR #295: a server error ends the text, and an error on COMMIT
+    # rolls back. So after a server error the outcome is known: never 08007.
+    elsif ($err && $lost && !$srv_err && $q->{sent} && _commit_unanswered($q, $sql)) {
         warn "smartwire: WARNING - the connection to $self->{host} was lost during COMMIT: "
            . "the commit outcome is unknown\n";
         # The server rolled back or committed: neither "rolled back" nor
@@ -793,9 +810,12 @@ sub _query {
         @$self{qw(in_tx tx_failed closed_in_tx)} = (0, 0, 0);
         $commit_err = COMMIT_UNKNOWN_MSG . _strip_at($err) . "\n";
     }
-    elsif ($err && $self->{link_lost} && $q->{heads} && $q->{aligned}
-           && $q->{ntags} == @{ $q->{heads} } && grep({ $_ eq 'COMMIT' } @{ $q->{heads} })) {
-        # Every statement got its tag, the COMMIT tag included: committed.
+    elsif ($err && $lost && !$srv_err && !$open_at_loss && $q->{heads} && $q->{aligned}
+           && $q->{ntags} == @{ $q->{heads} } && $q->{heads}[-1] eq 'COMMIT') {
+        # Every statement got its tag, the last one is COMMIT, and no
+        # transaction was open at the loss: committed. Review of PR #295: a
+        # COMMIT earlier in the text is not enough, because a later BEGIN
+        # opens a transaction that the server rolls back at the loss.
         warn "smartwire: WARNING - the connection to $self->{host} was lost after the server "
            . "answered every statement (the COMMIT committed); the connection is closed\n";
         $self->{closed_in_tx} = 0;
@@ -1042,6 +1062,7 @@ sub cancel {
 
 sub _send_cancel {
     my $self = shift;
+    local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     my $deadline = Time::HiRes::time() + CANCEL_SECONDS;
     my $c = IO::Socket::INET->new(PeerAddr => $self->{peer_ip} // $self->{host},
                                   PeerPort => $self->{peer_port} // $self->{port},
