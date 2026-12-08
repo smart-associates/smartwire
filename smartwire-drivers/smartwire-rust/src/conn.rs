@@ -268,7 +268,8 @@ trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
 /// Connection options. `security_level`: 0 prefer unsecured (default),
-/// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS).
+/// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS). (#234)
+/// [`Connection::connect`] refuses any other value before any network I/O.
 #[derive(Debug, Clone)]
 pub struct ConnectOpts {
     pub host: String,
@@ -841,6 +842,14 @@ impl Connection {
     /// HSV2 handshake (announcing ODBC, the master key) → authentication →
     /// session bootstrap. Mirrors the JDBC/nzgo reference step for step.
     pub fn connect(opts: &ConnectOpts) -> Result<Connection> {
+        // (#234) Check the level before any network I/O. The server reads
+        // an unknown level in its own way: 9 gave a misleading "malformed
+        // server message", and -1 connected in cleartext with no sign.
+        if !(0..=3).contains(&opts.security_level) {
+            return Err(Error(format!(
+                "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
+                 2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
+        }
         // (#134) security_level 1 never attempts TLS: refuse at once.
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
@@ -1266,17 +1275,21 @@ impl Connection {
         let handle_hit = self.run_state.end(call);
         // Only a cancel request that was really sent counts.
         let cancelled = cancel_sent || handle_hit;
-        if timed_out {
-            if let Err(e) = &result {
-                let how = match &cancel_error {
-                    Some(c) => format!("the cancel request failed ({c})"),
-                    None => "the driver cancelled the query".to_string(),
-                };
-                let end = if self.closed {
-                    "; the answer did not end in time, so the driver closed the connection"
-                } else { "; the connection is usable" };
-                result = Err(Error(format!("[57014] query timeout after {:?}: {how}{end}. Server: {}",
-                                           self.query_timeout.unwrap_or_default(), e.0)));
+        // (#234) What the cancel did, for the error text. The transaction
+        // state follows below, once the tags are read.
+        let cancel_head = if timed_out {
+            let how = match &cancel_error {
+                Some(c) => format!("the cancel request failed ({c})"),
+                None => "the driver cancelled the query".to_string(),
+            };
+            Some(format!("[57014] query timeout after {:?}: {how}", self.query_timeout.unwrap_or_default()))
+        } else if cancelled && self.server_error {
+            Some("[57014] the query was cancelled by a cancel request".to_string())
+        } else { None };
+        if self.closed && timed_out {
+            if let (Err(e), Some(head)) = (&result, &cancel_head) {
+                result = Err(Error(format!(
+                    "{head}; the answer did not end in time, so the driver closed the connection. Server: {}", e.0)));
             }
         }
         // A closed connection has no transaction: the server rolls it back,
@@ -1312,11 +1325,27 @@ impl Connection {
             }
             let rb = self.run("ROLLBACK");
             if let Err(e) = result {
+                let e = match &cancel_head { Some(h) => format!("{h}. Server detail: {}", e.0), None => e.0 };
                 return Err(Error(match rb {
-                    Ok(_) => format!("{}. The open transaction was rolled back.", e.0),
-                    Err(re) => format!("{}. The ROLLBACK of the open transaction failed: {}", e.0, re.0),
+                    Ok(_) => format!("{e}. The open transaction was rolled back."),
+                    Err(re) => format!("{e}. The ROLLBACK of the open transaction failed: {}", re.0),
                 }));
             }
+        }
+        // (#234) A cancelled statement: say that it was cancelled and what
+        // the transaction state is now. The server text is only a detail:
+        // NPS 11.2 can answer a cancel with "Current transaction block is
+        // aborted. Must issue ROLLBACK" when no transaction is open, and
+        // that advice is wrong there.
+        if let (Err(e), Some(head)) = (&result, &cancel_head) {
+            let state = if !self.in_tx {
+                "no transaction is open, so no ROLLBACK is needed"
+            } else if self.tx_failed {
+                "the open transaction is aborted: roll it back"
+            } else {
+                "the open transaction is still open"
+            };
+            result = Err(Error(format!("{head}; {state}; the connection is usable. Server detail: {}", e.0)));
         }
         if std::mem::take(&mut self.saw_abort_state) && result.is_ok() {
             if self.in_tx { self.tx_failed = true; }
@@ -4483,6 +4512,144 @@ mod tests {
         let e = Connection::connect(&o).err().expect("refused");
         assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
         assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    // ---- (#234) ---------------------------------------------------------------
+
+    /// (#234) A security_level outside 0..3 is refused before any network
+    /// I/O, with an error that names the allowed values. Before, 9 failed
+    /// with a misleading "malformed server message" and -1 connected in
+    /// cleartext.
+    #[test]
+    fn invalid_security_level_is_refused_before_any_io() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        for level in [-1, 4, 9, i32::MIN, i32::MAX] {
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.security_level = level;
+            // In a thread with a time limit: without the check, the driver
+            // connects and waits for an answer that never comes.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = tx.send(Connection::connect(&o).err()); });
+            let e = rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{level}: connect did not refuse at once"))
+                .expect("refused");
+            assert!(e.0.contains("security_level") && e.0.contains("0 to 3") && e.0.contains(&level.to_string()),
+                    "{level}: {}", e.0);
+            assert!(l.accept().is_err(), "{level}: no connection was opened");
+        }
+    }
+
+    /// A cancel test server: it reads the query, accepts the cancel, then
+    /// writes `answer`, then answers `SELECT 42`.
+    fn cancelled_with(answer_after_cancel: Vec<u8>, timeout: bool, in_tx: bool, sql: &str) -> (Error, Connection) {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.in_tx = in_tx;
+        let handle = c.cancel_handle().expect("a cancel handle");
+        std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&answer_after_cancel).unwrap();
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+        });
+        if timeout {
+            c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                handle.cancel()
+            });
+        }
+        let e = c.query(sql).unwrap_err();
+        (e, c)
+    }
+
+    /// (#234) After a cancel with no transaction open, NPS 11.2 can answer
+    /// "Current transaction block is aborted. Must issue ROLLBACK". The
+    /// error must say that the query was cancelled (57014) and that no
+    /// transaction is open; the server text is only a detail.
+    #[test]
+    fn cancel_error_says_cancelled_and_the_transaction_state() {
+        const HINT: &str = "ERROR:  Current transaction block is aborted.  Must issue ROLLBACK to continue.";
+        for timeout in [false, true] {
+            let (e, mut c) = cancelled_with(failed_answer(HINT), timeout, false, "CALL SW234_SPIN()");
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("cancel"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("no transaction is open, so no ROLLBACK is needed"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("Server detail: ERROR:  Current transaction block"), "timeout={timeout}: {}", e.0);
+            assert!(!c.in_transaction() && !c.closed);
+            assert_eq!(first_value(c.query("SELECT 42")), "42");
+        }
+        // The caller's own transaction: the cancel aborted it.
+        for timeout in [false, true] {
+            let (e, c) = cancelled_with(failed_answer("ERROR:  Query was cancelled."), timeout, true, "CALL SW234_SPIN()");
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
+            assert!(e.0.contains("the open transaction is aborted: roll it back"), "timeout={timeout}: {}", e.0);
+            assert!(c.in_transaction() && c.transaction_failed());
+        }
+    }
+
+    /// (#234) Live, on each appliance in SMARTWIRE_TEST_HOSTS (see
+    /// `live_282_commit_ignored_notice`). An invalid security_level is
+    /// refused; a CancelHandle cancel and a 1 s query timeout of a NZPLSQL
+    /// loop (no table data) in autocommit give 57014, say "cancel" and that
+    /// no transaction is open, and the connection stays usable. The driver
+    /// cancels and drains, so no socket closes under a running query (#188).
+    /// Run: `cargo test live_234 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_234_security_level_and_cancel_text() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        const PROC: &str = "CREATE OR REPLACE PROCEDURE SW247_SPIN(INTEGER) RETURNS INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC
+DECLARE n ALIAS FOR $1; i INTEGER; s INTEGER;
+BEGIN
+  i := 0; s := 0;
+  WHILE i < n LOOP i := i + 1; s := s + (i % 7); END LOOP;
+  RETURN s;
+END;
+END_PROC;";
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            for level in [-1, 9] {
+                let mut o = opts.clone();
+                o.security_level = level;
+                let e = Connection::connect(&o).err().expect("refused");
+                assert!(e.0.contains("0 to 3"), "{host} {level}: {}", e.0);
+            }
+            let mut c = Connection::connect(&opts).unwrap();
+            c.execute(PROC).unwrap();
+            let t = std::time::Instant::now();
+            c.query("CALL SW247_SPIN(20000)").unwrap();
+            let per = t.elapsed().as_secs_f64().max(0.01) / 20000.0;
+            let n = ((4.0 / per) as i64).clamp(20000, 20_000_000);   // about 4 s per call
+            for timeout in [false, true] {
+                if timeout {
+                    c.set_query_timeout(Some(std::time::Duration::from_secs(1)));
+                } else {
+                    let h = c.cancel_handle().unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        h.cancel()
+                    });
+                }
+                let e = c.query(&format!("CALL SW247_SPIN({n})")).unwrap_err();
+                c.set_query_timeout(None);
+                println!("[{host}] timeout={timeout}: {}", e.0);
+                assert_eq!(e.sqlstate(), Some("57014"), "{host} timeout={timeout}: {}", e.0);
+                assert!(e.0.contains("cancel") && e.0.contains("no transaction is open"), "{host}: {}", e.0);
+                assert!(!c.in_transaction() && !c.closed, "{host}");
+                assert_eq!(first_value(c.query("SELECT 42")), "42", "{host}: usable");
+            }
+            c.execute("DROP PROCEDURE SW247_SPIN(INTEGER)").unwrap();
+            println!("[{host}] PASS: level refused, cancel texts right, SW247_SPIN dropped");
+        }
     }
 
     /// (#134 review) Callers build ConnectOpts with `..Default::default()`,
