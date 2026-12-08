@@ -138,12 +138,33 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setDate(int i, Date x) throws SQLException { set(i, x); }
     @Override public void setTime(int i, Time x) throws SQLException { set(i, x); }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
+    /** #359: x is sent with its fields in the zone of cal (JDBC). literal()
+     *  prints the fields in the JVM default zone, so the value moves by the
+     *  difference of the two zones first. A null cal is the default zone. */
+    @Override public void setDate(int i, Date x, java.util.Calendar cal) throws SQLException {
+        set(i, x == null ? null : new Date(Temporal.rezone(x.getTime(), cal)));
+    }
+    @Override public void setTime(int i, Time x, java.util.Calendar cal) throws SQLException {
+        set(i, x == null ? null : new Time(Temporal.rezone(x.getTime(), cal)));
+    }
+    @Override public void setTimestamp(int i, Timestamp x, java.util.Calendar cal) throws SQLException {
+        if (x == null) { set(i, null); return; }
+        Timestamp t = new Timestamp(Temporal.rezone(x.getTime(), cal));
+        t.setNanos(x.getNanos());
+        set(i, t);
+    }
     /** #358: a java.time value binds as its SQL type (JDBC 4.2), not as its
      *  toString text ("2024-06-01T12:00" was sent as VARCHAR). */
     @Override public void setObject(int i, Object x) throws SQLException {
-        if (x instanceof java.time.LocalDateTime) x = Timestamp.valueOf((java.time.LocalDateTime) x);
-        else if (x instanceof java.time.LocalDate) x = Date.valueOf((java.time.LocalDate) x);
+        if (x instanceof java.time.LocalDateTime) x = Temporal.timestamp((java.time.LocalDateTime) x);
+        else if (x instanceof java.time.LocalDate) x = Temporal.date((java.time.LocalDate) x);
         else if (x instanceof java.time.LocalTime) x = toTime((java.time.LocalTime) x);
+        // #359: a value with a zone is an instant. NPS TIMESTAMP has no zone,
+        // so the instant goes as the JVM default-zone fields, the same as
+        // setTimestamp(Timestamp.from(instant)); getTimestamp reads it back as
+        // the same instant. Its toString ("2024-06-01T12:00Z") was refused.
+        else if (x instanceof java.time.Instant || x instanceof java.time.OffsetDateTime || x instanceof java.time.ZonedDateTime)
+            x = toTimestamp(x);
         set(i, x);
     }
     /** #358: JDBC says the driver converts x to targetSqlType. Before, the
@@ -228,8 +249,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private static Date toDate(Object x) {
         if (x instanceof Date) return (Date) x;
-        if (x instanceof java.time.LocalDate) return Date.valueOf((java.time.LocalDate) x);
-        if (x instanceof java.time.LocalDateTime) return Date.valueOf(((java.time.LocalDateTime) x).toLocalDate());
+        if (x instanceof java.time.LocalDate) return Temporal.date((java.time.LocalDate) x);
+        if (x instanceof java.time.LocalDateTime) return Temporal.date(((java.time.LocalDateTime) x).toLocalDate());
         if (x instanceof Timestamp) return Date.valueOf(((Timestamp) x).toLocalDateTime().toLocalDate());
         return Date.valueOf(x.toString().trim());
     }
@@ -261,8 +282,11 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
 
     private static Timestamp toTimestamp(Object x) {
         if (x instanceof Timestamp) return (Timestamp) x;
-        if (x instanceof java.time.LocalDateTime) return Timestamp.valueOf((java.time.LocalDateTime) x);
-        if (x instanceof java.time.LocalDate) return Timestamp.valueOf(((java.time.LocalDate) x).atStartOfDay());
+        if (x instanceof java.time.LocalDateTime) return Temporal.timestamp((java.time.LocalDateTime) x);
+        if (x instanceof java.time.LocalDate) return Temporal.timestamp(((java.time.LocalDate) x).atStartOfDay());
+        if (x instanceof java.time.Instant) return Timestamp.from((java.time.Instant) x);
+        if (x instanceof java.time.OffsetDateTime) return Timestamp.from(((java.time.OffsetDateTime) x).toInstant());
+        if (x instanceof java.time.ZonedDateTime) return Timestamp.from(((java.time.ZonedDateTime) x).toInstant());
         if (x instanceof Date) return Timestamp.valueOf(((Date) x).toLocalDate().atStartOfDay());
         String t = x.toString().trim();
         return t.length() == 10 ? Timestamp.valueOf(t + " 00:00:00") : Timestamp.valueOf(t.replace('T', ' '));
@@ -301,14 +325,21 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         // (1E+3, 1.2345678901234567890123E-7) reads back exactly as NUMERIC.
         if (v instanceof Number) return " " + v;
         if (v instanceof Boolean) return v.toString();
-        if (v instanceof Date) return "DATE '" + v + "'";
+        // #359: Date.toString and Timestamp.toString have no era, so a BC
+        // value printed a wrong AD year. Temporal prints "... BC" for it.
+        if (v instanceof Date) return "DATE '" + Temporal.dateText((Date) v) + "'";
         // #358: Time.toString() has no fraction, so 10:11:12.345 was sent as
         // 10:11:12. java.sql.Time holds milliseconds; send them.
         if (v instanceof Time) {
             int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
             return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
         }
+<<<<<<< HEAD
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(timestampText((Timestamp) v)) + "'";
+=======
+        if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
+            ? Temporal.timestampText((Timestamp) v) : v.toString()) + "'";
+>>>>>>> fix/402-jdbc-object-contract
         // #331: a byte[] is binary, not text. Before, it fell through to
         // toString() ("[B@1a2b3c"), which stored the array's identity text, not
         // its bytes. NPS reads x'..' as binary (measured on NPS 7.2 and 11.2).
