@@ -4214,10 +4214,13 @@ class Connection():
             if fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2], self._client_encoding)
-                if fldtype == NzTypeNChar and not self._text_values:
-                    # #342: the server sends NCHAR(n) without the pad; the
-                    # text path and CHAR give it padded to n characters
-                    # (fldlen is n, measured on NPS 7.2 and 11.2).
+                if fldtype == NzTypeNChar:
+                    # #342, #376: the server sends NCHAR(n) without the
+                    # trailing blanks, but the type is fixed width. Pad to
+                    # n CODE POINTS (fldlen is n characters, not bytes,
+                    # measured on NPS 7.2 and 11.2), in typed mode and in
+                    # text_values mode alike. The query with no table
+                    # already comes padded from the server.
                     value = value.ljust(fldlen)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, value_info=%s",
