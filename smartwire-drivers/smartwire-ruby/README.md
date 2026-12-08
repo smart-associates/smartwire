@@ -39,7 +39,9 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 
 Connect errors (#238): `security_level:` must be an Integer from 0 to 3. Any
 other value raises `SmartWire::Error` before any network I/O. A failed login
-gives the server reason, for example `Database "X" does not exist.`.
+gives the server reason, for example `Database "X" does not exist.`. `connect_timeout:` (#271, default 30 s, `nil`
+for none) bounds the whole handshake: a server that stops in the middle of
+the login fails the connect and does not block it for ever.
 
 Transactions, empty SQL and multi-statement SQL (#237): NPS sends no
 transaction status, and after an error inside a transaction it ignores every
@@ -57,6 +59,17 @@ statement that returns rows; `c.query_multi(sql)` gives one `Result` per
 statement, in order, each with `tag` and `update_count`. If a statement fails,
 the call raises its error, and `error.results` holds the results of the
 statements before it.
+
+COMMIT outcome (#252): a `COMMIT` that the server answers with `ROLLBACK`
+raises `SmartWire::TransactionRolledBackError` (`sqlstate` 40000), also as a
+later statement of a multi-statement text. When the connection is lost after
+the `COMMIT` went out and before its answer arrived, the driver raises
+`SmartWire::CommitOutcomeUnknownError` (`sqlstate` 08007): the server may have
+committed, so read the data again before you retry. A `COMMIT` tag that
+arrived before the loss means committed. A `COMMIT` answered with the NOTICE
+"transaction is aborted, COMMIT ignored" (#282) was rolled back by the server:
+it raises `SmartWire::TransactionRolledBackError` (`sqlstate` 40000) with the
+notice text.
 
 ```ruby
 first, second = c.query_multi('SELECT 1 AS a; SELECT 2 AS b')
