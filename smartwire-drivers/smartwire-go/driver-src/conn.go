@@ -502,9 +502,12 @@ type conn struct {
 
 	// #292: the local reason of a failed load, the guard of the wait for the
 	// server's answer, and an 'x' abort seen in the open response.
-	extLoadErr  string
-	loadGuard   *loadGuard
-	respAborted bool
+	extLoadErr string
+	// #312: the typmod header of this session (16 on NPS 11.2, 12 on 7.2);
+	// 0 when it is not known.
+	typmodHeader int
+	loadGuard    *loadGuard
+	respAborted  bool
 
 	// Cancellation key data for use with CancelRequest messages.
 	processID int
@@ -2323,6 +2326,8 @@ func (cn *conn) Conn_send_query() error {
 	if err != nil {
 		return driver.ErrBadConn
 	}
+
+	cn.measureTypmodHeader()
 
 	// to be implemented : how to pass username, platform, client version etc in below query
 	// Smart Associates fork: guarded user lookup (see the guardium note
@@ -5075,4 +5080,26 @@ func alnumLowerASCII(ch rune) rune {
 		return ch
 	}
 	return -1 // discard
+}
+
+// measureTypmodHeader finds the typmod header of this session (#312). The
+// typmod of VARCHAR(1) is 1 plus the header, so the header is the typmod
+// minus 1 (the JDBC driver does the same). A failed probe leaves the header
+// unknown (0) and is logged: the column length and precision are then not
+// reported, never guessed.
+func (cn *conn) measureTypmodHeader() {
+	cn.typmodHeader = 0
+	rows, err := cn.simpleQuery("SELECT CAST('' AS VARCHAR(1))")
+	if err != nil {
+		elog.Infof(chopPath(funName()), "typmod header probe failed: %v; column lengths are not reported", err)
+		return
+	}
+	if len(rows.colTyps) == 1 && rows.colTyps[0].Mod > 1 {
+		cn.typmodHeader = rows.colTyps[0].Mod - 1
+	} else {
+		elog.Infof(chopPath(funName()), "typmod header probe gave no usable typmod; column lengths are not reported")
+	}
+	noofcols := make([]driver.Value, len(rows.Columns()))
+	rows.NextForCatalogueQuery(noofcols)
+	rows.Close() // the next statement refuses open rows
 }
