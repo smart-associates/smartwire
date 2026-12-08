@@ -235,7 +235,49 @@ sw_transaction_status <- function(con) {
 # Run a SQL statement. Row-returning statements give a data.frame of
 # character columns (NA = SQL NULL) with attr "oids"; DDL/DML give NULL —
 # check sw_update_count(con).
+# (#237) A multi-statement text gives ONE result: the rows of the LAST
+# statement that returns rows (a SELECT, also with 0 rows), or NULL when no
+# statement returns rows. sw_update_count(con) is then the LAST non-negative
+# row count of any statement. Use sw_query_multi() for every result. When any
+# statement fails, the call fails with the first error.
 sw_query <- function(con, sql) {
+  rs <- .sw_run(con, sql)
+  for (r in rev(rs)) if (!is.null(r$data)) return(r$data)
+  invisible(NULL)
+}
+
+# (#237) Run a SQL text and give one result per statement, in order. Each
+# result is a list:
+#   data          a data.frame as sw_query() gives it, or NULL when the
+#                 statement returns no rows (DDL, DML, COMMIT, ...)
+#   tag           the command tag ("SELECT", "INSERT 0 5", "CREATE TABLE"),
+#                 or NA when the server sent none
+#   update_count  the affected-row count of the statement, -1 when none
+# When statement k fails, the call fails with an error of class
+# "smartwire_error"; its element `results` holds the results of statements
+# 1 .. k-1:
+#   rs <- tryCatch(sw_query_multi(con, sql), smartwire_error = function(e) {
+#     message("failed after ", length(e$results), " statement(s): ",
+#             conditionMessage(e))
+#     e$results
+#   })
+# The rules of sw_query() for empty SQL and failed transactions apply here too.
+sw_query_multi <- function(con, sql) .sw_run(con, sql)
+
+.sw_error <- function(message, results = list())
+  structure(class = c("smartwire_error", "error", "condition"),
+            list(message = message, call = NULL, results = results))
+
+# One statement's rows as the data.frame that sw_query() returns.
+.sw_frame <- function(cols, oids, rows) {
+  df <- as.data.frame(do.call(rbind, c(rows, list(rep(NA_character_, length(cols)))))[
+          seq_len(length(rows)), , drop = FALSE], stringsAsFactors = FALSE)
+  names(df) <- cols
+  attr(df, "oids") <- oids
+  df
+}
+
+.sw_run <- function(con, sql) {
   if (isTRUE(con$closed)) stop("connection is closed", call. = FALSE)  # (#29)
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
@@ -265,7 +307,13 @@ sw_query <- function(con, sql) {
              .sw_utf8_bytes(sql), as.raw(0)), con$s)
   flush(con$s)
 
+  # (#237) One result per statement. NPS closes each statement with its tag
+  # 'C' (live NPS 7.2 and 11.2: "SELECT 1; SELECT 2" gives P T D C P T D C Z).
+  # cols/oids/rows belong to the statement being read; cols is NULL between
+  # statements. The old code kept ONE row list for the whole text, so the
+  # rows of every SELECT came back under the columns of the last one.
   cols <- NULL; oids <- NULL; rows <- list(); dbos <- NULL
+  results <- list()
   con$update_count <- -1L
   unload_fh <- NULL
   err <- NULL                            # (#237) the FIRST statement error of this call
@@ -290,8 +338,12 @@ sw_query <- function(con, sql) {
       if (!is.null(con$ext_refused)) {
         why <- con$ext_refused
         con$ext_refused <- NULL
-        stop(why)
+        stop(.sw_error(why, results))
       }
+      # A statement with rows but no tag still counts (not seen live).
+      if (!is.null(cols) && is.null(err))
+        results[[length(results) + 1L]] <-
+          list(data = .sw_frame(cols, oids, rows), tag = NA_character_, update_count = -1L)
       # (#237) The server failed the COMMIT itself while the transaction is
       # open by our tags. NPS (like PostgreSQL) ends the transaction there;
       # send ROLLBACK, so client and server agree that it is over.
@@ -303,7 +355,7 @@ sw_query <- function(con, sql) {
                       if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
         con$in_tx <- FALSE; con$tx_failed <- FALSE
       }
-      if (!is.null(err)) stop(err, call. = FALSE)
+      if (!is.null(err)) stop(.sw_error(err, results))
       break
     } else if (ch == "I") {
       # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
@@ -313,6 +365,9 @@ sw_query <- function(con, sql) {
       .sw_body(con)
     } else if (ch == "T") {              # row descriptor
       body <- .sw_body(con)
+      if (length(rows))
+        stop(sprintf("protocol error: row descriptor 'T' after %d row(s)", length(rows)),
+             call. = FALSE)
       p <- 1L
       n <- .unpack_i16(body[p:(p + 1)]); p <- p + 2L
       cols <- character(n); oids <- integer(n)
@@ -322,6 +377,10 @@ sw_query <- function(con, sql) {
         oids[i] <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L + 2L + 4L + 1L
       }
     } else if (ch == "D") {              # PG-style row: bitmap + len-prefixed values
+      # (#237) Rows need the columns of a row descriptor. A row without one is
+      # a broken stream, never a result.
+      if (is.null(cols))
+        stop("protocol error: data row 'D' before a row descriptor 'T'", call. = FALSE)
       body <- .sw_body(con)
       n <- length(cols)
       bm <- body[seq_len((n + 7) %/% 8)]
@@ -341,6 +400,8 @@ sw_query <- function(con, sql) {
     } else if (ch == "X") {              # dbos tuple descriptor (real tables)
       dbos <- .dbos_parse(.sw_body(con))
     } else if (ch == "Y") {              # dbos data tuple
+      if (is.null(cols))
+        stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
       body <- .sw_body(con)
       if (is.null(dbos)) stop("'Y' before 'X'")
       rows[[length(rows) + 1L]] <- .dbos_decode(dbos, body, length(cols))
@@ -360,10 +421,21 @@ sw_query <- function(con, sql) {
         next
       }
       parts <- strsplit(trimws(tag), "\\s+")[[1]]
+      count <- -1L
       if (length(parts) >= 3 && parts[1] == "INSERT")
-        con$update_count <- as.integer(parts[3])
+        count <- as.integer(parts[3])
       else if (length(parts) >= 2 && parts[1] %in% c("UPDATE", "DELETE"))
-        con$update_count <- as.integer(parts[2])
+        count <- as.integer(parts[2])
+      # After a statement error the server runs nothing more (live: "SELECT
+      # 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a later
+      # result pass as part of a failed call.
+      if (is.null(err)) {
+        results[[length(results) + 1L]] <- list(
+          data = if (is.null(cols)) NULL else .sw_frame(cols, oids, rows),
+          tag = tag, update_count = count)
+        if (!is.na(count) && count >= 0L) con$update_count <- count
+      }
+      cols <- NULL; oids <- NULL; rows <- list()
     } else if (ch == "E") {
       # Server error. Read to ReadyForQuery BEFORE stopping, or the
       # connection desyncs one message per statement (found live).
@@ -395,13 +467,7 @@ sw_query <- function(con, sql) {
       stop(sprintf("unexpected message type 0x%02x", r))
     }
   }
-
-  if (is.null(cols)) return(invisible(NULL))
-  df <- as.data.frame(do.call(rbind, c(rows, list(rep(NA_character_, length(cols)))))[
-          seq_len(length(rows)), , drop = FALSE], stringsAsFactors = FALSE)
-  names(df) <- cols
-  attr(df, "oids") <- oids
-  df
+  results
 }
 
 # Affected-row count from the last statement's command tag (-1 if none).
