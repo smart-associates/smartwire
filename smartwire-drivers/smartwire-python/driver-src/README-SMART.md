@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.23`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.24`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.23-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.24-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.24 (December 2026) — VARBINARY returns bytes (#341)
+
+- #341: VARBINARY and ST_GEOMETRY values are `bytes`, with all 256 byte values intact. Before, they were `str`, decoded as LATIN9. Code that expects `str` must change.
 
 ## smart.2 additions (July 2026)
 
@@ -151,7 +155,7 @@ that file's "---- Kerberos ----" section for the byte-level narrative.
 
 The version stub said `1.17.2+…` while the fork base was already IBM
 master commit 76434bb (v1.17.6 + housekeeping). Relabelled to
-`1.17.6+smart.5` so the base segment tells the truth; also added
+`1.17.6+smart.24` so the base segment tells the truth; also added
 per-file modification notices (Apache-2.0 §4(b)) and corrected the
 wheel's licence metadata (`license="IBM"`/BSD classifier → Apache-2.0,
 matching the shipped LICENSE). Because the base was cut AFTER upstream's
