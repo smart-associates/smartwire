@@ -88,6 +88,18 @@ Transactions, empty SQL and several statements (#237):
     connection.
   - In both cases an open transaction becomes `:failed`, or ends with the
     closed connection. A later call never reads the answer of an older one.
+- TCP keepalive (#257) is on by default: idle 60 s, interval 15 s, count 4,
+  so a dead appliance is found in about 2 minutes. Options: `tcp_keepalive`,
+  `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`. A bad
+  value returns `{:error, message}` before any network I/O. The timers are set
+  on Linux and macOS; on Windows only `SO_KEEPALIVE` is set and the OS default
+  timers apply.
+- A local file that a load cannot open or read (#292): the driver sends the
+  fixed 12-byte EXTAB_ERROR frame (no path, no error text), reads the server
+  answer to `Z`, and keeps the connection. The error has the local reason and
+  the server text. A transaction is then `:failed` or `:idle`, never `:active`.
+  If the server sends no `Z`, the driver sends a cancel at half and at the
+  full drain deadline, then closes.
 - An unload or log file that the driver cannot open fails the statement
   when the server is ready again ("cannot open ..."). The driver reads the
   data to the end and writes it nowhere, and the connection stays open.

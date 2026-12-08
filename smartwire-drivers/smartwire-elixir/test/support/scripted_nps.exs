@@ -5,6 +5,8 @@
 #   {:send, bytes}             send the answer (the script adds the 'Z')
 #   {:send_close, bytes}       send the bytes, then close the socket
 #   {:delay, ms, bytes}        wait, then send the answer (for a timeout)
+#   {:exchange, bytes, fun}    send the bytes (no 'Z'), then call fun.(socket); the
+#                              fun reads the client and sends what it wants (#292)
 # Session "set ..." statements get "SET VARIABLE" and 'Z' without the script.
 # The option :auth replaces the answer to the login; the server then waits
 # :hold ms (default 200) and closes. The option :refuse_op (an HSV2 opcode,
@@ -137,6 +139,11 @@ defmodule ScriptedNps do
             {:delay, ms, bytes} ->
               Process.sleep(ms)
               :gen_tcp.send(s, bytes <> z())
+              loop(s, st, rest)
+
+            {:exchange, bytes, fun} ->
+              :gen_tcp.send(s, bytes)
+              fun.(s)
               loop(s, st, rest)
 
             {:send_close, bytes} ->
