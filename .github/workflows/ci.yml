@@ -119,6 +119,7 @@ jobs:
           python test/typed_values_342_test.py
           python test/varbinary_bytes_341_test.py
           python test/unload_file_error_345_test.py
+          python test/data_errors_409_test.py
           python test/cursor_api_407_test.py
           python test/tz_nat_406_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
