@@ -68,6 +68,26 @@ def _json_schema(oid: int) -> Dict[str, Any]:
     return {"type": ["string", "null"]}
 
 
+def _sized(schema: Dict[str, Any], col: Any) -> Dict[str, Any]:
+    """#577: add the declared size of the column, when the driver sent it.
+    NUMERIC(p,s) gets x-precision and x-scale (JSON Schema validators
+    ignore unknown keys; the smartwire targets create NUMERIC(p,s) from
+    them). A character column gets maxLength."""
+    p, s, n = (getattr(col, "precision", None), getattr(col, "scale", None),
+               getattr(col, "length", None))
+    if p is not None and s is not None:
+        schema["x-precision"], schema["x-scale"] = p, s
+    elif n is not None and "string" in schema.get("type", []) and "format" not in schema:
+        schema["maxLength"] = n
+    return schema
+
+
+def _schema_props(res) -> Dict[str, Any]:
+    """#577: one JSON Schema property per result column, with sizes."""
+    info = getattr(res, "column_info", None) or [None] * len(res.columns)
+    return {col: _sized(_json_schema(oid), ci) for (col, oid), ci in zip(res.columns, info)}
+
+
 def _emit(msg: Dict[str, Any]) -> None:
     """Write one Singer message as a JSON line to stdout. allow_nan=False:
     bare NaN is not JSON; _record_value maps NaN to null before this."""
@@ -240,7 +260,7 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                 sql += f" ORDER BY {rk}"
             res = await (conn.query_params(sql, params) if params
                          else conn.query(sql))
-            props = {col: _json_schema(oid) for col, oid in res.columns}
+            props = _schema_props(res)
             schema = {"type": "object", "properties": props}
             if discover:
                 meta = {"selected-by-default": True,
