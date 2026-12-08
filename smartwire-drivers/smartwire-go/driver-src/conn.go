@@ -460,6 +460,11 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 	}
 	root, _ = filepath.Abs(root)
 
+	// #466: a relative name resolves against localdatadir, not the process
+	// working directory. All drivers use the same rule.
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
 	base := filepath.Base(candidate)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		cn.extRefuse(fmt.Sprintf("external-table path refused: the server asked for %q, "+
@@ -1805,6 +1810,9 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 	if cn.bad {
 		return nil, driver.ErrBadConn
 	}
+	if setsDatestyle(q) { // #488: nothing is sent
+		return nil, errSetDatestyle
+	}
 	defer cn.errRecover(&err)
 	if len(q) >= 4 && strings.EqualFold(q[:4], "COPY") {
 		s, err := cn.prepareCopyIn(q)
@@ -1857,6 +1865,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	}
 	if cn.inCopy {
 		return nil, errCopyInProgress
+	}
+	if setsDatestyle(query) { // #488: nothing is sent
+		return nil, errSetDatestyle
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleQuery" interface, which is
@@ -1920,6 +1931,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err error) {
 	if cn.bad {
 		return nil, driver.ErrBadConn
+	}
+	if setsDatestyle(query) { // #488: nothing is sent
+		return nil, errSetDatestyle
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleExec" interface, which is
