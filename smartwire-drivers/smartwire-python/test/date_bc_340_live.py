@@ -32,7 +32,9 @@ def run(label, host):
         host=host, port=int(os.environ.get("SMARTWIRE_TEST_PORT", "5480")),
         database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST"),
         user=os.environ["SMARTWIRE_TEST_USER"],
-        password=os.environ["SMARTWIRE_TEST_PASSWORD"], logLevel=40)
+        password=os.environ["SMARTWIRE_TEST_PASSWORD"], logLevel=40,
+        # #342: tables give typed values; this test reads the text form.
+        text_values=True)
     c.autocommit = True
     cur = c.cursor()
     try:

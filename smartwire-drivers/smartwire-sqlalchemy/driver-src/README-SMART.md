@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.10`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.11`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.29-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.10-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.30-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,14 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.11 (December 2026) — typed results from smartwire-python #342
+
+- smartwire-python 1.17.6+smart.30 gives date, time and datetime objects.
+  The DATE, TIME and TIMESTAMP result processors now convert only text
+  (the driver option `text_values=True` gives text). Before, SQLAlchemy
+  2.x raised `TypeError: fromisoformat: argument must be str` for an
+  object, also for a DATE from a query with no table.
 
 ## smart.10 (December 2026) — error classes keep ProgrammingError for one release
 

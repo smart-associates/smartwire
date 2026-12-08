@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.29`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.30`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.29-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.30-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,14 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.30 (December 2026) — typed table results (#342)
+
+- #342 (**breaking**): a query on a table now gives typed values, as a query with no table did: `Decimal` for NUMERIC, `datetime.date`, `datetime.time` and `datetime.datetime` for DATE, TIME and TIMESTAMP. A TIMESTAMP from a query with no table is a `datetime` too. Before, a table gave `str`, and `max()` or `sorted()` compared text. Connect with `text_values=True` to get the old `str` form.
+- A BC DATE or TIMESTAMP raises `DataError` when typed: Python cannot hold a BC date. With `text_values=True` it comes back as text with the ` BC` marker.
+- NCHAR(n) from a table is padded to n characters, as on the text path and as CHAR. NVARCHAR is not padded.
+- `cursor.description` items have the 7 PEP 249 fields. display_size, internal_size, precision, scale and null_ok are `None`: NPS sends no reliable value for them here.
+- INTERVAL and TIME WITH TIME ZONE stay `str` on both paths.
 
 ## smart.29 (December 2026) — PEP 249 error classes with sqlstate (#337)
 

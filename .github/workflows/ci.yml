@@ -116,6 +116,7 @@ jobs:
           python test/param_log_343_test.py
           python test/remotesource_literal_344_test.py
           python test/date_bc_340_test.py
+          python test/typed_values_342_test.py
           python test/varbinary_bytes_341_test.py
           python test/unload_file_error_345_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)

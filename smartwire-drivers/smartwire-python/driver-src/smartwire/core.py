@@ -1114,10 +1114,15 @@ class Cursor():
             # Column names arrive in the session's client encoding, not
             # necessarily UTF-8 (IBM/nzpy issue #32 maintainer guidance) —
             # a latin-encoded identifier breaks a bare .decode().
+            # #342: PEP 249 asks for 7 items: name, type_code,
+            # display_size, internal_size, precision, scale, null_ok. NPS
+            # sends no reliable size, precision or nullability here (the
+            # type modifiers differ between NPS 7.2 and 11.2), so those
+            # items are None, as PEP 249 allows.
             columns.append(
                 (col["name"].decode(self._c._client_encoding
                                     if self._c else 'utf8'),
-                 col["type_oid"]))
+                 col["type_oid"], None, None, None, None, None))
         return tuple(columns)
 
     ##
@@ -1921,6 +1926,8 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    # #342: the typed table results; connect(text_values=True) sets it.
+    _text_values = False
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -1997,7 +2004,11 @@ class Connection():
             pgOptions=None, kerberos=False, local_data_dir=None,
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
-            tcp_keepalive_count=4):
+            tcp_keepalive_count=4, text_values=False):
+        # #342: text_values=True gives table results as str (DATE, TIME,
+        # TIMESTAMP, NUMERIC), the form before smart.29.
+        self._text_values = handshake.parse_bool_option("text_values",
+                                                        text_values)
         # #231: a security option must fail closed. NPS accepts any level
         # that the client sends: -1 gave a CLEARTEXT session with no error
         # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
@@ -3097,6 +3108,14 @@ class Connection():
             cursor.ps['row_desc'].append(field)
             field['nzpy_fc'], field['func'] = \
                 self.pg_types[field['type_oid']]
+            if field['type_oid'] in (1114, 1184) and not self._text_values:
+                # #342: NPS sends TIMESTAMP as text here; give a datetime,
+                # as the table path does.
+                field['func'] = self._timestamp_text_in
+
+    def _timestamp_text_in(self, data, offset, length):
+        return _typed_timestamp(
+            data[offset:offset + length].decode(self._client_encoding))
 
     def Prepare(self, cursor, query, vals):
 
@@ -4158,6 +4177,11 @@ class Connection():
             if fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2], self._client_encoding)
+                if fldtype == NzTypeNChar and not self._text_values:
+                    # #342: the server sends NCHAR(n) without the pad; the
+                    # text path and CHAR give it padded to n characters
+                    # (fldlen is n, measured on NPS 7.2 and 11.2).
+                    value = value.ljust(fldlen)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, value=%s",
                                cur_field + 1, dataType[fldtype], value)
@@ -4227,6 +4251,9 @@ class Connection():
                                            byteorder='little', signed=True)
                 # #340: 4-digit year and the BC marker; see _iso_date_text.
                 value = _dbos_date_text(workspace)
+                if not self._text_values:
+                    # #342: a date, as the text path gives. BC raises.
+                    value = _typed_date(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=DATE, "
                                "value=%s", cur_field + 1, value)
@@ -4243,6 +4270,9 @@ class Connection():
                     time_format = "{0:02d}:{1:02d}:{2:02d}"
                     value = time_format.format(time_value[0], time_value[1],
                                                time_value[2])
+                if not self._text_values:
+                    # #342: a time, as the text path gives.
+                    value = time(*time_value[:4])
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIME, "
                                "value=%s", cur_field + 1, value)
@@ -4288,6 +4318,9 @@ class Connection():
 
                 # #340: 4-digit year and the BC marker; see _iso_date_text.
                 value = _dbos_timestamp_text(timestamp_value)
+                if not self._text_values:
+                    # #342: a datetime. BC raises DataError.
+                    value = _typed_timestamp(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMESTAMP, "
                                "value=%s", cur_field + 1, value)
@@ -4324,6 +4357,10 @@ class Connection():
                 buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
                                                          prec, scale, count)
                 value = numeric.get_str_from_var(buffer, buffer.rscale)
+                if not self._text_values:
+                    # #342: a Decimal, as the text path gives. As str,
+                    # max() and sorted() compared text ('10.00' < '9.00').
+                    value = Decimal(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NUMERIC, value="
                                "%s", cur_field + 1, value)
@@ -5551,6 +5588,39 @@ def _dbos_timestamp_text(ts):
         text = text[:-3]
     text += " %02d:%02d:%02d.%06d" % (ts[3], ts[4], ts[5], ts[6])
     return text + " BC" if bc else text
+
+
+def _typed_date(text):
+    """#342: the date of an ISO date text from _iso_date_text. Python date
+    cannot hold a BC date: raise DataError, never return the AD date."""
+    if text.endswith(" BC"):
+        raise DataError("DATE value %r is BC; Python datetime.date cannot "
+                        "hold a BC date. Select it with to_char(col, "
+                        "'YYYY-MM-DD BC'), or connect with text_values=True"
+                        % text)
+    return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
+
+
+_TS_TEXT_RE = re.compile(
+    r"^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?"
+    r"( BC)?$")
+
+
+def _typed_timestamp(text):
+    """#342: the datetime of a TIMESTAMP text of either path. The server
+    text can omit the seconds ('0044-03-15 10:00 BC', live). BC raises
+    DataError. A text of another form stays text, as _date_text_in does."""
+    m = _TS_TEXT_RE.match(text.strip())
+    if m is None:
+        return text
+    if m.group(8):
+        raise DataError("TIMESTAMP value %r is BC; Python datetime cannot "
+                        "hold a BC date. Select it with to_char, or connect "
+                        "with text_values=True" % text)
+    frac = (m.group(7) or "").ljust(6, "0")
+    return Datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                    int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                    int(frac or 0))
 
 
 def _date_text_in(d):
