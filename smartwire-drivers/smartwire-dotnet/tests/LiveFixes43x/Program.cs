@@ -60,8 +60,10 @@ foreach (var host in hosts.Split(','))
                     ("@t", new TimeOnly(13, 45, 6, 500)), ("@d", new DateOnly(2026, 4, 3)), ("@b", new byte[] { 1, 2, 3 }));
                 string got = Convert.ToString(Scalar("SELECT ts::varchar(30)||' '||t::varchar(20)||' '||d::varchar(12)||' '||length(b) FROM SW439_D WHERE k=@k", ("@k", k)), CultureInfo.InvariantCulture) ?? "NULL";
                 Check($"#439 {cul} stored values", got == "2026-04-03 13:02:03 13:45:06.5 2026-04-03 3", got);
-                string bytes = Convert.ToString(Scalar("SELECT b FROM SW439_D WHERE k=@k", ("@k", k))) ?? "NULL";
-                Check($"#439 {cul} byte[] stored as bytes", bytes == "\u0001\u0002\u0003", string.Join(",", bytes.Select(ch => (int)ch)));
+                // #438: a VARBINARY is read as text here; #528 makes it byte[].
+                object? bv = Scalar("SELECT b FROM SW439_D WHERE k=@k", ("@k", k));
+                byte[] bytes = bv as byte[] ?? (bv as string ?? "").Select(ch => (byte)ch).ToArray();
+                Check($"#439 {cul} byte[] stored as bytes", bytes.SequenceEqual(new byte[] { 1, 2, 3 }), string.Join(",", bytes));
                 string neg = Convert.ToString(Scalar("SELECT k*-1 FROM SW439_D WHERE k=@k", ("@k", k)), CultureInfo.InvariantCulture) ?? "NULL";
                 Check($"#439 {cul} negative int decodes as ASCII", neg == "-" + k, neg);
             }
