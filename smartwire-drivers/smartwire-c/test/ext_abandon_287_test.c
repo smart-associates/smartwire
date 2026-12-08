@@ -173,6 +173,7 @@ static void run_case(const char *name, int fail_write, int server_closes, int wa
     trickle = trickling == 1;
     flood = trickling == 2;
     begin();
+    C.in_tx = 1; C.tx_failed = 1;       /* (#307 N4) a close must reset these */
     wire_n = 0; stop_drain = 0;
     pthread_t dt;
     assert(pthread_create(&dt, NULL, drainer, NULL) == 0);
@@ -207,6 +208,8 @@ static void run_case(const char *name, int fail_write, int server_closes, int wa
     CHECK(rc == -1, "%s: the load fails (rc=%d)", name, rc);
     CHECK(C.closed && C.fd == -1, "%s: the connection is closed", name);
     CHECK(client_closed(g_fd), "%s: the client socket is closed", name);
+    CHECK(!C.in_tx && !C.tx_failed, "%s: the transaction flags are reset", name);
+    CHECK(strstr(C.err, "; connection closed") != NULL, "%s: the error says the connection closed: [%s]", name, C.err);
     CHECK(strstr(C.err, "No such file") != NULL, "%s: the file error stays: [%s]", name, C.err);
     if (want_cancel) {
         CHECK(nc == 1 && ok, "%s: one valid CancelRequest went out (count %d, valid %d)", name, nc, ok);

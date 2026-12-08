@@ -70,9 +70,19 @@
 # against a COMPROMISED OR SPOOFED appliance -- which for this driver is the more
 # relevant case, since base R cannot do TLS at all and the channel is therefore
 # never authenticated.
+# query_timeout (#263): NULL (the default) waits for the answer of a statement
+# as long as the socket is alive: a long INSERT ... SELECT or CTAS sends nothing
+# for minutes, and that is not a failure. A number of seconds stops a statement
+# that runs longer: the driver sends the NPS cancel request, reads the answer to
+# its end, and raises an error with sqlstate 57014. The connection stays usable.
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
-                       local_data_dir = NULL) {
+                       local_data_dir = NULL, query_timeout = NULL) {
+  if (!is.null(query_timeout) &&
+      (!is.numeric(query_timeout) || length(query_timeout) != 1L ||
+       is.na(query_timeout) || query_timeout <= 0))
+    stop("smartwire: query_timeout must be NULL or one positive number of seconds",
+         call. = FALSE)
   # (#238) Check the level before any I/O. A negative level went to the server
   # as is and connected in cleartext; NA failed with an R internal error.
   if (!is.numeric(security_level) || length(security_level) != 1L ||
@@ -84,9 +94,13 @@ sw_connect <- function(host, database, user, password,
   if (security_level >= 2L)
     stop("smartwire: base R sockets cannot do TLS; security_level 2/3 ",
          "unavailable (front the appliance with stunnel/ssh if needed)")
-  s <- socketConnection(host, port, open = "r+b", blocking = TRUE, timeout = 60)
+  # (#263) Resolve the host name once. The session socket and the cancel
+  # request both use this address, so a cancel cannot reach another server
+  # of a round-robin name, and needs no second lookup.
+  addr <- .sw_resolve(host)
+  s <- socketConnection(addr, port, open = "r+b", blocking = TRUE, timeout = 60)
   con <- new.env(parent = emptyenv())
-  con$s <- s; con$host <- host; con$database <- database; con$user <- user
+  con$s <- s; con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
   con$ext_refused <- NULL
@@ -94,6 +108,11 @@ sw_connect <- function(host, database, user, password,
   # (#237) Transaction state, kept from the command tags: NPS sends no
   # transaction status. See sw_transaction_status().
   con$in_tx <- FALSE; con$tx_failed <- FALSE
+  # (#263) port and BackendKeyData: the cancel request needs them.
+  con$port <- as.integer(port); con$backend_pid <- NULL; con$backend_key <- NULL
+  # (#263) The session handshake and the two bootstrap statements get the
+  # old fixed limit of 60 s; query_timeout applies after them.
+  con$query_timeout <- 60
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -160,7 +179,12 @@ sw_connect <- function(host, database, user, password,
     r <- .sw_byte(con)
     if (!(r %in% c(0x52, 0x4E, 0x45))) .sw_read(con, 8)      # not R/N/E
     if (r == 0x52) .sw_read(con, 4)                          # 'R'
-    else if (r == 0x4B) .sw_read(con, 8)                     # 'K'
+    else if (r == 0x4B) {                                    # 'K'
+      # (#263) BackendKeyData: the process id and the secret key of the
+      # session. The cancel request sends them back on a new connection.
+      k <- .sw_read(con, 8)
+      con$backend_pid <- .unpack_i32(k[1:4]); con$backend_key <- .unpack_i32(k[5:8])
+    }
     else if (r == 0x5A) break                                # 'Z'
     else if (r == 0x45) {                                    # 'E'
       stop("authentication failed: ", .sw_auth_error_text(con), call. = FALSE)
@@ -171,14 +195,201 @@ sw_connect <- function(host, database, user, password,
   # the stored encoding — see decode paths) + ISO dates.
   sw_query(con, "set nz_encoding to 'utf8'")
   sw_query(con, "set DateStyle to 'ISO'")
+  con$query_timeout <- query_timeout
+  # (#263) R closes the socket of an unreachable connection in garbage
+  # collection, also while a statement runs (for example after an interrupt).
+  # NPS 7.2 restarts when a client closes during a statement. So the finalizer
+  # first cancels and drains a busy connection, exactly as sw_close() does.
+  # The finalizer holds the connection, so R keeps the socket open until the
+  # finalizer has run. A busy connection can make one garbage collection wait
+  # for up to smartwire.cancel_seconds + smartwire.drain_seconds.
+  reg.finalizer(con, .sw_finalize, onexit = TRUE)
   ok <- TRUE
   con
 }
 
+# Close the connection. Later calls fail with "connection is closed".
+# (#263) When a statement may still run on the server (an interrupt, a
+# timeout or a broken answer left the connection busy), a plain close is
+# dangerous: NPS 7.2 restarts when a client closes during a statement. So
+# sw_close() first sends the NPS cancel request and waits until the server
+# closes the cancel connection. Then it reads the answer to ReadyForQuery,
+# at most smartwire.drain_seconds (default 10 s; the cancel request goes once
+# more at half of it). When the stream position is lost, it reads and
+# discards until end of file or the same deadline (see .sw_quiet_drain()).
+# Only then does it close. A Ctrl-C does not cut this (PR #297 review).
 sw_close <- function(con) {
-  try(close(con$s), silent = TRUE)
-  con$closed <- TRUE                     # later calls fail with "connection is closed"
+  .sw_shutdown(con)
   invisible(TRUE)
+}
+
+# (#263) The seconds that the driver waits for the server to close the cancel
+# connection, and for the answer of a cancelled statement. Tests lower them.
+.sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
+.sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
+
+# (#263, PR #297 review) A warning of the cancel and close path. With
+# options(warn = 2) a warning() is an error, and an error here would leave a
+# busy socket for R to close. So it becomes a message then.
+.sw_warn <- function(...) {
+  msg <- paste0("smartwire: ", ...)
+  tryCatch(warning(msg, call. = FALSE), error = function(e) message(msg))
+}
+
+# (#263) The IPv4 address of a host name (utils::nsl() exists on Unix only).
+# The host name itself when there is no lookup function or no IPv4 address
+# (an IPv6-only host): then the cancel request does its own lookup.
+.sw_resolve <- function(host) {
+  nsl <- if (.Platform$OS.type == "unix") get0("nsl", envir = asNamespace("utils"),
+                                                mode = "function") else NULL
+  if (is.null(nsl)) return(host)
+  a <- tryCatch(suppressWarnings(nsl(host)), error = function(e) NULL)
+  if (is.character(a) && length(a) == 1L && !is.na(a) && nzchar(a)) a else host
+}
+.sw_cancel_target <- function(con) if (is.null(con$addr)) con$host else con$addr
+
+.sw_finalize <- function(con)
+  tryCatch(.sw_shutdown(con), error = function(e)
+    .sw_warn("the close of an unused connection failed: ", conditionMessage(e)))
+
+# (PR #297 review) A Ctrl-C must not cut the drain of a busy connection and
+# close the socket under a running statement. suspendInterrupts() holds an
+# interrupt back only in R code: a wait in socketSelect(), readBin() or
+# Sys.sleep() still delivers it (checked with R 4.6). So each wait that must
+# not be cut runs in a loop that catches the interrupt and goes on, with the
+# same deadline. An interrupt pressed meanwhile can arrive after the close.
+.sw_shutdown <- function(con) suspendInterrupts({
+  if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
+    if (isTRUE(con$busy)) {
+      .sw_start_drain(con)
+      .sw_cancel_hold(con)
+      if (!.sw_drain_hold(con))
+        .sw_warn("the server did not end the cancelled statement within ",
+                 .sw_drain_seconds(), " s; the connection is closed anyway")
+      con$deadline <- NULL; con$resend_at <- NULL
+    }
+    .sw_sock_close(con)
+  }
+  con$closed <- TRUE
+  con$busy <- FALSE
+})
+
+# Set the drain deadline (smartwire.drain_seconds) and the time of the second
+# cancel request (half of it).
+.sw_start_drain <- function(con) {
+  secs <- .sw_drain_seconds()
+  con$deadline <- Sys.time() + secs
+  con$resend_at <- Sys.time() + secs / 2
+  con$qd_last <- raw(0); con$qd_last_at <- Sys.time()
+}
+
+# .sw_cancel() and the drain, with an interrupt caught and the work resumed
+# (see .sw_shutdown()). An interrupt during .sw_cancel() sends the request
+# once more; an interrupt in the middle of a message makes con$framing_ok
+# FALSE, and the drain goes on as .sw_quiet_drain() to the same deadline.
+.sw_cancel_hold <- function(con) repeat {
+  r <- tryCatch(.sw_cancel(con), interrupt = function(i) NA)
+  if (!is.na(r)) return(r)
+}
+.sw_drain_hold <- function(con) repeat {
+  r <- tryCatch(if (isTRUE(con$framing_ok)) .sw_drain(con) else .sw_quiet_drain(con),
+                interrupt = function(i) NA)
+  if (!is.na(r)) return(r)
+}
+
+# Close the socket once. R stops with "invalid connection" on a second close.
+.sw_sock_close <- function(con) {
+  if (!isTRUE(con$sock_closed)) try(close(con$s), silent = TRUE)
+  con$sock_closed <- TRUE
+}
+
+# (#263) The NPS cancel request (the PostgreSQL CancelRequest): a new plain
+# connection to the same address and port that sends int32 16, int32
+# 80877102, the backend process id and the secret key. The server closes that
+# connection after it has applied the cancel; the driver waits for that close,
+# so a late cancel cannot stop the NEXT statement. TRUE when the server closed
+# the connection in time; FALSE (with a warning) otherwise. Never stops.
+.SW_CANCEL_REQUEST_CODE <- 80877102L
+.sw_cancel <- function(con) {
+  if (is.null(con$backend_pid) || is.null(con$backend_key) || is.null(con$port)) {
+    .sw_warn("no cancel key for this connection; the cancel request is not sent")
+    return(FALSE)
+  }
+  secs <- .sw_cancel_seconds()
+  ok <- tryCatch({
+    cs <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
+                           blocking = TRUE, timeout = secs)
+    on.exit(try(close(cs), silent = TRUE), add = TRUE)
+    writeBin(c(.pack_i32(16L), .pack_i32(.SW_CANCEL_REQUEST_CODE),
+               .pack_i32(con$backend_pid), .pack_i32(con$backend_key)), cs)
+    flush(cs)
+    deadline <- Sys.time() + secs
+    res <- NA
+    while (is.na(res)) {
+      left <- as.numeric(deadline - Sys.time(), units = "secs")
+      if (left <= 0) res <- FALSE
+      else if (socketSelect(list(cs), timeout = min(left, 1)) &&
+               length(readBin(cs, "raw", 1L)) == 0L)
+        res <- TRUE                      # EOF: the server applied the cancel
+    }
+    if (!res) attr(res, "why") <- paste0("the server did not close the cancel connection within ",
+                                         secs, " s")
+    res
+  }, error = function(e) structure(FALSE, why = paste0("the cancel request failed: ",
+                                                       conditionMessage(e))))
+  if (!isTRUE(ok)) .sw_warn(attr(ok, "why"))
+  isTRUE(ok)
+}
+
+# (#263) Read and discard the answer of a cancelled statement to
+# ReadyForQuery, up to con$deadline; at con$resend_at the cancel request goes
+# once more (a first cancel can arrive before the statement starts). TRUE at
+# 'Z'; FALSE at the deadline, at end of file, or at a message that is not
+# standard (the external-table channel). Stops only for an interrupt.
+.sw_drain <- function(con) {
+  tryCatch({
+    repeat {
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) return(FALSE)
+      if (m$type == "Z") { con$busy <- FALSE; return(TRUE) }
+    }
+  }, error = function(e) FALSE)
+}
+
+# (#263) The stream position is lost, so 'Z' cannot be found by the framing.
+# Read and discard until end of file or con$deadline (the cancel request goes
+# once more at con$resend_at). Silence alone is no proof that the cancelled
+# statement ended (PR #297 review): the read ends early only when the last
+# bytes were a ReadyForQuery frame ('Z', a 4-byte marker, length 0) and the
+# server then sent nothing for 1 s. Bytes go one at a time: R's blocking read
+# of n bytes waits for all n. The state is in con, so the read can go on
+# after an interrupt. Stops only for an interrupt.
+.sw_quiet_drain <- function(con) {
+  if (is.null(con$qd_last)) { con$qd_last <- raw(0); con$qd_last_at <- Sys.time() }
+  tryCatch({
+    repeat {
+      now <- Sys.time()
+      if (!is.null(con$resend_at) && now >= con$resend_at) {
+        con$resend_at <- NULL
+        .sw_cancel(con)
+      }
+      left <- if (is.null(con$deadline)) 0 else as.numeric(con$deadline - now, units = "secs")
+      if (left <= 0) return(FALSE)
+      if (!socketSelect(list(con$s), timeout = min(left, 0.2))) {
+        last <- con$qd_last
+        if (length(last) == 9L && last[1] == as.raw(0x5A) && all(last[6:9] == 0) &&
+            as.numeric(Sys.time() - con$qd_last_at, units = "secs") >= 1)
+          return(TRUE)
+        next
+      }
+      b <- readBin(con$s, "raw", 1L)
+      if (length(b) == 0L) return(TRUE)  # EOF: the server ended the session
+      last <- c(con$qd_last, b)
+      con$qd_last <- if (length(last) > 9L) last[-1L] else last
+      con$qd_last_at <- Sys.time()
+    }
+  }, error = function(e) FALSE)
 }
 
 # SQL text -> the UTF-8 bytes to put on the wire, encoded EXACTLY ONCE.
@@ -212,21 +423,78 @@ sw_close <- function(con) {
 # (#237) TRUE when the first keyword of the SQL text is kw, after blanks, ';',
 # "--" comments and slash-star comments, without regard to case. Used only to
 # let ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
-# transaction: the server decides everything else.
+# transaction: the server decides everything else. (#255) It uses the
+# statement scanner below, so nested comments count as NPS counts them.
 .sw_first_keyword_is <- function(sql, kw) {
-  s <- sql
-  repeat {
-    s <- sub("^[ \t\n\r\f\v;]+", "", s)   # "; ROLLBACK" = empty statement + ROLLBACK
-    if (startsWith(s, "--")) { s <- sub("^--[^\n]*", "", s); next }
-    if (startsWith(s, "/*")) {
-      e <- regexpr("*/", substring(s, 3L), fixed = TRUE)
-      if (e < 0) return(FALSE)
-      s <- substring(s, e + 4L)
-      next
+  k <- .sw_statement_keywords(sql)
+  length(k) >= 1L && identical(k[1], toupper(kw))
+}
+
+# (#255) The first keyword (upper case) of each statement of a SQL text, in
+# order; "" for a statement that does not start with a word. Statements are
+# split at ';' outside '...' literals, "..." identifiers (both with doubled
+# quotes), "--" comments and nested slash-star comments (live NPS 7.2 and
+# 11.2 accept nested comments, and an empty statement gets no answer at
+# all, so it is not counted). NULL when the text cannot be counted for sure:
+# an open literal or comment, or a procedure body (BEGIN_PROC holds ';').
+# Each statement that runs gets one tag 'C', so the tags tell which
+# statement the server answers. A NULL makes the driver miss a check, never
+# invent one.
+.sw_statement_keywords <- function(sql) {
+  b <- .sw_utf8_bytes(sql)
+  b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
+  s <- rawToChar(b)
+  if (grepl("begin_proc", s, ignore.case = TRUE)) return(NULL)
+  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n", s, perl = TRUE)[[1]]
+  pos <- if (m[1] == -1L) integer(0) else as.integer(m)
+  tok <- if (length(pos)) regmatches(s, list(m))[[1]] else character(0)
+  kws <- character(0)
+  kw <- NA_character_                    # first keyword of the current statement
+  from <- 1L                             # start of the current code segment
+  state <- "code"; depth <- 0L
+  # Look at the code from `from` to `to`: the first word starts a statement.
+  seg <- function(to) {
+    if (is.na(kw) && to >= from) {
+      t <- sub("^[ \t\r\n\f\v]+", "", substr(s, from, to))
+      if (nzchar(t)) {
+        w <- regmatches(t, regexpr("^[A-Za-z_][A-Za-z0-9_]*", t))
+        kw <<- if (length(w)) toupper(w) else ""
+      }
     }
-    break
   }
-  grepl(paste0("^", kw, "([^A-Za-z0-9_]|$)"), s, ignore.case = TRUE)
+  for (i in seq_along(pos)) {
+    p <- pos[i]; t <- tok[i]
+    if (state == "code") {
+      if (t == ";") {
+        seg(p - 1L)
+        if (!is.na(kw)) kws <- c(kws, kw)
+        kw <- NA_character_; from <- p + 1L
+      } else if (t == "'" || t == '"') {
+        seg(p - 1L)
+        if (is.na(kw)) kw <- ""          # a statement that starts with a literal
+        state <- t
+      } else if (t == "--") {
+        seg(p - 1L); state <- "line"
+      } else if (t == "/*") {
+        seg(p - 1L); state <- "block"; depth <- 1L
+      }                                  # "*/" or a new line in code: no change
+    } else if (state == "line") {
+      if (t == "\n") { state <- "code"; from <- p + 1L }
+    } else if (state == "block") {
+      if (t == "/*") depth <- depth + 1L
+      else if (t == "*/") {
+        depth <- depth - 1L
+        if (depth == 0L) { state <- "code"; from <- p + 2L }
+      }
+    } else if (t == state) {             # the closing quote ('' reopens at once)
+      state <- "code"; from <- p + 1L
+    }
+  }
+  if (state == "line") state <- "code"   # a "--" comment may end the text
+  if (state != "code") return(NULL)
+  seg(nchar(s))
+  if (!is.na(kw)) kws <- c(kws, kw)
+  kws
 }
 
 .SW_ABORTED_MSG <- paste("the transaction is aborted because an earlier statement",
@@ -306,7 +574,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   })
 
 .sw_run_core <- function(con, sql) {
-  if (isTRUE(con$closed)) stop(.sw_error("connection is closed"))  # (#29)
+  # (#29) (#263) A closed connection says why it broke, when it broke.
+  if (isTRUE(con$closed))
+    stop(.sw_error(paste0("connection is closed",
+                          if (!is.null(con$broken)) paste0(": ", con$broken))))
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
   # here and send nothing.
@@ -332,178 +603,379 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     }
     stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
   }
-  # (#237) Until 'Z' is read, the stream position is unknown. When the send or
-  # the read stops early (an I/O error, a protocol error, an interrupt), the
-  # next call would read the rest of this answer as its own result. So mark
-  # the connection closed: every later call then fails at once. The guard is
-  # set BEFORE the send, because a send that stops halfway is the same case.
-  # The socket stays open here: NPS 7.2 restarts when a client closes it
-  # during a query.
-  in_step <- FALSE
-  on.exit(if (!in_step) con$closed <- TRUE, add = TRUE)
-  # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
-  writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
-             .sw_utf8_bytes(sql), as.raw(0)), con$s)
-  flush(con$s)
-
-  # (#237) One result per statement. NPS closes each statement with its tag
-  # 'C' (live NPS 7.2 and 11.2: "SELECT 1; SELECT 2" gives P T D C P T D C Z).
-  # cols/oids/rows belong to the statement being read; cols is NULL between
-  # statements. The old code kept ONE row list for the whole text, so the
-  # rows of every SELECT came back under the columns of the last one.
-  cols <- NULL; oids <- NULL; rows <- list(); dbos <- NULL
-  results <- list()
+  # The state of the answer. It lives in an environment, so that the read can
+  # go on after an interrupt or a timeout (#263).
+  st <- new.env(parent = emptyenv())
+  st$sql <- sql
+  st$cols <- NULL; st$oids <- NULL; st$rows <- list(); st$dbos <- NULL
+  st$results <- list()
+  st$err <- NULL                         # (#237) the FIRST statement error of this call
+  st$err_sqlstate <- NULL                # its SQLSTATE, when the driver knows it
+  st$unload_fh <- NULL
+  st$cancelled <- NULL                   # (#263) why the driver sent a cancel request
+  # (#255) The statements of the text, and how many of them the server has
+  # answered with a tag: the next tag answers statement n_done + 1.
+  st$kws <- .sw_statement_keywords(sql)
+  st$n_done <- 0L
+  st$commit_ignored <- NULL              # (#282) a "COMMIT ignored" notice of this statement
   con$update_count <- -1L
-  unload_fh <- NULL
-  err <- NULL                            # (#237) the FIRST statement error of this call
-  err_sqlstate <- NULL                   # its SQLSTATE, when the driver knows it
-  on.exit(if (!is.null(unload_fh)) try(close(unload_fh), silent = TRUE), add = TRUE)
+  on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
+  # (#237) Until 'Z' is read, the stream position is unknown. When the send or
+  # the read stops early (an I/O error, a protocol error), the next call would
+  # read the rest of this answer as its own result. So mark the connection
+  # closed: every later call then fails at once. busy is set BEFORE the send,
+  # because a send that stops halfway is the same case. The socket stays open
+  # here: NPS 7.2 restarts when a client closes it during a query. sw_close()
+  # and the finalizer cancel and drain a busy connection before they close it.
+  con$busy <- TRUE; con$framing_ok <- FALSE
+  on.exit(if (isTRUE(con$busy)) {
+    con$closed <- TRUE
+    if (is.null(con$broken))
+      con$broken <- "a call stopped before the end of its answer (interrupt or error)"
+  }, add = TRUE)
+  con$deadline <- if (is.null(con$query_timeout)) NULL else Sys.time() + con$query_timeout
+  on.exit({ con$deadline <- NULL; con$resend_at <- NULL }, add = TRUE)
+  # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
+  tryCatch({
+    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)), con$s)
+    flush(con$s)
+  }, error = function(e) .sw_lost(con, st, e))
+  con$framing_ok <- TRUE
 
+  # (#263) Read the answer. An interrupt (Ctrl-C) or the query_timeout stops
+  # the read only between two messages, so the stream stays in step. The
+  # statement may still run on the server: send the cancel request, then go
+  # on with the read to 'Z' within smartwire.drain_seconds. A second stop, or
+  # a stop in the external-table channel (where the position is lost), ends
+  # with the cancelled connection closed.
+  # (PR #297 review) The loop runs with interrupts held back in R code; an
+  # interrupt arrives only in a wait (socketSelect, readBin), where the
+  # tryCatch() below catches it.
+  suspendInterrupts(repeat {
+    why <- tryCatch({
+      if (!is.null(st$cancelled) && !isTRUE(st$cancel_sent)) {
+        st$cancel_sent <- TRUE
+        .sw_start_drain(con)
+        .sw_cancel(con)                  # cut by an interrupt: the resend covers it
+      }
+      .sw_answer(con, st)
+      NULL
+    }, interrupt = function(i) "interrupted",
+       smartwire_timeout = function(e)
+         if (isTRUE(st$cancel_sent)) "the drain deadline passed"
+         else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
+       error = function(e) e)
+    if (is.null(why)) break
+    # An interrupt after 'Z': the answer is complete, so report it below.
+    if (identical(why, "interrupted") && !isTRUE(con$busy)) break
+    if (inherits(why, "error")) {
+      # (#255) The answer broke (end of file, a short read, a protocol
+      # error). Stop with what is known of each statement.
+      r <- .sw_lost(con, st, why)
+      if (!is.null(r)) return(r)
+    }
+    # (PR #297 review) After the first stop, a further Ctrl-C does not cut
+    # the drain: go on to 'Z' or the deadline.
+    if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
+      next
+    if (isTRUE(st$cancel_sent) || !isTRUE(con$framing_ok)) {
+      # The drain reached its deadline (the cancel went twice), or the stream
+      # position is lost (a stop in the external-table channel or in the
+      # middle of a message): cancel if not done, drain to end of file or
+      # the deadline, then close.
+      if (!isTRUE(st$cancel_sent)) {
+        st$cancel_sent <- TRUE
+        .sw_start_drain(con)
+        .sw_cancel_hold(con)
+      }
+      .sw_drain_hold(con)
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$deadline <- NULL; con$resend_at <- NULL
+      .sw_lost(con, st, simpleError(paste0(
+        "the statement was cancelled (", if (is.null(st$cancelled)) why else st$cancelled,
+        "), and its answer did not end in step; the connection is closed")), "57014")
+    }
+    st$cancelled <- why
+  })
+  con$deadline <- NULL; con$resend_at <- NULL
+
+  # 'Z' was read: the connection is in step again.
+  # GH #5: a recorded containment refusal can now be surfaced.
+  if (!is.null(con$ext_refused)) {
+    why <- con$ext_refused
+    con$ext_refused <- NULL
+    stop(.sw_error(why, st$results))
+  }
+  err <- st$err
+  # (#237) The server failed the COMMIT itself while the transaction is
+  # open by our tags. NPS (like PostgreSQL) ends the transaction there;
+  # send ROLLBACK, so client and server agree that it is over.
+  if (!is.null(err) && isTRUE(con$in_tx) && .sw_first_keyword_is(sql, "COMMIT")) {
+    con$tx_failed <- FALSE          # let the ROLLBACK through
+    rb <- tryCatch({ sw_query(con, "ROLLBACK"); NULL },
+                   error = function(e) conditionMessage(e))
+    err <- paste0(err, "; the transaction is rolled back",
+                  if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+  }
+  if (!is.null(st$cancelled)) {
+    # (#263) The cancelled statement failed: report the cancel. A statement
+    # that ended before the cancel took effect succeeded: its result stands.
+    if (!is.null(err))
+      stop(.sw_error(paste0("the statement was cancelled (", st$cancelled, "): ", err),
+                     st$results, if (is.null(st$err_sqlstate)) "57014" else st$err_sqlstate))
+    warning("smartwire: the statement ended before the cancel (", st$cancelled,
+            ") took effect; its result stands", call. = FALSE)
+  }
+  if (!is.null(err)) stop(.sw_error(err, st$results, st$err_sqlstate))
+  st$results
+}
+
+# (#255) The first keyword of the statement that the next tag answers, or NA
+# when the text cannot be counted (see .sw_statement_keywords()).
+.sw_cur_kw <- function(st) {
+  i <- st$n_done + 1L
+  if (is.null(st$kws) || i > length(st$kws)) NA_character_ else st$kws[i]
+}
+
+# (#282) The error text of a COMMIT that the server ignored.
+.sw_commit_ignored_msg <- function(notice)
+  paste0("the transaction was rolled back, not committed: the server answered ",
+         "COMMIT with the notice: ", notice, " (SQLSTATE 40000)")
+
+# The bytes of a server text up to its first NUL.
+.sw_cut_nul <- function(body) {
+  z <- which(body == 0)
+  if (length(z)) body[seq_len(z[1] - 1L)] else body
+}
+
+# Keep the FIRST error of the call (#237).
+.sw_set_err <- function(st, msg, sqlstate = NULL) {
+  if (is.null(st$err)) { st$err <- msg; st$err_sqlstate <- sqlstate }
+}
+
+# (#255) The link failed (or the cancelled answer did not end) before 'Z'.
+# The connection is unusable: the error says what is known.
+#   - a 40000 found before the failure stays the error;
+#   - a COMMIT of the text has no tag yet: the server may have committed or
+#     not: "commit outcome unknown", 08007. Nothing more is sent: the link
+#     is dead;
+#   - every statement has its tag (only 'Z' is missing): the work is done,
+#     COMMIT included. Returns the results, with a warning;
+#   - else a link error (08006, or the given sqlstate) with the results of
+#     the statements before it.
+.sw_lost <- function(con, st, e, sqlstate = "08006") {
+  con$closed <- TRUE
+  lost <- conditionMessage(e)
+  if (is.null(con$broken)) con$broken <- lost
+  if (identical(st$err_sqlstate, "40000"))
+    stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
+                   st$results, "40000"))
+  # (#282) The server said that it ignored this COMMIT, then the link failed
+  # before the tag: the server rolled back.
+  if (is.null(st$err) && !is.null(st$commit_ignored) && identical(.sw_cur_kw(st), "COMMIT"))
+    stop(.sw_error(paste0(.sw_commit_ignored_msg(st$commit_ignored),
+                          " (then the connection failed: ", lost, ")"),
+                   st$results, "40000"))
+  pending <- if (is.null(st$kws) || st$n_done >= length(st$kws)) character(0)
+             else st$kws[(st$n_done + 1L):length(st$kws)]
+  if (is.null(st$err) && "COMMIT" %in% pending)
+    stop(.sw_error(paste0("commit outcome unknown: the connection failed before the ",
+                          "answer to COMMIT arrived (", lost, "); the server may have ",
+                          "committed or rolled back (SQLSTATE 08007)"),
+                   st$results, "08007"))
+  # (PR #297 review) A transaction that is still open when the link fails is
+  # rolled back by the server ("commit; begin; insert" has all its tags):
+  # never success then.
+  if (is.null(st$err) && isTRUE(con$in_tx)) {
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+    stop(.sw_error(paste0("the connection failed (", lost, "); the open transaction ",
+                          "was rolled back by the server", if (isTRUE(st$committed))
+                            "; the COMMIT before it is committed" else ""),
+                   st$results, "08006"))
+  }
+  if (is.null(st$err) && !is.null(st$kws) && length(st$kws) >= 1L &&
+      st$n_done >= length(st$kws)) {
+    warning("smartwire: every statement completed",
+            if (isTRUE(st$committed)) " (a COMMIT is committed)" else "",
+            ", then the connection failed before ReadyForQuery: ", lost, call. = FALSE)
+    return(st$results)
+  }
+  stop(.sw_error(if (is.null(st$err)) lost else paste0(st$err, " (then the connection failed: ", lost, ")"),
+                 st$results, if (is.null(st$err)) sqlstate else st$err_sqlstate))
+}
+
+# (#263) Read the messages of an answer to 'Z'. Each standard message is read
+# whole and handled while interrupts are held back, so an interrupt arrives
+# only in .sw_wait(), between two messages. The external-table channel has
+# its own framing: an interrupt there loses the stream position
+# (con$framing_ok is FALSE until the handler is done).
+.sw_answer <- function(con, st) {
   repeat {
-    r <- .sw_byte(con)
-    .sw_read(con, 4)                     # 4-byte marker follows every control byte
-    ch <- rawToChar(as.raw(r))
-    if (ch == "Z") {                     # ReadyForQuery: len (always 0) + body
-      # GH #5: the server is ready again, so the connection is back in sync and a
-      # recorded containment refusal can now be surfaced.
-      .sw_body(con)
-      in_step <- TRUE
-      if (!is.null(con$ext_refused)) {
-        why <- con$ext_refused
-        con$ext_refused <- NULL
-        stop(.sw_error(why, results))
+    .sw_wait(con)
+    ch <- suspendInterrupts({
+      m <- .sw_msg(con)
+      if (!is.null(m$body)) .sw_handle(con, st, m$type, m$body)
+      m$type
+    })
+    if (ch == "Z") return(invisible())
+    if (ch %in% c("u", "U", "l", "x", "e")) {
+      if (ch == "u") {
+        st$unload_fh <- .ext_unload_init(con)
+      } else if (ch == "U") {
+        if (is.null(st$unload_fh)) stop("'U' before 'u'")
+        fh <- st$unload_fh
+        st$unload_fh <- NULL
+        .ext_unload_data(con, fh)
+      } else if (ch == "l") {
+        .ext_load_file(con)
+      } else if (ch == "x") {
+        .sw_read(con, 4)
+        stop("external table: cancelled by server (parser abort)")
+      } else {
+        .ext_receive_log(con)
       }
-      # A statement with rows but no tag still counts (not seen live).
-      if (!is.null(cols) && is.null(err))
-        results[[length(results) + 1L]] <-
-          list(data = .sw_frame(cols, oids, rows), tag = NA_character_, update_count = -1L)
-      # (#237) The server failed the COMMIT itself while the transaction is
-      # open by our tags. NPS (like PostgreSQL) ends the transaction there;
-      # send ROLLBACK, so client and server agree that it is over.
-      if (!is.null(err) && isTRUE(con$in_tx) && .sw_first_keyword_is(sql, "COMMIT")) {
-        con$tx_failed <- FALSE          # let the ROLLBACK through
-        rb <- tryCatch({ sw_query(con, "ROLLBACK"); NULL },
-                       error = function(e) conditionMessage(e))
-        err <- paste0(err, "; the transaction is rolled back",
-                      if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
-        con$in_tx <- FALSE; con$tx_failed <- FALSE
-      }
-      if (!is.null(err)) stop(.sw_error(err, results, err_sqlstate))
-      break
-    } else if (ch == "I") {
-      # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
-      # other message (marker, length 1, one NUL byte), and 'Z' follows. The
-      # old code stopped here and left the body and the 'Z' in the stream, so
-      # every later call read the answer of the call before it.
-      .sw_body(con)
-    } else if (ch == "T") {              # row descriptor
-      body <- .sw_body(con)
-      if (length(rows))
-        stop(sprintf("protocol error: row descriptor 'T' after %d row(s)", length(rows)),
-             call. = FALSE)
-      p <- 1L
-      n <- .unpack_i16(body[p:(p + 1)]); p <- p + 2L
-      cols <- character(n); oids <- integer(n)
-      for (i in seq_len(n)) {
-        z <- p; while (body[z] != 0) z <- z + 1L
-        cols[i] <- rawToChar(body[p:(z - 1L)]); p <- z + 1L
-        oids[i] <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L + 2L + 4L + 1L
-      }
-    } else if (ch == "D") {              # PG-style row: bitmap + len-prefixed values
-      # (#237) Rows need the columns of a row descriptor. A row without one is
-      # a broken stream, never a result.
-      if (is.null(cols))
-        stop("protocol error: data row 'D' before a row descriptor 'T'", call. = FALSE)
-      body <- .sw_body(con)
-      n <- length(cols)
-      bm <- body[seq_len((n + 7) %/% 8)]
-      p <- length(bm) + 1L
-      row <- rep(NA_character_, n)
-      for (i in seq_len(n)) {
-        present <- bitwAnd(bitwShiftR(as.integer(bm[((i - 1) %/% 8) + 1]),
-                                      7L - (i - 1L) %% 8L), 1L)
-        if (present == 1L) {
-          incl <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L
-          v <- body[p:(p + incl - 5L)]; p <- p + incl - 4L
-          # on our UTF-8 session every 'D'-format value is UTF-8
-          row[i] <- .r_utf8(v)
-        }
-      }
-      rows[[length(rows) + 1L]] <- row
-    } else if (ch == "X") {              # dbos tuple descriptor (real tables)
-      dbos <- .dbos_parse(.sw_body(con))
-    } else if (ch == "Y") {              # dbos data tuple
-      if (is.null(cols))
-        stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
-      body <- .sw_body(con)
-      if (is.null(dbos)) stop("'Y' before 'X'")
-      rows[[length(rows) + 1L]] <- .dbos_decode(dbos, body, length(cols))
-    } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
-      tag <- .raw_str(.sw_body(con))
-      # (#237) The transaction state follows the tags in stream order, so
-      # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
-      # COMMIT WORK and ROLLBACK WORK give the bare tags.
-      if (tag == "BEGIN") { con$in_tx <- TRUE; con$tx_failed <- FALSE }
-      else if (tag %in% c("COMMIT", "ROLLBACK")) { con$in_tx <- FALSE; con$tx_failed <- FALSE }
-      if (tag == "*ABORT STATE*") {
-        # The server ignored this statement: it must never read as success.
-        # Normally refused before the send; this catches a failed
-        # transaction that the driver did not see.
-        con$in_tx <- TRUE; con$tx_failed <- TRUE
-        if (is.null(err)) {
-          err <- paste("the server ignored the statement:", .SW_ABORTED_MSG)
-          err_sqlstate <- "25P02"
-        }
-        next
-      }
-      parts <- strsplit(trimws(tag), "\\s+")[[1]]
-      count <- -1L
-      if (length(parts) >= 3 && parts[1] == "INSERT")
-        count <- as.integer(parts[3])
-      else if (length(parts) >= 2 && parts[1] %in% c("UPDATE", "DELETE"))
-        count <- as.integer(parts[2])
-      # After a statement error the server runs nothing more (live: "SELECT
-      # 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a later
-      # result pass as part of a failed call.
-      if (is.null(err)) {
-        results[[length(results) + 1L]] <- list(
-          data = if (is.null(cols)) NULL else .sw_frame(cols, oids, rows),
-          tag = tag, update_count = count)
-        if (!is.na(count) && count >= 0L) con$update_count <- count
-      }
-      cols <- NULL; oids <- NULL; rows <- list()
-    } else if (ch == "E") {
-      # Server error. Read to ReadyForQuery BEFORE stopping, or the
-      # connection desyncs one message per statement (found live).
-      body <- .sw_body(con)
-      z <- which(body == 0)
-      if (length(z)) body <- body[seq_len(z[1] - 1L)]
-      # (#237) Keep reading to 'Z' in this loop, so the tags and the
-      # transaction state stay right; the first error is raised at 'Z'.
-      if (is.null(err)) err <- trimws(.r_utf8(body))
-      if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
-      cols <- NULL; oids <- NULL; rows <- list()   # partial rows are no result
-    } else if (ch %in% c("N", "P", "L")) {  # notice / portal / log
-      .sw_body(con)
-    # ---- external-table data channel (REMOTESOURCE 'odbc') -----------------
-    } else if (ch == "u") {
-      unload_fh <- .ext_unload_init(con)
-    } else if (ch == "U") {
-      if (is.null(unload_fh)) stop("'U' before 'u'")
-      .ext_unload_data(con, unload_fh)
-      unload_fh <- NULL
-    } else if (ch == "l") {
-      .ext_load_file(con)
-    } else if (ch == "x") {
-      .sw_read(con, 4)
-      stop("external table: cancelled by server (parser abort)")
-    } else if (ch == "e") {
-      .ext_receive_log(con)
-    } else {
-      stop(sprintf("unexpected message type 0x%02x", r))
+      con$framing_ok <- TRUE
     }
   }
-  results
+}
+
+# Append a row to the rows of the statement. The list leaves the environment
+# for the append: `st$rows[[k]] <- row` copied the whole list for each row
+# (n^2 for n rows). Interrupts are held back here, so no row is lost.
+.sw_push_row <- function(st, row) {
+  rows <- st$rows
+  st$rows <- NULL
+  rows[[length(rows) + 1L]] <- row
+  st$rows <- rows
+}
+
+# One standard message of an answer. 'Z' only marks the end: the caller
+# raises errors after the loop, outside the held interrupts.
+.sw_handle <- function(con, st, ch, body) {
+  if (ch == "Z") {                       # ReadyForQuery
+    con$busy <- FALSE
+    # A statement with rows but no tag still counts (not seen live).
+    if (!is.null(st$cols) && is.null(st$err))
+      st$results[[length(st$results) + 1L]] <-
+        list(data = .sw_frame(st$cols, st$oids, st$rows), tag = NA_character_,
+             update_count = -1L)
+  } else if (ch == "I") {
+    # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like every
+    # other message (marker, length 1, one NUL byte), and 'Z' follows.
+  } else if (ch == "T") {              # row descriptor
+    if (length(st$rows))
+      stop(sprintf("protocol error: row descriptor 'T' after %d row(s)", length(st$rows)),
+           call. = FALSE)
+    p <- 1L
+    n <- .unpack_i16(body[p:(p + 1)]); p <- p + 2L
+    cols <- character(n); oids <- integer(n)
+    for (i in seq_len(n)) {
+      z <- p; while (body[z] != 0) z <- z + 1L
+      cols[i] <- rawToChar(body[p:(z - 1L)]); p <- z + 1L
+      oids[i] <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L + 2L + 4L + 1L
+    }
+    st$cols <- cols; st$oids <- oids
+  } else if (ch == "D") {              # PG-style row: bitmap + len-prefixed values
+    # (#237) Rows need the columns of a row descriptor. A row without one is
+    # a broken stream, never a result.
+    if (is.null(st$cols))
+      stop("protocol error: data row 'D' before a row descriptor 'T'", call. = FALSE)
+    n <- length(st$cols)
+    bm <- body[seq_len((n + 7) %/% 8)]
+    p <- length(bm) + 1L
+    row <- rep(NA_character_, n)
+    for (i in seq_len(n)) {
+      present <- bitwAnd(bitwShiftR(as.integer(bm[((i - 1) %/% 8) + 1]),
+                                    7L - (i - 1L) %% 8L), 1L)
+      if (present == 1L) {
+        incl <- .unpack_i32(body[p:(p + 3L)]); p <- p + 4L
+        v <- body[p:(p + incl - 5L)]; p <- p + incl - 4L
+        # on our UTF-8 session every 'D'-format value is UTF-8
+        row[i] <- .r_utf8(v)
+      }
+    }
+    .sw_push_row(st, row)
+  } else if (ch == "X") {              # dbos tuple descriptor (real tables)
+    st$dbos <- .dbos_parse(body)
+  } else if (ch == "Y") {              # dbos data tuple
+    if (is.null(st$cols))
+      stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
+    if (is.null(st$dbos)) stop("'Y' before 'X'")
+    .sw_push_row(st, .dbos_decode(st$dbos, body, length(st$cols)))
+  } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
+    tag <- .raw_str(body)
+    # (#255) The tag answers statement n_done + 1. When that statement is a
+    # COMMIT and the tag is ROLLBACK, the server rolled the transaction back
+    # (an abort that the driver did not see): never success.
+    if (identical(.sw_cur_kw(st), "COMMIT") &&
+        identical(toupper(sub(" .*", "", tag)), "ROLLBACK"))
+      .sw_set_err(st, paste("the server answered COMMIT with ROLLBACK: the transaction",
+                            "was rolled back, not committed (SQLSTATE 40000)"), "40000")
+    # (#282) NPS answers the COMMIT of a transaction that the server aborted
+    # with the tag COMMIT and the notice "transaction is aborted, COMMIT
+    # ignored; now accepting queries" (live NPS 7.2 and 11.2), never with
+    # the tag ROLLBACK. The server rolled back. The notice belongs to the
+    # statement that this tag ends; only a COMMIT tag makes it a 40000.
+    if (!is.null(st$commit_ignored) && identical(toupper(sub(" .*", "", tag)), "COMMIT"))
+      .sw_set_err(st, .sw_commit_ignored_msg(st$commit_ignored), "40000")
+    if (identical(toupper(sub(" .*", "", tag)), "COMMIT") && is.null(st$err))
+      st$committed <- TRUE
+    st$commit_ignored <- NULL
+    st$n_done <- st$n_done + 1L
+    # (#237) The transaction state follows the tags in stream order, so
+    # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
+    # COMMIT WORK and ROLLBACK WORK give the bare tags.
+    if (tag == "BEGIN") { con$in_tx <- TRUE; con$tx_failed <- FALSE }
+    else if (tag %in% c("COMMIT", "ROLLBACK")) { con$in_tx <- FALSE; con$tx_failed <- FALSE }
+    if (tag == "*ABORT STATE*") {
+      # The server ignored this statement: it must never read as success.
+      # Normally refused before the send; this catches a failed
+      # transaction that the driver did not see.
+      con$in_tx <- TRUE; con$tx_failed <- TRUE
+      if (is.null(st$err)) {
+        st$err <- paste("the server ignored the statement:", .SW_ABORTED_MSG)
+        st$err_sqlstate <- "25P02"
+      }
+      return(invisible())
+    }
+    parts <- strsplit(trimws(tag), "\\s+")[[1]]
+    count <- -1L
+    if (length(parts) >= 3 && parts[1] == "INSERT")
+      count <- as.integer(parts[3])
+    else if (length(parts) >= 2 && parts[1] %in% c("UPDATE", "DELETE"))
+      count <- as.integer(parts[2])
+    # After a statement error the server runs nothing more (live: "SELECT
+    # 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a later
+    # result pass as part of a failed call.
+    if (is.null(st$err)) {
+      st$results[[length(st$results) + 1L]] <- list(
+        data = if (is.null(st$cols)) NULL else .sw_frame(st$cols, st$oids, st$rows),
+        tag = tag, update_count = count)
+      if (!is.na(count) && count >= 0L) con$update_count <- count
+    }
+    st$cols <- NULL; st$oids <- NULL; st$rows <- list()
+  } else if (ch == "E") {
+    # Server error. Read to ReadyForQuery BEFORE stopping, or the
+    # connection desyncs one message per statement (found live).
+    z <- which(body == 0)
+    if (length(z)) body <- body[seq_len(z[1] - 1L)]
+    # (#237) Keep reading to 'Z' in this loop, so the tags and the
+    # transaction state stay right; the first error is raised at 'Z'.
+    if (is.null(st$err)) st$err <- trimws(.r_utf8(body))
+    st$commit_ignored <- NULL
+    if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
+    st$cols <- NULL; st$oids <- NULL; st$rows <- list()   # partial rows are no result
+  } else if (ch == "N") {
+    # (#282) Keep a "COMMIT ignored" notice (any case) for the tag of its
+    # statement.
+    text <- trimws(.r_utf8(.sw_cut_nul(body)))
+    if (grepl("commit ignored", text, ignore.case = TRUE)) st$commit_ignored <- text
+  }
+  # 'P' portal, 'L' log: nothing to keep.
+  invisible()
 }
 
 # Affected-row count from the last statement's command tag (-1 if none).
@@ -628,6 +1100,70 @@ sw_query_params <- function(con, sql, params) {
   flush(con$s)
 }
 
+# (#263) Wait until the socket has data, without a read. The old code read
+# with the 60 s socket timeout, and a read timeout returned no bytes, which
+# read as "connection closed mid-message" while the server still ran the
+# statement (a long INSERT ... SELECT sends nothing until its tag). Now the
+# driver waits as long as the socket is alive, in steps of at most 1 s (an
+# interrupt arrives between steps), up to con$deadline when one is set. At
+# con$resend_at it sends the cancel request once more.
+.sw_wait <- function(con) {
+  repeat {
+    if (!is.null(con$resend_at) && Sys.time() >= con$resend_at) {
+      con$resend_at <- NULL
+      .sw_cancel(con)
+    }
+    step <- 1
+    if (!is.null(con$deadline)) {
+      left <- as.numeric(con$deadline - Sys.time(), units = "secs")
+      if (left <= 0)
+        stop(structure(class = c("smartwire_timeout", "error", "condition"),
+                       list(message = "smartwire: no answer before the deadline",
+                            call = NULL)))
+      step <- min(step, left)
+    }
+    if (!is.null(con$resend_at))
+      step <- max(0, min(step, as.numeric(con$resend_at - Sys.time(), units = "secs")))
+    if (isTRUE(socketSelect(list(con$s), timeout = step))) return(invisible())
+  }
+}
+
+# (#263) One message of a query answer, after .sw_wait() saw data. Standard
+# messages ([type][4-byte marker][int32 length][body]) come back whole:
+# list(type, body). An external-table message comes back as list(type,
+# body = NULL) with con$framing_ok FALSE: its handler reads the rest. No data
+# at a readable socket is end of file: the server closed the connection.
+.SW_STD_TYPES <- charToRaw("ZITDXYCENPL")
+.SW_EXT_TYPES <- charToRaw("uUlxe")       # the external-table channel
+.SW_MAX_BODY <- 1073741824                # 1 GiB: a larger length is a broken stream
+.sw_msg <- function(con) {
+  b <- readBin(con$s, "raw", 1L)
+  if (length(b) == 0L) {
+    # Nothing runs on the server any more, so a close is safe.
+    con$busy <- FALSE; con$closed <- TRUE
+    con$broken <- "the server closed the connection"
+    .sw_sock_close(con)
+    stop("the server closed the connection", call. = FALSE)
+  }
+  if (!(b %in% .SW_STD_TYPES)) {
+    con$framing_ok <- FALSE
+    # An unknown byte (0x00 too, which rawToChar() makes "") is a broken
+    # stream: say which byte it was.
+    if (!(b %in% .SW_EXT_TYPES))
+      stop(sprintf("unexpected message type 0x%02x", as.integer(b)), call. = FALSE)
+    .sw_read(con, 4)                     # the 4-byte marker follows every type byte
+    return(list(type = rawToChar(b), body = NULL))
+  }
+  con$framing_ok <- FALSE                # until the whole message is read
+  len <- .unpack_i32(.sw_read(con, 8)[5:8])
+  if (is.na(len) || len < 0 || len > .SW_MAX_BODY)
+    stop(sprintf("protocol error: message '%s' with length %s", rawToChar(b), format(len)),
+         call. = FALSE)
+  body <- if (len == 0) raw(0) else .sw_read(con, len)
+  con$framing_ok <- TRUE
+  list(type = rawToChar(b), body = body)
+}
+
 .sw_read <- function(con, n) {
   buf <- raw(0)
   while (length(buf) < n) {
@@ -647,7 +1183,7 @@ sw_query_params <- function(con, sql, params) {
     b <- .sw_read(con, 1)
     if (b == 0) break
     if (n >= max) {
-      try(close(con$s), silent = TRUE)
+      .sw_sock_close(con)
       con$closed <- TRUE
       stop(sprintf("malformed server message: %s longer than %d bytes; the connection is closed",
                    what, max), call. = FALSE)
@@ -662,7 +1198,7 @@ sw_query_params <- function(con, sql, params) {
 .sw_read_len <- function(con, what, max = .SW_EXT_MAX_NAME) {
   n <- .unpack_i32(.sw_read(con, 4))
   if (is.na(n) || n < 0 || n > max) {
-    try(close(con$s), silent = TRUE)
+    .sw_sock_close(con)
     con$closed <- TRUE
     stop(sprintf("malformed server message: %s %s out of range 0..%d; the connection is closed",
                  what, format(n), max), call. = FALSE)
@@ -951,7 +1487,7 @@ sw_query_params <- function(con, sql, params) {
       }
     }
   }, silent = TRUE)
-  try(close(con$s), silent = TRUE)
+  .sw_sock_close(con)
   con$closed <- TRUE
   stop("external table load failed: ", msg, "; the server ended the session",
        if (nzchar(server)) paste0(" (", server, ")"), call. = FALSE)
