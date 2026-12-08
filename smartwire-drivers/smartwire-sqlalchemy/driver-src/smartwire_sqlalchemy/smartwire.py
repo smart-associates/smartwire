@@ -27,21 +27,31 @@ class _netezzaNumeric_smartwire(sqltypes.Numeric):
         else:
             return processors.to_float
 
+def _from_text(convert):
+    """smartwire-python #342: the driver gives date, time and datetime
+    objects (str only with text_values=True). SQLAlchemy's str_to_*
+    processors raise TypeError on an object, so convert text only."""
+    def process(value):
+        if isinstance(value, str):
+            return convert(value)
+        return value
+    return process
+
 class _netezzaTimestamp_smartwire(sqltypes.TIMESTAMP):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_datetime
+        return _from_text(processors.str_to_datetime)
 
 class _netezzaDateTime_smartwire(sqltypes.DateTime):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_datetime
+        return _from_text(processors.str_to_datetime)
 
 class _netezzaDate_smartwire(sqltypes.Date):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_date
+        return _from_text(processors.str_to_date)
 
 class _netezzaTime_smartwire(sqltypes.Time):
     def result_processor(self, dialect, coltype):
-        return processors.str_to_time
+        return _from_text(processors.str_to_time)
 
 class NetezzaExecutionContext_smartwire(NetezzaExecutionContext):
     pass
@@ -123,6 +133,18 @@ def _typed_url_options(query):
 
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
+    # smartwire-python #337: the driver now raises IntegrityError, DataError
+    # and OperationalError for server errors. The owner kept one release of
+    # compatibility: SQLAlchemy picks the first class name along the MRO,
+    # so without this map it raised sqlalchemy.exc.DataError where code
+    # catches sqlalchemy.exc.ProgrammingError. Only the new Server* names
+    # are mapped; a real OperationalError (timeout, lost commit) keeps its
+    # class. The next release removes this map.
+    dbapi_exception_translation_map = {
+        "ServerIntegrityError": "ProgrammingError",
+        "ServerDataError": "ProgrammingError",
+        "ServerOperationalError": "ProgrammingError",
+    }
     execution_ctx_cls = NetezzaExecutionContext_smartwire
     colspecs = util.update_copy(
         NetezzaDialect.colspecs,

@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.7`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.11`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.24-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.7-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.30-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
 ```
 
 ```python
@@ -167,11 +167,37 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
 
+## smart.11 (December 2026) — typed results from smartwire-python #342
+
+- smartwire-python 1.17.6+smart.30 gives date, time and datetime objects.
+  The DATE, TIME and TIMESTAMP result processors now convert only text
+  (the driver option `text_values=True` gives text). Before, SQLAlchemy
+  2.x raised `TypeError: fromisoformat: argument must be str` for an
+  object, also for a DATE from a query with no table.
+
+## smart.10 (December 2026) — error classes keep ProgrammingError for one release
+
+- smartwire-python 1.17.6+smart.29 (#337) raises IntegrityError, DataError
+  and OperationalError for server errors. This dialect maps them to
+  `sqlalchemy.exc.ProgrammingError` for one release, so that code that
+  catches `ProgrammingError` keeps working. The next release removes the
+  map: then SQLAlchemy raises `sqlalchemy.exc.IntegrityError`,
+  `DataError` or `OperationalError` for these errors. Change your except
+  clauses now; `sqlalchemy.exc.DBAPIError` catches all of them.
+
+## smart.9 (December 2026) - reflection for a normal user (#339)
+
+- `get_table_comment` reads the user view `_v_object_data`, not the system
+  table `_t_description`, so `autoload_with` works for a normal user.
+- `get_columns` returns names through `normalize_name` (lower case for a
+  case-insensitive name). Test: `test/reflection_339_test.py`.
+
 ## smart.7 (December 2026) - NULL in a NUMERIC column (#338)
 
 - The result processor for NUMERIC (OID 1700) was `decimal.Decimal`, which
   raises TypeError for None. It now returns None for a NULL.
   Test: `test/null_numeric_338_test.py`.
+
 
 ## smart.6 (December 2026) — typed options in the URL query (#277)
 

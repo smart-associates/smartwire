@@ -138,8 +138,118 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setDate(int i, Date x) throws SQLException { set(i, x); }
     @Override public void setTime(int i, Time x) throws SQLException { set(i, x); }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
-    @Override public void setObject(int i, Object x) throws SQLException { set(i, x); }
-    @Override public void setObject(int i, Object x, int targetSqlType) throws SQLException { set(i, x); }
+    /** #358: a java.time value binds as its SQL type (JDBC 4.2), not as its
+     *  toString text ("2024-06-01T12:00" was sent as VARCHAR). */
+    @Override public void setObject(int i, Object x) throws SQLException {
+        if (x instanceof java.time.LocalDateTime) x = Timestamp.valueOf((java.time.LocalDateTime) x);
+        else if (x instanceof java.time.LocalDate) x = Date.valueOf((java.time.LocalDate) x);
+        else if (x instanceof java.time.LocalTime) x = toTime((java.time.LocalTime) x);
+        set(i, x);
+    }
+    /** #358: JDBC says the driver converts x to targetSqlType. Before, the
+     *  type was dropped, so setObject("42", INTEGER) sent the text '42'. */
+    @Override public void setObject(int i, Object x, int targetSqlType) throws SQLException {
+        set(i, convert(x, targetSqlType, -1));
+    }
+    @Override public void setObject(int i, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
+        set(i, convert(x, targetSqlType, scaleOrLength));
+    }
+
+    private static Time toTime(java.time.LocalTime t) {
+        return new Time(Time.valueOf(t.withNano(0)).getTime() + t.getNano() / 1_000_000);
+    }
+
+    /**
+     * #358: x as a Java value of targetSqlType, which literal() then renders.
+     * Only typed values come out (Number, Boolean, java.sql date types,
+     * byte[], String), so the #268 and #46 literal rules still apply. A value
+     * that does not convert fails with 22018 (22007 for a date or time); it
+     * is never sent as text in place of the asked type.
+     */
+    static Object convert(Object x, int type, int scale) throws SQLException {
+        if (x == null) return null;
+        try {
+            switch (type) {
+                case Types.TINYINT: case Types.SMALLINT: case Types.INTEGER: case Types.BIGINT: {
+                    if (x instanceof Boolean) return ((Boolean) x) ? 1L : 0L;
+                    BigDecimal b = x instanceof BigDecimal ? (BigDecimal) x : new BigDecimal(x.toString().trim());
+                    return b.toBigIntegerExact();   // a fraction throws ArithmeticException
+                }
+                case Types.DECIMAL: case Types.NUMERIC: {
+                    BigDecimal b = x instanceof Boolean ? (((Boolean) x) ? BigDecimal.ONE : BigDecimal.ZERO)
+                        : x instanceof BigDecimal ? (BigDecimal) x : new BigDecimal(x.toString().trim());
+                    return scale >= 0 ? b.setScale(scale, java.math.RoundingMode.HALF_UP) : b;
+                }
+                case Types.FLOAT: case Types.DOUBLE:
+                    return x instanceof Number ? ((Number) x).doubleValue() : Double.parseDouble(x.toString().trim());
+                case Types.REAL:
+                    return x instanceof Number ? ((Number) x).floatValue() : Float.parseFloat(x.toString().trim());
+                case Types.BIT: case Types.BOOLEAN: {
+                    if (x instanceof Boolean) return x;
+                    if (x instanceof Number) return ((Number) x).doubleValue() != 0;
+                    String t = x.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                    if (t.equals("true") || t.equals("1") || t.equals("t") || t.equals("yes")) return Boolean.TRUE;
+                    if (t.equals("false") || t.equals("0") || t.equals("f") || t.equals("no")) return Boolean.FALSE;
+                    throw new IllegalArgumentException("not a boolean");
+                }
+                case Types.CHAR: case Types.VARCHAR: case Types.LONGVARCHAR:
+                case Types.NCHAR: case Types.NVARCHAR: case Types.LONGNVARCHAR:
+                    return x instanceof byte[] ? new String((byte[]) x, java.nio.charset.StandardCharsets.UTF_8) : x.toString();
+                case Types.DATE:
+                    return toDate(x);
+                case Types.TIME:
+                    return toTimeValue(x);
+                case Types.TIMESTAMP:
+                    return toTimestamp(x);
+                case Types.BINARY: case Types.VARBINARY: case Types.LONGVARBINARY:
+                    if (x instanceof byte[]) return ((byte[]) x).clone();
+                    throw new IllegalArgumentException("not a byte array");
+                case Types.NULL:
+                    return null;
+                case Types.OTHER: case Types.JAVA_OBJECT:
+                    return x;   // no conversion asked: bind as setObject(i, x)
+                default:
+                    throw new SQLFeatureNotSupportedException("setObject: target SQL type " + type + " is not supported", "0A000");
+            }
+        } catch (SQLException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            boolean dt = type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP;
+            throw new SQLException("setObject: a " + x.getClass().getSimpleName() + " does not convert to "
+                + jdbcTypeName(type), dt ? "22007" : "22018", e);
+        }
+    }
+
+    private static String jdbcTypeName(int type) {
+        for (java.lang.reflect.Field f : Types.class.getFields())
+            try { if (f.getInt(null) == type) return f.getName(); } catch (IllegalAccessException ignore) { }
+        return "SQL type " + type;
+    }
+
+    private static Date toDate(Object x) {
+        if (x instanceof Date) return (Date) x;
+        if (x instanceof java.time.LocalDate) return Date.valueOf((java.time.LocalDate) x);
+        if (x instanceof java.time.LocalDateTime) return Date.valueOf(((java.time.LocalDateTime) x).toLocalDate());
+        if (x instanceof Timestamp) return Date.valueOf(((Timestamp) x).toLocalDateTime().toLocalDate());
+        return Date.valueOf(x.toString().trim());
+    }
+
+    private static Time toTimeValue(Object x) {
+        if (x instanceof Time) return (Time) x;
+        if (x instanceof java.time.LocalTime) return toTime((java.time.LocalTime) x);
+        if (x instanceof java.time.LocalDateTime) return toTime(((java.time.LocalDateTime) x).toLocalTime());
+        if (x instanceof Timestamp) return toTime(((Timestamp) x).toLocalDateTime().toLocalTime());
+        return toTime(java.time.LocalTime.parse(x.toString().trim()));
+    }
+
+    private static Timestamp toTimestamp(Object x) {
+        if (x instanceof Timestamp) return (Timestamp) x;
+        if (x instanceof java.time.LocalDateTime) return Timestamp.valueOf((java.time.LocalDateTime) x);
+        if (x instanceof java.time.LocalDate) return Timestamp.valueOf(((java.time.LocalDate) x).atStartOfDay());
+        if (x instanceof Date) return Timestamp.valueOf(((Date) x).toLocalDate().atStartOfDay());
+        String t = x.toString().trim();
+        return t.length() == 10 ? Timestamp.valueOf(t + " 00:00:00") : Timestamp.valueOf(t.replace('T', ' '));
+    }
     @Override public void clearParameters() throws SQLException {
         params = new Object[params.length];
         bound = new boolean[params.length];
@@ -175,7 +285,12 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Number) return " " + v;
         if (v instanceof Boolean) return v.toString();
         if (v instanceof Date) return "DATE '" + v + "'";
-        if (v instanceof Time) return "TIME '" + v + "'";
+        // #358: Time.toString() has no fraction, so 10:11:12.345 was sent as
+        // 10:11:12. java.sql.Time holds milliseconds; send them.
+        if (v instanceof Time) {
+            int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
+            return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
+        }
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(v.toString()) + "'";
         // #331: a byte[] is binary, not text. Before, it fell through to
         // toString() ("[B@1a2b3c"), which stored the array's identity text, not
@@ -203,7 +318,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      */
     private static String doubleLiteral(String s) {
         // N8: the cast form gets the leading blank of the bare form too.
-        return fitsNumericConstant(s) ? " " + s : " CAST('" + s + "' AS DOUBLE PRECISION)";
+        // #358: every double now goes as the cast. NPS types a bare 1.0 as
+        // NUMERIC, so "SELECT ? / 3" with setDouble(1.0) gave NUMERIC
+        // 0.333333, not DOUBLE PRECISION. The cast keeps the #268 exact text.
+        return " CAST('" + s + "' AS DOUBLE PRECISION)";
     }
 
     /** #268: a float that the loop sends as its bare shortest text (else as its exact double). */

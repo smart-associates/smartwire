@@ -1137,12 +1137,14 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         uint16_t rawn = le16(rec + pos);         /* UTF-8 on the wire */
         size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
         buf_put(b, rec + pos + 2, n);
-        if (d->ftype[i] == T_NCHAR) {            /* pad in CHARS (size=bytes, 4/char) */
-            /* count code points already present */
+        if (d->ftype[i] == T_NCHAR) {
+            /* #376: pad to flen CHARACTERS. Measured on NPS 7.2 and 11.2:
+             * the server strips the NCHAR blanks on the wire, and the DBOS
+             * size of NCHAR(n) is n, not 4*n. flen/4 padded NCHAR(4) to 1. */
             size_t cps = 0;
             for (size_t k = 0; k < n; k++)
                 if ((rec[pos + 2 + k] & 0xC0) != 0x80) cps++;
-            for (size_t k = cps; k < (size_t)flen / 4; k++) buf_putc(b, ' ');
+            for (size_t k = cps; k < (size_t)flen; k++) buf_putc(b, ' ');
         }
         return 0;
     }

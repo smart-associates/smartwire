@@ -483,6 +483,84 @@ now reports a lost socket as a disconnect, so the pool discards the
 connection. A failed transaction is not a disconnect, and that connection
 stays in the pool.
 
+### Also fixed in 0.2.9
+
+These defects are in the IBM code at the fork point. Each entry gives the
+upstream file and line. The fix of each one is in release 0.2.9.
+
+**Dates before the year 100, and BC dates, read wrong (nzpy).** For a query on
+a table, nzpy builds the date text with `"{0:02d}-{1:02d}-{2:02d}"`
+(`nzpy/core.py` line 2151) and the timestamp text in the same way (lines
+2205-2214). The year has two digits at least, and a BC year is negative. So
+`0044-03-15 BC` came back as `-43-03-15`, and `0001-01-01 BC` as `00-01-01`,
+which every parser reads as the year 2000. For a query without a table, the
+function `date_in` (lines 1322-1327) reads the first 10 characters and drops
+the ` BC` suffix. So `'0044-03-15 BC'::DATE` gave the date 44 AD, with no
+error. For a table, the driver now returns a four-digit year and keeps the
+` BC` marker. For a query with no table, a BC date raises `DataError`, and
+the years 1 to 99 come back as real dates. We saw the same result on
+NPS 7.2 and NPS 11.2.
+
+**VARBINARY returns text, not bytes (nzpy).** The result reader puts
+VARBINARY in the same branch as VARCHAR and decodes it with the character
+encoding (`nzpy/core.py` lines 2097-2103). The code points of the encoding
+change 8 byte values, so the original bytes cannot be recovered. VARBINARY
+and ST_GEOMETRY now return `bytes`.
+
+**Bound values in the DEBUG log (nzpy).** At log level DEBUG, nzpy writes the
+whole buffer that it sends to the server (`nzpy/core.py` line 1833). The
+driver puts the bound parameters into the SQL text on the client, so a
+password or a card number in a parameter went to the log. It also logs every
+result value (for example lines 2094-2107). The driver now logs no bound
+value.
+
+**Every server error is a ProgrammingError (nzpy).** The reader keeps the
+error frame as one string (`nzpy/core.py` line 1878), and the string ends with
+a NUL byte. `execute` then raises `ProgrammingError` for all of them (line
+1840). The code that maps a SQLSTATE knows only two codes, `28000` and
+`23505` (lines 1552-1555). So a NOT NULL violation, a divide by zero and an
+SQL syntax error all raised the same class, and the caller could not tell
+them apart. NPS sends no SQLSTATE, so the driver now maps the server text to a SQLSTATE
+and a PEP 249 class with a table of rules (`DataError`, `IntegrityError`,
+`OperationalError`). A text that matches no rule stays `ProgrammingError`
+with `sqlstate` set to `None`. The NUL byte is gone from the message.
+
+**File errors in an unload or a load log (nzpy).** In an unload, the close of
+the export file is wrapped in `except Exception: pass` (`nzpy/core.py` lines
+2353-2358). A disk-full error on the final flush read as success, and the
+file was short. A write error is re-raised as a raw `OSError` (line 2329) in
+the middle of the exchange, so the socket closed before the server finished
+the statement. The load-log file is opened with no guard (lines 2459-2467),
+so an unwritable directory raised the same raw error after the commit. The
+driver now raises a DB-API error after the server has finished, and it
+reports a failed close.
+
+**Go: values that read wrong without an error (nzgo).** The result reader
+formats DOUBLE PRECISION with `%.15g` (`conn.go` line 3016). A DOUBLE has 17
+significant digits, so `123456789012345.6` came back as `123456789012346`. It
+formats TIME with seconds only (lines 3041-3050), so `23:59:59.999999` came
+back as `23:59:59`. It returns VARBINARY as a Go `string` (lines 2974-2989),
+so the byte `0xff` was damaged. The driver now reads DOUBLE with full
+precision, keeps the microseconds of TIME, and returns `[]byte` for
+VARBINARY. These fixes are for 0.2.9.
+
+**SQLAlchemy: a NULL in a NUMERIC column fails the query (nzalchemy).** For
+the type OID 1700, the result processor returns the bare class
+`decimal.Decimal` (`nzalchemy/nzpy.py` lines 12-13). SQLAlchemy calls the
+processor for every value, so one NULL raised `TypeError: conversion from
+NoneType to Decimal is not supported` and the whole query failed. The
+processor now passes `None` through. This fix is in 0.2.9.
+
+**SQLAlchemy: reflection fails for a normal user (nzalchemy).**
+`get_table_comment` reads the system table `_t_description`
+(`nzalchemy/base.py` line 1228), and NPS refuses that table to a user who is
+not an administrator. So `Table(..., autoload_with=engine)` failed with
+"Permission denied". `get_columns` also returns the raw upper-case column
+name (lines 1098-1135) although the dialect sets `requires_name_normalize`
+(line 776), so a reflected table did not match the same table that Core code
+declared. The dialect now reads the comment from the view `_v_object_data`, which a
+normal user may read, and it normalises the column names. This fix is in 0.2.9.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
@@ -718,6 +796,27 @@ modifier of the row description. The modifier has a server header: 16 bytes on
 NPS 11.2 and 12 bytes on NPS 7.2, as we measured. The driver measures the
 header at login. When it cannot, it reports 0, "not known". The values equal
 `getColumns` COLUMN_SIZE (122 checks on both appliances).
+
+**Four wrong-result defects fixed in 0.2.9.** These are defects of our own
+driver, found by live tests on both appliances.
+- *Metadata mixed two tables.* On NPS a quoted lower-case table and its
+  upper-case namesake are two tables. `getTables`, `getColumns` and
+  `getPrimaryKeys` matched the names without case, so DBeaver showed the
+  columns and the key of the other table. The metadata now matches names as
+  NPS stores them.
+- *Unknown connection keys were ignored.* The property keys were
+  case-sensitive, and a key that the driver did not know was dropped with no
+  message. So `sslverify=full` or `securitylevel=3` gave a cleartext session.
+  The driver now matches keys without case, refuses an unknown or duplicate
+  key, and lists its properties in `getPropertyInfo`.
+- *A good load threw an error.* With `localDataDir` set, the server sends its
+  load log to a path outside that folder. The driver refused the log after the
+  load had committed, so the call threw and a retry loaded the rows twice. A
+  log file outside the folder no longer fails a committed load.
+- *The row decoder returned wrong values.* A negative INTERVAL lost its sign,
+  a BC date read as a wrong year, and an NCHAR value lost its padding. The
+  decoder now returns the stored value. A BC date prints with its era, and
+  `getDate` throws SQLSTATE 22007 instead of returning an AD date.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a

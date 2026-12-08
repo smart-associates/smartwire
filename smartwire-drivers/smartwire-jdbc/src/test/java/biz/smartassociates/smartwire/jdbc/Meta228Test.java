@@ -88,9 +88,9 @@ public class Meta228Test {
             expect(call + ": reads foreign keys (contype 'f') from _v_relation_keydata",
                 sent.contains("_v_relation_keydata") && sent.contains("contype='f'"), sent);
             expect(call + ": filters on the right table",
-                call.equals("imported") ? sent.contains("UPPER(relation)=UPPER('C')")
-                : call.equals("exported") ? sent.contains("UPPER(pkrelation)=UPPER('T')")
-                : sent.contains("UPPER(relation)=UPPER('C')") && sent.contains("UPPER(pkrelation)=UPPER('T')"), sent);
+                call.equals("imported") ? sent.contains("relation='C'")
+                : call.equals("exported") ? sent.contains("pkrelation='T'")
+                : sent.contains("relation='C'") && sent.contains("pkrelation='T'"), sent);
             for (int i = 0; i < 2; i++) {
                 expect(call + ": row " + (i + 1), rs.next());
                 String[] k = KEY_ROWS[i];

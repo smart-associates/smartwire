@@ -375,6 +375,87 @@ class ProgrammingError(DatabaseError):
     pass
 
 
+class _ServerErrorMixin(object):
+    """#337: the attributes of a server error. NPS sends no SQLSTATE, so
+    sqlstate comes from the first active row of error-rules.json that
+    matches the server text. sqlstate_source is "rule" then, and rule is
+    the rule_order of that row. With no match, sqlstate, sqlstate_source
+    and rule are None."""
+    sqlstate = None
+    sqlstate_source = None
+    rule = None
+
+
+class ServerProgrammingError(_ServerErrorMixin, ProgrammingError):
+    """#337: a server error that no rule maps to another class."""
+
+
+class ServerIntegrityError(_ServerErrorMixin, IntegrityError,
+                           ProgrammingError):
+    """#337: a constraint error (for example NOT NULL). It also inherits
+    from ProgrammingError for one release, so that an old
+    `except ProgrammingError` still catches it."""
+
+
+class ServerDataError(_ServerErrorMixin, DataError, ProgrammingError):
+    """#337: a data error (division by zero, value too long, out of
+    range). Also a ProgrammingError for one release."""
+
+
+class ServerOperationalError(_ServerErrorMixin, OperationalError,
+                             ProgrammingError):
+    """#337: an operational error (for example a failed login). Also a
+    ProgrammingError for one release."""
+
+
+_SERVER_ERROR_CLASSES = {
+    "ProgrammingError": ServerProgrammingError,
+    "IntegrityError": ServerIntegrityError,
+    "DataError": ServerDataError,
+    "OperationalError": ServerOperationalError,
+}
+
+
+def _load_error_rules():
+    """#337: the rows of error-rules.json (package data), active rows only,
+    in rule_order. A missing or broken file is an import error: a silent
+    empty table would make every error a ProgrammingError."""
+    import json
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "error-rules.json")
+    with open(path, encoding="utf8") as f:
+        rows = json.load(f)["rules"]
+    for row in rows:
+        if row["class"] not in _SERVER_ERROR_CLASSES:
+            raise ValueError("error-rules.json: rule %s has an unknown class "
+                             "%r" % (row["rule_order"], row["class"]))
+    return sorted(rows, key=lambda r: r["rule_order"])
+
+
+# The table that _server_error reads. A caller can add a row at run time.
+ERROR_RULES = _load_error_rules()
+
+
+def server_error_text(text):
+    """#337: the server text without the trailing newline and NUL byte."""
+    return str(text).rstrip("\x00").rstrip()
+
+
+def _server_error(text, default="ProgrammingError", prefix=""):
+    """#337: the exception for a server error text. The first active rule
+    whose match is in the text gives the class and the SQLSTATE."""
+    text = server_error_text(text)
+    low = text.lower()
+    for row in ERROR_RULES:
+        if row.get("is_active") and row["match"].lower() in low:
+            exc = _SERVER_ERROR_CLASSES[row["class"]](prefix + text)
+            exc.sqlstate = row["sqlstate"]
+            exc.sqlstate_source = "rule"
+            exc.rule = row["rule_order"]
+            return exc
+    return _SERVER_ERROR_CLASSES[default](prefix + text)
+
+
 class NotSupportedError(DatabaseError):
     """Generic exception raised in case a method or database API was used which
     is not supported by the database.
@@ -932,6 +1013,19 @@ _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
 
 
+def _external_in_code(sql):
+    """#344: True when the keyword EXTERNAL is SQL code, not text inside a
+    string literal, a quoted identifier or a comment."""
+    matches = list(_EXTERNAL_RE.finditer(sql))
+    if not matches:
+        return False
+    try:
+        code = set(_code_positions(sql))
+    except ProgrammingError:
+        return False
+    return any(m.start() in code for m in matches)
+
+
 class Cursor():
     """A cursor object is returned by the :meth:`~Connection.cursor` method of
     a connection. It has the following attributes and methods:
@@ -1020,10 +1114,15 @@ class Cursor():
             # Column names arrive in the session's client encoding, not
             # necessarily UTF-8 (IBM/nzpy issue #32 maintainer guidance) —
             # a latin-encoded identifier breaks a bare .decode().
+            # #342: PEP 249 asks for 7 items: name, type_code,
+            # display_size, internal_size, precision, scale, null_ok. NPS
+            # sends no reliable size, precision or nullability here (the
+            # type modifiers differ between NPS 7.2 and 11.2), so those
+            # items are None, as PEP 249 allows.
             columns.append(
                 (col["name"].decode(self._c._client_encoding
                                     if self._c else 'utf8'),
-                 col["type_oid"]))
+                 col["type_oid"], None, None, None, None, None))
         return tuple(columns)
 
     ##
@@ -1083,7 +1182,7 @@ class Cursor():
             # what this server generation accepts from the announced client
             # type (see the REMOTESOURCE_AUTOADAPT comment above for the why).
             if (REMOTESOURCE_AUTOADAPT and isinstance(operation, str)
-                    and _EXTERNAL_RE.search(operation)
+                    and _external_in_code(operation)
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
@@ -1255,7 +1354,24 @@ class Cursor():
                 return operation
             target = 'python' if major >= 11 else 'odbc'
 
+        # #344: the regex alone also matched text inside string literals,
+        # quoted identifiers and comments, so a stored value such as
+        # 'set remotesource python' became 'set remotesource odbc'. Rewrite
+        # a match only when the keyword REMOTESOURCE is SQL code (the #80
+        # lexer). execute() checks that EXTERNAL is SQL code too.
+        try:
+            code = set(_code_positions(operation))
+        except ProgrammingError:
+            # The lexer refuses the text (an unterminated literal). Send it
+            # as it is: the server reports the syntax error.
+            return operation
+
+        def _is_code(pos):
+            return pos in code and operation[pos] not in "'\""
+
         def _replace(m):
+            if not _is_code(m.start()):
+                return m.group(0)
             quote = m.group(2) or ''
             return m.group(1) + quote + target + quote
 
@@ -1810,6 +1926,8 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    # #342: the typed table results; connect(text_values=True) sets it.
+    _text_values = False
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -1886,7 +2004,11 @@ class Connection():
             pgOptions=None, kerberos=False, local_data_dir=None,
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
-            tcp_keepalive_count=4):
+            tcp_keepalive_count=4, text_values=False):
+        # #342: text_values=True gives table results as str (DATE, TIME,
+        # TIMESTAMP, NUMERIC), the form before smart.29.
+        self._text_values = handshake.parse_bool_option("text_values",
+                                                        text_values)
         # #231: a security option must fail closed. NPS accepts any level
         # that the client sends: -1 gave a CLEARTEXT session with no error
         # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
@@ -2159,11 +2281,8 @@ class Connection():
                 hour, minute, int(sec), int((sec - int(sec)) * 1000000))
 
         def date_in(data, offset, length):
-            d = data[offset:offset + length].decode(self._client_encoding)
-            try:
-                return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
-            except ValueError:
-                return d
+            return _date_text_in(
+                data[offset:offset + length].decode(self._client_encoding))
 
         def numeric_in(data, offset, length):
             return Decimal(
@@ -2390,8 +2509,11 @@ class Connection():
         else:
             why = hs.server_error
             hs.close_hard()
-            raise ProgrammingError(
-                "Error in handshake" + (": " + why if why else ""))
+            # #337: a failed login is an OperationalError (and still a
+            # ProgrammingError for one release).
+            raise _server_error(why or "", default="OperationalError",
+                                prefix="Error in handshake" +
+                                (": " if why else ""))
 
         self._cursor = self.cursor()
         #  code = self.error = None
@@ -2403,7 +2525,7 @@ class Connection():
         self.commandNumber = 0
 
         if self.error is not None:
-            raise ProgrammingError(self.error)
+            raise _server_error(self.error)
 
         self.in_transaction = False
         self.query_timeout = self._session_query_timeout
@@ -2986,11 +3108,24 @@ class Connection():
             cursor.ps['row_desc'].append(field)
             field['nzpy_fc'], field['func'] = \
                 self.pg_types[field['type_oid']]
+            if field['type_oid'] in (1114, 1184) and not self._text_values:
+                # #342: NPS sends TIMESTAMP as text here; give a datetime,
+                # as the table path does.
+                field['func'] = self._timestamp_text_in
+
+    def _timestamp_text_in(self, data, offset, length):
+        return _typed_timestamp(
+            data[offset:offset + length].decode(self._client_encoding))
 
     def Prepare(self, cursor, query, vals):
 
         statement, make_args = convert_paramstyle(smartwire.paramstyle, query)
         args = make_args(vals)
+        if isinstance(args, dict):
+            # #337: '?' binds by position. A dict gave a bare KeyError: 0.
+            raise ProgrammingError(
+                "parameters are a dict, but the statement uses '?' "
+                "placeholders, which bind by position: pass a list or tuple")
 
         def render(arg):
             if arg is None:
@@ -3495,9 +3630,16 @@ class Connection():
         cursor._pending_sets = deque()
         cursor._done_sets = []
 
+        # #343: the DEBUG log of the send must not show bound values (they
+        # can be passwords, tokens or personal data). Prepare puts the values
+        # into the SQL text, so log the SQL before Prepare and only the type
+        # and length of each value.
+        log_text = query
         if vals is None:
             vals = ()
+            log_params = None
         else:
+            log_params = _describe_params(vals)
             query = self.Prepare(cursor, query, vals)
 
         timeout = getattr(cursor, "query_timeout", None)
@@ -3539,7 +3681,11 @@ class Connection():
         self._flush()
         self._pos_known = True
 
-        self.log.debug("Buffer sent to nps:%s", buf)
+        if log_params is None:
+            self.log.debug("Buffer sent to nps:%s", buf)
+        else:
+            self.log.debug("SQL sent to nps (bound values not logged): %s; "
+                           "parameters: %s", log_text, log_params)
 
         self.status = CONN_EXECUTING
 
@@ -3649,7 +3795,8 @@ class Connection():
                                        "external-table file: %s)"
                                        % (self.error.rstrip("\x00 \n"),
                                           refused))
-            raise ProgrammingError(self.error)
+            # #337: the class and SQLSTATE come from error-rules.json.
+            raise _server_error(self.error)
 
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
@@ -3848,7 +3995,10 @@ class Connection():
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType,
                                           cursor):
-                    self.log.debug("Error in writing file received from BE")
+                    # #345: getFileFromBE recorded the reason; execute
+                    # raises it after 'Z'.
+                    self.log.warning("external table: a log file from the "
+                                     "server was not written")
                 continue
 
             if response == NOTICE_RESPONSE:
@@ -4027,6 +4177,11 @@ class Connection():
             if fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2], self._client_encoding)
+                if fldtype == NzTypeNChar and not self._text_values:
+                    # #342: the server sends NCHAR(n) without the pad; the
+                    # text path and CHAR give it padded to n characters
+                    # (fldlen is n, measured on NPS 7.2 and 11.2).
+                    value = value.ljust(fldlen)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, value=%s",
                                cur_field + 1, dataType[fldtype], value)
@@ -4094,10 +4249,11 @@ class Connection():
             if fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
-                date_value = j2date(workspace + date2j(2000, 1, 1))
-                date_format = "{0:02d}-{1:02d}-{2:02d}"
-                value = date_format.format(date_value[0],
-                                           date_value[1], date_value[2])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_date_text(workspace)
+                if not self._text_values:
+                    # #342: a date, as the text path gives. BC raises.
+                    value = _typed_date(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=DATE, "
                                "value=%s", cur_field + 1, value)
@@ -4114,6 +4270,9 @@ class Connection():
                     time_format = "{0:02d}:{1:02d}:{2:02d}"
                     value = time_format.format(time_value[0], time_value[1],
                                                time_value[2])
+                if not self._text_values:
+                    # #342: a time, as the text path gives.
+                    value = time(*time_value[:4])
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIME, "
                                "value=%s", cur_field + 1, value)
@@ -4157,15 +4316,11 @@ class Connection():
                                        _abs.hour, _abs.minute, _abs.second,
                                        _abs.microsecond)
 
-                time_format = "{0:02d}-{1:02d}-{2:02d} {3:02d}:" \
-                              "{4:02d}:{5:02d}.{6:06d}"
-                value = time_format.format(timestamp_value[0],
-                                           timestamp_value[1],
-                                           timestamp_value[2],
-                                           timestamp_value[3],
-                                           timestamp_value[4],
-                                           timestamp_value[5],
-                                           timestamp_value[6])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_timestamp_text(timestamp_value)
+                if not self._text_values:
+                    # #342: a datetime. BC raises DataError.
+                    value = _typed_timestamp(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMESTAMP, "
                                "value=%s", cur_field + 1, value)
@@ -4202,6 +4357,10 @@ class Connection():
                 buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
                                                          prec, scale, count)
                 value = numeric.get_str_from_var(buffer, buffer.rscale)
+                if not self._text_values:
+                    # #342: a Decimal, as the text path gives. As str,
+                    # max() and sorted() compared text ('10.00' < '9.00').
+                    value = Decimal(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NUMERIC, value="
                                "%s", cur_field + 1, value)
@@ -4282,13 +4441,18 @@ class Connection():
                 if status == EXTAB_SOCK_DATA:
                     # get number of bytes in block
                     numBytes = i_unpack(self._read(4))[0]
+                    blockBuffer = self._read(numBytes)
                     try:
-                        blockBuffer = self._read(numBytes)
                         fh.write(blockBuffer)
                         self.log.debug("Successfully written %d bytes to file", numBytes)  # per-8MB-block — INFO was unload log spam (issues #52/#47 class)
                     except Exception as e:
-                        self.log.error("Error writing data to file '%s': %s", fname, str(e))
-                        raise
+                        # #345: a raw raise here left the stream before 'Z',
+                        # and the driver closed the socket while the
+                        # statement ran (the #188 restart risk on NPS 7.2).
+                        # Cancel the statement, so that the server stops
+                        # the data, read the rest of the stream to nowhere,
+                        # and raise after 'Z' with the file and the error.
+                        fh = self._unload_write_failed(fname, fh, e)
                     continue
 
                 elif status == EXTAB_SOCK_DONE:
@@ -4315,10 +4479,39 @@ class Connection():
             try:
                 fh.close()
                 self.log.debug("Closed export file: %s", fname)
-            except Exception:
-                pass
+            except Exception as e:
+                # #345: close() flushes the buffer, and on a full disk it
+                # raises ENOSPC. The old code swallowed it, so an unload
+                # that lost its data read as success. Raise after 'Z'.
+                self._ext_refuse(
+                    "unload: the file %r is incomplete: the close failed: "
+                    "%s; the server finished the statement, but the driver "
+                    "could not write all rows" % (fname, e))
 
         return
+
+    def _unload_write_failed(self, fname, fh, exc):
+        """#345: a local write error during an unload. Records the error
+        for execute (raised after 'Z'), closes the file, sends one cancel,
+        and returns the sink for the rest of the data."""
+        self._ext_refuse(
+            "unload: cannot write the file %r: %s; the driver cancelled the "
+            "statement and the file is incomplete" % (fname, exc))
+        try:
+            fh.close()
+        except Exception as close_exc:
+            self.log.warning("unload: close of %r after the write error "
+                             "failed too: %s", fname, close_exc)
+        try:
+            if not self._cancel_run(None):
+                self.log.warning("unload: no cancel was sent after the write "
+                                 "error; the driver reads the rest of the "
+                                 "data and discards it")
+        except Exception as cancel_exc:
+            self.log.warning("unload: the cancel after the write error was "
+                             "not sent: %s; the driver reads the rest of the "
+                             "data and discards it", cancel_exc)
+        return _DiscardFile()
 
     def _ext_refuse(self, message):
         # Record a containment refusal (#37). It cannot be raised where it
@@ -4861,10 +5054,32 @@ class Connection():
             fullpath = fullpath + ".nzbad"
         elif logType == 3:
             fullpath = fullpath + ".nzstats"
+        # #345: the server sends the log files after it finished the load
+        # (with autocommit, the rows are committed). The old code raised a
+        # raw OSError from open() in the middle of the exchange, and the
+        # driver closed the socket. A caller then saw a failed load and
+        # loaded the rows twice. Now the driver reads the stream to its
+        # end, and execute raises after 'Z' with a text that says what the
+        # server did.
+        def _failed(what, exc):
+            self._ext_refuse(
+                "external table: the driver cannot %s the log file %r: %s; "
+                "the server finished the load statement%s, so do not run "
+                "the load again" % (
+                    what, fullpath, exc,
+                    " and committed its rows (autocommit is on)"
+                    if getattr(self, "autocommit", False) else
+                    " (commit or roll back the open transaction)"))
+
         if self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
-            fh = open(fullpath, "wb+")
+            try:
+                fh = open(fullpath, "wb+")
+            except OSError as exc:
+                _failed("open", exc)
+                fh = _DiscardFile()
+                status = False
 
         try:
             while (1):
@@ -4882,12 +5097,16 @@ class Connection():
                         self.log.info("Successfully written data "
                                       "into file: %s", fullpath)
                     except Exception as e:
-                        self.log.error("Error in writing data to file '%s': %s",
-                                      fullpath, str(e))
+                        _failed("write", e)
                         status = False
 
         finally:
-            fh.close()
+            try:
+                fh.close()
+            except Exception as e:
+                if status:
+                    _failed("close", e)
+                status = False
 
         return status
 
@@ -5304,6 +5523,24 @@ def date2j(y, m, d):
             // 12 - (3 * ((y + 4900 + m12) // 100)) // 4 + d - 32075)
 
 
+def _describe_params(vals):
+    """#343: type and length of each bound value, never the value."""
+    def one(v):
+        if v is None:
+            return "NULL"
+        try:
+            return "%s(len=%d)" % (type(v).__name__, len(v))
+        except TypeError:
+            return type(v).__name__
+    if isinstance(vals, dict):
+        return "{%s}" % ", ".join("%s: %s" % (k, one(v))
+                                  for k, v in vals.items())
+    try:
+        return "[%s]" % ", ".join(one(v) for v in vals)
+    except TypeError:
+        return type(vals).__name__
+
+
 def j2date(jd):
     date = []
     lval = jd + 68569
@@ -5322,6 +5559,83 @@ def j2date(jd):
     date.append(day)
 
     return date
+
+
+def _iso_date_text(year, month, day):
+    """#340: the text of a dbos DATE as the server prints it. j2date gives
+    the astronomical year (0 = 1 BC, -43 = 44 BC). The old "{0:02d}" format
+    gave "-43-03-15" and "01-01-01", and every parser read "01" as 2001.
+    So the year has 4 digits, and a BC year keeps the server's " BC" marker:
+    a BC date must never read as an AD date."""
+    if year <= 0:
+        return "%04d-%02d-%02d BC" % (1 - year, month, day)
+    return "%04d-%02d-%02d" % (year, month, day)
+
+
+def _dbos_date_text(days_since_2000):
+    return _iso_date_text(*j2date(days_since_2000 + date2j(2000, 1, 1)))
+
+
+def _dbos_timestamp_text(ts):
+    """#340: ts is the timestamp2struct tuple (astronomical year)."""
+    if not ts:
+        # timestamp2struct gives False before Julian day 0. Never index it.
+        raise DataError("TIMESTAMP value is before 4713 BC and cannot be "
+                        "decoded")
+    text = _iso_date_text(ts[0], ts[1], ts[2])
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3]
+    text += " %02d:%02d:%02d.%06d" % (ts[3], ts[4], ts[5], ts[6])
+    return text + " BC" if bc else text
+
+
+def _typed_date(text):
+    """#342: the date of an ISO date text from _iso_date_text. Python date
+    cannot hold a BC date: raise DataError, never return the AD date."""
+    if text.endswith(" BC"):
+        raise DataError("DATE value %r is BC; Python datetime.date cannot "
+                        "hold a BC date. Select it with to_char(col, "
+                        "'YYYY-MM-DD BC'), or connect with text_values=True"
+                        % text)
+    return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
+
+
+_TS_TEXT_RE = re.compile(
+    r"^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?"
+    r"( BC)?$")
+
+
+def _typed_timestamp(text):
+    """#342: the datetime of a TIMESTAMP text of either path. The server
+    text can omit the seconds ('0044-03-15 10:00 BC', live). BC raises
+    DataError. A text of another form stays text, as _date_text_in does."""
+    m = _TS_TEXT_RE.match(text.strip())
+    if m is None:
+        return text
+    if m.group(8):
+        raise DataError("TIMESTAMP value %r is BC; Python datetime cannot "
+                        "hold a BC date. Select it with to_char, or connect "
+                        "with text_values=True" % text)
+    frac = (m.group(7) or "").ljust(6, "0")
+    return Datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                    int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                    int(frac or 0))
+
+
+def _date_text_in(d):
+    """#340: the text-path DATE parser. Python date cannot hold a BC date,
+    and the old code dropped the " BC" suffix in silence: 44 BC came back
+    as date(44, 3, 15). Raise DataError for a BC value; never return the
+    AD date. Text that is not a date stays the text, as before."""
+    if d.rstrip().upper().endswith(" BC"):
+        raise DataError("DATE value %r is BC; Python datetime.date cannot "
+                        "hold a BC date. Select it with to_char(col, "
+                        "'YYYY-MM-DD BC') to read it as text" % d)
+    try:
+        return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
+    except ValueError:
+        return d
 
 
 def time2struct(time):

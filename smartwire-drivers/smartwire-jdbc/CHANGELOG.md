@@ -2,6 +2,37 @@
 
 ## 0.2.8 (December 2026)
 
+- **Fixed: three PreparedStatement setters changed the value or its type (#358).**
+  `setTime` now sends the milliseconds (before: `10:11:12.345` was stored as
+  `10:11:12`). `setDouble` now always sends `CAST('<text>' AS DOUBLE
+  PRECISION)`, so `SELECT ? / 3` is DOUBLE PRECISION, not NUMERIC 0.333333.
+  `setObject(i, x, targetSqlType)` and `setObject(i, x, type, scale)` now
+  convert x to the target type; a value that does not convert fails with
+  SQLSTATE 22018 (22007 for a date or time), and an unsupported type with
+  `SQLFeatureNotSupportedException`. `setObject` with a `LocalDate`,
+  `LocalTime` or `LocalDateTime` binds a DATE, TIME or TIMESTAMP.
+- **Added: common JDBC tool keys (#381).** `loginTimeout` (alias
+  `connectTimeout`) limits the connect and the login only. `socketTimeout`
+  is an alias of `session.query_timeout`: the driver cancels the statement
+  and drains the answer. It is never a socket read timeout, because a
+  socket close mid-query restarts NPS 7.2 (#188). `ApplicationName` is an
+  alias of `session.client_application_name`. `ssl` and `sslMode` stay
+  refused, with a hint to `securityLevel` and `sslVerify`. A value-check
+  error never shows the value.
+- **Fixed: wrong INTERVAL, BC date and NCHAR values from table rows (#357).**
+  A negative interval kept its sign only in the day part, and lost it
+  completely with no day part. A BC date or timestamp read as year 0 or a
+  negative year, and `getDate` returned the AD date for 1 BC. NCHAR(n)
+  padded to n/4 characters. Now `getString` gives the server text
+  (`-04:05:06`, `0044-03-15 BC`, `abc` + 7 blanks for NCHAR(10)), and
+  `getDate`, `getTimestamp` and `getObject` throw SQLSTATE 22007 for a BC
+  value. The interval text now has no zero parts (`1 day`, not
+  `1 days 00:00:00`), as the server prints it.
+- **Changed: metadata matches names with case (#347).** `getTables`,
+  `getColumns`, `getSchemas`, `getProcedures`, `getPrimaryKeys` and the key
+  calls compare the name as NPS stores it. Before, a quoted lower-case table
+  and its upper-case namesake gave the columns and keys of both. A caller
+  that passed `t` for the table `T` must now pass `T`, as JDBC requires.
 - **Changed: an unknown connection property key is now refused (#348).**
   Keys match without case, so `sslverify=full` and `securitylevel=3` now
   work. Before, the driver ignored them and logged in without TLS. A key

@@ -121,10 +121,10 @@ void RunFakeServer(TcpListener listener, string serverMsg, System.Threading.Manu
 }
 
 // ---- Test 3 (#29): a client-side load of a file that does not exist must
-//      answer the server with EXTAB_SOCK_ERROR (not DONE, not silence), report
-//      the file error, and leave the connection closed. The fake server sends
-//      the 'l' message, reads the frame the driver writes, then closes the
-//      socket as NPS does. Connect() is bypassed: _tcp and _s are set by
+//      answer the server with the fixed 12-byte EXTAB_SOCK_ERROR frame (not
+//      DONE, not silence), report the file error with the server text, and keep
+//      the connection (#292). The fake server sends the 'l' message, reads
+//      the frame the driver writes, then answers 'x', 'E' and 'Z' as NPS does. Connect() is bypassed: _tcp and _s are set by
 //      reflection, so the real Query/ExtLoadFile code reads real socket bytes.
 {
     string missing = $"/tmp/sw29_missing_{Environment.ProcessId}.dat";
@@ -151,10 +151,16 @@ void RunFakeServer(TcpListener listener, string serverMsg, System.Threading.Manu
         ReadExact(4);                                  // client version
         ns.Write(new byte[] { 0, 0, 0, 1, 0, 1, 0, 0 }); // format, block size 65536
         ns.Flush();
-        got.AddRange(ReadExact(4));
-        var ml = ReadExact(2); got.AddRange(ml); got.AddRange(ReadExact((ml[0] << 8) | ml[1]));
-        var ol = ReadExact(2); got.AddRange(ol); got.AddRange(ReadExact((ol[0] << 8) | ol[1]));
-        // NPS ends the session after the ERROR: the socket closes here
+        got.AddRange(ReadExact(12));                   // exactly 12 bytes, as NPS reads
+        ns.Write(new byte[] { (byte)'x', 0, 0, 0, 0, 0, 0, 0, 0 });
+        var eb = Encoding.UTF8.GetBytes("ERROR:  Transaction rolled back by client\n\0");
+        ns.Write(new byte[] { (byte)'E', 0, 0, 0, 0, 0, 0, 0, (byte)eb.Length }); ns.Write(eb);
+        ns.Write(new byte[] { (byte)'Z', 0, 0, 0, 0, 0, 0, 0, 0 });
+        ns.Flush();
+        // The session goes on: the next statement is answered.
+        int q = ReadExact(1)[0]; ReadExact(4); while (ReadExact(1)[0] != 0) { }
+        ns.Write(new byte[] { (byte)'Z', 0, 0, 0, 0, 0, 0, 0, 0 });
+        ns.Flush();
     });
 
     var tcp = new TcpClient();
@@ -174,29 +180,23 @@ void RunFakeServer(TcpListener listener, string serverMsg, System.Threading.Manu
     {
         Check(e.Message.Contains("No such file or directory"), $"test3: error must carry the OS error text: {e.Message}");
         Check(e.Message.Contains(missing), $"test3: error must name the file: {e.Message}");
+        Check(e.Message.Contains("Transaction rolled back by client"), $"test3: error must carry the server text: {e.Message}");
         Console.WriteLine($"ok test3_load_error: {e.Message}");
     }
-    serverTask.Wait();
     var f = got.ToArray();
-    Check(f.Length >= 8 && f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 2, "test3: frame starts with EXTAB_SOCK_ERROR (2)");
-    int mlen = (f[4] << 8) | f[5];
-    string fmsg = Encoding.UTF8.GetString(f, 6, mlen);
-    int olen = (f[6 + mlen] << 8) | f[7 + mlen];
-    string fobj = Encoding.UTF8.GetString(f, 8 + mlen, olen);
-    Check(f.Length == 8 + mlen + olen, "test3: no bytes after the frame (no DONE)");
-    Check(fmsg.Contains("No such file or directory"), $"test3: frame message has the OS error text: {fmsg}");
-    Check(fobj == missing, $"test3: frame object is the file name: {fobj}");
-    Check(!wp.IsOpen, "test3: connection is marked closed");
+    Check(f.SequenceEqual(new byte[] { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' }),
+        $"test3: the frame is exactly 000000020002455200024f52: {Convert.ToHexString(f)}");
+    Check(wp.IsOpen, "test3: the connection stays open");
     try
     {
         wp.Query("SELECT 1");
-        Check(false, "test3: the next query must fail at once");
+        Console.WriteLine("ok test3_next_call: the next query runs on the same session");
     }
     catch (SmartWireException e)
     {
-        Check(e.Message.Contains("connection is closed"), $"test3: next query fails with the closed error: {e.Message}");
-        Console.WriteLine($"ok test3_next_call: {e.Message}");
+        Check(false, $"test3: the next query must run: {e.Message}");
     }
+    serverTask.Wait();
     listener.Stop();
 }
 

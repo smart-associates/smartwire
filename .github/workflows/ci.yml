@@ -26,6 +26,13 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a PR branch cancels the older run of the same branch: the old
+# result can never be merged, and it holds a runner that the queue needs.
+# Runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gates:
     name: packaging gates (licence, naming, manifests)
@@ -105,7 +112,13 @@ jobs:
           python test/commit_ignored_282_test.py
           python test/extab_error_292_test.py
           python test/tcp_keepalive_257_test.py
+          python test/error_classes_337_test.py
+          python test/param_log_343_test.py
+          python test/remotesource_literal_344_test.py
+          python test/date_bc_340_test.py
+          python test/typed_values_342_test.py
           python test/varbinary_bytes_341_test.py
+          python test/unload_file_error_345_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -231,6 +244,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/null_numeric_338_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reflection_339_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -360,6 +375,9 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
+      - run: ruby smartwire-ruby/test/connect_298_test.rb
+      - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
@@ -463,6 +481,8 @@ jobs:
       - run: elixir test/extab_load_error_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/extab_error_292_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/keepalive_windows_warn_336_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/keepalive_257_test.exs
         working-directory: smartwire-drivers/smartwire-elixir

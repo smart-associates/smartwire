@@ -154,6 +154,22 @@ public sealed class SmartWireConnection : DbConnection
                 _ when rfs.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
                 _ => throw new SmartWireException("connection string: RequireForwardSecrecy must be true or false"),
             };
+            // #257: TCP keepalive (default on; idle 60 s, interval 15 s, count 4).
+            // Check the values before any I/O, like the other keys.
+            var tka = p.GetValueOrDefault("tcpkeepalive");
+            Wire.TcpKeepAlive = tka switch
+            {
+                null or "" => true,
+                _ when tka.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
+                _ when tka.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
+                _ => throw new SmartWireException("connection string: TcpKeepalive must be true or false"),
+            };
+            Wire.TcpKeepAliveIdle = ParseIntKey(p, "tcpkeepaliveidle", "TcpKeepaliveIdle", 60, 1, 32767,
+                "TcpKeepaliveIdle must be a whole number of seconds from 1 to 32767");
+            Wire.TcpKeepAliveInterval = ParseIntKey(p, "tcpkeepaliveinterval", "TcpKeepaliveInterval", 15, 1, 32767,
+                "TcpKeepaliveInterval must be a whole number of seconds from 1 to 32767");
+            Wire.TcpKeepAliveCount = ParseIntKey(p, "tcpkeepalivecount", "TcpKeepaliveCount", 4, 1, 127,
+                "TcpKeepaliveCount must be a whole number from 1 to 127");
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -275,6 +291,7 @@ public sealed class SmartWireConnection : DbConnection
         "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir",
+        "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount",
     };
 
     private static readonly HashSet<string> KnownKeySet =
