@@ -176,6 +176,10 @@ class SmartWireStatement implements Statement {
                 throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
+            // #249: the connection failed during a COMMIT or END of the text.
+            // The answer is lost, so the outcome is unknown, never "rolled back".
+            if (connection.isClosed() && SmartWireConnection.commitTextOnly(sql))
+                throw SmartWireConnection.commitOutcomeUnknown(e);
             // Rule F: the wire layer closed the session (its read position was unknown).
             if (connection.isClosed())
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage()

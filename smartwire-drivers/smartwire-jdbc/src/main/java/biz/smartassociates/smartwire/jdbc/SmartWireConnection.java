@@ -20,7 +20,10 @@ import java.util.concurrent.Executor;
  * tag {@code *ABORT STATE*} and does nothing, and COMMIT answers
  * {@code COMMIT} but rolls back. So the driver marks the transaction failed
  * at the first error: later statements throw SQLSTATE 25P02, and commit()
- * rolls back and throws SQLSTATE 40000. NPS runs every transaction as
+ * rolls back and throws SQLSTATE 40000. A COMMIT that the server answers
+ * with the tag ROLLBACK also throws 40000. A connection lost during the
+ * COMMIT round trip throws 08007: the outcome is not known (#249).
+ * NPS runs every transaction as
  * SERIALIZABLE, whatever level is set (measured on NPS 7.2 and 11.2).
  *
  * <p>Only statement creation, metadata basics, and lifecycle are implemented;
@@ -596,7 +599,7 @@ final class SmartWireConnection implements Connection {
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
         statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
-        if (txFailed && isCommit(sql)) {
+        if (txFailed && (isCommit(sql) || isEnd(sql))) {
             // A COMMIT of a failed transaction would answer "COMMIT" and roll
             // back on the server. As SQL text it acts as commit() does: send
             // ROLLBACK, close the transaction, throw 40000 (coordinator rule,
@@ -608,11 +611,47 @@ final class SmartWireConnection implements Connection {
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
         if (!autoCommit && !inTx) connTracked("BEGIN");
+        WireConnection.Result r;
         try {
-            return tracked(sql);
+            r = tracked(sql);
         } finally {
             statementNotices = new java.util.ArrayList<>(sender.notices());
         }
+        // #249: the server answered a COMMIT or END of the text with the tag
+        // ROLLBACK (a server-side abort the driver did not see). The tag only
+        // ends the transaction, so without this check the rollback reads as
+        // a successful commit. A ROLLBACK or ABORT in the same text can give
+        // the tag too, so the check applies only when the text has neither.
+        if ("ROLLBACK".equals(sender.txTag()) && commitTextOnly(sql))
+            throw rolledBackNotCommitted();
+        return r;
+    }
+
+    /** #249: the SQL text has a COMMIT or END statement and no ROLLBACK or ABORT statement. */
+    static boolean commitTextOnly(String sql) {
+        java.util.List<String> kws = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControls(sql);
+        return (kws.contains("COMMIT") || kws.contains("END")) && !kws.contains("ROLLBACK") && !kws.contains("ABORT");
+    }
+
+    private SQLException rolledBackNotCommitted() {
+        return new SQLException("the server answered COMMIT with ROLLBACK: the transaction was rolled back,"
+            + " not committed", "40000");
+    }
+
+    /**
+     * #249: a COMMIT whose answer was lost. Nobody can know whether the
+     * server committed: the answer went with the connection. So the error
+     * says "outcome unknown" (08007), never "rolled back"; the caller must
+     * check the data before it runs the transaction again.
+     */
+    static SQLException commitOutcomeUnknown(IOException e) {
+        return new SQLNonTransientConnectionException("commit outcome unknown: the connection failed during the"
+            + " COMMIT round trip, so whether the COMMIT took effect is not known (" + e.getMessage() + ")", "08007", e);
+    }
+
+    /** #249: the IOException carries an error answer of the server ('E'), so the server did answer. */
+    static boolean serverAnswered(IOException e) {
+        return String.valueOf(e.getMessage()).startsWith("query error:");
     }
 
     // ---- warnings (#151) -----------------------------------------------------
@@ -770,6 +809,9 @@ final class SmartWireConnection implements Connection {
     /** First keyword COMMIT (also COMMIT WORK), after blanks and comments. */
     static boolean isCommit(String sql) { return firstKeyword(sql, "COMMIT"); }
 
+    /** #249: first keyword END (END, END WORK, END TRANSACTION): NPS runs it as COMMIT. */
+    static boolean isEnd(String sql) { return firstKeyword(sql, "END"); }
+
     private static boolean firstKeyword(String sql, String kw) {
         if (sql == null) return false;
         int i = 0, n = sql.length();
@@ -820,12 +862,23 @@ final class SmartWireConnection implements Connection {
         try {
             connTracked("COMMIT");
         } catch (IOException e) {
-            // State unknown: end it, so the next statement starts clean.
-            try { connTracked("ROLLBACK"); } catch (IOException | SQLException re) {
-                LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
+            boolean answered = sender.open() && serverAnswered(e);
+            // #249: never send ROLLBACK on a dead socket. On a live socket the
+            // ROLLBACK ends whatever is left, so the next statement starts clean.
+            if (sender.open()) {
+                try { connTracked("ROLLBACK"); } catch (IOException | SQLException re) {
+                    LOG.warning("ROLLBACK after a failed COMMIT failed: " + re.getMessage());
+                }
             }
+            inTx = false; txFailed = false;
+            // #249: only an error answer of the server makes the outcome known.
+            // A lost connection or an unread answer leaves it unknown.
+            if (!answered) throw commitOutcomeUnknown(e);
             throw new SQLException("COMMIT failed, the transaction is rolled back: " + e.getMessage(), "40000", e);
         }
+        // #249: a ROLLBACK tag ends the transaction too, so the inTx check
+        // alone let a rolled-back COMMIT return as a success.
+        if ("ROLLBACK".equals(sender.txTag())) throw rolledBackNotCommitted();
         if (inTx) throw new SQLException("COMMIT did not end the transaction (last transaction tag " + sender.txTag() + ")", "40000");
     }
 

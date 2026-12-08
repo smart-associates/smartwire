@@ -28,7 +28,21 @@ public final class SqlLexer {
      * statement counts.
      */
     public static String txControl(String sql) {
-        if (sql == null) return null;
+        java.util.List<String> all = txControls(sql, true);
+        return all.isEmpty() ? null : all.get(0);
+    }
+
+    /**
+     * #249: every transaction-control keyword that starts a statement of
+     * the SQL text, in order (the same rules as {@link #txControl}). The
+     * driver needs all of them to know whether a ROLLBACK tag of the server
+     * answers a COMMIT or END of the text, or a ROLLBACK the text asked for.
+     */
+    public static java.util.List<String> txControls(String sql) { return txControls(sql, false); }
+
+    private static java.util.List<String> txControls(String sql, boolean firstOnly) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (sql == null) return out;
         boolean proc = sql.toUpperCase(java.util.Locale.ROOT).contains("BEGIN_PROC");
         int n = sql.length(), i = 0;
         boolean start = true;
@@ -42,18 +56,23 @@ public final class SqlLexer {
             }
             if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
                 int e = skipBlockComment(sql, i);
-                if (e < 0) return null;
+                if (e < 0) return out;   // unterminated: the server refuses the text
                 i = e;
                 continue;
             }
             if (start) {
+                String found = null;
                 for (String k : TX) {
                     int m = k.length();
                     if (sql.regionMatches(true, i, k, 0, m)
-                            && (i + m == n || !(Character.isLetterOrDigit(sql.charAt(i + m)) || sql.charAt(i + m) == '_')))
-                        return k;
+                            && (i + m == n || !(Character.isLetterOrDigit(sql.charAt(i + m)) || sql.charAt(i + m) == '_'))) {
+                        found = k; break;
+                    }
                 }
-                if (proc) return null;
+                if (found != null) {
+                    out.add(found);
+                    if (firstOnly || proc) return out;
+                } else if (proc) return out;
                 start = false;
             }
             if (c == '\'' || c == '"') {
@@ -66,7 +85,7 @@ public final class SqlLexer {
             } else if (c == ';') { start = true; i++; }
             else i++;
         }
-        return null;
+        return out;
     }
 
     public static int skipBlockComment(String s, int i) {
