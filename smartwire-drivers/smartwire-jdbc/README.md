@@ -222,6 +222,16 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   length. A NUMERIC that a query computes with no declared size reports 0
   ("not known"). The row descriptor has no NOT NULL flag, so `isNullable`
   returns `columnNullableUnknown`; `DatabaseMetaData.getColumns` gives it.
+- **DOUBLE in a query with no table (#394).** NPS sends the value of a
+  query that reads no table (for example `SELECT ?/3` or `SELECT 1::float8/3`)
+  as text with 14 significant digits: `0.33333333333333`, and
+  `3.3333333333333e+299` (live, NPS 7.2 and 11.2). The server computes the
+  full value; only its text form is short, and NPS has no
+  `extra_float_digits` option. The driver cannot get the lost digits back. A
+  query that reads a table gets the full binary value
+  (`0.3333333333333333`). To keep all digits, store the value in a DOUBLE
+  PRECISION column and read it from there. A cast to NUMERIC does not help:
+  the cast also gives 14 digits (`0.33333333333333000000`).
 
 ## Timestamp precision (#405)
 
