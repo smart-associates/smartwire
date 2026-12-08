@@ -734,10 +734,13 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		return nil, err
 	}
 	// #226: NewConnector checks this too; a Connector made in another way
-	// must not reach the dial with an invalid sslmode or securityLevel.
-	if err = checkSecurityConfig(o); err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
-		return nil, err
+	// must not reach the dial with an unknown key, an invalid sslmode or
+	// securityLevel, or a root certificate that does not exist.
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkRootCert} {
+		if err = check(o); err != nil {
+			elog.Fatalf(chopPath(funName()), err.Error())
+			return nil, err
+		}
 	}
 
 	cn.c, err = dial(ctx, c.dialer, o)
@@ -752,6 +755,11 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	cn.buf = bufio.NewReader(cn.c)
 	err = cn.startup(o)
 	if err != nil {
+		// Review of PR #272 (N7): close the socket. Before, a failed
+		// handshake or login left it open until the garbage collector
+		// closed it. No statement runs during the startup, so the #188
+		// rule (cancel and drain before a close) does not apply.
+		cn.c.Close()
 		return nil, err
 	}
 
@@ -860,6 +868,15 @@ func (s *scanner) SkipSpaces() (rune, bool) {
 // The parsing code is based on conninfo_parse from libpq's fe-connect.c
 func parseOpts(name string, o values) error {
 	s := newScanner(name)
+	// Review of PR #272 (N4): an unquoted password ends at the first space.
+	// The next word is then a part of the password, so an error about it
+	// must not show it. afterBarePassword is true while that word is read.
+	afterBarePassword := false
+	errBarePassword := func() error {
+		return fmterrorf("connection string: the word after the password value is not a valid " +
+			"key=value pair, so the password probably contains a space; quote the password " +
+			"(password='...', with \\' for a quote); the word is not shown because it can be a part of the password")
+	}
 
 	for {
 		var (
@@ -887,6 +904,9 @@ func parseOpts(name string, o values) error {
 
 		// The current character should be =
 		if r != '=' || !ok {
+			if afterBarePassword {
+				return errBarePassword()
+			}
 			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
 		}
 
@@ -897,6 +917,11 @@ func parseOpts(name string, o values) error {
 			break
 		}
 
+		key := string(keyRunes)
+		if afterBarePassword && !connKeys[key] {
+			return errBarePassword()
+		}
+		afterBarePassword = key == "password" && r != '\''
 		if r != '\'' {
 			for !unicode.IsSpace(r) {
 				if r == '\\' {
@@ -3768,7 +3793,10 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				// voided the one guarantee the option makes -- including when
 				// sslmode requested certificate verification, which then never
 				// ran. Fail closed instead.
-				if secLevel, _ := strconv.Atoi(cn.opts["securityLevel"]); secLevel >= 3 {
+				// Review of PR #272: B1 (read the trimmed value) and N7
+				// (close the socket on each refusal; no statement runs yet).
+				if secLevel, _ := strconv.Atoi(securityLevelOf(cn.opts)); secLevel >= 3 {
+					_ = cn.c.Close()
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"securityLevel=3 requires a secured session; refusing to " +
@@ -3777,6 +3805,7 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 				// The same holds when the caller asked for verification:
 				// sslmode=verify-ca or verify-full, or a root certificate.
 				if tlsVerificationRequested(cn.opts) {
+					_ = cn.c.Close()
 					return false, fmterrorf(
 						"server (or an on-path attacker) refused TLS ('N') but " +
 							"certificate verification was requested (sslmode " +

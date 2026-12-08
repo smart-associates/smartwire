@@ -4,11 +4,15 @@ package smartwire
 // wrong sslmode, securityLevel or key name was accepted. No appliance.
 
 import (
+	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // dialCount226 opens dsn with a dialer that counts the dials and closes every
@@ -141,5 +145,150 @@ func TestSslmodeRequireAsksForTLS226(t *testing.T) {
 		if r := <-got; r.tls || r.level != 0 {
 			t.Fatalf("%v: %+v; want an unsecured request at level 0", opts, r)
 		}
+	}
+}
+
+// Review of PR #272, B1: a securityLevel with spaces passed the check (which
+// trimmed it) and asked for level 3, but the 'N' guard read the raw value:
+// Atoi(" 3") failed, gave 0, and a cleartext answer was accepted.
+func TestSecurityLevelWithSpacesIsNormalised226(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	c, err := NewConnector(base226 + "securityLevel=' 3'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.opts["securityLevel"]; got != "3" {
+		t.Fatalf("securityLevel after the check = %q, want \"3\"", got)
+	}
+	// The guard itself also trims: a conn made without the check.
+	for _, lv := range []string{" 3", "3 ", "\t3"} {
+		cn := &conn{c: newFeedConn([]byte("N")), opts: values{"securityLevel": lv}}
+		if ok, err := cn.Conn_secure_session(); ok || err == nil {
+			t.Fatalf("securityLevel %q and a 'N' answer: ok=%v err=%v; want a refusal", lv, ok, err)
+		}
+	}
+}
+
+// Review S2: a Connector made without NewConnector is checked in open(),
+// before the dial.
+func TestConnectorOpenChecksOptsBeforeDial226(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, bad := range []values{
+		{"sslmode": "bogus"},
+		{"securityLevel": "9"},
+		{"sslmode": "require", "securityLevel": "1"},
+		{"sslmod": "require"},
+	} {
+		dials := 0
+		o := values{"host": "h", "port": "5480", "user": "u", "dbname": "d", "password": "p"}
+		for k, v := range bad {
+			o[k] = v
+		}
+		c := &Connector{opts: o, dialer: countDialer{d: pipeDialer{serve: func(c net.Conn) { c.Close() }}, n: &dials}}
+		if _, err := c.open(context.Background()); err == nil || dials != 0 {
+			t.Fatalf("%v: err=%v dials=%d; want an error and no dial", bad, err, dials)
+		}
+	}
+}
+
+// Review N4: an unquoted password with a space. The word after the space is
+// part of the password, so the error must not show it.
+func TestUnquotedPasswordIsNotEchoed226(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, dsn := range []string{
+		"host=h user=u password=abc s3cr=t9 dbname=d",
+		"host=h user=u password=abc s3crt9 dbname=d",
+		"host=h user=u password=abc s3crt9",
+	} {
+		_, err := NewConnector(dsn)
+		if err == nil {
+			t.Fatalf("%s: no error", dsn)
+		}
+		if strings.Contains(err.Error(), "s3cr") {
+			t.Fatalf("the error shows a part of the password: %v", err)
+		}
+		if !strings.Contains(err.Error(), "quote the password") {
+			t.Fatalf("%s: error %q does not tell to quote the password", dsn, err)
+		}
+	}
+	// A quoted password with a space and '=' works.
+	c, err := NewConnector("host=h user=u password='abc s3cr=t9' dbname=d logLevel=OFF")
+	if err != nil || c.opts["password"] != "abc s3cr=t9" {
+		t.Fatalf("quoted password: err=%v", err)
+	}
+}
+
+// Review N5: sslrootcert that names a missing file with sslmode empty or
+// require gave TLS with no verification. A request to verify must fail.
+func TestMissingRootCertFails226(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	for _, mode := range []string{"", "require", "verify-ca", "verify-full"} {
+		o := values{"sslmode": mode, "sslrootcert": missing}
+		if _, err := ssl(o); err == nil || !strings.Contains(err.Error(), "sslrootcert") {
+			t.Fatalf("ssl() sslmode %q with a missing sslrootcert: err=%v", mode, err)
+		}
+		if o["sslrootcert"] != missing {
+			t.Fatalf("ssl() sslmode %q removed sslrootcert", mode)
+		}
+		dials := 0
+		c := &Connector{dialer: countDialer{d: pipeDialer{serve: func(c net.Conn) { c.Close() }}, n: &dials},
+			opts: values{"host": "h", "port": "5480", "user": "u", "dbname": "d", "password": "p",
+				"sslmode": mode, "sslrootcert": missing}}
+		if _, err := c.open(context.Background()); err == nil || !strings.Contains(err.Error(), "sslrootcert") || dials != 0 {
+			t.Fatalf("open sslmode %q with a missing sslrootcert: err=%v dials=%d", mode, err, dials)
+		}
+	}
+}
+
+// Review N7: every refusal of a 'N' answer closes the socket, and so does
+// open() when the startup fails. No statement runs yet (#188 allows it).
+func TestRefusalsCloseTheSocket226(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	wait := func(what string, got <-chan levelResult) {
+		t.Helper()
+		select {
+		case r := <-got:
+			if !r.eof || r.bytes != 0 {
+				t.Fatalf("%s: %+v; want EOF with no byte", what, r)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the client did not close the socket", what)
+		}
+	}
+	for _, opts := range []values{
+		{"securityLevel": "3"},
+		{"sslmode": "verify-full"},
+		{"sslmode": "verify-ca", "securityLevel": "2"},
+		{"sslmode": "require"},
+	} {
+		c, got := levelNPS(nil, false)
+		cn := &conn{c: c, opts: opts}
+		if ok, err := cn.Conn_secure_session(); ok || err == nil {
+			t.Fatalf("%v: ok=%v err=%v", opts, ok, err)
+		}
+		wait(fmt.Sprint(opts), got)
+	}
+	// A server that answers the protocol request with junk: startup fails,
+	// and open() closes the socket.
+	closed := make(chan bool, 1)
+	d := pipeDialer{serve: func(srv net.Conn) {
+		buf := make([]byte, 64)
+		srv.Read(buf)
+		srv.Write([]byte{'Q'})
+		_, err := io.Copy(io.Discard, srv)
+		closed <- err == nil
+	}}
+	c := &Connector{dialer: d, opts: values{"host": "h", "port": "5480", "user": "u", "dbname": "d", "password": "p"}}
+	if _, err := c.open(context.Background()); err == nil {
+		t.Fatal("open with a junk server: no error")
+	}
+	select {
+	case ok := <-closed:
+		if !ok {
+			t.Fatal("the server did not see EOF")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("open() left the socket open after the startup failed")
 	}
 }

@@ -123,9 +123,15 @@ Valid values for sslmode are:
   - verify-full - Always TLS (verify the CA and the host name)
 
 An unknown key (key names are case sensitive), an sslmode or a
-securityLevel that is not in these lists, and sslmode require, verify-ca
-or verify-full with securityLevel=1 give an error before the driver
-connects.
+securityLevel that is not in these lists, sslmode require, verify-ca
+or verify-full with securityLevel=1, and an sslrootcert file that does
+not exist give an error before the driver connects.
+
+The driver also reads PGSSLMODE from the environment. The libpq values
+prefer and allow are refused: unset PGSSLMODE, set it to require or
+disable, or set sslmode in the connection string (it wins).
+
+Quote a password that contains a space: password='with space'.
 
 Use single quotes for values that contain whitespace:
 

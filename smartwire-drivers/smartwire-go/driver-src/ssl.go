@@ -44,6 +44,11 @@ func ssl(o values) (func(net.Conn) (net.Conn, error), error) {
 // owner's floor for every driver), set here explicitly and not left to the
 // Go default; no option takes a user tls.Config.
 func sslConfig(o values) (*tls.Config, bool, error) {
+	// Review of PR #272 (N5): a root certificate that does not exist is an
+	// error that names sslrootcert, for every sslmode.
+	if err := checkRootCert(o); err != nil {
+		return nil, false, err
+	}
 	verifyCaOnly := false
 	tlsConf := tls.Config{}
 	tlsConf.MinVersion = tls.VersionTLS12
@@ -72,12 +77,13 @@ func sslConfig(o values) (*tls.Config, bool, error) {
 		// server certificate is validated against the CA. Relying on this
 		// behavior is discouraged, and applications that need certificate
 		// validation should always use verify-ca or verify-full.
-		if sslrootcert, ok := o["sslrootcert"]; ok {
-			if _, err := os.Stat(sslrootcert); err == nil {
-				verifyCaOnly = true
-			} else {
-				delete(o, "sslrootcert")
-			}
+		//
+		// Review of PR #272 (N5): a root certificate that does not exist is
+		// an error. The upstream code removed the key and went on with no
+		// verification: a silent downgrade of what the caller asked for.
+		// (checkRootCert ran above.)
+		if o["sslrootcert"] != "" {
+			verifyCaOnly = true
 		}
 	case "verify-ca":
 		// We must skip TLS's own verification since it requires full

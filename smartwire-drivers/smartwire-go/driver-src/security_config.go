@@ -1,6 +1,7 @@
 package smartwire
 
 import (
+	"os"
 	"sort"
 	"strings"
 )
@@ -131,7 +132,14 @@ func checkSecurityConfig(o values) error {
 				mode, strings.Join(sslModes, ", "))
 		}
 	}
-	level := strings.TrimSpace(o["securityLevel"])
+	// Review of PR #272 (B1): the value is trimmed once and written back,
+	// so that every reader sees the same level. Before, " 3" passed here
+	// and asked for level 3, but the 'N' guard parsed the raw value, got 0
+	// and accepted cleartext.
+	level := securityLevelOf(o)
+	if _, ok := o["securityLevel"]; ok {
+		o["securityLevel"] = level
+	}
 	switch level {
 	case "", "0", "1", "2", "3":
 	default:
@@ -160,13 +168,37 @@ func checkSecurityConfig(o values) error {
 	return nil
 }
 
+// securityLevelOf is the securityLevel value without white space. Every
+// reader of the key must use it.
+func securityLevelOf(o values) string {
+	return strings.TrimSpace(o["securityLevel"])
+}
+
+// checkRootCert refuses an sslrootcert that does not name a readable file
+// (review N5). Before, ssl() removed such a key for sslmode "" or require,
+// and the session used TLS with no verification: a request to verify must
+// never become a session with no verification. The check runs before the
+// dial for each connection (the file can appear after NewConnector).
+func checkRootCert(o values) error {
+	p := o["sslrootcert"]
+	if p == "" || o["sslmode"] == "disable" {
+		return nil
+	}
+	if _, err := os.Stat(p); err != nil {
+		return fmterrorf("sslrootcert %q cannot be used (%v): the driver does not connect without "+
+			"the certificate verification that sslrootcert asks for; fix the path, or remove "+
+			"sslrootcert to encrypt without verification", p, err)
+	}
+	return nil
+}
+
 // requestedSecurityLevel is the level that the client sends in the TLS
 // negotiation. A caller that demands TLS (sslmode or require_forward_secrecy)
 // and leaves the level at 0 (prefer unsecured, the default) asks for 2
 // (prefer secured): with 0 the server answers 'N' and the session is
 // cleartext. A 'N' answer is then refused in Conn_secure_session.
 func requestedSecurityLevel(o values) string {
-	level := strings.TrimSpace(o["securityLevel"])
+	level := securityLevelOf(o)
 	if level != "" && level != "0" {
 		return level
 	}
