@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.40`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.41`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.40-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.41-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.41 (December 2026) — overflow, precision, log and NaN errors are DataError (#491)
+
+- #491: four new rows in `error-rules.json` (rule_order 56, 57, 78, 79): `overflow in N bit arithmetic` (8, 16, 32, 64) and `Precision range error` give `DataError` 22003, `can't take log of a negative number` gives 2201E, `Float8 result is a NaN` gives 22000. Before, they were `ProgrammingError` with no SQLSTATE. The texts are live-proven on NPS 7.2 and 11.2. Upstream: nzpy 76434bb raises ProgrammingError for every server error; the rule table is our design (#337).
 
 ## smart.40 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
 
