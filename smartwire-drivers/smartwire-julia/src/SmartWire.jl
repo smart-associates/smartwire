@@ -520,12 +520,38 @@ install or use this driver for password auth.
 const FS_NEEDS_TLS = "require_forward_secrecy needs a TLS session, but the server declined TLS " *
     "(or the security level allows cleartext); the connection was closed before authentication."
 
+# (#257) Keepalive probes make a dead peer or a silent middlebox visible to a
+# long idle session, so a blocked read fails instead of hanging for hours.
+# libuv sets only on/idle (uv_tcp_keepalive). The interval and the count need
+# setsockopt: Linux and macOS only. Windows keeps the system values for them.
+# A failure here never stops the connect, but it logs a warning.
+const _TCP_KEEPINTVL = Sys.islinux() ? 5 : 0x101
+const _TCP_KEEPCNT = Sys.islinux() ? 6 : 0x102
+# Test seam: called with the socket right after the options are set.
+const _KEEPALIVE_OBSERVER = Ref{Any}(nothing)
+function set_keepalive!(sock::TCPSocket, idle::Integer, interval::Integer, count::Integer)
+    rc = @ccall uv_tcp_keepalive(sock.handle::Ptr{Cvoid}, 1::Cint, idle::Cuint)::Cint
+    rc == 0 || @warn "smartwire: could not enable TCP keepalive (libuv code $rc)"
+    if Sys.islinux() || Sys.isapple()
+        fd = reinterpret(Cint, Base._fd(sock))
+        for (opt, v) in ((_TCP_KEEPINTVL, interval), (_TCP_KEEPCNT, count))
+            val = Ref{Cint}(v)
+            r = @ccall setsockopt(fd::Cint, 6::Cint, opt::Cint, val::Ptr{Cint}, 4::Cuint)::Cint
+            r == 0 || @warn "smartwire: could not set a TCP keepalive option (errno $(Libc.errno()))"
+        end
+    end
+    _KEEPALIVE_OBSERVER[] === nothing || _KEEPALIVE_OBSERVER[](sock)
+    nothing
+end
+
 function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
-                 require_forward_secrecy::Bool=false)
+                 require_forward_secrecy::Bool=false,
+                 tcp_keepalive::Bool=true, tcp_keepalive_idle::Integer=60,
+                 tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4)
     # (#238) Check security_level before any I/O. A value outside 0..3 reached
     # the server, which answered with an unframed error the driver misread as
     # "malformed server message: length 1231971183"; -1 connected in
@@ -541,7 +567,15 @@ function connect(; host::String, database::String, user::String,
         security_level == 1 && throw(SmartWireError(FS_NEEDS_TLS))
         security_level == 0 && (security_level = 2)
     end
+    if tcp_keepalive
+        for (n, v) in (("tcp_keepalive_idle", tcp_keepalive_idle),
+                       ("tcp_keepalive_interval", tcp_keepalive_interval),
+                       ("tcp_keepalive_count", tcp_keepalive_count))
+            (v isa Bool || v < 1) && throw(SmartWireError("$n must be a positive integer, got $(repr(v)); nothing was sent"))
+        end
+    end
     sock = Sockets.connect(host, port)
+    tcp_keepalive && set_keepalive!(sock, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count)
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
