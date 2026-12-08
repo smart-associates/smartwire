@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.13`)
+# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.14`)
 
 A maintained build of **[IBM/nzgo](https://github.com/IBM/nzgo)**, the
 open-source Go driver for IBM Netezza, carrying fixes for six defects.
@@ -26,7 +26,7 @@ too, and fixed them because they were worth fixing.
 ```go
 import _ "biz.smartassociates/smartwire-go/v12"   // this build, vendored
 
-db, err := sql.Open("smartwire", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // sslmode=disable was removed upstream (Feb 2025)
+db, err := sql.Open("smartwire", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // require demands TLS; an unknown key or value fails before the dial (#226)
 rows, err := db.Query("SELECT id, name FROM customers WHERE name = ?", "O'Brien")
 ```
 
