@@ -1687,6 +1687,7 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
  * so that a unity test can make it short. */
 static int sw_ext_close_ms = 5000;
 static void sw_abandon(smartwire_conn *c);
+static void sw_close_broken(smartwire_conn *c);
 
 static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
 {
@@ -1725,7 +1726,10 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
          * close needs no cancel. */
         if (c->fd >= 0) close(c->fd);
         c->fd = -1;
-        c->closed = 1;
+        /* The server rolls back an open transaction when the session ends,
+         * so reset in_tx and tx_failed, and say "connection closed", as
+         * every other close of a broken stream does. */
+        sw_close_broken(c);
         return;
     }
     /* (#287) The write failed, or the server did not close within the
