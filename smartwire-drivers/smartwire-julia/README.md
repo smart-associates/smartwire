@@ -57,6 +57,21 @@ throws `SmartWireError` with SQLSTATE 25P02 and is not sent, until `ROLLBACK`.
 transaction was rolled back, not committed" (SQLSTATE 40000). NPS itself
 answers that COMMIT with a success tag and stores nothing.
 
+COMMIT as SQL text (#253, #282): a `COMMIT` statement (also `COMMIT WORK`,
+also inside a multi-statement text) throws "the transaction was rolled back,
+not committed" (SQLSTATE 40000) when the server answers it with the tag
+`ROLLBACK`, or with the notice "transaction is aborted, COMMIT ignored". NPS
+sends that notice when the server aborted the transaction itself. When the
+connection is lost after the `COMMIT` went out and before its answer, the
+call throws "commit outcome unknown" (SQLSTATE 08007): check the data before
+you run the transaction again. When the `COMMIT` tag arrived before the loss,
+the transaction is committed.
+
+Failed local-file load (#266): when the driver cannot read the file of a
+`REMOTESOURCE 'odbc'` load, or `local_data_dir` refuses it, the statement
+throws with the local reason and the server text ("Transaction rolled back by
+client"). The connection stays open.
+
 Empty SQL and multi-statement strings (#237): an empty or blank SQL text
 throws and sends nothing. `query` with several statements returns ONE result:
 the last statement that returns rows, or else the last statement.

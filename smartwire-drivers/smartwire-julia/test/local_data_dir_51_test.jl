@@ -60,11 +60,15 @@ function load(dir, path)
     session(dir, conn -> begin
             write(conn, pk(0), Vector{UInt8}(path), 0x00, pk(1))
             read(conn, 4)
-            # the block size, then the server's own error: the client reads it
-            # only after it sent an EXTAB_ERROR frame (and ends the session)
-            body = Vector{UInt8}("ERROR: rolled back\0")
-            write(conn, pk(1), pk(4096), UInt8('E'), zeros(UInt8, 4), pk(length(body)), body)
-        end, c -> SmartWire.ext_load_file(c))
+            # the block size. (#266) After an EXTAB_ERROR frame the rest of the
+            # server's answer is read by run_query, not by ext_load_file.
+            write(conn, pk(1), pk(4096))
+        end, c -> begin
+            SmartWire.ext_load_file(c)
+            # (#266) A failed load records its reason; run_query raises it at
+            # 'Z'. Raise it here, as run_query does.
+            c.ext_refused === nothing || throw(SmartWire.SmartWireError(c.ext_refused))
+        end)
 end
 
 slurp(f) = read(f, String)
@@ -145,7 +149,7 @@ else
 end
 
 # ---- the wire frame of a refused load: fixed message, the server's file name ----
-policy = "external table path refused by client policy"
+policy = "external table path refused by client policy"   # the text of the frame before #266
 refused = [("final symlink", link), ("outside the root", secret),
            ("..-traversal", joinpath(root, "..", "outside", "secret.txt")),
            ("missing parent", joinpath(root, "nodir", "x.dat"))]
@@ -153,9 +157,10 @@ hard_ok && push!(refused, ("hard link", hard))
 for (label, path) in refused
     local err, got
     (err, got, _) = load(root, path)
-    want = vcat(pk(2), UInt8[length(policy) >> 8, length(policy) & 0xFF], Vector{UInt8}(policy),
-                UInt8[length(path) >> 8, length(path) & 0xFF], Vector{UInt8}(path))
-    check(got == want, "$label: the refused load must send exactly EXTAB_ERROR + policy message + the server's file name, got $(String(copy(got)))")
+    # (#266) NPS reads exactly 12 bytes after a load request fails: the fixed
+    # frame, which carries no path, no root and no errno text.
+    want = vcat(pk(2), UInt8[0, 2], Vector{UInt8}("ER"), UInt8[0, 2], Vector{UInt8}("OR"))
+    check(got == want, "$label: the refused load must send exactly the fixed 12-byte EXTAB_ERROR frame, got $(String(copy(got)))")
     check(err isa SmartWire.SmartWireError && occursin("refused", err.msg) && !occursin("by client policy", err.msg),
           "$label: the local error keeps the detail: $err")
 end
