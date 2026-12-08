@@ -1,0 +1,88 @@
+Installers, build 93 (SMARTWIRE_BUILD_NUMBER=93), 2026-12-08, version 0.2.8,
+from branch release/0.2.8-installers (base: main with every 0.2.8 fix PR
+merged). Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why: release 0.2.8. Payload changes: libsmartwire (#134, #179, #188, #153),
+the JDBC jar (#137, #138, #140, #142, #160, #161, #183, #185, #188, #216),
+the .NET assembly (#180, #188), the Rust library (#179, #188) and the PHP
+binding (#134, #175, #188). Build 93 was never used before (the last release
+was build 92, version 0.2.7).
+
+Version 0.2.8: packaging/manifest.yaml (all five drivers), smartwire.h
+SMARTWIRE_VERSION (equal to the PHP MIN_LIBRARY_VERSION), the .NET csproj,
+mix.exs, Project.toml, Client.pm, Cargo.toml and Cargo.lock, pom.xml. The
+JDBC driver reported getDriverVersion() "0.1.0" and minor version 1; it now
+reports "0.2.8", major 0, minor 2.
+
+PHP old-library check: smartwire-php binds smartwire_set_query_timeout (and
+has no cancel() method, so it does not bind smartwire_cancel). New case 7 in
+test/tls_policy_test.php: a stub library with every bound function except
+smartwire_set_query_timeout, version 0.2.7. Result: SmartWireException "is
+too old: it has no smartwire_set_query_timeout() ... needs libsmartwire 0.2.8
+or later". tls_policy_test.php: ALL OK.
+
+JDBC: rm -rf target; mvn -o verify; packaging/check_jdbc_jar.py matches the
+rebuild (53 entries). run-tests.sh: 13 passed, 0 failed, 15 skipped (E2E,
+no --live). Jar Implementation-Version: 0.2.8.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet rust. All 10 exit 0 (about 5 minutes with the msi
+payload builds). rpm Release: 93.
+  verify_artifact.py: 10 of 10 OK.
+
+Windows (msi): payloads and .wxs from build.py on Linux; the 3 .wxs and the
+8 referenced files (including packaging/templates/license.rtf) went to the
+Windows host as one zip over WinRM stdin. Zip SHA-256 and all 11 file
+SHA-256 matched on arrival. wix build -arch x64 -ext WixToolset.Util.wixext
+-ext WixToolset.UI.wixext (WiX 5.0.2): all 3 exit 0. ProductVersion 0.2.93.
+Downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1), rust OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; assembly and jar SHA-256 equal the Linux ones; a git index built
+from the Linux file list (878 files). Run under caffeinate:
+  libnz, php, rust: python3 build.py --driver <d> --format pkg
+  jdbc, dotnet:     python3 build.py --driver <d> --format pkg --skip-build
+  All 5 exit 0. verify_artifact.py on the Mac: 5 of 5 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+
+Rebase onto main: main moved during the build. #221 changed LICENSE and
+NOTICE (the sqlalchemy wheel name), and every rpm and deb ships both files.
+verify_installers.py --strict caught it: 20 failures, all LICENSE, NOTICE or
+copyright in the 10 rpm/deb files. Those 10 had never left the build host,
+so they were rebuilt at build 93 from the rebased tree with --skip-build
+(the same pinned payloads; only LICENSE and NOTICE change). verify_artifact.py:
+10 of 10 OK. msi and pkg ship neither file and are unchanged.
+
+publish.py --prune: 18 published, 0 missing; the 18 0.2.7 files removed.
+sha256sum -c SHA256SUMS: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+Packaging tests (python3 -m pytest -q packaging/tests): 246 passed.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.8.pkg                     142927
+  macos-smartwire-dotnet-0.2.8.pkg              103062
+  macos-smartwire-jdbc-0.2.8.pkg                232871
+  macos-smartwire-php-0.2.8.pkg                  51760
+  macos-smartwire-rust-0.2.8.pkg                 42017
+  redhat_fedora-smartwire-0.2.8.rpm              80388
+  redhat_fedora-smartwire-dotnet-0.2.8.rpm       88141
+  redhat_fedora-smartwire-jdbc-0.2.8.rpm        220874
+  redhat_fedora-smartwire-php-0.2.8.rpm          39925
+  redhat_fedora-smartwire-rust-0.2.8.rpm        191715
+  ubuntu_debian-smartwire-0.2.8.deb              68180
+  ubuntu_debian-smartwire-dotnet-0.2.8.deb       76340
+  ubuntu_debian-smartwire-jdbc-0.2.8.deb        214220
+  ubuntu_debian-smartwire-php-0.2.8.deb          32524
+  ubuntu_debian-smartwire-rust-0.2.8.deb        171376
+  windows-smartwire-dotnet-0.2.8.msi            819200
+  windows-smartwire-jdbc-0.2.8.msi              987136
+  windows-smartwire-rust-0.2.8.msi             1220608
+
+Not done: an install and uninstall test of every package on each platform;
+live appliance and Kerberos checks of the installed packages.

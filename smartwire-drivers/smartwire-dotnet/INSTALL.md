@@ -18,7 +18,7 @@
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-dotnet-0.1.0.rpm
+sudo rpm -i smartwire-dotnet-0.2.8.rpm
 ```
 
 Expected: exit code 0, no error lines. Verify: `rpm -ql smartwire-dotnet`
@@ -27,7 +27,7 @@ should list exactly `/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`.
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-dotnet-0.1.0.deb
+sudo dpkg -i smartwire-dotnet-0.2.8.deb
 ```
 
 Expected: `Setting up smartwire-dotnet (0.1.0) ...`. Verify with
@@ -36,7 +36,7 @@ Expected: `Setting up smartwire-dotnet (0.1.0) ...`. Verify with
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-dotnet-0.1.0.pkg -target /
+sudo installer -pkg smartwire-dotnet-0.2.8.pkg -target /
 ```
 
 Expected: `installer: The install was successful.`
@@ -44,7 +44,7 @@ Expected: `installer: The install was successful.`
 ### MSI (Windows)
 
 ```powershell
-msiexec /i smartwire-dotnet-0.1.0.msi /qn /norestart /l*v install.log
+msiexec /i smartwire-dotnet-0.2.8.msi /qn /norestart /l*v install.log
 ```
 
 Expected exit code `0` (or `3010` — reboot required to finish a deferred
