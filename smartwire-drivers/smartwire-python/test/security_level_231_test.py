@@ -84,22 +84,55 @@ def test_valid_levels_reach_the_server():
     print("ok   securityLevel 0, 1, 2, 3 pass the check")
 
 
-def test_integer_types_accepted():
-    """An integer type with __index__ (for example numpy.int64) is an
-    integer: it passes and becomes a plain int."""
-    class Level:
+def _refused_before_io(bad):
+    srv = _listener()
+    try:
+        try:
+            smartwire.connect(user="u", password="p", host="127.0.0.1",
+                              port=srv.getsockname()[1], database="d",
+                              securityLevel=bad, timeout=2)
+        except smartwire.ProgrammingError as exc:
+            assert "securityLevel" in str(exc), exc
+        else:
+            raise AssertionError("securityLevel=%r connected" % (bad,))
+        assert _no_connection(srv), "%r: a socket was opened" % (bad,)
+    finally:
+        srv.close()
+
+
+def test_integer_types():
+    """Review SHOULD3: a level is valid only as numbers.Integral and not
+    bool. numpy.int64 is valid; numpy.bool_ (which has __index__) and an
+    object with only __index__ are refused."""
+    class OnlyIndex:
         def __index__(self):
             return 2
+
+        def __repr__(self):
+            return "OnlyIndex()"
+    _refused_before_io(OnlyIndex())
+    try:
+        import numpy
+    except ImportError:
+        print("ok   an object with only __index__ is refused (numpy is "
+              "not installed: numpy cases skipped)")
+        return
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for bad in (numpy.True_, numpy.False_):
+            _refused_before_io(bad)
     c = object.__new__(smartwire.Connection)
     try:
         smartwire.Connection.__init__(
-            c, "u", "127.0.0.1", None, 1, "d", "p", None, Level(), 0.01,
-            None, 1000, "ISO", 0, True, "latin9")
+            c, "u", "127.0.0.1", None, 1, "d", "p", None, numpy.int64(2),
+            0.01, None, 1000, "ISO", 0, True, "latin9")
     except smartwire.ProgrammingError as exc:
         assert "securityLevel" not in str(exc), exc
     except Exception:
         pass  # port 1 refuses the connection: the check passed
-    print("ok   an integer type with __index__ passes the check")
+    print("ok   numpy.int64 passes; numpy.bool_ and __index__-only objects "
+          "are refused")
 
 
 if __name__ == "__main__":

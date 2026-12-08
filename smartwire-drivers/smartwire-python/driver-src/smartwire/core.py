@@ -14,7 +14,6 @@ import math
 import numbers
 import platform
 import re
-import operator
 import socket
 import struct
 import sys
@@ -1775,14 +1774,13 @@ class Connection():
         # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
         # handshake error and '2' a struct.error. So only the integers 0 to
         # 3 pass, checked before any network I/O. bool is an int subclass
-        # and is refused by name. An integer type such as numpy.int64
-        # (__index__) is accepted and becomes a plain int.
+        # and is refused by name. Review SHOULD3: only numbers.Integral
+        # counts as an integer (numpy.int64 is one); numpy.bool_ has
+        # __index__ but is a boolean, so __index__ alone is not enough.
         level = None
-        if not isinstance(securityLevel, (bool, str, bytes, float)):
-            try:
-                level = operator.index(securityLevel)
-            except TypeError:
-                level = None
+        if (isinstance(securityLevel, numbers.Integral)
+                and not isinstance(securityLevel, bool)):
+            level = int(securityLevel)
         if level not in (0, 1, 2, 3):
             raise ProgrammingError(
                 "securityLevel must be the integer 0, 1, 2 or 3 (got %r); "
