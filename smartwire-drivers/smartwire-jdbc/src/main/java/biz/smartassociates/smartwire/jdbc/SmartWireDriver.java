@@ -106,6 +106,10 @@ public class SmartWireDriver implements Driver {
          *  the prefix, in arrival order (Properties after the URL, so a
          *  Properties key replaces a URL key). Checked at connect time. */
         public final java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
+        /** #381: session rows that socketTimeout or ApplicationName set. */
+        final java.util.Set<String> aliasedRows = new java.util.HashSet<>();
+        /** #381: loginTimeout / connectTimeout in seconds (0 = no limit). */
+        public int loginTimeoutSeconds;
     }
 
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
@@ -152,8 +156,9 @@ public class SmartWireDriver implements Driver {
         if (s.equals("none") || s.equals("false") || s.isEmpty()) return "none";
         if (s.equals("ca") || s.equals("verify-ca")) return "ca";
         if (s.equals("full") || s.equals("verify-full") || s.equals("true")) return "full";
+        // #381: never echo the value: a password in the wrong key must not reach a log.
         throw new IllegalArgumentException("sslVerify must be none, ca or full "
-            + "(got '" + v + "'). ca validates the chain -- use it with "
+            + "(the given value is not shown). ca validates the chain -- use it with "
             + "sslRootCert for a self-signed appliance certificate; full also "
             + "checks the hostname and needs a certificate with a correct SAN.");
     }
@@ -193,7 +198,14 @@ public class SmartWireDriver implements Driver {
         new Prop("tcpKeepAliveInterval", "15", null, "Seconds between keepalive probes (1..32767)."),
         new Prop("tcpKeepAliveCount", "4", null, "Probes with no answer before the OS drops the connection (1..127)."),
         new Prop("winSsoHelper", null, BOOL, "Windows SSPI helper: unset tries it, false never, true requires it."),
-        new Prop("winSsoHelperPath", null, null, "Path of the Windows SSPI helper executable."));
+        new Prop("winSsoHelperPath", null, null, "Path of the Windows SSPI helper executable."),
+        // #381 (owner decision): keys that JDBC tools send by default.
+        new Prop("loginTimeout", "0", null,
+            "Seconds for the TCP connect and each read of the login (0 = no limit). Never applies to a query.",
+            "connectTimeout"),
+        new Prop("socketTimeout", "0", null,
+            "Alias of session.query_timeout: seconds before the driver cancels a statement (cancel and drain, the socket stays open)."),
+        new Prop("ApplicationName", null, null, "Alias of session.client_application_name."));
 
     /** Lower-case name or alias to the canonical name. */
     private static final java.util.Map<String, String> CANON = new java.util.HashMap<>();
@@ -268,8 +280,32 @@ public class SmartWireDriver implements Driver {
         return k.trim().toLowerCase(java.util.Locale.ROOT).startsWith(SessionSettings.PROPERTY_PREFIX);
     }
 
+    /** #381: the session rows that the aliases above write, and every
+     *  spelling of them, so that an alias and a session. key cannot both set
+     *  one row (the second would replace the first in silence). */
+    private static final java.util.Map<String, java.util.Set<String>> ALIAS_ROWS = java.util.Map.of(
+        "query_timeout", java.util.Set.of("query_timeout", "statement_timeout"),
+        "client_application_name", java.util.Set.of("client_application_name", "application_name", "client_name"));
+
+    private static void aliasSession(Params p, String k, String row, String v) {
+        // The same alias in the URL and the Properties: once() allows it only
+        // with an equal value (DBeaver copies getPropertyInfo values back).
+        if (p.aliasedRows.contains(row)) return;
+        for (String have : p.session.keySet())
+            if (ALIAS_ROWS.get(row).contains(have.trim().toLowerCase(java.util.Locale.ROOT)))
+                throw new IllegalArgumentException("connection property " + k + " and session." + have
+                    + " set one setting; it is given more than once, give it once");
+        p.session.put(row, v);
+        p.aliasedRows.add(row);
+    }
+
     private static void apply(Params p, String rawKey, String v) {
         if (isSessionKey(rawKey)) {
+            String name = rawKey.trim().substring(SessionSettings.PROPERTY_PREFIX.length()).trim().toLowerCase(java.util.Locale.ROOT);
+            for (String row : p.aliasedRows)
+                if (ALIAS_ROWS.get(row).contains(name))
+                    throw new IllegalArgumentException("connection property " + rawKey.trim()
+                        + " sets a setting that an alias (socketTimeout or ApplicationName) set already; it is given more than once, give it once");
             // #102: like every other URL key, the value is taken as written (no
             // percent-decoding); use Properties for a value with & or =.
             // #348: the prefix matches without case; SessionSettings matches
@@ -282,12 +318,20 @@ public class SmartWireDriver implements Driver {
         // message. Now a key matches without case, and an unknown key fails
         // the connect before any network I/O.
         String k = canonicalKey(rawKey);
-        if (k == null) throw unknownKey(rawKey);
+        if (k == null) {
+            // #381 (owner decision): ssl stays refused. A tool that sends
+            // ssl=true expects TLS; a silent drop gives a cleartext login.
+            String low = rawKey.trim().toLowerCase(java.util.Locale.ROOT);
+            if (low.equals("ssl") || low.equals("sslmode"))
+                throw new IllegalArgumentException("connection property " + low + " is not supported: this driver has no ssl or sslMode key."
+                    + " Use securityLevel=3 (only TLS) and sslVerify=ca or full (with sslRootCert) instead.");
+            throw unknownKey(rawKey);
+        }
         switch (k) {
             case "user": p.user = v; break;
             case "password": p.password = v; break;
             case "database": p.database = v; break;
-            case "securityLevel": p.securityLevel = Integer.parseInt(v); break;
+            case "securityLevel": p.securityLevel = intIn(k, v, 0, 3); break;   // #381: no NumberFormatException text (it holds the value)
             case "krb5Keytab": p.krb5Keytab = v; break;
             // GH #3. sslRootCert implies sslVerify: naming a certificate to
             // trust and then not verifying against it would be nonsense.
@@ -305,18 +349,18 @@ public class SmartWireDriver implements Driver {
             case "remoteSourceRewrite":
                 if ("true".equalsIgnoreCase(v)) p.remoteSourceRewrite = true;
                 else if ("false".equalsIgnoreCase(v)) p.remoteSourceRewrite = false;
-                else throw new IllegalArgumentException("remoteSourceRewrite must be true or false (got \"" + v + "\")");
+                else throw new IllegalArgumentException("remoteSourceRewrite must be true or false (the given value is not shown)");
                 break;
             case "batchExternalTable":
                 if ("true".equalsIgnoreCase(v)) p.batchExternalTable = true;
                 else if ("false".equalsIgnoreCase(v)) p.batchExternalTable = false;
-                else throw new IllegalArgumentException("batchExternalTable must be true or false (got \"" + v + "\")");
+                else throw new IllegalArgumentException("batchExternalTable must be true or false (the given value is not shown)");
                 break;
             // #257: keepalive values, checked here so a bad value costs no socket.
             case "tcpKeepAlive":
                 if ("true".equalsIgnoreCase(v)) p.tcpKeepAlive = true;
                 else if ("false".equalsIgnoreCase(v)) p.tcpKeepAlive = false;
-                else throw new IllegalArgumentException("tcpKeepAlive must be true or false (got \"" + v + "\")");
+                else throw new IllegalArgumentException("tcpKeepAlive must be true or false (the given value is not shown)");
                 break;
             case "tcpKeepAliveIdle": p.tcpKeepAliveIdle = intIn(k, v, 1, 32767); break;
             case "tcpKeepAliveInterval": p.tcpKeepAliveInterval = intIn(k, v, 1, 32767); break;
@@ -324,15 +368,21 @@ public class SmartWireDriver implements Driver {
             case "kerberos":
                 if ("true".equalsIgnoreCase(v)) p.kerberos = true;
                 else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
-                else throw new IllegalArgumentException("kerberos must be true or false (got \"" + v + "\")");
+                else throw new IllegalArgumentException("kerberos must be true or false (the given value is not shown)");
                 break;
             case "requireForwardSecrecy":
                 if ("true".equalsIgnoreCase(v)) p.requireForwardSecrecy = true;
                 else if ("false".equalsIgnoreCase(v)) p.requireForwardSecrecy = false;
-                else throw new IllegalArgumentException("requireForwardSecrecy must be true or false (got \"" + v + "\")");
+                else throw new IllegalArgumentException("requireForwardSecrecy must be true or false (the given value is not shown)");
                 break;
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
+            case "loginTimeout": p.loginTimeoutSeconds = intIn(k, v, 0, 2147483); break;
+            // #381: socketTimeout maps to query_timeout, NOT to a socket read
+            // timeout. A read timeout closes the socket mid-query, and that can
+            // restart NPS 7.2 (#188). query_timeout cancels and drains instead.
+            case "socketTimeout": intIn(k, v, 0, 2147483); aliasSession(p, k, "query_timeout", v); break;
+            case "ApplicationName": aliasSession(p, k, "client_application_name", v); break;
             default: throw unknownKey(rawKey);   // a PROPS row with no case here
         }
     }
@@ -342,8 +392,9 @@ public class SmartWireDriver implements Driver {
     private static int intIn(String k, String v, int lo, int hi) {
         int n;
         try { n = Integer.parseInt(v.trim()); }
-        catch (NumberFormatException e) { throw new IllegalArgumentException(k + " must be a whole number of " + lo + ".." + hi + " (got \"" + v + "\")"); }
-        if (n < lo || n > hi) throw new IllegalArgumentException(k + " must be in " + lo + ".." + hi + " (got " + n + ")");
+        catch (NumberFormatException e) { throw new IllegalArgumentException(k + " must be a whole number of " + lo + ".." + hi + " (the given value is not shown)"); }
+        // #381: no value in the error, also for a number: the key can be the wrong one.
+        if (n < lo || n > hi) throw new IllegalArgumentException(k + " must be in " + lo + ".." + hi + " (the given value is not shown)");
         return n;
     }
 

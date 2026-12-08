@@ -678,7 +678,14 @@ public final class WireConnection {
                 +" but securityLevel=1 (only unsecured) never asks for TLS; nothing was sent to the server.");
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
-        sock=new Socket(host,port); sock.setTcpNoDelay(true);
+        // #381: loginTimeout bounds the TCP connect and each read of the
+        // login. A timeout here closes the socket before any query runs.
+        if(loginTimeoutMs>0){
+            sock=new Socket();
+            sock.connect(new java.net.InetSocketAddress(host,port), loginTimeoutMs);
+            sock.setSoTimeout(loginTimeoutMs);
+        } else sock=new Socket(host,port);
+        sock.setTcpNoDelay(true);
         applyKeepAlive(sock);   // #257: before the first byte, so the whole session has it
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
         in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
@@ -795,6 +802,10 @@ public final class WireConnection {
         // UTF-8; if a server ever refused it we would fall back to the LATIN9
         // rule (CHAR/VARCHAR = LATIN9, everything else UTF-8) that applies
         // under the default database encoding — see Latin9 and decodeText().
+        // #381: the login is over. Clear the read timeout BEFORE the first
+        // query: a read timeout mid-query closes the socket, and that can
+        // restart NPS 7.2 (#188). Query time limits use cancel and drain.
+        if(loginTimeoutMs>0) sock.setSoTimeout(0);
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
         setDateStyleAndProbeTypmod();
@@ -1731,6 +1742,8 @@ public final class WireConnection {
      *  paths. Unset, behaviour is unchanged; set, the driver reads and writes
      *  only inside this directory. */
     public String localDataDir = null;
+    /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
+    public int loginTimeoutMs = 0;
 
     /** Resolve a server-supplied exttab path and confirm it stays inside
      *  localDataDir. Uses canonical paths so "..", symlinks and absolute-path

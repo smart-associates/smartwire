@@ -2,6 +2,14 @@
 
 ## 0.2.8 (December 2026)
 
+- **Added: common JDBC tool keys (#381).** `loginTimeout` (alias
+  `connectTimeout`) limits the connect and the login only. `socketTimeout`
+  is an alias of `session.query_timeout`: the driver cancels the statement
+  and drains the answer. It is never a socket read timeout, because a
+  socket close mid-query restarts NPS 7.2 (#188). `ApplicationName` is an
+  alias of `session.client_application_name`. `ssl` and `sslMode` stay
+  refused, with a hint to `securityLevel` and `sslVerify`. A value-check
+  error never shows the value.
 - **Fixed: wrong INTERVAL, BC date and NCHAR values from table rows (#357).**
   A negative interval kept its sign only in the day part, and lost it
   completely with no day part. A BC date or timestamp read as year 0 or a

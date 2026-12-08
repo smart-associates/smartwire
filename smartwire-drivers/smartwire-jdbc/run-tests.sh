@@ -58,6 +58,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.Decode357Test
   biz.smartassociates.smartwire.jdbc.Meta347Test
   biz.smartassociates.smartwire.jdbc.Props348Test
+  biz.smartassociates.smartwire.jdbc.Props381Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
