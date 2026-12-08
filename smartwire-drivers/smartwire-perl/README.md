@@ -61,7 +61,8 @@ statement has ended.
 
 Transactions (#237): the channel is auto-commit. Open a transaction with
 `$dbh->do('BEGIN')`; `$dbh->commit` and `$dbh->rollback` then end it (with no
-open transaction they do nothing and return true). NPS reports no
+open transaction they warn "commit ineffective with AutoCommit enabled", as
+DBI drivers do, and return true). NPS reports no
 transaction status, so the driver keeps it from the statements. After an
 error in a transaction the server ignores every later statement. The driver
 then refuses each statement except `ROLLBACK` before it is sent ("the
@@ -70,6 +71,17 @@ transaction is sent as `ROLLBACK` and fails with "the transaction was rolled
 back, not committed ... (SQLSTATE 40000)". `$client->transaction_status`
 gives `idle`, `active` or `failed`. An empty or blank SQL text fails before
 anything is sent.
+
+The outcome of a COMMIT (#256, #282), for `$dbh->commit` and for `COMMIT`
+in SQL text (also later in a multi-statement text):
+- The server rolled back: SQLSTATE 40000, "the transaction was rolled back,
+  not committed". NPS answers the COMMIT of a transaction that it aborted
+  with the tag `COMMIT` and the notice "transaction is aborted, COMMIT
+  ignored". The driver reads that notice. It also reads the tag `ROLLBACK`.
+- The connection failed before the answer: SQLSTATE 08007, "commit outcome
+  unknown". The transaction can be committed or rolled back. The driver
+  closes the connection and sends nothing more.
+- DBI puts the SQLSTATE in `$dbh->state`.
 
 ## Direct client
 

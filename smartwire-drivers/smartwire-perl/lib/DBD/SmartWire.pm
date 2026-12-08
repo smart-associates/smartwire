@@ -134,7 +134,17 @@ sub prepare {
 # commit returned 1 after an error in the transaction, while the server
 # rolled the work back: silent data loss. Now commit sends COMMIT and fails
 # ("rolled back, not committed") for a failed transaction. With no open
-# transaction both stay a no-op that returns true.
+# transaction both warn "commit ineffective with AutoCommit enabled", as DBI
+# drivers do (#256), and return true: there is no work to commit or lose.
+#
+# #256: the error carries its SQLSTATE in $dbh->state: 40000 when the server
+# rolled the transaction back, 08007 when the link failed before the answer
+# to COMMIT (the outcome is not known).
+sub _set_err {
+    my ($h, $e) = @_;
+    my ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
+    return $h->set_err($DBI::stderr, $e, $state);
+}
 sub _end_tx {
     my ($dbh, $sql) = @_;
     my $client = $dbh->{sw_client} or return $dbh->set_err($DBI::stderr, 'connection is closed');
@@ -146,11 +156,14 @@ sub _end_tx {
                ? '; the server rolled back the open transaction, so it was rolled back, not committed'
                : ''));
     }
-    return 1 if $client->transaction_status eq 'idle';
+    if ($client->transaction_status eq 'idle') {
+        warn lc($sql) . " ineffective with AutoCommit enabled\n" if $dbh->FETCH('Warn');
+        return 1;
+    }
     my $ok = eval { $client->query($sql); 1 };
     return 1 if $ok;
     (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-    return $dbh->set_err($DBI::stderr, $e);
+    return _set_err($dbh, $e);
 }
 sub commit   { _end_tx($_[0], 'COMMIT') }
 sub rollback { _end_tx($_[0], 'ROLLBACK') }
@@ -221,8 +234,8 @@ sub execute {
               : $client->query($sth->{Statement});
     };
     if ($@) {
-        (my $e = $@) =~ s/ at .*//s;
-        return $sth->set_err($DBI::stderr, $e);
+        (my $e = $@) =~ s/ at \S+ line \d+.*//s;
+        return DBD::SmartWire::db::_set_err($sth, $e);
     }
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
