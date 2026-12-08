@@ -2159,11 +2159,8 @@ class Connection():
                 hour, minute, int(sec), int((sec - int(sec)) * 1000000))
 
         def date_in(data, offset, length):
-            d = data[offset:offset + length].decode(self._client_encoding)
-            try:
-                return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
-            except ValueError:
-                return d
+            return _date_text_in(
+                data[offset:offset + length].decode(self._client_encoding))
 
         def numeric_in(data, offset, length):
             return Decimal(
@@ -4084,10 +4081,8 @@ class Connection():
             if fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
-                date_value = j2date(workspace + date2j(2000, 1, 1))
-                date_format = "{0:02d}-{1:02d}-{2:02d}"
-                value = date_format.format(date_value[0],
-                                           date_value[1], date_value[2])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_date_text(workspace)
                 row.append(value)
                 self.log.debug("field=%d, datatype=DATE, "
                                "value=%s", cur_field + 1, value)
@@ -4147,15 +4142,8 @@ class Connection():
                                        _abs.hour, _abs.minute, _abs.second,
                                        _abs.microsecond)
 
-                time_format = "{0:02d}-{1:02d}-{2:02d} {3:02d}:" \
-                              "{4:02d}:{5:02d}.{6:06d}"
-                value = time_format.format(timestamp_value[0],
-                                           timestamp_value[1],
-                                           timestamp_value[2],
-                                           timestamp_value[3],
-                                           timestamp_value[4],
-                                           timestamp_value[5],
-                                           timestamp_value[6])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_timestamp_text(timestamp_value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMESTAMP, "
                                "value=%s", cur_field + 1, value)
@@ -5312,6 +5300,50 @@ def j2date(jd):
     date.append(day)
 
     return date
+
+
+def _iso_date_text(year, month, day):
+    """#340: the text of a dbos DATE as the server prints it. j2date gives
+    the astronomical year (0 = 1 BC, -43 = 44 BC). The old "{0:02d}" format
+    gave "-43-03-15" and "01-01-01", and every parser read "01" as 2001.
+    So the year has 4 digits, and a BC year keeps the server's " BC" marker:
+    a BC date must never read as an AD date."""
+    if year <= 0:
+        return "%04d-%02d-%02d BC" % (1 - year, month, day)
+    return "%04d-%02d-%02d" % (year, month, day)
+
+
+def _dbos_date_text(days_since_2000):
+    return _iso_date_text(*j2date(days_since_2000 + date2j(2000, 1, 1)))
+
+
+def _dbos_timestamp_text(ts):
+    """#340: ts is the timestamp2struct tuple (astronomical year)."""
+    if not ts:
+        # timestamp2struct gives False before Julian day 0. Never index it.
+        raise DataError("TIMESTAMP value is before 4713 BC and cannot be "
+                        "decoded")
+    text = _iso_date_text(ts[0], ts[1], ts[2])
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3]
+    text += " %02d:%02d:%02d.%06d" % (ts[3], ts[4], ts[5], ts[6])
+    return text + " BC" if bc else text
+
+
+def _date_text_in(d):
+    """#340: the text-path DATE parser. Python date cannot hold a BC date,
+    and the old code dropped the " BC" suffix in silence: 44 BC came back
+    as date(44, 3, 15). Raise DataError for a BC value; never return the
+    AD date. Text that is not a date stays the text, as before."""
+    if d.rstrip().upper().endswith(" BC"):
+        raise DataError("DATE value %r is BC; Python datetime.date cannot "
+                        "hold a BC date. Select it with to_char(col, "
+                        "'YYYY-MM-DD BC') to read it as text" % d)
+    try:
+        return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
+    except ValueError:
+        return d
 
 
 def time2struct(time):
