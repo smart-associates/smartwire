@@ -451,6 +451,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/extab_load_error_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/extab_error_292_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/keepalive_257_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_44_48_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/numeric_literal_test.exs
