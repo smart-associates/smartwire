@@ -1435,6 +1435,9 @@ def _first_keyword(sql):
     return sql[i:j].upper()
 
 
+_TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
+
+
 def _tx_end_statements(sql):
     """#243: (number of COMMIT statements, number of ROLLBACK statements)
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
@@ -1444,6 +1447,10 @@ def _tx_end_statements(sql):
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
+        return (0, 0)
+    # Fast path: most SQL has no COMMIT or END word, and a full scan of a
+    # large statement (a long INSERT ... VALUES) costs time on every call.
+    if not _TX_END_WORD_RE.search(sql):
         return (0, 0)
     try:
         code = _code_positions(sql)
