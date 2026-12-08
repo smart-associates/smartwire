@@ -2266,10 +2266,10 @@ class Connection():
         else:
             self.user = user
 
-        if isinstance(password, str):
-            self.password = password.encode('utf8')
-        else:
-            self.password = password
+        # #511: the password is not kept on the connection. Before,
+        # Connection.password held it for the life of the object, also
+        # after close(), and nothing read it after the login. The handshake
+        # gets it as an argument only.
 
         self.autocommit = True
 

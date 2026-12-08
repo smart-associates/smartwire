@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.42`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.43`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.42-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.43-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.43 (December 2026) — no password on the connection object (#511)
+
+- #511: `Connection.password` is gone. The password goes to the handshake as an argument only. Before, the attribute held it for the life of the object, also after `close()`, and nothing read it after the login.
 
 ## smart.42 (December 2026) — a dict parameter is refused (#480)
 
