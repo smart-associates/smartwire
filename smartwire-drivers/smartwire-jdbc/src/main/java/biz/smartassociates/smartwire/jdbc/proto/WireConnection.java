@@ -1213,9 +1213,7 @@ public final class WireConnection {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 String s=Latin9.utf8(v);
-                if(d.type[i]==NZ_NCHAR){              // NCHAR pads to declared width in CHARS
-                    if(s.length()<flen/4) s=s+" ".repeat(flen/4-s.length());   // size is bytes (4/char max)
-                }
+                if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
                 break;
             }
@@ -1225,9 +1223,7 @@ public final class WireConnection {
                 break;
             }
             case NZ_DATE: {              // int32 days since 2000-01-01 → civil date
-                long jd=leI32(rec,p)+date2j(2000,1,1);
-                int[] ymd=j2date(jd);
-                row[i]=String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2]);
+                row[i]=fmtDate(leI32(rec,p));
                 break;
             }
             case NZ_TIME: {              // int64 microseconds since midnight
@@ -1235,22 +1231,11 @@ public final class WireConnection {
                 break;
             }
             case NZ_TIMESTAMP: {         // int64 microseconds since 2000-01-01 00:00
-                long us=leI64(rec,p);
-                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
-                if(rem<0){ rem+=86_400_000_000L; days--; }
-                int[] ymd=j2date(days+date2j(2000,1,1));
-                // fmtTime already renders the fractional seconds
-                row[i]=String.format("%04d-%02d-%02d %s",ymd[0],ymd[1],ymd[2],fmtTime(rem));
+                row[i]=fmtTimestamp(leI64(rec,p));
                 break;
             }
             case NZ_INTERVAL: {          // int64 microseconds + int32 months
-                long us=leI64(rec,p); int months=leI32(rec,p+8);
-                StringBuilder sb=new StringBuilder();
-                if(months!=0) sb.append(months/12).append(" years ").append(months%12).append(" mons ");
-                long days=us/86_400_000_000L, rem=us%86_400_000_000L;
-                if(days!=0) sb.append(days).append(" days ");
-                sb.append(fmtTime(Math.abs(rem)));
-                row[i]=sb.toString();
+                row[i]=fmtInterval(leI64(rec,p),leI32(rec,p+8));
                 break;
             }
             case NZ_TIMETZ: {            // int64 microseconds + int32 zone seconds (west positive)
@@ -1284,6 +1269,54 @@ public final class WireConnection {
 
     /** Drop a trailing ".0" so whole floats render like the PG text format. */
     private static String trimFloat(String s){ return s.endsWith(".0") ? s.substring(0,s.length()-2) : s; }
+
+    /** #357: NCHAR(n) pads to n characters. The descriptor size of an
+     *  NCHAR column is the declared width in characters (measured on NPS 7.2
+     *  and 11.2: NCHAR(10) gives 10; see also #376). The old flen/4 padded
+     *  NCHAR(10) to 2 characters. The count is in code points, not UTF-16
+     *  units, so an emoji (a surrogate pair) counts as one character. */
+    static String padNchar(String s,int width){
+        int n=s.codePointCount(0,s.length());
+        return n<width ? s+" ".repeat(width-n) : s;
+    }
+
+    /** #357: the civil date as NPS prints it. j2date gives the astronomical
+     *  year (0 = 1 BC, -43 = 44 BC). The old "%04d" printed "0000" and "-043"
+     *  with no era, so getDate read year 0 as the AD date 0001-01-01. Now a
+     *  year at or below 0 prints as "yyyy-mm-dd BC", as the server does, and
+     *  the " BC" guards of getDate and getTimestamp fire. */
+    static String fmtDate(long daysSince2000){
+        int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
+        return ymd[0]>0 ? String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
+                        : String.format("%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+    }
+
+    /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
+    static String fmtTimestamp(long us){
+        long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+        if(rem<0){ rem+=86_400_000_000L; days--; }
+        String d=fmtDate(days);
+        boolean bc=d.endsWith(" BC");
+        if(bc) d=d.substring(0,d.length()-3);
+        // fmtTime already renders the fractional seconds
+        return d+" "+fmtTime(rem)+(bc?" BC":"");
+    }
+
+    /** #357: an interval as NPS prints it ("-1 day -02:00:00", "-04:05:06").
+     *  The old code printed fmtTime(Math.abs(rem)), so the sign of the time
+     *  part was lost, and with no day part the whole value turned positive. */
+    static String fmtInterval(long us,int months){
+        StringBuilder sb=new StringBuilder();
+        if(months!=0){
+            int y=months/12, m=months%12;
+            if(y!=0) sb.append(y).append(Math.abs(y)==1?" year ":" years ");
+            if(m!=0) sb.append(m).append(Math.abs(m)==1?" mon ":" mons ");
+        }
+        long days=us/86_400_000_000L, rem=us%86_400_000_000L;
+        if(days!=0) sb.append(days).append(Math.abs(days)==1?" day ":" days ");
+        if(rem!=0 || sb.length()==0) sb.append(rem<0?"-":"").append(fmtTime(Math.abs(rem)));
+        return sb.toString().trim();
+    }
 
     private static String fmtTime(long micros){
         long s=micros/1_000_000L, frac=micros%1_000_000L;
