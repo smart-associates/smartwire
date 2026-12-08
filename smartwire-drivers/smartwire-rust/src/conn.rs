@@ -432,6 +432,10 @@ pub struct Connection {
     /// (#158) The running query read its ReadyForQuery 'Z', so the stream is
     /// in step. An error before 'Z' closes the connection.
     reached_ready: bool,
+    /// (#247) The answer of a COMMIT in the running query says that the
+    /// server rolled back (40000). `query_inner` reads on to 'Z' to keep the
+    /// stream in step, then returns this error.
+    commit_answer: Option<String>,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -475,6 +479,22 @@ const FS_NEEDS_TLS: &str = "require_forward_secrecy needs a TLS session, but the
 const ABORT_STATE: &str = "*ABORT STATE*";
 /// (#158) The error for a statement refused in an aborted transaction.
 const TX_ABORTED: &str = "[25P02] the transaction is aborted because an earlier statement failed; roll back";
+
+/// (#247) The server answered COMMIT with the tag ROLLBACK.
+const COMMIT_GOT_ROLLBACK: &str =
+    "[40000] the transaction was rolled back, not committed: the server answered COMMIT with ROLLBACK";
+/// (#247) The link was lost during the COMMIT round trip, before its answer.
+const COMMIT_UNKNOWN: &str = "[08007] commit outcome unknown: the connection was lost during COMMIT, \
+    before the answer arrived, so the server may or may not have committed; the driver sent no ROLLBACK. \
+    Check the data before you run the transaction again";
+
+/// (#247) True when `sql` is one bare COMMIT statement: COMMIT, COMMIT WORK
+/// or COMMIT TRANSACTION, with optional blanks and a final semicolon.
+fn is_single_commit(sql: &str) -> bool {
+    let t = sql.trim().trim_end_matches(';').trim().to_ascii_uppercase();
+    matches!(t.split_whitespace().collect::<Vec<_>>().as_slice(),
+             ["COMMIT"] | ["COMMIT", "WORK"] | ["COMMIT", "TRANSACTION"])
+}
 
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
@@ -846,7 +866,7 @@ impl Connection {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(),
+            run_state: Default::default(), commit_answer: None,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1139,6 +1159,14 @@ impl Connection {
     /// Commit the open transaction. When a statement in it failed, the
     /// driver sends ROLLBACK and returns `40000`: nothing is committed.
     /// Without an open transaction it returns `25000` and sends nothing.
+    ///
+    /// (#247) When the server answers COMMIT with ROLLBACK, the error is
+    /// `40000` ("rolled back, not committed"). When the connection is lost
+    /// before the answer arrives, the error is `08007` ("commit outcome
+    /// unknown"): the COMMIT may have landed, so check the data before you
+    /// run the transaction again. When the COMMIT tag arrived before the
+    /// loss, the server committed and this returns `Ok`. The same rules
+    /// apply to COMMIT and COMMIT WORK sent as SQL text.
     pub fn commit(&mut self) -> Result<()> {
         self.notices.clear();   // per call, also when refused
         if !self.in_tx {
@@ -1146,6 +1174,10 @@ impl Connection {
         }
         if self.tx_failed { return Err(self.roll_back_failed_tx()); }
         match self.run("COMMIT") {
+            // (#247) The answer says rolled back (40000), or the link was
+            // lost (08007, 08006): the state is known or the socket is dead,
+            // so no ROLLBACK follows.
+            Err(e) if self.closed || e.sqlstate() == Some("40000") => Err(e),
             Err(e) => {
                 // The state is unknown: end it, so the next statement starts clean.
                 if self.in_tx {
@@ -1207,6 +1239,9 @@ impl Connection {
         self.server_error = false;
         self.last_tx_tag = None;
         self.saw_abort_state = false;
+        // (#247) Only a link lost IN this call makes a COMMIT outcome unknown.
+        // On a connection closed before, nothing is sent.
+        let was_closed = self.closed;
         // (#188) A CancelHandle sends only while this call runs.
         let call = self.run_state.begin();
         // A local handle: a close inside the call drops self.timer.
@@ -1236,7 +1271,13 @@ impl Connection {
         }
         // A closed connection has no transaction: the server rolls it back,
         // and close_stream() cleared the state.
-        if self.closed { return result; }
+        if self.closed {
+            // (#247) Except a COMMIT: the link was lost in its round trip.
+            if !was_closed && first_keyword_is(sql, "COMMIT") {
+                if let Err(e) = result { return self.commit_after_lost_link(sql, e); }
+            }
+            return result;
+        }
         // The tags first: "BEGIN; <bad>" opens a transaction before the
         // error, "COMMIT; <bad>" ends it before the error.
         let began_here = self.last_tx_tag == Some("BEGIN");
@@ -1273,6 +1314,27 @@ impl Connection {
             return Err(Error(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
         }
         result
+    }
+
+    /// (#247) The link was lost while a text that starts with COMMIT ran.
+    /// The answer read before the loss decides: a ROLLBACK tag is 40000, a
+    /// COMMIT tag means that the server committed, no tag means that nobody
+    /// can know (08007). Before, commit() said "rolled back" in every case,
+    /// and a caller that trusted it could load the data twice. The socket is
+    /// dead, so the driver sends no ROLLBACK.
+    fn commit_after_lost_link(&mut self, sql: &str, e: Error) -> Result<Vec<StatementResult>> {
+        if let Some(why) = self.commit_answer.take() {
+            return Err(Error(format!("{why}; then the connection was lost: {}", e.0)));
+        }
+        let first_tag = self.results.first()
+            .and_then(|r| r.tag.split_whitespace().next()).map(|t| t.to_ascii_uppercase());
+        if first_tag.as_deref() == Some("COMMIT") {
+            if is_single_commit(sql) { return Ok(std::mem::take(&mut self.results)); }
+            return Err(Error(format!(
+                "[08006] the server committed (its COMMIT tag arrived), then the connection was lost \
+                 before the answer ended; the outcome of the statements after the COMMIT is unknown: {}", e.0)));
+        }
+        Err(Error(format!("{COMMIT_UNKNOWN}. Cause: {}", e.0)))
     }
 
     /// COMMIT of a failed transaction: send ROLLBACK, because the server
@@ -1419,6 +1481,10 @@ impl Connection {
         self.last_update_count = -1;
         self.dbos = None; // descriptor is per-statement
         let mut unload_file: Option<std::fs::File> = None;
+        // (#247) The first command tag answers a text that starts with
+        // COMMIT. A ROLLBACK tag there means that the server rolled back.
+        let mut answers_commit = first_keyword_is(sql, "COMMIT");
+        self.commit_answer = None;
 
         loop {
             let r = self.read_byte()?;
@@ -1439,6 +1505,8 @@ impl Connection {
                     if let Some(rs) = rows.take() {
                         self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
+                    // (#247) The stream is in step now: report the rollback.
+                    if let Some(why) = self.commit_answer.take() { return Err(Error(why)); }
                     return Ok(());
                 }
                 // EmptyQueryResponse, for SQL that is empty for the server.
@@ -1503,6 +1571,13 @@ impl Connection {
                     let body = self.read_body()?;
                     let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
                     self.parse_command_tag(&tag);
+                    // (#247) A COMMIT answered with ROLLBACK did not commit.
+                    // Before, the tag only ended the transaction state, so a
+                    // text COMMIT and commit() reported success.
+                    if std::mem::take(&mut answers_commit) && self.last_tx_tag == Some("ROLLBACK")
+                        && self.commit_answer.is_none() {
+                        self.commit_answer = Some(COMMIT_GOT_ROLLBACK.into());
+                    }
                     // (#158) The tag ends one statement: keep its result.
                     self.results.push(StatementResult {
                         rows: rows.take(), tag, update_count: self.last_update_count });
@@ -1518,6 +1593,11 @@ impl Connection {
                     // belongs to it. Left set, it failed the NEXT query.
                     if let Some(why) = self.ext_refused.take() {
                         msg = format!("{msg} (the client also refused an external-table path: {why})");
+                    }
+                    // (#247) A rolled-back COMMIT earlier in the same text
+                    // must not be lost behind a later error.
+                    if let Some(why) = self.commit_answer.take() {
+                        msg = format!("{why}; then a later statement failed: {msg}");
                     }
                     self.drain_to_ready()?;
                     self.reached_ready = true;
@@ -2343,7 +2423,7 @@ mod tests {
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
-            run_state: Default::default(),
+            run_state: Default::default(), commit_answer: None,
         }
     }
 
@@ -3434,6 +3514,80 @@ mod tests {
         assert!(e.0.contains("commit refused"), "{}", e.0);
         assert!(!c.in_transaction() && !c.transaction_failed());
         assert_eq!(sent_queries(server, c), ["BEGIN", "COMMIT", "ROLLBACK"]);
+    }
+
+    // ---- (#247) COMMIT outcome ---------------------------------------------
+
+    /// (#247) The server closes the socket after it reads COMMIT. Nobody
+    /// knows whether the COMMIT landed: the error is 08007 "commit outcome
+    /// unknown", never 40000 "rolled back", and no ROLLBACK is sent.
+    #[test]
+    fn commit_with_lost_connection_is_outcome_unknown() {
+        for api in [true, false] {
+            let (server, mut c) = scripted(&answer(&["BEGIN"]));   // then EOF
+            c.begin().unwrap();
+            let e = if api { c.commit().unwrap_err() } else { c.execute("commit work").unwrap_err() };
+            assert_eq!(e.sqlstate(), Some("08007"), "api={api}: {}", e.0);
+            assert!(e.0.contains("commit outcome unknown"), "api={api}: {}", e.0);
+            assert!(!e.0.contains("rolled back"), "api={api}: {}", e.0);
+            assert!(c.closed && !c.in_transaction());
+            let want = if api { "COMMIT" } else { "commit work" };
+            assert_eq!(sent_queries(server, c), ["BEGIN", want], "api={api}: no ROLLBACK on a dead socket");
+        }
+    }
+
+    /// (#247) The COMMIT tag arrived and THEN the link was lost (before
+    /// 'Z'): the server committed, so commit() and a text COMMIT succeed.
+    #[test]
+    fn commit_tag_before_lost_connection_is_success() {
+        for api in [true, false] {
+            let mut input = answer(&["BEGIN"]);
+            input.extend(tag("COMMIT"));                          // then EOF, no 'Z'
+            let (_server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            if api { c.commit().expect("the server committed") } else { c.execute("COMMIT;").map(|_| ()).expect("committed") }
+            assert!(c.closed && !c.in_transaction());
+        }
+        // More text after the COMMIT: the COMMIT landed, the rest is unknown.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(tag("COMMIT"));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query_all("COMMIT; INSERT INTO t VALUES (1)").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.0);
+        assert!(e.0.contains("committed"), "{}", e.0);
+    }
+
+    /// (#247) The server answers COMMIT with the tag ROLLBACK: 40000
+    /// "rolled back, not committed", for commit() and for SQL text. The
+    /// connection stays usable and no extra ROLLBACK is sent.
+    #[test]
+    fn commit_answered_with_rollback_is_an_error() {
+        for sql in [None, Some("COMMIT"), Some("Commit Work"), Some("/* c */ commit")] {
+            let mut input = answer(&["BEGIN"]);
+            input.extend(answer(&["ROLLBACK"]));
+            input.extend(select_answer("7"));
+            let (server, mut c) = scripted(&input);
+            c.begin().unwrap();
+            let e = match sql { None => c.commit().unwrap_err(), Some(s) => c.execute(s).unwrap_err() };
+            assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.0);
+            assert!(e.0.contains("rolled back, not committed"), "{sql:?}: {}", e.0);
+            assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed, "{sql:?}");
+            assert_eq!(first_value(c.query("SELECT 7")), "7", "{sql:?}: in step");
+            let sent = sent_queries(server, c);
+            assert_eq!(sent.len(), 3, "{sql:?}: no extra ROLLBACK: {sent:?}");
+        }
+        // Only the answer of the COMMIT counts: "COMMIT; ROLLBACK" is fine,
+        // and a ROLLBACK statement is no COMMIT.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["COMMIT", "ROLLBACK"]));
+        input.extend(answer(&["BEGIN"]));
+        input.extend(answer(&["ROLLBACK"]));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        c.query_all("COMMIT; ROLLBACK").expect("the COMMIT got its COMMIT tag");
+        c.begin().unwrap();
+        c.execute("ROLLBACK").expect("a ROLLBACK statement is no COMMIT");
     }
 
     /// Notices also have a byte cap per call (review item 6).
