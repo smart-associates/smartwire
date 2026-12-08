@@ -3495,9 +3495,16 @@ class Connection():
         cursor._pending_sets = deque()
         cursor._done_sets = []
 
+        # #343: the DEBUG log of the send must not show bound values (they
+        # can be passwords, tokens or personal data). Prepare puts the values
+        # into the SQL text, so log the SQL before Prepare and only the type
+        # and length of each value.
+        log_text = query
         if vals is None:
             vals = ()
+            log_params = None
         else:
+            log_params = _describe_params(vals)
             query = self.Prepare(cursor, query, vals)
 
         timeout = getattr(cursor, "query_timeout", None)
@@ -3539,7 +3546,11 @@ class Connection():
         self._flush()
         self._pos_known = True
 
-        self.log.debug("Buffer sent to nps:%s", buf)
+        if log_params is None:
+            self.log.debug("Buffer sent to nps:%s", buf)
+        else:
+            self.log.debug("SQL sent to nps (bound values not logged): %s; "
+                           "parameters: %s", log_text, log_params)
 
         self.status = CONN_EXECUTING
 
@@ -5292,6 +5303,24 @@ def date2j(y, m, d):
     m12 = int((m - 14) / 12)
     return ((1461 * (y + 4800 + m12)) // 4 + (367 * (m - 2 - 12 * m12))
             // 12 - (3 * ((y + 4900 + m12) // 100)) // 4 + d - 32075)
+
+
+def _describe_params(vals):
+    """#343: type and length of each bound value, never the value."""
+    def one(v):
+        if v is None:
+            return "NULL"
+        try:
+            return "%s(len=%d)" % (type(v).__name__, len(v))
+        except TypeError:
+            return type(v).__name__
+    if isinstance(vals, dict):
+        return "{%s}" % ", ".join("%s: %s" % (k, one(v))
+                                  for k, v in vals.items())
+    try:
+        return "[%s]" % ", ".join(one(v) for v in vals)
+    except TypeError:
+        return type(vals).__name__
 
 
 def j2date(jd):
