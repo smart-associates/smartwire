@@ -37,6 +37,24 @@ n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 | Forward-secrecy check (`require_forward_secrecy:`, #134) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
+Transactions, empty SQL and multi-statement SQL (#237): NPS sends no
+transaction status, and after an error inside a transaction it ignores every
+later statement without an error. The driver follows the transaction itself.
+After a statement fails inside a transaction, every statement except
+`ROLLBACK` raises `SmartWire::TransactionAbortedError` (`sqlstate` 25P02) and
+is not sent. `COMMIT` then sends `ROLLBACK` in its place and raises
+`SmartWire::TransactionRolledBackError` (`sqlstate` 40000). A timeout or a
+cancel inside a transaction also leaves it failed. Empty or blank SQL raises
+`SmartWire::Error` and sends nothing. `c.query` gives the result of the LAST
+statement that returns rows; `c.query_multi(sql)` gives one `Result` per
+statement, in order, each with `tag` and `update_count`. If a statement fails,
+the call raises its error, and `error.results` holds the results of the
+statements before it.
+
+```ruby
+first, second = c.query_multi('SELECT 1 AS a; SELECT 2 AS b')
+```
+
 Cancel and timeout (#188): `c.cancel` (safe from another thread) asks the
 server to stop the running statement, which then fails with
 `Query was cancelled.`. A `Timeout.timeout`, `Interrupt` or `Thread#raise`
