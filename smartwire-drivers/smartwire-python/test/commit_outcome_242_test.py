@@ -86,8 +86,24 @@ class SocketNps:
                 head = sql.split()[0].upper()
                 answer = "INSERT 0 1" if head == "INSERT" else head
                 self.theirs.sendall(_tag(answer) + Z)
-        except OSError:
+        except (OSError, ValueError):
+            # OSError: the peer closed the socket. ValueError: the file
+            # closed in stop(). Both end the fake server quietly.
             pass
+
+    def stop(self):
+        """Stop the fake server and join its thread (#397). Each test calls
+        this before it returns. A thread still blocked on a read at interpreter
+        exit writes to a closing stderr, and CI fails at random."""
+        try:
+            # SHUT_RDWR wakes a read that blocks in the server thread: it ends with EOF.
+            self.ours.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # the peer already closed the socket
+        self.ours.close()
+        self.theirs.close()
+        self.thread.join(5)
+        assert not self.thread.is_alive(), "the fake NPS thread did not stop"
 
     def connection(self):
         c = t146._connection(t146.FakeNps(), autocommit=False)
@@ -125,17 +141,20 @@ def test_socket_closed_after_commit_is_outcome_unknown():
     """The issue's case: the server closes the socket after it reads the
     COMMIT. The driver sends no ROLLBACK on the dead socket."""
     srv = SocketNps(_close_after_commit)
-    c = srv.connection()
-    c.cursor().execute("INSERT INTO t VALUES (1)")
-    assert c.in_transaction
-    exc = _expect_unknown(c.commit, "socket closed after COMMIT")
-    assert isinstance(exc.__cause__, (core.ConnectionClosedError, OSError)), \
-        repr(exc.__cause__)
-    srv.thread.join(5)
-    assert srv.sent == ["begin", "insert into t values (1)", "commit"], \
-        srv.sent
-    assert c._sock is None, "the dead connection stayed open"
-    assert not c.in_transaction and not c._tx_failed
+    try:
+        c = srv.connection()
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        assert c.in_transaction
+        exc = _expect_unknown(c.commit, "socket closed after COMMIT")
+        assert isinstance(exc.__cause__, (core.ConnectionClosedError, OSError)), \
+            repr(exc.__cause__)
+        srv.thread.join(5)
+        assert srv.sent == ["begin", "insert into t values (1)", "commit"], \
+            srv.sent
+        assert c._sock is None, "the dead connection stayed open"
+        assert not c.in_transaction and not c._tx_failed
+    finally:
+        srv.stop()
     print("ok   socket closed after COMMIT: CommitOutcomeUnknownError "
           "(08007), no ROLLBACK sent")
 
@@ -202,11 +221,14 @@ def test_commit_tag_then_lost_link_is_a_commit():
         sock.close()
         return False
     srv = SocketNps(commit_then_close)
-    c = srv.connection()
-    c.cursor().execute("INSERT INTO t VALUES (1)")
-    c.commit()
-    assert not c.in_transaction
-    assert c._sock is None, "the dead connection stayed open"
+    try:
+        c = srv.connection()
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        c.commit()
+        assert not c.in_transaction
+        assert c._sock is None, "the dead connection stayed open"
+    finally:
+        srv.stop()
     print("ok   COMMIT tag, then the link is lost: commit() returns")
 
 
@@ -218,20 +240,23 @@ def test_server_error_answer_stays_rolled_back():
         sock.sendall(_error("serialization failure") + Z)
         return True
     srv = SocketNps(commit_error)
-    c = srv.connection()
-    c.cursor().execute("INSERT INTO t VALUES (1)")
     try:
-        c.commit()
-    except core.CommitOutcomeUnknownError as exc:
-        raise AssertionError("a server error answer is a known outcome: "
-                             "%s" % exc)
-    except core.TransactionRolledBackError as exc:
-        assert exc.sqlstate == "40000"
-        assert "rolled back" in str(exc), exc
-    else:
-        raise AssertionError("commit() returned after an error answer")
-    assert srv.sent[-2:] == ["commit", "rollback"], srv.sent
-    assert c._sock is not None and not c.in_transaction
+        c = srv.connection()
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        try:
+            c.commit()
+        except core.CommitOutcomeUnknownError as exc:
+            raise AssertionError("a server error answer is a known outcome: "
+                                 "%s" % exc)
+        except core.TransactionRolledBackError as exc:
+            assert exc.sqlstate == "40000"
+            assert "rolled back" in str(exc), exc
+        else:
+            raise AssertionError("commit() returned after an error answer")
+        assert srv.sent[-2:] == ["commit", "rollback"], srv.sent
+        assert c._sock is not None and not c.in_transaction
+    finally:
+        srv.stop()
     print("ok   COMMIT answered with an error: ROLLBACK, "
           "TransactionRolledBackError (40000)")
 
@@ -245,18 +270,37 @@ def test_rollback_tag_then_lost_link_stays_rolled_back():
         sock.close()
         return False
     srv = SocketNps(rollback_then_close)
-    c = srv.connection()
-    c.cursor().execute("INSERT INTO t VALUES (1)")
     try:
-        c.commit()
-    except core.CommitOutcomeUnknownError as exc:
-        raise AssertionError("the ROLLBACK tag is a known outcome: %s" % exc)
-    except core.TransactionRolledBackError:
-        pass
-    else:
-        raise AssertionError("commit() returned after the tag ROLLBACK")
+        c = srv.connection()
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        try:
+            c.commit()
+        except core.CommitOutcomeUnknownError as exc:
+            raise AssertionError("the ROLLBACK tag is a known outcome: %s"
+                                 % exc)
+        except core.TransactionRolledBackError:
+            pass
+        else:
+            raise AssertionError("commit() returned after the tag ROLLBACK")
+    finally:
+        srv.stop()
     print("ok   tag ROLLBACK, then the link is lost: "
           "TransactionRolledBackError")
+
+
+def test_fake_server_thread_stops_before_exit():
+    """Guard for #397: a fake server thread must stop before the test
+    returns. A thread that is still blocked on a read at interpreter exit
+    writes to a stderr that is already closing, and CI crashes at random.
+    The test fails if stop() is removed or does not join the thread."""
+    srv = SocketNps(lambda sock: True)
+    try:
+        c = srv.connection()
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+    finally:
+        srv.stop()
+    assert not srv.thread.is_alive(), "the fake NPS thread is still running"
+    print("ok   fake NPS thread stops before the test returns")
 
 
 def test_exported():
