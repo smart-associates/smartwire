@@ -79,8 +79,8 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.13"
-__all__ = ["connect", "Connection", "Result", "SmartWireError"]
+__version__ = "0.3.14"
+__all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -197,6 +197,41 @@ _COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outco
 
 
 @dataclass
+class Column:
+    """#577: one result column with its declared size. precision and scale
+    are set for NUMERIC; length (characters, or bytes for VARBINARY) for
+    CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY. None means the server
+    sent no size, never zero."""
+    name: str
+    type_oid: int
+    precision: Optional[int] = None
+    scale: Optional[int] = None
+    length: Optional[int] = None
+
+
+# #577: OIDs whose atttypmod is a length (measured on NPS 7.2 and 11.2).
+_LENGTH_OIDS = {1042, 1043, 2522, 2530, 2568}
+
+
+def _column_info(name: str, oid: int, typmod: int, varlena64: bool) -> Column:
+    """#577: decode atttypmod. NPS adds a header to it: 12 on NPS 7.2 and
+    16 when the session uses 64-bit varlena (NPS 11.2, CP_VERSION 5), as
+    measured: VARCHAR(7) is 19 and 23, NUMERIC(5,2) is (5 << 16) + 14 and
+    + 18. A value below the header gives None, never a guess."""
+    off = 16 if varlena64 else 12
+    col = Column(name, oid)
+    if oid == 1700 and typmod >= off:
+        col.precision = typmod >> 16
+        scale = (typmod & 0xFFFF) - off
+        col.scale = scale if 0 <= scale <= col.precision else None
+        if col.scale is None:
+            col.precision = None
+    elif oid in _LENGTH_OIDS and typmod >= off:
+        col.length = typmod - off
+    return col
+
+
+@dataclass
 class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
     lists of typed values (#453): int (BYTEINT to BIGINT), float (REAL, DOUBLE),
@@ -214,6 +249,9 @@ class Result:
     update_count: int = -1
     command_tag: str = ""
     notices: List[str] = field(default_factory=list)
+    # #577: the columns with precision, scale and length, in column order.
+    # `columns` keeps its (name, type_oid) pairs for old callers.
+    column_info: List[Column] = field(default_factory=list)
 
 
 class _Dbos:
@@ -600,6 +638,8 @@ class Connection:
         self._dbos: Optional[_Dbos] = None
         # #453: True gives every value as str (the form of 0.3.8 and older).
         self._text_values = False
+        # #577: the session uses 64-bit varlena (set by the handshake).
+        self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
         # sent, then query() reads the server's answer and raises this. The
         # server ends the session, so _closed fails every later call at once.
@@ -1296,9 +1336,11 @@ class Connection:
                         z = body.index(0, p)
                         name = body[p:z].decode()
                         p = z + 1
-                        oid = struct.unpack(">i", body[p:p + 4])[0]
+                        oid, typmod = struct.unpack(">i2xi", body[p:p + 10])
                         p += 4 + 2 + 4 + 1   # oid, typlen, atttypmod, format
                         res.columns.append((name, oid))
+                        # #577: keep the declared size (it was skipped).
+                        res.column_info.append(_column_info(name, oid, typmod, self._varlena64))
                 elif ch == "D":        # PG-style row: bitmap + len-prefixed values
                     body = await self._read_body()
                     n = len(res.columns)
@@ -2700,6 +2742,7 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     if hs_version == _CP_VERSION_5:
         await c._send(struct.pack(">hh", _HSV2_64BIT_VARLENA, 1))
         await c._expect_n("64BIT_VARLENA")
+        c._varlena64 = True                       # #577: typmod header is 16
     await c._send(struct.pack(">h", _HSV2_CLIENT_DONE) + b"\0")  # no ack
 
     # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
