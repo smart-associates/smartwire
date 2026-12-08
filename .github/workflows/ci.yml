@@ -482,6 +482,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/local_data_dir_51_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
+      - run: julia --project=. test/unload_datestyle_466_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/cancel_drain_188_test.jl
