@@ -39,6 +39,14 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 1082: return Types.DATE;                  // date
             case 1083: return Types.TIME;                  // time
             case 1114: return Types.TIMESTAMP;             // timestamp
+            // #229: the OIDs NPS 7.2 and 11.2 really send (measured): a
+            // TIMESTAMP column or cast comes as 1184, BYTEINT as 2500,
+            // TIME WITH TIME ZONE as 1266, INTERVAL as 1186. They read as
+            // OTHER/String before, so tools had no date editor or date sort.
+            case 1184: return Types.TIMESTAMP;             // timestamp (NPS)
+            case 2500: return Types.TINYINT;               // byteint
+            case 1266: return Types.TIME_WITH_TIMEZONE;    // timetz
+            case 1186: return Types.OTHER;                 // interval: JDBC has no interval type
             case 18: case 1042: return Types.CHAR;         // char/bpchar
             case 1043: return Types.VARCHAR;               // varchar
             case 2522: return Types.NCHAR;                 // nchar
@@ -61,7 +69,10 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 1700: return "NUMERIC";
             case 1082: return "DATE";
             case 1083: return "TIME";
-            case 1114: return "TIMESTAMP";
+            case 1114: case 1184: return "TIMESTAMP";
+            case 2500: return "BYTEINT";
+            case 1266: return "TIMETZ";
+            case 1186: return "INTERVAL";
             case 18: return "CHAR";
             case 1042: return "BPCHAR";
             case 1043: return "VARCHAR";
@@ -75,7 +86,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     @Override public String getColumnClassName(int c) {
         switch (getColumnType(c)) {
             case Types.BOOLEAN: return "java.lang.Boolean";
-            case Types.SMALLINT: case Types.INTEGER: return "java.lang.Integer";
+            case Types.TINYINT: case Types.SMALLINT: case Types.INTEGER: return "java.lang.Integer";
             case Types.BIGINT: return "java.lang.Long";
             case Types.REAL: return "java.lang.Float";
             case Types.DOUBLE: return "java.lang.Double";
@@ -83,6 +94,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case Types.DATE: return "java.sql.Date";
             case Types.TIME: return "java.sql.Time";
             case Types.TIMESTAMP: return "java.sql.Timestamp";
+            case Types.TIME_WITH_TIMEZONE: return "java.time.OffsetTime";   // JDBC 4.2
             default: return "java.lang.String";
         }
     }
@@ -93,7 +105,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     @Override public boolean isSearchable(int c) { return true; }
     @Override public boolean isCurrency(int c) { return false; }
     @Override public int isNullable(int c) { return columnNullableUnknown; }
-    @Override public boolean isSigned(int c) { int t = getColumnType(c); return t == Types.INTEGER || t == Types.SMALLINT || t == Types.BIGINT || t == Types.REAL || t == Types.DOUBLE || t == Types.NUMERIC; }
+    @Override public boolean isSigned(int c) { int t = getColumnType(c); return t == Types.TINYINT || t == Types.INTEGER || t == Types.SMALLINT || t == Types.BIGINT || t == Types.REAL || t == Types.DOUBLE || t == Types.NUMERIC; }
     @Override public int getColumnDisplaySize(int c) { return 0; }
     @Override public String getSchemaName(int c) { return ""; }
     @Override public int getPrecision(int c) { return 0; }

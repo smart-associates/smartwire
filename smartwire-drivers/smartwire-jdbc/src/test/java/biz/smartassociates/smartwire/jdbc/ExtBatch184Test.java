@@ -131,6 +131,9 @@ public class ExtBatch184Test {
         enc("DOUBLE from Double", "DOUBLE PRECISION", 4.9E-324, "4.9E-324", a);
         enc("DOUBLE 0.1", "DOUBLE PRECISION", 0.1, "0.1", a);
         enc("DOUBLE from Float (same text as the loop)", "DOUBLE PRECISION", 0.1f, "0.1", a);
+        // S3 (review of #278): an extreme Float gets its exact double, as the loop sends it (#268).
+        enc("DOUBLE from Float.MAX_VALUE (same value as the loop)", "DOUBLE PRECISION", Float.MAX_VALUE, "3.4028234663852886E38", a);
+        enc("DOUBLE from a denormal Float (same value as the loop)", "DOUBLE PRECISION", Float.MIN_VALUE, "1.401298464324817E-45", a);
         enc("DOUBLE negative zero", "DOUBLE PRECISION", -0.0, "-0.0", a);
         // Booleans, dates and times: the same text as the loop literal.
         enc("BOOLEAN true", "BOOLEAN", true, "T", a);

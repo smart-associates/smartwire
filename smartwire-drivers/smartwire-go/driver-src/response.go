@@ -58,6 +58,11 @@ func (cn *conn) Notices() []string {
 func (cn *conn) addNotice(text string) {
 	text = strings.TrimRight(text, "\r\n\t ")
 	elog.Infoln("notice:", text)
+	// #282: kept apart from the notice list, which drops the oldest
+	// notices, so that the check at the next command tag always sees it.
+	if strings.Contains(strings.ToLower(text), "commit ignored") {
+		cn.commitIgnored = text
+	}
 	if len(text) > maxNoticeBytes {
 		text = text[:maxNoticeBytes]
 	}
@@ -106,6 +111,27 @@ func errTxAborted() error {
 func errTxRolledBack() error {
 	return &Error{Severity: "ERROR", Code: "40000",
 		Message: "the transaction was rolled back because an earlier statement failed; nothing was committed"}
+}
+
+// errCommitRolledBack is the error for a COMMIT that the server answered
+// with the tag ROLLBACK (#250): the server rolled the transaction back, for
+// example after an abort that the driver did not see. Before, Tx.Commit
+// returned a generic error and closed the connection, and COMMIT as SQL
+// text returned success, so the application believed that the data was
+// committed.
+func errCommitRolledBack() error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the server answered COMMIT with ROLLBACK: the transaction was rolled back, not committed"}
+}
+
+// errCommitIgnored is the error for a COMMIT whose answer has the tag COMMIT
+// and the notice "transaction is aborted, COMMIT ignored; now accepting
+// queries" (#282). NPS 7.2 and 11.2 answer so when the server aborted the
+// transaction and rolled it back; they never send the tag ROLLBACK there.
+// Before, the driver returned success when it had not seen the failure.
+func errCommitIgnored(notice string) error {
+	return &Error{Severity: "ERROR", Code: "40000",
+		Message: "the transaction was rolled back, not committed: the server answered COMMIT with the notice: " + notice}
 }
 
 // errTxRolledBackRest is errTxRolledBack for COMMIT followed by more SQL
@@ -214,10 +240,16 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	cn.respGen++
 	cn.respErr = nil
 	cn.respAbort = false
+	cn.commitIgnored = ""
+	kw := firstKeyword(query)
+	// #250: END (and END WORK, END TRANSACTION) is a COMMIT. The first
+	// command tag of the answer tells whether the server committed.
+	cn.respCommit = kw == "COMMIT" || kw == "END"
 	if cn.txnStatus == txnStatusInFailedTransaction {
-		switch firstKeyword(query) {
+		cn.respCommit = false
+		switch kw {
 		case "ROLLBACK":
-		case "COMMIT":
+		case "COMMIT", "END":
 			if hasMoreSQLAfterCommit(query) {
 				return "ROLLBACK", errTxRolledBackRest(), nil
 			}
@@ -314,6 +346,23 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 		case 'C':
 			b := cn.recvBody()
 			tag = b.string()
+			// #250: the server answers a COMMIT with ROLLBACK when it rolled
+			// the transaction back. That is an error, never a success. Only
+			// the first tag answers the COMMIT: "COMMIT; ROLLBACK" is fine.
+			// #282: a COMMIT tag with a "COMMIT ignored" notice of the same
+			// statement is a rollback. Each COMMIT of a multi-statement text
+			// gets the check, with the notices of its own statement.
+			ignored := cn.commitIgnored
+			cn.commitIgnored = ""
+			if head, _, _ := strings.Cut(tag, " "); ignored != "" && strings.EqualFold(head, "COMMIT") && cn.respErr == nil {
+				cn.respErr = errCommitIgnored(ignored)
+			}
+			if cn.respCommit {
+				cn.respCommit = false
+				if head, _, _ := strings.Cut(tag, " "); strings.EqualFold(head, "ROLLBACK") && cn.respErr == nil {
+					cn.respErr = errCommitRolledBack()
+				}
+			}
 			cn.applyCommandTag(tag)
 			return typ, nil, tag, nil
 		case 'Z':
