@@ -62,9 +62,9 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.42 (December 2026) — timedelta, Interval and the PG wrapper types bind as parameters (#492)
+## smart.42 (December 2026) — a dict parameter is refused (#480)
 
-- #492: a `datetime.timedelta` or a `smartwire.Interval` parameter renders as a typed literal (`interval '0 days -23:59:55'`, `interval '-3 mons 2 days 00:00:01'`). `PGJson` and `PGJsonb` render as the quoted JSON text, `PGEnum` and `PGTsvector` as the quoted text, with the same quote and NUL guard as `str`. NPS 7.2 has no JSON type: cast where the server has one. Before, `execute()` refused all of them. Upstream: nzpy 76434bb `nzpy/core.py:1793` rendered them with `str(arg)` unquoted (invalid SQL).
+- #480: a `dict` parameter raises `NotSupportedError` and nothing is sent. Before, the driver stored the Python repr (`{'a': 1}`), which is not JSON. Pass `json.dumps(value)` for JSON text. Upstream: nzpy 76434bb `core.py:1781`. The negative INTERVAL month sign of #480 is fixed under #489.
 
 ## smart.41 (December 2026) — overflow, precision, log and NaN errors are DataError (#491)
 

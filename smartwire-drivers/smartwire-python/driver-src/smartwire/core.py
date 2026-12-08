@@ -3337,8 +3337,16 @@ class Connection():
                 arg = dumps(arg.value)
             elif isinstance(arg, PGType):
                 arg = str(arg.value)
+            # #480: str() of a dict is its Python repr ("{'a': 1}"), not
+            # JSON. The server stored that text, which no reader expects.
+            # The driver cannot know the wanted form, so it refuses.
+            if isinstance(arg, dict):
+                raise NotSupportedError(
+                    "parameter %d is a dict; NPS has no JSON type here and "
+                    "str() would store the Python repr. Pass "
+                    "json.dumps(value) for JSON text" % pos)
             if isinstance(arg, (str, datetime.time, datetime.date,
-                                datetime.datetime, dict)):
+                                datetime.datetime)):
                 # This interpolated text is what actually executes, so quote
                 # characters in the value MUST be escaped — upstream nzpy
                 # doesn't, and a value like "O'Brien" produced broken SQL
@@ -3393,7 +3401,7 @@ class Connection():
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
                 "Decimal, bool, bytes, a date or time type, timedelta, "
-                "Interval, PGJson, PGJsonb, PGEnum, PGTsvector, dict or None"
+                "Interval, PGJson, PGJsonb, PGEnum, PGTsvector or None"
                 % type(arg).__name__)
 
         # ONE left-to-right pass with quote tracking, the same semantics as

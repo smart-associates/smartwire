@@ -128,6 +128,7 @@ jobs:
           python test/stream_408_test.py
           python test/errors_446_test.py
           python test/cancel_timeout_448_test.py
+          python test/dict_param_480_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
           python test/text_row_types_490_test.py
