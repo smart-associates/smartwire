@@ -53,8 +53,9 @@ public class Getters160Test {
         expect("getTimestamp on a timestamp", rs.getTimestamp(5), Timestamp.valueOf("2026-12-07 10:11:12.345"));
         expect("getTimestamp on a date", rs.getTimestamp(6), Timestamp.valueOf("2026-12-07 00:00:00"));
         state("getTime on a time with zone: never drop the offset", "22007", () -> rs.getTime(7));
-        state("getDate on a BC date (never the AD date)", "22007", () -> rs.getDate(8));
-        state("getTimestamp on a BC date", "22007", () -> rs.getTimestamp(8));
+        // #359 (owner decision): a BC value reads as the BC value, never the AD date and no longer 22007.
+        expect("getDate on a BC date is BC", era(rs.getDate(8)), java.util.GregorianCalendar.BC);
+        expect("getTimestamp on a BC date is BC", era(rs.getTimestamp(8)), java.util.GregorianCalendar.BC);
         // getObject keeps its types
         expect("getObject int4", rs.getObject(2), 12912664);
         expect("getObject numeric", rs.getObject(4), new BigDecimal("-7.90"));
@@ -66,6 +67,12 @@ public class Getters160Test {
             expect("message", e.getMessage().contains("column 1") && e.getMessage().contains("DEFINITION_SCHEMA"), true);
         }
         System.out.println("Getters160Test: " + checks + " checks passed");
+    }
+
+    static int era(java.util.Date d) {
+        java.util.GregorianCalendar g = new java.util.GregorianCalendar();
+        g.setTime(d);
+        return g.get(java.util.Calendar.ERA);
     }
 
     interface Action { Object run() throws Exception; }

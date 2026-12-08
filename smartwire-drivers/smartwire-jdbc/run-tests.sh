@@ -61,6 +61,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Props348Test
   biz.smartassociates.smartwire.jdbc.Props381Test
   biz.smartassociates.smartwire.jdbc.Large401Test
+  biz.smartassociates.smartwire.jdbc.Temporal359Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -115,6 +116,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta347E2E:SMARTWIRE_TEST_HOSTS"
   # #348: lower-case security keys act as the canonical key; an unknown key fails with HY024.
   "biz.smartassociates.smartwire.jdbc.Props348E2E:SMARTWIRE_TEST_HOSTS"
+  # #359: java.time getObject and setObject, Calendar overloads, BC values.
+  "biz.smartassociates.smartwire.jdbc.Temporal359E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
