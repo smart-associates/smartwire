@@ -109,6 +109,8 @@ defmodule Extab292Test do
     check("guard sends 2 cancels (half and full)", cancels == 2, "cancels=#{cancels} seen=#{inspect(seen(st))}")
     check("guard ends near the deadline", dt >= 700 and dt < 4_000, "dt=#{dt}")
     check("guard error names the cause", e3 =~ "did not end", e3)
+    check("guard error keeps the local reason (#336)", e3 =~ "no such file or directory" and e3 =~ missing, e3)
+    check("guard error starts with the load failure (#336)", String.starts_with?(e3, "external table load failed"), e3)
     check("guard closes the connection", SmartWire.query(c3, "SELECT 1") == {:error, "connection is closed"})
     IO.puts("[OK] extab_error_292_test")
   end

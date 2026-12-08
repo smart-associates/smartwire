@@ -26,6 +26,13 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a PR branch cancels the older run of the same branch: the old
+# result can never be merged, and it holds a runner that the queue needs.
+# Runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gates:
     name: packaging gates (licence, naming, manifests)
@@ -39,6 +46,10 @@ jobs:
         working-directory: packaging
       # The Dependabot merge gate (smart-associates-infra#148): its own tests.
       - run: python -m pytest scripts/ci/tests -q -p no:cacheprovider
+      # The differential live-test module (#353): offline self-test of the
+      # comparator and the corpus only. The live runs need lab systems and
+      # run outside CI (testing/differential/README.md).
+      - run: python -m pytest testing/differential/tests -q -p no:cacheprovider
 
   python:
     name: python drivers (async tests, wheels rebuild + match shipped)
@@ -228,6 +239,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/null_numeric_338_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reflection_339_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -357,6 +370,9 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
+      - run: ruby smartwire-ruby/test/connect_298_test.rb
+      - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
