@@ -96,7 +96,9 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   silence alone does not end the wait. NPS 7.2 restarts when a client closes
   its socket during a statement.
 - Garbage collection of an unreferenced connection does the same, so one
-  garbage collection can wait for up to 15 s for a busy connection. Call
+  garbage collection can wait for about 20 s in the worst case for a busy
+  connection (two cancel requests of up to 10 s each: 5 s to connect and 5 s
+  to wait for the close; the 10 s drain deadline begins before the first). Call
   `sw_close()` yourself.
 - `sw_connect()` resolves the host name once (`utils::nsl()`, on Unix), and
   the session and the cancel request both use that IPv4 address. On Windows,
