@@ -126,8 +126,9 @@ def test_add_column_commits_an_autocommit_connection():
     db.add_column(df, colname="NEWC")
     sent = " ".join(db._con.sent)
     assert "ALTER TABLE T303" in sent and "UPDATE T303" in sent
-    # NPS has RANDOM(); the Db2 function RAND() failed on every NPS.
-    assert "RANDOM()" in sent and "RAND()" not in sent.replace("RANDOM()", "")
+    # NPS has RANDOM(); the Db2 function RAND() failed on every NPS. NPS
+    # rounds into an INTEGER column, so FLOOR keeps the values in 1..ncat.
+    assert "FLOOR(RANDOM() * 10) + 1" in sent
     assert db._con.commits >= 1
     assert df.reset == 1
 
@@ -142,3 +143,13 @@ def test_train_test_split_commits_only_an_autocommit_connection(autocommit):
         assert db._con.commits >= 1
     else:
         assert db._con.commits == 0, "train_test_split() committed a manual connection"
+
+
+@pytest.mark.parametrize("bad", ["x", 0, -1, 2.5, True, None])
+def test_add_column_checks_ncat_before_anything_is_sent(bad):
+    db = _open(autocommit=True)
+    df = _Df(db)
+    sent_before = list(db._con.sent)
+    with pytest.raises(ValueError, match="ncat"):
+        db.add_column(df, colname="NEWC", ncat=bad)
+    assert db._con.sent == sent_before

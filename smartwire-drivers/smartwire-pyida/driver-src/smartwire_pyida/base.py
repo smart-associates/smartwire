@@ -29,6 +29,7 @@
 An IdaDataBase instance represents a reference to a remote Netezza Warehouse database
 maintaining attributes and methods for administration of the database.
 """
+import numbers
 import os
 import re
 #from os import path
@@ -1462,6 +1463,9 @@ class IdaDataBase(object):
         Used for benchmark purpose. 
         Note: This method is deprecated. Can probably be removed without impact 
         """
+        # #303: check ncat before anything is sent; it goes into the SQL.
+        if isinstance(ncat, bool) or not isinstance(ncat, numbers.Integral) or ncat < 1:
+            raise ValueError("ncat must be a positive integer, got %r" % (ncat,))
         if column is not None:
             if column not in idadf.columns:
                 raise ValueError("Unknown column %s"%column)
@@ -1519,8 +1523,12 @@ class IdaDataBase(object):
             # Random column
             # #303: NPS has RANDOM(), not the Db2 function RAND(); upstream
             # sent RAND() to both, so this path failed on every NPS.
-            rand = "RANDOM()" if self._is_netezza_system() else "RAND()"
-            query = "UPDATE %s SET %s = %s * %s + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), rand, int(ncat))
+            # NPS rounds a FLOAT8 to the nearest integer in an INTEGER
+            # column (Db2 truncates), so FLOOR keeps the values in 1..ncat.
+            if self._is_netezza_system():
+                query = "UPDATE %s SET %s = FLOOR(RANDOM() * %d) + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), ncat)
+            else:
+                query = "UPDATE %s SET %s = RAND() * %d + 1"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname), ncat)
         else:
             query = "UPDATE %s SET %s = %s"%(idadf._name, smartwire_pyida.utils.quote_identifier(colname),
                                               smartwire_pyida.utils.quote_identifier(column))
