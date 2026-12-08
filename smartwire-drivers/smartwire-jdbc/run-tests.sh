@@ -70,6 +70,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Escape400Test
   biz.smartassociates.smartwire.jdbc.Pool349Test
   biz.smartassociates.smartwire.jdbc.Binary354Test
+  biz.smartassociates.smartwire.jdbc.Privs423Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -131,6 +132,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Pool349E2E:SMARTWIRE_TEST_HOSTS"
   # #354: ST_GEOMETRY bytes from a table and a cast, 64000-byte VARBINARY, 64001 refused.
   "biz.smartassociates.smartwire.jdbc.Binary354E2E:SMARTWIRE_TEST_HOSTS"
+  # #423: getTablePrivileges of a new table gives its owner with SELECT, INSERT, UPDATE, DELETE.
+  "biz.smartassociates.smartwire.jdbc.Privs423E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

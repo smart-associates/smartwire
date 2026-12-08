@@ -550,9 +550,68 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public ResultSet getVersionColumns(String c, String s, String t) {
         return local(ROW_ID_COLUMNS, java.util.Collections.emptyList());
     }
-    @Override public ResultSet getTablePrivileges(String c, String s, String t) {
-        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","GRANTOR","GRANTEE","PRIVILEGE",
-            "IS_GRANTABLE"}, java.util.Collections.emptyList());
+    /**
+     * #423: NPS keeps an object privilege as a bit mask in _v_user_priv and
+     * _v_group_priv (UOPOBJPRIV, and UOPGOBJPRIV for WITH GRANT OPTION). The
+     * bits, measured with one GRANT each on NPS 7.2 and 11.2 (2026-12-08). Other
+     * bits of the mask belong to other object classes and are not shown.
+     */
+    static final Object[][] PRIV_BITS = {
+        {1, "LIST"}, {2, "SELECT"}, {4, "INSERT"}, {8, "UPDATE"}, {16, "DELETE"}, {32, "TRUNCATE"},
+        {128, "ALTER"}, {256, "DROP"}, {512, "ABORT"}, {4096, "GENSTATS"}, {16384, "GROOM"},
+    };
+    /** #423: the OBJID of a class grant ("GRANT SELECT ON TABLE"): TABLE, VIEW (live, 7.2 and 11.2). */
+    static final String CLASS_TABLE = "4905", CLASS_VIEW = "4906";
+
+    /**
+     * #423: the grants of each matching table and view. Before, the result was
+     * always empty, which a tool reads as "no grants". The rows come from the
+     * grants that the catalog shows to this user: the owner (all privileges),
+     * a grant on the object, and a class grant (ON TABLE, ON VIEW) of its
+     * database and schema or of GLOBAL. GRANTOR is null: NPS does not keep it.
+     */
+    @Override public ResultSet getTablePrivileges(String c, String s, String t) throws SQLException {
+        String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","GRANTOR","GRANTEE","PRIVILEGE","IS_GRANTABLE"};
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        try {
+            java.util.List<String[]> objs = new java.util.ArrayList<>();   // db, schema, name, objid, owner, class
+            for (String[] r : catalogQuery(c, "_v_table", "SELECT database, schema, tablename, objid, owner FROM " + FROM
+                    + " WHERE objtype='TABLE'" + like("schema", s) + like("tablename", t)).rows)
+                objs.add(new String[]{r[0], r[1], r[2], r[3], r[4], CLASS_TABLE});
+            for (String[] r : catalogQuery(c, "_v_view", "SELECT database, schema, viewname, objid, owner FROM " + FROM
+                    + " WHERE 1=1" + like("schema", s) + like("viewname", t)).rows)
+                objs.add(new String[]{r[0], r[1], r[2], r[3], r[4], CLASS_VIEW});
+            java.util.List<String[]> grants = objs.isEmpty() ? java.util.Collections.emptyList() : connection.metaQuery(
+                "SELECT username, databasename, schema, objid, uopobjpriv, uopgobjpriv FROM _v_user_priv"
+                + " UNION ALL SELECT groupname, databasename, schema, objid, gopobjpriv, gopgobjpriv FROM _v_group_priv").rows;
+            for (String[] o : objs) {
+                // grantee -> privilege -> grantable
+                java.util.Map<String, java.util.Map<String, Boolean>> got = new java.util.TreeMap<>();
+                java.util.Map<String, Boolean> own = got.computeIfAbsent(o[4], k -> new java.util.TreeMap<>());
+                for (Object[] b : PRIV_BITS) own.put((String) b[1], true);
+                for (String[] g : grants) {
+                    boolean onObject = o[3].equals(g[3]);
+                    boolean onClass = o[5].equals(g[3]) && (o[0].equalsIgnoreCase(g[1]) || "GLOBAL".equals(g[1]))
+                        && (o[1] == null || o[1].equalsIgnoreCase(g[2]) || "GLOBAL".equals(g[2]));
+                    if (!onObject && !onClass) continue;
+                    long mask = Long.parseLong(g[4].trim()), grant = g[5] == null ? 0 : Long.parseLong(g[5].trim());
+                    java.util.Map<String, Boolean> m = got.computeIfAbsent(g[0], k -> new java.util.TreeMap<>());
+                    for (Object[] b : PRIV_BITS) {
+                        int bit = (Integer) b[0];
+                        if ((mask & bit) != 0 || (grant & bit) != 0) m.merge((String) b[1], (grant & bit) != 0, Boolean::logicalOr);
+                    }
+                }
+                for (java.util.Map.Entry<String, java.util.Map<String, Boolean>> e : got.entrySet())
+                    for (java.util.Map.Entry<String, Boolean> p : e.getValue().entrySet())
+                        out.add(new String[]{o[0], o[1], o[2], null, e.getKey(), p.getKey(), p.getValue() ? "YES" : "NO"});
+            }
+        } catch (IOException | NumberFormatException e) {
+            throw new SQLException("getTablePrivileges failed: " + e.getMessage(), e);
+        }
+        // JDBC order: TABLE_CAT, TABLE_SCHEM, TABLE_NAME, PRIVILEGE.
+        out.sort(java.util.Comparator.<String[], String>comparing(r -> String.valueOf(r[0])).thenComparing(r -> String.valueOf(r[1]))
+            .thenComparing(r -> r[2]).thenComparing(r -> r[5]).thenComparing(r -> r[4]));
+        return local(cols, out);
     }
     @Override public ResultSet getPseudoColumns(String c, String s, String t, String col) {
         return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","DATA_TYPE","COLUMN_SIZE",
