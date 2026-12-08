@@ -174,8 +174,9 @@ def test_socket_timeout_mid_query_sends_cancel_and_drains():
     _interrupt_first_type_read(srv, socket.timeout("timed out"))
     try:
         c.cursor().execute("CALL sw188_loop()")
-    except socket.timeout:
-        pass
+    except core.OperationalError as exc:
+        # #446: the timeout reaches the caller as OperationalError.
+        assert isinstance(exc.__cause__, socket.timeout), exc.__cause__
     else:
         raise AssertionError("no socket.timeout")
     assert lst.packets == [_packet()], lst.packets
