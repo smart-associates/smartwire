@@ -785,6 +785,19 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 }
 
 func dial(ctx context.Context, d Dialer, o values) (net.Conn, error) {
+	c, err := dial0(ctx, d, o)
+	if err != nil {
+		return nil, err
+	}
+	// #257: keepalive on by default, set on the socket before the handshake.
+	if err := applyKeepalive(c, o); err != nil {
+		c.Close()
+		return nil, elog.Fatalf(chopPath(funName()), "TCP keepalive: %v", err)
+	}
+	return c, nil
+}
+
+func dial0(ctx context.Context, d Dialer, o values) (net.Conn, error) {
 	network, address := network(o)
 
 	elog.Debugln("Network ", network)
@@ -2073,6 +2086,8 @@ func isDriverSetting(key string) bool {
 	case "fallback_application_name":
 		return true
 	case "connect_timeout":
+		return true
+	case "tcp_keepalive", "tcp_keepalive_idle", "tcp_keepalive_interval", "tcp_keepalive_count":
 		return true
 	case "disable_prepared_binary_result":
 		return true
