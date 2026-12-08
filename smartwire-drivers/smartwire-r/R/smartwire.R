@@ -740,6 +740,16 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   }
 }
 
+# Append a row to the rows of the statement. The list leaves the environment
+# for the append: `st$rows[[k]] <- row` copied the whole list for each row
+# (n^2 for n rows). Interrupts are held back here, so no row is lost.
+.sw_push_row <- function(st, row) {
+  rows <- st$rows
+  st$rows <- NULL
+  rows[[length(rows) + 1L]] <- row
+  st$rows <- rows
+}
+
 # One standard message of an answer. 'Z' only marks the end: the caller
 # raises errors after the loop, outside the held interrupts.
 .sw_handle <- function(con, st, ch, body) {
@@ -785,14 +795,14 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
         row[i] <- .r_utf8(v)
       }
     }
-    st$rows[[length(st$rows) + 1L]] <- row
+    .sw_push_row(st, row)
   } else if (ch == "X") {              # dbos tuple descriptor (real tables)
     st$dbos <- .dbos_parse(body)
   } else if (ch == "Y") {              # dbos data tuple
     if (is.null(st$cols))
       stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
     if (is.null(st$dbos)) stop("'Y' before 'X'")
-    st$rows[[length(st$rows) + 1L]] <- .dbos_decode(st$dbos, body, length(st$cols))
+    .sw_push_row(st, .dbos_decode(st$dbos, body, length(st$cols)))
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
     # (#255) The tag answers statement n_done + 1. When that statement is a
