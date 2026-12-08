@@ -48,6 +48,8 @@ sub session {
     eval { $code->($self); 1 } or $err = $@;
     alarm 0;
     if (defined $err && $err eq "TIMEOUT\n") { kill 'KILL', $pid; waitpid $pid, 0; return ($err, '', $self) }
+    # #292: a failed load keeps the connection and records the local reason.
+    $err //= $self->{load_fail}{msg} if $self->{load_fail};
     close $cli if $self->{s};
     waitpid $pid, 0;
     my $got = slurp($got_file) // '';
@@ -164,11 +166,12 @@ else {
     for my $r (@refused) {
         my ($label, $path) = @$r;
         my ($err, $got) = load($root, $path);
-        my $want = pack('N', 2) . pack('n', length $policy) . $policy . pack('n', length $path) . $path;
-        check($got eq $want, "$label: the refused load must send exactly EXTAB_ERROR + policy message + the server's file name, got " . unpack('H*', $got));
+        my $want = "\0\0\0\2\0\2ER\0\2OR";    # #292: fixed 12 bytes, no path, no text
+        check($got eq $want, "$label: the refused load must send exactly the fixed EXTAB_ERROR frame, got " . unpack('H*', $got));
+        check(index($got, $policy) < 0 && index($got, $path) < 0, "$label: no policy text and no path on the wire");
         check(defined $err && $err =~ /refused/ && $err !~ /^\s*$/, "$label: the local error keeps the detail: " . ($err // 'none'));
     }
-    print "ok #51 refused load sends the exact policy frame\n";
+    print "ok #51 refused load sends the fixed 12-byte frame\n";
 }
 
 # ---- unset local_data_dir: behaviour unchanged --------------------------------
