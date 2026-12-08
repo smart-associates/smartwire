@@ -392,6 +392,13 @@ class NetezzaCompiler(compiler.SQLCompiler):
             text += " OFFSET {offset}".format(offset=int(select._offset))
         return text
 
+    def render_bind_cast(self, type_, dbapi_type, sqltext):
+        # A typed bind parameter: NPS reads an untyped one as VARCHAR (#499).
+        return "CAST(%s AS %s)" % (
+            sqltext,
+            self.dialect.type_compiler_instance.process(
+                dbapi_type, identifier_preparer=self.preparer))
+
     #referenced #Issue
     def get_select_precolumns(self, select, **kw):
         log.debug("-->")

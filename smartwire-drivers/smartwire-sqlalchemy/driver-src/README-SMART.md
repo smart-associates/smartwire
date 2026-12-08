@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.16`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.17`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.16-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.17-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,16 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.17 (December 2026) — typed numeric bind parameters (#499)
+
+- Integer, BigInteger, SmallInteger, Float and a Numeric with a precision
+  bind as `CAST(? AS <type>)` on SQLAlchemy 2.0 (#499). The driver sends
+  parameters untyped and NPS reads them as VARCHAR, so
+  `sum(case((c > 1, 1), else_=0))` and `literal(0.1) + literal(0.2)`
+  failed. A Numeric with no precision has no cast: NPS reads `NUMERIC` as
+  `NUMERIC(18,0)` and a cast would cut the decimals. Tests:
+  `test/bind_casts_499_test.py`, `test/bind_casts_499_live.py`.
 
 ## smart.16 (December 2026) — distinct(col) refused (#498)
 
