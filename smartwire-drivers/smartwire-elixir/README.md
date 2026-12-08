@@ -46,6 +46,12 @@ Transactions, empty SQL and several statements (#237):
     transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`. A
     rolled-back `COMMIT` is reported even when a later statement of the text
     fails or the link then drops.
+  - The server answers `COMMIT` with the tag `COMMIT` and a notice that
+    contains "COMMIT ignored" (any case): the same 40000 error, with the
+    notice text (#282). NPS 7.2 and 11.2 answer so when the server aborted
+    the transaction and the driver did not see the failure; NPS never sends
+    the tag `ROLLBACK` there. The notice counts only for its own `COMMIT`:
+    before the tag `COMMIT`, or after it when no other statement follows.
   - The link drops before the answer to `COMMIT`: `{:error, "commit outcome
     unknown: ... (SQLSTATE 08007); ..."}`. The `COMMIT` may have committed.
     The driver sends nothing more on that link. Check the data.

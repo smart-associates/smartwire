@@ -543,7 +543,10 @@ defmodule SmartWire do
   defp co_reset do
     Process.put({__MODULE__, :co}, %{
       sent: false, z_seen: false, kws: :unknown, first_commit: false, tags: 0,
-      commit_tags: 0, count_bad: false, commit_err: nil
+      commit_tags: 0, count_bad: false, commit_err: nil,
+      # (#282) a "COMMIT ignored" notice before the next tag, one that came
+      # after a COMMIT tag, and whether the last message was a COMMIT tag
+      ci_pending: nil, ci_after: nil, after_commit: false
     })
   end
 
@@ -560,11 +563,45 @@ defmodule SmartWire do
     t = note_tx_tag(conn, tag)
     c = co()
     head = t |> String.split() |> List.first()
-    co_put(tags: c.tags + 1, commit_tags: c.commit_tags + if(head == "COMMIT", do: 1, else: 0))
+    co_put(tags: c.tags + 1, commit_tags: c.commit_tags + if(head == "COMMIT", do: 1, else: 0),
+           ci_pending: nil, ci_after: nil, after_commit: head == "COMMIT")
     # The server rolled back instead of the COMMIT (a server-side abort that
     # the driver did not see). Before #254 this read as success.
     if head == "ROLLBACK" and answers_commit?(c, c.tags), do: co_commit_err(@commit_rolled_back)
+
+    # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction that
+    # the server aborted with the tag COMMIT and the notice "transaction is
+    # aborted, COMMIT ignored; now accepting queries", and roll back. The
+    # tag COMMIT proves that the notice before it is the notice of a COMMIT
+    # statement; a procedure that raises the same words has another tag.
+    ci = c.ci_pending || c.ci_after
+    if ci && head == "COMMIT", do: co_commit_err(ci_error(ci))
     t
+  end
+
+  defp ci_error(notice),
+    do:
+      "the transaction was rolled back, not committed: the server answered COMMIT with the " <>
+        "notice: #{notice} (SQLSTATE 40000)"
+
+  # (#282) A notice. Only the words "COMMIT ignored" (in any case) matter.
+  # Right after a COMMIT tag, the notice may be that COMMIT's (it came after
+  # the tag) or the next statement's: at_ready/0 and commit_outcome/1 decide.
+  defp on_notice(body) do
+    text = body |> :binary.split(<<0>>) |> hd() |> String.trim()
+
+    if String.contains?(String.downcase(text), "commit ignored") do
+      if co().after_commit, do: co_put(ci_after: text), else: co_put(ci_pending: text)
+    end
+  end
+
+  # (#282) Any message but a notice, a tag or 'Z' belongs to the next
+  # statement. A notice that came after a COMMIT tag then counts only if the
+  # tag of that next statement is COMMIT too: miss, never invent.
+  defp on_other_message do
+    c = co()
+    if c.after_commit or c.ci_after,
+      do: co_put(after_commit: false, ci_after: nil, ci_pending: c.ci_pending || c.ci_after)
   end
 
   defp answers_commit?(c, idx) do
@@ -595,11 +632,27 @@ defmodule SmartWire do
   defp commit_outcome(msg) do
     c = co()
 
+    # (#282) A notice after the COMMIT tag, and then the link dropped: it is
+    # that COMMIT's only when the COMMIT was the last statement of the text.
+    # Else it may be the next statement's: the outcome is unknown.
+    {c, ci_doubt} =
+      cond do
+        c.z_seen or c.ci_after == nil or not c.after_commit ->
+          {c, false}
+
+        is_list(c.kws) and not c.count_bad and c.tags == length(c.kws) ->
+          co_commit_err(ci_error(c.ci_after))
+          {co(), false}
+
+        true ->
+          {c, true}
+      end
+
     cond do
       not c.sent -> msg
-      c.commit_err -> if String.contains?(msg, c.commit_err), do: msg, else: c.commit_err <> "; then: " <> msg
+      c.commit_err -> if String.contains?(msg, c.commit_err), do: msg, else: c.commit_err <> "; also: " <> msg
       c.z_seen -> msg
-      unanswered_commit?(c) -> @commit_unknown <> "; " <> msg
+      ci_doubt or unanswered_commit?(c) -> @commit_unknown <> "; " <> msg
       c.commit_tags > 0 -> msg <> " (" <> @commit_done <> ")"
       true -> msg
     end
@@ -1351,7 +1404,11 @@ defmodule SmartWire do
 
   # (#254) A message that ends the answer of the statement, at 'Z'.
   defp at_ready do
-    co_put(z_seen: true)
+    # (#282) 'Z' right after a COMMIT tag and its notice: the notice is that
+    # COMMIT's, as no other statement came.
+    c = co()
+    if c.after_commit and c.ci_after, do: co_commit_err(ci_error(c.ci_after))
+    co_put(z_seen: true, ci_after: nil)
     Process.delete({__MODULE__, :busy})
   end
 
@@ -1360,6 +1417,7 @@ defmodule SmartWire do
   defp recv_loop(conn, res, dbos, count, unload) do
     r = read_byte(conn)
     read_n(conn, 4)
+    unless r in [?N, ?C, ?Z], do: on_other_message()
 
     case r do
       ?Z ->
@@ -1484,7 +1542,8 @@ defmodule SmartWire do
         raise Error, message: emsg
 
       x when x in [?N, ?P, ?L] ->
-        read_body(conn)
+        body = read_body(conn)
+        if x == ?N, do: on_notice(body)
         recv_loop(conn, res, dbos, count, unload)
 
       # ---- external-table data channel (REMOTESOURCE 'odbc') ---------------
@@ -1568,6 +1627,7 @@ defmodule SmartWire do
   defp drain_to_ready(conn) do
     r = read_byte(conn)
     read_n(conn, 4)
+    unless r in [?N, ?C, ?Z], do: on_other_message()
     cond do
       # 'I' (EmptyQueryResponse) has an int32 length (1) and a NUL body,
       # like every standard message (brief rule A)
@@ -1575,6 +1635,7 @@ defmodule SmartWire do
       true ->
         body = read_body(conn)
         if r == ?C, do: on_tag(conn, body |> :binary.split(<<0>>) |> hd())
+        if r == ?N, do: on_notice(body)
         if r == ?Z, do: at_ready()
         if r == ?Z, do: :ok, else: drain_to_ready(conn)
     end

@@ -439,6 +439,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_outcome_254_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_ignored_282_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
