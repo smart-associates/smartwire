@@ -15,6 +15,7 @@
 """ Utility functions """
 import sys
 import os
+import logging
 import warnings
 from time import time
 from functools import wraps
@@ -169,7 +170,16 @@ def set_autocommit(is_autocommit):
     autocommit mode that its constructor got. IdaDataBase no longer calls
     this function, because a process-wide value let the last connection
     opened decide the commit of all of them.
+
+    The call emits a DeprecationWarning and logs a WARNING: old code that
+    calls set_autocommit(True) to make a manual connection commit would
+    otherwise lose its data at close() with no sign.
     """
+    # #232: say loudly that the call no longer changes any connection.
+    _msg = ("set_autocommit has no effect on an open or new IdaDataBase; "
+            "pass autocommit= to the constructor")
+    warnings.warn(_msg, DeprecationWarning, stacklevel=2)
+    logging.getLogger(__name__).warning("smartwire_pyida: %s", _msg)
     if is_autocommit is True:
         os.environ['AUTOCOMMIT'] = 'True'
     elif is_autocommit is False:

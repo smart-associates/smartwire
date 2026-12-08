@@ -138,13 +138,38 @@ def test_the_driver_never_writes_the_environment_variable(monkeypatch, before):
     assert os.environ.get("AUTOCOMMIT") == before
 
 
-@pytest.mark.parametrize("env, mode", [("True", False), ("False", True)])
+@pytest.mark.parametrize("env", [None, "True", "False"])
+@pytest.mark.parametrize("mode", [True, False])
 def test_a_user_set_environment_variable_does_not_change_a_connection(monkeypatch, env, mode):
-    monkeypatch.setenv("AUTOCOMMIT", env)
+    # The variable is set AFTER the connections open, to the OPPOSITE of the
+    # mode of the connection under test, so the last open cannot overwrite it.
+    if env is not None:
+        monkeypatch.setenv("AUTOCOMMIT", env)
     db = _open(autocommit=mode)
+    other = _open(autocommit=mode)
+    monkeypatch.setenv("AUTOCOMMIT", "False" if mode else "True")
     db._autocommit()
     assert db._con.commits == (1 if mode else 0)
-    # Also after the variable changes on an open connection.
-    monkeypatch.setenv("AUTOCOMMIT", "True" if env == "False" else "False")
+    con = other._con
+    other.close()
+    assert (con.commits, con.rollbacks) == ((1, 0) if mode else (0, 1))
+
+
+def test_set_autocommit_warns_that_it_has_no_effect(monkeypatch, caplog):
+    import logging
+    from smartwire_pyida import utils
+    text = ("set_autocommit has no effect on an open or new IdaDataBase; "
+            "pass autocommit= to the constructor")
+    db = _open(autocommit=False)
+    for value in (True, False):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            with pytest.warns(DeprecationWarning, match="set_autocommit has no effect"):
+                utils.set_autocommit(value)
+        assert any(r.levelno == logging.WARNING and text in r.getMessage()
+                   for r in caplog.records), caplog.text
+    # The call still does not change the open manual connection.
     db._autocommit()
-    assert db._con.commits == (2 if mode else 0)
+    assert db._con.commits == 0
+    with pytest.raises(ValueError):
+        utils.set_autocommit("yes")
