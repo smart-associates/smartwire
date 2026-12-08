@@ -1029,7 +1029,9 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
                 )
         )
-        table_names = [r[0] for r in result]
+        # get_columns normalises the names (#339). The table names must use
+        # the same case, or SQLAlchemy cannot find a reflected table (#432).
+        table_names = [self.normalize_name(r[0]) for r in result]
         return table_names
 
     @reflection.cache
@@ -1046,7 +1048,7 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
                 )
         )
-        table_names = [r[0] for r in result]
+        table_names = [self.normalize_name(r[0]) for r in result]
         return table_names
 
     @reflection.cache
@@ -1060,7 +1062,7 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "literal", str(literal), type_ = sqltypes.Unicode )
                 )
         )
-        temp_table = [row[0] for row in result]
+        temp_table = [self.normalize_name(row[0]) for row in result]
         return temp_table
 
     @reflection.cache
@@ -1079,7 +1081,7 @@ class NetezzaDialect(default.DefaultDialect):
             ).columns(viewname=sqltypes.Unicode),
             {"schema": schema if schema is not None else self.default_schema_name},
         )
-        view_name = [r[0] for r in result]
+        view_name = [self.normalize_name(r[0]) for r in result]
         return view_name
 
     @reflection.cache
@@ -1146,15 +1148,15 @@ class NetezzaDialect(default.DefaultDialect):
         table_oid = self.get_table_oid(
             connection, table_name, schema, info_cache=kw.get("info_cache")
         )
-        PK_SQL = "select attname from _v_relation_keydata where objid = :table_oid and contype = 'p'"
-        t = sql.text(PK_SQL).columns(attname=sqltypes.Unicode)
-        c = connection.execute(t, {"table_oid": table_oid})
-        cols = [r[0] for r in c.fetchall()]
-        PK_CONS_SQL = "select constraintname from _v_relation_keydata where objid = :table_oid and contype = 'p'"
-        t = sql.text(PK_CONS_SQL).columns(constraintname=sqltypes.Unicode)
-        c = connection.execute(t, {"table_oid": table_oid})
-        name = c.scalar()
-        
+        # Use the same case as get_columns, or SQLAlchemy matches no column
+        # and the reflected table has no primary key. ORDER BY conseq keeps
+        # the key order of the constraint (#432).
+        PK_SQL = ("select attname, constraintname from _v_relation_keydata "
+                  "where objid = :table_oid and contype = 'p' order by conseq")
+        c = connection.execute(sql.text(PK_SQL), {"table_oid": table_oid})
+        rows = c.fetchall()
+        cols = [self.normalize_name(r[0]) for r in rows]
+        name = self.normalize_name(rows[0][1]) if rows else None
         return {"constrained_columns": cols, "name": name}        
 
     @reflection.cache
@@ -1175,32 +1177,36 @@ class NetezzaDialect(default.DefaultDialect):
                 schema=self.denormalize_name(schema)
 
 
-        FK_SQL = "select constraintname, attname,pkschema,pkrelation,pkattname from _v_relation_keydata where objid = :table_oid and contype = 'f' and schema = :schemaname"     
+        # One catalog row per key column. Group the rows by constraint, in
+        # key order, so a composite foreign key is ONE constraint. Normalise
+        # the names like get_columns, or SQLAlchemy matches no column (#432).
+        FK_SQL = ("select constraintname, attname, pkschema, pkrelation, pkattname, conseq "
+                  "from _v_relation_keydata where objid = :table_oid and contype = 'f' "
+                  "and schema = :schemaname order by constraintname, conseq")
         c = connection.execute(
-            sql.text(FK_SQL
-            ).columns(table_oid=sqltypes.Unicode),
+            sql.text(FK_SQL),
             {"table_oid": table_oid,
              "schemaname": schema if schema is not None else self.default_schema_name},
         )
-        fkeys = []
-        for conname, attname, pkschema, pkrelation , pkattname in c.fetchall():
+        fkeys = {}
+        for conname, attname, pkschema, pkrelation, pkattname, _seq in c.fetchall():
             if schema is not None and (schema == pkschema or schema == pkschema.lower()):
-                # If the actual schema matches the schema of the table
-                # we're reflecting, then we will use that.
-                pkschema = pkschema
-            else :
+                # The referred table is in the schema that the caller named.
+                pkschema = self.normalize_name(pkschema)
+            else:
                 pkschema = None
-            pkattname = [pkattname]  
-            attname = [attname]                 
-            fkey_d = {
-                "name": conname,
-                "constrained_columns": attname,
-                "referred_schema": pkschema,
-                "referred_table": pkrelation,
-                "referred_columns": pkattname,
-            }
-            fkeys.append(fkey_d)
-        return fkeys
+            fkey_d = fkeys.get(conname)
+            if fkey_d is None:
+                fkey_d = fkeys[conname] = {
+                    "name": self.normalize_name(conname),
+                    "constrained_columns": [],
+                    "referred_schema": pkschema,
+                    "referred_table": self.normalize_name(pkrelation),
+                    "referred_columns": [],
+                }
+            fkey_d["constrained_columns"].append(self.normalize_name(attname))
+            fkey_d["referred_columns"].append(self.normalize_name(pkattname))
+        return list(fkeys.values())
 
     @reflection.cache
     def get_indexes(self, connection, table_name, schema, **kw):
@@ -1224,8 +1230,10 @@ class NetezzaDialect(default.DefaultDialect):
             name = name
             uc = uniques[name]
             uc["cols"][col_num] = col_name
-        return [            
-            {"name": name, "column_names": [uc["cols"][i] for i in uc["cols"]]}
+        # Normalise like get_columns, or SQLAlchemy matches no column (#432).
+        return [
+            {"name": self.normalize_name(name),
+             "column_names": [self.normalize_name(uc["cols"][i]) for i in sorted(uc["cols"])]}
             for name, uc in uniques.items()
         ]
 

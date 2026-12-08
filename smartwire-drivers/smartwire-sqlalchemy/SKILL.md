@@ -11,14 +11,14 @@ Alembic through a `smartwire://` engine. **Always install the internal
 build, never stock IBM/nzalchemy** — stock 11.1.1 does not work on
 SQLAlchemy 2.0.
 
-## Canonical version: `11.1.1+smart.11`
+## Canonical version: `11.1.1+smart.12`
 Pairs with the smart smartwire-python driver (`smartwire-python 1.17.6+smart.x`) — install both.
 smartwire-sqlalchemy is the SQLAlchemy dialect layer; smartwire-python is the driver underneath
 that carries the charset + external-table + parameter fixes. See
 `smartwire-python`.
 
 ## Where to get it
-- **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl`
+- **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.12-py3-none-any.whl`
   and `wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl`.
 - Fork source: the out-of-tree fork repo `smartwire-sqlalchemy-smart`, branch
   `smart/sqlalchemy2-compat`; its `README-SMART.md` has the full detail.
@@ -28,7 +28,7 @@ that carries the charset + external-table + parameter fixes. See
 ## Install
 ```bash
 pip install wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.12-py3-none-any.whl
 ```
 ```python
 from sqlalchemy import create_engine

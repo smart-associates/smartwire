@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.11`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.12`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.12-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,17 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.12 (December 2026) — reflected names match the columns (#432)
+
+- Reflection returns every name in the case of `get_columns` (#339):
+  table, view, primary key, foreign key and unique constraint names and
+  columns. Before, the keys were upper case and the columns lower case, so
+  an autoloaded table had no primary key and no foreign keys, `automap`
+  mapped no class, and `reflect(only=...)` and `pandas.read_sql_table`
+  failed. The primary key keeps its key order, and a composite foreign key
+  is one constraint (#432). Tests: `test/reflection_names_432_test.py`,
+  `test/reflection_432_live.py`.
 
 ## smart.11 (December 2026) — typed results from smartwire-python #342
 
