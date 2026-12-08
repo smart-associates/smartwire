@@ -21,6 +21,8 @@
 
 import argparse
 import asyncio
+import datetime as _dt
+import decimal as _decimal
 import json
 import re
 import sys
@@ -53,50 +55,173 @@ def _safe_ident(name):
             "[A-Za-z_][A-Za-z0-9_$]* (this is a SQL-injection guard)" % (name,))
     return name
 
-def _sql_type(prop: Dict[str, Any]) -> str:
-    """JSON-Schema property → an NPS column type."""
+# NPS limits one row to 65535 bytes and counts 4 bytes for each NVARCHAR
+# character. Every string column was NVARCHAR(4000), so 5 string columns
+# could not be created (Issue #444). Without a maxLength in the schema, the
+# string columns share this character budget, at most 4000 each.
+_ROW_CHAR_BUDGET = 15000
+_MAX_NVARCHAR = 4000
+_NUM_TYPE = "numeric(38,10)"
+_NUM_SCALE = 10
+
+
+def _types_of(prop: Dict[str, Any]) -> List[str]:
     types = prop.get("type", ["string"])
     if isinstance(types, str):
         types = [types]
-    non_null = [t for t in types if t != "null"]
-    t = non_null[0] if non_null else "string"
+    return [t for t in types if t != "null"]
+
+
+def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
+    """JSON-Schema property -> an NPS column type.
+
+    tap-smartwire sends NUMERIC as ["string","number","null"]. The first
+    type won, so NUMERIC became text (Issue #444). A schema that allows a
+    number is numeric, whatever the order of the types."""
+    types = _types_of(prop)
     fmt = prop.get("format")
-    if t == "integer":
+    if "integer" in types and "number" not in types and "string" not in types:
         return "bigint"
-    if t == "number":
-        return "numeric(38,10)"
-    if t == "boolean":
+    if "number" in types or "integer" in types:
+        return _NUM_TYPE
+    if "boolean" in types and len(types) == 1:
         return "boolean"
     if fmt == "date":
         return "date"
     if fmt == "date-time":
         return "timestamp"
-    return "nvarchar(4000)"   # generous default for text of unknown width
+    ml = prop.get("maxLength")
+    if isinstance(ml, int) and ml > 0:
+        width = min(ml, _MAX_NVARCHAR)
+    return "nvarchar(%d)" % width
+
+
+_TS_RE = re.compile(
+    r"^(-?\d{4,}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
+    r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$", re.IGNORECASE)
+
+
+def _nps_date(date: str) -> str:
+    """ISO 8601 date, also with an astronomical year ('-0043-03-15', as
+    tap-smartwire sends a BC date) -> NPS date text ('0044-03-15 BC')."""
+    if date.startswith("-") or date.startswith("0000-"):
+        y, rest = date.lstrip("-").split("-", 1)
+        year = -int(y) if date.startswith("-") else 0
+        return "%04d-%s BC" % (1 - year, rest)
+    return date
+
+
+def _nps_timestamp(v: str) -> str:
+    """ISO 8601 date-time -> NPS timestamp text in UTC. NPS rejects the "T"
+    and the zone suffix that real taps send (Issue #444)."""
+    m = _TS_RE.match(v.strip())
+    if not m:
+        return v      # let NPS judge other forms; its error names the value
+    date, clock, zone = m.groups()
+    if zone and zone.upper() != "Z" and not date.startswith("-"):
+        frac = ""
+        if "." in clock:
+            clock, frac = clock.split(".", 1)
+        if clock.count(":") == 1:
+            clock += ":00"
+        z = zone.replace(":", "")
+        off = _dt.timedelta(hours=int(z[1:3]), minutes=int(z[3:5] or 0))
+        local = _dt.datetime.fromisoformat(f"{date}T{clock}")
+        utc = local - off if z[0] == "+" else local + off
+        return utc.strftime("%Y-%m-%d %H:%M:%S") + ("." + frac if frac else "")
+    nd = _nps_date(date)
+    if nd.endswith(" BC"):
+        return nd[:-3] + " " + clock + " BC"
+    return f"{date} {clock}"
+
+
+def _bind(col: str, typ: str, v: Any) -> Any:
+    """Check and convert one value before the INSERT. A value that the
+    column cannot hold raises a clear error. It never loses digits in
+    silence and never puts a long value into the error text."""
+    if v is None:
+        return None
+    if typ == _NUM_TYPE and not isinstance(v, bool):
+        d = _decimal.Decimal(str(v))
+        ctx = _decimal.Context(prec=100)   # NUMERIC(38,10) needs 38 digits
+        if d.is_finite() and d != d.quantize(
+                _decimal.Decimal(1).scaleb(-_NUM_SCALE), context=ctx):
+            raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
+                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+        return d
+    if typ == "timestamp" and isinstance(v, str):
+        return _nps_timestamp(v)
+    if typ == "date" and isinstance(v, str):
+        return _nps_date(v.strip())
+    if typ.startswith("nvarchar(") and isinstance(v, str):
+        width = int(typ[9:-1])
+        if len(v) > width:
+            raise ValueError(f"column {col}: value of {len(v)} characters is "
+                             f"longer than {typ}")
+    return v
 
 
 class _Stream:
-    """Per-stream loading state: column order, types, and a pending batch."""
-    __slots__ = ("table", "cols", "types", "batch")
+    """Per-stream loading state: column order, types, keys, pending batch."""
+    __slots__ = ("table", "cols", "types", "keys", "batch")
 
-    def __init__(self, table: str, props: Dict[str, Any]):
+    def __init__(self, table: str, props: Dict[str, Any], keys: List[str]):
         self.table = table
         self.cols = list(props.keys())
-        self.types = {c: _sql_type(props[c]) for c in self.cols}
+        plain = [c for c in self.cols
+                 if _sql_type(props[c]).startswith("nvarchar")
+                 and not isinstance(props[c].get("maxLength"), int)]
+        width = max(1, min(_MAX_NVARCHAR, _ROW_CHAR_BUDGET // max(1, len(plain))))
+        self.types = {c: _sql_type(props[c], width) for c in self.cols}
+        self.keys = keys
         self.batch: List[Dict[str, Any]] = []
 
 
+def _col(c: str) -> str:
+    """NPS folds unquoted names to upper case. Columns were quoted with the
+    tap's case ("id"), so a later `select id` failed (Issue #444). Quote the
+    upper-case name: it matches an unquoted reference and still allows a
+    reserved word as a name."""
+    return '"%s"' % c.upper()
+
+
 class Target:
+    """Loads the Singer stream. The whole run is one transaction, committed
+    at each STATE and at the end, so a failure leaves no partial batch.
+
+    Load mode per stream: with key_properties, a RECORD replaces the row
+    with the same key (DELETE then INSERT). Without key_properties, the
+    RECORDs are appended, and a second run of the same input adds the rows
+    again (documented in the README)."""
+
     def __init__(self, conn, schema_prefix: str = "", batch_size: int = _DEFAULT_BATCH):
         self._conn = conn
         self._prefix = schema_prefix
         self._batch_size = batch_size
         self._streams: Dict[str, _Stream] = {}
+        self._in_tx = False
 
     def _qualified(self, name: str) -> str:
         # Netezza folds unquoted identifiers to upper case; keep tables
         # unquoted so the stored name matches what a tap re-reads.
         base = name.replace('"', "")
         return f"{self._prefix}{base}"
+
+    async def _begin(self) -> None:
+        if not self._in_tx:
+            await self._conn.execute("BEGIN")
+            self._in_tx = True
+
+    async def commit(self) -> None:
+        await self.flush_all()
+        if self._in_tx:
+            await self._conn.execute("COMMIT")
+            self._in_tx = False
+
+    async def rollback(self) -> None:
+        if self._in_tx:
+            self._in_tx = False
+            await self._conn.execute("ROLLBACK")
 
     async def handle(self, msg: Dict[str, Any]) -> None:
         kind = msg.get("type")
@@ -105,28 +230,44 @@ class Target:
         elif kind == "RECORD":
             await self._on_record(msg)
         elif kind == "STATE":
-            # flush everything so the bookmark we echo is truthful
-            await self.flush_all()
+            # commit everything so the bookmark we echo is truthful
+            await self.commit()
             sys.stdout.write(json.dumps(msg) + "\n")   # targets re-emit STATE
             sys.stdout.flush()
         # ACTIVATE_VERSION and other message types are ignored by design.
 
     async def _on_schema(self, msg: Dict[str, Any]) -> None:
+        await self._begin()
         name = _safe_ident(msg["stream"])
         props = {_safe_ident(c): t for c, t in
                  msg["schema"].get("properties", {}).items()}
-        st = _Stream(self._qualified(name), props)
+        upper = [c.upper() for c in props]
+        if len(set(upper)) != len(upper):
+            raise ValueError(f"stream {name}: column names differ only in case")
+        keys = [_safe_ident(k) for k in msg.get("key_properties", []) or []]
+        for k in keys:
+            if k.upper() not in upper:
+                raise ValueError(f"stream {name}: key property {k} is not a column")
+        st = _Stream(self._qualified(name), props, keys)
+        if name in self._streams:
+            await self._flush(self._streams[name])
         self._streams[name] = st
-        cols_ddl = ", ".join(f'"{c}" {st.types[c]}' for c in st.cols)
-        # CREATE only if absent — a resumed pipeline reuses the table.
-        try:
-            await self._conn.execute(f'CREATE TABLE {st.table} ({cols_ddl})')
-        except smartwire_async.SmartWireError as e:
-            if "already exists" not in str(e).lower():
-                raise
+        res = await self._conn.query_params(
+            "SELECT 1 FROM _v_table WHERE tablename = UPPER(?) LIMIT 1", [st.table])
+        if res.rows:
+            # A resumed pipeline reuses the table. Fail now, not at the
+            # first INSERT, when the table lacks a column of the stream.
+            collist = ", ".join(_col(c) for c in st.cols)
+            await self._conn.query(f"SELECT {collist} FROM {st.table} LIMIT 0")
+        else:
+            cols_ddl = ", ".join(f"{_col(c)} {st.types[c]}" for c in st.cols)
+            await self._conn.execute(f"CREATE TABLE {st.table} ({cols_ddl})")
 
     async def _on_record(self, msg: Dict[str, Any]) -> None:
-        st = self._streams[msg["stream"]]
+        st = self._streams.get(msg.get("stream"))
+        if st is None:
+            raise ValueError(f"RECORD for stream {msg.get('stream')!r} before "
+                             f"its SCHEMA message")
         st.batch.append(msg["record"])
         if len(st.batch) >= self._batch_size:
             await self._flush(st)
@@ -134,13 +275,24 @@ class Target:
     async def _flush(self, st: _Stream) -> None:
         if not st.batch:
             return
-        collist = ", ".join(f'"{c}"' for c in st.cols)
+        await self._begin()
+        collist = ", ".join(_col(c) for c in st.cols)
         placeholders = ", ".join("?" for _ in st.cols)
         sql = f"INSERT INTO {st.table} ({collist}) VALUES ({placeholders})"
+        delete = None
+        if st.keys:
+            where = " AND ".join(f"{_col(k)} = ?" for k in st.keys)
+            delete = f"DELETE FROM {st.table} WHERE {where}"
         for rec in st.batch:
+            if delete:
+                kv = [_bind(k, st.types[k], rec.get(k)) for k in st.keys]
+                if any(v is None for v in kv):
+                    raise ValueError(f"stream {st.table}: RECORD has no value "
+                                     f"for a key property")
+                await self._conn.query_params(delete, kv)
             # bind by column order; missing keys -> NULL. query_params does
             # the injection-safe quoting.
-            params = [rec.get(c) for c in st.cols]
+            params = [_bind(c, st.types[c], rec.get(c)) for c in st.cols]
             await self._conn.query_params(sql, params)
         st.batch = []
 
@@ -167,8 +319,15 @@ async def _run(cfg: Dict[str, Any], stream) -> None:
             line = line.strip()
             if not line:
                 continue
-            await target.handle(json.loads(line))
-        await target.flush_all()
+            # parse_float=Decimal keeps every digit of a JSON number.
+            await target.handle(json.loads(line, parse_float=_decimal.Decimal))
+        await target.commit()
+    except BaseException:
+        try:
+            await target.rollback()
+        except Exception as e:                 # keep the first error
+            sys.stderr.write(f"target-smartwire: rollback failed: {e}\n")
+        raise
     finally:
         await conn.close()
 
