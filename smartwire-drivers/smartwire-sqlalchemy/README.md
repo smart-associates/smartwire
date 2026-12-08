@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.4`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.5`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -27,8 +27,8 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.20-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.4-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.21-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl
 ```
 
 ```python

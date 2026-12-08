@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.4`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.5`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.20-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.4-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.21-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl
 ```
 
 ```python
@@ -166,3 +166,9 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.5 (December 2026) — release 0.2.8 (#220)
+
+- `Session` and `engine.begin()` rollback undoes the work after the first commit (#157). `do_begin` sends nothing and keeps the mode, so `isolation_level="AUTOCOMMIT"` is honoured; the driver sends `BEGIN` itself before the first statement.
+- The dialect detects a dead connection (`is_disconnect`, #186), so the pool drops it.
+- Built against smartwire-python 1.17.6+smart.21.

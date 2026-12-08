@@ -15,10 +15,10 @@ project name is used as the identity of anything shipped.
 
 | Deliverable | Directory | Origin | What it is | Live E2E |
 |---|---|---|---|---|
-| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.20) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
-| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.4) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
+| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.21) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.5) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
 | **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.10) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
-| **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.10) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
+| **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.11) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
 | **Rust** (crate `smartwire`, lib `smartwire_rs`) | `smartwire-rust` | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
 | **.NET** (`SmartAssociates.SmartWire`) | `smartwire-dotnet` | Clean-room | Pure managed ADO.NET provider | ✅ both gens |
