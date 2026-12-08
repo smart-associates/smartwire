@@ -40,6 +40,29 @@ Transactions, empty SQL and several statements (#237):
   `ROLLBACK` to end the transaction.
 - `COMMIT` of a failed transaction sends `ROLLBACK` and returns
   `{:error, "the transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`.
+- The outcome of a `COMMIT` sent as SQL text (#254), also when it is not the
+  first statement of the text:
+  - The server answers `COMMIT` with the tag `ROLLBACK`: `{:error, "the
+    transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`. A
+    rolled-back `COMMIT` is reported even when a later statement of the text
+    fails or the link then drops.
+  - The link drops before the answer to `COMMIT`: `{:error, "commit outcome
+    unknown: ... (SQLSTATE 08007); ..."}`. The `COMMIT` may have committed.
+    The driver sends nothing more on that link. Check the data.
+  - The link drops after the tag `COMMIT`: the error says that this `COMMIT`
+    committed.
+  - A call on a connection that is already closed sends nothing and returns
+    `{:error, "connection is closed"}`.
+  - To find the `COMMIT` statements of a text, the driver splits it as NPS
+    does: `'...'` literals (a backslash is no escape), `"..."` identifiers,
+    `--` comments, nested `/* */` comments, and a `BEGIN_PROC ... END_PROC`
+    body after `CREATE [OR REPLACE] PROCEDURE`. When it is not sure, it uses
+    only the first statement. It can miss a 40000 then, but never invent one.
+  - NPS refuses `END` and `ABORT` as syntax errors (live, NPS 7.2 and 11.2),
+    so the driver gives them no `COMMIT` or `ROLLBACK` meaning.
+  - A timeout whose cancel request comes after the statement completed: the
+    error says that the outcome is unknown. In a transaction the changes of
+    that statement stay until `COMMIT` or `ROLLBACK`.
 - An empty or blank SQL text returns `{:error, "empty SQL statement: ..."}`.
   The driver sends nothing. A text with only `;` or only comments goes to
   the server and gives an empty result (`query_multi/2` gives `[]`), as in

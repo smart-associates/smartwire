@@ -363,7 +363,7 @@ defmodule SmartWire do
         # raises as before.
         if Process.get({__MODULE__, :busy}) do
           cancel_then_close(conn)
-          {:error, "#{Exception.message(e)}; the connection is closed"}
+          {:error, "#{commit_outcome(Exception.message(e))}; the connection is closed"}
         else
           reraise e, __STACKTRACE__
         end
@@ -443,7 +443,7 @@ defmodule SmartWire do
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query, :results, :stmt_err, :server_err],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :in_query, :results, :stmt_err, :server_err, :co],
         do: Process.delete({__MODULE__, k})
 
     if st do
@@ -480,9 +480,21 @@ defmodule SmartWire do
         ""
       end
 
-    {:error,
-     "timeout: the statement ran longer than #{conn.timeout} ms and was cancelled" <>
-       if(server_msg, do: " (#{server_msg})", else: "") <> rolled}
+    # (#254) No error from the server: the cancel came after the statement
+    # completed, so the statement may have run to its end. Inside a
+    # transaction its changes stay, and a later COMMIT commits them. The
+    # error must not say only "cancelled".
+    what =
+      if server_msg,
+        do: " and was cancelled (#{server_msg})",
+        else:
+          "; the driver sent a cancel request, but the server reported no cancel, so the " <>
+            "statement may have run to its end: its outcome is unknown" <>
+            if(tx_open?(conn),
+              do: ". The transaction stays open: roll it back if you do not want its changes",
+              else: "")
+
+    {:error, "timeout: the statement ran longer than #{conn.timeout} ms" <> what <> rolled}
   end
 
   defp rollback_needed?(sql, tag) do
@@ -507,6 +519,90 @@ defmodule SmartWire do
     end
 
     t
+  end
+
+  # ---- the outcome of a COMMIT (#254) ------------------------------------------
+
+  @commit_rolled_back "the transaction was rolled back, not committed: the server answered COMMIT " <>
+                        "with the tag ROLLBACK (SQLSTATE 40000)"
+  @commit_unknown "commit outcome unknown: the link was lost before the server answered COMMIT, so " <>
+                    "the server may or may not have committed; the driver sent no ROLLBACK. Check " <>
+                    "the data before you run the transaction again (SQLSTATE 08007)"
+  @commit_done "the server answered COMMIT with the tag COMMIT before the link was lost, so that " <>
+                 "COMMIT committed"
+
+  # Statements before a COMMIT that cannot send tags of their own. After any
+  # other statement (a SELECT or CALL of a procedure), the tag count may not
+  # match the statement count, so a ROLLBACK tag is not taken as the answer
+  # to a later COMMIT: miss, never invent a 40000.
+  @plain_kws ~w(INSERT UPDATE DELETE BEGIN START COMMIT ROLLBACK SET CREATE DROP ALTER TRUNCATE GRANT REVOKE COMMENT)
+
+  # (#254) The record of one send: what the text holds and what its answer
+  # said so far. run_query/2 starts it, the tags fill it, and
+  # commit_outcome/1 turns it into the reported error.
+  defp co_reset do
+    Process.put({__MODULE__, :co}, %{
+      sent: false, z_seen: false, kws: :unknown, first_commit: false, tags: 0,
+      commit_tags: 0, count_bad: false, commit_err: nil
+    })
+  end
+
+  defp co, do: Process.get({__MODULE__, :co}) || (co_reset(); Process.get({__MODULE__, :co}))
+  defp co_put(kv), do: Process.put({__MODULE__, :co}, Map.merge(co(), Map.new(kv)))
+
+  # Keep the FIRST rolled-back COMMIT of the text: it is reported even when a
+  # later statement fails or the link then drops.
+  defp co_commit_err(msg), do: unless(co().commit_err, do: co_put(commit_err: msg))
+
+  # A command tag closes one statement. It moves the transaction state and
+  # checks the answer of a COMMIT.
+  defp on_tag(conn, tag) do
+    t = note_tx_tag(conn, tag)
+    c = co()
+    head = t |> String.split() |> List.first()
+    co_put(tags: c.tags + 1, commit_tags: c.commit_tags + if(head == "COMMIT", do: 1, else: 0))
+    # The server rolled back instead of the COMMIT (a server-side abort that
+    # the driver did not see). Before #254 this read as success.
+    if head == "ROLLBACK" and answers_commit?(c, c.tags), do: co_commit_err(@commit_rolled_back)
+    t
+  end
+
+  defp answers_commit?(c, idx) do
+    cond do
+      idx == 0 and c.first_commit ->
+        true
+
+      is_list(c.kws) and not c.count_bad and Enum.at(c.kws, idx) == "COMMIT" ->
+        c.kws |> Enum.take(idx) |> Enum.all?(&(&1 in @plain_kws))
+
+      true ->
+        false
+    end
+  end
+
+  # A COMMIT of the text that has no answer yet.
+  defp unanswered_commit?(c) do
+    if is_list(c.kws) and not c.count_bad,
+      do: Enum.count(c.kws, &(&1 == "COMMIT")) > c.commit_tags,
+      else: c.first_commit and c.commit_tags == 0
+  end
+
+  # (#254) The error that a failed send reports. A rolled-back COMMIT comes
+  # first, whatever failed after it. A link lost before 'Z' with a COMMIT
+  # that has no answer is 08007: the COMMIT may have committed, so the error
+  # must say neither "rolled back" nor "failed". A COMMIT tag before the loss
+  # means that COMMIT committed. Nothing is sent on the lost link.
+  defp commit_outcome(msg) do
+    c = co()
+
+    cond do
+      not c.sent -> msg
+      c.commit_err -> if String.contains?(msg, c.commit_err), do: msg, else: c.commit_err <> "; then: " <> msg
+      c.z_seen -> msg
+      unanswered_commit?(c) -> @commit_unknown <> "; " <> msg
+      c.commit_tags > 0 -> msg <> " (" <> @commit_done <> ")"
+      true -> msg
+    end
   end
 
   defp set_tx(%{state: nil}, _open, _failed), do: :ok
@@ -567,6 +663,112 @@ defmodule SmartWire do
   end
 
   defp skip_lead(rest), do: rest
+
+  # (#254) The first keyword of each statement of a SQL text, upper case, in
+  # order ("" when a statement starts with no word), or :unknown. The driver
+  # uses the list only to find the COMMIT statements of a text: a ROLLBACK tag
+  # in answer to COMMIT (40000), and a COMMIT that has no answer when the link
+  # drops (08007). So a doubt must give :unknown, never a guess: then the
+  # driver can only miss a 40000, never invent one.
+  #
+  # The lexical rules are those of NPS: '...' literals and "..." identifiers
+  # with a doubled quote as the escape (a backslash is no escape on NPS),
+  # -- comments, NESTED /* */ comments (NPS accepts them), and an NZPLSQL body
+  # from BEGIN_PROC to END_PROC only after CREATE [OR REPLACE] PROCEDURE. An
+  # E'...' literal, an unterminated literal or comment, and BEGIN_PROC
+  # anywhere else give :unknown. A statement with only blanks and comments
+  # gives no entry: the server sends no tag for it.
+  @doc false
+  def statement_keywords(sql) when is_binary(sql) do
+    lex(sql, new_stmt(), [])
+  catch
+    :unknown -> :unknown
+  end
+
+  def statement_keywords(_sql), do: :unknown
+
+  defp new_stmt, do: %{words: [], nwords: 0, content: false, body: false}
+
+  defp lex(<<>>, st, acc) do
+    if st.body, do: throw(:unknown)
+    Enum.reverse(end_stmt(st, acc))
+  end
+
+  defp lex(<<"--", r::binary>>, st, acc) do
+    case :binary.split(r, "\n") do
+      [_, rest] -> lex(rest, st, acc)
+      [_] -> lex(<<>>, st, acc)
+    end
+  end
+
+  defp lex(<<"/*", r::binary>>, st, acc), do: lex(skip_block(r, 1), st, acc)
+
+  defp lex(<<q, r::binary>>, st, acc) when q in [?', ?"] do
+    lex(skip_quoted(r, q), %{st | content: true}, acc)
+  end
+
+  defp lex(<<?;, r::binary>>, %{body: false} = st, acc), do: lex(r, new_stmt(), end_stmt(st, acc))
+
+  defp lex(<<c, _::binary>> = b, st, acc) when c in ?a..?z or c in ?A..?Z or c == ?_ do
+    {word, rest} = take_word(b, 0)
+    up = ascii_upcase(word)
+    # E'...' may hold backslash escapes: its end is not certain.
+    if up == "E" and match?(<<?', _::binary>>, rest), do: throw(:unknown)
+    lex(rest, add_word(st, up), acc)
+  end
+
+  defp lex(<<c, r::binary>>, st, acc) when c in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v], do: lex(r, st, acc)
+  defp lex(<<_, r::binary>>, st, acc), do: lex(r, %{st | content: true}, acc)
+
+  defp take_word(b, n) do
+    case b do
+      <<_::binary-size(n), c, _::binary>>
+      when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c in [?_, ?$] ->
+        take_word(b, n + 1)
+
+      <<word::binary-size(n), rest::binary>> ->
+        {word, rest}
+    end
+  end
+
+  defp add_word(%{body: true} = st, "END_PROC"), do: %{st | body: false}
+  defp add_word(%{body: true} = st, _word), do: st
+
+  defp add_word(st, "BEGIN_PROC") do
+    case Enum.reverse(st.words) do
+      ["CREATE", "PROCEDURE" | _] -> %{st | body: true}
+      ["CREATE", "OR", "REPLACE", "PROCEDURE" | _] -> %{st | body: true}
+      _ -> throw(:unknown)
+    end
+  end
+
+  defp add_word(st, word) do
+    # Only the first four words matter (CREATE OR REPLACE PROCEDURE).
+    words = if st.nwords < 4, do: [word | st.words], else: st.words
+    %{st | words: words, nwords: st.nwords + 1, content: true}
+  end
+
+  defp end_stmt(%{content: false}, acc), do: acc
+  defp end_stmt(st, acc), do: [List.last(st.words) || "" | acc]
+
+  defp skip_block(<<>>, _depth), do: throw(:unknown)
+  defp skip_block(<<"*/", r::binary>>, 1), do: r
+  defp skip_block(<<"*/", r::binary>>, d), do: skip_block(r, d - 1)
+  defp skip_block(<<"/*", r::binary>>, d), do: skip_block(r, d + 1)
+  defp skip_block(<<_, r::binary>>, d), do: skip_block(r, d)
+
+  defp skip_quoted(b, q) do
+    case :binary.match(b, <<q>>) do
+      :nomatch ->
+        throw(:unknown)
+
+      {i, 1} ->
+        case b do
+          <<_::binary-size(i), ^q, ^q, rest::binary>> -> skip_quoted(rest, q)
+          <<_::binary-size(i), ^q, rest::binary>> -> rest
+        end
+    end
+  end
 
   # (#237) Only blanks: NPS answers with EmptyQueryResponse. That is never what
   # the caller meant (an empty variable, a bad split), so the driver refuses it.
@@ -1080,6 +1282,7 @@ defmodule SmartWire do
   # Returns one %Result{} per statement, in order, or raises Error.
   defp run_query(conn, sql) do
     Process.delete({__MODULE__, :server_err})
+    co_reset()
     if blank_sql?(sql), do: raise(Error, message: "empty SQL statement: nothing was sent to the server")
 
     # (#237) In a failed transaction NPS ignores every statement and still
@@ -1092,10 +1295,12 @@ defmodule SmartWire do
           run_query(conn, "ROLLBACK")
         rescue
           e in Error ->
+            # (#254) The server never commits an aborted transaction, and a
+            # lost session ends it too: the result is a rollback either way.
             raise Error,
               message:
-                "COMMIT refused: the transaction failed, and the ROLLBACK sent in its place " <>
-                  "failed too: #{e.message}"
+                "the transaction was rolled back, not committed: a statement in it failed, and the " <>
+                  "ROLLBACK sent in place of COMMIT failed too: #{e.message} (SQLSTATE 40000)"
         end
 
         raise Error,
@@ -1107,6 +1312,8 @@ defmodule SmartWire do
 
     # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
     transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
+    # (#254) Only now can a COMMIT of this text have reached the server.
+    co_put(sent: true, kws: statement_keywords(sql), first_commit: first_keyword_is?(sql, "COMMIT"))
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
     # (#237) the finished statements of this text, newest first, and the
@@ -1115,7 +1322,11 @@ defmodule SmartWire do
     Process.delete({__MODULE__, :stmt_err})
     recv_loop(conn, nil, nil, -1, nil)
   rescue
-    e in Error ->
+    e0 in Error ->
+      # (#254) Add the COMMIT outcome first: the ROLLBACK below starts a new
+      # record.
+      e = %{e0 | message: commit_outcome(e0.message)}
+
       # (#237) The server answered COMMIT itself with an error while the
       # transaction is still open by the tags. NPS (like PostgreSQL) ends the
       # transaction there; send ROLLBACK (as JDBC #140 and C #153), so that
@@ -1138,6 +1349,12 @@ defmodule SmartWire do
       end
   end
 
+  # (#254) A message that ends the answer of the statement, at 'Z'.
+  defp at_ready do
+    co_put(z_seen: true)
+    Process.delete({__MODULE__, :busy})
+  end
+
   # The response loop. State: result | dbos descriptor | update count |
   # open unload file. Each message is [ctrl byte][4-byte marker][...].
   defp recv_loop(conn, res, dbos, count, unload) do
@@ -1148,7 +1365,7 @@ defmodule SmartWire do
       ?Z ->
         # ReadyForQuery: length (always 0) + empty body — statement done
         read_body(conn)
-        Process.delete({__MODULE__, :busy})
+        at_ready()
 
         # A containment refusal is raised only now: raising where it happened
         # would leave the connection out of phase for the next statement.
@@ -1161,8 +1378,13 @@ defmodule SmartWire do
         if res, do: push_result(res, count)
 
         case Process.delete({__MODULE__, :stmt_err}) do
-          nil -> Process.delete({__MODULE__, :results}) |> Enum.reverse()
-          msg -> raise Error, message: msg
+          # (#254) a rolled-back COMMIT of the text is an error, never success
+          nil ->
+            if c = co().commit_err, do: raise(Error, message: c)
+            Process.delete({__MODULE__, :results}) |> Enum.reverse()
+
+          msg ->
+            raise Error, message: msg
         end
 
       ?I ->
@@ -1172,6 +1394,9 @@ defmodule SmartWire do
         # the stream, so every later call read the answer of the call before
         # it. It gives no result.
         read_body(conn)
+        # (#254) An empty statement inside a text: the tags may no longer
+        # match the statements, so the statement list is not used.
+        if co().kws != [], do: co_put(count_bad: true)
         recv_loop(conn, res, dbos, count, unload)
 
       ?T ->
@@ -1236,7 +1461,7 @@ defmodule SmartWire do
         # (#237) Each tag closes one statement (live: "SELECT 1; SELECT 2"
         # gives P T D C P T D C Z). The tag "*ABORT STATE*" means that the
         # server ignored the statement: it must never read as success.
-        case note_tx_tag(conn, tag) do
+        case on_tag(conn, tag) do
           "*ABORT STATE*" ->
             unless Process.get({__MODULE__, :stmt_err}),
               do: Process.put({__MODULE__, :stmt_err}, "the server ignored the statement: " <> @aborted_msg)
@@ -1349,8 +1574,8 @@ defmodule SmartWire do
       r == ?I -> read_body(conn); drain_to_ready(conn)
       true ->
         body = read_body(conn)
-        if r == ?C, do: note_tx_tag(conn, body |> :binary.split(<<0>>) |> hd())
-        if r == ?Z, do: Process.delete({__MODULE__, :busy})
+        if r == ?C, do: on_tag(conn, body |> :binary.split(<<0>>) |> hd())
+        if r == ?Z, do: at_ready()
         if r == ?Z, do: :ok, else: drain_to_ready(conn)
     end
   end
