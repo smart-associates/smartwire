@@ -425,7 +425,11 @@ class IdaDataBase(object):
             except Exception as e:
                 raise IdaDataBaseError(str(e))
             try:
-                self.ida_query("select count(*) from _V_OBJECT")
+                # Smart Associates (#437): _v_dual needs no right. Upstream
+                # read _V_OBJECT, which a least-privilege user cannot read
+                # ("Permission denied on _T_OBJECT"), so that user could not
+                # connect. Db2 has no _v_dual, so the probe still tells them apart.
+                self.ida_query("select count(*) from _v_dual")
                 self._database_system = 'netezza'
             except  Exception as e1:
                 # Smart Associates (#259): the failed Netezza probe marks a
