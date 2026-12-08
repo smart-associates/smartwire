@@ -400,7 +400,7 @@ end
 # Offline tests that have no step of their own in .github/workflows/ci.yml
 # run here, so CI runs them. Each one runs in its own process because each
 # one loads its own copy of the module.
-for t in ("tx_state_237_test.jl",)
+for t in ("tx_state_237_test.jl", "connect_errors_238_test.jl")
     Base.run(`$(Base.julia_cmd()) --project=$(dirname(@__DIR__)) $(joinpath(@__DIR__, t))`)
 end
 

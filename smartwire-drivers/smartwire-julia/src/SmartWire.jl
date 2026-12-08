@@ -306,7 +306,43 @@ four rounds of guessing before the real cause (visible in that discarded
 text) was found by hand. Reused at every handshake/auth "unexpected frame"
 site below.
 """
-read_error_body(c::Connection) = strip(split(String(read_body(c)), '\0')[1])
+function read_error_body(c::Connection)
+    # (#238) The text after a handshake 'E' arrives in three shapes (live
+    # NPS 7.2 and 11.2): unframed text up to a NUL (the secure-session
+    # refusal, a bad password); [marker 0x00000000][int32 length][text] (a
+    # wrong database name, after the login); and [int32 length][text]. The
+    # old readers assumed one shape: "Incorrect request type" read as a
+    # length gave "length 1231971183 out of range", and a one-read take of
+    # the buffered bytes gave "" or "P". Unframed text never starts with a
+    # NUL, and a length below 16 MiB always does, so the first bytes decide.
+    b1 = read_byte(c)
+    body = if b1 != 0x00
+        buf = UInt8[b1]
+        while buf[end] != 0x00 && length(buf) < MAX_HANDSHAKE_ERROR
+            b = try
+                read_byte(c)
+            catch e
+                # The server may close after the text with no NUL: keep it.
+                e isa SmartWireError || rethrow()
+                break
+            end
+            push!(buf, b)
+        end
+        buf
+    else
+        rest = read_n(c, 3)
+        if all(==(0x00), rest)
+            read_body(c)                                   # marker, then length
+        else
+            read_n(c, ntoh(reinterpret(Int32, vcat(UInt8[0x00], rest))[1]))
+        end
+    end
+    text = strip(split(String(body), '\0')[1])
+    # An empty text must still say that the server gave no reason.
+    isempty(text) ? "the server gave no reason" : text
+end
+
+const MAX_HANDSHAKE_ERROR = 65536
 
 function expect_n(c::Connection, step::String)
     r = read_byte(c)
@@ -478,6 +514,15 @@ function connect(; host::String, database::String, user::String,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false)
+    # (#238) Check security_level before any I/O. A value outside 0..3 reached
+    # the server, which answered with an unframed error the driver misread as
+    # "malformed server message: length 1231971183"; -1 connected in
+    # cleartext. A Bool is an Integer in Julia, but `true` is not a level.
+    if security_level isa Bool || !(0 <= security_level <= 3)
+        throw(SmartWireError("security_level must be an integer from 0 to 3 (0 prefer " *
+            "unsecured, 1 only unsecured, 2 prefer TLS, 3 only TLS), got " *
+            "$(repr(security_level)); nothing was sent"))
+    end
     if require_forward_secrecy
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -550,7 +595,9 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         upgrade_tls!(c, ssl_verify, ssl_root_cert)
         check_forward_secrecy!(c, require_forward_secrecy)
     elseif sec == UInt8('E')
-        throw(SmartWireError("secure_session: authentication failed: $(read_error_body(c)) (frame 'E', security_level $security_level)"))
+        # (#238) This is the answer to the TLS request, not to a login.
+        throw(SmartWireError("secure_session: the server refused security_level " *
+            "$security_level: $(read_error_body(c)) (frame 'E')"))
     elseif sec != UInt8('N')
         throw(SmartWireError("secure_session: byte $sec (security_level $security_level)"))
     end
@@ -628,14 +675,15 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
             c.has_key = true
         elseif r == UInt8('Z'); break
         elseif r == UInt8('E')
-            # One partial read, NOT read_n(64): the error body is unframed
-            # and usually shorter than 64 bytes, so an exact read either
-            # failed ("connection closed mid-message", losing the server's
-            # reason) or blocked. Same approach as the C port's single
-            # short read.
-            buffered(c) == 0 && fill_buf!(c, 1)
-            e = String(take_buf!(c, buffered(c)))
-            throw(SmartWireError("authentication failed: " * strip(split(e, '\0')[1])))
+            # (#238) Not one partial read: that took only the bytes already
+            # buffered, often ONE byte, so a wrong database gave "" and a bad
+            # password gave "P". read_error_body reads the whole text in each
+            # of its shapes. The database and user name the request, so an
+            # empty server reason still says what was refused.
+            why = read_error_body(c)
+            throw(SmartWireError("authentication failed for user '$user' on database " *
+                "'$database': $why" * (why == "the server gave no reason" ?
+                " (the database may not exist, or the user has no access to it)" : "")))
         end
     end
 

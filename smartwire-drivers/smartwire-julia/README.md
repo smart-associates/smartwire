@@ -65,6 +65,11 @@ returns one `Result` per statement, in order. When statement k fails, the
 `SmartWireError` holds the results of statements 1 to k-1 in its `results`
 field.
 
+Connect errors (#238): `security_level` must be an integer from 0 to 3. Any
+other value (also a `Bool`) throws before any network I/O. A refused login
+shows the full server text, for example `Database "X" does not exist.` or
+`Password authentication failed for user 'U'`, with the user and database.
+
 TLS floor (#179): the driver offers TLS 1.2 and later only, at OpenSSL
 security level 1. Both NPS 7.2 and NPS 11.2 refuse TLS 1.0 and 1.1. A stock
 NPS 7.x certificate (RSA 1024, MD5 signature) still connects with
