@@ -1428,11 +1428,36 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	}
 	if logSuffix != "" {
 		fullpath = fullpath + logSuffix
-		logTarget := cn.checkedExtTabPath(fullpath)
-		if logTarget == "" {
-			logTarget = os.DevNull
+		// #333: with localdatadir set, the server's log directory (/tmp by
+		// default) lies outside it. Containment would refuse it and fail a
+		// load that committed. Write the same base name inside localdatadir
+		// instead. A log file is a courtesy: if it cannot be written, skip it
+		// with a WARNING and a notice, and never fail the load.
+		if cfg := cn.opts["localdatadir"]; cfg != "" {
+			fullpath = filepath.Join(cfg, filepath.Base(fullpath))
 		}
-		fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
+		prevRefused := cn.extRefused
+		logTarget := cn.checkedExtTabPath(fullpath)
+		if logTarget != "" {
+			fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
+		}
+		// openExtTabSink records a refusal and hands back /dev/null with no
+		// error, so a changed extRefused is the refusal signal.
+		if logTarget == "" || err != nil || cn.extRefused != prevRefused {
+			why := cn.extRefused
+			if err != nil {
+				why = err.Error()
+			}
+			cn.extRefused = prevRefused // a log problem must not fail the load
+			if fh != nil {
+				fh.Close()
+			}
+			fh, err = nil, nil
+			status = false
+			msg := fmt.Sprintf("the server's log file %q was not written: %s", fullpath, why)
+			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+			cn.addNotice("WARNING: " + msg)
+		}
 	} else {
 		// An unknown log type: drain the stream and write nothing (fh stays nil).
 		status = false
