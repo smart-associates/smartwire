@@ -42,6 +42,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.ExtLoadFrame292Test
   biz.smartassociates.smartwire.jdbc.proto.KeepAlive257Test
   biz.smartassociates.smartwire.jdbc.KeepAliveParams257Test
+  biz.smartassociates.smartwire.jdbc.Meta281Test
   biz.smartassociates.smartwire.jdbc.proto.ExtTabLinkTest
   biz.smartassociates.smartwire.jdbc.proto.DbosDescriptorBoundsTest
   biz.smartassociates.smartwire.jdbc.proto.ServerLengthBoundsTest
@@ -91,6 +92,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.proto.ExtLoad292E2E:SMARTWIRE_TEST_HOSTS"
   # #257: TCP keepalive on by default, the properties, off, and under TLS (options read back).
   "biz.smartassociates.smartwire.jdbc.KeepAlive257E2E:SMARTWIRE_TEST_HOSTS"
+  # #281: ResultSetMetaData precision, scale and display size from the row typmod.
+  "biz.smartassociates.smartwire.jdbc.Meta281E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

@@ -198,6 +198,18 @@ silent wrong answer. The current edges are scrollable cursors and updatable
 result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
 time by default. For a large INSERT batch, see the opt-in fast path below.
 
+- **REAL denormals.** NPS accepts no SQL text form of a REAL denormal, for
+  example `Float.MIN_VALUE` (1.4E-45). Every form gives "underflow" (live,
+  NPS 7.2 and 11.2), so `setFloat` of such a value fails in a REAL column.
+  Use a DOUBLE PRECISION column, or the batch fast path
+  (`batchExternalTable=true`), which stores the value exactly.
+- **Result column sizes (#281).** `ResultSetMetaData.getPrecision`,
+  `getScale` and `getColumnDisplaySize` come from the row descriptor: the
+  declared NUMERIC(p,s) and the CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY
+  length. A NUMERIC that a query computes with no declared size reports 0
+  ("not known"). The row descriptor has no NOT NULL flag, so `isNullable`
+  returns `columnNullableUnknown`; `DatabaseMetaData.getColumns` gives it.
+
 ## Batch fast path (opt-in, `batchExternalTable=true`)
 
 By default a `PreparedStatement` batch runs one INSERT per row (#138). With

@@ -797,9 +797,32 @@ public final class WireConnection {
         // under the default database encoding — see Latin9 and decodeText().
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
-        query("set DateStyle to 'ISO'"); // stable, unambiguous date parsing
+        // Stable, unambiguous date parsing. #281: the same round trip also
+        // measures the typmod header. NPS adds a header to the length of
+        // CHAR/VARCHAR and to the precision and scale of NUMERIC in the row
+        // descriptor: 16 on NPS 11.2, 12 on NPS 7.2 (raw-wire probe,
+        // 2026-12-08; IBM nzgo assumes 16, so it is wrong on 7.2). A
+        // VARCHAR(1) column gives the header of THIS server, with no guess
+        // from a version number.
+        Result probe=query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE");
+        typmodHeader=typmodHeaderOf(probe);
+        if(typmodHeader<0) LOG.warning("the typmod probe gave no header; ResultSetMetaData reports precision 0 (not known) for this session");
     }
     public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
+
+    /** #281: the typmod header of this session, or -1 when not measured. */
+    int typmodHeader = -1;
+
+    /**
+     * #281: the header from the session probe, a VARCHAR(1) column: typmod - 1.
+     * -1 when the probe gave no usable modifier: the metadata then reports
+     * precision 0 ("not known"), never a guess.
+     */
+    public static int typmodHeaderOf(Result r){
+        if(r==null || r.typmods==null || r.typmods.length!=1) return -1;
+        int h=r.typmods[0]-1;
+        return h>=0 && h<=64 ? h : -1;
+    }
 
     /** CancelRequest magic (docs/session-settings.md section 7). */
     static final int CANCEL_REQUEST_CODE=80877102;
@@ -933,7 +956,16 @@ public final class WireConnection {
         public final java.util.List<String[]> rows = new java.util.ArrayList<>();
         /** #150 review M2: rows of this set that maxRows read and dropped, and the cap then. */
         public long droppedRows; public int cap;
-        public Result(String[] n, int[] o){ colNames=n; oids=o; }
+        /** #281: the type modifier of each column as the row descriptor
+         *  ('T') sent it, or null when not known. -1 means "no modifier". */
+        public final int[] typmods;
+        /** #281: the server header inside a typmod (16 on NPS 11.2, 12 on
+         *  NPS 7.2, measured once per session), or -1 when not known. */
+        public final int typmodHeader;
+        public Result(String[] n, int[] o){ this(n,o,null,-1); }
+        public Result(String[] n, int[] o, int[] m, int header){ colNames=n; oids=o; typmods=m; typmodHeader=header; }
+        /** The column shape without the rows (names, types, modifiers). */
+        public Result shape(){ return new Result(colNames,oids,typmods,typmodHeader); }
         public int cols(){ return colNames.length; }
     }
 
@@ -1324,9 +1356,11 @@ public final class WireConnection {
             }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
-                int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n];
-                for(int i=0;i<n;i++){ nm[i]=gStr(); oids[i]=(int)gI32(); gI16(); gI32(); gByte(); }
-                res=cur=new Result(nm,oids);
+                int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n]; int[] mods=new int[n];
+                // #281: keep the type modifier: it holds the length of
+                // CHAR/VARCHAR and the precision and scale of NUMERIC.
+                for(int i=0;i<n;i++){ nm[i]=gStr(); oids[i]=(int)gI32(); gI16(); mods[i]=(int)gI32(); gByte(); }
+                res=cur=new Result(nm,oids,mods,typmodHeader);
                 break;
             }
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
