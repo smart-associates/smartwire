@@ -525,6 +525,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/logfile_523_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
