@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.39`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.44`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.39-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.44-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,12 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.44 (December 2026) — SET DATESTYLE refused, relative unload name, tcp_keepalive values (#488, #466, #450)
+
+- #488: `cursor.execute()` refuses `SET DATESTYLE` (also `SET SESSION DATESTYLE` and inside a statement list) with `NotSupportedError` before it sends anything. The driver reads ISO date text only; after another style a DATE or TIMESTAMP without a table came back as `str`. Upstream: nzpy 76434bb `core.py:1322-1327`.
+- #466: with `local_data_dir`, a relative external-table file name resolves against `local_data_dir`, not the process working directory. An unload replaces an existing file (all drivers now do the same).
+- #450: `tcp_keepalive` accepts a bool or `true/false/1/0/yes/no/on/off` (any case). Before, `'no'` turned keepalive on. Any other value raises `ProgrammingError` before a socket opens.
 
 ## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
 
