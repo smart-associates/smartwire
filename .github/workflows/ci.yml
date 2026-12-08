@@ -501,6 +501,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/keepalive_windows_warn_336_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/unload_datestyle_466_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/keepalive_257_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_44_48_test.exs
