@@ -1071,11 +1071,28 @@ void smartwire_result_free(smartwire_result *r)
 
 int smartwire_ncols(const smartwire_result *r) { return r ? r->ncols : 0; }
 int smartwire_nrows(const smartwire_result *r) { return r ? r->nrows : 0; }
-const char *smartwire_col_name(const smartwire_result *r, int col) { return r->names[col]; }
-int smartwire_col_oid(const smartwire_result *r, int col) { return (int)r->oids[col]; }
-const char *smartwire_value(const smartwire_result *r, int row, int col) { return r->rows[row][col]; }
-long long smartwire_update_count(const smartwire_conn *c) { return c->update_count; }
-const char *smartwire_error(const smartwire_conn *c) { return c->err; }
+/* (#275) Every accessor accepts a NULL handle and an index out of range and
+ * returns an error value. Before, they read through the handle at once, so
+ * a binding that passed a closed (NULL) handle got a segmentation fault
+ * instead of an error (PHP #235: exit code 139). */
+const char *smartwire_col_name(const smartwire_result *r, int col)
+{
+    return r && col >= 0 && col < r->ncols ? r->names[col] : NULL;
+}
+int smartwire_col_oid(const smartwire_result *r, int col)
+{
+    return r && col >= 0 && col < r->ncols ? (int)r->oids[col] : -1;
+}
+const char *smartwire_value(const smartwire_result *r, int row, int col)
+{
+    return r && row >= 0 && row < r->nrows && col >= 0 && col < r->ncols
+           ? r->rows[row][col] : NULL;
+}
+long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
+const char *smartwire_error(const smartwire_conn *c)
+{
+    return c ? c->err : "connection handle is NULL (closed or never opened)";
+}
 const char *smartwire_result_tag(const smartwire_result *r) { return r ? r->tag : NULL; }
 long long smartwire_result_update_count(const smartwire_result *r) { return r ? r->update_count : -1; }
 
@@ -3256,6 +3273,14 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
 
     smartwire_conn *c = NULL;
     int fd = -1;
+    /* (#275) NULL arguments fail with an error, never a crash. */
+    char nobuf[8];
+    if (!errbuf || !errlen) { errbuf = nobuf; errlen = sizeof nobuf; }
+    if (!host || !database || !user) {
+        snprintf(errbuf, errlen, "smartwire connect: %s is NULL",
+                 !host ? "host" : !database ? "database" : "user");
+        return NULL;
+    }
     if (port <= 0) port = 5480;
     /* (#134 amendment) The flag demands TLS: cleartext is worse than a
      * non-forward-secret TLS session. security_level 1 never asks for TLS,
@@ -3618,6 +3643,10 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
          * were never given. */
         FAIL("Kerberos requested but the server offered password auth code %d for "
              "user '%s' — this user is not Kerberos-mapped on this appliance", code, user);
+    } else if (!password && (code == AUTH_PASSWORD || code == AUTH_MD5 || code == AUTH_SHA256)) {
+        /* (#275) A NULL password is an error, never a crash. */
+        FAIL("the server asks for a password (auth code %d) for user '%s', but "
+             "the password is NULL", code, user);
     } else if (code == AUTH_PASSWORD) {
         if (send_msg(c, password, strlen(password) + 1)) FAIL("%s", c->err);
     } else if (code == AUTH_MD5 || code == AUTH_SHA256) {
@@ -3723,7 +3752,7 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
                     unsigned int flags, char *errbuf, size_t errlen)
 {
     if (!o) {
-        snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
+        if (errbuf && errlen) snprintf(errbuf, errlen, "smartwire_connect_opts: opts is NULL");
         return NULL;
     }
     /* An unknown bit is a protection this library does not have: fail

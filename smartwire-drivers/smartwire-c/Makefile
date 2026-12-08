@@ -160,6 +160,12 @@ build/recover_264_test: test/recover_264_test.c src/smartwire.c include/smartwir
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/recover_264_test.c -ldl -lpthread
 
+# (#275) Unity build: every public function accepts a NULL handle and an
+# out-of-range index and returns an error value. No network.
+build/null_handle_275_test: test/null_handle_275_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/null_handle_275_test.c -ldl -lpthread
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -202,14 +208,14 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
        build/forward_secrecy_test build/tls_floor_test build/cancel_test \
-       build/recover_264_test
+       build/recover_264_test build/null_handle_275_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
 	./build/protocol_sync_test && ./build/forward_secrecy_test && \
 	./build/tls_floor_test && ./build/cancel_test && \
-	./build/recover_264_test
+	./build/recover_264_test && ./build/null_handle_275_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

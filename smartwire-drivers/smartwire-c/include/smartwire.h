@@ -440,11 +440,13 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
                            int nparams, const char *const *params);
 
 /* Affected-row count from the last statement's command tag
- * ("INSERT 0 5" / "UPDATE 3"); -1 when the tag carried none. */
+ * ("INSERT 0 5" / "UPDATE 3"); -1 when the tag carried none, and -1 for a
+ * NULL handle (#275). */
 long long smartwire_update_count(const smartwire_conn *c);
 
 /* The last error message on this connection (server text verbatim, or a
- * clear client-side reason). Never NULL; empty string if no error yet. */
+ * clear client-side reason). Never NULL; empty string if no error yet.
+ * (#275) For a NULL handle: a static text that says the handle is NULL. */
 const char *smartwire_error(const smartwire_conn *c);
 
 /* ---- result accessors ---- */
@@ -453,12 +455,15 @@ int smartwire_ncols(const smartwire_result *r);
 int smartwire_nrows(const smartwire_result *r);
 
 /* Column name / PG-style type OID (INT4=23, VARCHAR=1043, NVARCHAR=2530,
- * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1114, BOOL=16, ...). */
+ * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1114, BOOL=16, ...).
+ * (#275) A NULL result or a column out of range gives NULL / -1. */
 const char *smartwire_col_name(const smartwire_result *r, int col);
 int smartwire_col_oid(const smartwire_result *r, int col);
 
 /* Cell value as a UTF-8 string, or NULL for SQL NULL. The pointer is
- * owned by the result and valid until smartwire_result_free(). */
+ * owned by the result and valid until smartwire_result_free().
+ * (#275) A NULL result or a row or column out of range also gives NULL:
+ * check the indexes against smartwire_nrows() and smartwire_ncols(). */
 const char *smartwire_value(const smartwire_result *r, int row, int col);
 
 void smartwire_result_free(smartwire_result *r);
