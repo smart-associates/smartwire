@@ -1018,7 +1018,9 @@ func parseOpts(name string, o values) error {
 			for !unicode.IsSpace(r) {
 				if r == '\\' {
 					if r, ok = s.Next(); !ok {
-						return elog.Fatalf(chopPath(funName()), `missing character after backslash`)
+						// #525: parseOpts runs before elog.Initialize, so its
+						// errors are plain errors and are not logged.
+						return fmterrorf(`missing character after backslash`)
 					}
 				}
 				valRunes = append(valRunes, r)
@@ -1031,7 +1033,7 @@ func parseOpts(name string, o values) error {
 		quote:
 			for {
 				if r, ok = s.Next(); !ok {
-					return elog.Fatalf(chopPath(funName()), `unterminated quoted string literal in connection string`)
+					return fmterrorf(`unterminated quoted string literal in connection string`)
 				}
 				switch r {
 				case '\'':
