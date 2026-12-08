@@ -403,6 +403,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/cancel_drain_188_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/txn_empty_multi_237_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/security_level_238_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
