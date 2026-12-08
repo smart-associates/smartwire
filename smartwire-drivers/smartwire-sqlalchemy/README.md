@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.5`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.6`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -28,7 +28,7 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 
 ```bash
 pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.6-py3-none-any.whl
 ```
 
 ```python
@@ -59,9 +59,8 @@ from the connection string with no further change.
 ### Kerberos authentication (inherited from smartwire-python `+smart.6`, live-verified)
 
 `create_connect_args` forwards every extra DBAPI keyword straight to
-`smartwire.connect()`, so Kerberos needs no dialect code at all — pass it via
-`connect_args` (not the URL query string, whose values are always
-strings, so `?kerberos=false` would still be truthy):
+`smartwire.connect()`, so Kerberos needs no dialect code at all. Pass it via
+`connect_args` or in the URL query (`?kerberos=true`):
 
 ```python
 engine = create_engine("smartwire://alice@nps-host:5480/SYSTEM",
@@ -71,6 +70,22 @@ engine = create_engine("smartwire://alice@nps-host:5480/SYSTEM",
 Verified live: `engine.connect().execute(text("select current_user"))`
 against **both NPS 7.2 and NPS 11.2** with a Kerberos-mapped user returns
 the ticket principal, no password anywhere in the call.
+
+### Typed options in the URL query (#277)
+
+A URL query gives strings. The dialect converts each option whose type the
+driver's `connect()` gives: a bool option accepts `true`/`false`, `1`/`0`,
+`yes`/`no` and `on`/`off`; an int option (for example `securityLevel`,
+`tcp_keepalive_idle`) accepts a decimal integer; `timeout` accepts a number.
+Any other value raises `sqlalchemy.exc.ArgumentError` with the option name.
+The driver checks the range with its own text. SQLAlchemy drops an empty
+value (`?securityLevel=`) before the dialect sees it, so the driver default
+applies.
+
+```python
+engine = create_engine(
+    "smartwire://alice:pw@nps-host:5480/SALES?securityLevel=2&tcp_keepalive_idle=30")
+```
 
 ## When to use the dialect, and when to use the driver directly
 

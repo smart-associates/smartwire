@@ -96,6 +96,8 @@ jobs:
           python test/closed_log_text_244_test.py
           python test/readme_release_245_test.py
           python test/commit_ignored_282_test.py
+          python test/extab_error_292_test.py
+          python test/tcp_keepalive_257_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -220,6 +222,7 @@ jobs:
           EOF
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_driver_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -357,6 +360,8 @@ jobs:
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
+      - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -467,6 +472,8 @@ jobs:
       - run: elixir test/commit_outcome_254_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir

@@ -11,13 +11,14 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * (#29) A client-side external-table load whose local file cannot be opened
- * must answer the server with EXTAB_SOCK_ERROR, not leave it waiting. The
- * server then ends the session, so the driver must report the file error and
- * treat the connection as closed.
+ * must answer the server with EXTAB_SOCK_ERROR, not leave it waiting.
+ * (#292) The frame is the fixed 12 bytes; the server answers it with 'E' and
+ * 'Z', and the connection stays open. The driver reports the file error
+ * with the server text. ExtLoadFrame292Test covers the rest of #292.
  *
  * A loopback ServerSocket plays the server: it sends the 'l' message for a
- * file that does not exist, reads what the client writes and closes the
- * socket as NPS does. Plain main() test, no JUnit (see ExtTabPathTest).
+ * file that does not exist, reads exactly 12 bytes as NPS does, and answers
+ * with 'E' and 'Z'. Plain main() test, no JUnit (see ExtTabPathTest).
  *
  * Run:
  *   java -cp target/classes:target/test-classes biz.smartassociates.smartwire.jdbc.proto.ExtTabLoadErrorTest
@@ -56,15 +57,16 @@ public class ExtTabLoadErrorTest {
                     in.readNBytes(4);                         // client version
                     out.write(new byte[]{0, 0, 0, 1, 0, 1, 0, 0});  // format, block size 65536
                     out.flush();
-                    // the answer: everything up to the frame's last byte
-                    got.write(in.readNBytes(4));
-                    int ml = in.readUnsignedShort();
-                    got.write(new byte[]{(byte) (ml >> 8), (byte) ml});
-                    got.write(in.readNBytes(ml));
-                    int ol = in.readUnsignedShort();
-                    got.write(new byte[]{(byte) (ol >> 8), (byte) ol});
-                    got.write(in.readNBytes(ol));
-                    // NPS ends the session after the ERROR
+                    // #292: NPS reads exactly 12 bytes, then answers.
+                    got.write(in.readNBytes(12));
+                    byte[] e = "ERROR:  Transaction rolled back by client\0".getBytes(StandardCharsets.UTF_8);
+                    out.write(new byte[]{'E', 0, 0, 0, 0, 0, 0, 0, (byte) e.length});
+                    out.write(e);
+                    out.write(new byte[]{'Z', 0, 0, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    // Any later byte would be a stray command; the client sends nothing more.
+                    s.setSoTimeout(300);
+                    try { if (in.read() >= 0) got.write('!'); } catch (java.net.SocketTimeoutException quiet) { }
                 } catch (IOException ignored) {
                 }
             });
@@ -84,32 +86,16 @@ public class ExtTabLoadErrorTest {
                             "error must carry the OS error text: " + e.getMessage());
                     check(e.getMessage().contains(fileName),
                             "error must name the file: " + e.getMessage());
+                    check(e.getMessage().contains("Transaction rolled back by client"),
+                            "error must carry the server text: " + e.getMessage());
                     System.out.println("ok load error: " + e.getMessage());
                 }
                 server.join();
 
-                java.io.DataInputStream f = new DataInputStream(
-                        new java.io.ByteArrayInputStream(got.toByteArray()));
-                check(f.readInt() == 2, "frame starts with EXTAB_SOCK_ERROR (2)");
-                byte[] msg = new byte[f.readUnsignedShort()];
-                f.readFully(msg);
-                byte[] obj = new byte[f.readUnsignedShort()];
-                f.readFully(obj);
-                check(f.available() == 0, "no bytes after the frame (no DONE)");
-                check(new String(msg, StandardCharsets.UTF_8).contains(osText),
-                        "frame message has the OS error text: " + new String(msg, StandardCharsets.UTF_8));
-                check(new String(obj, StandardCharsets.UTF_8).equals(fileName),
-                        "frame object is the file name");
-
-                check(!wc.isOpen(), "connection is marked closed");
-                try {
-                    wc.query("SELECT 1");
-                    check(false, "the next query must fail at once");
-                } catch (IOException e) {
-                    check(e.getMessage().contains("connection is closed"),
-                            "next query fails with the closed error: " + e.getMessage());
-                    System.out.println("ok next call: " + e.getMessage());
-                }
+                check(java.util.Arrays.equals(got.toByteArray(),
+                        new byte[]{0, 0, 0, 2, 0, 2, 'E', 'R', 0, 2, 'O', 'R'}),
+                        "the frame is the fixed 12 bytes, with no stray byte after it");
+                check(wc.isOpen(), "the connection stays open (#292)");
             }
         }
     }

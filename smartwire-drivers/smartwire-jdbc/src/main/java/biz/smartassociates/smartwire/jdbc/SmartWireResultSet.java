@@ -56,7 +56,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public void close() {
         closed = true;
         // Review M4: drop the rows; the column names and types stay for the metadata.
-        if (!result.rows.isEmpty()) result = new WireConnection.Result(result.colNames, result.oids);
+        if (!result.rows.isEmpty()) result = result.shape();
     }
     @Override public boolean isClosed() { return closed; }
     @Override public boolean wasNull() { return lastWasNull; }
