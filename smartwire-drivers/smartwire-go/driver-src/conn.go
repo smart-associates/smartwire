@@ -3354,17 +3354,19 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 
 		case NzTypeInt: //int32
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4)))
+			// #374: int64 for every integer type, the database/sql
+			// convention and what the text row decoder already returns.
+			dest[field_lf] = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt2: //int16
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2)))
+			dest[field_lf] = int64(int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2))))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeInt1: //int8
 			byteBuf := fieldDataP.next(fldlen)
-			dest[field_lf] = int8(fixedField(byteBuf, 1)[0])
+			dest[field_lf] = int64(int8(fixedField(byteBuf, 1)[0]))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeDouble: //double precision 64bits
@@ -3516,8 +3518,10 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			break
 
 		case NzTypeBool:
-			dest[field_lf] = fieldDataP.byte()
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			// #374: a Go bool, as the text row decoder gives. The raw byte
+			// (uint8 1/0) read as a number in a Scan into interface{}.
+			dest[field_lf] = fieldDataP.byte() != 0
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 		}
 		cur_field++
 	}
