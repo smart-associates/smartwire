@@ -54,8 +54,12 @@ def run(host):
         m = sa.MetaData()
         m.reflect(e, only=["sw432_t", "sw432_c"])
         assert "sw432_p" in m.tables  # pulled in by the foreign key
-        B = automap_base()
-        B.prepare(autoload_with=e)
+        # Reflect only the test tables. SWTEST is shared, and another
+        # session can drop its own table during a full-schema reflect.
+        am = sa.MetaData()
+        am.reflect(e, only=["sw432_p", "sw432_c", "sw432_t"])
+        B = automap_base(metadata=am)
+        B.prepare()
         for n in ("sw432_p", "sw432_c", "sw432_t"):
             assert hasattr(B.classes, n), n
         df = pd.DataFrame({"i": [1, 2], "j": [3, 4]})
