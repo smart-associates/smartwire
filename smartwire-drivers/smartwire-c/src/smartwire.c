@@ -255,7 +255,18 @@ static int sw_poll_until(int fd, short ev, long long until)
         if (left <= 0) { errno = ETIMEDOUT; return -1; }   /* not a stale errno */
         struct pollfd p = { fd, ev, 0 };
         int r = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
-        if (r > 0) return (p.revents & (POLLERR | POLLNVAL)) && !(p.revents & ev) ? -1 : 0;
+        if (r > 0) {
+            if (!(p.revents & (POLLERR | POLLNVAL)) || (p.revents & ev)) return 0;
+            /* An error with nothing to read or write: the caller prints
+             * strerror(errno), so errno must name THIS error, not an old
+             * one. */
+            int soerr = 0;
+            socklen_t sl = sizeof soerr;
+            if (p.revents & POLLNVAL) errno = EBADF;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr) errno = soerr;
+            else errno = EIO;
+            return -1;
+        }
         if (r < 0 && errno != EINTR) return -1;
     }
 }
@@ -551,6 +562,18 @@ static ssize_t sw_read_until(smartwire_conn *c, void *buf, size_t n, long long u
             else if (e == SSL_ERROR_SYSCALL && (errno == EINTR || errno == EAGAIN ||
                                                 errno == EWOULDBLOCK)) {}
             else if (e == SSL_ERROR_SYSCALL && (errno == 0 || errno == ECONNRESET)) { rc = 0; break; }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+            /* OpenSSL 3 reports a TCP close with no close_notify as
+             * SSL_ERROR_SSL with this reason, and errno stays 0. It is a
+             * close, not a fault: rc 0 spares the caller a needless cancel
+             * and a "read error: Success" text. Clear it from the queue. */
+            else if (e == SSL_ERROR_SSL &&
+                     ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                ERR_clear_error();
+                rc = 0;
+                break;
+            }
+#endif
             else if (e != SSL_ERROR_WANT_READ) { rc = -2; break; }
         } else
 #endif
@@ -623,7 +646,8 @@ static void sw_read_handshake_error(smartwire_conn *c, char *out, size_t cap)
         if (rc == 0) rc = 1;                /* closed after the text: keep it */
     } else if (rc == 1) {
         rc = sw_read_all_until(c, b + 1, 3, until, &got);
-        int32_t len = be32(b);
+        /* b[1..3] hold no data when the read failed: decode only on success. */
+        int32_t len = rc == 1 ? be32(b) : 0;
         if (rc == 1 && (len == 0 || len == -1)) {
             /* A marker, then the length; or a length-only text of length 0.
              * The server ends the session after a handshake error, so a
@@ -1682,6 +1706,7 @@ static int ext_unload_data(smartwire_conn *c, FILE *f)
  * so that a unity test can make it short. */
 static int sw_ext_close_ms = 5000;
 static void sw_abandon(smartwire_conn *c);
+static void sw_close_broken(smartwire_conn *c);
 
 static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
 {
@@ -1720,7 +1745,10 @@ static void ext_load_error(smartwire_conn *c, const char *what, const char *obj)
          * close needs no cancel. */
         if (c->fd >= 0) close(c->fd);
         c->fd = -1;
-        c->closed = 1;
+        /* The server rolls back an open transaction when the session ends,
+         * so reset in_tx and tx_failed, and say "connection closed", as
+         * every other close of a broken stream does. */
+        sw_close_broken(c);
         return;
     }
     /* (#287) The write failed, or the server did not close within the
