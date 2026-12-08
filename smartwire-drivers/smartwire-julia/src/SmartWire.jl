@@ -1539,7 +1539,14 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
     expired = Ref(false)
     # plaintext reads end when the socket closes; TLS waits obey c.deadline
     timer = Timer(_ -> (expired[] = true; c.tls == C_NULL && Base.close(c.sock)), secs)
-    half = resend ? Timer(_ -> (@async cancel(c)), secs / 2) : nothing
+    # (#265) The resend is for THIS statement only. When the timer fires in the
+    # same event-loop turn in which 'Z' arrives, the timer task runs first and
+    # schedules the cancel task, the query task then ends the statement and
+    # starts the next one, and the cancel task runs later. cancel(only=seq)
+    # checks the statement number under the lock, so that late task sends
+    # nothing.
+    seq = c.running
+    half = resend ? Timer(_ -> (@async cancel(c; only=seq)), secs / 2) : nothing
     try
         rollback && raw_write(c, query_msg("ROLLBACK"))
         while true
