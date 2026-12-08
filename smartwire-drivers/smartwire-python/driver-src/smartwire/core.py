@@ -375,6 +375,87 @@ class ProgrammingError(DatabaseError):
     pass
 
 
+class _ServerErrorMixin(object):
+    """#337: the attributes of a server error. NPS sends no SQLSTATE, so
+    sqlstate comes from the first active row of error-rules.json that
+    matches the server text. sqlstate_source is "rule" then, and rule is
+    the rule_order of that row. With no match, sqlstate, sqlstate_source
+    and rule are None."""
+    sqlstate = None
+    sqlstate_source = None
+    rule = None
+
+
+class ServerProgrammingError(_ServerErrorMixin, ProgrammingError):
+    """#337: a server error that no rule maps to another class."""
+
+
+class ServerIntegrityError(_ServerErrorMixin, IntegrityError,
+                           ProgrammingError):
+    """#337: a constraint error (for example NOT NULL). It also inherits
+    from ProgrammingError for one release, so that an old
+    `except ProgrammingError` still catches it."""
+
+
+class ServerDataError(_ServerErrorMixin, DataError, ProgrammingError):
+    """#337: a data error (division by zero, value too long, out of
+    range). Also a ProgrammingError for one release."""
+
+
+class ServerOperationalError(_ServerErrorMixin, OperationalError,
+                             ProgrammingError):
+    """#337: an operational error (for example a failed login). Also a
+    ProgrammingError for one release."""
+
+
+_SERVER_ERROR_CLASSES = {
+    "ProgrammingError": ServerProgrammingError,
+    "IntegrityError": ServerIntegrityError,
+    "DataError": ServerDataError,
+    "OperationalError": ServerOperationalError,
+}
+
+
+def _load_error_rules():
+    """#337: the rows of error-rules.json (package data), active rows only,
+    in rule_order. A missing or broken file is an import error: a silent
+    empty table would make every error a ProgrammingError."""
+    import json
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "error-rules.json")
+    with open(path, encoding="utf8") as f:
+        rows = json.load(f)["rules"]
+    for row in rows:
+        if row["class"] not in _SERVER_ERROR_CLASSES:
+            raise ValueError("error-rules.json: rule %s has an unknown class "
+                             "%r" % (row["rule_order"], row["class"]))
+    return sorted(rows, key=lambda r: r["rule_order"])
+
+
+# The table that _server_error reads. A caller can add a row at run time.
+ERROR_RULES = _load_error_rules()
+
+
+def server_error_text(text):
+    """#337: the server text without the trailing newline and NUL byte."""
+    return str(text).rstrip("\x00").rstrip()
+
+
+def _server_error(text, default="ProgrammingError", prefix=""):
+    """#337: the exception for a server error text. The first active rule
+    whose match is in the text gives the class and the SQLSTATE."""
+    text = server_error_text(text)
+    low = text.lower()
+    for row in ERROR_RULES:
+        if row.get("is_active") and row["match"].lower() in low:
+            exc = _SERVER_ERROR_CLASSES[row["class"]](prefix + text)
+            exc.sqlstate = row["sqlstate"]
+            exc.sqlstate_source = "rule"
+            exc.rule = row["rule_order"]
+            return exc
+    return _SERVER_ERROR_CLASSES[default](prefix + text)
+
+
 class NotSupportedError(DatabaseError):
     """Generic exception raised in case a method or database API was used which
     is not supported by the database.
@@ -2390,8 +2471,11 @@ class Connection():
         else:
             why = hs.server_error
             hs.close_hard()
-            raise ProgrammingError(
-                "Error in handshake" + (": " + why if why else ""))
+            # #337: a failed login is an OperationalError (and still a
+            # ProgrammingError for one release).
+            raise _server_error(why or "", default="OperationalError",
+                                prefix="Error in handshake" +
+                                (": " if why else ""))
 
         self._cursor = self.cursor()
         #  code = self.error = None
@@ -2403,7 +2487,7 @@ class Connection():
         self.commandNumber = 0
 
         if self.error is not None:
-            raise ProgrammingError(self.error)
+            raise _server_error(self.error)
 
         self.in_transaction = False
         self.query_timeout = self._session_query_timeout
@@ -2991,6 +3075,11 @@ class Connection():
 
         statement, make_args = convert_paramstyle(smartwire.paramstyle, query)
         args = make_args(vals)
+        if isinstance(args, dict):
+            # #337: '?' binds by position. A dict gave a bare KeyError: 0.
+            raise ProgrammingError(
+                "parameters are a dict, but the statement uses '?' "
+                "placeholders, which bind by position: pass a list or tuple")
 
         def render(arg):
             if arg is None:
@@ -3649,7 +3738,8 @@ class Connection():
                                        "external-table file: %s)"
                                        % (self.error.rstrip("\x00 \n"),
                                           refused))
-            raise ProgrammingError(self.error)
+            # #337: the class and SQLSTATE come from error-rules.json.
+            raise _server_error(self.error)
 
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
