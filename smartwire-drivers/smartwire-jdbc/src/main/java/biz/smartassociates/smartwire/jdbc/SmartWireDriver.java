@@ -98,6 +98,10 @@ public class SmartWireDriver implements Driver {
         /** #184: run a PreparedStatement batch of a plain INSERT ... VALUES (?, ...)
          *  as one external-table load from memory (default false: the #138 loop). */
         public boolean batchExternalTable;
+        /** #257: TCP keepalive on the session socket (default on), and its
+         *  idle time and probe interval in seconds, and its probe count. */
+        public boolean tcpKeepAlive = true;
+        public int tcpKeepAliveIdle = 60, tcpKeepAliveInterval = 15, tcpKeepAliveCount = 4;
         /** #102: the session.&lt;name&gt; keys of the URL and Properties, without
          *  the prefix, in arrival order (Properties after the URL, so a
          *  Properties key replaces a URL key). Checked at connect time. */
@@ -185,6 +189,15 @@ public class SmartWireDriver implements Driver {
                 else if ("false".equalsIgnoreCase(v)) p.batchExternalTable = false;
                 else throw new IllegalArgumentException("batchExternalTable must be true or false (got \"" + v + "\")");
                 break;
+            // #257: keepalive values, checked here so a bad value costs no socket.
+            case "tcpKeepAlive":
+                if ("true".equalsIgnoreCase(v)) p.tcpKeepAlive = true;
+                else if ("false".equalsIgnoreCase(v)) p.tcpKeepAlive = false;
+                else throw new IllegalArgumentException("tcpKeepAlive must be true or false (got \"" + v + "\")");
+                break;
+            case "tcpKeepAliveIdle": p.tcpKeepAliveIdle = intIn(k, v, 1, 32767); break;
+            case "tcpKeepAliveInterval": p.tcpKeepAliveInterval = intIn(k, v, 1, 32767); break;
+            case "tcpKeepAliveCount": p.tcpKeepAliveCount = intIn(k, v, 1, 127); break;
             case "kerberos":
                 if ("true".equalsIgnoreCase(v)) p.kerberos = true;
                 else if ("false".equalsIgnoreCase(v)) p.kerberos = false;
@@ -199,6 +212,16 @@ public class SmartWireDriver implements Driver {
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
             default: /* ignore unknown */
         }
+    }
+
+    /** #257: an integer property in lo..hi (the Linux limits of the
+     *  keepalive socket options), or an error that names the key. */
+    private static int intIn(String k, String v, int lo, int hi) {
+        int n;
+        try { n = Integer.parseInt(v.trim()); }
+        catch (NumberFormatException e) { throw new IllegalArgumentException(k + " must be a whole number of " + lo + ".." + hi + " (got \"" + v + "\")"); }
+        if (n < lo || n > hi) throw new IllegalArgumentException(k + " must be in " + lo + ".." + hi + " (got " + n + ")");
+        return n;
     }
 
     @Override
