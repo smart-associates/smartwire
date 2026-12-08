@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.6`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.7`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.22-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.6-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.7-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,13 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.7 (December 2026) - reflection for a normal user (#339)
+
+- `get_table_comment` reads the user view `_v_object_data`, not the system
+  table `_t_description`, so `autoload_with` works for a normal user.
+- `get_columns` returns names through `normalize_name` (lower case for a
+  case-insensitive name). Test: `test/reflection_339_test.py`.
 
 ## smart.6 (December 2026) — typed options in the URL query (#277)
 
