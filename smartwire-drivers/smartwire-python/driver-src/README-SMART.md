@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.45`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.46`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.45-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.46-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.46 (December 2026) — per-connection log file and level (#563)
+
+- #563: the log level, the propagate choice (`LogOptions.Inherit`) and the `LogOptions.Logfile` handler belong to each connection. `close()`, and a failed connect, close the log file. Before, every connect added a `RotatingFileHandler` to the logger that all connections to one database share, and nothing removed it: one file descriptor per connection, and each record written once per earlier connection. The last connection's level also changed all the others. `connection.log` keeps `debug()`, `info()`, `warning()`, `setLevel()`, `addHandler()` and `removeHandler()`.
 
 ## smart.45 (December 2026) — the default sets no DEBUG level (#567)
 
