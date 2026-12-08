@@ -251,7 +251,8 @@ CLR type that `GetFieldType` gives:
 | NUMERIC | `decimal` (a value with more than 28 digits throws; read it with `GetString`) |
 | DATE, TIMESTAMP | `DateTime` |
 | TIME | `TimeSpan` (also `GetTimeSpan`) |
-| other types (text, INTERVAL, TIMETZ, binary) | `string` |
+| VARBINARY, ST_GEOMETRY | `byte[]` (also `GetBytes`) |
+| other types (text, INTERVAL, TIMETZ) | `string` |
 
 ### Release notes: behaviour changes in #438
 
@@ -269,6 +270,28 @@ CLR type that `GetFieldType` gives:
   precision and nullability are unknown and are DBNull or `true`.
 - After `Close()`, `IsClosed` is `true`, and `Read()` throws
   `InvalidOperationException`.
+
+### Release notes: behaviour changes in #440
+
+- On NPS 11.2 a cancelled statement ends with the server text
+  `Transaction rolled back by client`. After a `CommandTimeout` the error
+  now says `query timeout expired`. After `Cancel()` it says
+  `statement cancelled`. The server text stays in the message.
+- A command whose `Transaction` belongs to another connection throws
+  `InvalidOperationException` and sends nothing. Before, the command ran
+  outside the transaction.
+
+### Release notes: behaviour changes in #528
+
+- A BC date or timestamp reads as the server writes it: `0044-03-15 BC`.
+  Before, it read as `-0043-03-15`. `GetValue` of a BC value throws,
+  because `System.DateTime` has no year before 1 AD; use `GetString`.
+- A negative INTERVAL keeps its sign: `-22:00:00`. Before, the sign was
+  lost.
+- NCHAR(n) is padded to n characters, as CHAR(n) is.
+- VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
+  works. `GetString` gives one character per byte. Before, a computed
+  value gave the text `X'FF01'`, and a table value gave the raw text.
 
 ## Client type and REMOTESOURCE (#107)
 

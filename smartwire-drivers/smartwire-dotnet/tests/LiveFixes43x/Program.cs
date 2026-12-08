@@ -117,6 +117,76 @@ foreach (var host in hosts.Split(','))
         }
         finally { Exec("DROP TABLE SW438_T"); }
     }
+
+    if (cases.Contains("440"))
+    {
+        // A transaction of another connection is refused (both appliances).
+        using (var c3 = new SmartWireConnection(cs))
+        {
+            c3.Open();
+            var tx = c3.BeginTransaction();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT 1";
+            cmd.Transaction = tx;
+            string e = ErrOf(() => cmd.ExecuteScalar());
+            Check("#440 a foreign transaction is refused", e.StartsWith("InvalidOperationException"), e);
+            tx.Rollback();
+        }
+    }
+    if (cases.Contains("528"))
+    {
+        ErrOf(() => Exec("DROP TABLE SW528_T"));
+        Exec("CREATE TABLE SW528_T (id int, vb varbinary(4), bcd date, nc nchar(4), iv interval)");
+        try
+        {
+            Exec("INSERT INTO SW528_T VALUES (1, x'ff01', '0044-03-15 BC', 'ab', '-1 day 02:00:00')");
+            Exec("INSERT INTO SW528_T VALUES (2, x'00ff00', NULL, NULL, '-3 hours')");
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT vb, bcd, nc, iv, bcd::varchar(20), iv::varchar(30) FROM SW528_T ORDER BY id";
+            using var r = cmd.ExecuteReader();
+            Check("#528 row 1", r.Read());
+            Check("#528 VARBINARY is byte[] FF01", r.GetValue(0) is byte[] b1 && b1.SequenceEqual(new byte[] { 0xFF, 0x01 }));
+            Check("#528 BC date text equals the server text", r.GetString(1) == r.GetString(4), r.GetString(1) + " vs " + r.GetString(4));
+            Check("#528 GetValue of a BC date is a clear error", ErrOf(() => r.GetValue(1)).Contains("BC date"));
+            Check("#528 NCHAR(4) is padded", r.GetString(2) == "ab  ", "[" + r.GetString(2) + "]");
+            Check("#528 negative INTERVAL keeps its sign", r.GetString(3) == "-22:00:00", r.GetString(3) + " server " + r.GetString(5));
+            Check("#528 row 2", r.Read());
+            Check("#528 VARBINARY with NUL bytes", r.GetValue(0) is byte[] b2 && b2.SequenceEqual(new byte[] { 0, 0xFF, 0 }));
+            Check("#528 '-3 hours' keeps its sign", r.GetString(3) == "-03:00:00", r.GetString(3));
+            Check("#528 'D' row VARBINARY is byte[]", Scalar("SELECT x'ff01'::varbinary(4)") is byte[] b3 && b3.SequenceEqual(new byte[] { 0xFF, 0x01 }));
+        }
+        finally { Exec("DROP TABLE SW528_T"); }
+    }
+    if (cases.Contains("440cancel"))
+    {
+        // NPS 11.2 only: a cancel on 7.2 can restart it (#188).
+        ErrOf(() => Exec("DROP TABLE SW440_C"));
+        Exec("CREATE TABLE SW440_C (a int)");
+        try
+        {
+            Exec("INSERT INTO SW440_C VALUES (1)"); Exec("INSERT INTO SW440_C VALUES (2)");
+            string from = "FROM " + string.Join(" CROSS JOIN ", Enumerable.Range(1, 32).Select(i => "SW440_C AS x" + i));
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT count(*) " + from;
+                cmd.CommandTimeout = 3;
+                string e = ErrOf(() => cmd.ExecuteScalar());
+                Check("#440 the timeout says the query timeout expired", e.Contains("query timeout expired"), e);
+            }
+            Check("#440 the session works after the timeout", Convert.ToInt64(Scalar("SELECT count(*) FROM SW440_C")) == 2);
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT count(*) " + from;
+                var run = Task.Run(() => ErrOf(() => cmd.ExecuteScalar()));
+                Thread.Sleep(2000);
+                cmd.Cancel();
+                string e = run.Wait(60000) ? run.Result : "hang";
+                Check("#440 Cancel() says the statement was cancelled", e.Contains("statement cancelled"), e);
+            }
+            Check("#440 the session works after Cancel()", Convert.ToInt64(Scalar("SELECT count(*) FROM SW440_C")) == 2);
+        }
+        finally { Exec("DROP TABLE SW440_C"); }
+    }
 }
 Console.WriteLine(fails == 0 ? "ALL PASSED" : $"{fails} FAILED");
 return fails == 0 ? 0 : 1;

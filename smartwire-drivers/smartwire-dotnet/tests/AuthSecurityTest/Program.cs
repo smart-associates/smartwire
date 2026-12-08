@@ -4,6 +4,8 @@ if (args.Length > 0 && args[0] == "--tls-child") return Tls180.Child();
 Literal46.Run();
 Culture439.Run();
 Reader438.Run();
+Cancel440.Run();
+Types528.Run();
 Lexer80.Run();
 Tls39.Run();
 Kerberos42.Run();
