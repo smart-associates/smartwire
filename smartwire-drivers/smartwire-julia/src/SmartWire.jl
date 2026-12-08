@@ -332,7 +332,18 @@ function read_error_body(c::Connection)
     else
         rest = read_n(c, 3)
         if all(==(0x00), rest)
-            read_body(c)                                   # marker, then length
+            # Four zero bytes: a marker (then a length), or a length-only
+            # text of length 0. The server ends the session after a handshake
+            # error, so EOF here means the length-0 shape: no text. Assumption
+            # (as for every handshake read; connect has no read timeout): a
+            # server that sends four zero bytes and then keeps the socket
+            # open with no more bytes blocks this read.
+            try
+                read_body(c)                               # marker, then length
+            catch e
+                (e isa SmartWireError && e.msg == "connection closed mid-message") || rethrow()
+                UInt8[]
+            end
         else
             read_n(c, ntoh(reinterpret(Int32, vcat(UInt8[0x00], rest))[1]))
         end
@@ -1338,11 +1349,19 @@ function run_query(c::Connection, sql::String)
         # so a close always comes after the cancel (rule of Python
         # _recover_stream #188 and C #153).
         msg = e isa SmartWireError ? e.msg : "protocol error: " * sprint(showerror, e)
+        if err !== nothing
+            # The server already said why the statement failed (an 'E', then
+            # EOF or a broken message): its text is the answer, not the
+            # protocol error that came after it.
+            @warn "smartwire: after the server error, the answer broke off" exception = e
+            msg = err
+        end
+        rolled_back = false
         if pos_known
             # At a message boundary: cancel, drain to 'Z' within the drain
             # deadline, and keep the connection. recover! closes it when the
-            # drain fails.
-            recover!(c, sql)
+            # drain fails, and rolls back a transaction this call opened.
+            rolled_back = recover!(c, sql)
         else
             # Inside a message (or the link failed): the position is lost.
             abandon!(c)
@@ -1350,6 +1369,9 @@ function run_query(c::Connection, sql::String)
         # The statement failed: an open transaction is failed too. A closed
         # session has no transaction (close_now clears the flags).
         c.in_tx && (c.tx_failed = true)
+        # As run_call does for a COMMIT: the caller must know that the
+        # transaction this call opened is gone.
+        rolled_back && (msg *= "; the transaction is rolled back")
         c.closed && !endswith(msg, "the connection is closed") &&
             (msg *= "; the connection is closed")
         throw(SmartWireError(msg))
@@ -1460,11 +1482,13 @@ end
 # completed, or a COMMIT that did not complete.
 rollback_needed(c::Connection, sql::String) =
     c.tx_tag == "BEGIN" ||
-    (startswith(uppercase(lstrip(sql)), "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
+    (first_keyword_is(sql, "COMMIT") && !(c.tx_tag in ("COMMIT", "ROLLBACK")))
 
-function recover!(c::Connection, sql::String)
+# Returns true when it sent ROLLBACK and that ROLLBACK ended at 'Z'.
+function recover!(c::Connection, sql::String)::Bool
     c.draining = true
     c.noted_interrupt = false
+    rolled_back = false
     try
         # A second Ctrl-C waits until the drain is over: Julia raises it then.
         disable_sigint() do
@@ -1472,6 +1496,7 @@ function recover!(c::Connection, sql::String)
             why = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
             if why === nothing && rollback_needed(c, sql)
                 why = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
+                rolled_back = why === nothing
             end
             if why !== nothing
                 close_now(c)     # close first, at the deadline; then log
@@ -1483,6 +1508,7 @@ function recover!(c::Connection, sql::String)
     finally
         c.draining = false
     end
+    rolled_back
 end
 
 # Reads to 'Z' within ONE absolute deadline. At half the deadline it sends the
@@ -1991,7 +2017,8 @@ function ext_load_fail(c::Connection, e, path::String; wire_msg::Union{String,No
         for _ in 1:8                   # skip notices ahead of the error
             r = read_byte(c)
             read_n(c, 4)
-            r == UInt8('I') && continue    # 'I' has no length field
+            # Every standard message has a length, 'I' too (live NPS 7.2 and
+            # 11.2: length 1, one NUL byte; #237).
             body = read_body(c)
             if r == UInt8('E')
                 server = strip(split(String(body), '\0')[1])

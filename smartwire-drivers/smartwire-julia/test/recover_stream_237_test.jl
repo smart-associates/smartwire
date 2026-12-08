@@ -57,6 +57,15 @@ function answer(f::Fake, sql::String)
     # an external-table load request whose file name has no end (#115)
     sql == "LONGNAME" && return vcat(UInt8['l', 0, 0, 0, 0], zeros(UInt8, 4),
                                      fill(UInt8('A'), 2 * SmartWire.MAX_EXT_NAME))
+    # "BEGIN; <bad>": the call opens a transaction, then the answer breaks
+    sql == "BEGINBAD" && return vcat(tagf("BEGIN"), frame('K', vcat(i32(1), i32(2))), errz("wrong frame"))
+    # an unload whose error record is read whole (EXTAB_ERROR), then 'E' and 'Z'
+    if sql == "UNLOADERR"
+        path = Vector{UInt8}(UNLOAD_PATH)
+        u = vcat(UInt8['u', 0, 0, 0, 0], zeros(UInt8, 10 + 16), i32(length(path)), path)
+        rec = vcat(i32(2), UInt8[0, 10], Vector{UInt8}("disk full!"), UInt8[0, 3], Vector{UInt8}("obj"))
+        return vcat(u, UInt8['U', 0, 0, 0, 0], zeros(UInt8, 4), rec, errz("unload failed"))
+    end
     startswith(sql, "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
     vcat(tagf("OK"), frame('Z'))
 end
@@ -79,7 +88,16 @@ function main_conn(f::Fake, s, h)
             end
             append!(buf, more); continue
         end
+        if buf[1] != UInt8('P')
+            buf = buf[2:end]          # the unload ack (four zero bytes)
+            continue
+        end
         sql = String(buf[6:i-1]); buf = buf[i+1:end]
+        if sql == "ERREOF"
+            # the server error, then the server ends the session
+            write(s, frame('E', cstr("ERROR:  the real reason\n"))); flush(s)
+            close(s); push!(f.events, "eof"); return
+        end
         write(s, answer(f, sql)); flush(s)
     end
 end
@@ -101,6 +119,7 @@ function fake()
     f
 end
 
+const UNLOAD_PATH = joinpath(mktempdir(), "sw237_unload.dat")
 conn(f) = SmartWire.connect(host="127.0.0.1", port=f.port, database="D", user="u", password="p")
 err(thunk) = try thunk(); nothing catch e; e end
 emsg(e) = e isa SmartWire.SmartWireError ? e.msg : string(e)
@@ -156,6 +175,34 @@ check(e isa SmartWire.SmartWireError && occursin("longer than", emsg(e)) &&
 sleep(0.3)
 ic = findfirst(==("cancel"), f.events); ie = findfirst(==("eof"), f.events)
 check(ic !== nothing && ie !== nothing && ic < ie, "4: the cancel must come before the close: $(f.events)")
+
+# 5. A server 'E' and then EOF: the error is the server text, and it says
+# that the connection is closed (review SHOULD 2).
+f = fake(); c = conn(f)
+e = err(() -> SmartWire.query(c, "ERREOF"))
+check(e isa SmartWire.SmartWireError && startswith(emsg(e), "ERROR:  the real reason") &&
+      endswith(emsg(e), "; the connection is closed"),
+      "5: the server text must survive the EOF, got $(emsg(e))")
+
+# 6. An unload error record read whole is a message boundary: cancel, drain,
+# keep the connection (review SHOULD 3).
+f = fake(); c = conn(f)
+e = err(() -> SmartWire.query(c, "UNLOADERR"))
+check(e isa SmartWire.SmartWireError && occursin("external table unload failed: disk full! (obj)", emsg(e)),
+      "6: the unload error, got $(emsg(e))")
+check("cancel" in f.events, "6: the cancel is sent: $(f.events)")
+check(!c.closed && is42(c), "6: the connection is kept and the next query returns 42")
+SmartWire.close(c)
+
+# 7. The call opened a transaction and the answer broke: recover! sends
+# ROLLBACK, and the error says so (review SHOULD 5).
+f = fake(); c = conn(f)
+e = err(() -> SmartWire.query(c, "BEGINBAD"))
+check(e isa SmartWire.SmartWireError && endswith(emsg(e), "; the transaction is rolled back"),
+      "7: the error must say that the transaction is rolled back, got $(emsg(e))")
+check("seen ROLLBACK" in f.events && !c.in_tx && !c.tx_failed && is42(c),
+      "7: ROLLBACK sent, no transaction left, the session works: $(f.events)")
+SmartWire.close(c)
 
 if failures == 0
     println("ok recover_stream_237")

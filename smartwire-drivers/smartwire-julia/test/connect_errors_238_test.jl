@@ -48,6 +48,16 @@ function serve(scenario::String, s)
             send(s, UInt8['E']); sleep(0.2); send(s, cstr("Incorrect request type"))
             return
         end
+        # the length-only shape: [int32 length][text], then the session ends
+        if op == 0x000B && scenario == "length_only"
+            send(s, UInt8['E']); sleep(0.2); send(s, vcat(i32(23), cstr("Incorrect request type")))
+            sleep(0.2); close(s); return
+        end
+        # the length-only shape with length 0: four zero bytes, then EOF
+        if op == 0x000B && scenario == "length_zero"
+            send(s, UInt8['E']); sleep(0.2); send(s, zeros(UInt8, 4))
+            sleep(0.2); close(s); return
+        end
         send(s, UInt8['N'])
         h = read(s, 4)
     end
@@ -119,6 +129,15 @@ check(occursin("Database \"NOSUCHDB237\" does not exist", emsg(e)),
 e = connerr(fake("bad_password"))
 check(occursin("Password authentication failed for user 'u'", emsg(e)),
       "2c: a bad password must show the whole server text, got $(emsg(e))")
+
+# 2d. The length-only shape (review SHOULD 4), length 0 included: never a
+# hang, and the text (or "no reason") is shown.
+t0 = time()
+e = connerr(fake("length_only"); level=2)
+check(occursin("Incorrect request type", emsg(e)), "2d: the length-only text, got $(emsg(e))")
+e = connerr(fake("length_zero"); level=2)
+check(occursin("the server gave no reason", emsg(e)), "2d: length 0 gives no reason, got $(emsg(e))")
+check(time() - t0 < 5.0, "2d: the length-only reads must not hang")
 
 # 3. An empty server text still says what failed.
 e = connerr(fake("empty_reason"))
