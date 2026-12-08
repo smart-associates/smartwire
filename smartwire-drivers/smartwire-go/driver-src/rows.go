@@ -24,21 +24,24 @@ type fieldDesc struct {
 	Mod int
 }
 
+// Type names the Go type that the driver returns for the column. GH #428:
+// it must match the values of BOTH paths, the text rows of an expression and
+// the DBOS tuples of a table: the integers are int64 (#374), FLOAT4 and
+// FLOAT8 are float64, the character types and NUMERIC are string, and the
+// date and time types are time.Time.
 func (fd fieldDesc) Type() reflect.Type {
 	switch fd.OID {
-	case oid.T_int8:
+	case oid.T_int8, oid.T_int4, oid.T_int2, oid.T_int1:
 		return reflect.TypeOf(int64(0))
-	case oid.T_int4:
-		return reflect.TypeOf(int32(0))
-	case oid.T_int2:
-		return reflect.TypeOf(int16(0))
-	case oid.T_varchar, oid.T_text:
+	case oid.T_float4, oid.T_float8:
+		return reflect.TypeOf(float64(0))
+	case oid.T_varchar, oid.T_text, oid.T_bpchar, oid.T_char, oid.T_nvarchar, oid.T_nchar, oid.T_numeric:
 		return reflect.TypeOf("")
 	case oid.T_bool:
 		return reflect.TypeOf(false)
 	case oid.T_date, oid.T_time, oid.T_timetz, oid.T_timestamp:
 		return reflect.TypeOf(time.Time{})
-	case oid.T_bytea:
+	case oid.T_bytea, oid.T_varbinary:
 		return reflect.TypeOf([]byte(nil))
 	default:
 		return reflect.TypeOf(new(interface{})).Elem()

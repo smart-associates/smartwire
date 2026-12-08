@@ -18,7 +18,7 @@
 #     conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
 #                                     user="admin", password="secret")
 #     res = await conn.query("SELECT id, name FROM customers")
-#     for row in res.rows:              # values are str; None = SQL NULL
+#     for row in res.rows:              # values are str (bytes for VARBINARY and ST_GEOMETRY); None = SQL NULL
 #         print(row)
 #     res = await conn.query_params(
 #         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
@@ -72,7 +72,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.5"
+__version__ = "0.3.7"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -192,7 +192,7 @@ _COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outco
 @dataclass
 class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
-    lists of str (None = SQL NULL) rendered exactly as the appliance's text
+    lists of str (bytes for VARBINARY and ST_GEOMETRY; None = SQL NULL) rendered exactly as the appliance's text
     format. `update_count` is the affected-row count for DML (-1 if the
     command tag carried none). `command_tag` is the server's tag for the
     statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
@@ -275,7 +275,7 @@ class _Dbos:
         ln = (rec[p] | (rec[p + 1] << 8)) - 2   # length includes itself
         return rec[p + 2:p + 2 + ln]
 
-    def _field(self, rec: bytes, i: int) -> str:
+    def _field(self, rec: bytes, i: int):
         p = self._pos(rec, i)
         flen = self.fsize[i]
         t = self.ftype[i]
@@ -302,7 +302,9 @@ class _Dbos:
             s = self._varying(rec, p).decode("utf-8", "replace")
             return s.ljust(flen // 4) if t == _T_NCHAR else s  # size=bytes, 4/char
         if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
-            return self._varying(rec, p).decode("latin-1")     # raw bytes 1:1
+            # #449: binary data is bytes. Text decoding made 0xff into 'ÿ'
+            # and lost the type; the caller could not tell bytes from text.
+            return bytes(self._varying(rec, p))
         if t == _T_DATE:                       # int32 days since 2000-01-01
             days = struct.unpack_from("<i", rec, p)[0]
             y, m, d = _j2date(days + _date2j(2000, 1, 1))
@@ -1862,6 +1864,10 @@ def _literal(v) -> str:
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
         return " " + repr(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        # #449: bytes go as a hex literal, as in the sync driver. str(v)
+        # would send the text "b'..'" and store the wrong data.
+        return "x'" + bytes(v).hex() + "'"
     s = str(v)
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
@@ -2240,6 +2246,19 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise SmartWireError(f"security_level must be the integer 0, 1, 2 or 3 (got"
                              f" {security_level!r}); no connection was opened")
     security_level = int(level)
+    # #447: a port outside 1..65535 wrapped modulo 65536 in the socket layer
+    # (70000 dialled 4464), and a string port was accepted. Refuse both
+    # before any network I/O, as for security_level above.
+    pnum = None
+    if not isinstance(port, (bool, str, bytes, float)):
+        try:
+            pnum = operator.index(port)
+        except TypeError:
+            pnum = None
+    if pnum is None or not 1 <= pnum <= 65535:
+        raise SmartWireError(f"port must be an integer from 1 to 65535 (got {port!r});"
+                             " no connection was opened")
+    port = int(pnum)
     # #257: checked before any network I/O.
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
@@ -2270,6 +2289,11 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                      password=password, security_level=security_level, kerberos=kerberos,
                      ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
                      require_forward_secrecy=require_forward_secrecy)
+    except ConnectionError as e:
+        # #447: a TCP reset in the login phase escaped as a raw OSError.
+        # The caller catches SmartWireError, so wrap it (and still close).
+        _close_failed_connect(c, writer)
+        raise SmartWireError(f"connection to {host}:{port} failed during login: {e}") from e
     except BaseException:
         # #233: a cancel, a timeout (asyncio.wait_for), a handshake, TLS or
         # authentication error left the socket open: one leaked socket and
@@ -2291,6 +2315,33 @@ def _close_failed_connect(c: Optional[Connection], writer: asyncio.StreamWriter)
         c._close_after_recovery = True
     elif not c._closed:
         c._abandon()
+
+
+async def _run_kerberos(c: Connection, code: int) -> None:
+    """#447: a Kerberos error before the first token (no ticket cache, an
+    expired ticket, an unknown SPN) was a raw _kerberos.KerberosError that
+    a caller of connect() does not catch. Wrap it."""
+    try:
+        if code == _AUTH_KRB5:
+            await c._kerberos_sendauth()
+        else:
+            await c._kerberos_gss()
+    except _kerberos.KerberosError as e:
+        raise SmartWireError(str(e)) from e
+
+
+async def _send_password_auth(c: Connection, code: int, password: Optional[str]) -> None:
+    """The password answer. #447: password=None gave an AttributeError."""
+    if password is None:
+        raise SmartWireError("the server asks for a password but no password was provided")
+    if code == _AUTH_PASSWORD:
+        await c._send(password.encode() + b"\0")
+        return
+    salt = await c._read_n(2)
+    alg = hashlib.md5 if code == _AUTH_MD5 else hashlib.sha256
+    digest = alg(salt + password.encode()).digest()
+    b64 = base64.b64encode(digest).decode().rstrip("=")
+    await c._send(b64.encode() + b"\0")
 
 
 async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *,
@@ -2437,10 +2488,7 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
                 f"server requires Kerberos authentication for user "
                 f"'{user}' (auth code {code}) — pass kerberos=True to "
                 "smartwire_async.connect() instead of a password")
-        if code == _AUTH_KRB5:
-            await c._kerberos_sendauth()
-        else:
-            await c._kerberos_gss()
+        await _run_kerberos(c, code)
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
         # post-auth drain loop below resumes exactly as it does for
         # password auth.
@@ -2459,14 +2507,8 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
             f"kerberos=True was requested but the server offered password "
             f"auth code {code} for user '{user}' — this user is not "
             "Kerberos-mapped on this appliance")
-    elif code == _AUTH_PASSWORD:
-        await c._send(password.encode() + b"\0")
-    elif code in (_AUTH_MD5, _AUTH_SHA256):
-        salt = await c._read_n(2)
-        alg = hashlib.md5 if code == _AUTH_MD5 else hashlib.sha256
-        digest = alg(salt + password.encode()).digest()
-        b64 = base64.b64encode(digest).decode().rstrip("=")
-        await c._send(b64.encode() + b"\0")
+    elif code in (_AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256):
+        await _send_password_auth(c, code, password)
     elif code != _AUTH_OK:
         raise SmartWireError(f"unsupported auth code {code}")
     # consume the auth response stream up to ReadyForQuery
