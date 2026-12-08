@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.35`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.36`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.35-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.36-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.36 (December 2026) — NCHAR padded in every mode (#376)
+
+- #376 (Python part): NCHAR(n) from a table is padded to n code points also with `text_values=True`. Before, only the typed mode padded. NVARCHAR is not padded.
 
 ## smart.35 (December 2026) — no result values in the DEBUG log (#392)
 
