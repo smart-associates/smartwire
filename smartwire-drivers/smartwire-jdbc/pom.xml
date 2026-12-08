@@ -236,6 +236,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Binary331Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Props348Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>

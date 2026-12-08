@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.28-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.29-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.10-py3-none-any.whl
 ```
 
@@ -169,7 +169,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
 
 ## smart.10 (December 2026) — error classes keep ProgrammingError for one release
 
-- smartwire-python 1.17.6+smart.28 (#337) raises IntegrityError, DataError
+- smartwire-python 1.17.6+smart.29 (#337) raises IntegrityError, DataError
   and OperationalError for server errors. This dialect maps them to
   `sqlalchemy.exc.ProgrammingError` for one release, so that code that
   catches `ProgrammingError` keeps working. The next release removes the

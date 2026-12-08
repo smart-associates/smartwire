@@ -33,7 +33,7 @@ setup(
     # The DISTRIBUTION and IMPORT names are ours (smartwire-python / smartwire).
     # Apache-2.0 sec.6 grants no licence to upstream's name, so shipping this as
     # "nzpy" would have asserted an origin we have no right to claim.
-    version='1.17.6+smart.28',
+    version='1.17.6+smart.29',
     description="Smart Associates Python DB-API driver for IBM Netezza (NPS) — no ODBC, no vendor client install.",
     long_description=LONG_DESCRIPTION,
     long_description_content_type='text/markdown',
@@ -76,6 +76,5 @@ setup(
     packages=("smartwire",),
     # The session settings catalog (#102): an exact copy of
     # smartwire-drivers/session-settings.json; a test checks it.
-    package_data={"smartwire": ["session-settings.json",
-                                "error-rules.json"]},
+    package_data={"smartwire": ["session-settings.json"]},
 )

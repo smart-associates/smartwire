@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.28`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.29`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.28-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.29-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -62,12 +62,28 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.28 (December 2026) — PEP 249 error classes with sqlstate (#337)
+## smart.29 (December 2026) — PEP 249 error classes with sqlstate (#337)
 
 - #337: a server error raises the PEP 249 class that fits it: `IntegrityError` (NOT NULL), `DataError` (division by zero, value too long, out of range, bad number or date text), `OperationalError` (failed login), else `ProgrammingError`. NPS sends no SQLSTATE, so the rows of `smartwire/error-rules.json` map the server text to a SQLSTATE. The exception has `sqlstate`, `sqlstate_source` (`"rule"` or `None`) and `rule` (the `rule_order` that fired). With no match, they are `None`.
 - **Compatibility for one release:** the new classes also inherit from `ProgrammingError`, so an old `except ProgrammingError` still catches them. This release only: the next release removes that base. SQLAlchemy now maps these errors to `sqlalchemy.exc.IntegrityError`, `DataError` or `OperationalError`, not `ProgrammingError`.
 - The error text has no trailing `\n\x00`.
 - A dict of parameters for `?` placeholders raises `ProgrammingError`, not `KeyError: 0`.
+
+## smart.27 (December 2026) — no bound values in the DEBUG log (#343)
+
+- #343: the DEBUG log shows the SQL text and the type and length of each bound parameter. It never shows the bound values.
+
+## smart.26 (December 2026) — REMOTESOURCE rewrite keeps literals (#344)
+
+- #344: the REMOTESOURCE rewrite changes only the option in SQL code. Text in string literals, quoted identifiers and comments stays unchanged. Before, a stored value such as 'set remotesource python' became 'set remotesource odbc'.
+
+## smart.25 (December 2026) — BC dates and years 1-99 (#340)
+
+- #340: a DATE or TIMESTAMP from a table has a 4-digit year (`0001-01-01`, not `01-01-01`), and a BC value keeps the server's ` BC` marker (`0044-03-15 BC`, not `-43-03-15`). A BC DATE from a query with no table raises `DataError`: Python `datetime.date` cannot hold a BC date. Read it as text with `to_char(col, 'YYYY-MM-DD BC')`.
+
+## smart.24 (December 2026) — VARBINARY returns bytes (#341)
+
+- #341: VARBINARY and ST_GEOMETRY values are `bytes`, with all 256 byte values intact. Before, they were `str`, decoded as LATIN9. Code that expects `str` must change.
 
 ## smart.2 additions (July 2026)
 

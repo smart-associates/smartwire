@@ -1013,6 +1013,19 @@ _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
 
 
+def _external_in_code(sql):
+    """#344: True when the keyword EXTERNAL is SQL code, not text inside a
+    string literal, a quoted identifier or a comment."""
+    matches = list(_EXTERNAL_RE.finditer(sql))
+    if not matches:
+        return False
+    try:
+        code = set(_code_positions(sql))
+    except ProgrammingError:
+        return False
+    return any(m.start() in code for m in matches)
+
+
 class Cursor():
     """A cursor object is returned by the :meth:`~Connection.cursor` method of
     a connection. It has the following attributes and methods:
@@ -1164,7 +1177,7 @@ class Cursor():
             # what this server generation accepts from the announced client
             # type (see the REMOTESOURCE_AUTOADAPT comment above for the why).
             if (REMOTESOURCE_AUTOADAPT and isinstance(operation, str)
-                    and _EXTERNAL_RE.search(operation)
+                    and _external_in_code(operation)
                     and _REMOTESOURCE_RE.search(operation)):
                 operation = self._adapt_remotesource(operation)
 
@@ -1336,7 +1349,24 @@ class Cursor():
                 return operation
             target = 'python' if major >= 11 else 'odbc'
 
+        # #344: the regex alone also matched text inside string literals,
+        # quoted identifiers and comments, so a stored value such as
+        # 'set remotesource python' became 'set remotesource odbc'. Rewrite
+        # a match only when the keyword REMOTESOURCE is SQL code (the #80
+        # lexer). execute() checks that EXTERNAL is SQL code too.
+        try:
+            code = set(_code_positions(operation))
+        except ProgrammingError:
+            # The lexer refuses the text (an unterminated literal). Send it
+            # as it is: the server reports the syntax error.
+            return operation
+
+        def _is_code(pos):
+            return pos in code and operation[pos] not in "'\""
+
         def _replace(m):
+            if not _is_code(m.start()):
+                return m.group(0)
             quote = m.group(2) or ''
             return m.group(1) + quote + target + quote
 
@@ -2240,11 +2270,8 @@ class Connection():
                 hour, minute, int(sec), int((sec - int(sec)) * 1000000))
 
         def date_in(data, offset, length):
-            d = data[offset:offset + length].decode(self._client_encoding)
-            try:
-                return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
-            except ValueError:
-                return d
+            return _date_text_in(
+                data[offset:offset + length].decode(self._client_encoding))
 
         def numeric_in(data, offset, length):
             return Decimal(
@@ -3584,9 +3611,16 @@ class Connection():
         cursor._pending_sets = deque()
         cursor._done_sets = []
 
+        # #343: the DEBUG log of the send must not show bound values (they
+        # can be passwords, tokens or personal data). Prepare puts the values
+        # into the SQL text, so log the SQL before Prepare and only the type
+        # and length of each value.
+        log_text = query
         if vals is None:
             vals = ()
+            log_params = None
         else:
+            log_params = _describe_params(vals)
             query = self.Prepare(cursor, query, vals)
 
         timeout = getattr(cursor, "query_timeout", None)
@@ -3628,7 +3662,11 @@ class Connection():
         self._flush()
         self._pos_known = True
 
-        self.log.debug("Buffer sent to nps:%s", buf)
+        if log_params is None:
+            self.log.debug("Buffer sent to nps:%s", buf)
+        else:
+            self.log.debug("SQL sent to nps (bound values not logged): %s; "
+                           "parameters: %s", log_text, log_params)
 
         self.status = CONN_EXECUTING
 
@@ -4121,7 +4159,17 @@ class Connection():
                 self.log.debug("field=%d, datatype=%s, value=%s",
                                cur_field + 1, dataType[fldtype], value)
 
-            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar, NzTypeGeometry, NzTypeVarBinary,
+            if fldtype in [NzTypeGeometry, NzTypeVarBinary]:
+                # #341: binary data is bytes. The old code decoded it with
+                # the CHAR/VARCHAR encoding (LATIN9), which maps 8 byte
+                # values to other code points, so the bytes were lost.
+                cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
+                value = bytes(fieldDataP[2:cursize + 2])
+                row.append(value)
+                self.log.debug("field=%d, datatype=%s, length=%d",
+                               cur_field + 1, dataType[fldtype], len(value))
+
+            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2],
@@ -4174,10 +4222,8 @@ class Connection():
             if fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
-                date_value = j2date(workspace + date2j(2000, 1, 1))
-                date_format = "{0:02d}-{1:02d}-{2:02d}"
-                value = date_format.format(date_value[0],
-                                           date_value[1], date_value[2])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_date_text(workspace)
                 row.append(value)
                 self.log.debug("field=%d, datatype=DATE, "
                                "value=%s", cur_field + 1, value)
@@ -4237,15 +4283,8 @@ class Connection():
                                        _abs.hour, _abs.minute, _abs.second,
                                        _abs.microsecond)
 
-                time_format = "{0:02d}-{1:02d}-{2:02d} {3:02d}:" \
-                              "{4:02d}:{5:02d}.{6:06d}"
-                value = time_format.format(timestamp_value[0],
-                                           timestamp_value[1],
-                                           timestamp_value[2],
-                                           timestamp_value[3],
-                                           timestamp_value[4],
-                                           timestamp_value[5],
-                                           timestamp_value[6])
+                # #340: 4-digit year and the BC marker; see _iso_date_text.
+                value = _dbos_timestamp_text(timestamp_value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMESTAMP, "
                                "value=%s", cur_field + 1, value)
@@ -5384,6 +5423,24 @@ def date2j(y, m, d):
             // 12 - (3 * ((y + 4900 + m12) // 100)) // 4 + d - 32075)
 
 
+def _describe_params(vals):
+    """#343: type and length of each bound value, never the value."""
+    def one(v):
+        if v is None:
+            return "NULL"
+        try:
+            return "%s(len=%d)" % (type(v).__name__, len(v))
+        except TypeError:
+            return type(v).__name__
+    if isinstance(vals, dict):
+        return "{%s}" % ", ".join("%s: %s" % (k, one(v))
+                                  for k, v in vals.items())
+    try:
+        return "[%s]" % ", ".join(one(v) for v in vals)
+    except TypeError:
+        return type(vals).__name__
+
+
 def j2date(jd):
     date = []
     lval = jd + 68569
@@ -5402,6 +5459,50 @@ def j2date(jd):
     date.append(day)
 
     return date
+
+
+def _iso_date_text(year, month, day):
+    """#340: the text of a dbos DATE as the server prints it. j2date gives
+    the astronomical year (0 = 1 BC, -43 = 44 BC). The old "{0:02d}" format
+    gave "-43-03-15" and "01-01-01", and every parser read "01" as 2001.
+    So the year has 4 digits, and a BC year keeps the server's " BC" marker:
+    a BC date must never read as an AD date."""
+    if year <= 0:
+        return "%04d-%02d-%02d BC" % (1 - year, month, day)
+    return "%04d-%02d-%02d" % (year, month, day)
+
+
+def _dbos_date_text(days_since_2000):
+    return _iso_date_text(*j2date(days_since_2000 + date2j(2000, 1, 1)))
+
+
+def _dbos_timestamp_text(ts):
+    """#340: ts is the timestamp2struct tuple (astronomical year)."""
+    if not ts:
+        # timestamp2struct gives False before Julian day 0. Never index it.
+        raise DataError("TIMESTAMP value is before 4713 BC and cannot be "
+                        "decoded")
+    text = _iso_date_text(ts[0], ts[1], ts[2])
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3]
+    text += " %02d:%02d:%02d.%06d" % (ts[3], ts[4], ts[5], ts[6])
+    return text + " BC" if bc else text
+
+
+def _date_text_in(d):
+    """#340: the text-path DATE parser. Python date cannot hold a BC date,
+    and the old code dropped the " BC" suffix in silence: 44 BC came back
+    as date(44, 3, 15). Raise DataError for a BC value; never return the
+    AD date. Text that is not a date stays the text, as before."""
+    if d.rstrip().upper().endswith(" BC"):
+        raise DataError("DATE value %r is BC; Python datetime.date cannot "
+                        "hold a BC date. Select it with to_char(col, "
+                        "'YYYY-MM-DD BC') to read it as text" % d)
+    try:
+        return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
+    except ValueError:
+        return d
 
 
 def time2struct(time):
