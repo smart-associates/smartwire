@@ -3848,7 +3848,10 @@ class Connection():
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType,
                                           cursor):
-                    self.log.debug("Error in writing file received from BE")
+                    # #345: getFileFromBE recorded the reason; execute
+                    # raises it after 'Z'.
+                    self.log.warning("external table: a log file from the "
+                                     "server was not written")
                 continue
 
             if response == NOTICE_RESPONSE:
@@ -4272,13 +4275,18 @@ class Connection():
                 if status == EXTAB_SOCK_DATA:
                     # get number of bytes in block
                     numBytes = i_unpack(self._read(4))[0]
+                    blockBuffer = self._read(numBytes)
                     try:
-                        blockBuffer = self._read(numBytes)
                         fh.write(blockBuffer)
                         self.log.debug("Successfully written %d bytes to file", numBytes)  # per-8MB-block — INFO was unload log spam (issues #52/#47 class)
                     except Exception as e:
-                        self.log.error("Error writing data to file '%s': %s", fname, str(e))
-                        raise
+                        # #345: a raw raise here left the stream before 'Z',
+                        # and the driver closed the socket while the
+                        # statement ran (the #188 restart risk on NPS 7.2).
+                        # Cancel the statement, so that the server stops
+                        # the data, read the rest of the stream to nowhere,
+                        # and raise after 'Z' with the file and the error.
+                        fh = self._unload_write_failed(fname, fh, e)
                     continue
 
                 elif status == EXTAB_SOCK_DONE:
@@ -4305,10 +4313,39 @@ class Connection():
             try:
                 fh.close()
                 self.log.debug("Closed export file: %s", fname)
-            except Exception:
-                pass
+            except Exception as e:
+                # #345: close() flushes the buffer, and on a full disk it
+                # raises ENOSPC. The old code swallowed it, so an unload
+                # that lost its data read as success. Raise after 'Z'.
+                self._ext_refuse(
+                    "unload: the file %r is incomplete: the close failed: "
+                    "%s; the server finished the statement, but the driver "
+                    "could not write all rows" % (fname, e))
 
         return
+
+    def _unload_write_failed(self, fname, fh, exc):
+        """#345: a local write error during an unload. Records the error
+        for execute (raised after 'Z'), closes the file, sends one cancel,
+        and returns the sink for the rest of the data."""
+        self._ext_refuse(
+            "unload: cannot write the file %r: %s; the driver cancelled the "
+            "statement and the file is incomplete" % (fname, exc))
+        try:
+            fh.close()
+        except Exception as close_exc:
+            self.log.warning("unload: close of %r after the write error "
+                             "failed too: %s", fname, close_exc)
+        try:
+            if not self._cancel_run(None):
+                self.log.warning("unload: no cancel was sent after the write "
+                                 "error; the driver reads the rest of the "
+                                 "data and discards it")
+        except Exception as cancel_exc:
+            self.log.warning("unload: the cancel after the write error was "
+                             "not sent: %s; the driver reads the rest of the "
+                             "data and discards it", cancel_exc)
+        return _DiscardFile()
 
     def _ext_refuse(self, message):
         # Record a containment refusal (#37). It cannot be raised where it
@@ -4851,10 +4888,32 @@ class Connection():
             fullpath = fullpath + ".nzbad"
         elif logType == 3:
             fullpath = fullpath + ".nzstats"
+        # #345: the server sends the log files after it finished the load
+        # (with autocommit, the rows are committed). The old code raised a
+        # raw OSError from open() in the middle of the exchange, and the
+        # driver closed the socket. A caller then saw a failed load and
+        # loaded the rows twice. Now the driver reads the stream to its
+        # end, and execute raises after 'Z' with a text that says what the
+        # server did.
+        def _failed(what, exc):
+            self._ext_refuse(
+                "external table: the driver cannot %s the log file %r: %s; "
+                "the server finished the load statement%s, so do not run "
+                "the load again" % (
+                    what, fullpath, exc,
+                    " and committed its rows (autocommit is on)"
+                    if getattr(self, "autocommit", False) else
+                    " (commit or roll back the open transaction)"))
+
         if self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
-            fh = open(fullpath, "wb+")
+            try:
+                fh = open(fullpath, "wb+")
+            except OSError as exc:
+                _failed("open", exc)
+                fh = _DiscardFile()
+                status = False
 
         try:
             while (1):
@@ -4872,12 +4931,16 @@ class Connection():
                         self.log.info("Successfully written data "
                                       "into file: %s", fullpath)
                     except Exception as e:
-                        self.log.error("Error in writing data to file '%s': %s",
-                                      fullpath, str(e))
+                        _failed("write", e)
                         status = False
 
         finally:
-            fh.close()
+            try:
+                fh.close()
+            except Exception as e:
+                if status:
+                    _failed("close", e)
+                status = False
 
         return status
 
