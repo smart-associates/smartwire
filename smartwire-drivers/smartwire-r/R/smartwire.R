@@ -202,7 +202,9 @@ sw_connect <- function(host, database, user, password,
   # first cancels and drains a busy connection, exactly as sw_close() does.
   # The finalizer holds the connection, so R keeps the socket open until the
   # finalizer has run. A busy connection can make one garbage collection wait
-  # for up to smartwire.cancel_seconds + smartwire.drain_seconds.
+  # for about 20 s in the worst case (#318): one cancel request can take
+  # 2 x smartwire.cancel_seconds (the connect, then the wait for the close), and
+  # the drain can send a second one after the 10 s drain deadline began.
   reg.finalizer(con, .sw_finalize, onexit = TRUE)
   ok <- TRUE
   con
@@ -225,6 +227,8 @@ sw_close <- function(con) {
 
 # (#263) The seconds that the driver waits for the server to close the cancel
 # connection, and for the answer of a cancelled statement. Tests lower them.
+# (#292) The sentinel "reason" of the guard after a failed local-file load.
+.SW_EXT_GUARD <- "the server did not end the failed load"
 .sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
 .sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
 
@@ -266,7 +270,7 @@ sw_close <- function(con) {
       if (!.sw_drain_hold(con))
         .sw_warn("the server did not end the cancelled statement within ",
                  .sw_drain_seconds(), " s; the connection is closed anyway")
-      con$deadline <- NULL; con$resend_at <- NULL
+      con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
     }
     .sw_sock_close(con)
   }
@@ -281,15 +285,31 @@ sw_close <- function(con) {
   con$deadline <- Sys.time() + secs
   con$resend_at <- Sys.time() + secs / 2
   con$qd_last <- raw(0); con$qd_last_at <- Sys.time()
+  # (#318) From here, a read of one message also obeys the deadline (see
+  # .sw_read), and no cancel is acknowledged yet (see .sw_quiet_drain).
+  con$draining <- TRUE; con$cancel_acked_at <- NULL
 }
 
 # .sw_cancel() and the drain, with an interrupt caught and the work resumed
 # (see .sw_shutdown()). An interrupt during .sw_cancel() sends the request
 # once more; an interrupt in the middle of a message makes con$framing_ok
 # FALSE, and the drain goes on as .sw_quiet_drain() to the same deadline.
-.sw_cancel_hold <- function(con) repeat {
-  r <- tryCatch(.sw_cancel(con), interrupt = function(i) NA)
-  if (!is.na(r)) return(r)
+#
+# (#318) The wait of all the tries together is smartwire.cancel_seconds. A
+# restart after each interrupt would give a user who keeps pressing Ctrl-C an
+# endless wait.
+.sw_cancel_hold <- function(con) {
+  end <- Sys.time() + .sw_cancel_seconds()
+  repeat {
+    left <- as.numeric(end - Sys.time(), units = "secs")
+    if (left <= 0) {
+      .sw_warn("the cancel request was interrupted again and again; ",
+               "the driver stops waiting for the server")
+      return(FALSE)
+    }
+    r <- tryCatch(.sw_cancel(con, left), interrupt = function(i) NA)
+    if (!is.na(r)) return(r)
+  }
 }
 .sw_drain_hold <- function(con) repeat {
   r <- tryCatch(if (isTRUE(con$framing_ok)) .sw_drain(con) else .sw_quiet_drain(con),
@@ -310,12 +330,11 @@ sw_close <- function(con) {
 # so a late cancel cannot stop the NEXT statement. TRUE when the server closed
 # the connection in time; FALSE (with a warning) otherwise. Never stops.
 .SW_CANCEL_REQUEST_CODE <- 80877102L
-.sw_cancel <- function(con) {
+.sw_cancel <- function(con, secs = .sw_cancel_seconds()) {
   if (is.null(con$backend_pid) || is.null(con$backend_key) || is.null(con$port)) {
     .sw_warn("no cancel key for this connection; the cancel request is not sent")
     return(FALSE)
   }
-  secs <- .sw_cancel_seconds()
   ok <- tryCatch({
     cs <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
                            blocking = TRUE, timeout = secs)
@@ -338,6 +357,9 @@ sw_close <- function(con) {
   }, error = function(e) structure(FALSE, why = paste0("the cancel request failed: ",
                                                        conditionMessage(e))))
   if (!isTRUE(ok)) .sw_warn(attr(ok, "why"))
+  # (#318) The time of the acknowledgement: .sw_quiet_drain trusts only bytes
+  # that came after it.
+  if (isTRUE(ok)) con$cancel_acked_at <- Sys.time()
   isTRUE(ok)
 }
 
@@ -361,8 +383,9 @@ sw_close <- function(con) {
 # Read and discard until end of file or con$deadline (the cancel request goes
 # once more at con$resend_at). Silence alone is no proof that the cancelled
 # statement ended (PR #297 review): the read ends early only when the last
-# bytes were a ReadyForQuery frame ('Z', a 4-byte marker, length 0) and the
-# server then sent nothing for 1 s. Bytes go one at a time: R's blocking read
+# bytes were a ReadyForQuery frame ('Z', a 4-byte marker, length 0) that came
+# after an acknowledged cancel request (#318), and the server then sent
+# nothing for 1 s. This stays a heuristic: the stream has no marker for it. Bytes go one at a time: R's blocking read
 # of n bytes waits for all n. The state is in con, so the read can go on
 # after an interrupt. Stops only for an interrupt.
 .sw_quiet_drain <- function(con) {
@@ -378,7 +401,12 @@ sw_close <- function(con) {
       if (left <= 0) return(FALSE)
       if (!socketSelect(list(con$s), timeout = min(left, 0.2))) {
         last <- con$qd_last
+        # (#318) Row data can look like ReadyForQuery too. So the bytes count
+        # only when they came AFTER the server acknowledged a cancel request:
+        # the statement was told to stop, and then 1 s of silence is no pause
+        # inside a result.
         if (length(last) == 9L && last[1] == as.raw(0x5A) && all(last[6:9] == 0) &&
+            !is.null(con$cancel_acked_at) && con$qd_last_at >= con$cancel_acked_at &&
             as.numeric(Sys.time() - con$qd_last_at, units = "secs") >= 1)
           return(TRUE)
         next
@@ -628,13 +656,15 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   # here: NPS 7.2 restarts when a client closes it during a query. sw_close()
   # and the finalizer cancel and drain a busy connection before they close it.
   con$busy <- TRUE; con$framing_ok <- FALSE
+  # (#292) No reason of an earlier call may reach this one.
+  con$ext_load_err <- NULL; con$ext_refused <- NULL
   on.exit(if (isTRUE(con$busy)) {
     con$closed <- TRUE
     if (is.null(con$broken))
       con$broken <- "a call stopped before the end of its answer (interrupt or error)"
   }, add = TRUE)
   con$deadline <- if (is.null(con$query_timeout)) NULL else Sys.time() + con$query_timeout
-  on.exit({ con$deadline <- NULL; con$resend_at <- NULL }, add = TRUE)
+  on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE }, add = TRUE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   tryCatch({
     writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
@@ -664,6 +694,7 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     }, interrupt = function(i) "interrupted",
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
+         else if (!is.null(con$ext_load_err)) .SW_EXT_GUARD
          else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
        error = function(e) e)
     if (is.null(why)) break
@@ -679,6 +710,20 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     # the drain: go on to 'Z' or the deadline.
     if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
       next
+    if (identical(why, .SW_EXT_GUARD)) {
+      # (#292) The server did not end a failed load within the drain
+      # deadline; the first cancel went at half of it. Cancel again, then
+      # close (the #188 order: cancel before close).
+      st$cancel_sent <- TRUE
+      .sw_cancel_hold(con)
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+      .sw_lost(con, st, simpleError(paste0(
+        "the server did not end the statement within ", .sw_drain_seconds(),
+        " s after the failed load and two cancel requests; the connection is closed")),
+        "57014")
+    }
     if (isTRUE(st$cancel_sent) || !isTRUE(con$framing_ok)) {
       # The drain reached its deadline (the cancel went twice), or the stream
       # position is lost (a stop in the external-table channel or in the
@@ -692,15 +737,27 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
       .sw_drain_hold(con)
       .sw_sock_close(con)
       con$closed <- TRUE; con$busy <- FALSE
-      con$deadline <- NULL; con$resend_at <- NULL
+      con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
       .sw_lost(con, st, simpleError(paste0(
         "the statement was cancelled (", if (is.null(st$cancelled)) why else st$cancelled,
         "), and its answer did not end in step; the connection is closed")), "57014")
     }
     st$cancelled <- why
   })
-  con$deadline <- NULL; con$resend_at <- NULL
+  con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
 
+  # (#292) A failed local-file load: the local reason first, then the text
+  # that the server answered ('E', usually "Transaction rolled back by client").
+  if (!is.null(con$ext_load_err)) {
+    local_err <- con$ext_load_err
+    con$ext_load_err <- NULL; con$ext_refused <- NULL   # the log-file refusal is secondary
+    # The server rolled the statement back; inside BEGIN the transaction is
+    # now failed even when no 'E' came, so a later COMMIT gets 25P02/40000.
+    if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
+    stop(.sw_error(paste0("external table load failed: ", local_err,
+                          if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
+                   st$results, st$err_sqlstate))
+  }
   # 'Z' was read: the connection is in step again.
   # GH #5: a recorded containment refusal can now be surfaced.
   if (!is.null(con$ext_refused)) {
@@ -769,6 +826,11 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
 .sw_lost <- function(con, st, e, sqlstate = "08006") {
   con$closed <- TRUE
   lost <- conditionMessage(e)
+  # (#292) A failed load started this loss: keep its local reason.
+  if (!is.null(con$ext_load_err)) {
+    lost <- paste0("external table load failed: ", con$ext_load_err, "; ", lost)
+    con$ext_load_err <- NULL
+  }
   if (is.null(con$broken)) con$broken <- lost
   if (identical(st$err_sqlstate, "40000"))
     stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
@@ -833,7 +895,10 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
         .ext_load_file(con)
       } else if (ch == "x") {
         .sw_read(con, 4)
-        stop("external table: cancelled by server (parser abort)")
+        # (#292) After our EXTAB_ERROR frame the server sends 'x' as part of
+        # its normal answer; only an 'x' that we did not provoke is an abort.
+        if (is.null(con$ext_load_err))
+          stop("external table: cancelled by server (parser abort)")
       } else {
         .ext_receive_log(con)
       }
@@ -1128,6 +1193,28 @@ sw_query_params <- function(con, sql, params) {
   }
 }
 
+# (#318) .sw_read() for the drain: waits in steps of at most 1 s and reads one
+# byte at a time (R's blocking read of n bytes waits for all n), and stops
+# with a smartwire_timeout at con$deadline. The data is discarded anyway.
+.sw_read_to_deadline <- function(con, n) {
+  cap <- min(n, 65536L)
+  buf <- raw(cap); got <- 0L
+  while (got < n) {
+    left <- as.numeric(con$deadline - Sys.time(), units = "secs")
+    if (left <= 0)
+      stop(structure(class = c("smartwire_timeout", "error", "condition"),
+                     list(message = "smartwire: no answer before the deadline",
+                          call = NULL)))
+    if (!isTRUE(socketSelect(list(con$s), timeout = min(left, 1)))) next
+    b <- readBin(con$s, "raw", 1L)
+    if (length(b) == 0) stop("connection closed mid-message")
+    if (got == cap) { cap <- min(n, cap * 2); buf <- c(buf, raw(cap - got)) }
+    got <- got + 1L
+    buf[got] <- b
+  }
+  buf
+}
+
 # (#263) One message of a query answer, after .sw_wait() saw data. Standard
 # messages ([type][4-byte marker][int32 length][body]) come back whole:
 # list(type, body). An external-table message comes back as list(type,
@@ -1165,6 +1252,10 @@ sw_query_params <- function(con, sql, params) {
 }
 
 .sw_read <- function(con, n) {
+  # (#318) While a cancelled statement drains, the deadline holds inside one
+  # message too. The plain read below waits up to the 60 s socket timeout for
+  # the rest of a message that stopped in the middle.
+  if (isTRUE(con$draining) && !is.null(con$deadline)) return(.sw_read_to_deadline(con, n))
   buf <- raw(0)
   while (length(buf) < n) {
     chunk <- readBin(con$s, "raw", n - length(buf))
@@ -1301,9 +1392,6 @@ sw_query_params <- function(con, sql, params) {
   resolved
 }
 
-# The only text a refused load puts on the wire (#51): no path, no root, no errno.
-.SW_EXT_POLICY_MSG <- "external table path refused by client policy"
-
 # (#51) Open a path that .checked_ext_path approved.
 #
 # With local_data_dir unset this is the plain file() the driver always did.
@@ -1417,19 +1505,18 @@ sw_query_params <- function(con, sql, params) {
   # EOF, and a huge one drives a huge read. Same range as the C driver: 1..16
   # MiB. The version exchange is done, so answer with EXTAB_ERROR.
   if (is.na(block) || block < 1 || block > .SW$EXT_MAX_BLOCK_SIZE)
-    .ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
-                                format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE),
-                   rawToChar(name))
+    return(.ext_load_fail(con, sprintf("invalid block size %s from the server (must be 1..%d)",
+                                       format(block, scientific = FALSE), .SW$EXT_MAX_BLOCK_SIZE)))
   fname <- rawToChar(name)
   load_from <- .checked_ext_path(con, fname)
   if (is.null(load_from)) {
-    # A refusal is answered with EXTAB_ERROR and a fixed message, never DONE
+    # A refusal is answered with the fixed EXTAB_ERROR frame, never DONE
     # (DONE reads as an empty file) and never the detail (the resolved path, the
     # root or errno text would let a server probe the client's file system). The
     # detail stays in the local error.
     detail <- con$ext_refused
     con$ext_refused <- NULL
-    .ext_load_fail(con, detail, fname, wire_msg = .SW_EXT_POLICY_MSG)
+    return(.ext_load_fail(con, detail))
   }
   # (#29) A file that cannot be opened or read must be answered with
   # EXTAB_ERROR, or the server waits for ever. See .ext_load_fail.
@@ -1452,45 +1539,38 @@ sw_query_params <- function(con, sql, params) {
     })
   if (!is.null(err)) {
     m <- conditionMessage(err)
-    if (grepl("^external-table path refused", m))
-      .ext_load_fail(con, m, fname, wire_msg = .SW_EXT_POLICY_MSG)
-    .ext_load_fail(con, m, load_from)
+    return(.ext_load_fail(con, m))
   }
   close(fh)
   writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
 }
 
-# (#29) Answer the server's load request with EXTAB_ERROR + message + object,
-# each string an int16 length and the bytes. The server then sends its own
-# error and ENDS THE SESSION (live, NPS 7.2 and 11.2), so read that reply,
-# close the socket and mark the connection closed. Never sends DONE: that
-# reads as an empty file.
-.ext_load_fail <- function(con, msg, path, wire_msg = NULL) {
-  frame <- .pack_i32(.SW$EXTAB_ERROR)
-  for (s in c(if (is.null(wire_msg)) msg else wire_msg, path)) {
-    b <- charToRaw(enc2utf8(s))
-    if (length(b) > 32767L) b <- b[seq_len(32767L)]
-    frame <- c(frame, .pack_i16(length(b)), b)
-  }
-  server <- ""
-  try({
-    writeBin(frame, con$s); flush(con$s)
-    for (i in 1:8) {                           # skip notices ahead of the error
-      r <- .sw_byte(con)
-      .sw_read(con, 4)
-      body <- .sw_body(con)                    # (#237) 'I' too has a body
-      if (r == 0x45) {                         # 'E': the server's own error
-        z <- which(body == 0)
-        if (length(z)) body <- body[seq_len(z[1] - 1L)]
-        server <- trimws(.r_utf8(body))
-        break
-      }
-    }
-  }, silent = TRUE)
-  .sw_sock_close(con)
-  con$closed <- TRUE
-  stop("external table load failed: ", msg, "; the server ended the session",
-       if (nzchar(server)) paste0(" (", server, ")"), call. = FALSE)
+# (#292) The EXTAB_ERROR answer to a load request: exactly 12 bytes, the
+# int32 status and two strings of 2 bytes, each with an int16 length. Live NPS
+# 11.2 and 7.2 (raw capture in issue #292): after the status the server reads
+# 8 more bytes and takes byte 13 as a NEW command. The old frame (status +
+# message + file name) was longer, so the server ended the session with
+# "Socket command type g unknown". This frame keeps the session. The server
+# never shows the two strings: the local reason stays local. (Fixed frame:
+# no path and no errno goes to the server, #51.)
+.SW_EXT_LOAD_ERROR_FRAME <- c(.pack_i32(2L), .pack_i16(2L), charToRaw("ER"),
+                              .pack_i16(2L), charToRaw("OR"))
+
+# (#29, #292) Answer the server's load request with EXTAB_ERROR. Never sends
+# DONE: that reads as an empty file. The local reason is kept in
+# con$ext_load_err and goes into the error that sw_query() raises at 'Z',
+# with the server's own text. The function returns: sw_query() reads the rest
+# of the answer with the normal framing ('x', the log-file exchange 'e', 'E',
+# 'Z'), so the connection stays in step and open. A close here would come
+# while the server still runs the statement, and that restarts NPS 7.2 (#188).
+# Guard: when the server does not reach 'Z' within smartwire.drain_seconds,
+# sw_query() sends the cancel request at half of it, again at the full
+# deadline, and only then closes (see the smartwire_timeout case there).
+.ext_load_fail <- function(con, msg) {
+  if (is.null(con$ext_load_err)) con$ext_load_err <- msg   # keep the FIRST
+  writeBin(.SW_EXT_LOAD_ERROR_FRAME, con$s); flush(con$s)
+  .sw_start_drain(con)
+  invisible(NULL)
 }
 
 .ext_receive_log <- function(con) {

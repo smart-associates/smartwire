@@ -27,9 +27,11 @@ session <- function(dir, server, body) {
   setTimeLimit(elapsed = 20, transient = TRUE)
   caught <- tryCatch({ body(con); NULL }, error = function(e) e)
   setTimeLimit(elapsed = Inf)
+  # (#292) The driver no longer closes after a failed load: close its end, so
+  # that the read of what it sent ends at once.
+  try(close(cs), silent = TRUE)
   got <- tryCatch(readBin(ss, "raw", 4096, size = 1L), error = function(e) raw(0))
   try(close(ss), silent = TRUE); try(close(srv), silent = TRUE)
-  try(close(cs), silent = TRUE)
   list(caught = caught, got = got, con = con)
 }
 
@@ -45,12 +47,15 @@ unload <- function(dir, path) {
 load <- function(dir, path) {
   session(dir, function(ss) {
     # the server answers the version exchange and the block size up front, then
-    # its own error (read after the client's EXTAB_ERROR frame)
+    # its own error (#292: the load call no longer reads it; sw_query() does)
     writeBin(c(raw(4), charToRaw(path), as.raw(0), .pack_i32(1L), .pack_i32(0L), .pack_i32(4096L)), ss)
     rbody <- c(charToRaw("ERROR: rolled back"), as.raw(0))
     writeBin(c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody), ss)
     flush(ss)
-  }, function(con) .ext_load_file(con))
+  }, function(con) {                # (#292) the local reason is kept, not raised
+    .ext_load_file(con)
+    if (!is.null(con$ext_load_err)) stop(con$ext_load_err, call. = FALSE)
+  })
 }
 
 slurp <- function(f) rawToChar(readBin(f, "raw", file.info(f)$size))
@@ -115,16 +120,15 @@ refused <- list(c("final symlink", link), c("outside the root", secret),
 for (rf in refused) {
   path <- rf[2]
   r <- load(root, path)
-  want <- c(.pack_i32(2L), .pack_i16(nchar(policy)), charToRaw(policy),
-            .pack_i16(nchar(path)), charToRaw(path))
+  want <- .SW_EXT_LOAD_ERROR_FRAME     # (#292) fixed: no policy text, no path
   # the first 4 bytes the server reads are the client version (1)
   check(identical(r$got[5:(4 + length(want))], want),
-        paste0(rf[1], ": the refused load must send exactly EXTAB_ERROR + policy message + the server's file name"))
+        paste0(rf[1], ": the refused load must send exactly the 12-byte EXTAB_ERROR frame"))
   check(inherits(r$caught, "error") && grepl("refused", conditionMessage(r$caught), fixed = TRUE) &&
           !grepl("by client policy", conditionMessage(r$caught), fixed = TRUE),
         paste0(rf[1], ": the local error keeps the detail"))
 }
-cat("ok #51 refused load sends the exact policy frame\n")
+cat("ok #51 refused load sends the fixed 12-byte frame\n")
 
 # ---- unset local_data_dir: behaviour unchanged ----------------------------------
 r <- load(NULL, link)
