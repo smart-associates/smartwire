@@ -487,6 +487,7 @@ module SmartWire
       sent = false     # (#252) the whole statement text went out
       e_seen = false   # (#252) the server answered with an error
       verdict = nil    # (#252) a COMMIT that the server rolled back: 40000
+      ignored = nil    # (#282) a "COMMIT ignored" notice of the current statement
       raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
 
       # (#237) NPS answers an empty or blank text with EmptyQueryResponse.
@@ -599,6 +600,19 @@ module SmartWire
           ntags += 1
           up = text.upcase
           tx_tags[up] += 1 if %w[COMMIT ROLLBACK].include?(up)
+          # (#282) The notice belongs to this statement only.
+          notice = ignored
+          ignored = nil
+          if up == 'COMMIT' && notice
+            # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction
+            # that the server aborted with this notice and the tag COMMIT,
+            # and roll back. The tag alone reads as success; the notice
+            # decides. The tag already ended the transaction state.
+            verdict ||= commit_ignored_error(notice)
+            res = nil
+            @dbos = nil
+            next
+          end
           if up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
             # (#252) The server answered a COMMIT with ROLLBACK: it aborted
             # the transaction on its own side. That is never success. The
@@ -633,6 +647,7 @@ module SmartWire
           # SELECT 3" gives T D C E Z), so the error ends the call.
           emsg = read_body.split("\0").first.to_s.strip
           e_seen = true
+          ignored = nil # (#282) the notice was not for a COMMIT tag
           @tx_failed = true if @in_tx # (#237) NPS aborts the transaction
           drain_to_ready
           # (#252) A COMMIT earlier in this text was rolled back: report that
@@ -645,7 +660,12 @@ module SmartWire
           err = Error.new(emsg)
           err.results = results
           raise err
-        when 'N', 'P', 'L' # notice / portal / log
+        when 'N' # notice
+          text = read_body.split("\0").first.to_s.strip
+          # (#282) Keep a "COMMIT ignored" notice until the tag of its
+          # statement arrives (any case: match it case-insensitively).
+          ignored = text if text.match?(/commit ignored/i)
+        when 'P', 'L' # portal / log
           read_body
         # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
         when 'u'
@@ -669,6 +689,9 @@ module SmartWire
       driver_error = true
       raise if e.equal?(verdict)
 
+      # (#282) The server said that it ignored the COMMIT, then the link was
+      # lost before the tag: the server rolled back.
+      verdict ||= commit_ignored_error(ignored) if ignored && link_lost?(e)
       # (#252) A rolled-back COMMIT stays the answer, also when the link is
       # lost or a drain fails after it.
       if verdict
@@ -775,6 +798,13 @@ module SmartWire
       return ntags == 1 && first_keyword?(sql, 'COMMIT') if ends[:count].nil?
 
       tx_tags['ROLLBACK'] > ends[:rollbacks]
+    end
+
+    # (#282) 40000 for a COMMIT that the server ignored; the notice text
+    # goes into the message.
+    def commit_ignored_error(notice)
+      TransactionRolledBackError.new('the transaction was rolled back, not committed: the server ignored ' \
+                                     "COMMIT (SQLSTATE 40000): #{notice.sub(/\ANOTICE:\s*/, '')}")
     end
 
     # (#252) The link broke: the server closed it, or the socket failed. A
