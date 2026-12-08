@@ -324,12 +324,15 @@ def test_rollback_clears_the_failed_state(con_type):
     assert db.ida_scalar_query("SELECT 42") == 42
 
 
-def test_close_with_autocommit_env_closes_in_an_aborted_transaction(monkeypatch):
-    # close() with AUTOCOMMIT=True calls commit(), which raises here; the
-    # connection must still close, and the error must reach the caller.
-    monkeypatch.setenv("AUTOCOMMIT", "True")
+def test_close_in_autocommit_mode_closes_when_the_commit_fails(monkeypatch):
+    # close() of a connection in autocommit mode calls commit(), which
+    # raises here; the connection must still close, and the error must
+    # reach the caller. #232: the mode of the connection decides, not the
+    # environment variable AUTOCOMMIT.
+    monkeypatch.delenv("AUTOCOMMIT", raising=False)
     db = _aborted()
     con = db._con
+    con.autocommit = True
     with pytest.raises(Exception):
         db.close()
     assert con._closed
