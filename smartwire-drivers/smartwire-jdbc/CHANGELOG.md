@@ -2,6 +2,11 @@
 
 ## 0.2.8 (December 2026)
 
+- **Changed: metadata matches names with case (#347).** `getTables`,
+  `getColumns`, `getSchemas`, `getProcedures`, `getPrimaryKeys` and the key
+  calls compare the name as NPS stores it. Before, a quoted lower-case table
+  and its upper-case namesake gave the columns and keys of both. A caller
+  that passed `t` for the table `T` must now pass `T`, as JDBC requires.
 - **Changed: an unknown connection property key is now refused (#348).**
   Keys match without case, so `sslverify=full` and `securitylevel=3` now
   work. Before, the driver ignored them and logged in without TLS. A key

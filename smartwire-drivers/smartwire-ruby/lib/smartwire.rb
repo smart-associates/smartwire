@@ -312,6 +312,9 @@ module SmartWire
 
     # Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.
     attr_reader :last_update_count
+    # (#298) What a Timeout or an Interrupt during COMMIT left behind: :rolled_back,
+    # :unknown or :committed. nil when the last interrupt was not during COMMIT.
+    attr_reader :last_commit_outcome
     attr_reader :host, :database, :user
 
     # security_level: 0 prefer unsecured (default), 1 only unsecured,
@@ -565,6 +568,7 @@ module SmartWire
       refuse_in_failed_tx(sql) if @tx_failed && !first_keyword?(sql, 'ROLLBACK')
 
       @busy = true # until this statement's 'Z' is read (#188)
+      @interrupted = false
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
@@ -815,6 +819,44 @@ module SmartWire
              end)
         close_quietly
       end
+      # (#298) A Timeout or an Interrupt ended the statement (cancel and drain
+      # ran in next_message_type). Say what the caller needs to know about a
+      # COMMIT: the Timeout alone hides it.
+      if @interrupted
+        why = @interrupted
+        @interrupted = false
+        @last_commit_outcome = nil
+        err = interrupted_commit_error(ends, tx_tags, verdict, ignored)
+        if err
+          @last_commit_outcome = err.is_a?(TransactionRolledBackError) ? :rolled_back : :unknown
+          # An Interrupt (Ctrl-C) must stay an Interrupt: the caller stops the
+          # program. Record the outcome instead of replacing the exception.
+          raise err unless why.is_a?(Interrupt)
+
+          warn "smartwire: WARNING - interrupted during COMMIT; last_commit_outcome=#{@last_commit_outcome}"
+        elsif ends && ends[:commits].positive?
+          @last_commit_outcome = :committed
+        end
+      end
+    end
+
+    # (#298) The error for a COMMIT that a Timeout or an Interrupt cut short,
+    # or nil to keep the interrupt as it is. Owner decision: when the ROLLBACK
+    # tag or the "COMMIT ignored" notice arrived, the server rolled back (40000).
+    # When no COMMIT tag arrived either, the server may have committed (08007).
+    # When the COMMIT tag arrived, the work is committed: keep the interrupt.
+    def interrupted_commit_error(ends, tx_tags, verdict, ignored)
+      return nil if ends.nil? || ends[:commits].zero?
+      return verdict if verdict
+      return commit_ignored_error(ignored) if ignored
+
+      return nil unless tx_tags['COMMIT'] < ends[:commits]
+
+      warn 'smartwire: WARNING - the statement was interrupted during COMMIT; the commit outcome is unknown'
+      CommitOutcomeUnknownError.new(
+        'commit outcome unknown: the statement was interrupted (timeout) before the server answered COMMIT; the server may have committed the transaction. Read the data again before ' \
+        'you retry (SQLSTATE 08007)'
+      )
     end
 
     # #188: buffer the next message whole, then return its type byte. A
@@ -847,6 +889,9 @@ module SmartWire
       done = true
       raise
     ensure
+      # (#298) Tell run_query that this statement ended by an interrupt, so it
+      # can name the COMMIT outcome after the drain.
+      @interrupted = ($!.is_a?(Exception) ? $! : true) unless done
       # A second interrupt waits until the drain has ended (F2 addendum 3).
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) } unless done
     end

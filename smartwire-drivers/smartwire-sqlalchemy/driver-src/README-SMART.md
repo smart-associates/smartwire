@@ -177,11 +177,19 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `DataError` or `OperationalError` for these errors. Change your except
   clauses now; `sqlalchemy.exc.DBAPIError` catches all of them.
 
+## smart.9 (December 2026) - reflection for a normal user (#339)
+
+- `get_table_comment` reads the user view `_v_object_data`, not the system
+  table `_t_description`, so `autoload_with` works for a normal user.
+- `get_columns` returns names through `normalize_name` (lower case for a
+  case-insensitive name). Test: `test/reflection_339_test.py`.
+
 ## smart.7 (December 2026) - NULL in a NUMERIC column (#338)
 
 - The result processor for NUMERIC (OID 1700) was `decimal.Decimal`, which
   raises TypeError for None. It now returns None for a NULL.
   Test: `test/null_numeric_338_test.py`.
+
 
 ## smart.6 (December 2026) — typed options in the URL query (#277)
 
@@ -191,7 +199,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `create_connect_args` now converts each option by the type of its default
   in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
   `ArgumentError` for a value that is not of that type.
-- Built against smartwire-python 1.17.6+smart.27.
+- Built against smartwire-python 1.17.6+smart.23.
 
 Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
 gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`
