@@ -62,6 +62,16 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   tags. It refuses every statement except ROLLBACK with SQLSTATE `25P02` and
   sends nothing. A COMMIT (the API or SQL text) of a failed transaction sends
   ROLLBACK and fails with `40000`. Read the code with `Error::sqlstate()`.
+- A COMMIT (the API, or COMMIT and COMMIT WORK as SQL text) also fails with
+  `40000` "rolled back, not committed" when the server answers it with the
+  tag ROLLBACK, or with the notice "transaction is aborted, COMMIT ignored"
+  (NPS 7.2 and 11.2 send this notice when the server aborted the
+  transaction). The error keeps the notice text.
+- When the connection is lost during COMMIT, before its answer arrives, the
+  error is `08007` "commit outcome unknown": the COMMIT may have landed.
+  Check the data before you run the transaction again. The driver sends no
+  ROLLBACK on the dead socket. When the COMMIT tag arrived before the loss,
+  the server committed and the call succeeds.
 - `query()` returns one result set. For SQL that gives more than one, it
   fails and names `query_all()`. The driver can count the result sets only
   after the server ran the SQL, so the statements DID run. Read their
@@ -156,7 +166,9 @@ or drop cannot cut a running query: a call holds `&mut Connection`, and
 `Connection` is not `Send`.
 
 A timed-out call fails with SQLSTATE `57014`, and the connection stays
-usable. When the cancel lands after a BEGIN of the same call, or on a
+usable. A call stopped by a `CancelHandle` fails with `57014` too. The
+error text says that the query was cancelled and gives the transaction
+state; the server text follows only as a detail. When the cancel lands after a BEGIN of the same call, or on a
 COMMIT, the driver rolls the open transaction back. The ROLLBACK must end
 by the same 10 s drain deadline, so a call ends at the latest after the
 timeout + 5 s + 10 s. The crate is synchronous: a running call cannot be
