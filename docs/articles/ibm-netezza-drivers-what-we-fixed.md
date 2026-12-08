@@ -561,6 +561,17 @@ name (lines 1098-1135) although the dialect sets `requires_name_normalize`
 declared. The dialect now reads the comment from the view `_v_object_data`, which a
 normal user may read, and it normalises the column names. This fix is in 0.2.9.
 
+**Result types depend on the query path, and `cursor.description` is not PEP 249
+(nzpy).** For a query on a table, nzpy returns NUMERIC as a string
+(`nzpy/core.py` lines 2250-2251) and DATE and TIMESTAMP as strings (lines
+2147-2155 and 2195-2214). The same values from a query without a table come
+back as `Decimal`, `date` and `datetime`. So the type of a value depends on
+whether the query reads a table. `cursor.description` gives 2-item tuples
+(lines 762-772), but PEP 249 requires 7 items. The driver now returns
+`Decimal`, `date`, `time` and `datetime` on both paths, and `description` has
+7 items. The option `text_values=True` keeps the old strings. This fix is in
+0.2.9.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
