@@ -547,6 +547,7 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   # answered with a tag: the next tag answers statement n_done + 1.
   st$kws <- .sw_statement_keywords(sql)
   st$n_done <- 0L
+  st$commit_ignored <- NULL              # (#282) a "COMMIT ignored" notice of this statement
   con$update_count <- -1L
   on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
   # (#237) Until 'Z' is read, the stream position is unknown. When the send or
@@ -649,6 +650,17 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   if (is.null(st$kws) || i > length(st$kws)) NA_character_ else st$kws[i]
 }
 
+# (#282) The error text of a COMMIT that the server ignored.
+.sw_commit_ignored_msg <- function(notice)
+  paste0("the transaction was rolled back, not committed: the server answered ",
+         "COMMIT with the notice: ", notice, " (SQLSTATE 40000)")
+
+# The bytes of a server text up to its first NUL.
+.sw_cut_nul <- function(body) {
+  z <- which(body == 0)
+  if (length(z)) body[seq_len(z[1] - 1L)] else body
+}
+
 # Keep the FIRST error of the call (#237).
 .sw_set_err <- function(st, msg, sqlstate = NULL) {
   if (is.null(st$err)) { st$err <- msg; st$err_sqlstate <- sqlstate }
@@ -669,6 +681,12 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
   lost <- conditionMessage(e)
   if (identical(st$err_sqlstate, "40000"))
     stop(.sw_error(paste0(st$err, " (then the connection failed: ", lost, ")"),
+                   st$results, "40000"))
+  # (#282) The server said that it ignored this COMMIT, then the link failed
+  # before the tag: the server rolled back.
+  if (is.null(st$err) && !is.null(st$commit_ignored) && identical(.sw_cur_kw(st), "COMMIT"))
+    stop(.sw_error(paste0(.sw_commit_ignored_msg(st$commit_ignored),
+                          " (then the connection failed: ", lost, ")"),
                    st$results, "40000"))
   pending <- if (is.null(st$kws) || st$n_done >= length(st$kws)) character(0)
              else st$kws[(st$n_done + 1L):length(st$kws)]
@@ -786,6 +804,14 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
         identical(toupper(sub(" .*", "", tag)), "ROLLBACK"))
       .sw_set_err(st, paste("the server answered COMMIT with ROLLBACK: the transaction",
                             "was rolled back, not committed (SQLSTATE 40000)"), "40000")
+    # (#282) NPS answers the COMMIT of a transaction that the server aborted
+    # with the tag COMMIT and the notice "transaction is aborted, COMMIT
+    # ignored; now accepting queries" (live NPS 7.2 and 11.2), never with
+    # the tag ROLLBACK. The server rolled back. The notice belongs to the
+    # statement that this tag ends; only a COMMIT tag makes it a 40000.
+    if (!is.null(st$commit_ignored) && identical(toupper(sub(" .*", "", tag)), "COMMIT"))
+      .sw_set_err(st, .sw_commit_ignored_msg(st$commit_ignored), "40000")
+    st$commit_ignored <- NULL
     st$n_done <- st$n_done + 1L
     # (#237) The transaction state follows the tags in stream order, so
     # "BEGIN; SELECT 1/0" ends with an open, failed transaction. BEGIN WORK,
@@ -827,10 +853,16 @@ sw_query_multi <- function(con, sql) .sw_run(con, sql)
     # (#237) Keep reading to 'Z' in this loop, so the tags and the
     # transaction state stay right; the first error is raised at 'Z'.
     if (is.null(st$err)) st$err <- trimws(.r_utf8(body))
+    st$commit_ignored <- NULL
     if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     st$cols <- NULL; st$oids <- NULL; st$rows <- list()   # partial rows are no result
+  } else if (ch == "N") {
+    # (#282) Keep a "COMMIT ignored" notice (any case) for the tag of its
+    # statement.
+    text <- trimws(.r_utf8(.sw_cut_nul(body)))
+    if (grepl("commit ignored", text, ignore.case = TRUE)) st$commit_ignored <- text
   }
-  # 'N' notice, 'P' portal, 'L' log: nothing to keep.
+  # 'P' portal, 'L' log: nothing to keep.
   invisible()
 }
 

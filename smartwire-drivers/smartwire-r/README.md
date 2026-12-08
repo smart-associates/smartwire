@@ -53,6 +53,10 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   and fails with SQLSTATE 40000 ("rolled back, not committed").
 - A `COMMIT` (also `COMMIT WORK`, also not the first statement of the text)
   that the server answers with the tag `ROLLBACK` fails with SQLSTATE 40000.
+- NPS answers the `COMMIT` of a transaction that the server aborted with the
+  tag `COMMIT` and the notice "transaction is aborted, COMMIT ignored". The
+  server rolled back, so the driver fails with SQLSTATE 40000 and the notice
+  text, also when the connection fails after the notice.
 - When the connection fails before the answer to a `COMMIT` of the text
   arrives, the call fails with SQLSTATE 08007 ("commit outcome unknown"):
   the server may have committed. The driver sends nothing more, and later
