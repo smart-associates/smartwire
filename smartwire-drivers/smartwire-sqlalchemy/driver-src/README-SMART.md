@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.34-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
 ```
 
@@ -169,7 +169,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
 
 ## smart.11 (December 2026) — typed results from smartwire-python #342
 
-- smartwire-python 1.17.6+smart.34 gives date, time and datetime objects.
+- smartwire-python 1.17.6+smart.36 gives date, time and datetime objects.
   The DATE, TIME and TIMESTAMP result processors now convert only text
   (the driver option `text_values=True` gives text). Before, SQLAlchemy
   2.x raised `TypeError: fromisoformat: argument must be str` for an
