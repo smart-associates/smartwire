@@ -16,6 +16,7 @@ Tls180.Run();
 Tls180.NoTls();
 ConnKeys227.Run();
 Commit248.Run();
+Split290.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

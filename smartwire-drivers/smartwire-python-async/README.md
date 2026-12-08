@@ -134,6 +134,21 @@ negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
   before any network I/O. Cleartext is worse than TLS without forward
   secrecy.
 
+## Dead connection detection and failed loads
+
+- TCP keepalive is on by default (#257): `tcp_keepalive=True`,
+  `tcp_keepalive_idle=60`, `tcp_keepalive_interval=15`,
+  `tcp_keepalive_count=4`. NPS sends no signal when a connection dies, and
+  the OS default waits over 2 hours. Pass `tcp_keepalive=False` to turn it
+  off. The names are the same as in the smartwire (sync) driver.
+- A load from a client file that the driver cannot read (a missing file, a
+  read error, a refused path) raises `SmartWireError` with the local reason
+  and the server text, and keeps the connection (#292). The server gets a
+  fixed 12-byte frame with no path and no errno. If the server does not end
+  the load, the driver sends a cancel at 5 s and at 10 s, then closes.
+- A wrong database name shows the server's reason in the connect error
+  (#273).
+
 ## Kerberos authentication
 
 ```python

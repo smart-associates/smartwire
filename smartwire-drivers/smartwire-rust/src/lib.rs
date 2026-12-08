@@ -58,6 +58,7 @@ mod cancel;
 mod conn;
 mod extopen;
 mod hash;
+mod keepalive;
 mod kerberos;
 mod latin9;
 #[cfg(feature = "tls")]

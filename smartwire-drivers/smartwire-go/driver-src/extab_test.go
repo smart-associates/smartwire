@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,28 +33,22 @@ func TestFailedLoadSendsTheErrorFrame(t *testing.T) {
 	}
 	rc := &scriptConn{in: &in}
 	cn := &conn{c: rc}
-	if err := cn.xferTable(); err == nil {
-		t.Fatal("a load from a missing file returned no error")
+	defer cn.stopLoadGuard()
+	// #292: the transfer returns no error and the connection stays open: the
+	// reason goes in the error of the statement, at 'Z'.
+	if err := cn.xferTable(); err != nil {
+		t.Fatalf("xferTable: %v", err)
 	}
-	if !cn.bad {
-		t.Fatal("the connection is not marked bad; the server ends the session")
+	if cn.bad {
+		t.Fatal("the connection is marked bad; the 12-byte frame keeps the session")
 	}
-	w := rc.written.Bytes()
-	if !bytes.HasPrefix(w, []byte{0, 0, 0, 1}) { // client version
-		t.Fatalf("no client version first: % x", w)
+	if !strings.Contains(cn.extLoadErr, "no such file") || !strings.Contains(cn.extLoadErr, missing) {
+		t.Fatalf("local reason %q", cn.extLoadErr)
 	}
-	f := w[4:]
-	if !bytes.HasPrefix(f, []byte{0, 0, 0, EXTAB_SOCK_ERROR}) {
-		t.Fatalf("no ERROR frame: % x", f)
-	}
-	mlen := int(binary.BigEndian.Uint16(f[4:6]))
-	msg := f[6 : 6+mlen]
-	olen := int(binary.BigEndian.Uint16(f[6+mlen : 8+mlen]))
-	obj := f[8+mlen : 8+mlen+olen]
-	if !bytes.Contains(msg, []byte("no such file")) || string(obj) != missing {
-		t.Fatalf("message %q, object %q", msg, obj)
-	}
-	if len(f) != 8+mlen+olen {
-		t.Fatalf("%d bytes after the frame", len(f)-8-mlen-olen)
+	// Exactly the client version, then the fixed 12-byte frame. A longer
+	// frame makes NPS read byte 13 as a new command and end the session.
+	want := append([]byte{0, 0, 0, 1}, 0, 0, 0, 2, 0, 2, 'E', 'R', 0, 2, 'O', 'R')
+	if w := rc.written.Bytes(); !bytes.Equal(w, want) {
+		t.Fatalf("wrote\n% x\nwant\n% x", w, want)
 	}
 }

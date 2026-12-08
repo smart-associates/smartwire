@@ -295,6 +295,11 @@ func (cn *conn) sendQuery(query string) error {
 
 // setRespOpen sets respOpen and its copy for the watchCancel goroutine.
 func (cn *conn) setRespOpen(open bool) {
+	if open {
+		// #292: the connection stays open after a failed load, so the
+		// reason of an earlier statement never fails this one.
+		cn.extLoadErr, cn.extRefused, cn.respAborted = "", "", false
+	}
 	cn.respOpen = open
 	cn.stmtRunning.Store(open)
 }
@@ -333,6 +338,37 @@ func (cn *conn) applyCommandTag(tag string) {
 // returns it with the 'Z'. A failed external-table transfer marks the
 // connection bad and returns at once.
 func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
+	returned := false
+	defer func() {
+		// #292: the guard of a failed load belongs to the open response. Stop
+		// it at 'Z', at an error, and when a read panics (the guard closed
+		// the socket, or the server closed it).
+		if returned && typ != 'Z' && err == nil {
+			return
+		}
+		if cn.stopLoadGuard() {
+			cn.bad = true
+			reason := cn.extLoadErr
+			if reason == "" {
+				reason = cn.extRefused
+			}
+			cn.extLoadErr = ""
+			gerr := fmterrorf("external table load failed: %s; the server did not end the failed load within %v after two cancels, so the connection is closed",
+				reason, cancelDrainTimeout)
+			if r := recover(); r != nil {
+				panic(gerr)
+			}
+			if err != nil || typ != 'Z' {
+				err = gerr
+			}
+		}
+	}()
+	typ, body, tag, err = cn.nextRespMsg1()
+	returned = true
+	return
+}
+
+func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 	for {
 		typ = cn.recvByte()
 		cn.recvN(4) // the marker: the command number
@@ -370,15 +406,32 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 			cn.setRespOpen(false)
 			err = cn.respErr
 			cn.respErr = nil
-			// GH #5: the server is ready again, so the connection is back in
-			// sync and a recorded containment refusal can now be surfaced as
-			// this statement's failure.
-			if why := cn.extRefused; why != "" {
-				cn.extRefused = ""
-				if err == nil {
-					err = fmterrorf("%s", why)
-				}
+			// GH #5, #292: the server is ready again, so the connection is back
+			// in step and the local reason of a failed or refused load can be
+			// surfaced as this statement's failure. The error holds the local
+			// reason and the server text. The connection stays open.
+			why := cn.extLoadErr
+			if why == "" {
+				why = cn.extRefused
 			}
+			cn.extLoadErr, cn.extRefused = "", ""
+			if why != "" {
+				server := "no server error"
+				if err != nil {
+					server = err.Error()
+				}
+				err = fmterrorf("external table load failed: %s; server: %s", why, server)
+			}
+			if err == nil && cn.respAborted {
+				err = errors.New("Error operation cancel")
+			}
+			// An abort with no 'E' still fails the statement, so it must fail
+			// the transaction too, as the 'E' handler does: a later COMMIT
+			// must never report success for a transaction with a failed load.
+			if cn.respAborted && cn.isInTransaction() {
+				cn.txnStatus = txnStatusInFailedTransaction
+			}
+			cn.respAborted = false
 			if err == nil && cn.respAbort {
 				err = errTxAborted()
 			}
@@ -405,11 +458,11 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 				return 0, nil, "", err
 			}
 		case 'x': /* handle Ext Tbl parser abort */
+			// #292: the server follows an abort with the log-file exchange
+			// 'e', 'E' and 'Z', and the connection stays in step. The abort
+			// is an error even when no 'E' comes: 'Z' checks respAborted.
 			cn.recvN(4)
-			// The layout of what follows is not known, so the connection
-			// cannot be brought back in step: close it.
-			cn.bad = true
-			return 0, nil, "", errors.New("Error operation cancel")
+			cn.respAborted = true
 		case 'e':
 			logDir := cn.recvN(cn.recvExtLen())
 			var filename readBuf

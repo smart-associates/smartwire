@@ -96,7 +96,7 @@ print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forwar
   before any network I/O.
 - libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
   (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
-- These calls need libsmartwire 0.2.8 or later (`SmartWire::MIN_LIBRARY_VERSION`),
+- These calls need libsmartwire 0.2.9 or later (`SmartWire::MIN_LIBRARY_VERSION`),
   which has `smartwire_connect_opts_flags` (#134). With an older library,
   every connect throws a `SmartWireException` that names the library path,
   its version and the missing function.
@@ -120,7 +120,7 @@ run while a query call waits.
 
 ## Multi-statement results, notices and transactions (#175)
 
-These methods need libsmartwire 0.2.8 or later (#153). An older library
+These methods need libsmartwire 0.2.9 or later (#153). An older library
 fails at the first connect with an FFI error that names the missing
 function.
 

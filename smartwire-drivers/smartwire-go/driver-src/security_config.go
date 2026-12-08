@@ -25,6 +25,9 @@ var connKeys = map[string]bool{
 	// reads additionalLogFile. Both names stay valid (see parseOpts).
 	"additionalLogPath": true,
 	"localdatadir":      true, "connect_timeout": true,
+	// #257: TCP keepalive (see keepalive.go).
+	"tcp_keepalive": true, "tcp_keepalive_idle": true,
+	"tcp_keepalive_interval": true, "tcp_keepalive_count": true,
 	"application_name": true, "fallback_application_name": true,
 	"client_encoding": true, "datestyle": true, "extra_float_digits": true,
 	"binary_parameters": true, "disable_prepared_binary_result": true,

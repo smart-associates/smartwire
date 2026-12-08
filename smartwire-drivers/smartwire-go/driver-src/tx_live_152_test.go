@@ -50,14 +50,19 @@ func live152DSN(host string) string {
 // (an open transaction) stays across calls.
 func live152Open(t *testing.T, host string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("smartwire", live152DSN(host))
+	return live152OpenDSN(t, live152DSN(host))
+}
+
+func live152OpenDSN(t *testing.T, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("smartwire", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := db.Ping(); err != nil {
-		t.Fatalf("%s: ping: %v", host, err)
+		t.Fatalf("ping: %v", err)
 	}
 	return db
 }
