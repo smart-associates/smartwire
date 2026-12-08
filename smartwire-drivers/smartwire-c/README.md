@@ -71,7 +71,7 @@ by default, so the OS finds a dead peer in about 2 minutes. Set the fields of
 | `tcp_keepalive_interval` | 15 | Seconds between probes (1 to 32767). |
 | `tcp_keepalive_count` | 4 | Probes without an answer before the OS drops the link (1 to 127). |
 
-`smartwire_connect()` and `smartwire_connect_kerberos()` use the defaults. A
+Only `smartwire_connect_opts2(opts, sizeof *opts, flags, ...)` reads these fields: it takes the size of your struct, so a program built against the 0.2.8 header stays safe. `smartwire_connect()`, `smartwire_connect_kerberos()`, `smartwire_connect_opts()` and `smartwire_connect_opts_flags()` always use the defaults. A
 value out of range fails the connect. Linux sets all three values. macOS sets
 the idle time with `TCP_KEEPALIVE`. A platform that lacks an option fails the
 connect for a non-default value of it, and keeps the OS value for a default.

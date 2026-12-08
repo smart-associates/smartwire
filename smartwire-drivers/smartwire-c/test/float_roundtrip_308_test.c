@@ -59,6 +59,18 @@ int main(void)
     flt(16777217.0f, NULL);
     { char t[64]; double inf = INFINITY; decode(T_DOUBLE, &inf, 8, t, sizeof t);
       CHECK(strcmp(t, "inf") == 0, "infinity keeps its text [%s]", t); }
+    /* a host with a comma decimal locale must not put "0,1" in the text */
+    {
+        const char *loc[] = { "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8" };
+        for (size_t i = 0; i < sizeof loc / sizeof *loc; i++)
+            if (setlocale(LC_NUMERIC, loc[i])) {
+                char t[64]; double v = 0.1;
+                decode(T_DOUBLE, &v, 8, t, sizeof t);
+                CHECK(strcmp(t, "0.1") == 0, "locale %s: text is [%s]", loc[i], t);
+                setlocale(LC_NUMERIC, "C");
+                break;
+            }
+    }
     printf(failures ? "FAILED\n" : "all ok\n");
     return failures != 0;
 }

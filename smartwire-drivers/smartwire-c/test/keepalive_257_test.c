@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "../src/smartwire.c"
 #include "fake_tls_appliance.h"
+#include <sys/mman.h>
 
 static int failures;
 #define CHECK(cond, ...) do { if (cond) { printf("ok   "); printf(__VA_ARGS__); printf("\n"); } \
@@ -43,7 +44,7 @@ static void run(const char *label, const smartwire_opts *base, int positional,
     char err[512] = "";
     smartwire_conn *c = positional
         ? smartwire_connect("127.0.0.1", s.port, "DB", "u257", "dummy", 0, err, sizeof err)
-        : smartwire_connect_opts(&o, err, sizeof err);
+        : smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
     CHECK(c != NULL, "%s: connects (err=[%s])", label, err);
     if (c) {
         CHECK(sockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE) == want_on, "%s: SO_KEEPALIVE is %d", label, want_on);
@@ -73,10 +74,61 @@ static void refused(const char *label, smartwire_opts o, const char *needle)
     o.host = "127.0.0.1"; o.port = s.port; o.database = "DB";
     o.user = "u257"; o.password = "dummy";
     char err[512] = "";
-    smartwire_conn *c = smartwire_connect_opts(&o, err, sizeof err);
+    smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
     CHECK(c == NULL && strstr(err, needle) != NULL, "%s: the connect fails with [%s]", label, err);
     if (c) smartwire_close(c);
     kill(s.pid, SIGTERM);
+    fake_finish(&s);
+}
+
+/* (#257 ABI) 0.2.8 is released: a caller built against its header passes a
+ * smartwire_opts that ends before the keepalive fields. Put such a struct at
+ * the END of a page, with a PROT_NONE page after it: a read past its end
+ * kills the test with SIGSEGV. Then call the old entry points and opts2 with
+ * the small size, and read the socket options back (they must be defaults). */
+static void old_layout(const char *label, int which)
+{
+    size_t sz = offsetof(smartwire_opts, tcp_keepalive);
+    long pg = sysconf(_SC_PAGESIZE);
+    char *m = mmap(NULL, 2 * (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(m != MAP_FAILED);
+    assert(mprotect(m + pg, (size_t)pg, PROT_NONE) == 0);
+    smartwire_opts *o = (smartwire_opts *)(m + pg - sz);
+    memset(o, 0, sz);
+    fake_srv s;
+    fake_start(&s, &NO_TLS);
+    o->host = "127.0.0.1"; o->port = s.port; o->database = "DB";
+    o->user = "u257"; o->password = "dummy";
+    char err[512] = "";
+    smartwire_conn *c = which == 0 ? smartwire_connect_opts(o, err, sizeof err)
+        : which == 1 ? smartwire_connect_opts_flags(o, 0, err, sizeof err)
+        : smartwire_connect_opts2(o, sz, 0, err, sizeof err);
+    CHECK(c != NULL, "%s: connects with a 0.2.8-sized struct, no read past it (err=[%s])", label, err);
+    if (c) {
+        CHECK(sockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE) == 1, "%s: keepalive defaults on", label);
+#ifdef IDLE_OPT
+        CHECK(sockopt(c->fd, IPPROTO_TCP, IDLE_OPT) == 60, "%s: idle default 60", label);
+#endif
+        smartwire_close(c);
+    }
+    fake_finish(&s);
+    munmap(m, 2 * (size_t)pg);
+}
+
+/* opts2 with a size that ends inside the keepalive group: the group is not
+ * read (the fields hold values that would be refused if read). */
+static void partial_group(void)
+{
+    smartwire_opts o; memset(&o, 0, sizeof o);
+    o.tcp_keepalive_idle = 99999;                 /* out of range if it were read */
+    fake_srv s;
+    fake_start(&s, &NO_TLS);
+    o.host = "127.0.0.1"; o.port = s.port; o.database = "DB"; o.user = "u257"; o.password = "dummy";
+    char err[512] = "";
+    smartwire_conn *c = smartwire_connect_opts2(&o, offsetof(smartwire_opts, tcp_keepalive_count), 0,
+                                                err, sizeof err);
+    CHECK(c != NULL, "a size that ends inside the keepalive group: group ignored (err=[%s])", err);
+    if (c) smartwire_close(c);
     fake_finish(&s);
 }
 
@@ -100,6 +152,11 @@ int main(void)
     refused("interval negative", bad, "tcp_keepalive_interval");
     bad = z; bad.tcp_keepalive_count = 200;
     refused("count too large", bad, "tcp_keepalive_count");
+
+    old_layout("smartwire_connect_opts", 0);
+    old_layout("smartwire_connect_opts_flags", 1);
+    old_layout("smartwire_connect_opts2 (small size)", 2);
+    partial_group();
 
     printf(failures ? "FAILED\n" : "all ok\n");
     return failures != 0;

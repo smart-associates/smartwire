@@ -201,6 +201,8 @@ final class SmartWire
         int smartwire_transaction_status(const smartwire_conn *c);
         int smartwire_notice_count(const smartwire_conn *c);
         const char *smartwire_notice(const smartwire_conn *c, int i);
+        smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
+                            unsigned int flags, char *errbuf, size_t errlen);
         smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
                             unsigned int flags, char *errbuf, size_t errlen);
         const char *smartwire_tls_protocol(const smartwire_conn *c);
@@ -309,7 +311,7 @@ final class SmartWire
             // errbuf is written by smartwire on failure — 512 bytes matches its cap.
             $errbuf = $ffi->new('char[512]');
             $flags = empty($o['require_forward_secrecy']) ? 0 : self::FLAG_REQUIRE_FORWARD_SECRECY;
-            $conn = $ffi->smartwire_connect_opts_flags(\FFI::addr($opts), $flags, $errbuf, 512);
+            $conn = $ffi->smartwire_connect_opts2(\FFI::addr($opts), \FFI::sizeof($opts), $flags, $errbuf, 512);
             if ($conn === null || \FFI::isNull($conn)) {
                 // Surface smartwire's own message verbatim — never swallow it or
                 // substitute a generic message, since the specific reason
@@ -379,7 +381,7 @@ final class SmartWire
     }
 
     /** Oldest libsmartwire that has every function in CDEF. */
-    public const MIN_LIBRARY_VERSION = '0.2.8';
+    public const MIN_LIBRARY_VERSION = '0.2.9';
 
     /**
      * Bind CDEF to the library. FFI::cdef resolves EVERY function at once,

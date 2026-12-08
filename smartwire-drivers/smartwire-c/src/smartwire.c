@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -36,6 +37,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1044,7 +1046,7 @@ static long dbos_field_pos(const nz_dbos *d, const unsigned char *rec,
  * stop at the first text that converts back exactly. 0.1 stays "0.1".
  * For a float, the test converts back with strtof, so the value is judged as
  * a float. NaN and infinity have no number to compare: they keep "%g". */
-static void sw_fmt_real(char *t, size_t cap, double v, int maxp)
+static void sw_fmt_real_c(char *t, size_t cap, double v, int maxp)
 {
     if (v - v != 0) {                   /* NaN or infinity: no libm needed */
         snprintf(t, cap, "%g", v);
@@ -1054,6 +1056,17 @@ static void sw_fmt_real(char *t, size_t cap, double v, int maxp)
         snprintf(t, cap, "%.*g", p, v);
         if (maxp == 9 ? strtof(t, NULL) == (float)v : strtod(t, NULL) == v) return;
     }
+}
+
+/* A host with a comma locale would write "0,1", and strtod would read it the
+ * same way. The library never calls setlocale(), but its host may, so format
+ * in the C locale for this call only (per thread). */
+static void sw_fmt_real(char *t, size_t cap, double v, int maxp)
+{
+    locale_t cl = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t old = cl ? uselocale(cl) : (locale_t)0;
+    sw_fmt_real_c(t, cap, v, maxp);
+    if (cl) { uselocale(old); freelocale(cl); }
 }
 
 /* Decode one field into buf; returns 0, -1 on OOM, or DBOS_RANGE when the
@@ -4120,13 +4133,26 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
                       security_level, NULL, NULL, NULL, 0, NULL, errbuf, errlen);
 }
 
+/* (#257) The size of smartwire_opts in 0.2.8: everything before the
+ * keepalive fields. 0.2.8 is released, so a caller built against that header
+ * passes a struct of exactly this size. The library must never read past
+ * the size the caller states. */
+#define SW_OPTS_SIZE_028 offsetof(smartwire_opts, tcp_keepalive)
+#define SW_OPTS_SIZE_KA (offsetof(smartwire_opts, tcp_keepalive_count) + sizeof(int))
+
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
 {
-    return smartwire_connect_opts_flags(o, 0, errbuf, errlen);
+    return smartwire_connect_opts2(o, SW_OPTS_SIZE_028, 0, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
+                    unsigned int flags, char *errbuf, size_t errlen)
+{
+    return smartwire_connect_opts2(o, SW_OPTS_SIZE_028, flags, errbuf, errlen);
+}
+
+smartwire_conn *smartwire_connect_opts2(const smartwire_opts *o, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen)
 {
     if (!o) {
@@ -4136,18 +4162,28 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *o,
     /* An unknown bit is a protection this library does not have: fail
      * instead of connecting without it. */
     if (flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY) {
-        snprintf(errbuf, errlen, "smartwire_connect_opts_flags: unknown flag "
-                 "bits 0x%x (this library knows 0x%x)",
-                 flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY,
-                 SMARTWIRE_REQUIRE_FORWARD_SECRECY);
+        if (errbuf && errlen)
+            snprintf(errbuf, errlen, "smartwire_connect_opts_flags: unknown flag "
+                     "bits 0x%x (this library knows 0x%x)",
+                     flags & ~SMARTWIRE_REQUIRE_FORWARD_SECRECY,
+                     SMARTWIRE_REQUIRE_FORWARD_SECRECY);
         return NULL;
     }
+    /* Copy only what the caller says it has; every field past that stays
+     * zero, which means the default. The keepalive fields count only as a
+     * group: a struct that ends inside them gets the defaults. */
+    smartwire_opts v;
+    memset(&v, 0, sizeof v);
+    size_t n = opts_size < sizeof v ? opts_size : sizeof v;
+    if (opts_size < SW_OPTS_SIZE_KA && n > offsetof(smartwire_opts, tcp_keepalive))
+        n = offsetof(smartwire_opts, tcp_keepalive);
+    memcpy(&v, o, n);
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
      * whatever happened to be in the struct. */
-    return nz_connect(o->host, o->port, o->database, o->user,
-                      o->kerberos ? NULL : o->password, o->kerberos,
-                      o->security_level, o->ssl_verify, o->ssl_root_cert,
-                      o->local_data_dir, flags, o, errbuf, errlen);
+    return nz_connect(v.host, v.port, v.database, v.user,
+                      v.kerberos ? NULL : v.password, v.kerberos,
+                      v.security_level, v.ssl_verify, v.ssl_root_cert,
+                      v.local_data_dir, flags, &v, errbuf, errlen);
 }
 
 smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database,

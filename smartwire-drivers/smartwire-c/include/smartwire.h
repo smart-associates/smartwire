@@ -42,7 +42,7 @@ extern "C" {
 
 #include <stddef.h>
 
-#define SMARTWIRE_VERSION "0.2.8"
+#define SMARTWIRE_VERSION "0.2.9"
 
 /*
  * The version compiled INTO the shared library. Package verification needs a
@@ -174,7 +174,10 @@ typedef struct {
      * and a blocking read can wait for a long time. Keepalive finds a dead
      * peer at almost no cost. It is ON by default, with the same names and
      * defaults as the Python driver. memset(&o, 0, sizeof o) gives the
-     * defaults, so a caller that never sets these fields gets keepalive.
+     * defaults, so a caller that never sets these fields gets keepalive. These
+ * fields are read ONLY by smartwire_connect_opts2() (see below), which takes
+ * the size of the struct. The older entry points never read them, so a
+ * program built against the 0.2.8 header stays safe.
      *
      *   tcp_keepalive           0 or 1: on (default); -1: off
      *   tcp_keepalive_idle      seconds of idle time before the first probe;
@@ -239,6 +242,19 @@ smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
  * header.
  */
 smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
+                    unsigned int flags, char *errbuf, size_t errlen);
+
+/*
+ * (0.2.9, #257) Connect from an options struct of a stated size. 0.2.8 is
+ * released and its header has a shorter smartwire_opts, so the library must
+ * never assume the size of the caller's struct. opts_size is sizeof(*opts) in
+ * the caller's header. The library reads the keepalive fields only when
+ * opts_size covers all four of them; otherwise they take the defaults.
+ * smartwire_connect_opts() and smartwire_connect_opts_flags() read only the
+ * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
+ * here to set keepalive.
+ */
+smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);
 
 /*
