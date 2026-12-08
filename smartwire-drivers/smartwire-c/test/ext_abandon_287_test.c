@@ -1,10 +1,13 @@
 /*
- * Regression test for #287: when a load cannot read its client file, the
- * client sends the EXTAB_ERROR frame and waits for the server to close. When
- * that wait times out, or the write fails, the load statement may still run
- * on the server. NPS 7.2 restarts the whole system when a client closes its
- * socket under a running statement (#188). So the client must send the
- * CancelRequest BEFORE it closes its socket.
+ * Regression test for #287 (rules kept by #292): the library must never
+ * close its socket under a statement that the server may still run, without
+ * a CancelRequest first. NPS 7.2 restarts the whole system when a client
+ * closes its socket under a running statement (#188).
+ *
+ * Since #292 a failed load sends the fixed 12-byte ERROR frame and reads the
+ * server's answer in the statement loop. When that answer does not come
+ * (silence, a server that never ends, a server that closes), or the write of
+ * the frame fails, the cancel goes out BEFORE the close.
  *
  * Unity build (#include the .c), no TLS. The main socket is a socketpair
  * (the test holds the server end). A thread on a loopback TCP listener plays
@@ -14,11 +17,10 @@
  * Cases:
  *   1. the server stays silent after the ERROR frame: cancel, then close;
  *   2. the write of the ERROR frame fails: cancel, then close;
- *   3. the server closes after the ERROR frame: close, no cancel needed;
- *   4. the server sends a byte every 100 ms and never closes: the wait
- *      still ends at its deadline, then cancel, then close;
- *   5. the server sends with no pause, so every read finds data: the
- *      same (only a deadline check before each read ends this wait).
+ *   3. the server closes after the ERROR frame: cancel, then close;
+ *   4. the server sends with no pause and never ends the statement, so
+ *      every read finds data: the same (only the deadline check before each
+ *      read ends this wait).
  */
 #define SMARTWIRE_NO_TLS
 #include "../src/smartwire.c"
@@ -97,107 +99,58 @@ static void begin(void)
 
 static void srv_write(const void *p, size_t n) { assert(write(g_fd, p, n) == (ssize_t)n); }
 
-/* The wire input of a load ('l' body) for a file that does not exist, so
- * ext_load_file() takes the ext_load_error() path. */
-static int do_load(int server_closes)
+/* The server of a load statement: read the query, send the 'l' request for a
+ * file that does not exist, read the client version and the 12-byte frame.
+ * Then: mode 0 stays silent; mode 1 closes; mode 2 floods 'N' notices. */
+static int srv_mode;
+static volatile int stop_srv;
+static int rd_all(int fd, void *b, size_t n)
 {
-    const char *path = "/nonexistent-287/missing.dat";
-    unsigned char z[4] = {0}, blk[4];
-    srv_write(z, 4);                               /* pad */
-    srv_write(path, strlen(path) + 1);             /* NUL-terminated name */
-    srv_write(z, 4);                               /* host version */
-    srv_write(z, 4);                               /* format */
-    put_i32(blk, 4096); srv_write(blk, 4);         /* block size */
-    if (server_closes) shutdown(g_fd, SHUT_WR);    /* the server ends the session */
-    return ext_load_file(&C);
+    while (n) { ssize_t r = read(fd, b, n); if (r <= 0) return -1; b = (char *)b + r; n -= (size_t)r; }
+    return 0;
 }
-
-/* Read what the client wrote (client version + ERROR frame), so that only
- * an EOF can wait in the main socket afterwards. */
-static size_t drain_client(unsigned char *buf, size_t cap)
-{
-    size_t n = 0;
-    for (;;) {
-        ssize_t r = recv(g_fd, buf + n, cap - n, MSG_DONTWAIT);
-        if (r <= 0) break;
-        n += (size_t)r;
-        if (n == cap) break;
-    }
-    return n;
-}
-
-/* A thread that drains the client bytes while the client waits, so the
- * peek in cancel_port sees only an EOF. */
-static unsigned char wire[1024];
-static size_t wire_n;
-static volatile int stop_drain;
-static int trickle;                 /* the server sends a byte every 100 ms */
-static void *drainer(void *arg)
+static void *server(void *arg)
 {
     (void)arg;
-    long long next = 0;
-    while (!stop_drain) {
-        wire_n += drain_client(wire + wire_n, sizeof wire - wire_n);
-        /* Only after the ERROR frame came: before it, a byte would be read
-         * as part of the load request. */
-        if (trickle && wire_n > 8 && sw_now_ms() >= next) {
-            (void)send(g_fd, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-            next = sw_now_ms() + 100;
-        }
-        struct timespec ts = {0, 5 * 1000000L};
-        nanosleep(&ts, NULL);
+    unsigned char h[5], ch;
+    if (rd_all(g_fd, h, 5)) return NULL;
+    do { if (rd_all(g_fd, &ch, 1)) return NULL; } while (ch);
+    unsigned char l[5] = { 'l', 0xFF, 0xFF, 0xFF, 0xFF }, z4[4] = {0}, blk[4] = { 0, 0, 0x10, 0 };
+    const char *name = "/nonexistent-287/missing.dat";
+    srv_write(l, 5); srv_write(z4, 4); srv_write(name, strlen(name) + 1);
+    srv_write(z4, 4); srv_write(z4, 4); srv_write(blk, 4);
+    unsigned char rest[16];
+    if (rd_all(g_fd, rest, 16)) return NULL;       /* client version + 12-byte frame */
+    if (srv_mode == 1) { shutdown(g_fd, SHUT_WR); return NULL; }
+    if (srv_mode == 2) {
+        /* 'N' notice frames, with no pause */
+        unsigned char n[9 + 2] = { 'N', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 2, 'n', 0 };
+        while (!stop_srv && send(g_fd, n, sizeof n, MSG_NOSIGNAL) > 0) {}
     }
-    return NULL;
+    return NULL;                                   /* mode 0: silent */
 }
 
-/* (#287 review) A server that sends with no pause: every read finds
- * data, so only a deadline check before each read ends the wait. A slow
- * trickle does not prove that (poll() reaches the deadline between bytes). */
-static volatile int flood;
-static void *flooder(void *arg)
+static void run_case(const char *name, int fail_write, int mode, int want_cancel)
 {
-    (void)arg;
-    static char chunk[65536];
-    memset(chunk, 'f', sizeof chunk);
-    while (!stop_drain && wire_n <= 8) {
-        struct timespec ts = {0, 1000000L};
-        nanosleep(&ts, NULL);
-    }
-    while (!stop_drain && send(g_fd, chunk, sizeof chunk, MSG_NOSIGNAL) > 0) {}
-    return NULL;
-}
-
-static void run_case(const char *name, int fail_write, int server_closes, int want_cancel,
-                     int trickling)
-{
-    trickle = trickling == 1;
-    flood = trickling == 2;
+    srv_mode = mode; stop_srv = 0;
     begin();
-    C.in_tx = 1; C.tx_failed = 1;       /* (#307 N4) a close must reset these */
-    wire_n = 0; stop_drain = 0;
-    pthread_t dt;
-    assert(pthread_create(&dt, NULL, drainer, NULL) == 0);
-    pthread_t ft;
-    if (flood) assert(pthread_create(&ft, NULL, flooder, NULL) == 0);
+    fcntl(C.fd, F_SETFL, fcntl(C.fd, F_GETFL, 0) | O_NONBLOCK);   /* as the library sets it */
+    C.in_tx = 1; C.tx_failed = fail_write;   /* (#307 N4) a close must reset these */
+    pthread_t st;
     long long t0 = sw_now_ms();
     int rc;
     if (fail_write) {
-        /* The next raw_write (the ERROR frame) fails as on a dead socket.
-         * ext_load_file writes the client version first, so call
-         * ext_load_error directly, as ext_load_file does after a failed
-         * open. */
+        /* The next raw_write (the ERROR frame) fails as on a dead socket. */
         sw_test_fail_write = 1;
         nz_set_err(&C, "load: cannot open x: No such file or directory");
-        ext_load_error(&C, "No such file or directory", "x");
-        rc = -1;
+        rc = ext_load_error(&C);
     } else {
-        rc = do_load(server_closes);
+        assert(pthread_create(&st, NULL, server, NULL) == 0);
+        rc = smartwire_query(&C, "INSERT INTO t SELECT * FROM EXTERNAL 'x'") ? 0 : -1;
     }
     long long ms = sw_now_ms() - t0;
-    stop_drain = 1;
-    pthread_join(dt, NULL);
-    if (flood) pthread_join(ft, NULL);   /* ends on EPIPE after the client close */
-    wire_n += drain_client(wire + wire_n, sizeof wire - wire_n);
+    stop_srv = 1;
+    if (!fail_write) pthread_join(st, NULL);
     /* give a cancel that went out a moment to be logged */
     struct timespec ts = {0, 100 * 1000000L};
     nanosleep(&ts, NULL);
@@ -209,24 +162,17 @@ static void run_case(const char *name, int fail_write, int server_closes, int wa
     CHECK(C.closed && C.fd == -1, "%s: the connection is closed", name);
     CHECK(client_closed(g_fd), "%s: the client socket is closed", name);
     CHECK(!C.in_tx && !C.tx_failed, "%s: the transaction flags are reset", name);
-    CHECK(strstr(C.err, "; connection closed") != NULL, "%s: the error says the connection closed: [%s]", name, C.err);
+    CHECK(strstr(C.err, "; connection closed") != NULL &&
+          strstr(C.err, "; connection closed; connection closed") == NULL,
+          "%s: the error says once that the connection closed: [%s]", name, C.err);
     CHECK(strstr(C.err, "No such file") != NULL, "%s: the file error stays: [%s]", name, C.err);
     if (want_cancel) {
-        CHECK(nc == 1 && ok, "%s: one valid CancelRequest went out (count %d, valid %d)", name, nc, ok);
-        CHECK(nc == 1 && !before, "%s: the cancel came BEFORE the close of the main socket", name);
-    } else {
-        CHECK(nc == 0, "%s: no cancel after the server closed itself (count %d)", name, nc);
+        CHECK(nc >= 1 && ok, "%s: a valid CancelRequest went out (count %d, valid %d)", name, nc, ok);
+        CHECK(nc >= 1 && !before, "%s: the cancel came BEFORE the close of the main socket", name);
     }
     if (!fail_write)
-        CHECK(ms < sw_ext_close_ms + 500, "%s: one bounded wait (%lld ms, deadline %d ms)",
-              name, ms, sw_ext_close_ms);
-    if (!fail_write) {
-        /* The ERROR frame itself is unchanged (#292 decides its content). */
-        unsigned char want[8];
-        put_i32(want, 1); put_i32(want + 4, EXTAB_ERROR);
-        CHECK(wire_n >= 8 && memcmp(wire, want, 8) == 0,
-              "%s: client version + EXTAB_ERROR on the wire (%zu bytes)", name, wire_n);
-    }
+        CHECK(ms < 3 * sw_drain_ms, "%s: one bounded wait (%lld ms, drain deadline %d ms)",
+              name, ms, sw_drain_ms);
     close(g_fd);
 }
 
@@ -263,6 +209,7 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
     signal(SIGALRM, on_alarm);
     alarm(20);
+    setvbuf(stdout, NULL, _IONBF, 0);
     lfd = socket(AF_INET, SOCK_STREAM, 0);
     memset(&laddr, 0, sizeof laddr);
     laddr.sin_family = AF_INET;
@@ -273,14 +220,13 @@ int main(void)
     pthread_t t;
     assert(pthread_create(&t, NULL, cancel_port, NULL) == 0);
 
-    sw_ext_close_ms = 800;              /* the library default is 5000 */
+    sw_drain_ms = 800;                  /* the library default is 10000 */
     deadline_before_read();
-    run_case("silent server", 0, 0, 1, 0);
-    run_case("failed write", 1, 0, 1, 0);
-    run_case("server closes", 0, 1, 0, 0);
-    /* a server that keeps sending bytes must not hold the wait */
-    run_case("trickling server", 0, 0, 1, 1);
-    run_case("flooding server", 0, 0, 1, 2);
+    run_case("silent server", 0, 0, 1);
+    run_case("failed write", 1, 0, 1);
+    run_case("server closes", 0, 1, 1);
+    /* a server that keeps sending must not hold the wait */
+    run_case("flooding server", 0, 2, 1);
 
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("ext_abandon_287_test: all passed\n");

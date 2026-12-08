@@ -241,13 +241,16 @@ pub(crate) struct TimerState {
     pub(crate) next_cap: Option<Instant>,
     /// The cap of the running call.
     cap: Option<Instant>,
+    /// (#292) The drain is the answer to a failed local load, not to a
+    /// cancel. At the full deadline the guard cancels once more, then fails.
+    load_guard: bool,
 }
 
 impl TimerState {
     pub(crate) fn new(target: Option<CancelTarget>, ctl: Option<Box<dyn SockCtl>>) -> TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
                      timed_out: false, cancel_error: None, cancel_sent: false, resend_at: None,
-                     drain_end: None, next_cap: None, cap: None }
+                     drain_end: None, next_cap: None, cap: None, load_guard: false }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -268,6 +271,7 @@ impl TimerState {
         self.cancel_sent = false;
         self.resend_at = None;
         self.drain_end = None;
+        self.load_guard = false;
         self.cap = self.next_cap.take();
         let now = Instant::now();
         self.phase = match (self.cap, timeout) {
@@ -283,9 +287,26 @@ impl TimerState {
     /// error when no request was sent.
     pub(crate) fn finish(&mut self) -> (bool, bool, Option<String>) {
         self.phase = Phase::Off;
+        self.load_guard = false;
         self.resend_at = None;
         self.set_timeout(None);
         (std::mem::take(&mut self.timed_out), std::mem::take(&mut self.cancel_sent), self.cancel_error.take())
+    }
+
+    /// (#292) The client sent the EXTAB_ERROR frame of a failed load. The
+    /// server must now answer on to 'Z'. Start the drain deadline at once:
+    /// the driver cancels at half of it and at the full time (a cancel alone
+    /// does not end every wait, measured), then the read fails and the
+    /// connection closes. The cancel acts on this statement only, and the
+    /// guard stops with the call (`finish`).
+    pub(crate) fn guard_failed_load(&mut self) {
+        let now = Instant::now();
+        let mut end = now + self.drain;
+        if let Some(cap) = self.cap { end = end.min(cap); }
+        self.phase = Phase::Drain(end);
+        self.drain_end = Some(end);
+        self.resend_at = Some(now + end.saturating_duration_since(now) / 2);
+        self.load_guard = true;
     }
 
     /// Before each read: fire the cancel when the query deadline passed,
@@ -310,6 +331,13 @@ impl TimerState {
                 end
             }
             Phase::Drain(end) if now >= end => {
+                if std::mem::take(&mut self.load_guard) {
+                    // (#292) The last cancel before the close.
+                    self.send_one(CANCEL_DEADLINE);
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, format!(
+                        "the server did not answer the failed load within {:?} (cancel sent: {})",
+                        self.drain, self.cancel_sent)));
+                }
                 return Err(std::io::Error::new(ErrorKind::TimedOut, format!(
                     "the drain after the cancel did not reach ReadyForQuery within {:?}", self.drain)));
             }

@@ -81,8 +81,9 @@ static void test_non_error_frame_falls_back_to_letter_report(void)
     printf("ok test_non_error_frame_falls_back_to_letter_report: %s\n", c.err);
 }
 
-/* (#29) A load from a missing client file must answer the server with
- * ERROR + int16-length message + int16-length object, then close. */
+/* (#29, #292) A load from a missing client file must answer the server with
+ * the fixed 12-byte ERROR frame and keep the connection: the server answers
+ * 'x', 'E', 'Z' and the session goes on. */
 static void test_load_missing_file_sends_error_frame(void)
 {
     int sv[2];
@@ -102,27 +103,19 @@ static void test_load_missing_file_sends_error_frame(void)
     unsigned char bs[4] = {0, 0, 0x40, 0};                    /* block size */
     memcpy(in + n, bs, 4); n += 4;
     assert(write(sv[1], in, n) == (ssize_t)n);
-    shutdown(sv[1], SHUT_WR);        /* the server ends the session */
 
-    assert(ext_load_file(&c) == -1);
-    assert(c.closed == 1 && c.fd == -1);
+    assert(ext_load_file(&c) == 0);          /* the answer is still to be read */
+    assert(!c.closed && c.fd == sv[0]);
+    assert(c.ext_load_failed == 1);
     assert(strstr(c.err, "No such file") != NULL);
 
-    unsigned char ver[4], out[512];                           /* client version first */
+    unsigned char ver[4], out[64];                            /* client version first */
     assert(read(sv[1], ver, 4) == 4 && memcmp(ver, "\0\0\0\1", 4) == 0);
     ssize_t got = read(sv[1], out, sizeof out);
-    assert(got > 0);
-    assert(memcmp(out, "\0\0\0\2", 4) == 0);                 /* EXTAB_SOCK_ERROR */
-    size_t ml = (size_t)((out[4] << 8) | out[5]);
-    assert(ml == strlen(strerror(ENOENT)) && memcmp(out + 6, strerror(ENOENT), ml) == 0);
-    size_t ol = (size_t)((out[6 + ml] << 8) | out[7 + ml]);
-    assert(ol == strlen(fname) && memcmp(out + 8 + ml, fname, ol) == 0);
-    assert((size_t)got == 8 + ml + ol);                       /* nothing else written */
-
-    /* the next call fails at once, not with a hang or a socket error */
-    assert(smartwire_query(&c, "SELECT 1") == NULL);
-    assert(strstr(c.err, "connection closed") != NULL);
+    assert(got == 12);                                        /* nothing else written */
+    assert(memcmp(out, "\0\0\0\2\0\2" "ER" "\0\2" "OR", 12) == 0);
     close(sv[1]);
+    close(sv[0]);
     printf("ok test_load_missing_file_sends_error_frame: %s\n", c.err);
 }
 

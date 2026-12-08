@@ -85,7 +85,38 @@ final class SmartWireResultSet extends UnsupportedResultSet {
 
     // ---- typed getters by index -------------------------------------------
 
-    @Override public String getString(int c) throws SQLException { return cell(c); }
+    /**
+     * #331: a binary cell holds one char per byte (ISO-8859-1, see
+     * WireConnection.decodeCell). getString must not hand that out as text:
+     * bytes above 0x7F would read as wrong characters. It returns the bytes as
+     * upper-case hex with no prefix (the form NPS hex_to_binary accepts).
+     * getBytes is the way to read the raw bytes.
+     */
+    private boolean isBinary(int c) { return meta.oid(c) == WireConnection.OID_VARBINARY; }
+
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+
+    private static String hex(String cell) {
+        char[] out = new char[cell.length() * 2];
+        for (int i = 0; i < cell.length(); i++) {
+            int b = cell.charAt(i) & 0xFF;
+            out[2 * i] = HEX[b >> 4];
+            out[2 * i + 1] = HEX[b & 15];
+        }
+        return new String(out);
+    }
+
+    @Override public String getString(int c) throws SQLException {
+        String v = cell(c);
+        return v != null && isBinary(c) ? hex(v) : v;
+    }
+
+    /** #331: the raw bytes of a VARBINARY column; text columns give their UTF-8 bytes. */
+    @Override public byte[] getBytes(int c) throws SQLException {
+        String v = cell(c);
+        if (v == null) return null;
+        return v.getBytes(isBinary(c) ? java.nio.charset.StandardCharsets.ISO_8859_1 : java.nio.charset.StandardCharsets.UTF_8);
+    }
 
     @Override public boolean getBoolean(int c) throws SQLException {
         String v = cell(c);
@@ -261,6 +292,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
             case 1083: return getTime(c);                              // time
             case 1114: case 1184: return getTimestamp(c);              // timestamp
             case 1266: return offsetTime(c, v);                        // timetz
+            case WireConnection.OID_VARBINARY: return getBytes(c);     // #331: byte[], as getColumnClassName says
             default: return v;                                         // text, interval as String
         }
     }
@@ -268,6 +300,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     // ---- typed getters by label (delegate to index) -----------------------
 
     @Override public String getString(String c) throws SQLException { return getString(findColumn(c)); }
+    @Override public byte[] getBytes(String c) throws SQLException { return getBytes(findColumn(c)); }
     @Override public boolean getBoolean(String c) throws SQLException { return getBoolean(findColumn(c)); }
     @Override public byte getByte(String c) throws SQLException { return getByte(findColumn(c)); }
     @Override public short getShort(String c) throws SQLException { return getShort(findColumn(c)); }

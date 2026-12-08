@@ -43,6 +43,32 @@ gives the server reason, for example `Database "X" does not exist.`. `connect_ti
 for none) bounds the whole handshake: a server that stops in the middle of
 the login fails the connect and does not block it for ever.
 
+A failed local-file load (#292, `REMOTESOURCE`; a file that cannot be opened,
+or a path that `local_data_dir` refuses) raises `SmartWire::Error` with the
+local reason and the server text. The connection stays open for the next
+statement. The driver sends the fixed 12-byte EXTAB_ERROR frame, because NPS
+reads exactly 12 bytes and takes a longer frame as a new command. A server
+that does not end the statement gets two cancels (half and full of
+`SmartWire::Client.drain_seconds`), then the close.
+
+TCP keepalive (#257): NPS sends no signal when a connection dies, and the
+Linux default waits 2 hours before the first probe. The driver turns keepalive
+on by default, so a dead server of an idle connection is found in about 2
+minutes.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `tcp_keepalive:` | `true` | `false` leaves the socket at the OS defaults. |
+| `tcp_keepalive_idle:` | `60` | Seconds of idle time before the first probe (1 to 32767). |
+| `tcp_keepalive_interval:` | `15` | Seconds between probes (1 to 32767). |
+| `tcp_keepalive_count:` | `4` | Probes without an answer before the OS drops the link (1 to 127). |
+
+Ruby sets `TCP_KEEPIDLE` (`TCP_KEEPALIVE` on macOS), `TCP_KEEPINTVL` and
+`TCP_KEEPCNT` where the platform has them. An option that the platform lacks
+gives one WARNING, and the OS default stays (older Windows cannot set the
+count). A link that keepalive finds dead is a lost connection: the statement
+raises, and a COMMIT in flight raises `CommitOutcomeUnknownError`.
+
 Transactions, empty SQL and multi-statement SQL (#237): NPS sends no
 transaction status, and after an error inside a transaction it ignores every
 later statement without an error. The driver follows the transaction itself.

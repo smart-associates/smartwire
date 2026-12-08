@@ -141,6 +141,10 @@ restart". To fix the rack:
 1. Set `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf`.
 2. Restart the NPS system.
 
+## TCP keepalive (#257)
+
+NPS sends no signal when a connection dies. The driver turns TCP keepalive on by default, so the OS finds a dead peer without a statement: `tcp_keepalive` (true), `tcp_keepalive_idle` (60 s), `tcp_keepalive_interval` (15 s) and `tcp_keepalive_count` (4). A dead peer is found in about 2 minutes. Set `tcp_keepalive = false` to turn it off. A statement in flight then fails with an I/O error and the driver closes the connection. A COMMIT in flight reports "commit outcome unknown". Linux, macOS and Windows 10 1709 and later set all three timers. An older Windows and other Unix systems keep SO_KEEPALIVE with the OS timers, and the driver prints a warning.
+
 ## Query timeout and cancel (#188)
 
 ```rust
