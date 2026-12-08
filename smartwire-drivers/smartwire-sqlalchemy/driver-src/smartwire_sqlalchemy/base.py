@@ -1130,7 +1130,9 @@ class NetezzaDialect(default.DefaultDialect):
             else:
                 coltype = coltype_class()
             columns.append({
-                'name': name,
+                # The dialect sets requires_name_normalize, so SQLAlchemy
+                # expects lower case for a case-insensitive name (#339).
+                'name': self.normalize_name(name),
                 'type': coltype,
                 'nullable': nullable,
                 'default': defaultval,
@@ -1233,7 +1235,10 @@ class NetezzaDialect(default.DefaultDialect):
         table_oid = self.get_table_oid(
             connection, table_name, schema, info_cache=kw.get("info_cache")
         )
-        COMMENT_SQL = "select description from _t_description where objoid = :table_oid"
+        # _t_description is a system table. NPS refuses it to a normal user,
+        # so reflection failed. _v_object_data is a user view that holds the
+        # same table comment (#339).
+        COMMENT_SQL = "select description from _v_object_data where objid = :table_oid"
         c = connection.execute(sql.text(COMMENT_SQL), {"table_oid": table_oid})        
         return {"text": c.scalar()}
 

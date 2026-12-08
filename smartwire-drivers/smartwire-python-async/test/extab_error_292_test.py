@@ -364,8 +364,12 @@ async def t_wait_for_timeout_while_guard_runs():
                 check(False, "the timeout must fire")
             except asyncio.TimeoutError:
                 pass
+            # #380: _abandon sets _closed first. The guard is cleared a few
+            # loop turns later, when _run ends and the recovery task finishes
+            # (_busy goes False). Wait for that settled state, not for _closed
+            # alone, or the check below races with the cleanup.
             for _ in range(60):                             # the drain ends and closes
-                if conn._closed:
+                if conn._closed and not conn._busy:
                     break
                 await asyncio.sleep(0.1)
             check(conn._closed, "the connection is closed after the drain")
