@@ -50,6 +50,16 @@ def scalar(cur, sql, params=None):
     return row[0] if row else None
 
 
+def wanted_database(system, cfg):
+    """The database name the run wants: system, then policy, then SMARTWIRE_DEV.
+
+    setup.py creates this name and resolve_database looks for it. Both must
+    use this one function, or setup and drop act on different databases.
+    """
+    return (system.get("test_database") or cfg.get("policy", {}).get("test_database")
+            or "SMARTWIRE_DEV").upper()
+
+
 def resolve_database(system, cfg):
     """The database the SWDIFF_* tables live in.
 
@@ -57,13 +67,13 @@ def resolve_database(system, cfg):
     else the system's own "database" (a login that may not create databases).
     Returns (database, note).
     """
-    want = system.get("test_database") or cfg.get("policy", {}).get("test_database") or "SMARTWIRE_DEV"
+    want = wanted_database(system, cfg)
     conn = connect(system, system["database"])
     try:
         cur = conn.cursor()
-        n = scalar(cur, "SELECT COUNT(*) FROM _V_DATABASE WHERE DATABASE = '%s'" % want.upper())
+        n = scalar(cur, "SELECT COUNT(*) FROM _V_DATABASE WHERE DATABASE = '%s'" % want)
     finally:
         conn.close()
     if n:
-        return want.upper(), None
-    return system["database"].upper(), "%s missing; using %s" % (want.upper(), system["database"].upper())
+        return want, None
+    return system["database"].upper(), "%s missing; using %s" % (want, system["database"].upper())
