@@ -549,6 +549,10 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
+          # (#298) A "COMMIT ignored" notice that came AFTER its COMMIT tag is
+          # still set here. The COMMIT tag already read as success, so the
+          # notice decides now: the server ignored the COMMIT and rolled back.
+          verdict ||= commit_ignored_error(ignored) if ignored && tx_tags['COMMIT'].positive?
           results << res if res && !pending && !verdict # rows but no tag (not seen live)
           # (#252) The rolled-back COMMIT is the first thing the caller must
           # know: it decides whether the data is stored.

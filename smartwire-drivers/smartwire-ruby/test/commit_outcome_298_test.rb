@@ -151,6 +151,31 @@ check(k == :err && sqlstate(e) == '08007', "item 1: fewer COMMIT tags than COMMI
 fake.close
 puts 'ok #298 item 1: 08007 only when COMMIT tags are fewer than COMMIT statements'
 
+# 3. The notice "COMMIT ignored" comes AFTER the COMMIT tag, before ReadyForQuery.
+notice = msg('N', "NOTICE:  current transaction is aborted, COMMIT ignored\0")
+script = {
+  'commit' => tag('COMMIT') + notice + Z,
+  'commit; select 42' => tag('COMMIT') + rows('A', '42') + notice + Z,
+  'select 42' => rows('A', '42') + notice + Z, # a notice with no COMMIT tag: nothing to decide
+  'commit; commit' => tag('COMMIT') + tag('COMMIT') + Z
+}
+fake = FakeNps.new(script)
+c = connect(fake)
+c.query('begin')
+k, e = outcome { c.query('commit') }
+check(k == :err && e.is_a?(SmartWire::TransactionRolledBackError) && sqlstate(e) == '40000',
+      "item 3: a COMMIT ignored notice after the COMMIT tag must give 40000, got #{k} #{e.inspect}")
+k, e = outcome { c.query_multi('commit; select 42') }
+check(k == :err && sqlstate(e) == '40000',
+      "item 3: the notice after the COMMIT tag of a multi-statement text must give 40000, got #{k} #{e.inspect}")
+k, r = outcome { c.query('select 42') }
+check(k == :ok && r.rows == [['42']], "item 3: a notice with no COMMIT tag must not raise, got #{k} #{r.inspect}")
+k, r = outcome { c.query('commit; commit') }
+check(k == :ok, "item 3: two COMMIT tags and no notice is success, got #{k} #{r.inspect}")
+c.close
+fake.close
+puts 'ok #298 item 3: a COMMIT ignored notice after its tag gives 40000'
+
 if $failures.zero?
   puts 'ALL PASS commit_outcome_298_test'
 else
