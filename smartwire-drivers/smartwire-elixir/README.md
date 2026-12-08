@@ -30,6 +30,44 @@ or OTP 28.
 :ok = SmartWire.close(conn)
 ```
 
+Transactions, empty SQL and several statements (#237):
+
+- NPS does not report the transaction state, so the driver keeps it from
+  the command tags. `SmartWire.transaction_status(conn)` returns `:idle`,
+  `:active` or `:failed`.
+- After an error inside a transaction, every later statement returns
+  `{:error, "... (SQLSTATE 25P02)"}` and the driver does not send it. Send
+  `ROLLBACK` to end the transaction.
+- `COMMIT` of a failed transaction sends `ROLLBACK` and returns
+  `{:error, "the transaction was rolled back, not committed: ... (SQLSTATE 40000)"}`.
+- An empty or blank SQL text returns `{:error, "empty SQL statement: ..."}`.
+  The driver sends nothing. A text with only `;` or only comments goes to
+  the server and gives an empty result (`query_multi/2` gives `[]`), as in
+  the C driver.
+- A failure before the server is ready again:
+  - At a message boundary (an external-table parser abort, an unload error
+    block, a whole message of an unknown type, a complete message that the
+    driver cannot decode, a row before its row descriptor), the driver sends
+    the cancel request and reads to the end of the answer within the drain
+    deadline (10 s). It sends the cancel once more at half the deadline. The
+    connection stays open and the call returns the error.
+  - When the position in the stream is unknown (a length that cannot be
+    right, a message out of order inside an external-table exchange), or
+    when that drain fails, the driver sends the cancel request and then
+    closes the connection. The error ends with "the connection is closed",
+    and later calls return `{:error, "connection is closed"}`. Open a new
+    connection.
+  - In both cases an open transaction becomes `:failed`, or ends with the
+    closed connection. A later call never reads the answer of an older one.
+- An unload or log file that the driver cannot open fails the statement
+  when the server is ready again ("cannot open ..."). The driver reads the
+  data to the end and writes it nowhere, and the connection stays open.
+- `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
+  `{:ok, [result_a, result_b]}`, one result per statement in order. An error
+  in any statement returns `{:error, message}`; the statements before it ran.
+  `query/2` with several statements returns the last result that has
+  columns, and the last update count of any statement.
+
 Timeout and cancel (#188): a read waits at most `:timeout` milliseconds
 (connect option, default 30 000). When a statement runs longer, the driver
 does not close the socket, because NPS 7.2 restarts when a client closes
