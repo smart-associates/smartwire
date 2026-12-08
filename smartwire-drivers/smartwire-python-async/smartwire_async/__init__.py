@@ -38,6 +38,7 @@ import base64
 import contextlib
 import hashlib
 import logging
+import operator
 import os as _os
 import re
 import ssl as _ssl
@@ -1802,7 +1803,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   local_data_dir: str = None,
                   require_forward_secrecy: bool = False) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
-    1 only unsecured, 2 prefer TLS, 3 only TLS.
+    1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
+    SmartWireError before any network I/O (#233). A failed or cancelled
+    connect() closes its socket before the error reaches the caller.
 
     ssl_verify (GH #3): "none" (default), "ca" or "full".
       none -- encrypt without verifying the certificate.
@@ -1852,6 +1855,22 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     capability only (ctypes against the system libgssapi_krb5.so.2) — it
     adds no new hard dependency; a host with no Kerberos runtime still
     connects with a password identically to before."""
+    # #233: a security option must fail closed, before any network I/O.
+    # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
+    # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
+    # and is refused by name; an integer type such as numpy.int64
+    # (__index__) passes and becomes a plain int. Same rule as
+    # smartwire-python (#231).
+    level = None
+    if not isinstance(security_level, (bool, str, bytes, float)):
+        try:
+            level = operator.index(security_level)
+        except TypeError:
+            level = None
+    if level not in (0, 1, 2, 3):
+        raise SmartWireError(f"security_level must be the integer 0, 1, 2 or 3 (got"
+                             f" {security_level!r}); no connection was opened")
+    security_level = int(level)
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
@@ -1861,15 +1880,49 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # level 2 ("prefer secured") does.
         security_level = 2
     reader, writer = await asyncio.open_connection(host, port)
-    sock = writer.get_extra_info("socket")
-    if sock is not None:
-        import socket as _socket
-        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
-    c = Connection(reader, writer, host, database, user)
-    c.port = port
-    c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
-    c._ext_refused = None
+    c = None
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            import socket as _socket
+            sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        c = Connection(reader, writer, host, database, user)
+        c.port = port
+        c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
+        c._ext_refused = None
+        await _login(c, reader, writer, host=host, database=database, user=user,
+                     password=password, security_level=security_level, kerberos=kerberos,
+                     ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
+                     require_forward_secrecy=require_forward_secrecy)
+    except BaseException:
+        # #233: a cancel, a timeout (asyncio.wait_for), a handshake, TLS or
+        # authentication error left the socket open: one leaked socket and
+        # one half-open server session per failed attempt. Close it before
+        # the error reaches the caller.
+        _close_failed_connect(c, writer)
+        raise
+    return c
 
+
+def _close_failed_connect(c: Optional[Connection], writer: asyncio.StreamWriter) -> None:
+    """#233: close the socket of a connect() that failed or was cancelled."""
+    if c is None:
+        writer.close()
+    elif c._recovery is not None and not c._recovery.done():
+        # #188: a session bootstrap statement (set nz_encoding, ...) was
+        # cancelled and may still run. The drain task sends the cancel
+        # request first and closes the socket when it ends.
+        c._close_after_recovery = True
+    elif not c._closed:
+        c._abandon()
+
+
+async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *,
+                 host: str, database: str, user: str, password: Optional[str],
+                 security_level: int, kerberos: bool, ssl_verify: str,
+                 ssl_root_cert: Optional[str], require_forward_secrecy: bool) -> None:
+    """The handshake, the authentication and the session bootstrap of
+    connect(). connect() closes the socket when this raises (#233)."""
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     version = 6
     await c._send(struct.pack(">hh", _HSV2_CLIENT_BEGIN, version))
@@ -2062,4 +2115,3 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # keep the stored encoding — see decode paths) + ISO dates.
     await c.query("set nz_encoding to 'utf8'")
     await c.query("set DateStyle to 'ISO'")
-    return c

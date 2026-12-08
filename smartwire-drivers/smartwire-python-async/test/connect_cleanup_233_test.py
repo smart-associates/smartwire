@@ -1,0 +1,214 @@
+"""Regression tests for issue #233 (connect() cleanup and security_level).
+
+1. A cancelled, timed-out or failed connect() left its TCP socket open:
+   the server never saw EOF. Each failure path must close the socket
+   before the error reaches the caller.
+2. An invalid security_level was not checked: 9 hung for ever, -1 gave a
+   cleartext session, "2" gave a struct.error. Only the integers 0 to 3
+   pass, and the check runs before any network I/O.
+
+A scripted fake server on a loopback socket answers each client message
+with the next answer of its script, and records when the client closes
+the socket (EOF).
+
+Plain-script convention of this project (no pytest).
+Run: python3 test/connect_cleanup_233_test.py
+"""
+import asyncio
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import smartwire_async as sw  # noqa: E402
+from smartwire_async import SmartWireError  # noqa: E402
+
+checks = 0
+N = b"N"
+
+
+def check(cond, msg):
+    global checks
+    checks += 1
+    if not cond:
+        raise AssertionError(f"FAILED: {msg}")
+
+
+def err(text: str) -> bytes:
+    body = text.encode() + b"\0"
+    return b"E" + struct.pack(">i", len(body)) + body
+
+
+def auth(code: int) -> bytes:
+    return b"R" + struct.pack(">i", code)
+
+
+# The 8 handshake messages of a version 6 cleartext login: version, database,
+# secure session, user, protocol, remote pid, client type, client done.
+HANDSHAKE = [N] * 7
+
+
+class Scripted:
+    """Answers message k of the client with script[k]. None, or the end of
+    the script, means: stay silent. `eof` is set when the client closes."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.connections = 0
+        self.eof = asyncio.Event()
+
+    async def serve(self, reader, writer):
+        self.connections += 1
+        try:
+            k = 0
+            while True:
+                head = await reader.readexactly(4)
+                await reader.readexactly(struct.unpack(">i", head)[0] - 4)
+                reply = self.script[k] if k < len(self.script) else None
+                k += 1
+                if reply is not None:
+                    writer.write(reply)
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            self.eof.set()     # the client closed the socket
+        finally:
+            writer.close()
+
+
+async def run_case(name, script, how, expect_error=None):
+    srv = Scripted(script)
+    server = await asyncio.start_server(srv.serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    coro = sw.connect(host="127.0.0.1", port=port, database="SWTEST", user="u", password="p")
+    try:
+        if how == "timeout":
+            try:
+                await asyncio.wait_for(coro, 0.5)
+                check(False, f"{name}: connect() must time out")
+            except asyncio.TimeoutError:
+                pass
+        elif how == "cancel":
+            task = asyncio.ensure_future(coro)
+            await asyncio.sleep(0.3)
+            task.cancel()
+            try:
+                await task
+                check(False, f"{name}: connect() must be cancelled")
+            except asyncio.CancelledError:
+                pass
+        else:
+            try:
+                await asyncio.wait_for(coro, 5)
+                check(False, f"{name}: connect() must fail")
+            except SmartWireError as e:
+                check(expect_error in str(e), f"{name}: error text {expect_error!r}: {e}")
+        # The socket must be closed when the error reaches the caller. Give
+        # the loop a short time to deliver the FIN to the fake server.
+        try:
+            await asyncio.wait_for(srv.eof.wait(), 2)
+        except asyncio.TimeoutError:
+            check(False, f"{name}: the server saw no EOF: connect() leaked its socket")
+        check(True, name)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+class Level:
+    """An integer type such as numpy.int64: it has __index__."""
+
+    def __init__(self, v):
+        self.v = v
+
+    def __index__(self):
+        return self.v
+
+
+async def t_security_level():
+    srv = Scripted([])
+    server = await asyncio.start_server(srv.serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        for bad in (9, 4, -1, "2", True, False, 2.0, None, b"2"):
+            try:
+                await asyncio.wait_for(sw.connect(host="127.0.0.1", port=port, database="SWTEST",
+                                                  user="u", password="p", security_level=bad), 2)
+                check(False, f"security_level={bad!r} must raise")
+            except SmartWireError as e:
+                check("0, 1, 2 or 3" in str(e), f"security_level={bad!r}: names the values: {e}")
+        await asyncio.sleep(0.2)
+        check(srv.connections == 0, f"invalid security_level: no network I/O ({srv.connections})")
+    finally:
+        server.close()
+        await server.wait_closed()
+    # An integer type with __index__ passes the check (the server then
+    # stays silent; the timeout path closes the socket).
+    srv = Scripted([])
+    server = await asyncio.start_server(srv.serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        try:
+            await asyncio.wait_for(sw.connect(host="127.0.0.1", port=port, database="SWTEST",
+                                              user="u", password="p", security_level=Level(1)), 0.5)
+        except asyncio.TimeoutError:
+            pass
+        check(srv.connections == 1, "security_level with __index__ is accepted")
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def t_cancel_in_bootstrap():
+    """#188 rule: a cancel during the session bootstrap statement (set
+    nz_encoding) must not close the socket at once, because the server may
+    still run the statement. The drain task closes it when it ends."""
+    sw._DRAIN_SECONDS, saved = 1.0, sw._DRAIN_SECONDS
+    # Login OK, then ReadyForQuery ('Z' and 8 bytes); the server then stays
+    # silent on the first statement. The fake reads the 'P' message as a
+    # huge length and so waits for EOF.
+    srv = Scripted(HANDSHAKE + [auth(0) + b"Z" + b"\0" * 8])
+    server = await asyncio.start_server(srv.serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        task = asyncio.ensure_future(sw.connect(host="127.0.0.1", port=port, database="SWTEST",
+                                                user="u", password="p"))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        try:
+            await task
+            check(False, "bootstrap cancel: connect() must be cancelled")
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.2)
+        check(not srv.eof.is_set(), "bootstrap cancel: the socket stays open while the drain runs")
+        try:
+            await asyncio.wait_for(srv.eof.wait(), 3)
+        except asyncio.TimeoutError:
+            check(False, "bootstrap cancel: the drain did not close the socket")
+    finally:
+        sw._DRAIN_SECONDS = saved
+        server.close()
+        await server.wait_closed()
+
+
+async def main():
+    await run_case("timeout, silent server", [], "timeout")
+    await run_case("cancel, silent server", [], "cancel")
+    await run_case("timeout after the user step", [N, N, N], "timeout")
+    await run_case("version byte X", [b"X"], "error", "version negotiation: byte 0x58")
+    await run_case("database error", [N, err("database 'SWTEST' does not exist")], "error",
+                   "database 'SWTEST' does not exist")
+    await run_case("secure session byte", [N, N, b"Q"], "error", "secure_session: byte 0x51")
+    await run_case("user error", [N, N, N, err("bad user")], "error", "USER: authentication failed")
+    await run_case("unsupported auth code", HANDSHAKE + [auth(99)], "error", "unsupported auth code 99")
+    # After the login the server sends 'E' and the text with no length.
+    await run_case("password refused", HANDSHAKE + [auth(3), b"E" + b"password authentication failed\0"],
+                   "error", "password authentication failed")
+    await t_security_level()
+    await t_cancel_in_bootstrap()
+    print(f"connect_cleanup_233_test: {checks} checks passed")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
