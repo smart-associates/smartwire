@@ -53,6 +53,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest
   biz.smartassociates.smartwire.jdbc.SessionSettingsTest
   biz.smartassociates.smartwire.jdbc.Binary331Test
+  biz.smartassociates.smartwire.jdbc.proto.Decode357Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -99,6 +100,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta281E2E:SMARTWIRE_TEST_HOSTS"
   # #331: all 256 byte values written with setBytes and read back with getBytes, getObject and getString.
   "biz.smartassociates.smartwire.jdbc.Binary331E2E:SMARTWIRE_TEST_HOSTS"
+  # #357: INTERVAL sign, BC dates and timestamps, NCHAR padding match the server text.
+  "biz.smartassociates.smartwire.jdbc.Decode357E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

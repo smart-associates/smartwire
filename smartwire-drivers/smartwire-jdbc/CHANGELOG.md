@@ -2,6 +2,15 @@
 
 ## 0.2.8 (December 2026)
 
+- **Fixed: wrong INTERVAL, BC date and NCHAR values from table rows (#357).**
+  A negative interval kept its sign only in the day part, and lost it
+  completely with no day part. A BC date or timestamp read as year 0 or a
+  negative year, and `getDate` returned the AD date for 1 BC. NCHAR(n)
+  padded to n/4 characters. Now `getString` gives the server text
+  (`-04:05:06`, `0044-03-15 BC`, `abc` + 7 blanks for NCHAR(10)), and
+  `getDate`, `getTimestamp` and `getObject` throw SQLSTATE 22007 for a BC
+  value. The interval text now has no zero parts (`1 day`, not
+  `1 days 00:00:00`), as the server prints it.
 - **Fixed: result columns reported precision 0 (#281).**
   `ResultSetMetaData.getPrecision`, `getScale` and `getColumnDisplaySize`
   now give the declared NUMERIC(p,s) and the character and binary lengths
