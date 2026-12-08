@@ -40,6 +40,28 @@ sw_close(con)
 | TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
+## Transactions, empty SQL and multi-statement text
+
+NPS sends no transaction status, so the driver keeps it from the command
+tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
+`"closed"` (the connection is closed or broken).
+
+- After a statement fails inside `BEGIN ... `, every later statement but
+  `ROLLBACK` fails with SQLSTATE 25P02, and the driver sends nothing. NPS
+  itself ignores such statements and answers them as if they worked.
+- `COMMIT` of a failed transaction: the driver sends `ROLLBACK` in its place
+  and fails with SQLSTATE 40000 ("rolled back, not committed").
+- Empty or blank SQL fails with "empty SQL statement", and the driver sends
+  nothing.
+- A multi-statement text: `sw_query()` gives the rows of the LAST statement
+  that returns rows. `sw_query_multi()` gives one result per statement, in
+  order (`data`, `tag`, `update_count`). When a statement fails, the call
+  fails with the first error. `e$results` holds the results before the
+  failure.
+- Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
+  `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`
+  or `"40000"` for the transaction errors above, and `NULL` otherwise.
+
 ## Kerberos
 
 **Not supported, on purpose.** Kerberos authentication requires calling
