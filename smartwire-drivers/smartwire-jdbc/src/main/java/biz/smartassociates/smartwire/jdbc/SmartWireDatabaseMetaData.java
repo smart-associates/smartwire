@@ -46,9 +46,24 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         catch (IOException e) { throw new SQLException(e.getMessage(), e); }
     }
     @Override public String getDriverName() { return "Smart Associates Netezza JDBC Driver"; }
-    @Override public String getDriverVersion() { return "0.1.0"; }
-    @Override public int getDriverMajorVersion() { return 0; }
-    @Override public int getDriverMinorVersion() { return 1; }
+    // #228: the pom version (it was the fixed text "0.1.0").
+    @Override public String getDriverVersion() { return DriverVersion.VERSION; }
+    @Override public int getDriverMajorVersion() { return DriverVersion.part(0); }
+    @Override public int getDriverMinorVersion() { return DriverVersion.part(1); }
+
+    /**
+     * #228: the release numbers of version(), "Release 11.2.1.10 [Build 300]"
+     * (NPS 11.2) or "Release 7.2.1.11-P2 [Build 7]" (NPS 7.2). A text with no
+     * release number is an error: a 0 would read as a real version.
+     */
+    private int releasePart(int group) throws SQLException {
+        String v = getDatabaseProductVersion();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Release\\s+(\\d+)\\.(\\d+)").matcher(String.valueOf(v));
+        if (!m.find()) throw new SQLException("the server version text has no release number: " + v);
+        return Integer.parseInt(m.group(group));
+    }
+    @Override public int getDatabaseMajorVersion() throws SQLException { return releasePart(1); }
+    @Override public int getDatabaseMinorVersion() throws SQLException { return releasePart(2); }
     @Override public int getJDBCMajorVersion() { return 4; }
     @Override public int getJDBCMinorVersion() { return 2; }
     @Override public String getUserName() { return wire.user; }
@@ -316,11 +331,15 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 String fmt = r[2];                       // e.g. "CHARACTER VARYING(20)", "NUMERIC(12,3)"
                 int jdbc = jdbcTypeOf(fmt);
                 String size = sizeOf(fmt), digits = digitsOf(fmt);
+                // #228: a type with no "(n)" has a fixed size (JDBC: the
+                // precision of a number, the text length of a date or time).
+                if (size == null) size = fixedSize(fmt);
+                if (digits == null) digits = fixedDigits(fmt);
                 boolean notNull = "t".equalsIgnoreCase(r[4]);
                 return new String[]{ r[6], r[5], r[0], r[1],
                     String.valueOf(jdbc), fmt, size, null, digits, "10",
                     String.valueOf(notNull ? columnNoNulls : columnNullable), null,
-                    null, null, null, size, r[3],
+                    null, null, null, isText(jdbc) ? size : null, r[3],
                     notNull ? "NO" : "YES", null, null, null, null, "NO", "NO" };
             });
     }
@@ -341,13 +360,53 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         if (f.startsWith("DOUBLE")) return Types.DOUBLE;
         if (f.equals("BOOLEAN")) return Types.BOOLEAN;
         if (f.equals("DATE")) return Types.DATE;
+        // #228: TIMESTAMP before TIME; "TIMESTAMP" starts with "TIME", so
+        // the old order typed every TIMESTAMP column as TIME.
+        if (f.startsWith("TIMESTAMP")) return Types.TIMESTAMP;
         if (f.startsWith("TIME WITH")) return Types.TIME_WITH_TIMEZONE;
         if (f.startsWith("TIME")) return Types.TIME;
-        if (f.startsWith("TIMESTAMP")) return Types.TIMESTAMP;
         if (f.startsWith("INTERVAL")) return Types.OTHER;
         if (f.startsWith("ST_GEOMETRY") || f.startsWith("VARBINARY") || f.startsWith("BINARY")) return Types.VARBINARY;
         return Types.OTHER;
     }
+    private static boolean isText(int jdbc) {
+        return jdbc == Types.CHAR || jdbc == Types.VARCHAR || jdbc == Types.NCHAR || jdbc == Types.NVARCHAR;
+    }
+
+    /**
+     * #228: COLUMN_SIZE of a type with no "(n)", the same numbers as
+     * getTypeInfo PRECISION. NPS keeps microseconds in TIME, TIME WITH TIME
+     * ZONE and TIMESTAMP (live: '03:04:05.123456'::time), so the text is
+     * hh:mm:ss.ffffff (15), with +hh:mm (21), and a date before it (26).
+     */
+    static String fixedSize(String fmt) {
+        String f = fmt.toUpperCase();
+        if (f.startsWith("TIMESTAMP")) return "26";
+        if (f.startsWith("TIME WITH")) return "21";
+        switch (f) {
+            case "BOOLEAN": return "1";
+            case "BYTEINT": return "3";
+            case "SMALLINT": return "5";
+            case "INTEGER": case "OID": return "10";
+            case "BIGINT": return "19";
+            case "REAL": return "7";
+            case "DOUBLE PRECISION": return "15";
+            case "DATE": return "10";
+            case "TIME": return "15";
+            default: return null;
+        }
+    }
+
+    /** #228: DECIMAL_DIGITS of a type with no "(p,s)": 0 for an integer, 6 (microseconds) for a time. */
+    static String fixedDigits(String fmt) {
+        String f = fmt.toUpperCase();
+        if (f.startsWith("TIME")) return "6";
+        switch (f) {
+            case "BYTEINT": case "SMALLINT": case "INTEGER": case "BIGINT": case "OID": return "0";
+            default: return null;
+        }
+    }
+
     /**
      * "(p[,s])" size component of a FORMAT_TYPE, or null. Only digits count:
      * NPS also writes {@code (ANY)} and {@code REFTABLE(DB.SCHEMA.T)}, and a
@@ -382,14 +441,63 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             r -> new String[]{ r[4], r[5], r[0], r[1], r[2] == null ? "1" : r[2], r[3] });
     }
 
-    // Referential metadata NPS doesn't enforce: return honest empties so
-    // tools render "no foreign keys / indexes" instead of erroring.
-    @Override public ResultSet getImportedKeys(String c, String s, String t) {
-        return local(new String[]{"PKTABLE_CAT","PKTABLE_SCHEM","PKTABLE_NAME","PKCOLUMN_NAME",
+    /**
+     * #228: foreign keys. NPS does not enforce them, but it records them in
+     * _v_relation_keydata (contype 'f', one row per column; live 7.2 and
+     * 11.2), and tools draw ER links from them. The empty answer before
+     * read as "no foreign keys" while the catalog had them.
+     */
+    private ResultSet foreignKeys(String catalog, String pkSchema, String pkTable, String fkSchema, String fkTable,
+                                  String order) throws SQLException {
+        String[] cols = {"PKTABLE_CAT","PKTABLE_SCHEM","PKTABLE_NAME","PKCOLUMN_NAME",
             "FKTABLE_CAT","FKTABLE_SCHEM","FKTABLE_NAME","FKCOLUMN_NAME","KEY_SEQ","UPDATE_RULE",
-            "DELETE_RULE","FK_NAME","PK_NAME","DEFERRABILITY"}, java.util.Collections.emptyList());
+            "DELETE_RULE","FK_NAME","PK_NAME","DEFERRABILITY"};
+        return mappedCatalog(catalog, "_v_relation_keydata",
+            "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation,"
+            + " pkattname, updt_type, del_type, deferrable, deferred, refconstrname FROM " + FROM
+            + " WHERE contype='f'" + eq("relation", fkTable) + eq("schema", fkSchema)
+            + eq("pkrelation", pkTable) + eq("pkschema", pkSchema) + " ORDER BY " + order,
+            cols,
+            r -> new String[]{ r[6], r[7], r[8], r[9], r[0], r[1], r[2], r[5], r[4],
+                String.valueOf(keyRule(r[10])), String.valueOf(keyRule(r[11])), r[3],
+                r[14] == null || r[14].isEmpty() ? null : r[14], String.valueOf(deferrability(r[12], r[13])) });
     }
-    @Override public ResultSet getExportedKeys(String c, String s, String t) { return getImportedKeys(c, s, t); }
+
+    /** A filter on the name as stored, without case (as getPrimaryKeys), or nothing for null. */
+    private static String eq(String col, String value) {
+        return value == null ? "" : " AND UPPER(" + col + ")=UPPER('" + value.replace("'", "''") + "')";
+    }
+
+    /** #228: the UPDT_TYPE / DEL_TYPE text of the catalog as a JDBC rule. */
+    static int keyRule(String t) {
+        String s = t == null ? "" : t.trim().toUpperCase();
+        switch (s) {
+            case "CASCADE": return importedKeyCascade;
+            case "SET NULL": return importedKeySetNull;
+            case "SET DEFAULT": return importedKeySetDefault;
+            case "RESTRICT": return importedKeyRestrict;
+            default: return importedKeyNoAction;   // "NO ACTION", the NPS default
+        }
+    }
+
+    /** #228: the DEFERRABLE / DEFERRED texts of the catalog as JDBC DEFERRABILITY. */
+    static int deferrability(String deferrable, String deferred) {
+        if (deferrable == null || !deferrable.trim().equalsIgnoreCase("DEFERRABLE")) return importedKeyNotDeferrable;
+        return deferred != null && deferred.toUpperCase().contains("DEFERRED")
+            ? importedKeyInitiallyDeferred : importedKeyInitiallyImmediate;
+    }
+
+    @Override public ResultSet getImportedKeys(String c, String s, String t) throws SQLException {
+        return foreignKeys(c, null, null, s, t, "pkdatabase, pkschema, pkrelation, constraintname, conseq");
+    }
+    @Override public ResultSet getExportedKeys(String c, String s, String t) throws SQLException {
+        return foreignKeys(c, s, t, null, null, "database, schema, relation, constraintname, conseq");
+    }
+    @Override public ResultSet getCrossReference(String pc, String ps, String pt, String fc, String fs, String ft)
+            throws SQLException {
+        // NPS keeps a foreign key in the catalog of its own (foreign) table's database.
+        return foreignKeys(fc != null ? fc : pc, ps, pt, fs, ft, "database, schema, relation, constraintname, conseq");
+    }
     @Override public ResultSet getIndexInfo(String c, String s, String t, boolean u, boolean a) {
         return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","NON_UNIQUE","INDEX_QUALIFIER",
             "INDEX_NAME","TYPE","ORDINAL_POSITION","COLUMN_NAME","ASC_OR_DESC","CARDINALITY","PAGES",
@@ -520,7 +628,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             {"DOUBLE PRECISION",Types.DOUBLE,15},{"NUMERIC",Types.NUMERIC,38},
             {"CHARACTER",Types.CHAR,64000},{"CHARACTER VARYING",Types.VARCHAR,64000},
             {"NATIONAL CHARACTER",Types.NCHAR,16000},{"NATIONAL CHARACTER VARYING",Types.NVARCHAR,16000},
-            {"DATE",Types.DATE,10},{"TIME",Types.TIME,8},{"TIMESTAMP",Types.TIMESTAMP,26},
+            {"DATE",Types.DATE,10},{"TIME",Types.TIME,15},{"TIMESTAMP",Types.TIMESTAMP,26},
         };
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         for (Object[] t : types) {

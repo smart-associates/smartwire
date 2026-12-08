@@ -219,8 +219,9 @@ public class SmartWireDriver implements Driver {
         }
     }
 
-    @Override public int getMajorVersion() { return 0; }
-    @Override public int getMinorVersion() { return 1; }
+    // #228: the pom version, not a fixed 0.1.
+    @Override public int getMajorVersion() { return DriverVersion.part(0); }
+    @Override public int getMinorVersion() { return DriverVersion.part(1); }
     @Override public boolean jdbcCompliant() { return false; }
     @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException {
         throw new SQLFeatureNotSupportedException();

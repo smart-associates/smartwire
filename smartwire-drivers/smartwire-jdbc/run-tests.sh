@@ -78,6 +78,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Batch184E2E:SMARTWIRE_TEST_HOSTS"
   # #268: extreme REAL, DOUBLE and NUMERIC binds stored and read back exactly.
   "biz.smartassociates.smartwire.jdbc.Float268E2E:SMARTWIRE_TEST_HOSTS"
+  # #228: getColumns types and sizes, foreign keys, version numbers.
+  "biz.smartassociates.smartwire.jdbc.Meta228E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
