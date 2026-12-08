@@ -123,6 +123,7 @@ jobs:
           python test/timetz_375_test.py
           python test/data_errors_409_test.py
           python test/cursor_api_407_test.py
+          python test/stream_408_test.py
           python test/tz_nat_406_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of

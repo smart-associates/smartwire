@@ -1440,10 +1440,8 @@ class Cursor():
             return next(self)
         except StopIteration:
             return None
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
-        except AttributeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except (TypeError, AttributeError) as e:
+            self._unexecuted(e)
 
     def fetchmany(self, num=None):
         """Fetches the next set of rows of a query result.
@@ -1465,8 +1463,8 @@ class Cursor():
                 "fetchmany size must not be negative: %r" % (size,))
         try:
             return tuple(islice(self, size))
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except TypeError as e:
+            self._unexecuted(e)
 
     def fetchall(self):
         """Fetches all remaining rows of a query result.
@@ -1478,8 +1476,17 @@ class Cursor():
         """
         try:
             return tuple(self)
-        except TypeError:
-            raise ProgrammingError("attempting to use unexecuted cursor")
+        except TypeError as e:
+            self._unexecuted(e)
+
+    def _unexecuted(self, exc):
+        """#408: a TypeError or AttributeError means "not executed" only
+        when no statement ran. A streamed fetch decodes rows, and a decode
+        error there must reach the caller as itself."""
+        if self.ps is None:
+            raise ProgrammingError(
+                "attempting to use unexecuted cursor") from exc
+        raise exc
 
     def nextset(self):
         """Go to the next result set of the last execute() (#154).
@@ -2939,7 +2946,7 @@ class Connection():
         self._check_open()
         # #408: an open result can still change the transaction state (an
         # error after its rows fails the transaction). Read it first.
-        self._end_stream()
+        self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
         if self._tx_failed:
@@ -3036,7 +3043,7 @@ class Connection():
         transaction.
         """
         self._check_open()
-        self._end_stream()
+        self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
         self._send_rollback()
@@ -3383,12 +3390,14 @@ class Connection():
     # statement at a time on one socket, so at most one result is open.
     _stream = None
 
-    def _stream_step(self, discard):
+    def _stream_step(self, discard, any_thread=False):
         """Read the next batch of the open result. With discard, drop the
-        unread rows of the batch before."""
+        unread rows of the batch before. With any_thread, a thread other
+        than the owner may read it, when the owner does not read now
+        (commit() or rollback(), for example a SQLAlchemy pool reset)."""
         gen, cursor, owner = self._stream
         lock = self._exec_lock()
-        if (owner != threading.get_ident()
+        if ((owner != threading.get_ident() and not any_thread)
                 or not lock.acquire(blocking=False)):
             raise InterfaceError(
                 "connection busy: another thread reads a result on this "
@@ -3418,7 +3427,7 @@ class Connection():
         self._stream_step(discard=False)
         return True
 
-    def _end_stream(self, cursor=None):
+    def _end_stream(self, cursor=None, any_thread=False):
         """#408: read the open result to its end before a new statement,
         commit or rollback. The rows of `cursor` itself are discarded (it
         starts a new statement or closes). The rows of another cursor are
@@ -3436,7 +3445,7 @@ class Connection():
                           "driver reads the rest of that result into memory")
         while self._stream is not None:
             try:
-                self._stream_step(discard)
+                self._stream_step(discard, any_thread)
             except InterfaceError as exc:
                 if "busy" in str(exc):
                     raise

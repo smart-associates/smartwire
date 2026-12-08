@@ -257,6 +257,105 @@ def test_cursor_close_drains():
     print("ok   cursor.close() drains its open result")
 
 
+def test_rowcount_of_select_and_dml():
+    """NPS sends no row count for a SELECT: rowcount is -1 in every mode,
+    as before #408. DML counts are unchanged."""
+    for fs in (0, 10):
+        srv = StreamNps()
+        c = base._connection(srv)
+        cur = c.cursor()
+        cur.fetch_size = fs
+        cur.execute("SELECT GEN 50")
+        assert cur.rowcount == -1, (fs, cur.rowcount)
+        cur.fetchall()
+        assert cur.rowcount == -1, (fs, cur.rowcount)
+        cur.execute("INSERT INTO t VALUES (1)")
+        assert cur.rowcount == 1, (fs, cur.rowcount)
+    print("ok   rowcount: -1 for SELECT (fetch_size 0 and 10), 1 for INSERT")
+
+
+def test_rollback_from_another_thread():
+    """A pool returns a connection on another thread and calls rollback().
+    The owner does not read: the other thread drains the result."""
+    srv = StreamNps()
+    c = base._connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    cur.fetch_size = 10
+    cur.execute("SELECT GEN 100")
+    cur.fetchone()
+    errors = []
+
+    def other():
+        try:
+            c.rollback()
+        except Exception as exc:
+            errors.append(exc)
+    t = threading.Thread(target=other)
+    t.start()
+    t.join()
+    assert not errors, errors
+    assert c._stream is None and not c.in_transaction
+    assert srv.sent[-1].lower() == "rollback", srv.sent
+    print("ok   rollback() on another thread drains the open result")
+
+
+def test_sqlalchemy_pool_return_on_another_thread():
+    try:
+        from sqlalchemy.pool import QueuePool
+    except ImportError:
+        print("skip sqlalchemy is not installed (the thread case above "
+              "covers the driver)")
+        return
+    srv = StreamNps()
+    c = base._connection(srv, autocommit=False)
+    pool = QueuePool(lambda: c, pool_size=1, max_overflow=0)
+    conn = pool.connect()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO t VALUES (1)")
+    cur.fetch_size = 10
+    cur.execute("SELECT GEN 100")
+    cur.fetchone()
+    errors = []
+
+    def give_back():
+        try:
+            conn.close()        # the pool resets with rollback()
+        except Exception as exc:
+            errors.append(exc)
+    t = threading.Thread(target=give_back)
+    t.start()
+    t.join()
+    assert not errors, errors
+    assert c._stream is None and srv.sent[-1].lower() == "rollback", srv.sent
+    print("ok   a SQLAlchemy pool return on another thread drains and "
+          "rolls back")
+
+
+def test_decode_error_mid_stream_is_itself():
+    srv = StreamNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    cur.fetch_size = 10
+    cur.execute("SELECT GEN 30")
+
+    def bad(data, offset, length):
+        raise TypeError("decode failed (test)")
+    cur.ps["input_funcs"] = (bad,)
+    cur.fetchmany(10)
+    for fetch in (cur.fetchone, cur.fetchall, lambda: cur.fetchmany(5)):
+        try:
+            fetch()
+        except TypeError as exc:
+            assert "decode failed" in str(exc), exc
+            break
+        except core.ProgrammingError as exc:
+            raise AssertionError("decode error hidden as %r" % exc)
+    else:
+        raise AssertionError("no decode error")
+    print("ok   a decode error mid-stream raises as itself")
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

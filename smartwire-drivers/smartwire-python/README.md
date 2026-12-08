@@ -68,7 +68,7 @@ whole result in `execute()`. A new statement, `commit()` or `rollback()` on
 the connection reads the rest of an open result first. The rows of another
 cursor stay readable, in memory. An error after rows raises at the fetch
 that meets it. One thread at a time may use the connection, also while a
-result is open.
+result is open. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
 
 ## Multi-statement SQL and `nextset()`
 
