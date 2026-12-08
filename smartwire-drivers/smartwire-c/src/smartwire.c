@@ -1700,6 +1700,101 @@ static void sw_close_broken(smartwire_conn *c)
         snprintf(c->err + n, sizeof c->err - n, "; connection closed");
 }
 
+/* Append text to c->err, cut at the buffer end. */
+static void sw_err_append(smartwire_conn *c, const char *fmt, const char *arg)
+{
+    size_t n = strlen(c->err);
+    if (n + 1 < sizeof c->err) snprintf(c->err + n, sizeof c->err - n, fmt, arg);
+}
+
+/* (#264) The stream position is lost (inside a message, a write that may be
+ * half sent, a failed drain) while the server may still run the statement.
+ * NPS 7.2 restarts the whole system when a client closes its socket under a
+ * running query (#188). So send the CancelRequest first and wait until the
+ * server closes the cancel socket; only then close our socket. Before, the
+ * socket stayed open, and the caller's smartwire_close() closed it later
+ * with no cancel at all. */
+static void sw_abandon(smartwire_conn *c)
+{
+    if (c->fd >= 0) {
+        if (c->have_key) {
+            char why[256];
+            if (sw_cancel_request(c, why, sizeof why))
+                sw_err_append(c, " (the cancel before the close failed: %s)", why);
+        }
+        /* An SSL object stays until smartwire_close() frees it; nothing
+         * reads through it once the connection is marked closed. */
+        close(c->fd);
+        c->fd = -1;
+    }
+    sw_close_broken(c);
+}
+
+/* (#264) One message type byte and its marker are read, and the frame
+ * is a length-framed one: read and discard its body. */
+static int sw_is_framed_type(int r)
+{
+    return r > 0 && strchr("ZCTDXYNPLEIK", r) != NULL;
+}
+
+/* (#264) The failure came at a message boundary (an 'x' parser abort read
+ * whole, a whole frame of a type that has no place in an answer). The server
+ * may still run the statement, but the stream is in step. So: send the
+ * cancel, read and discard the answer to 'Z' within the drain deadline
+ * (the cancel goes out once more at half of it, as in #188), and keep the
+ * connection. This is the rule of Python _recover_stream, Elixir #240 and
+ * Julia #260. Returns 0 when 'Z' came; else -1 with c->err kept, and the
+ * caller abandons the connection. */
+static int sw_recover(smartwire_conn *c)
+{
+    sw_qstate *q = c->q;
+    if (!q) return -1;
+    char keep[512], cwhy[256] = "", srv[256] = "";
+    snprintf(keep, sizeof keep, "%s", c->err);
+    /* No cancel key or a failed send: drain anyway; the statement may end
+     * by itself within the deadline. */
+    int crc = sw_cancel_request(c, cwhy, sizeof cwhy);
+    if (!q->drain_at) q->drain_at = sw_now_ms() + sw_drain_ms;
+    int at_z = 0;
+    for (;;) {
+        int r = read_byte(c);
+        if (r < 0) break;
+        unsigned char marker[4];
+        if (read_n(c, marker, 4)) break;
+        if (!sw_is_framed_type(r)) {
+            nz_set_err(c, "unexpected message type 0x%02x while draining", r);
+            break;
+        }
+        int32_t len;
+        unsigned char *body = read_body(c, &len);
+        if (!body) break;
+        if (r == 'C') {
+            if (strcmp((char *)body, "BEGIN") == 0) { c->in_tx = 1; c->tx_failed = 0; }
+            else if (strcmp((char *)body, "COMMIT") == 0 || strcmp((char *)body, "ROLLBACK") == 0)
+                c->in_tx = c->tx_failed = 0;
+        } else if (r == 'E' && !*srv) {
+            body[strcspn((char *)body, "\r\n")] = 0;
+            snprintf(srv, sizeof srv, "%s", (char *)body);
+        }
+        free(body);
+        if (r == 'Z') { at_z = 1; break; }
+    }
+    char derr[512];
+    snprintf(derr, sizeof derr, "%s", c->err);
+    snprintf(c->err, sizeof c->err, "%s", keep);
+    if (!at_z) {
+        sw_err_append(c, " (the drain to ReadyForQuery failed: %.300s)", derr);
+        return -1;
+    }
+    /* The statement failed: an open transaction is failed too. */
+    if (c->in_tx) c->tx_failed = 1;
+    if (*srv) sw_err_append(c, "; server: %s", srv);
+    if (crc) sw_err_append(c, " (no cancel was sent: %s)", cwhy);
+    sw_err_append(c, "%s", "; the rest of the answer was read to its end, and the "
+                           "connection stays open");
+    return 0;
+}
+
 /* (#153) Free the results of the previous call that the caller did not take. */
 static void results_clear(smartwire_conn *c)
 {
@@ -1895,7 +1990,8 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     msg[slen + 5] = 0;
     int werr = raw_write(c, msg, slen + 6);
     free(msg);
-    if (werr) { sw_close_broken(c); return -1; }       /* part may be sent */
+    /* Part of the message may be sent: the server may run it (#264). */
+    if (werr) { sw_abandon(c); return -1; }
 
     /* res = the result of the statement being read; NULL between statements.
      * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
@@ -1903,6 +1999,10 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     smartwire_result *res = NULL;
     FILE *unload = NULL;
     int have_err = 0;          /* a statement error is recorded in c->err */
+    /* (#264) Set just before a `goto fail` when the failing message was read
+     * whole: the stream is in step, so cancel and drain, and keep the
+     * connection. Every other failure lost the position. */
+    int at_boundary = 0;
 
     for (;;) {
         int r = read_byte(c);
@@ -2216,12 +2316,25 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (ext_load_file(c)) goto fail;
         } else if (r == 'x') {
             unsigned char skip[4];
-            read_n(c, skip, 4);
+            if (read_n(c, skip, 4)) goto fail;
             nz_set_err(c, "external table: cancelled by server (parser abort)");
+            at_boundary = 1;           /* (#264) the abort was read whole */
             goto fail;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
+        } else if (sw_is_framed_type(r)) {
+            /* (#264) A length-framed type that has no place in an answer
+             * (BackendKeyData 'K'): read it whole, so the stream stays in
+             * step for the drain. */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
+            free(body);
+            nz_set_err(c, "unexpected message type 0x%02x", r);
+            at_boundary = 1;
+            goto fail;
         } else {
+            /* Its frame is not known: the position is lost. */
             nz_set_err(c, "unexpected message type 0x%02x", r);
             goto fail;
         }
@@ -2234,7 +2347,10 @@ fail:
     if (unload) fclose(unload);
     smartwire_result_free(res);
     results_clear(c);
-    sw_close_broken(c);
+    /* (#264) Never close while the server may still run the statement:
+     * at a boundary cancel and drain; else cancel, then close. */
+    if (at_boundary && sw_recover(c) == 0) return -1;
+    sw_abandon(c);
     return -1;
 }
 
@@ -3664,6 +3780,15 @@ void smartwire_close(smartwire_conn *c)
     pthread_mutex_lock(&c->cancel_mu);
     sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
     pthread_mutex_unlock(&c->cancel_mu);
+    /* (#264) A connection marked broken whose socket is still open may have
+     * a statement in flight: cancel it before the close (NPS 7.2 restarts
+     * on a close under a running query). The library now closes such a
+     * socket itself after a cancel; this guard keeps the rule for every
+     * other path that marks a connection broken. */
+    if (c->closed && c->fd >= 0 && c->have_key) {
+        char why[256];
+        (void)sw_cancel_request(c, why, sizeof why);
+    }
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) SSL_free(c->ssl);
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);

@@ -308,6 +308,13 @@ void smartwire_close(smartwire_conn *c);
  * closed", and every later call fails with "connection closed". Before, the
  * next calls read the rest of the broken answer as their own. The server
  * rolls back an open transaction when the session ends.
+ * (#264) Before that close, the library sends a CancelRequest and waits until
+ * the server has applied it: NPS 7.2 restarts when a client closes its socket
+ * under a running query. When the failing message was read whole (an
+ * external-table parser abort 'x', a whole frame of a type that has no place
+ * in an answer), the library cancels the statement, reads the answer to its
+ * end and KEEPS the connection: the call returns NULL, the error ends with
+ * "the connection stays open", and an open transaction becomes FAILED.
  *
  * Changed in 0.2.8 (#153). Each of these returned success before and now
  * returns NULL with an error:

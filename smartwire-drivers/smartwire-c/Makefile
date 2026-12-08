@@ -154,6 +154,12 @@ build/protocol_sync_test: test/protocol_sync_test.c src/smartwire.c include/smar
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/protocol_sync_test.c -ldl
 
+# (#264) Unity build with a forked fake appliance on loopback: a broken
+# answer is cancelled before any close, and drained when it can be.
+build/recover_264_test: test/recover_264_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/recover_264_test.c -ldl -lpthread
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -195,13 +201,15 @@ build/protocol_sync_e2e: test/protocol_sync_e2e.c build/libsmartwire.a
 check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
-       build/forward_secrecy_test build/tls_floor_test build/cancel_test
+       build/forward_secrecy_test build/tls_floor_test build/cancel_test \
+       build/recover_264_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
 	./build/protocol_sync_test && ./build/forward_secrecy_test && \
-	./build/tls_floor_test && ./build/cancel_test
+	./build/tls_floor_test && ./build/cancel_test && \
+	./build/recover_264_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
