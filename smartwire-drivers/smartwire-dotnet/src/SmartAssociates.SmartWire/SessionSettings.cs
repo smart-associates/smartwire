@@ -736,8 +736,12 @@ internal static class SessionSettings
     /// from the checked value only (section 5).</summary>
     internal static string Literal(SessionRow row, string raw, string source)
     {
+        // Review of PR #279: a connection string value can hold the tail of
+        // an unquoted password, so the error never shows it. Values from
+        // files and the environment are still shown.
+        string shown = source.StartsWith("connection string key", StringComparison.Ordinal) ? "" : $" '{Printable(raw)}'";
         string Bad(string why) => throw new SmartWireException(
-            $"session setting '{row.Name}': invalid value '{Printable(raw)}': {why} (from {source})");
+            $"session setting '{row.Name}': invalid value{shown}: {why} (from {source})");
         string v = raw.Trim();
         switch (row.Type)
         {

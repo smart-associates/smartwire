@@ -28,6 +28,29 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 `Password`, `SecurityLevel` (0 prefer unsecured, 1 only unsecured,
 2 prefer TLS, 3 require TLS).
 
+Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
+full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
+`KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
+`RemoteSourceRewrite`, `LocalDataDir` and `Session.<name>`. Keys are not
+case-sensitive. `Open()` refuses an unknown key and a bad value of
+`Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
+connects (#227). The error names the key and the allowed values, so a
+typing error never gives a cleartext session. The error names an
+unknown key only when it is close to a known key (a typing error), and it
+never shows a value.
+
+A value that contains `;` must be in quotes, as in ADO.NET:
+`Password="a;b"` or `Password='a;b'`. Inside the quotes, write the quote
+character two times for one quote (`Password="a""b"` gives `a"b`).
+Each key may appear once: `Open()` refuses a repeated key (`User` and
+`Username` count as one key), so a later `SecurityLevel=0` cannot undo an
+earlier `SecurityLevel=3`.
+
+Upgrade note (0.2.9): a value that starts with `"` or `'` is now a quoted
+value. A password such as `"abc"` now loses its quotes, and a password
+such as `"abc` (no closing quote) is refused. Write such a password in
+the other quote character, or double the quote: `Password='"abc"'`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -118,6 +141,19 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
   ROLLBACK throws `SmartWireException` with `SqlState` 25P02 and is not
   sent. A COMMIT (API or SQL text) of such a transaction sends ROLLBACK and
   throws with `SqlState` 40000.
+- A COMMIT (`Commit()`, or COMMIT, COMMIT WORK or END as SQL text) that
+  the server answers with the tag ROLLBACK throws with `SqlState` 40000
+  "rolled back, not committed" (#248). NPS 7.2 and 11.2 refuse END as a
+  syntax error, and they answer the COMMIT of an aborted transaction with
+  the tag COMMIT and the NOTICE "transaction is aborted, COMMIT ignored".
+  The driver's own tracking of failed statements catches most of these
+  cases (40000, see above). A COMMIT answer with a NOTICE that contains
+  "COMMIT ignored" also throws 40000 "rolled back, not committed", with
+  the notice text in the message (#282).
+- A connection lost during the COMMIT round trip throws with `SqlState`
+  08007 "commit outcome unknown" (#248). The COMMIT can have landed before
+  the loss. Check the data before you run the transaction again. The
+  driver sends no ROLLBACK on the lost connection.
 - `cmd.Notices`, `conn.Notices` and the reader's `Notices` hold the NOTICE
   texts of the last statement (at most 100). `conn.InfoMessage` fires for
   each statement that has notices. `ExecuteReader` of EXPLAIN or SHOW gives

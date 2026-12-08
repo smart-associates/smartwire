@@ -1277,6 +1277,15 @@ public sealed class WireProtocol : IDisposable
     /// the transaction state from these tags (BEGIN, COMMIT, ROLLBACK).</summary>
     public List<string> LastTags { get; } = new();
 
+    /// <summary>#282: one entry per COMMIT tag of the last query text whose
+    /// statement got a NOTICE with "COMMIT ignored" (the notice text). NPS
+    /// 7.2 and 11.2 answer the COMMIT of an aborted transaction so, with the
+    /// tag COMMIT, and they roll back.</summary>
+    public List<string> LastIgnoredCommits { get; } = new();
+    /// <summary>#282: the "COMMIT ignored" notice of the statement that runs
+    /// now; reset at each 'C' and 'E', so it belongs to one statement.</summary>
+    private string? _stmtCommitIgnored;
+
     /// <summary>#155: true when a statement of the last query text got the
     /// tag "*ABORT STATE*": the server ignored it, because an earlier
     /// statement of the transaction failed.</summary>
@@ -1286,6 +1295,12 @@ public sealed class WireProtocol : IDisposable
     /// server. False after a client-side refusal: the server state did not
     /// change, so the transaction state must not change either.</summary>
     internal bool LastSent { get; private set; }
+
+    /// <summary>Review of PR #279: the connection clears LastSent before
+    /// each tracked send. A failure before Query() (a test hook, a client
+    /// check) then never reads as "sent", with the flag of the statement
+    /// before.</summary>
+    internal void ClearLastSent() => LastSent = false;
 
     /// <summary>#155: the last Query() failed with a client-side refusal
     /// (LocalDataDir) at 'Z': the stream is in step, and the server did not
@@ -1303,6 +1318,7 @@ public sealed class WireProtocol : IDisposable
         string n = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
         if (n.Length > MaxNoticeChars) n = n[^MaxNoticeChars..];
         LastNotices.Add(n);
+        if (n.Contains("COMMIT ignored", StringComparison.OrdinalIgnoreCase)) _stmtCommitIgnored = n; // #282
         _noticeChars += n.Length;
         while (LastNotices.Count > MaxNotices || _noticeChars > MaxNoticeChars)
         {
@@ -1332,6 +1348,8 @@ public sealed class WireProtocol : IDisposable
         _noticeChars = 0;
         LastResults.Clear();
         LastTags.Clear();
+        LastIgnoredCommits.Clear();
+        _stmtCommitIgnored = null;
         SawAbortState = false;
         _extRefused = null; // a refusal belongs to one statement only
         _dbos = null; // descriptor is per-statement
@@ -1437,6 +1455,11 @@ public sealed class WireProtocol : IDisposable
                         string tag = Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
                         ParseCommandTag(tag);
                         LastTags.Add(tag);
+                        // #282: a "COMMIT ignored" notice of this statement
+                        // turns its COMMIT tag into a rollback.
+                        if (tag == "COMMIT" && _stmtCommitIgnored is not null)
+                            LastIgnoredCommits.Add(_stmtCommitIgnored);
+                        _stmtCommitIgnored = null;
                         if (tag == "*ABORT STATE*") SawAbortState = true;
                         LastResults.Add(new NpsStatementResult(res, LastUpdateCount, tag));
                         res = null;
@@ -1448,6 +1471,7 @@ public sealed class WireProtocol : IDisposable
                         // or the connection desyncs one message per statement.
                         var body = ReadN(ReadI32());
                         string emsg = Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
+                        _stmtCommitIgnored = null; // #282: the notice belongs to one statement
                         DrainToReady();
                         // #155: a containment refusal of this statement goes
                         // into this error; it must not fail the next statement.

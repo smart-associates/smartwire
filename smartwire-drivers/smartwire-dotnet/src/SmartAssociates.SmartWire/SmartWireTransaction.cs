@@ -21,7 +21,8 @@ public sealed class SmartWireTransaction : DbTransaction
     private readonly SmartWireConnection _conn;
     private bool _done;
     /// <summary>How the transaction ended without this object: "COMMIT" or
-    /// "ROLLBACK" (SQL text) or "CLOSED" (the connection closed).</summary>
+    /// "ROLLBACK" (SQL text), "CLOSED" (the connection closed) or
+    /// "COMMIT-UNKNOWN" (the connection was lost during COMMIT SQL text, #248).</summary>
     private string? _endedBy;
 
     internal SmartWireTransaction(SmartWireConnection conn) => _conn = conn;
@@ -65,9 +66,17 @@ public sealed class SmartWireTransaction : DbTransaction
             case "CLOSED":
                 throw new SmartWireException(
                     "Commit: the connection closed, and the server rolled the transaction back; nothing was committed", "40000");
+            case "COMMIT-UNKNOWN":
+                throw UnknownEnd("Commit");
         }
         _conn.CommitTransaction();
     }
+
+    /// <summary>#248: COMMIT SQL text lost the connection; the COMMIT can
+    /// have landed, so neither a commit nor a rollback can be claimed.</summary>
+    private static SmartWireException UnknownEnd(string op) => new(
+        $"{op}: commit outcome unknown: the connection was lost during COMMIT SQL text, "
+      + "so the driver cannot know whether the server committed the transaction; check the data", "08007");
 
     public override void Rollback()
     {
@@ -81,6 +90,7 @@ public sealed class SmartWireTransaction : DbTransaction
         switch (_endedBy)
         {
             case "ROLLBACK" or "CLOSED": return; // already rolled back
+            case "COMMIT-UNKNOWN": throw UnknownEnd("Rollback");
             case "COMMIT":
                 throw new SmartWireException(
                     "Rollback: COMMIT SQL text already committed the transaction; it cannot be rolled back");
