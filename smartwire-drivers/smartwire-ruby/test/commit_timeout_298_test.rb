@@ -168,6 +168,7 @@ fake.close
 script = {
   'commit' => stall_after(tag('ROLLBACK')),
   'select slow' => stall_after,
+  'commit work' => stall_after,
   'commit; select 1' => stall_after(tag('COMMIT'))
 }
 fake = FakeNps.new(script)
@@ -182,6 +183,25 @@ c = connect(fake)
 k, e = timed(c, 'commit; select 1')
 check(k == :err && e.is_a?(Timeout::Error),
       "item 4: a timeout after the COMMIT tag (committed) must stay Timeout::Error, got #{k} #{e.inspect}")
+# An Interrupt (Ctrl-C) stays an Interrupt. The outcome goes to last_commit_outcome.
+def interrupted(c, sql)
+  main = Thread.current
+  Thread.new { sleep 0.4; main.raise(Interrupt) }
+  outcome { c.query(sql) }
+end
+
+c = connect(fake)
+k, e = interrupted(c, 'commit')
+check(k == :err && e.instance_of?(Interrupt), "item 4: an Interrupt during COMMIT must stay Interrupt, got #{k} #{e.inspect}")
+check(c.last_commit_outcome == :rolled_back, "item 4: Interrupt after the ROLLBACK tag: :rolled_back, got #{c.last_commit_outcome.inspect}")
+c = connect(fake)
+k, e = interrupted(c, 'commit work')
+check(k == :err && e.instance_of?(Interrupt), "item 4: an Interrupt with no answer must stay Interrupt, got #{k} #{e.inspect}")
+check(c.last_commit_outcome == :unknown, "item 4: Interrupt, no answer: last_commit_outcome must be :unknown, got #{c.last_commit_outcome.inspect}")
+c = connect(fake)
+k, e = interrupted(c, 'commit; select 1')
+check(k == :err && e.instance_of?(Interrupt), "item 4: Interrupt after the COMMIT tag must stay Interrupt, got #{k} #{e.inspect}")
+check(c.last_commit_outcome == :committed, "item 4: Interrupt after the COMMIT tag: :committed, got #{c.last_commit_outcome.inspect}")
 fake.close
 puts 'ok #298 item 4: Timeout during COMMIT gives 40000 or 08007'
 

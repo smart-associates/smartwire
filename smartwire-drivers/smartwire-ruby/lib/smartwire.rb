@@ -312,6 +312,9 @@ module SmartWire
 
     # Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.
     attr_reader :last_update_count
+    # (#298) What a Timeout or an Interrupt during COMMIT left behind: :rolled_back,
+    # :unknown or :committed. nil when the last interrupt was not during COMMIT.
+    attr_reader :last_commit_outcome
     attr_reader :host, :database, :user
 
     # security_level: 0 prefer unsecured (default), 1 only unsecured,
@@ -820,8 +823,20 @@ module SmartWire
       # ran in next_message_type). Say what the caller needs to know about a
       # COMMIT: the Timeout alone hides it.
       if @interrupted
+        why = @interrupted
         @interrupted = false
-        interrupted_commit_error(ends, tx_tags, verdict, ignored)&.then { |err| raise err }
+        @last_commit_outcome = nil
+        err = interrupted_commit_error(ends, tx_tags, verdict, ignored)
+        if err
+          @last_commit_outcome = err.is_a?(TransactionRolledBackError) ? :rolled_back : :unknown
+          # An Interrupt (Ctrl-C) must stay an Interrupt: the caller stops the
+          # program. Record the outcome instead of replacing the exception.
+          raise err unless why.is_a?(Interrupt)
+
+          warn "smartwire: WARNING - interrupted during COMMIT; last_commit_outcome=#{@last_commit_outcome}"
+        elsif ends && ends[:commits].positive?
+          @last_commit_outcome = :committed
+        end
       end
     end
 
@@ -876,7 +891,7 @@ module SmartWire
     ensure
       # (#298) Tell run_query that this statement ended by an interrupt, so it
       # can name the COMMIT outcome after the drain.
-      @interrupted = true unless done
+      @interrupted = ($!.is_a?(Exception) ? $! : true) unless done
       # A second interrupt waits until the drain has ended (F2 addendum 3).
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) } unless done
     end
