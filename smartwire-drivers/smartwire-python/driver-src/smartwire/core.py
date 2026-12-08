@@ -3546,8 +3546,9 @@ class Connection():
                     raise
                 own._stream_error = exc
             except Exception as exc:
+                # #495: the type only; the text can carry values.
                 self.log.warning("the open result failed while the driver "
-                                 "read its rest: %r", exc)
+                                 "read its rest: %s", type(exc).__name__)
                 own._stream_error = None if discard else exc
 
     def _abort_stream(self):
@@ -4227,7 +4228,13 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
-                self.log.debug("Response received from backend:%s", self.error)
+                # #495: error text can carry row and bound values (RAISE
+                # EXCEPTION, conversion errors), as #343 and #392. The log
+                # gets the length and the SQLSTATE; the exception the text.
+                self.log.debug("Response received from backend: an error "
+                               "(%d characters, sqlstate %s)",
+                               len(self.error),
+                               _server_error(self.error).sqlstate)
                 continue
             if response == ROW_DESCRIPTION:
                 length = i_unpack(self._read(4))[0]
@@ -4348,14 +4355,18 @@ class Connection():
                 notice = str(data, self._client_encoding)
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
-                notice = notice.strip().rstrip('\x00')
+                # #495: the NUL first, then the white space; in the other
+                # order the trailing newline stayed in cursor.notices.
+                notice = notice.rstrip('\x00').strip()
                 _add_notice(cursor, notice)
                 if "commit ignored" in notice.lower():
                     # #282: NPS answers the COMMIT of a transaction that it
                     # aborted with this notice and the tag COMMIT, and rolls
                     # back. _record_tag binds it to the next tag only.
                     self._commit_ignored_pending = notice
-                self.log.debug("Response received from backend:%s", notice)
+                # #495: the notice text can carry values (RAISE NOTICE).
+                self.log.debug("Response received from backend: a notice "
+                               "(%d characters)", len(notice))
 
             if response == b"I":
                 # EmptyQueryResponse: I ffffffff 00000001 00 (measured).

@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.43`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.44`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.43-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.44-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.44 (December 2026) — no notice or error text in the DEBUG log (#495)
+
+- #495: the DEBUG log writes the length (and the SQLSTATE for an error) of each server notice and error, not the text. RAISE NOTICE, RAISE EXCEPTION and conversion errors carry row and bound values, as #343 and #392. The full text stays in `cursor.notices` and in the exception. A notice in `cursor.notices` has no trailing newline. Upstream: nzpy 76434bb `core.py:1879`, `1966`, `1975`.
 
 ## smart.43 (December 2026) — no password on the connection object (#511)
 

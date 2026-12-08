@@ -346,12 +346,11 @@ def test_notices_cover_the_whole_execute():
     c = _connection(FakeNps())
     cur = c.cursor()
     cur.execute("SELECT 1; BEGIN; BEGIN; SELECT 2; ROLLBACK")
-    # The driver keeps the notice text as the server sends it (a final
-    # newline included, as live on NPS 7.2 and 11.2).
-    assert list(cur.notices) == [NESTED_BEGIN + "\n"], list(cur.notices)
+    # #495: the notice text without the final newline that NPS sends.
+    assert list(cur.notices) == [NESTED_BEGIN], list(cur.notices)
     while cur.nextset():
         pass
-    assert list(cur.notices) == [NESTED_BEGIN + "\n"], \
+    assert list(cur.notices) == [NESTED_BEGIN], \
         "nextset() changed notices"
     cur.execute("SELECT 5")
     assert list(cur.notices) == [], "notices of the last execute kept"
