@@ -418,6 +418,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     // #160: render() runs before the Statement guard; it needs its own.
     @Override public ResultSet executeQuery() throws SQLException { return super.executeQuery(rendered()); }
     @Override public int executeUpdate() throws SQLException { return super.executeUpdate(rendered()); }
+    @Override public long executeLargeUpdate() throws SQLException { return executeUpdate(); }   // #401
     @Override public boolean execute() throws SQLException { return super.execute(rendered()); }
 
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
