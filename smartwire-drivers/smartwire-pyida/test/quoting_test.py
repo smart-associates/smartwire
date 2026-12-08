@@ -97,8 +97,10 @@ def test_split_data():
             current_state = "ADMIN.T"
         ida_query = None
 
-        def commit(self):
-            pass
+        class _idadb(object):  # #303: train_test_split calls _autocommit()
+            @staticmethod
+            def _autocommit():
+                pass
 
     frame = FakeFrame()
     db = FakeDb()
