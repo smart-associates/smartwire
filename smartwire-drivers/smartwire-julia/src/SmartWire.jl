@@ -1038,6 +1038,11 @@ unknown" (SQLSTATE 08007): the server may have committed, so check the data
 before you run the transaction again. The driver sends nothing more on that
 connection. When the COMMIT tag arrived before the loss, the transaction is
 committed: a text that is only COMMIT returns, with a warning.
+
+A COMMIT statement whose answer has the tag COMMIT and a NOTICE that contains
+"COMMIT ignored" (any case) throws "rolled back, not committed" (SQLSTATE
+40000) with the notice text (#282). NPS answers so when the server aborted
+the transaction and rolled it back.
 """
 function query(c::Connection, sql::String)::Result
     results = run_call(c, sql)
@@ -1211,6 +1216,8 @@ function run_query(c::Connection, sql::String)
     heads = statement_heads(sql)
     ntags = 0
     commit_done = false
+    # (#282) The text of a "COMMIT ignored" notice since the last tag or error.
+    ignored = nothing
     load_guard = nothing    # (#266) the cancel timer of a failed load
 
     try
@@ -1292,6 +1299,9 @@ function run_query(c::Connection, sql::String)
                     (ntags <= length(heads) && heads[ntags] == "COMMIT")
                 words = split(strip(tag))
                 head = isempty(words) ? "" : uppercase(String(words[1]))
+                # (#282) A notice binds to the tag of its own statement only.
+                why_ignored = ignored
+                ignored = nothing
                 if strip(tag) == ABORT_STATE_TAG
                     # (#237) The server ignored this statement: it must never
                     # read as success. Normally refused before the send
@@ -1303,6 +1313,15 @@ function run_query(c::Connection, sql::String)
                     # The old code recorded the tag as a success. The tag
                     # has ended the transaction (note_tx_tag! above).
                     err === nothing && (err = COMMIT_ROLLBACK_MSG)
+                elseif head == "COMMIT" && why_ignored !== nothing
+                    # (#282) Live NPS 7.2 and 11.2: the COMMIT of a transaction
+                    # that the server aborted gets the tag COMMIT and the notice
+                    # "transaction is aborted, COMMIT ignored; now accepting
+                    # queries", and the server rolls back. It never sends the
+                    # tag ROLLBACK there. Before, this read as committed when
+                    # the driver had not seen the failure.
+                    err === nothing && (err = "the transaction was rolled back, not committed: " *
+                        "the server answered COMMIT with the notice: $why_ignored (SQLSTATE 40000)")
                 else
                     head == "COMMIT" && (commit_done = true)
                     parts = split(strip(tag))
@@ -1325,12 +1344,18 @@ function run_query(c::Connection, sql::String)
                 # The loop does that.
                 emsg = strip(split(String(body), '\0')[1])
                 err === nothing && (err = String(emsg))
+                ignored = nothing                   # (#282) the statement is over
                 c.in_tx && (c.tx_failed = true)     # (#237)
                 # The failed statement's partial rows are not a result.
                 columns = Tuple{String,Int32}[]
                 rows = Vector{Union{String,Missing}}[]
                 count = -1
-            elseif r in ('N', 'P', 'L')   # notice / portal / log: body read above
+            elseif r == 'N'                # notice: body read above
+                # (#282) Keep a "COMMIT ignored" notice (any case) for the
+                # next tag, with its text for the error.
+                t = strip(split(String(body), '\0')[1])
+                occursin("commit ignored", lowercase(t)) && (ignored = String(t))
+            elseif r in ('P', 'L')         # portal / log: body read above
             # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
             elseif r == 'u'
                 unload_io = ext_unload_init(c)
