@@ -144,11 +144,6 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
         return r;
     }
 
-    // The Statement forms with SQL text run other SQL: drop the last return value.
-    @Override public ResultSet executeQuery(String sql) throws SQLException { returnRow = null; return super.executeQuery(sql); }
-    @Override public int executeUpdate(String sql) throws SQLException { returnRow = null; return super.executeUpdate(sql); }
-    @Override public boolean execute(String sql) throws SQLException { returnRow = null; return super.execute(sql); }
-
     /** Review L7: a call returns a row; executeUpdate of a call stays allowed. */
     @Override boolean rowsAllowedInUpdate() { return true; }
 

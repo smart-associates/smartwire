@@ -38,6 +38,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         this.statement = statement;
         this.result = result;
         this.meta = new SmartWireResultSetMetaData(result);
+        this.fetchSize = statement == null ? 0 : statement.fetchSizeHint();
     }
 
     /** A second, independent cursor over the same rows (#137: the CallableStatement return row). */
@@ -325,13 +326,24 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public int getConcurrency() { return CONCUR_READ_ONLY; }
     @Override public int getFetchDirection() { return FETCH_FORWARD; }
     @Override public void setFetchDirection(int d) { }
-    @Override public int getFetchSize() { return result.rows.size(); }
-    @Override public void setFetchSize(int rows) { }
+    /** #402: the hint of the caller; the driver buffers every row anyway. */
+    private int fetchSize;
+    @Override public int getFetchSize() throws SQLException { checkOpen(); return fetchSize; }
+    @Override public void setFetchSize(int rows) throws SQLException {
+        checkOpen();
+        if (rows < 0) throw new SQLException("fetch size must be 0 or more, got " + rows, "HY024");
+        fetchSize = rows;
+    }
     @Override public String getCursorName() throws SQLException { throw unsupported("getCursorName"); }
     @Override public boolean isBeforeFirst() { return rowIndex < 0 && !result.rows.isEmpty(); }
     @Override public boolean isAfterLast() { return rowIndex >= result.rows.size() && !result.rows.isEmpty(); }
     @Override public boolean isFirst() { return rowIndex == 0; }
-    @Override public boolean isLast() { return rowIndex == result.rows.size() - 1; }
+    // #402: with no rows, "size - 1" is -1 and equals the before-first index, so
+    // an empty result said "last". JDBC: false for an empty result, error when closed.
+    @Override public boolean isLast() throws SQLException {
+        checkOpen();
+        return !result.rows.isEmpty() && rowIndex == result.rows.size() - 1;
+    }
     @Override public int getRow() { return rowIndex < 0 || rowIndex >= result.rows.size() ? 0 : rowIndex + 1; }
     @Override public int getHoldability() { return CLOSE_CURSORS_AT_COMMIT; }
 
