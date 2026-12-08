@@ -101,6 +101,7 @@ jobs:
           python test/date_bc_340_test.py
           python test/varbinary_bytes_341_test.py
           python test/param_log_343_test.py
+          python test/remotesource_literal_344_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
