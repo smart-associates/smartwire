@@ -56,7 +56,7 @@ func checkForwardSecrecyConfig(o values) error {
 	if err != nil || !req {
 		return err
 	}
-	if strings.TrimSpace(o["securityLevel"]) == "1" {
+	if securityLevelOf(o) == "1" {
 		return errForwardSecrecyNeedsTLS()
 	}
 	return nil

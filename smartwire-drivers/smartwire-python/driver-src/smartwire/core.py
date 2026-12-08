@@ -399,9 +399,46 @@ class TransactionAbortedError(InternalError):
 
 class TransactionRolledBackError(OperationalError):
     """commit() did not commit (#154): a statement of the transaction failed,
-    or COMMIT failed, and the transaction is rolled back. COMMIT as SQL text
-    in a failed transaction raises it too."""
+    or the server answered COMMIT with an error or with ROLLBACK, and the
+    transaction is rolled back. COMMIT as SQL text in a failed transaction
+    raises it too. A lost connection during COMMIT raises
+    CommitOutcomeUnknownError instead (#242): the outcome is not known."""
     sqlstate = "40000"
+
+
+class CommitOutcomeUnknownError(OperationalError):
+    """#242: the connection was lost during the COMMIT round trip (EOF, a
+    reset, a broken pipe, a timeout inside the answer). The server may
+    have committed before the link went down, and the answer was lost with
+    it, so nobody can know the outcome. Read the data again before you run
+    the transaction again. sqlstate 08007 (connection failure during
+    transaction resolution), as in JDBC."""
+    sqlstate = "08007"
+
+
+# Review NOTE1: errno values that come from a socket, not from a file.
+_SOCKET_ERRNOS = frozenset(
+    getattr(errno, n) for n in (
+        "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EPIPE", "ENOTCONN",
+        "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN",
+        "ENETRESET", "EHOSTDOWN", "ESHUTDOWN", "EBADF")
+    if hasattr(errno, n))
+
+
+def _socket_error(exc):
+    """True for an OSError that comes from the socket (a reset, a broken
+    pipe, a timeout, a TLS error); False for a local file error such as
+    ENOSPC or EACCES."""
+    import ssl
+    if isinstance(exc, (ConnectionError, socket.timeout, ssl.SSLError)):
+        return True
+    return getattr(exc, "errno", None) in _SOCKET_ERRNOS
+
+
+def _link_lost(exc):
+    """#242: True for an exception that means the link to the server is
+    lost or out of step: EOF, a socket error or a socket timeout."""
+    return isinstance(exc, (ConnectionClosedError, EOFError, OSError))
 
 
 class ArrayContentNotSupportedError(NotSupportedError):
@@ -1061,7 +1098,11 @@ class Cursor():
                         "BEGIN did not open a transaction (last transaction "
                         "tag %r); the statement was not sent"
                         % self._c._last_tx_tag)
-            self._c.execute(self, operation, args)
+            ends = _tx_end_statements(operation)
+            if ends[0]:
+                self._execute_text_commit(operation, args, ends)
+            else:
+                self._c.execute(self, operation, args)
         except AttributeError as e:
             if self._c is None:
                 raise InterfaceError("Cursor closed")
@@ -1070,6 +1111,73 @@ class Cursor():
             else:
                 raise e
         return self
+
+    def _execute_text_commit(self, operation, args, ends):
+        """#243: SQL text with a COMMIT statement gets the checks of
+        commit(). ends is (COMMIT statements, ROLLBACK statements).
+
+        The rule, also for multi-statement text: the server answers each
+        COMMIT or ROLLBACK statement with one tag COMMIT or ROLLBACK. When
+        the answer has more ROLLBACK tags than the text has ROLLBACK
+        statements, a COMMIT was answered with ROLLBACK: the server rolled
+        the transaction back (for example after an abort that the driver
+        did not see). Then TransactionRolledBackError is raised after the
+        text ran. Statements after that COMMIT ran in auto-commit.
+
+        A lost connection before every transaction end of the text was
+        answered raises CommitOutcomeUnknownError (#242): the server may
+        have committed."""
+        commits, rollbacks = ends
+        c = self._c
+        try:
+            c.execute(self, operation, args)
+        except Exception as exc:
+            tags = getattr(c, "_tx_end_tags", None) or {}
+            if c._interrupt_rolled_back:
+                # Review NOTE2: the ROLLBACK tag is the driver's own.
+                raise TransactionRolledBackError(
+                    "COMMIT in the SQL text was interrupted (%s) and the "
+                    "driver rolled the transaction back: it is not "
+                    "committed" % _server_text(exc)) from exc
+            if c._commit_ignored:
+                raise _commit_ignored_error(c._commit_ignored, exc) from exc
+            if (commits == 1 and rollbacks == 0
+                    and tags.get(b"COMMIT", 0) == 1
+                    and tags.get(b"ROLLBACK", 0) == 0
+                    and not _is_statement_list_safe(operation)):
+                # Review SHOULD2: one COMMIT statement, and its COMMIT tag
+                # arrived: the server committed. A timeout (drained) or a
+                # lost link after the tag does not change that; report the
+                # commit as commit() does. A dead link raises at its next
+                # use. Multi-statement text keeps the raise: statements
+                # after the COMMIT may not have run.
+                c.log.warning("COMMIT in the SQL text was committed, then "
+                              "the statement failed (%r)", exc)
+                return
+            if tags.get(b"ROLLBACK", 0) > rollbacks:
+                raise TransactionRolledBackError(
+                    "COMMIT in the SQL text was answered with ROLLBACK, "
+                    "then the text failed (%s): the transaction is rolled "
+                    "back, not committed" % _server_text(exc)) from exc
+            answered = tags.get(b"COMMIT", 0) + tags.get(b"ROLLBACK", 0)
+            if ((c._sock is None or _link_lost(exc))
+                    and answered < commits + rollbacks):
+                c.log.warning("the connection was lost during COMMIT in "
+                              "SQL text (%r): the commit outcome is "
+                              "unknown", exc)
+                raise CommitOutcomeUnknownError(
+                    "the connection was lost during COMMIT in the SQL text "
+                    "(%s): the commit outcome is unknown; the server may "
+                    "have committed the transaction. Read the data again "
+                    "before you retry" % _server_text(exc)) from exc
+            raise
+        if c._commit_ignored:
+            raise _commit_ignored_error(c._commit_ignored)
+        tags = getattr(c, "_tx_end_tags", None) or {}
+        if tags.get(b"ROLLBACK", 0) > rollbacks:
+            raise TransactionRolledBackError(
+                "COMMIT in the SQL text was answered with ROLLBACK: the "
+                "transaction is rolled back, not committed")
 
     def _nps_major_version(self):
         """Probe the server's major NPS release once per connection and
@@ -1368,6 +1476,73 @@ def _first_keyword(sql):
     return sql[i:j].upper()
 
 
+_TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
+_TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
+
+
+def _commit_ignored_error(notices, exc=None):
+    """#282: the error for a COMMIT that the server answered with the
+    notice "COMMIT ignored": it rolled back."""
+    text = "COMMIT was ignored by the server: the transaction is rolled " \
+        "back, not committed (server notice: %s)" % "; ".join(notices)
+    if exc is not None:
+        text += "; then the statement failed (%s)" % _server_text(exc)
+    return TransactionRolledBackError(text)
+
+
+def _is_statement_list_safe(sql):
+    """_is_statement_list for str or bytes; True (a list) when the text
+    cannot be split, so that a caller never treats it as one statement."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    try:
+        return _is_statement_list(sql)
+    except ProgrammingError:
+        return True
+
+
+def _tx_end_statements(sql):
+    """#243: (number of COMMIT statements, number of ROLLBACK statements)
+    of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
+    and ABORT as ROLLBACK. Statements are split at the ';' outside
+    literals, quoted identifiers and comments. When the text cannot be
+    split (an unterminated literal, a nested comment), the COMMIT count is
+    the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
+    word, so that the check can only miss a case."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    if not isinstance(sql, str):
+        return (0, 0)
+    # Fast path: most SQL has no COMMIT or END word, and a full scan of a
+    # large statement (a long INSERT ... VALUES) costs time on every call.
+    if not _TX_END_WORD_RE.search(sql):
+        return (0, 0)
+    try:
+        code = _code_positions(sql)
+    except ProgrammingError:
+        code = None
+    if code is None:
+        # The text cannot be split (for example a nested comment, which
+        # NPS accepts and the splitter refuses). Review SHOULD1: the count
+        # may only miss a case, never invent a 40000. So the COMMIT count
+        # is the first keyword only, and the ROLLBACK count is every
+        # ROLLBACK or ABORT word, also in comments and literals.
+        first = _first_keyword(sql)
+        commits = 1 if first in ("COMMIT", "END") else 0
+        return (commits, len(_TX_ROLLBACK_WORD_RE.findall(sql)))
+    else:
+        keywords, start = [], True
+        for i in code:
+            if sql[i] == ";":
+                start = True
+            elif start:
+                keywords.append(_first_keyword(sql[i:]))
+                start = False
+    commits = sum(1 for k in keywords if k in ("COMMIT", "END"))
+    rollbacks = sum(1 for k in keywords if k in ("ROLLBACK", "ABORT"))
+    return (commits, rollbacks)
+
+
 def _is_rollback(sql):
     """#154: True when the first keyword is ROLLBACK. It is the only
     statement that a failed transaction accepts."""
@@ -1569,6 +1744,9 @@ class Connection():
     _tx_failed = False
     _autocommit = True
     _last_tx_tag = None
+    _interrupt_rolled_back = False
+    _commit_ignored = ()
+    _commit_ignored_pending = None
     _tags_after_tx = 0
     _saw_abort_state = False
     _sent = False
@@ -1592,6 +1770,8 @@ class Connection():
     ProgrammingError = property(lambda self: self._getError(ProgrammingError))
     NotSupportedError = property(
         lambda self: self._getError(NotSupportedError))
+    CommitOutcomeUnknownError = property(
+        lambda self: self._getError(CommitOutcomeUnknownError))
 
     def __enter__(self):
         return self
@@ -1624,6 +1804,23 @@ class Connection():
             char_varchar_encoding, logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None,
             session=None, require_forward_secrecy=False):
+        # #231: a security option must fail closed. NPS accepts any level
+        # that the client sends: -1 gave a CLEARTEXT session with no error
+        # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
+        # handshake error and '2' a struct.error. So only the integers 0 to
+        # 3 pass, checked before any network I/O. bool is an int subclass
+        # and is refused by name. Review SHOULD3: only numbers.Integral
+        # counts as an integer (numpy.int64 is one); numpy.bool_ has
+        # __index__ but is a boolean, so __index__ alone is not enough.
+        level = None
+        if (isinstance(securityLevel, numbers.Integral)
+                and not isinstance(securityLevel, bool)):
+            level = int(securityLevel)
+        if level not in (0, 1, 2, 3):
+            raise ProgrammingError(
+                "securityLevel must be the integer 0, 1, 2 or 3 (got %r); "
+                "no connection was opened" % (securityLevel,))
+        securityLevel = int(level)
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
@@ -2453,7 +2650,9 @@ class Connection():
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         With no open transaction it sends nothing. A failed transaction is
-        rolled back, and TransactionRolledBackError is raised.
+        rolled back, and TransactionRolledBackError is raised. When the
+        connection is lost during the COMMIT round trip, the outcome is
+        unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
         if not self.in_transaction:
@@ -2466,7 +2665,10 @@ class Connection():
         try:
             self.execute(self._cursor, "commit", None)
         except Exception as exc:
-            # State unknown: end it, so that the next statement starts clean.
+            if self._commit_failed(exc):
+                return  # the server's COMMIT tag arrived: committed
+            # A server error answer: the server did not commit. End the
+            # transaction, so that the next statement starts clean.
             if self._sock is not None and self.in_transaction:
                 try:
                     self.execute(self._cursor, "rollback", None)
@@ -2476,6 +2678,8 @@ class Connection():
             raise TransactionRolledBackError(
                 "COMMIT failed, the transaction is rolled back: %s"
                 % _server_text(exc)) from exc
+        if self._commit_ignored:
+            raise _commit_ignored_error(self._commit_ignored)
         # Rule F (b): only this answer's own COMMIT tag is a commit.
         if self._last_tx_tag == b"ROLLBACK" and not self.in_transaction:
             raise TransactionRolledBackError(
@@ -2485,6 +2689,49 @@ class Connection():
             raise OperationalError(
                 "COMMIT did not end the transaction (last transaction tag "
                 "%r)" % self._last_tx_tag)
+
+    def _commit_failed(self, exc):
+        """#242: classify an exception of the COMMIT round trip. Returns
+        True when the server committed, False for a server error answer on
+        a live connection (the caller then rolls back and raises
+        TransactionRolledBackError), and raises for the other outcomes.
+
+        The tags of this answer decide first, because they are what the
+        server did: the tag COMMIT means committed, the tag ROLLBACK means
+        rolled back. Without a tag, a lost link (or a connection that the
+        stream recovery closed) means that the answer is lost: the server
+        may have committed, so the outcome is unknown. A ROLLBACK is never
+        sent then: the socket is dead."""
+        tag = self._last_tx_tag
+        if self._interrupt_rolled_back:
+            raise TransactionRolledBackError(
+                "COMMIT was interrupted (%s) and the driver rolled the "
+                "transaction back: it is not committed"
+                % _server_text(exc)) from exc
+        if tag == b"COMMIT" and self._commit_ignored:
+            raise _commit_ignored_error(self._commit_ignored, exc) from exc
+        if tag == b"COMMIT":
+            # The server committed before the failure. Report the commit;
+            # a dead connection raises at its next use.
+            self.in_transaction = False
+            self._tx_failed = False
+            self.log.warning("COMMIT was committed, then the statement "
+                             "failed (%r)", exc)
+            return True
+        if tag == b"ROLLBACK":
+            raise TransactionRolledBackError(
+                "COMMIT was answered with ROLLBACK, then the statement "
+                "failed (%s): the transaction is rolled back, not committed"
+                % _server_text(exc)) from exc
+        if self._sock is None or _link_lost(exc):
+            self.log.warning("the connection was lost during COMMIT (%r): "
+                             "the commit outcome is unknown", exc)
+            raise CommitOutcomeUnknownError(
+                "the connection was lost during COMMIT (%s): the commit "
+                "outcome is unknown; the server may have committed the "
+                "transaction. Read the data again before you retry"
+                % _server_text(exc)) from exc
+        return False
 
     def _send_rollback(self):
         """Send ROLLBACK; raise unless its own answer has the ROLLBACK tag
@@ -2811,6 +3058,9 @@ class Connection():
         return lock
 
     def _execute_tracked(self, cursor, query, vals):
+        # Review NOTE2: set when the stream recovery of THIS statement
+        # sent the driver's own ROLLBACK (_rollback_interrupted_tx_control).
+        self._interrupt_rolled_back = False
         self._sent = False
         self._client_refused = False
         self._at_z = True
@@ -2869,8 +3119,18 @@ class Connection():
         drained = False
         why = "the stream position is unknown"
         timed_out = isinstance(exc, socket.timeout)
-        if self._pos_known and (timed_out or not isinstance(
-                exc, (OSError, ConnectionClosedError))):
+        if _link_lost(exc) and not timed_out:
+            # #244: EOF or a socket error. The cause is the lost link, not
+            # the stream position; a drain cannot read from a dead socket.
+            # Review NOTE1: a local OSError (ENOSPC of an unload write)
+            # is named as a local file error; the position is unknown.
+            if (isinstance(exc, OSError) and not _socket_error(exc)
+                    and not isinstance(exc, ConnectionClosedError)):
+                why = ("a local file error stopped the statement, and the "
+                       "stream position is unknown")
+            else:
+                why = "the connection was closed or lost"
+        elif self._pos_known:
             try:
                 if timed_out:
                     self._reopen_reader()
@@ -3012,6 +3272,7 @@ class Connection():
             if fired:
                 raise OperationalError("the ROLLBACK did not finish in %s s"
                                        % DRAIN_SECONDS)
+            self._interrupt_rolled_back = True
             self.log.warning("the interrupt hit %s: the open transaction "
                              "is rolled back", query.strip().upper())
         except BaseException as rb_exc:
@@ -3169,6 +3430,9 @@ class Connection():
         self._last_tx_tag = None
         self._tags_after_tx = 0
         self._saw_abort_state = False
+        self._tx_end_tags = {b"COMMIT": 0, b"ROLLBACK": 0}
+        self._commit_ignored = []
+        self._commit_ignored_pending = None
         self._sent = True
         self._at_z = False
         # A partial write leaves the server waiting for the rest: unknown.
@@ -3250,12 +3514,24 @@ class Connection():
             def _closed(*args):
                 raise ConnectionClosedError()
             self._read = self._write = self._flush = _closed
+            where = getattr(self, "_extab_load_path", None)
+            self._extab_load_path = None
             raise ProgrammingError(
-                "external table load failed: %s; the server ended the "
-                "session (%s)" % (load_error, server)) from load_error
+                "external table load failed: %s%s; the server ended the "
+                "session (%s)" % (load_error, " (client path %r)" % where
+                                  if where else "", server)) from load_error
 
         if self.error is not None:
-            self._extab_refused = None
+            refused, self._extab_refused = self._extab_refused, None
+            if refused is not None:
+                # #230: the server answers a refused load file with
+                # "Transaction rolled back by client". Without the client's
+                # reason, the caller could not see that local_data_dir
+                # caused the failure.
+                raise ProgrammingError("%s (the client refused the "
+                                       "external-table file: %s)"
+                                       % (self.error.rstrip("\x00 \n"),
+                                          refused))
             raise ProgrammingError(self.error)
 
         if self._extab_refused is not None:
@@ -3453,7 +3729,8 @@ class Connection():
                 #  the end of the string
                 filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
-                if not self.getFileFromBE(logDir, filename, logType):
+                if not self.getFileFromBE(logDir, filename, logType,
+                                          cursor):
                     self.log.debug("Error in writing file received from BE")
                 continue
 
@@ -3466,6 +3743,11 @@ class Connection():
                     notice = notice[len('NOTICE:'):]
                 notice = notice.strip().rstrip('\x00')
                 _add_notice(cursor, notice)
+                if "commit ignored" in notice.lower():
+                    # #282: NPS answers the COMMIT of a transaction that it
+                    # aborted with this notice and the tag COMMIT, and rolls
+                    # back. _record_tag binds it to the next tag only.
+                    self._commit_ignored_pending = notice
                 self.log.debug("Response received from backend:%s", notice)
 
             if response == b"I":
@@ -4055,6 +4337,58 @@ class Connection():
             os.ftruncate(fd, 0)
         return os.fdopen(fd, mode)
 
+    def _log_file(self, asked, cursor):
+        """#230: open a log, bad-row or statistics file when local_data_dir
+        is set. Returns (file object, path written).
+
+        The server sends these files after it has finished the load (in
+        autocommit it has committed the rows), in its own default log
+        directory (/tmp) unless the SQL has a LOGDIR. A refusal raised
+        after 'Z' then reported a failed load for committed rows, and a
+        retry loaded them twice. So a refusal here is never an error: a
+        file outside local_data_dir goes to the same file name inside it,
+        and a file that the containment checks refuse there too (a
+        symlink, a hard link) goes to os.devnull. Both cases log a WARNING
+        and add a cursor notice. A refusal recorded before this frame (for
+        example of the load file itself) still raises after 'Z'."""
+        before = self._extab_refused
+        note = None
+        fh = None
+        refused = None
+        try:
+            target = self._checked_ext_path(asked)
+            if target is None:
+                self._extab_refused = before
+                root = os.path.realpath(self._local_data_dir)
+                target = self._checked_ext_path(
+                    os.path.join(root, os.path.basename(asked)))
+                if target is not None:
+                    note = ("the server asked for the external-table log "
+                            "file %r, outside local_data_dir; the driver "
+                            "wrote it to %r" % (asked, target))
+            if target is not None:
+                # The containment checks of the open itself (#51, #98).
+                try:
+                    fh = self._open_contained(target, True, "wb+")
+                except OSError as exc:
+                    # For example a read-only directory. The stream must
+                    # still be read to its end.
+                    refused = "%s: %s" % (target, exc)
+            if refused is None and before is None:
+                refused = self._extab_refused
+        finally:
+            self._extab_refused = before
+        if fh is None:
+            target = os.devnull
+            note = ("the external-table log file %r was not written: %s"
+                    % (asked, refused or "local_data_dir refuses it"))
+            fh = open(os.devnull, "wb+")
+        if note is not None:
+            self.log.warning("%s", note)
+            if cursor is not None:
+                _add_notice(cursor, note)
+        return fh, target
+
     def _open_ext_write(self, target, mode):
         # Open an unload or log file (#37, #51). With local_data_dir set, a
         # refused target (link, hard link, other file type) sends the data
@@ -4223,6 +4557,10 @@ class Connection():
             msg = str(e).encode("utf-8", "replace")[:32767]
             obj = filename.encode("utf-8", "replace")[:32767]
             self._extab_load_error = e
+            # #230: the server may name a relative file; the error names
+            # the client path that the driver tried, so the caller sees
+            # which directory it was relative to.
+            self._extab_load_path = os.path.abspath(filename)
             if filehandle is not None:
                 filehandle.close()
             self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
@@ -4247,7 +4585,7 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
-    def getFileFromBE(self, logDir, filename, logType):
+    def getFileFromBE(self, logDir, filename, logType, cursor=None):
 
         status = True
 
@@ -4260,11 +4598,10 @@ class Connection():
             fullpath = fullpath + ".nzbad"
         elif logType == 3:
             fullpath = fullpath + ".nzstats"
-        # Refused (#37): read the log stream to its end, but write it to
-        # os.devnull. execute raises the refusal after 'Z'.
-        checked = self._checked_ext_path(fullpath)
-        fullpath = checked if checked is not None else os.devnull
-        fh = self._open_ext_write(fullpath, "wb+")
+        if self._local_data_dir:
+            fh, fullpath = self._log_file(fullpath, cursor)
+        else:
+            fh = open(fullpath, "wb+")
 
         try:
             while (1):
@@ -4322,8 +4659,20 @@ class Connection():
         # #146, #154: the transaction tags. BEGIN WORK, COMMIT WORK and
         # ROLLBACK WORK also give BEGIN, COMMIT and ROLLBACK.
         command = data[:-1].split(b' ')[0]
+        # #282: a "COMMIT ignored" notice belongs to the statement that
+        # this tag ends; it counts only when that statement is a COMMIT.
+        ignored = getattr(self, "_commit_ignored_pending", None)
+        self._commit_ignored_pending = None
+        if ignored is not None and command == b"COMMIT":
+            self._commit_ignored.append(ignored)
         if command in (b"BEGIN", b"COMMIT", b"ROLLBACK"):
             self._last_tx_tag = command
+            if command != b"BEGIN":
+                # #243: every transaction end of the text, not only the
+                # last, so that a COMMIT answered with ROLLBACK is seen.
+                ends = getattr(self, "_tx_end_tags", None)
+                if ends is not None:
+                    ends[command] += 1
             self._tags_after_tx = 0
             self._saw_abort_state = False
         else:
