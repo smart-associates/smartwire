@@ -68,3 +68,19 @@ IBM Netezza engineering. Part of our native-drivers programme.
   has no form for them.
 - A catalog stream that is not in the config fails `read` with a TRACE
   error and exit code 1. `check` runs each stream query with `LIMIT 1`.
+
+## Destination rules
+
+- `destination_sync_mode` `overwrite` replaces the table. `append` adds the
+  rows to the table. Two runs in `append` mode load the rows two times.
+  Other modes (for example `append_dedup`) fail before any change.
+- One run is one transaction. A failure rolls back all rows and the
+  overwrite, and the run ends with a TRACE error and exit code 1.
+  STATE messages are echoed only after the COMMIT.
+- A `number` column is NUMERIC(38,10). A value with more than 10 decimal
+  places fails the run. It is never rounded in silence.
+- A `string` column without `maxLength` gets an equal share of 15000
+  characters, at most NVARCHAR(4000), so that the row fits the NPS limit.
+  A longer value fails the run; the error gives its length, not its text.
+- ISO 8601 `date-time` values with `Z` or an offset are stored in UTC.
+- A RECORD for a stream that is not in the catalog fails the run.

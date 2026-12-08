@@ -332,74 +332,188 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
 
 # ---- DESTINATION: write -----------------------------------------------------
 
-def _sql_type(prop: Dict[str, Any]) -> str:
+# NPS limits one row to 65535 bytes and counts 4 bytes for each NVARCHAR
+# character. Every string column was NVARCHAR(4000), so 5 string columns
+# could not be created (Issue #445). Without a maxLength in the schema, the
+# string columns share this character budget, at most 4000 each.
+_ROW_CHAR_BUDGET = 15000
+_MAX_NVARCHAR = 4000
+_NUM_TYPE = "numeric(38,10)"
+_NUM_SCALE = 10
+
+
+def _base_type(prop: Dict[str, Any]) -> str:
     types = prop.get("type", ["string"])
     if isinstance(types, str):
         types = [types]
     non_null = [t for t in types if t != "null"]
-    t = non_null[0] if non_null else "string"
+    return non_null[0] if non_null else "string"
+
+
+def _string_width(prop: Dict[str, Any], default: int) -> int:
+    ml = prop.get("maxLength")
+    if isinstance(ml, int) and ml > 0:
+        return min(ml, _MAX_NVARCHAR)
+    return default
+
+
+def _column_types(props: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """SQL type for each column of one stream."""
+    plain = [c for c, p in props.items()
+             if _base_type(p) == "string" and p.get("format") not in ("date", "date-time")]
+    default = max(1, min(_MAX_NVARCHAR, _ROW_CHAR_BUDGET // max(1, len(plain))))
+    return {c: _sql_type(p, default) for c, p in props.items()}
+
+
+def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
+    t = _base_type(prop)
     fmt = prop.get("format")
     if t == "integer":
         return "bigint"
     if t == "number":
-        return "numeric(38,10)"
+        return _NUM_TYPE
     if t == "boolean":
         return "boolean"
     if fmt == "date":
         return "date"
     if fmt == "date-time":
         return "timestamp"
-    return "nvarchar(4000)"
+    return "nvarchar(%d)" % _string_width(prop, width)
+
+
+_TS_RE = _re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
+    r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$", _re.IGNORECASE)
+
+
+def _to_nps_timestamp(v: str) -> str:
+    """ISO 8601 date-time -> NPS timestamp text in UTC. NPS rejects the "T"
+    and the zone suffix that real sources send (Issue #445)."""
+    import datetime as _dt
+    m = _TS_RE.match(v.strip())
+    if not m:
+        return v      # let NPS judge other forms; its error names the value
+    date, clock, zone = m.groups()
+    if not zone or zone.upper() == "Z":
+        return f"{date} {clock}"
+    frac = ""
+    if "." in clock:
+        clock, frac = clock.split(".", 1)
+    if clock.count(":") == 1:
+        clock += ":00"
+    z = zone.replace(":", "")
+    off = _dt.timedelta(hours=int(z[1:3]), minutes=int(z[3:5] or 0))
+    local = _dt.datetime.fromisoformat(f"{date}T{clock}")
+    utc = local - off if z[0] == "+" else local + off
+    return utc.strftime("%Y-%m-%d %H:%M:%S") + ("." + frac if frac else "")
+
+
+def _bind_value(col: str, typ: str, v: Any) -> Any:
+    """Check and convert one value before the INSERT. A value that the
+    column cannot hold raises a clear error. It never loses digits in
+    silence and never puts a long value into the error text."""
+    if v is None:
+        return None
+    if typ == _NUM_TYPE and not isinstance(v, bool):
+        d = _decimal.Decimal(str(v))
+        # The default context has 28 digits; NUMERIC(38,10) needs 38.
+        ctx = _decimal.Context(prec=100)
+        if d.is_finite() and d != d.quantize(_decimal.Decimal(1).scaleb(-_NUM_SCALE),
+                                              context=ctx):
+            raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
+                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+        return d
+    if typ == "timestamp" and isinstance(v, str):
+        return _to_nps_timestamp(v)
+    if typ.startswith("nvarchar(") and isinstance(v, str):
+        width = int(typ[9:-1])
+        if len(v) > width:
+            raise ValueError(f"column {col}: value of {len(v)} characters is "
+                             f"longer than {typ}")
+    return v
 
 
 def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
-    # Build target tables from the configured catalog, honouring sync mode.
+    """Load RECORDs into tables, one transaction for the whole run.
+
+    destination_sync_mode "overwrite" replaces the table; "append" adds rows
+    to it. Only these two modes exist; other modes fail before any change.
+    A failure rolls back everything, so an overwrite never leaves the
+    table dropped and an append never leaves part of the rows."""
     async def go():
         c = await _connect(cfg)
-        cols_by_stream: Dict[str, List[str]] = {}
+        streams: Dict[str, Any] = {}
+        states: List[Dict[str, Any]] = []
         try:
+            await c.execute("BEGIN")
             for s in catalog.get("streams", []):
-                name = s["stream"]["name"]
+                name = _safe_ident(s["stream"]["name"])
                 props = s["stream"]["json_schema"].get("properties", {})
-                name = _safe_ident(name)
-                cols = [_safe_ident(c) for c in props.keys()]
-                cols_by_stream[name] = cols
+                cols = [_safe_ident(col) for col in props.keys()]
+                types = _column_types(props)
                 mode = s.get("destination_sync_mode", "append")
-                ddl = ", ".join(f'"{col}" {_sql_type(props[col])}' for col in cols)
+                if mode not in ("overwrite", "append"):
+                    raise ValueError(f"stream {name}: destination_sync_mode "
+                                     f"{mode!r} is not supported "
+                                     f"(use overwrite or append)")
+                ddl = ", ".join(f'"{col}" {types[col]}' for col in cols)
                 if mode == "overwrite":
-                    try:
+                    exists = await _table_exists(c, name)
+                    if exists:
                         await c.execute(f"DROP TABLE {name}")
-                    except smartwire_async.SmartWireError:
-                        pass
-                try:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
-                except smartwire_async.SmartWireError as e:
-                    if "already exists" not in str(e).lower():
-                        raise
-            # stream the RECORD/STATE messages from stdin
+                elif await _table_exists(c, name):
+                    # Fail now, not at the first INSERT, when the table
+                    # lacks a column of the stream.
+                    collist = ", ".join(f'"{col}"' for col in cols)
+                    await c.query(f"SELECT {collist} FROM {name} LIMIT 0")
+                else:
+                    await c.execute(f"CREATE TABLE {name} ({ddl})")
+                streams[name] = (cols, types)
             for line in stream_in:
                 line = line.strip()
                 if not line:
                     continue
-                msg = json.loads(line)
+                msg = json.loads(line, parse_float=_decimal.Decimal)
                 if msg.get("type") == "RECORD":
                     rec = msg["record"]
                     name = rec["stream"]
+                    if name not in streams:
+                        raise ValueError(f"RECORD for stream {name!r} that is "
+                                         f"not in the configured catalog")
+                    cols, types = streams[name]
                     data = rec["data"]
-                    cols = cols_by_stream.get(name)
-                    if cols is None:
-                        continue
                     collist = ", ".join(f'"{col}"' for col in cols)
                     ph = ", ".join("?" for _ in cols)
                     await c.query_params(
                         f'INSERT INTO {name} ({collist}) VALUES ({ph})',
-                        [data.get(col) for col in cols])
+                        [_bind_value(col, types[col], data.get(col)) for col in cols])
                 elif msg.get("type") == "STATE":
-                    _emit(msg)     # destinations echo STATE once durable
+                    states.append(msg)
+            await c.execute("COMMIT")
+        except BaseException:
+            try:
+                await c.execute("ROLLBACK")
+            except Exception as e:                 # keep the first error
+                _log("WARN", f"rollback failed: {e}")
+            raise
         finally:
             await c.close()
-    asyncio.run(go())
+        return states
+    try:
+        states = asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"write failed, no row loaded: {e}")
+        return 1
+    for m in states:
+        _emit(m)    # echo STATE only after the COMMIT made the rows durable
     return 0
+
+
+async def _table_exists(c, name: str) -> bool:
+    res = await c.query_params(
+        "SELECT 1 FROM _v_table WHERE tablename = UPPER(?) LIMIT 1", [name])
+    return bool(res.rows)
 
 
 # ---- entry point ------------------------------------------------------------
