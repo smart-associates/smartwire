@@ -1432,9 +1432,14 @@ class Cursor():
             making up a row.  If no more rows are available, an empty sequence
             will be returned.
         """
+        size = self.arraysize if num is None else num
+        # #407: islice raises a bare ValueError for a negative size. Raise
+        # the DB-API error instead.
+        if isinstance(size, int) and not isinstance(size, bool) and size < 0:
+            raise ProgrammingError(
+                "fetchmany size must not be negative: %r" % (size,))
         try:
-            return tuple(
-                islice(self, self.arraysize if num is None else num))
+            return tuple(islice(self, size))
         except TypeError:
             raise ProgrammingError("attempting to use unexecuted cursor")
 
@@ -1479,6 +1484,9 @@ class Cursor():
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
         self._c = None
+        # #407: a closed cursor must not hand out the rows it still holds.
+        self._cached_rows.clear()
+        self._pending_sets = deque()
 
     def __iter__(self):
         """A cursor object is iterable to retrieve the rows from a query.
@@ -1501,6 +1509,10 @@ class Cursor():
         pass
 
     def __next__(self):
+        # #407: PEP 249 says every operation on a closed cursor raises an
+        # Error. execute() already does; fetch must as well.
+        if self._c is None:
+            raise InterfaceError("Cursor closed")
         try:
             return self._cached_rows.popleft()
         except IndexError:
@@ -1512,7 +1524,8 @@ class Cursor():
                 raise StopIteration()
 
     def clear(self):
-        self.arraysize = 1
+        # #407: arraysize is a setting of the application (PEP 249). It
+        # survives execute(); only __init__ sets the default of 1.
         self.ps = None
         self._row_count = -1
         self._cached_rows.clear()
@@ -2826,6 +2839,9 @@ class Connection():
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
+        # #407: a closed connection gives no cursor (PEP 249). Before, the
+        # error came late, at the first execute().
+        self._check_open()
         return Cursor(self)
 
     # Transactions (#146, #154). With autocommit=True (the default) NPS
@@ -5894,29 +5910,23 @@ def EncodeTimeOnly(tm, fusec, timetz_zone):
     if (tm[1] < 0) or (tm[1] > 59):
         return ""
 
-    fusec = fusec / 1000000
+    # #375: write the form the server writes for a literal: HH:MM:SS, the
+    # fraction without trailing zeros, and the offset ALWAYS (+HH or
+    # +HH:MM, also +00). Before, a zero offset and zero seconds were left
+    # out, so a table value ('23:59:59') and a literal ('23:59:59+00')
+    # differed, and the offset of a table value was lost.
+    str = "{0:02d}:{1:02d}:{2:02d}".format(tm[0], tm[1], tm[2])
+    frac = "{0:06d}".format(int(fusec)).rstrip("0")
+    if frac:
+        str += "." + frac
 
-    str = "{0:02d}:{1:02d}"
-    str = str.format(tm[0], tm[1])
-
-    # fractional seconds?
-    if fusec != 0:
-        fusec += tm[2]
-        str_sec = ":{0:09.6f}"
-        str = str + str_sec.format(fusec)
-    elif tm[2] != 0:
-        str_sec = ":{0:02d}"
-        str = str + str_sec.format(tm[2])
-
-    if timetz_zone != 0:
-        # The zone is seconds WEST of UTC. The old template hard-coded "+"
-        # and formatted the signed hour into it, so any zone west of UTC
-        # rendered as malformed text like "12:00+-5:30". Render the sign
-        # explicitly and always include minutes, like every other port.
-        hour = -int(timetz_zone / 3600)
-        minute = int(abs(int(timetz_zone / 60)) % 60)
-        sign = "-" if (hour < 0 or (hour == 0 and timetz_zone > 0)) else "+"
-        str = str + "{0}{1:02d}:{2:02d}".format(sign, abs(hour), minute)
+    # The zone is seconds WEST of UTC: the sign of the offset is reversed.
+    east = -int(timetz_zone)
+    sign = "-" if east < 0 else "+"
+    east = abs(east)
+    str += "{0}{1:02d}".format(sign, east // 3600)
+    if (east % 3600) // 60:
+        str += ":{0:02d}".format((east % 3600) // 60)
 
     return str
 
