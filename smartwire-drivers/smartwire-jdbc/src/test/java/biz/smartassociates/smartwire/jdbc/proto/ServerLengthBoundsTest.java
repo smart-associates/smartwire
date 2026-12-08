@@ -62,14 +62,18 @@ public class ServerLengthBoundsTest {
             ByteBuffer in = ByteBuffer.allocate(4 + 3 + 4 + 4 + 4);
             in.putInt(0).put(new byte[]{'/', 'x', 0}).putInt(1).putInt(0).putInt(bs);
             WireConnection w = wc(in.array());
-            String err = null;
+            // #292: the refusal is recorded (reported at the server's 'E' or
+            // 'Z'), not thrown, so the connection stays in step.
             try { load.invoke(w); } catch (InvocationTargetException e) {
-                check(e.getCause() instanceof IOException, "block " + bs + ": want IOException, got " + e.getCause());
-                err = e.getCause().getMessage();
+                check(false, "block " + bs + ": the refusal must be recorded, not thrown: " + e.getCause());
             }
+            java.lang.reflect.Field rf = WireConnection.class.getDeclaredField("extRefused");
+            rf.setAccessible(true);
+            String err = (String) rf.get(w);
             check(err != null && err.contains("out of range"), "block size " + bs + " must be refused, got " + err);
             byte[] sent = ((ByteArrayOutputStream) w.out).toByteArray();
-            check(sent.length >= 8 && sent[7] == WireConnection.EXTAB_SOCK_ERROR, "block size " + bs + ": ERROR frame after the client version");
+            check(java.util.Arrays.equals(sent, new byte[]{0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 'E', 'R', 0, 2, 'O', 'R'}),
+                    "block size " + bs + ": the 12-byte ERROR frame after the client version");
         }
 
         // #72 fieldPos: bounded index, length >= 2, inside the record.

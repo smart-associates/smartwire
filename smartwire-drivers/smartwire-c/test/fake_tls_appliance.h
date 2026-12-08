@@ -39,6 +39,11 @@ typedef struct {
  * initialisers of the tests stay complete. */
 static const char *fake_raw_after_s;
 
+/* (#307) If set: on a query that holds "c307_end" the fake server sends
+ * "abc", then ends the session. 1: TLS close_notify, then TCP
+ * close. 2: TCP close with no close_notify. */
+static int fake_end_after_ready;
+
 typedef struct {
     pid_t pid;
     int port;
@@ -183,8 +188,16 @@ static void fk_child(int lfd)
     fk_ready();
     for (;;) {                                        /* queries: bare 'Z' */
         unsigned char h[5], ch;
+        char q[64]; size_t ql = 0;
         fk_in(h, 5);
-        do fk_in(&ch, 1); while (ch);
+        do { fk_in(&ch, 1); if (ql < sizeof q - 1) q[ql++] = (char)ch; } while (ch);
+        q[ql] = 0;
+        if (fake_end_after_ready && strstr(q, "c307_end")) {
+            fk_out("abc", 3);
+            if (fake_end_after_ready == 1 && fk_ssl) SSL_shutdown(fk_ssl);
+            close(fk_fd);
+            _exit(0);
+        }
         fk_ready();
     }
 }

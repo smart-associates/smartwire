@@ -18,8 +18,8 @@ import java.nio.file.Files;
 /**
  * (#51) With localDataDir set, a symlink or a multiply-linked file at the final
  * component of an external-table path must be refused, and every refused LOAD
- * must answer with the EXTAB error frame (int32 2, int16 length + the fixed
- * text, int16 length + the file name the server sent), never DONE.
+ * must answer with the fixed 12-byte EXTAB error frame (#292: int32 2, then
+ * "ER" and "OR" with int16 lengths; no path, no reason), never DONE.
  *
  * Unload goes through extUnloadInit() with in-memory streams; load goes through
  * query() on a loopback socket, as in ExtTabLoadErrorTest. Plain main() test.
@@ -32,7 +32,6 @@ public class ExtTabLinkTest {
         if (!cond) throw new AssertionError("FAILED: " + msg);
     }
 
-    static final String FIXED = "external table path refused by client policy";
 
     public static void main(String[] args) throws Exception {
         File base = Files.createTempDirectory("sw51-").toFile().getCanonicalFile();
@@ -145,7 +144,14 @@ public class ExtTabLinkTest {
                     in.readNBytes(4);                                  // client version
                     out.write(new byte[]{0, 0, 0, 1, 0, 1, 0, 0});     // format, block size 65536
                     out.flush();
-                    got.write(in.readAllBytes());                      // until the client closes
+                    got.write(in.readNBytes(12));                      // #292: NPS reads 12 bytes
+                    byte[] e = "ERROR:  Transaction rolled back by client\0".getBytes(StandardCharsets.UTF_8);
+                    out.write(new byte[]{'E', 0, 0, 0, 0, 0, 0, 0, (byte) e.length});
+                    out.write(e);
+                    out.write(new byte[]{'Z', 0, 0, 0, 0, 0, 0, 0, 0});
+                    out.flush();
+                    s.setSoTimeout(300);
+                    try { if (in.read() >= 0) got.write('!'); } catch (java.net.SocketTimeoutException quiet) { }
                 } catch (IOException ignored) {
                 }
             });
@@ -165,12 +171,8 @@ public class ExtTabLinkTest {
                 server.join();
             }
         }
-        byte[] msg = FIXED.getBytes(StandardCharsets.UTF_8);
-        byte[] obj = fileName.getBytes(StandardCharsets.UTF_8);
         ByteArrayOutputStream want = new ByteArrayOutputStream();
-        want.write(new byte[]{0, 0, 0, 2});
-        want.write(new byte[]{(byte) (msg.length >>> 8), (byte) msg.length}); want.write(msg);
-        want.write(new byte[]{(byte) (obj.length >>> 8), (byte) obj.length}); want.write(obj);
+        want.write(new byte[]{0, 0, 0, 2, 0, 2, 'E', 'R', 0, 2, 'O', 'R'});
         check(java.util.Arrays.equals(want.toByteArray(), got.toByteArray()),
               label + ": exact frame bytes differ. got=" + new String(got.toByteArray(), StandardCharsets.ISO_8859_1));
         check(!new String(got.toByteArray(), StandardCharsets.ISO_8859_1).contains("TOPSECRETBODY"), label + ": content leaked");

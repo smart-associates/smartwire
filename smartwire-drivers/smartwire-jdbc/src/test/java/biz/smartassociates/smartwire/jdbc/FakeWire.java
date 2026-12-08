@@ -45,6 +45,18 @@ final class FakeWire {
         return msg('T', b.toByteArray());
     }
 
+    /** #281: row descriptor with a type OID and a typmod per column. */
+    FakeWire T(String[] cols, int[] oids, int[] mods) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(b);
+        d.writeShort(cols.length);
+        for (int i = 0; i < cols.length; i++) {
+            d.write(cols[i].getBytes(StandardCharsets.UTF_8)); d.write(0);
+            d.writeInt(oids[i]); d.writeShort(-1); d.writeInt(mods[i]); d.write(0);
+        }
+        return msg('T', b.toByteArray());
+    }
+
     /** One 'D' data row; a null value is SQL NULL. */
     FakeWire D(String... vals) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();

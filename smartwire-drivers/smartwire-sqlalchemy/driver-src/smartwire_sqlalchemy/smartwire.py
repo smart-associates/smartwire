@@ -50,6 +50,71 @@ class _netezzaString_smartwire(sqltypes.String):
             return str(value)
         return process
 
+# #277: a URL query gives strings. Copied as they were, ?securityLevel=2
+# reached smartwire.connect() as '2' and the driver refused it (#231), and
+# ?kerberos=false or ?tcp_keepalive=false read as true (a non-empty
+# string). The type of each option comes from the driver itself: the
+# default value in the signature of smartwire.connect() (bool or int).
+# timeout has the default None, so its type is given here. The dialect
+# converts the type only; the driver checks the range with its own text.
+_URL_NUMBER_OPTIONS = {"timeout": float}
+_TRUE = ("true", "1", "yes", "on")
+_FALSE = ("false", "0", "no", "off")
+
+
+def _url_option_types():
+    import inspect
+    import smartwire
+    types = {}
+    for name, param in inspect.signature(smartwire.connect).parameters.items():
+        default = param.default
+        if isinstance(default, bool):
+            types[name] = bool
+        elif isinstance(default, int):
+            types[name] = int
+    types.update(_URL_NUMBER_OPTIONS)
+    return types
+
+
+def _typed_url_options(query):
+    types = _url_option_types()
+    out = {}
+    for name, value in query.items():
+        kind = types.get(name)
+        if kind is None:
+            out[name] = value
+            continue
+        if not isinstance(value, str):
+            raise exc.ArgumentError(
+                "smartwire URL option %s must be given once (got %r)"
+                % (name, value))
+        text = value.strip()
+        if kind is bool:
+            if text.lower() in _TRUE:
+                out[name] = True
+            elif text.lower() in _FALSE:
+                out[name] = False
+            else:
+                raise exc.ArgumentError(
+                    "smartwire URL option %s must be true or false (got %r)"
+                    % (name, value))
+        elif kind is int:
+            try:
+                out[name] = int(text, 10)
+            except ValueError:
+                raise exc.ArgumentError(
+                    "smartwire URL option %s must be an integer (got %r)"
+                    % (name, value)) from None
+        else:
+            try:
+                out[name] = kind(text)
+            except ValueError:
+                raise exc.ArgumentError(
+                    "smartwire URL option %s must be a number (got %r)"
+                    % (name, value)) from None
+    return out
+
+
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
     execution_ctx_cls = NetezzaExecutionContext_smartwire
@@ -76,7 +141,7 @@ class NetezzaDialect_smartwire(NetezzaDialect):
 
     def create_connect_args(self, url):
         opts = url.translate_connect_args(username="user")
-        opts.update(url.query)
+        opts.update(_typed_url_options(url.query))
         return ([], opts)
 
     @staticmethod
