@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.23`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.25`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.23-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.25-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.25 (December 2026) — BC dates and years 1-99 (#340)
+
+- #340: a DATE or TIMESTAMP from a table has a 4-digit year (`0001-01-01`, not `01-01-01`), and a BC value keeps the server's ` BC` marker (`0044-03-15 BC`, not `-43-03-15`). A BC DATE from a query with no table raises `DataError`: Python `datetime.date` cannot hold a BC date. Read it as text with `to_char(col, 'YYYY-MM-DD BC')`.
 
 ## smart.2 additions (July 2026)
 
@@ -151,7 +155,7 @@ that file's "---- Kerberos ----" section for the byte-level narrative.
 
 The version stub said `1.17.2+…` while the fork base was already IBM
 master commit 76434bb (v1.17.6 + housekeeping). Relabelled to
-`1.17.6+smart.5` so the base segment tells the truth; also added
+`1.17.6+smart.25` so the base segment tells the truth; also added
 per-file modification notices (Apache-2.0 §4(b)) and corrected the
 wheel's licence metadata (`license="IBM"`/BSD classifier → Apache-2.0,
 matching the shipped LICENSE). Because the base was cut AFTER upstream's
