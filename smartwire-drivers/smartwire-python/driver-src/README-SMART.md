@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.37`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.38`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.37-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.38-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
+
+- #446: a read timeout, a reset or a Kerberos failure in the login phase raises `OperationalError` (the original exception is `__cause__`). A socket timeout or a lost link during `execute()` or a fetch raises `OperationalError`. A `ca_certs` file that cannot be read raises `InterfaceError` and never falls back to cleartext. `port` that is not an integer from 1 to 65535, or an infinite `timeout`, raises `ProgrammingError` before a socket opens. `database=None` sends an empty name, and the server reason ("No database name specified.") is in the error, as for an empty user name. Upstream: nzpy 76434bb `handshake.py:294`, `core.py:1520`, `core.py:1171`, `handshake.py:516`.
 
 ## smart.37 (December 2026) — results stream from the socket (#408)
 
