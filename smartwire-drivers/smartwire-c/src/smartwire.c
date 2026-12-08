@@ -255,7 +255,18 @@ static int sw_poll_until(int fd, short ev, long long until)
         if (left <= 0) { errno = ETIMEDOUT; return -1; }   /* not a stale errno */
         struct pollfd p = { fd, ev, 0 };
         int r = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
-        if (r > 0) return (p.revents & (POLLERR | POLLNVAL)) && !(p.revents & ev) ? -1 : 0;
+        if (r > 0) {
+            if (!(p.revents & (POLLERR | POLLNVAL)) || (p.revents & ev)) return 0;
+            /* An error with nothing to read or write: the caller prints
+             * strerror(errno), so errno must name THIS error, not an old
+             * one. */
+            int soerr = 0;
+            socklen_t sl = sizeof soerr;
+            if (p.revents & POLLNVAL) errno = EBADF;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr) errno = soerr;
+            else errno = EIO;
+            return -1;
+        }
         if (r < 0 && errno != EINTR) return -1;
     }
 }
