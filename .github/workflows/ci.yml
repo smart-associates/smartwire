@@ -366,6 +366,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
       # (#188) query timeout: cancel request and drain, not a socket close
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
+      # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
+      - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites

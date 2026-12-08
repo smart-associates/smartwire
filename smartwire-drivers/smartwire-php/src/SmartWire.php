@@ -407,6 +407,7 @@ final class SmartWire
     public function query(string $sql): array
     {
         $this->notices = [];
+        $this->requireOpen();
         return $this->afterCall(
             fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
     }
@@ -423,6 +424,7 @@ final class SmartWire
     public function queryMulti(string $sql): array
     {
         $this->notices = [];
+        $this->requireOpen();
         return $this->afterCall(function () use ($sql): array {
             $ffi = self::$ffi;
             $results = [];
@@ -496,9 +498,7 @@ final class SmartWire
      */
     public function setQueryTimeout(int $milliseconds): void
     {
-        if ($this->conn === null) {
-            throw new SmartWireException('connection closed');
-        }
+        $this->requireOpen();
         // The C parameter is an int: FFI cuts a bigger PHP int to 32 bits,
         // and 3000000000 becomes negative (measured).
         if ($milliseconds < 0 || $milliseconds > 2147483647) {
@@ -526,6 +526,7 @@ final class SmartWire
         // (#175) Clear the notices of the previous call first, also when this
         // call is refused below before anything is sent.
         $this->notices = [];
+        $this->requireOpen();
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
@@ -609,7 +610,22 @@ final class SmartWire
     /** Affected-row count from the last statement's command tag (-1 if none). */
     public function updateCount(): int
     {
+        $this->requireOpen();
         return (int) self::$ffi->smartwire_update_count($this->conn);
+    }
+
+    /**
+     * (#235) Throw "connection closed" after close(). close() sets the handle
+     * to null, and libsmartwire functions such as smartwire_error() and
+     * smartwire_update_count() read through the handle without a NULL check:
+     * a NULL handle crashed PHP with a segmentation fault. Every method that
+     * passes the handle to C calls this first.
+     */
+    private function requireOpen(): void
+    {
+        if ($this->conn === null) {
+            throw new SmartWireException('connection closed');
+        }
     }
 
     public function close(): void
