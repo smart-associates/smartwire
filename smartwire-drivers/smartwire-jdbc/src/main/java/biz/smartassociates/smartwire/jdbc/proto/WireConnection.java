@@ -682,6 +682,23 @@ public final class WireConnection {
                 +" but securityLevel=1 (only unsecured) never asks for TLS; nothing was sent to the server.");
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
+        // #463: a certificate check (sslVerify=ca/full or sslRootCert) needs
+        // a TLS session. Before, the driver sent the caller's level 0 or 1,
+        // the server correctly answered 'N', and the error blamed an on-path
+        // attacker. Now level 1 is refused before any network I/O, and level 0
+        // asks for TLS. An empty sslRootCert (a tool template) is "not set",
+        // and a missing or unreadable file is named before the dial.
+        if(sslRootCert!=null && sslRootCert.isEmpty()) sslRootCert=null;
+        boolean certCheck="ca".equals(sslVerify) || "full".equals(sslVerify) || sslRootCert!=null;
+        if(certCheck){
+            if(securityLevel==Wire.SEC_ONLY_UNSECURED) throw new IOException("sslVerify="+sslVerify
+                +(sslRootCert!=null?" with sslRootCert":"")+" needs a TLS session, but securityLevel=1 (only unsecured)"
+                +" never asks for TLS; use securityLevel=3 or leave it unset. Nothing was sent to the server.");
+            if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
+            if(sslRootCert!=null && !java.nio.file.Files.isReadable(java.nio.file.Paths.get(sslRootCert)))
+                throw new IOException("sslRootCert="+sslRootCert+": the file does not exist or is not readable;"
+                    +" nothing was sent to the server.");
+        }
         // #381: loginTimeout bounds the TCP connect and each read of the
         // login. A timeout here closes the socket before any query runs.
         if(loginTimeoutMs>0){
