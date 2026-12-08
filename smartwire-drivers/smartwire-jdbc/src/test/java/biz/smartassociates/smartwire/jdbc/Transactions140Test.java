@@ -177,10 +177,12 @@ public class Transactions140Test {
         c.statementQuery("INSERT c");
         expect("after a mid-text COMMIT the next statement opens a transaction", nps.sent.toString(), "[BEGIN, INSERT c]");
 
-        // COMMIT fails on the wire: ROLLBACK is sent and 40000 thrown.
+        // COMMIT fails on the wire with no server answer: the outcome is
+        // unknown (#249: 08007, never 40000). The fake socket stays open, so
+        // the driver still ends the transaction with ROLLBACK.
         nps.failCommit = true;
         nps.sent.clear();
-        state("COMMIT that fails on the wire", "40000", c::commit);
+        state("COMMIT that fails on the wire", "08007", c::commit);
         expect("a failed COMMIT is followed by ROLLBACK", nps.sent.toString(), "[COMMIT, ROLLBACK]");
         expect("after a failed COMMIT no transaction is open", String.valueOf(c.inTransaction()), "false");
         nps.failCommit = false;
