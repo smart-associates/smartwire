@@ -309,7 +309,7 @@ A bad value fails the connect with SQLSTATE HY024 before any socket opens.
 | Property | Meaning |
 |---|---|
 | `loginTimeout` (alias `connectTimeout`) | seconds for the TCP connect and each read of the login; `0` (default) is no limit; it never applies to a query |
-| `socketTimeout` | alias of `session.query_timeout`: the driver cancels the statement and drains the answer; the socket stays open |
+| `socketTimeout` | alias of `session.query_timeout`: the driver cancels the statement and drains the answer; the socket stays open. It is never a socket read timeout, because a socket close mid-query restarts NPS 7.2 (#188) |
 | `ApplicationName` | alias of `session.client_application_name` |
 
 The driver refuses `ssl` and `sslMode`. Use `securityLevel=3` (only TLS) and

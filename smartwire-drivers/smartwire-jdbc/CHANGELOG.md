@@ -2,6 +2,14 @@
 
 ## 0.2.8 (December 2026)
 
+- **Added: common JDBC tool keys (#381).** `loginTimeout` (alias
+  `connectTimeout`) limits the connect and the login only. `socketTimeout`
+  is an alias of `session.query_timeout`: the driver cancels the statement
+  and drains the answer. It is never a socket read timeout, because a
+  socket close mid-query restarts NPS 7.2 (#188). `ApplicationName` is an
+  alias of `session.client_application_name`. `ssl` and `sslMode` stay
+  refused, with a hint to `securityLevel` and `sslVerify`. A value-check
+  error never shows the value.
 - **Changed: an unknown connection property key is now refused (#348).**
   Keys match without case, so `sslverify=full` and `securitylevel=3` now
   work. Before, the driver ignored them and logged in without TLS. A key
