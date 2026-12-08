@@ -104,6 +104,17 @@ _AUTH_OK, _AUTH_PASSWORD, _AUTH_MD5, _AUTH_SHA256 = 0, 3, 5, 6
 # _kerberos.py and Connection._kerberos_sendauth/_kerberos_gss.
 _AUTH_KRB5, _AUTH_GSS, _AUTH_GSS_CONTINUE = 2, 7, 8
 _EXTAB_DATA, _EXTAB_ERROR, _EXTAB_DONE = 1, 2, 3
+# #292: the client's answer to a load that it cannot finish. NPS reads
+# exactly 8 bytes after the int32 status, whatever the int16 lengths in them
+# say. A longer frame (status + message + file name, as before) made the
+# server read byte 13 as a new command: "FATAL 1:  Socket command type g
+# unknown", and the session ended. 12 zero bytes or a 10-byte frame made the
+# server wait (live raw probes, NPS 11.2). This frame (status, int16 2 "ER",
+# int16 2 "OR") gets 'x', 'e', 'E' "Transaction rolled back by client", 'Z',
+# and the session stays usable (live, NPS 11.2 and 7.2). The server never
+# shows the two strings: the local reason stays in the local error only
+# (#51). The same frame as the smartwire (sync) driver.
+_EXTAB_ERROR_FRAME = b"\x00\x00\x00\x02\x00\x02ER\x00\x02OR"
 _MAX_EXT_NAME = 65536       # #123: external-table file name and log dir cap, as #95/#115
 _MAX_EXT_BLOCK = 16 << 20   # #71: load block size 1..16 MiB, as in C, Rust and the scripting drivers
 _MAX_NOTICES = 100          # #156: notices kept per statement (the oldest dropped), as smartwire-python
@@ -427,6 +438,19 @@ def _j2date(jd: int) -> Tuple[int, int, int]:
     return 100 * (n - 49) + i + li, j + 2 - 12 * li, day
 
 
+class _LoadGuard:
+    """#292: the state of the guard of one failed external table load."""
+
+    def __init__(self, seq: int):
+        self.seq = seq                  # the statement that started it
+        self.stopped = False
+        self.fired = False              # it closed the socket
+        self.sending = False            # a cancel send is under way
+        self.sent = 0                   # cancels sent
+        self.stop_event = asyncio.Event()
+        self.task: Optional[asyncio.Future] = None
+
+
 class Connection:
     """One NPS connection. One in-flight statement at a time — hold it in a
     pool or open one per task for concurrency."""
@@ -486,6 +510,14 @@ class Connection:
         # another server).
         self._peer = writer.get_extra_info("peername")
         self.cancels_sent = 0    # counts only cancel requests really sent
+
+    # #292: the guard of a failed load (see _start_load_guard). Class
+    # defaults, so that a Connection built without __init__ (a test) works.
+    _load_guard: Optional["_LoadGuard"] = None
+    _exec_seq = 0
+    _closed = False
+    _in_step = True
+    _backend_key: Optional[Tuple[int, int]] = None
 
     @property
     def in_transaction(self) -> bool:
@@ -1009,24 +1041,41 @@ class Connection:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql)
-        except BaseException:
+        except BaseException as exc:
+            # #292: end the guard of a failed load before the checks below.
+            guard_fired = await self._stop_load_guard()
             # #156 (class F): a cancel, a timeout, a decode error or any other
             # exception before the 'Z' leaves the rest of the answer in the
             # stream. Close the connection. (A server error and the driver's
             # transaction errors are raised in step, after the 'Z'.)
             if not self._in_step:
                 self._abandon()
-            if self._ext_load_error is None:
-                raise
-            # (#29) The server answers our load ERROR frame with "rolled back"
-            # and closes the socket; the file error is the cause.
             why, self._ext_load_error = self._ext_load_error, None
-            self._abandon()
-            raise SmartWireError(why) from None
+            if guard_fired:
+                # #292: the server did not end the failed load after the
+                # cancels, and the guard closed the socket.
+                raise SmartWireError(
+                    f"external table load failed: {why or self._ext_refused}; the server did not"
+                    f" end the failed load within {_DRAIN_SECONDS:g} s after"
+                    f" {self._load_guard_sent} cancel(s), so the connection is closed"
+                    f" ({exc})") from exc
+            if why is not None and isinstance(exc, Exception):
+                # The load failed, and then the answer failed too: both
+                # reasons are real.
+                _log.warning("smartwire_async: external table load failed (%s), and then the"
+                             " answer failed: %r", why, exc)
+            raise
+        finally:
+            await self._stop_load_guard()
 
     async def _query_inner(self, sql: str) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         self._in_step = False    # #156: an answer is pending until its 'Z'
+        # #292: the connection stays open after a failed load, so a reason
+        # of an earlier call must never fail this statement.
+        self._ext_load_error = None
+        self._ext_refused = None
+        await self._stop_load_guard()
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
@@ -1048,10 +1097,22 @@ class Connection:
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()
                     self._in_step = True   # #156: the answer is complete
+                    await self._stop_load_guard()   # #292: the answer ended
                     # GH #5: the server is ready again, so the connection is back
                     # in sync and a recorded containment refusal can now be
                     # surfaced as this statement's failure.
                     refused = getattr(self, "_ext_refused", None)
+                    load_error, self._ext_load_error = self._ext_load_error, None
+                    if load_error is not None:
+                        # #292: the 12-byte ERROR frame keeps the session; the
+                        # server ended the load without an 'E'. Report the
+                        # local reason and keep the connection.
+                        if self._in_tx:
+                            self._tx_failed = True
+                        self._ext_refused = None
+                        raise SmartWireError(f"external table load failed: {load_error}"
+                                             f"{'; also: ' + refused if refused else ''};"
+                                             " the server sent no error")
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
@@ -1148,6 +1209,11 @@ class Connection:
                     if refused is not None:
                         self._ext_refused = None
                         text = f"{text}; also: {refused}"
+                    load_error, self._ext_load_error = self._ext_load_error, None
+                    if load_error is not None:
+                        # #292: the local reason with the server text. The
+                        # 12-byte ERROR frame keeps the session.
+                        text = f"external table load failed: {load_error}; server: {text}"
                     raise SmartWireError(text, results=results)
                 elif ch == "N":
                     # #156: NoticeResponse. EXPLAIN and SHOW give their answer
@@ -1169,7 +1235,11 @@ class Connection:
                     await self._ext_load_file()
                 elif ch == "x":
                     await self._read_n(4)
-                    raise SmartWireError("external table: cancelled by server (parser abort)")
+                    if self._ext_load_error is None and self._ext_refused is None:
+                        raise SmartWireError("external table: cancelled by server (parser abort)")
+                    # #292: the answer to our ERROR frame is 'x', 'e', 'E',
+                    # 'Z'. Read on: stopping here leaves the rest in the
+                    # stream and costs the connection.
                 elif ch == "e":
                     await self._ext_receive_log()
                 else:
@@ -1625,12 +1695,8 @@ class Connection:
             # and an autocommit load would commit 0 rows (#37). The server gets
             # a fixed text and its own file name only; the detailed reason
             # would let a hostile server probe the client file system (#51).
-            msg = b"external table path refused by client policy"
-            obj = bytes(name)[:32767]
-            self._w.write(struct.pack(">i", _EXTAB_ERROR)
-                          + struct.pack(">H", len(msg)) + msg
-                          + struct.pack(">H", len(obj)) + obj)
-            await self._w.drain()
+            # The server gets the fixed 12-byte frame only (#292).
+            await self._ext_send_load_error()
             return
         try:
             if open_error is not None:
@@ -1656,17 +1722,109 @@ class Connection:
         await self._w.drain()
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
-        # (#29) The server waits for an answer: ERROR, then the message and the
-        # object (the file name), each with an int16 length. DONE would read as
-        # an empty file. query() then reads the server's answer and raises the
-        # file error; the server ends the session.
-        msg = str(e).encode("utf-8", "replace")[:32767]
-        obj = load_from.encode("utf-8", "replace")[:32767]
+        # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
+        # never DONE (DONE reads as an empty file). Return, so that the caller
+        # reads the rest of the server's answer ('x', 'e', 'E', 'Z').
+        # _query_inner raises the file error with the server text after 'Z'
+        # and keeps the connection.
         self._ext_load_error = f"load: cannot read {load_from}: {e}"
-        self._w.write(struct.pack(">i", _EXTAB_ERROR)
-                      + struct.pack(">H", len(msg)) + msg
-                      + struct.pack(">H", len(obj)) + obj)
+        await self._ext_send_load_error()
+
+    async def _ext_send_load_error(self) -> None:
+        """#292: send the fixed 12-byte EXTAB_ERROR frame, then guard the wait
+        for the server's answer (_start_load_guard). The reason (the resolved
+        path, the errno) stays in the local error: sent to a hostile server it
+        would let that server probe the client file system (#51)."""
+        self._w.write(_EXTAB_ERROR_FRAME)
         await self._w.drain()
+        await self._start_load_guard()
+
+    async def _start_load_guard(self) -> None:
+        """#292: the server may wait for more frame bytes (probes E and I of
+        issue #292), and a cancel alone does not end that wait: the server
+        sent 'E' but no 'Z'. So the guard sends a cancel at half of
+        _DRAIN_SECONDS and another at the full deadline, and only then closes
+        the socket (#188: never close without a cancel first, NPS 7.2
+        restarts). The guard acts only for the statement that started it.
+
+        When no cancel can be sent (the server sent no cancel key, or both
+        sends failed), the close at the full deadline is the last resort: the
+        alternative is a read that waits for ever. The guard logs a WARNING
+        that names the #188 risk. The deadline can also fire when the server
+        needs longer for the rollback of a large failed load; the result is
+        then an error and a closed connection."""
+        await self._stop_load_guard()          # an old guard never acts on this statement
+        guard = _LoadGuard(self._exec_seq)
+        guard.task = asyncio.ensure_future(self._load_guard_run(guard))
+        self._load_guard = guard
+
+    def _guard_active(self, guard: "_LoadGuard") -> bool:
+        return (not guard.stopped and not self._closed and not self._in_step
+                and self._exec_seq == guard.seq)
+
+    async def _load_guard_cancel(self, guard: "_LoadGuard", part: str) -> None:
+        if not self._guard_active(guard):
+            return
+        if self._backend_key is None:
+            _log.warning("smartwire_async: external table load: no answer at %s the drain deadline,"
+                         " and the server sent no cancel key: the driver cannot cancel the"
+                         " statement", part)
+            return
+        _log.warning("smartwire_async: external table load: no answer at %s the drain deadline"
+                     " (%.0f s): sending a cancel request", part, _DRAIN_SECONDS)
+        guard.sending = True
+        try:
+            await self._send_cancel()
+            guard.sent += 1
+        except Exception as e:
+            _log.warning("smartwire_async: external table load: the cancel at %s the drain"
+                         " deadline was not sent: %r", part, e)
+        finally:
+            guard.sending = False
+
+    async def _load_guard_run(self, guard: "_LoadGuard") -> None:
+        try:
+            for part in ("half of", "all of"):
+                with contextlib.suppress(asyncio.TimeoutError):
+                    # The sleep ends at once when the guard is stopped.
+                    await asyncio.wait_for(guard.stop_event.wait(), _DRAIN_SECONDS / 2.0)
+                await self._load_guard_cancel(guard, part)
+            if not self._guard_active(guard):
+                return                         # 'Z' came, or a later statement runs
+            guard.fired = True
+            if guard.sent == 0:
+                _log.warning("smartwire_async: external table load: no answer from the server in"
+                             " %.0f s and no cancel could be sent; the driver closes the"
+                             " connection as the last resort (the server may still run the"
+                             " statement; NPS 7.2 can restart, #188)", _DRAIN_SECONDS)
+            else:
+                _log.warning("smartwire_async: external table load: no answer from the server"
+                             " after %d cancel(s) in %.0f s; the connection is closed",
+                             guard.sent, _DRAIN_SECONDS)
+            self._abandon()                    # the reader gets EOF and raises
+        except asyncio.CancelledError:
+            pass
+
+    async def _stop_load_guard(self) -> bool:
+        """#292: end the guard of a failed load. Returns True when it closed
+        the socket; guard.sent keeps the number of cancels that it sent. A
+        cancel send that already started runs to its end first: a cancel
+        that is cut off could stop the NEXT statement (see _send_cancel)."""
+        guard, self._load_guard = self._load_guard, None
+        if guard is None:
+            return False
+        guard.stopped = True
+        guard.stop_event.set()
+        task = guard.task
+        if task is not None and task is not asyncio.current_task():
+            if not guard.sending:
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        self._load_guard_sent = guard.sent
+        return guard.fired
+
+    _load_guard_sent = 0
 
     async def _ext_receive_log(self) -> None:
         n = await self._read_i32()

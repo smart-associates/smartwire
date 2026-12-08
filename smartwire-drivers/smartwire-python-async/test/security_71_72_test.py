@@ -78,7 +78,8 @@ def test_block_size():
         out = bytes(c._w.out)
         check(struct.pack(">i", 2) in out[4:8], "#71 block %d: no ERROR frame: %r" % (block, out[:16]))
         check(b"ROW1" not in out, "#71 block %d: data sent" % block)
-        check(b"refused by client policy" in out, "#71 block %d: wrong frame text" % block)
+        check(bytes.fromhex("000000020002455200024f52") in out,
+              "#71 block %d: not the fixed 12-byte frame (#292)" % block)
     c, _ = asyncio.run(_load(4096, path))
     out = bytes(c._w.out)
     check(b"ROW1\nROW2\n" in out and out.endswith(struct.pack(">i", 3)), "#71 control load: %r" % out)
