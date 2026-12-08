@@ -232,8 +232,19 @@ sub DESTROY { my $dbh = shift; $dbh->disconnect if $dbh->FETCH('Active') }
 package DBD::SmartWire::st;
 our $imp_data_size = 0;
 
+# DBI SQL types that bind a number: TINYINT, BIGINT, NUMERIC, DECIMAL,
+# INTEGER, SMALLINT, FLOAT, REAL, DOUBLE.
+our %NUMERIC_SQL_TYPES = map { $_ => 1 } (-6, -5, 2, 3, 4, 5, 6, 7, 8);
+
 sub bind_param {
     my ($sth, $index, $value, $attr) = @_;
+    # #484: honour the SQL type. A character, date or other non-numeric type
+    # makes the value quoted text; a numeric type sends a number bare. With
+    # no type, the Perl value decides (see Smart::Wire::Client::_literal).
+    my $t = ref $attr eq 'HASH' ? $attr->{TYPE} : $attr;
+    if (defined $t && $t =~ /^-?[0-9]+\z/) {
+        $value = { value => $value, type => $NUMERIC_SQL_TYPES{$t} ? 'number' : 'text' };
+    }
     $sth->{nz_params}[$index - 1] = $value;
     return 1;
 }

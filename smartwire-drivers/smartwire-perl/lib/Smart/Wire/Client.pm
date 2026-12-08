@@ -1467,13 +1467,23 @@ sub render_params {
     return $out;
 }
 
+# A typed parameter (#484): { value => $v, type => 'text' } always goes as
+# quoted text; { value => $v, type => 'number' } goes bare when it is a
+# number. DBI bind_param uses this for its SQL type.
 sub _literal {
     my $v = shift;
+    my $type = '';
+    if (ref $v eq 'HASH') { ($v, $type) = ($v->{value}, $v->{type} // '') }
     return 'NULL' unless defined $v;
-    # numbers pass bare; everything else is quoted text. (#113) ASCII
-    # [0-9] only: \d also matches Unicode digits (U+0661, U+FF11) in a
-    # utf8-flagged string, and those must stay quoted text.
-    return " $v" if $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
+    # #484: the old rule sent every value that LOOKS like a number bare, so
+    # the string '02134' was stored as 2134 and '1e5' as 100000. Now only a
+    # Perl number goes bare: a scalar with a numeric value and no string
+    # value (the rule of JSON::PP). A string always goes quoted; NPS converts
+    # a quoted number where the column or operator needs a number.
+    # (#113) ASCII [0-9] only: \d also matches Unicode digits (U+0661,
+    # U+FF11) in a utf8-flagged string, and those must stay quoted text.
+    my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
+    return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered
@@ -1485,6 +1495,12 @@ sub _literal {
         if index($v, "\0") >= 0;
     (my $q = $v) =~ s/'/''/g;
     return "'$q'";
+}
+
+sub _is_perl_number {
+    require B;
+    my $flags = B::svref_2object(\$_[0])->FLAGS;
+    return ($flags & (B::SVp_IOK() | B::SVp_NOK())) && !($flags & B::SVp_POK()) ? 1 : 0;
 }
 
 # ---- external tables ----------------------------------------------------------
