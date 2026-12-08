@@ -53,31 +53,26 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.Nam
 }
 
 // Implement the "ConnBeginTx" interface
+//
+// Isolation: NPS runs every transaction as SERIALIZABLE and has no
+// ISOLATION LEVEL clause (BEGIN ISOLATION LEVEL ... is a syntax error). The
+// driver accepts the four ANSI levels and the default, and the server gives
+// SERIALIZABLE, the strictest level, for each of them. Other levels are an
+// error.
+//
+// ReadOnly: NPS has no BEGIN READ ONLY either, but it accepts SET
+// TRANSACTION READ ONLY inside the transaction and then refuses writes
+// (GH #429). The driver sends it after BEGIN. Before #429 the driver built
+// the mode and then dropped it, so a "read-only" transaction could write.
 func (cn *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	var mode string
-
 	switch sql.IsolationLevel(opts.Isolation) {
-	case sql.LevelDefault:
-		// Don't touch mode: use the server's default
-	case sql.LevelReadUncommitted:
-		mode = " ISOLATION LEVEL READ UNCOMMITTED"
-	case sql.LevelReadCommitted:
-		mode = " ISOLATION LEVEL READ COMMITTED"
-	case sql.LevelRepeatableRead:
-		mode = " ISOLATION LEVEL REPEATABLE READ"
-	case sql.LevelSerializable:
-		mode = " ISOLATION LEVEL SERIALIZABLE"
+	case sql.LevelDefault, sql.LevelReadUncommitted, sql.LevelReadCommitted,
+		sql.LevelRepeatableRead, sql.LevelSerializable:
 	default:
 		return nil, fmt.Errorf("pq: isolation level not supported: %d", opts.Isolation)
 	}
 
-	if opts.ReadOnly {
-		mode += " READ ONLY"
-	} else {
-		mode += " READ WRITE"
-	}
-
-	tx, err := cn.begin(mode)
+	tx, err := cn.begin(opts.ReadOnly)
 	if err != nil {
 		return nil, err
 	}
