@@ -61,6 +61,7 @@ jobs:
           python test/exttab_name_cap_123_test.py
           python test/query_protocol_156_test.py
           python test/cancel_drain_188_test.py
+          python test/abandon_log_288_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
           python test/commit_outcome_246_test.py
@@ -389,6 +390,12 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
       # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
       - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
+      # (#280) a bound float round-trips exactly; NAN and INF are refused
+      - run: php -d ffi.enable=1 smartwire-php/test/float_param_280_test.php
+      # (#286) getSqlState() for the COMMIT texts with a tail: 40000 and 08007
+      - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
+      # (#273) a refused connect shows the server reason (framed and bare 'E')
+      - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
 
   other-runtimes:
     name: julia / elixir / R offline suites
