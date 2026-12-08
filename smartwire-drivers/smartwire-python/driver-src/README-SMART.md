@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.32`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.33`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.32-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.33-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.33 (December 2026) — TIMETZ keeps its offset (#375)
+
+- #375: a TIMETZ from a table has the form of the server text: `HH:MM:SS`, the fraction with no trailing zeros, and the offset always (`+00`, `+05:30`). Before, a zero offset and zero seconds were left out, so `23:59:59+00` came back as `23:59:59`.
 
 ## smart.32 (December 2026) — NPS data errors are DataError (#409)
 
