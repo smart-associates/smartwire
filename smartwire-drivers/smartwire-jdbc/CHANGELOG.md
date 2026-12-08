@@ -1,6 +1,6 @@
 # smartwire-jdbc changelog
 
-## Unreleased
+## 0.2.8 (December 2026)
 
 - **New, opt-in: batch fast path (#184).** The connection property
   `batchExternalTable=true` (default `false`) sends a `PreparedStatement`
