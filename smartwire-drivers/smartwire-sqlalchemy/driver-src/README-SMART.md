@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.6`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.11`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.25-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.6-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.29-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
 ```
 
 ```python
@@ -167,6 +167,14 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
 
+## smart.11 (December 2026) — typed results from smartwire-python #342
+
+- smartwire-python 1.17.6+smart.29 gives date, time and datetime objects.
+  The DATE, TIME and TIMESTAMP result processors now convert only text
+  (the driver option `text_values=True` gives text). Before, SQLAlchemy
+  2.x raised `TypeError: fromisoformat: argument must be str` for an
+  object, also for a DATE from a query with no table.
+
 ## smart.6 (December 2026) — typed options in the URL query (#277)
 
 - `?securityLevel=2` in a URL reached `smartwire.connect()` as the string
@@ -175,7 +183,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `create_connect_args` now converts each option by the type of its default
   in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
   `ArgumentError` for a value that is not of that type.
-- Built against smartwire-python 1.17.6+smart.25.
+- Built against smartwire-python 1.17.6+smart.23.
 
 Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
 gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`
@@ -185,4 +193,4 @@ gives a cleartext session with keepalive off.
 
 - `Session` and `engine.begin()` rollback undoes the work after the first commit (#157). `do_begin` sends nothing and keeps the mode, so `isolation_level="AUTOCOMMIT"` is honoured; the driver sends `BEGIN` itself before the first statement.
 - The dialect detects a dead connection (`is_disconnect`, #186), so the pool drops it.
-- Built against smartwire-python 1.17.6+smart.25.
+- Built against smartwire-python 1.17.6+smart.21.
