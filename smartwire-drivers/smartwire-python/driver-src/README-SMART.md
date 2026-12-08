@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.20`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.21`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.20-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.21-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -321,6 +321,18 @@ step `load_missing_file`: the error in 2 to 3 s, then `ConnectionClosedError`).
 - **#154, multi-statement SQL:** `SELECT 1 AS x; SELECT 'a','b'` gave one result set: the description of the last statement over the rows of both statements, and `rowcount` was the sum over all statements. Now each statement gives its own result set, in order, with its own description, rows and `rowcount`. `execute()` makes the first set current and `Cursor.nextset()` (DB-API) goes to the next one. Behaviour change: code that read a later `SELECT` directly after `execute()` must call `nextset()`. After an error in statement k, `execute()` raises and the sets of statements 1 to k-1 stay readable (NPS stops at the error, and the earlier statements stay done). `cursor.notices` holds the notices of all statements. Tests: `test/nextset_154_test.py` (offline) and `test/nextset_154_live.py` (live).
 - **#187, empty SQL:** empty or blank SQL (`''`, `'   '`, `None`) raises `ProgrammingError` on the client and sends nothing. Before, NPS answered with EmptyQueryResponse, and the driver gave a fake empty row `[]` and a false empty notice. Comment-only SQL still goes to the server; it gives no row, no notice and description None.
 - **#154, parameters:** a SELECT with `?` parameters gets a describe round-trip (`<query> ANALYZE`). It ran on the caller's cursor, so `SELECT ? AS a; SELECT 2 AS b` with `(1,)` gave the description of the describe and a phantom `[None]` row. The describe now runs on a private cursor, and a statement list gets no describe: NPS applies `ANALYZE` to the last statement only and runs the statements before it (live, NPS 7.2 and 11.2). Before, `SELECT ?; INSERT ...` failed with `found "ANALYZE"`.
+
+## smart.21 (December 2026) — release 0.2.8 (#220)
+
+The wheel is rebuilt from the source with these fixes. The smart.20 wheel did not contain them.
+
+- Real transactions (#146): with `autocommit=False`, statements after the first commit stay in the transaction, and `rollback()` undoes them. NPS sends no transaction-status byte in ReadyForQuery, so the driver tracks the state itself.
+- A statement after an error in a transaction, and `commit()` of an aborted transaction, raise (#154). Multi-statement SQL gives one result set per statement through `nextset()`.
+- Empty or blank SQL raises `ProgrammingError("the SQL text is empty")` and sends nothing (#187). Before, it returned a made-up empty row. Comment-only SQL still goes to the server.
+- A query timeout or cancel sends the NPS cancel request and drains to 'Z' before any close (#188). A close during a query restarts NPS 7.2.
+- A failed unload file open sends the status, keeps the stream in step and raises with the file name (#195).
+- A warning once per connection when the session has no forward secrecy, and the `require_forward_secrecy` option (#134).
+- TLS 1.2 is the minimum; a protocol-version refusal names the fix `enable_tls_v12 = true` (#179). The cipher list reaches NPS 7.2 on stock Python 3.10 and later (#202).
 
 ## smart.20 (November 2026) — external-table name cap (#123)
 

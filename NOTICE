@@ -47,7 +47,7 @@ their upstream terms.
   as a runtime dependency)
 - Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
   distributed wheel at
-  smartwire_sqlalchemy-11.1.1+smart.4.dist-info/licenses/LICENSE (11,358
+  smartwire_sqlalchemy-11.1.1+smart.5.dist-info/licenses/LICENSE (11,358
   bytes, all nine sections plus the appendix). Upstream's own wheels omit
   it — its LICENSE sat one directory above setup.py, where setuptools never
   found it — so this fork adds a local copy and declares license_files.
@@ -58,7 +58,7 @@ their upstream terms.
   requirements.py is carried UNCHANGED and therefore correctly bears no
   notice.
 - Provenance statement and full change log: driver-src/README-SMART.md.
-- Distributed as: wheel `smartwire_sqlalchemy-11.1.1+smart.4-py3-none-any.whl`
+- Distributed as: wheel `smartwire_sqlalchemy-11.1.1+smart.5-py3-none-any.whl`
   — distribution name `smartwire-sqlalchemy`, import name
   `smartwire_sqlalchemy`, SQLAlchemy URL scheme `smartwire://`. Upstream's
   package name and the `netezza` dialect namespace are NOT used (see

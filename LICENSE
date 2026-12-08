@@ -43,7 +43,7 @@ which are NOT all the same licence:
      Derived from IBM/nzalchemy master commit a844fbe (sqlalchemy-netezza,
      post-11.1.1).
      Licence: Apache License 2.0.
-     Distributed as the wheel `smartwire_sqlalchemy-11.1.1+smart.4`
+     Distributed as the wheel `smartwire_sqlalchemy-11.1.1+smart.5`
      (which also bundles the smartwire_python wheel as a runtime dependency).
 
   3. smartwire-drivers/smartwire-go/driver-src/
