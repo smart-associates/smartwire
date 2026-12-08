@@ -1432,9 +1432,14 @@ class Cursor():
             making up a row.  If no more rows are available, an empty sequence
             will be returned.
         """
+        size = self.arraysize if num is None else num
+        # #407: islice raises a bare ValueError for a negative size. Raise
+        # the DB-API error instead.
+        if isinstance(size, int) and not isinstance(size, bool) and size < 0:
+            raise ProgrammingError(
+                "fetchmany size must not be negative: %r" % (size,))
         try:
-            return tuple(
-                islice(self, self.arraysize if num is None else num))
+            return tuple(islice(self, size))
         except TypeError:
             raise ProgrammingError("attempting to use unexecuted cursor")
 
@@ -1479,6 +1484,9 @@ class Cursor():
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
         self._c = None
+        # #407: a closed cursor must not hand out the rows it still holds.
+        self._cached_rows.clear()
+        self._pending_sets = deque()
 
     def __iter__(self):
         """A cursor object is iterable to retrieve the rows from a query.
@@ -1501,6 +1509,10 @@ class Cursor():
         pass
 
     def __next__(self):
+        # #407: PEP 249 says every operation on a closed cursor raises an
+        # Error. execute() already does; fetch must as well.
+        if self._c is None:
+            raise InterfaceError("Cursor closed")
         try:
             return self._cached_rows.popleft()
         except IndexError:
@@ -1512,7 +1524,8 @@ class Cursor():
                 raise StopIteration()
 
     def clear(self):
-        self.arraysize = 1
+        # #407: arraysize is a setting of the application (PEP 249). It
+        # survives execute(); only __init__ sets the default of 1.
         self.ps = None
         self._row_count = -1
         self._cached_rows.clear()
@@ -2826,6 +2839,9 @@ class Connection():
         This function is part of the `DBAPI 2.0 specification
         <http://www.python.org/dev/peps/pep-0249/>`_.
         """
+        # #407: a closed connection gives no cursor (PEP 249). Before, the
+        # error came late, at the first execute().
+        self._check_open()
         return Cursor(self)
 
     # Transactions (#146, #154). With autocommit=True (the default) NPS
@@ -4119,7 +4135,9 @@ class Connection():
         self.log.debug("Length of the message from backend:%s", length)
         data = self._read(length)
         self._pos_known = True
-        self.log.debug("Actual message is: %s", data)
+        # #392: the record holds result values (personal data, secrets).
+        # Log its size only.
+        self.log.debug("Actual message is: %d bytes", len(data))
 
         #  if length > tupdesc.maxRecordSize:
         #  maxRecordSize = length
@@ -4191,19 +4209,22 @@ class Connection():
                 value = str(fieldDataP[:fldlen], self._char_varchar_encoding)
                 row.append(value)
                 self.log.debug("field=%d, datatype=CHAR, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = str(fieldDataP[2:cursize + 2], self._client_encoding)
-                if fldtype == NzTypeNChar and not self._text_values:
-                    # #342: the server sends NCHAR(n) without the pad; the
-                    # text path and CHAR give it padded to n characters
-                    # (fldlen is n, measured on NPS 7.2 and 11.2).
+                if fldtype == NzTypeNChar:
+                    # #342, #376: the server sends NCHAR(n) without the
+                    # trailing blanks, but the type is fixed width. Pad to
+                    # n CODE POINTS (fldlen is n characters, not bytes,
+                    # measured on NPS 7.2 and 11.2), in typed mode and in
+                    # text_values mode alike. The query with no table
+                    # already comes padded from the server.
                     value = value.ljust(fldlen)
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, value=%s",
-                               cur_field + 1, dataType[fldtype], value)
+                self.log.debug("field=%d, datatype=%s, value_info=%s",
+                               cur_field + 1, dataType[fldtype], _value_size(value))
 
             if fldtype in [NzTypeGeometry, NzTypeVarBinary]:
                 # #341: binary data is bytes. The old code decoded it with
@@ -4222,48 +4243,48 @@ class Connection():
                             self._char_varchar_encoding)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, "
-                               "value=%s", cur_field + 1,
-                               dataType[fldtype], value)
+                               "value_info=%s", cur_field + 1,
+                               dataType[fldtype], _value_size(value))
 
             if fldtype == NzTypeInt8:  # int64
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeInt8, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeInt:  # int32
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeInt4, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeInt2:  # int16
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeInt2, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeInt1:  # int8
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeInt1, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeDouble:
                 value = struct.unpack('d', fieldDataP[:fldlen])[0]
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeDouble, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeFloat:
                 value = struct.unpack('f', fieldDataP[:fldlen])[0]
                 row.append(value)
                 self.log.debug("field=%d, datatype=NzTypeFloat, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
@@ -4275,7 +4296,7 @@ class Connection():
                     value = _typed_date(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=DATE, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeTime:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
@@ -4294,7 +4315,7 @@ class Connection():
                     value = time(*time_value[:4])
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIME, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeInterval:
                 interval_time = int.from_bytes(fieldDataP[:fldlen - 4],
@@ -4305,7 +4326,7 @@ class Connection():
                 value = IntervalToText(interval_time, interval_month)
                 row.append(value)
                 self.log.debug("field=%d, datatype=INTERVAL, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeTimeTz:
                 timetz_time = int.from_bytes(fieldDataP[:fldlen - 4],
@@ -4315,7 +4336,7 @@ class Connection():
                 value = timetz_out_timetzadt(timetz_time, timetz_zone)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMETZ,"
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeTimestamp:
                 if fldlen in [4, 8]:
@@ -4342,7 +4363,7 @@ class Connection():
                     value = _typed_timestamp(value)
                 row.append(value)
                 self.log.debug("field=%d, datatype=TIMESTAMP, "
-                               "value=%s", cur_field + 1, value)
+                               "value_info=%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeNumeric:
 
@@ -4381,14 +4402,14 @@ class Connection():
                     # max() and sorted() compared text ('10.00' < '9.00').
                     value = Decimal(value)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NUMERIC, value="
-                               "%s", cur_field + 1, value)
+                self.log.debug("field=%d, datatype=NUMERIC, value_info="
+                               "%s", cur_field + 1, _value_size(value))
 
             if fldtype == NzTypeBool:
                 value = fieldDataP[:fldlen] == b'\x01'
                 row.append(value)
-                self.log.debug("field=%d, datatype=BOOL, value="
-                               "%s", cur_field + 1, value)
+                self.log.debug("field=%d, datatype=BOOL, value_info="
+                               "%s", cur_field + 1, _value_size(value))
 
             cur_field += 1
             field_lf += 1
@@ -5866,6 +5887,17 @@ def abs(n):
         return n
 
 
+def _value_size(value):
+    """#392: what the DEBUG log may say about a result value: its type and
+    its length, never the value itself (result rows can hold personal data
+    or secrets). Same rule as #343 for bound values."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, (str, bytes, bytearray)):
+        return "%s(len=%d)" % (type(value).__name__, len(value))
+    return type(value).__name__
+
+
 def timetz_out_timetzadt(timetz_time, timetz_zone):
     tm = []
 
@@ -5894,29 +5926,23 @@ def EncodeTimeOnly(tm, fusec, timetz_zone):
     if (tm[1] < 0) or (tm[1] > 59):
         return ""
 
-    fusec = fusec / 1000000
+    # #375: write the form the server writes for a literal: HH:MM:SS, the
+    # fraction without trailing zeros, and the offset ALWAYS (+HH or
+    # +HH:MM, also +00). Before, a zero offset and zero seconds were left
+    # out, so a table value ('23:59:59') and a literal ('23:59:59+00')
+    # differed, and the offset of a table value was lost.
+    str = "{0:02d}:{1:02d}:{2:02d}".format(tm[0], tm[1], tm[2])
+    frac = "{0:06d}".format(int(fusec)).rstrip("0")
+    if frac:
+        str += "." + frac
 
-    str = "{0:02d}:{1:02d}"
-    str = str.format(tm[0], tm[1])
-
-    # fractional seconds?
-    if fusec != 0:
-        fusec += tm[2]
-        str_sec = ":{0:09.6f}"
-        str = str + str_sec.format(fusec)
-    elif tm[2] != 0:
-        str_sec = ":{0:02d}"
-        str = str + str_sec.format(tm[2])
-
-    if timetz_zone != 0:
-        # The zone is seconds WEST of UTC. The old template hard-coded "+"
-        # and formatted the signed hour into it, so any zone west of UTC
-        # rendered as malformed text like "12:00+-5:30". Render the sign
-        # explicitly and always include minutes, like every other port.
-        hour = -int(timetz_zone / 3600)
-        minute = int(abs(int(timetz_zone / 60)) % 60)
-        sign = "-" if (hour < 0 or (hour == 0 and timetz_zone > 0)) else "+"
-        str = str + "{0}{1:02d}:{2:02d}".format(sign, abs(hour), minute)
+    # The zone is seconds WEST of UTC: the sign of the offset is reversed.
+    east = -int(timetz_zone)
+    sign = "-" if east < 0 else "+"
+    east = abs(east)
+    str += "{0}{1:02d}".format(sign, east // 3600)
+    if (east % 3600) // 60:
+        str += ":{0:02d}".format((east % 3600) // 60)
 
     return str
 
