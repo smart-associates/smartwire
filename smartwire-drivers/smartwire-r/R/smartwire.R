@@ -1127,11 +1127,22 @@ sw_query_params <- function(con, sql, params) {
   # a bare identifier on the server. NA (not NaN) is still NULL.
   if (is.numeric(v) && length(v) == 1 && (is.nan(v) || is.infinite(v)))
     stop("NaN and infinity have no SQL literal: ", format(v), call. = FALSE)
-  if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
+  if (is.null(v)) return("NULL")
+  # (#455) Bytes go as a hex literal. Before, a raw vector of 2 bytes made two
+  # values and R sent only the first one.
+  if (is.raw(v)) return(paste0("x'", paste(sprintf("%02x", as.integer(v)), collapse = ""), "'"))
+  # (#455) One parameter is one value. A vector or a list would be cut to its
+  # first item with a warning, and a wrong value would reach the server.
+  if (length(v) != 1L || is.list(v))
+    stop("a parameter must be one value or NULL; got ", class(v)[1], " of length ", length(v),
+         call. = FALSE)
+  if (is.na(v)) return("NULL")
   if (is.logical(v)) return(if (v) "true" else "false")
   # (#46) Give numbers a leading space so a leading '-' can never join a '-' in
   # the caller's template and form a '--' comment ("100-?" with -1).
-  if (is.numeric(v)) return(paste0(" ", format(v, scientific = FALSE)))
+  # (#455) format() keeps 7 digits only: 0.123456789012345 became 0.1234568.
+  # A double goes as the shortest text that reads back as the same double.
+  if (is.numeric(v)) return(paste0(" ", if (is.integer(v)) format(v) else .trim_float(v)))
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 
@@ -1714,7 +1725,10 @@ sw_query_params <- function(con, sql, params) {
       } else if (t == .SW$T_DOUBLE) {
         .trim_float(readBin(rec[(pos + 1):(pos + 8)], "double", 1, 8, endian = "little"))
       } else if (t == .SW$T_FLOAT) {
-        .trim_float(readBin(rec[(pos + 1):(pos + 4)], "double", 1, 4, endian = "little"))
+        # (#455) REAL is a 4-byte float: print the shortest text that reads
+        # back as the same float ("0.1"), not the widened double.
+        .trim_float(readBin(rec[(pos + 1):(pos + 4)], "double", 1, 4, endian = "little"),
+                    single = TRUE)
       } else if (t == .SW$T_BOOL) {
         if (as.integer(rec[pos + 1]) == 0) "false" else "true"
       } else if (t == .SW$T_CHAR) {
@@ -1731,8 +1745,10 @@ sw_query_params <- function(con, sql, params) {
                           .SW$T_JSONB, .SW$T_JSONPATH)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
         s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
-        if (t == .SW$T_NCHAR) {                      # pad in CHARS (size=bytes, 4/char)
-          want <- flen %/% 4L
+        if (t == .SW$T_NCHAR) {                      # pad in CHARS (size = n chars)
+          # (#455) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
+          # characters, not 4 * n bytes. flen %/% 4 padded NCHAR(6) to 1.
+          want <- flen
           if (nchar(s) < want) s <- paste0(s, strrep(" ", want - nchar(s)))
         }
         s
@@ -1741,7 +1757,7 @@ sw_query_params <- function(con, sql, params) {
         if (len > 0L) rawToChar(rec[(pos + 3):(pos + 2 + len)]) else ""  # raw bytes, unmodified
       } else if (t == .SW$T_DATE) {                  # int32 days since 2000-01-01
         ymd <- .j2date(.le32(rec, pos) + .date2j(2000, 1, 1))
-        sprintf("%04d-%02d-%02d", ymd[1], ymd[2], ymd[3])
+        .fmt_date(ymd)
       } else if (t == .SW$T_TIME) {
         .fmt_time_us(rec, pos)
       } else if (t == .SW$T_TIMESTAMP) {             # int64 µs since 2000-01-01
@@ -1749,15 +1765,10 @@ sw_query_params <- function(con, sql, params) {
         days <- floor(us / 86400e6)
         rem <- us - days * 86400e6
         ymd <- .j2date(days + .date2j(2000, 1, 1))
-        sprintf("%04d-%02d-%02d %s", ymd[1], ymd[2], ymd[3], .fmt_time(rem))
+        .fmt_date(ymd, .fmt_time(rem))
       } else if (t == .SW$T_INTERVAL) {              # int64 µs + int32 months
         us <- .le64_num(rec, pos); months <- .le32(rec, pos + 8L)
-        s <- ""
-        if (months != 0)
-          s <- sprintf("%d years %d mons ", months %/% 12, months %% 12)
-        days <- trunc(us / 86400e6); rem <- us - days * 86400e6
-        if (days != 0) s <- paste0(s, days, " days ")
-        paste0(s, .fmt_time(abs(rem)))
+        .fmt_interval(us, months)
       } else if (t == .SW$T_TIMETZ) {                # int64 µs + int32 zone secs
         us <- .le64_num(rec, pos); zone <- .le32(rec, pos + 8L)
         zh <- abs(zone) %/% 3600; zm <- (abs(zone) %% 3600) %/% 60
@@ -1846,9 +1857,47 @@ sw_query_params <- function(con, sql, params) {
   s
 }
 
-.trim_float <- function(v) {
-  s <- format(v, scientific = FALSE, trim = TRUE, digits = 15)
-  sub("\\.0$", "", s)
+# (#455) The shortest text that reads back as the same number: 17 digits at
+# most for a double, 9 for a single (REAL). digits = 15 lost the last digits of
+# 1.0000000000000002, and a plain format() printed 1.5e300 with 300 digits.
+# Plain notation between 1e-4 and 1e15, exponent form outside.
+.f32 <- function(x)
+  readBin(writeBin(x, raw(), size = 4L, endian = "little"), "numeric", size = 4L,
+          endian = "little")
+.trim_float <- function(v, single = FALSE) {
+  if (!is.finite(v)) return(format(v))
+  for (d in seq_len(if (single) 9L else 17L)) {
+    s <- sprintf(paste0("%.", d, "g"), v)
+    back <- as.numeric(s)
+    if (if (single) .f32(back) == v else back == v) break
+  }
+  if (grepl("e", s, fixed = TRUE) && abs(v) >= 1e-4 && abs(v) < 1e15)
+    s <- format(back, digits = d, scientific = FALSE, trim = TRUE)
+  s
+}
+
+# (#455) A date as the server prints it: a year before 1 is "0044-03-15 BC"
+# (the year in ymd is astronomical: 0 is 1 BC). A time of day goes before BC.
+.fmt_date <- function(ymd, time = NULL) {
+  bc <- ymd[1] <= 0
+  d <- sprintf("%04.0f-%02.0f-%02.0f", if (bc) 1 - ymd[1] else ymd[1], ymd[2], ymd[3])
+  paste0(d, if (!is.null(time)) paste0(" ", time), if (bc) " BC")
+}
+
+# (#455) An interval as NPS prints it: "-1 day -02:00:00", "1 year 2 mons".
+# Each part keeps its own sign; the time part was printed with abs() before.
+.fmt_interval <- function(us, months) {
+  parts <- character(0)
+  if (months != 0) {
+    y <- trunc(months / 12); m <- months - y * 12
+    if (y != 0) parts <- c(parts, sprintf("%.0f %s", y, if (abs(y) == 1) "year" else "years"))
+    if (m != 0) parts <- c(parts, sprintf("%.0f %s", m, if (abs(m) == 1) "mon" else "mons"))
+  }
+  days <- trunc(us / 86400e6); rem <- us - days * 86400e6
+  if (days != 0) parts <- c(parts, sprintf("%.0f %s", days, if (abs(days) == 1) "day" else "days"))
+  if (rem != 0 || !length(parts))
+    parts <- c(parts, paste0(if (rem < 0) "-", .fmt_time(abs(rem))))
+  paste(parts, collapse = " ")
 }
 
 .fmt_decimal <- function(digits_str, scale, neg) {
