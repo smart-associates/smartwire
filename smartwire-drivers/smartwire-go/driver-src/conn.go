@@ -1261,6 +1261,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		return emptyRows, commandTag, err
 	}
 	res = emptyRows
+	var total rowTotal
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
@@ -1273,7 +1274,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if perr != nil {
 				return emptyRows, t, perr
 			}
-			res, commandTag = r, t
+			res, commandTag = total.add(r, t), t
 		case 'Z':
 			if after != nil {
 				return emptyRows, commandTag, after
@@ -4661,6 +4662,30 @@ func (st *stmt) NumInput() int {
 // returns the number of rows affected (if applicable) and a string
 // identifying only the command that was executed, e.g. "ALTER TABLE".  If the
 // command tag could not be parsed, parseComplete returns error.
+// rowTotal is the RowsAffected of one Exec (#530). An Exec of several
+// statements reported the count of the last statement only, so a caller
+// that checked RowsAffected after a batch got a wrong number. The rule:
+// the total of the INSERT, UPDATE and DELETE statements of the text; when
+// the text has none of them, the count of the last statement (a single
+// SELECT keeps its count, a DDL statement gives 0).
+type rowTotal struct {
+	sum int64
+	dml bool
+}
+
+func (t *rowTotal) add(r driver.Result, tag string) driver.Result {
+	switch tag {
+	case "INSERT", "UPDATE", "DELETE":
+		n, _ := r.RowsAffected()
+		t.sum += n
+		t.dml = true
+	}
+	if t.dml {
+		return driver.RowsAffected(t.sum)
+	}
+	return r
+}
+
 func (cn *conn) parseComplete(commandTag string) (driver.Result, string, error) {
 	commandsWithAffectedRows := []string{
 		"SELECT ",
@@ -5067,6 +5092,7 @@ func (cn *conn) postExecuteWorkaround() error {
 
 // Only for Exec(), since we ignore the returned data
 func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, commandTag string, err error) {
+	var total rowTotal
 	for {
 		t, r := cn.recv1()
 		switch t {
@@ -5076,6 +5102,9 @@ func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, co
 				return nil, "", elog.Fatalf(chopPath(funName()), "unexpected CommandComplete after error %s", err)
 			}
 			res, commandTag, err = cn.parseComplete(r.string())
+			if err == nil {
+				res = total.add(res, commandTag)
+			}
 		case 'Z':
 			cn.processReadyForQuery(r)
 			if res == nil && err == nil {
