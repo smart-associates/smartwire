@@ -209,7 +209,9 @@ conditions are true:
 ### Go
 
 The application must be built with Go 1.24 or later, and its `go.mod` file
-must say `go 1.24` or later. Go `crypto/tls` does not use OpenSSL, so the
+must say `go 1.24` or later. We measured the Go 1.27.4 toolchain with the
+`go.mod` lines `go 1.21`, `go 1.23`, `go 1.24` and `go 1.27` on 2026-12-07,
+and with `go 1.24` again on 2026-12-08. Go `crypto/tls` does not use OpenSSL, so the
 OpenSSL version and the RHEL crypto policy do not change the result.
 
 ### Java (JDBC)
