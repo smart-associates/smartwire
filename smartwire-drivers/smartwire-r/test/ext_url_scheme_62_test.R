@@ -25,9 +25,11 @@ session <- function(dir, server, body) {
   setTimeLimit(elapsed = 20, transient = TRUE)
   caught <- tryCatch({ body(con); NULL }, error = function(e) e)
   setTimeLimit(elapsed = Inf)
+  # (#292) The driver no longer closes after a failed load: close its end, so
+  # that the read of what it sent ends at once.
+  try(close(cs), silent = TRUE)
   got <- tryCatch(readBin(ss, "raw", 4096, size = 1L), error = function(e) raw(0))
   try(close(ss), silent = TRUE); try(close(srv), silent = TRUE)
-  try(close(cs), silent = TRUE)
   list(caught = caught, got = got, con = con)
 }
 
@@ -43,12 +45,15 @@ load <- function(dir, path) {
 load <- function(dir, path) {
   session(dir, function(ss) {
     # the server answers the version exchange and the block size up front, then
-    # its own error (read after the client's EXTAB_ERROR frame)
+    # its own error (#292: the load call no longer reads it; sw_query() does)
     writeBin(c(raw(4), charToRaw(path), as.raw(0), .pack_i32(1L), .pack_i32(0L), .pack_i32(4096L)), ss)
     rbody <- c(charToRaw("ERROR: rolled back"), as.raw(0))
     writeBin(c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody), ss)
     flush(ss)
-  }, function(con) .ext_load_file(con))
+  }, function(con) {                # (#292) the local reason is kept, not raised
+    .ext_load_file(con)
+    if (!is.null(con$ext_load_err)) stop(con$ext_load_err, call. = FALSE)
+  })
 }
 
 

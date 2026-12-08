@@ -20,11 +20,11 @@ b <- as.raw(c(0x00, 0x1a, 0x71, 0x18, 0x02, 0, 0, 0))
 stopifnot(.le64_str(b, 0L) == "9000000000")
 # Regression test (#29): a load from a missing client file. The server sends
 # 'l'; the client answers the version exchange. A file that cannot be opened
-# must be answered with EXTAB_SOCK_ERROR (int32 2) + message + object (each an
-# int16 length and the bytes), never left unanswered (the server then waits for
-# ever) and never DONE (reads as an empty file). The server then ends the
-# session: the connection must be marked closed and the next call must fail at
-# once. Real loopback socket; the server side plays the bytes seen live.
+# must be answered with EXTAB_ERROR (int32 2), never left unanswered (the server then waits for
+# ever) and never DONE (reads as an empty file). (#292) The frame is the fixed
+# 12 bytes, and the session stays open: .ext_load_file() records the local
+# reason in con$ext_load_err and returns; sw_query() reads the server's answer
+# and raises it (see exttab_load_fail_292_test.R). Real loopback socket.
 local({
   missing <- sprintf("/tmp/sw29_missing_%d.dat", Sys.getpid())
   srv <- NULL                # serverSocket() cannot pick a port: probe for a free one
@@ -40,32 +40,19 @@ local({
   # the server's side of the exchange, then its own reply and end of session
   writeBin(c(raw(4), charToRaw(missing), as.raw(0), .pack_i32(1L), .pack_i32(0L),
              .pack_i32(8192L)), ss); flush(ss)
-  rbody <- c(charToRaw("ERROR: Transaction rolled back by client"), as.raw(0))
-  reply <- c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody)
-  # the client must write: [int32 1], then int32 2 + two int16-length strings
-  # the reply is queued before the call; the client reads it after its frame
-  writeBin(reply, ss); flush(ss)
   caught <- tryCatch(.ext_load_file(con), error = function(e) e)
-  got <- readBin(ss, "raw", 4 + 4 + 2 + 2 + 2 + 2 + 4096, size = 1L)
-  stopifnot(inherits(caught, "error"))
-  m <- conditionMessage(caught)
-  stopifnot(grepl("external table load failed", m, fixed = TRUE))
+  close(cs)                                 # ends the read of what the client sent
+  got <- readBin(ss, "raw", 4 + 12 + 4096, size = 1L)
+  stopifnot(!inherits(caught, "error"))
+  m <- con$ext_load_err
   stopifnot(grepl("No such file or directory", m, fixed = TRUE))
-  stopifnot(grepl("Transaction rolled back by client", m, fixed = TRUE))
-  stopifnot(isTRUE(con$closed))
+  stopifnot(!isTRUE(con$closed))                           # (#292) the session stays open
   stopifnot(all(got[1:4] == .pack_i32(1L)))                 # client version
-  stopifnot(all(got[5:8] == .pack_i32(2L)))                 # EXTAB_SOCK_ERROR, not DONE (3)
-  mlen <- as.integer(got[9]) * 256L + as.integer(got[10])
-  emsg <- rawToChar(got[11:(10L + mlen)])
-  stopifnot(grepl("No such file or directory", emsg, fixed = TRUE))
-  p <- 11L + mlen
-  olen <- as.integer(got[p]) * 256L + as.integer(got[p + 1L])
-  stopifnot(rawToChar(got[(p + 2L):(p + 1L + olen)]) == missing)
-  stopifnot(length(got) == p + 1L + olen)                   # no stray bytes
-  nxt <- tryCatch(sw_query(con, "SELECT 1"), error = function(e) e)
-  stopifnot(inherits(nxt, "error"), grepl("connection is closed", conditionMessage(nxt), fixed = TRUE))
+  stopifnot(identical(got[5:length(got)], .SW_EXT_LOAD_ERROR_FRAME))
+  stopifnot(identical(.SW_EXT_LOAD_ERROR_FRAME, as.raw(c(0,0,0,2, 0,2,0x45,0x52, 0,2,0x4f,0x52))))
+  stopifnot(!grepl(missing, rawToChar(got[got != 0]), fixed = TRUE))   # no path on the wire
   close(ss); close(srv)
-  cat("ok load_missing_file_sends_extab_error_and_closes:", m, "\n")
+  cat("ok load_missing_file_sends_the_12_byte_frame:", m, "\n")
 })
 # Regression test (#46): a numeric parameter must render as one isolated
 # token. A bare negative number after a '-' in the template ("100-?" with -1)
@@ -88,7 +75,7 @@ local({
 # Regression test (#44): the server picks the external-table block size. 0 or a
 # negative value never reaches EOF (a zero-length read is never "short"), so
 # the load loop spun for ever. 0, negative and over-16-MiB values must be
-# answered with EXTAB_SOCK_ERROR (int32 2) and no file data; a control run with
+# answered with the EXTAB_ERROR frame (#292: 12 bytes) and no file data; a control run with
 # 4096 must still send DATA then DONE. A 15 s alarm-style guard: the call runs
 # under setTimeLimit, so a spin fails the test instead of hanging it.
 local({
@@ -108,23 +95,23 @@ local({
     con$s <- cs; con$closed <- FALSE; con$local_data_dir <- NULL; con$ext_refused <- NULL
     writeBin(c(raw(4), charToRaw(file), as.raw(0), .pack_i32(1L), .pack_i32(0L),
                .pack_i32(bs)), ss); flush(ss)
-    rbody <- c(charToRaw("ERROR: rolled back"), as.raw(0))
-    writeBin(c(charToRaw("E"), raw(4), .pack_i32(length(rbody)), rbody), ss); flush(ss)
     setTimeLimit(elapsed = 15, transient = TRUE)
     caught <- tryCatch(.ext_load_file(con), error = function(e) e)
     setTimeLimit(elapsed = Inf)
-    got <- readBin(ss, "raw", 4 + 4 + 2 + 2 + 2 + 2 + 4096, size = 1L)
+    close(cs)                               # ends the read of what the client sent
+    got <- readBin(ss, "raw", 4 + 12 + 4096, size = 1L)
     close(ss); close(srv)
     list(caught = caught, got = got, con = con)
   }
   # R's .pack_i32 takes an unsigned view, so -1 is sent as 0xFFFFFFFF
   for (bs in c(0, -1, 16 * 1024 * 1024 + 1)) {
     r <- run_load(bs)
-    stopifnot(inherits(r$caught, "error"),
-              grepl("invalid block size", conditionMessage(r$caught), fixed = TRUE))
-    stopifnot(all(r$got[1:4] == .pack_i32(1L)), all(r$got[5:8] == .pack_i32(2L)))
+    stopifnot(!inherits(r$caught, "error"),
+              grepl("invalid block size", r$con$ext_load_err, fixed = TRUE))
+    stopifnot(all(r$got[1:4] == .pack_i32(1L)),
+              identical(r$got[5:length(r$got)], .SW_EXT_LOAD_ERROR_FRAME))
     stopifnot(!grepl("dummy-data", rawToChar(r$got[r$got != 0]), fixed = TRUE))
-    stopifnot(isTRUE(r$con$closed))
+    stopifnot(!isTRUE(r$con$closed))
     cat("ok block_size", bs, "refused\n")
   }
   r <- run_load(4096L)
