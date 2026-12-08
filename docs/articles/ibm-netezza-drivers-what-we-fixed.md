@@ -572,6 +572,55 @@ whether the query reads a table. `cursor.description` gives 2-item tuples
 7 items. The option `text_values=True` keeps the old strings. This fix is in
 0.2.9.
 
+**Timezone-aware datetimes lose their offset, and NaT fails (nzpy).** The
+function that binds parameters writes `datetime`, `date` and `time` values
+with `'{}'.format(arg)` (`nzpy/core.py` lines 1778-1783). A timezone-aware
+`datetime` gave the text `2024-01-02 03:04:05+05:00`, and the server dropped
+the offset in silence, so the stored instant was wrong by the offset.
+`pandas.NaT` is a `datetime` subclass. It went out as the text `NaT`, and the
+server refused it. The driver now raises `InterfaceError` for an aware
+`datetime` and names the parameter. `NaT` binds as NULL, as `None` does. An
+aware `time` keeps its offset for a TIMETZ column. This fix is in 0.2.9.
+
+**The cursor API breaks PEP 249 (nzpy).** `clear()` sets `arraysize` back to 1
+at each `execute` (`nzpy/core.py` line 926), so a value that the application
+set once was lost. `fetchmany(-1)` passes the number to `islice` (line 870)
+and raises a raw `ValueError`. `close()` only sets `self._c = None` (line
+892), so a closed cursor still returned the rows of its last result.
+`Connection.cursor()` has no check (line 1652), so it returned a cursor on a
+closed connection. The driver now sets `arraysize` once, raises a DB-API
+error for a negative size, refuses fetches on a closed cursor and refuses a
+cursor on a closed connection. This fix is in 0.2.9.
+
+**TIMETZ loses its offset (nzpy).** For a query on a table, `EncodeTimeOnly`
+writes the offset only when it is not zero (`nzpy/core.py` lines 3131-3170).
+So `23:59:59+00` came back as `23:59:59`, and a reader could not tell a time
+with a zone from a time without one. The same value from a query without a
+table kept its offset. The driver now writes the server text form with the
+offset always present, so both paths give the same value. This fix is in
+0.2.9.
+
+**Result values in the DEBUG log (nzpy).** Besides the bound values, nzpy
+writes each result value at level DEBUG: the `field=%d, datatype=..., value=%s`
+lines (`nzpy/core.py` line 2087 and the lines after it) and the whole server
+message (`Actual message is`, line 2016). A result row can hold personal data
+or a secret. The driver now logs only the type and the length of each value,
+and the record size. This fix is in 0.2.9.
+
+**NCHAR loses its trailing blanks (nzpy).** NCHAR shares the NVARCHAR branch of
+the result reader (`nzpy/core.py` lines 2068 and 2090). The server sends
+NCHAR(n) without its trailing blanks, and the code does not pad it. So an
+NCHAR(4) value `'ab'` came back as `'ab'`, and an empty one as `''`, although
+the server gives `LENGTH` 4. CHAR keeps its blanks. The driver now pads
+NCHAR(n) to n characters on every path. This fix is in 0.2.9.
+
+**Go: NCHAR pads in bytes, not characters (nzgo).** The result reader pads
+NCHAR to the field size with `byteBuf = append(byteBuf, ' ')` (`conn.go` line
+2961). The loop counts bytes, so a value with multi-byte characters stayed
+short, and the padding was right only for ASCII. The server sends NCHAR(n)
+without its blanks and gives n characters as the field size. The driver now
+pads to n characters. This fix is in 0.2.9.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
@@ -828,6 +877,21 @@ driver, found by live tests on both appliances.
   a BC date read as a wrong year, and an NCHAR value lost its padding. The
   decoder now returns the stored value. A BC date prints with its era, and
   `getDate` throws SQLSTATE 22007 instead of returning an AD date.
+
+**Two more defects fixed in 0.2.9.** These are defects of our own driver. They
+come from the JDBC 4.2 interface.
+- *The java.time and Calendar calls did not work.* `getObject(col, Class)`
+  threw for every class, the `Calendar` forms of `getDate`, `getTime`,
+  `getTimestamp`, `setDate`, `setTime` and `setTimestamp` threw, and
+  `setObject` sent a `LocalDateTime` or an `Instant` as ISO text that the
+  server refused. The driver now returns the `java.time` types, uses the zone
+  of the `Calendar`, and sends an instant as a TIMESTAMP literal. A BC value
+  now returns as a BC value, not as an error.
+- *The Large methods threw a runtime exception.* The driver reports JDBC 4.2,
+  but `executeLargeUpdate`, `executeLargeBatch` and `setLargeMaxRows` threw
+  `UnsupportedOperationException`. A `catch (SQLException)` in Spring or in a
+  pool did not catch it. The driver now implements them, and a value that is
+  out of range throws `SQLException`.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a
