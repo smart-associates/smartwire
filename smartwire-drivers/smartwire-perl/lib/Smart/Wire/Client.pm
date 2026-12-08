@@ -28,10 +28,22 @@ use Carp         ();
 
 our $VERSION = '0.2.8';
 
+# Seconds the driver waits for the end of a cancelled statement or a failed load (#188, #292).
+our $DRAIN_SECONDS = 10;
+
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
-# The only text a refused load puts on the wire (#51): no path, no root, no errno.
-use constant EXT_POLICY_MSG => 'external table path refused by client policy';
+# #292: the client's whole answer to a load that it cannot finish. NPS reads
+# exactly 8 bytes after the int32 status, whatever the int16 lengths in them
+# say. A longer frame (status, message, file name) made the server read byte
+# 13 as a new command ("FATAL 1:  Socket command type g unknown") and end the
+# session. 12 zero bytes and a 10-byte frame made the server wait (live raw
+# probes, NPS 11.2). This frame (status 2, int16 2 "ER", int16 2 "OR") gets
+# 'x', 'e', 'E' "Transaction rolled back by client" and 'Z', and the session
+# stays usable (live, NPS 11.2 and 7.2). The two strings are fixed on purpose:
+# no path and no errno text reach the server (#51). The local reason stays in
+# the local error.
+use constant EXTAB_ERROR_FRAME => "\x00\x00\x00\x02\x00\x02ER\x00\x02OR";
 
 use constant {
     HSV2_CLIENT_BEGIN  => 1,
@@ -135,8 +147,77 @@ use constant FS_NEEDS_TLS =>
   . '(or the security level allows cleartext); the connection was closed before '
   . 'authentication.';
 
+# ---- TCP keepalive (#257) -----------------------------------------------------
+# NPS sends no signal when a connection dies. SO_KEEPALIVE alone waits for the
+# OS default before the first probe (7200 s on Linux and macOS), so a dead peer
+# of an idle connection stayed unknown for more than 2 hours. Idle 60 s plus 4
+# probes 15 s apart find it in about 2 minutes. The names and defaults are those
+# of the Python driver. The bounds are the Linux limits: a larger value would
+# fail in setsockopt after the connect.
+use constant TCP_KEEPALIVE_OPTIONS => (
+    [tcp_keepalive_idle => 60, 32767], [tcp_keepalive_interval => 15, 32767],
+    [tcp_keepalive_count => 4, 127]);
+use constant MACOS_TCP_KEEPALIVE => 0x10;    # <netinet/tcp.h>
+
+# Check the keepalive options before any network I/O. Returns undef when
+# keepalive is off, or [idle, interval, count] when it is on.
+sub _keepalive_options {
+    my %o = @_;
+    my $on = defined $o{tcp_keepalive} ? _bool_option('tcp_keepalive', $o{tcp_keepalive}) : 1;
+    my @v;
+    for my $d (TCP_KEEPALIVE_OPTIONS) {
+        my ($name, $default, $top) = @$d;
+        my $x = $o{$name} // $default;
+        Carp::croak("$name must be an integer from 1 to $top (got '$x'); no connection was opened")
+            unless !ref $x && $x =~ /\A\s*\+?(\d+)\s*\z/ && $1 >= 1 && $1 <= $top;
+        push @v, $1 + 0;
+    }
+    return $on ? \@v : undef;
+}
+
+# The numeric value of a Socket constant, or undef where the platform has none.
+sub _socket_const {
+    my ($name, $sockmod) = @_;
+    my $f = $sockmod->can($name) or return undef;
+    return eval { $f->() };
+}
+
+# Turn keepalive on and set idle (s), interval (s) and probe count on a TCP
+# socket. Returns the option names that the platform cannot set; they keep
+# the OS default, and a warning names them.
+#   Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+#   macOS: TCP_KEEPALIVE is the idle time (0x10 when Socket lacks the name);
+#          TCP_KEEPINTVL and TCP_KEEPCNT.
+#   Windows: Perl's Socket module has none of the three, and Perl has no
+#   WSAIoctl for SIO_KEEPALIVE_VALS. So only SO_KEEPALIVE is set and the
+#   Windows default applies (2 h idle, 1 s interval).
+sub _set_tcp_keepalive {
+    my ($sock, $idle, $interval, $count, $os, $sockmod) = @_;
+    $os //= $^O;
+    $sockmod //= 'Socket';
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_KEEPALIVE(), 1)
+        or Carp::croak("setsockopt SO_KEEPALIVE: $!");
+    my $tcp = Socket::IPPROTO_TCP();
+    my $idle_opt = _socket_const('TCP_KEEPIDLE', $sockmod);
+    $idle_opt = _socket_const('TCP_KEEPALIVE', $sockmod) // MACOS_TCP_KEEPALIVE
+        if !defined $idle_opt && $os eq 'darwin';
+    my @want = (['tcp_keepalive_idle', $idle_opt, $idle],
+                ['tcp_keepalive_interval', _socket_const('TCP_KEEPINTVL', $sockmod), $interval],
+                ['tcp_keepalive_count', _socket_const('TCP_KEEPCNT', $sockmod), $count]);
+    my @missing;
+    for my $w (@want) {
+        my ($name, $opt, $v) = @$w;
+        if (!defined $opt) { push @missing, $name; next }
+        setsockopt($sock, $tcp, $opt, $v) or Carp::croak("setsockopt $name: $!");
+    }
+    warn "smartwire: WARNING - TCP keepalive: this platform ($os) cannot set "
+       . join(', ', @missing) . "; the OS default applies\n" if @missing;
+    return @missing;
+}
+
 sub connect {
     my ($class, %o) = @_;
+    my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $lvl = $o{security_level} // 0;
     # #238: the level goes on the wire as an unsigned 32-bit number, so -1
@@ -178,6 +259,8 @@ sub connect {
         Proto    => 'tcp',
     ) or Carp::croak("connect $o{host}: $!");
     $sock->sockopt(Socket::TCP_NODELAY(), 1);
+    # #257: a dead peer of an idle connection is found by keepalive probes.
+    _set_tcp_keepalive($sock, @$keepalive) if $keepalive;
     binmode $sock;
     $self->{s} = $sock;
     # #188: the cancel request dials the connected peer address, not a new
@@ -430,6 +513,7 @@ sub _fill {
         }
         my $want = $n - (length($self->{rbuf}) - $self->{rpos});
         my $fd = fileno $self->{s};
+        $self->_load_guard_wait if $self->{load_guard} && defined $fd && $fd >= 0;
         my $got = defined $fd && $fd >= 0
             ? $self->{s}->sysread($self->{rbuf}, $want, length $self->{rbuf})
             : read($self->{s}, $self->{rbuf}, $want, length $self->{rbuf});    # in-memory handle (tests)
@@ -439,6 +523,38 @@ sub _fill {
             Carp::croak(length($self->{rbuf}) == $self->{rpos}
                 ? 'connection closed by server' : 'connection closed mid-message');
         }
+    }
+}
+# #292: the guard of the wait for the server's answer to a failed load. The
+# server can wait for more frame bytes (probes E and I of issue #292) and a
+# cancel alone does not end that wait: the server sent 'E' but no 'Z'. So wait
+# for readable data in steps; at half of $DRAIN_SECONDS send a cancel, at the
+# full deadline send another, then close the connection and raise (#188: never
+# close without a cancel first, NPS 7.2 restarts).
+sub _load_guard_wait {
+    my $self = shift;
+    my $g = $self->{load_guard};
+    my $s = $self->{s};
+    my $sel = IO::Select->new($s);
+    while (1) {
+        return if ($s->can('pending') ? $s->pending : 0);
+        my $now = Time::HiRes::time();
+        my $next = $g->{sent_half} ? $g->{full} : $g->{half};
+        my $left = $next - $now;
+        if ($left > 0) {
+            return if $sel->can_read($left);
+            next;
+        }
+        $self->_send_cancel if defined $self->{backend_pid};
+        if (!$g->{sent_half}) { $g->{sent_half} = 1; next }
+        my $lf = delete $self->{load_fail};
+        delete $self->{load_guard};
+        warn "smartwire: WARNING - external table load: no answer from the server after two "
+           . "cancels in $DRAIN_SECONDS s; closing the connection\n";
+        $self->_close_quietly;
+        Carp::croak(($lf ? "external table load failed: $lf->{msg} (file '$lf->{name}'); " : '')
+            . "the server did not end the failed load within $DRAIN_SECONDS s after two "
+            . 'cancels, so the connection is closed');
     }
 }
 sub _take {
@@ -561,7 +677,6 @@ sub _expect_n {
 # COMMIT left open, and then dies with the original error. It closes the
 # connection only if that fails, or if the stream position is not known (an
 # external-table exchange).
-our $DRAIN_SECONDS = 10;
 use constant { CANCEL_SECONDS => 5, CANCEL_REQUEST_CODE => 80877102 };
 
 # #237 (the #153 class): NPS sends ReadyForQuery with NO transaction-status
@@ -744,9 +859,13 @@ sub _query {
     $self->{close_pending} = 0;
     $self->{server_error} = 0;
     $self->{link_lost} = 0;
+    # #292: the connection stays open after a failed load, so a reason or a
+    # guard from an earlier statement must never reach this one.
+    delete @$self{qw(load_fail load_guard)};
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     my @res = eval { $self->_run_query($sql) };
     my $err = $@;
+    delete @$self{qw(load_fail load_guard)};    # #292: they end with the statement
     my $q = $self->{q};
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
     # nested query that sets them again for its own text.
@@ -890,6 +1009,7 @@ sub _run_query {
         $q->{after_commit} = 0 if $r !~ /[NLC]/;
         if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
             $self->{busy} = 0;
+            delete $self->{load_guard};    # #292: the answer to the failed load ended
             # #282: a "COMMIT ignored" notice after the last tag of the text
             # can only belong to that COMMIT.
             $q->{ignored} //= delete $q->{after_notice} if defined $q->{after_notice};
@@ -902,6 +1022,13 @@ sub _run_query {
                 Carp::croak($why);
             }
             $self->_body;
+            if (my $lf = delete $self->{load_fail}) {
+                # #292: the server ended the failed load with no 'E' of its
+                # own. The load failed: report the local reason, and keep the
+                # connection. The server rolled back an open transaction.
+                $self->{tx_failed} = 1 if $self->{in_tx};
+                Carp::croak(_load_fail_text($lf, undef));
+            }
             push @results, $res if $res;    # rows but no tag (not seen live)
             Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
             return \@results;
@@ -998,6 +1125,10 @@ sub _run_query {
             $self->{server_error} = 1;
             $self->{failed_statement} = @results + 1;    # for query_multi
             $self->_drain_to_ready;
+            # #292: after a failed local-file load, give the local reason
+            # with the server text (the connection stays open).
+            Carp::croak(_load_fail_text(delete $self->{load_fail}, $emsg))
+                if $self->{load_fail};
             Carp::croak($emsg);
         }
         elsif ($r eq 'N') {
@@ -1022,7 +1153,10 @@ sub _run_query {
         elsif ($r eq 'l') { $self->_ext_load_file }
         elsif ($r eq 'x') {
             $self->_read(4);
-            Carp::croak('external table: cancelled by server (parser abort)');
+            # #292: after the client's own ERROR frame the server answers 'x'
+            # (abort), then 'e', 'E' and 'Z': read on to 'Z'.
+            Carp::croak('external table: cancelled by server (parser abort)')
+                unless $self->{load_fail};
         }
         elsif ($r eq 'e') { $self->_ext_receive_log_file }
         else {
@@ -1039,7 +1173,7 @@ sub _drain_to_ready {
         my $r = $self->_next_type;
         $self->_read(4);
         $self->_body;    # #237: 'I' has a length and a body too
-        if ($r eq 'Z') { $self->{busy} = 0; return }
+        if ($r eq 'Z') { $self->{busy} = 0; delete $self->{load_guard}; return }
     }
 }
 
@@ -1659,9 +1793,9 @@ sub _ext_load_file {
     # (#44) The server picks the block size. 0 or a negative value never
     # reaches EOF, and a huge one drives a huge read. Same range as the C
     # driver: 1..16 MiB. The version exchange is done, so answer with
-    # EXTAB_SOCK_ERROR and close.
+    # the EXTAB_ERROR frame (#292).
     if ($block_size < 1 || $block_size > EXT_MAX_BLOCK_SIZE) {
-        $self->_ext_load_fail($name,
+        return $self->_ext_load_fail($name,
             "invalid block size $block_size from the server (must be 1.." . EXT_MAX_BLOCK_SIZE . ")");
     }
     my $load_from = $self->_checked_ext_path($name);
@@ -1671,45 +1805,62 @@ sub _ext_load_file {
         # path, the root or errno text would let a server probe the client's
         # file system). The detail stays in the local error.
         my $detail = delete $self->{ext_refused};
-        $self->_ext_load_fail($name, $detail, EXT_POLICY_MSG);
+        return $self->_ext_load_fail($name, $detail);
     }
     my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
     # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
-    # is answered with EXTAB_SOCK_ERROR, never DONE.
+    # is answered with the EXTAB_ERROR frame, never DONE (#292).
     unless ($fh) {
-        my $cfg = $self->{local_data_dir};
-        Carp::croak("load: $why") unless defined $cfg && length $cfg;   # unchanged
-        $self->_ext_load_fail($name, $why,
-            $why =~ /^external-table path refused/ ? EXT_POLICY_MSG : undef);
+        return $self->_ext_load_fail($name, $why);
     }
+    local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     while (1) {
         my $data = '';
-        my $got  = read($fh, $data, $block_size) // 0;
+        my $got  = read($fh, $data, $block_size);
+        # #292: a read error in the middle of the file is a failed load. The
+        # old code read undef as 0 and sent DONE, so the server stored a
+        # short file and the caller saw success.
+        unless (defined $got) {
+            my $e = "$!";
+            close $fh;
+            return $self->_ext_load_fail($name, "cannot read: $e");
+        }
         if ($got > 0) {
-            print {$s} pack('NN', EXTAB_SOCK_DATA, $got) . $data;
+            print {$s} pack('NN', EXTAB_SOCK_DATA, $got) . $data
+                or do { $self->{link_lost} = 1; Carp::croak("write: $!") };
         }
         last if $got < $block_size;    # short block = EOF
     }
     close $fh;
-    print {$s} pack('N', EXTAB_SOCK_DONE);
-    $s->flush;
+    print {$s} pack('N', EXTAB_SOCK_DONE) and $s->flush
+        or do { $self->{link_lost} = 1; Carp::croak("write: $!") };
 }
 
-# (#44) Answer a load request with EXTAB_SOCK_ERROR: int32 status, then the
-# message and the object (the file name), each as int16 length + bytes
-# (capped at 32767). The server ends the session, so close the connection
-# and croak. Never sends DONE: that reads as an empty file. Always croaks.
+# (#44, #292) Answer a load request that the client cannot finish with the
+# fixed 12-byte EXTAB_ERROR frame. Never sends DONE: that reads as an empty
+# file. It does not croak and does not close: the server answers 'x', 'e',
+# 'E' and 'Z', and the statement loop reads on to 'Z', then raises the local
+# reason with the server text and keeps the connection. A guard
+# (see _fill) cancels and closes when the server does not end the load.
 sub _ext_load_fail {
-    my ($self, $name, $msg, $wire_msg) = @_;
+    my ($self, $name, $msg) = @_;
     my $s = $self->{s};
-    my $m = substr($wire_msg // $msg,  0, 32767);
-    my $o = substr($name, 0, 32767);
-    print {$s} pack('N', EXTAB_SOCK_ERROR) . pack('n', length $m) . $m
-             . pack('n', length $o) . $o;
-    $s->flush;
-    $self->disconnect;
-    Carp::croak("external table load failed: $msg (file '$name'); "
-              . 'the connection is closed');
+    local $SIG{PIPE} = 'IGNORE';
+    # A failed write is a lost link, not a load error: query() closes.
+    print {$s} EXTAB_ERROR_FRAME and $s->flush
+        or do { $self->{link_lost} = 1; Carp::croak("write: $!") };
+    $self->{load_fail} = { msg => $msg, name => $name };
+    my $now = Time::HiRes::time();
+    $self->{load_guard} = { half => $now + $DRAIN_SECONDS / 2, full => $now + $DRAIN_SECONDS,
+                            sent_half => 0 };
+    return;
+}
+
+# #292: the error text of a failed load: the local reason, then the server text.
+sub _load_fail_text {
+    my ($lf, $server) = @_;
+    $server = 'no server error' unless defined $server && length $server;
+    return "external table load failed: $lf->{msg} (file '$lf->{name}'); server: $server";
 }
 
 sub _ext_receive_log_file {

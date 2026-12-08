@@ -360,6 +360,8 @@ jobs:
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
+      - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
+      - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -379,6 +381,10 @@ jobs:
       - run: perl smartwire-perl/test/commit_ignored_282_test.pl
       # (#273) the reason of a refused connect: bare, framed and length-only 'E'
       - run: perl smartwire-perl/test/connect_error_273_test.pl
+      # (#292) a failed local-file load: the fixed 12-byte frame, a kept connection, the guard
+      - run: perl smartwire-perl/test/extab_load_fail_292_test.pl
+      # (#257) TCP keepalive on by default: options read back from the socket
+      - run: perl smartwire-perl/test/tcp_keepalive_257_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -437,6 +443,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/commit_ignored_282_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/tcp_keepalive_257_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -470,6 +478,8 @@ jobs:
       - run: elixir test/commit_outcome_254_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
