@@ -1483,6 +1483,8 @@ sub _literal {
     # (#113) ASCII [0-9] only: \d also matches Unicode digits (U+0661,
     # U+FF11) in a utf8-flagged string, and those must stay quoted text.
     my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
+    # #533: a Perl double with no integer value: all its digits, not 15.
+    if ($is_num && !ref $v && _is_perl_double($v)) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
     return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
@@ -1495,6 +1497,12 @@ sub _literal {
         if index($v, "\0") >= 0;
     (my $q = $v) =~ s/'/''/g;
     return "'$q'";
+}
+
+sub _is_perl_double {
+    require B;
+    my $flags = B::svref_2object(\$_[0])->FLAGS;
+    return ($flags & B::SVp_NOK()) && !($flags & (B::SVp_IOK() | B::SVp_POK())) ? 1 : 0;
 }
 
 sub _is_perl_number {
@@ -1998,7 +2006,7 @@ sub _dbos_decode {
         elsif ($t == SW_INT2)  { $v = unpack('s<', substr($rec, $pos, 2)) }
         elsif ($t == SW_INT)   { $v = unpack('l<', substr($rec, $pos, 4)) }
         elsif ($t == SW_INT8)  { $v = unpack('q<', substr($rec, $pos, 8)) }
-        elsif ($t == SW_DOUBLE) { $v = _trim_float(unpack('d<', substr($rec, $pos, 8))) }
+        elsif ($t == SW_DOUBLE) { $v = _fmt_double(unpack('d<', substr($rec, $pos, 8))) }
         elsif ($t == SW_FLOAT)  { $v = _fmt_real(unpack('f<', substr($rec, $pos, 4))) }
         elsif ($t == SW_BOOL)  { $v = ord(substr($rec, $pos, 1)) ? 'true' : 'false' }
         elsif ($t == SW_CHAR)  { $v = _latin9(substr($rec, $pos, $flen)) }
@@ -2097,6 +2105,18 @@ sub _trim_float {
     # #485: the server writes Infinity and -Infinity; Perl writes Inf.
     return $s > 0 ? 'Infinity' : '-Infinity' if $s == 9**9**9 || $s == -9**9**9;
     $s =~ s/\.0$//; "$s"
+}
+
+# #533: Perl writes a double with 15 significant digits, so 1.0000000000000002
+# read as 1 and a bound 0.30000000000000004 went as 0.3. Give the shortest
+# text (15 to 17 digits) that reads back as the same double.
+sub _fmt_double {
+    my $x = shift;
+    return _trim_float($x) if $x != $x || $x == 9**9**9 || $x == -9**9**9;
+    for my $p (15 .. 17) {
+        my $t = sprintf('%.*g', $p, $x);
+        return $t if $t == $x || $p == 17;    # %g never ends in .0
+    }
 }
 
 # #485: REAL is single precision. Perl widens it to a double, so 0.1 read as
