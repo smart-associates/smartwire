@@ -116,13 +116,16 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/quoting_test.py
           python test/percent_state_test.py
           python test/procedure_list_test.py
           python test/ae_test.py
+          # #259: pandas 2 rolls the ODBC connection back on a failed
+          # statement and pandas 3 does not, so this test runs on both.
+          python -m pytest -q -p no:cacheprovider test/odbc_autocommit_259_test.py
       - name: Singer, Airbyte and Arrow wrapper option tests (#55)
         working-directory: smartwire-drivers
         run: |
@@ -369,6 +372,12 @@ jobs:
       - run: sudo apt-get install -y libdbi-perl
       - run: perl smartwire-perl/test/tx_state_237_test.pl
       - run: perl smartwire-perl/test/security_level_238_test.pl
+      # (#256) COMMIT answered with ROLLBACK (40000), a lost COMMIT (08007)
+      - run: perl smartwire-perl/test/commit_outcome_256_test.pl
+      # (#282) the NPS notice "COMMIT ignored" means rolled back (40000)
+      - run: perl smartwire-perl/test/commit_ignored_282_test.pl
+      # (#273) the reason of a refused connect: bare, framed and length-only 'E'
+      - run: perl smartwire-perl/test/connect_error_273_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl

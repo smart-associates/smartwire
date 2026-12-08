@@ -427,6 +427,12 @@ class IdaDataBase(object):
                 self.ida_query("select count(*) from _V_OBJECT")
                 self._database_system = 'netezza'
             except  Exception as e1:
+                # Smart Associates (#259): the failed Netezza probe marks a
+                # manual-commit connection as failed (#159), which would
+                # refuse the Db2 probe. The new connection has no work of
+                # the caller yet, so end the failed transaction here.
+                if getattr(self, '_tx_failed', False):
+                    self.rollback()
                 try:
                     self.ida_query("select CURRENT_SERVER from SYSIBM.SYSDUMMY1")
                     self._database_system = 'db2'
