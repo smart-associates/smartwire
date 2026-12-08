@@ -3026,8 +3026,11 @@ class Connection():
         drained = False
         why = "the stream position is unknown"
         timed_out = isinstance(exc, socket.timeout)
-        if self._pos_known and (timed_out or not isinstance(
-                exc, (OSError, ConnectionClosedError))):
+        if _link_lost(exc) and not timed_out:
+            # #244: EOF or a socket error. The cause is the lost link, not
+            # the stream position; a drain cannot read from a dead socket.
+            why = "the connection was closed or lost"
+        elif self._pos_known:
             try:
                 if timed_out:
                     self._reopen_reader()
