@@ -40,7 +40,7 @@ func TestDateFourDigitYearAndBC374(t *testing.T) {
 		{9999, 12, 31, "9999-12-31"},
 	} {
 		b := binary.LittleEndian.AppendUint32(nil, uint32(int32(days374(tc.y, tc.m, tc.d))))
-		if got := fixedField374(t, "date", NzTypeDate, b); got != tc.want {
+		if got := canonTime428(t, fixedField374(t, "date", NzTypeDate, b), "DATE"); got != tc.want {
 			t.Fatalf("DATE %d-%d-%d: got %q, want %q", tc.y, tc.m, tc.d, got, tc.want)
 		}
 	}
@@ -59,7 +59,7 @@ func TestTimestampFourDigitYearAndBC374(t *testing.T) {
 	} {
 		v := days374(tc.y, tc.m, tc.d)*day + tc.us
 		b := binary.LittleEndian.AppendUint64(nil, uint64(v))
-		if got := fixedField374(t, "timestamp", NzTypeTimestamp, b); got != tc.want {
+		if got := canonTime428(t, fixedField374(t, "timestamp", NzTypeTimestamp, b), "TIMESTAMP"); got != tc.want {
 			t.Fatalf("TIMESTAMP %d-%d-%d: got %q, want %q", tc.y, tc.m, tc.d, got, tc.want)
 		}
 	}
@@ -79,7 +79,7 @@ func TestTimetzKeepsOffset374(t *testing.T) {
 	} {
 		b := binary.LittleEndian.AppendUint64(nil, uint64(tc.us))
 		b = binary.LittleEndian.AppendUint32(b, uint32(tc.zone))
-		if got := fixedField374(t, "timetz", NzTypeTimeTz, b); got != tc.want {
+		if got := canonTime428(t, fixedField374(t, "timetz", NzTypeTimeTz, b), "TIMETZ"); got != tc.want {
 			t.Fatalf("TIMETZ %d zone %d: got %q, want %q", tc.us, tc.zone, got, tc.want)
 		}
 	}
