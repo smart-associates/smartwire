@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.29-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.30-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
 ```
 
@@ -169,11 +169,21 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
 
 ## smart.11 (December 2026) — typed results from smartwire-python #342
 
-- smartwire-python 1.17.6+smart.29 gives date, time and datetime objects.
+- smartwire-python 1.17.6+smart.30 gives date, time and datetime objects.
   The DATE, TIME and TIMESTAMP result processors now convert only text
   (the driver option `text_values=True` gives text). Before, SQLAlchemy
   2.x raised `TypeError: fromisoformat: argument must be str` for an
   object, also for a DATE from a query with no table.
+
+## smart.10 (December 2026) — error classes keep ProgrammingError for one release
+
+- smartwire-python 1.17.6+smart.29 (#337) raises IntegrityError, DataError
+  and OperationalError for server errors. This dialect maps them to
+  `sqlalchemy.exc.ProgrammingError` for one release, so that code that
+  catches `ProgrammingError` keeps working. The next release removes the
+  map: then SQLAlchemy raises `sqlalchemy.exc.IntegrityError`,
+  `DataError` or `OperationalError` for these errors. Change your except
+  clauses now; `sqlalchemy.exc.DBAPIError` catches all of them.
 
 ## smart.7 (December 2026) - NULL in a NUMERIC column (#338)
 
@@ -189,7 +199,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   `create_connect_args` now converts each option by the type of its default
   in `smartwire.connect()` (bool or int; `timeout` is a number), and raises
   `ArgumentError` for a value that is not of that type.
-- Built against smartwire-python 1.17.6+smart.23.
+- Built against smartwire-python 1.17.6+smart.27.
 
 Verified live on NPS 11.2 and 7.2: `?securityLevel=2&tcp_keepalive_idle=30`
 gives a TLS session with keepalive idle 30 s; `?securityLevel=1&tcp_keepalive=false`

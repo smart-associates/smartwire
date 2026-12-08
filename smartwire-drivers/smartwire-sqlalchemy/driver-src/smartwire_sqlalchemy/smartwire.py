@@ -133,6 +133,18 @@ def _typed_url_options(query):
 
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
+    # smartwire-python #337: the driver now raises IntegrityError, DataError
+    # and OperationalError for server errors. The owner kept one release of
+    # compatibility: SQLAlchemy picks the first class name along the MRO,
+    # so without this map it raised sqlalchemy.exc.DataError where code
+    # catches sqlalchemy.exc.ProgrammingError. Only the new Server* names
+    # are mapped; a real OperationalError (timeout, lost commit) keeps its
+    # class. The next release removes this map.
+    dbapi_exception_translation_map = {
+        "ServerIntegrityError": "ProgrammingError",
+        "ServerDataError": "ProgrammingError",
+        "ServerOperationalError": "ProgrammingError",
+    }
     execution_ctx_cls = NetezzaExecutionContext_smartwire
     colspecs = util.update_copy(
         NetezzaDialect.colspecs,
