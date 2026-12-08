@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.26-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.27-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.9-py3-none-any.whl
 ```
 

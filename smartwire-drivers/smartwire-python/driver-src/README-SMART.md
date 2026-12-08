@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.26`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.27`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.26-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.27-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.27 (December 2026) — no bound values in the DEBUG log (#343)
+
+- #343: the DEBUG log shows the SQL text and the type and length of each bound parameter. It never shows the bound values.
 
 ## smart.26 (December 2026) — REMOTESOURCE rewrite keeps literals (#344)
 
