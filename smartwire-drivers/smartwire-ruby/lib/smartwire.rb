@@ -1162,6 +1162,14 @@ module SmartWire
       @io_deadline = connect_timeout && (mono + connect_timeout)
       connect_handshake(host, port, database, user, password, security_level, kerberos,
                         ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy)
+    rescue Exception # rubocop:disable Lint/RescueException
+      # (#298) A failed connect left the socket open until the garbage
+      # collector ran it: the caller has no client object to close. Close it
+      # here and raise again. No statement of the caller has run yet (only
+      # the handshake and the two session SET statements), so closing cannot
+      # lose any work. Any exception counts, an interrupt too.
+      close_quietly
+      raise
     ensure
       @io_deadline = nil
     end
