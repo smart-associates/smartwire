@@ -338,6 +338,8 @@ sub connect {
     # base64 with trailing '=' stripped.
     my $t = $self->_byte;
     $t = $self->_byte if $t eq 'N';
+    # #273: a refusal can come in place of the authentication request.
+    Carp::croak('authentication failed: ' . $self->_handshake_error_text) if $t eq 'E';
     Carp::croak("auth: expected 'R' got '$t'") unless $t eq 'R';
     my $code = unpack('N', $self->_read(4));
     if ($code == AUTH_REQ_PASSWORD) {
@@ -364,10 +366,7 @@ sub connect {
         }
         elsif ($r eq 'Z') { last }
         elsif ($r eq 'E') {
-            my $e = $self->_buffered;
-            $self->{s}->sysread($e, 500, length $e) unless length $e;
-            $e =~ s/\0.*$//s;
-            Carp::croak("authentication failed: $e");
+            Carp::croak('authentication failed: ' . $self->_handshake_error_text);
         }
     }
 
@@ -487,10 +486,59 @@ sub _next_type {
 sub _i32  { my $self = shift; return unpack('l>', $self->_read(4)) }
 sub _body { my $self = shift; return $self->_read($self->_i32) }
 
+# #273: the text of an 'E' during the handshake. NPS sends two forms
+# (measured live on NPS 7.2 and 11.2): a bad password gives bare text up to
+# a NUL; a wrong database gives a FRAMED 'E': an int32 0 marker, an int32
+# length and the text ('FATAL 1:  Database "X" does not exist.'). The old
+# reader cut the framed form at the first NUL of the marker and gave an
+# empty reason. This reader also takes the length-only form, stops at the
+# end of a frame, and stops at the deadline: the server can keep the socket
+# open after a short frame.
+our $HANDSHAKE_ERROR_SECONDS = 5;
+use constant MAX_ERROR_TEXT => 65536;
+sub _handshake_error_text {
+    my $self = shift;
+    my $s = $self->{s};
+    my $was_blocking = $s->blocking;
+    $s->blocking(0);
+    my $text = eval { $self->_read_handshake_error(Time::HiRes::time() + $HANDSHAKE_ERROR_SECONDS) };
+    $s->blocking($was_blocking);
+    $text //= '';
+    $text =~ s/\0.*$//s;
+    $text =~ s/^\s+|\s+$//g;
+    return length $text ? $text
+         : 'the server gave no reason (check the database name, the user name and the password)';
+}
+sub _read_handshake_error {
+    my ($self, $deadline) = @_;
+    my $have = sub { length($self->{rbuf}) - $self->{rpos} };
+    $self->_fill_until(4, $deadline);    # 0 at EOF or the deadline: use what is there
+    if ($have->() >= 4 && substr($self->{rbuf}, $self->{rpos}, 1) =~ /[\0\xff]/) {
+        my $len = unpack('l>', $self->_take(4));
+        if ($len == 0 || $len == -1) {    # that was the marker; the length follows
+            $self->_fill_until(4, $deadline) or return '';
+            $len = unpack('l>', $self->_take(4));
+        }
+        return '' if $len < 0 || $len > MAX_ERROR_TEXT;
+        $self->_fill_until($len, $deadline);
+        return $self->_take($have->() < $len ? $have->() : $len);
+    }
+    while (1) {    # bare text up to a NUL
+        my $z = index($self->{rbuf}, "\0", $self->{rpos});
+        return $self->_take($z - $self->{rpos}) if $z >= 0;
+        last if $have->() >= MAX_ERROR_TEXT;
+        $self->_fill_until($have->() + 1, $deadline) or last;
+    }
+    return $self->_take($have->() < MAX_ERROR_TEXT ? $have->() : MAX_ERROR_TEXT);
+}
+
 sub _expect_n {
     my ($self, $step) = @_;
     my $r = $self->_byte;
     return if $r eq 'N';
+    # #273: the server refused this step; say why.
+    Carp::croak("$step: authentication failed: " . $self->_handshake_error_text . " (frame 'E')")
+        if $r eq 'E';
     Carp::croak("$step: expected 'N' got '" . sprintf('0x%02x', ord $r) . "'");
 }
 

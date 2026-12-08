@@ -367,6 +367,8 @@ jobs:
       - run: perl smartwire-perl/test/commit_outcome_256_test.pl
       # (#282) the NPS notice "COMMIT ignored" means rolled back (40000)
       - run: perl smartwire-perl/test/commit_ignored_282_test.pl
+      # (#273) the reason of a refused connect: bare, framed and length-only 'E'
+      - run: perl smartwire-perl/test/connect_error_273_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
