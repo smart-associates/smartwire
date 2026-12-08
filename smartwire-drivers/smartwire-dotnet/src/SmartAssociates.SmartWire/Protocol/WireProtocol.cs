@@ -179,7 +179,110 @@ public sealed class WireProtocol : IDisposable
     /// before the real cause (visible in that discarded text) was found.
     /// Reused at every handshake/auth "unexpected frame" site.
     /// </summary>
-    private string ReadErrorBody() => Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+    private string ReadErrorBody()
+    {
+        // (#273) The text after a handshake 'E' comes in three forms (live
+        // NPS 7.2 and 11.2, byte evidence in #238):
+        //   bare:        text up to a NUL, with no length (a bad password, the
+        //                refusal of a secure session);
+        //   framed:      a 4-byte marker (0x00000000 or 0xFFFFFFFF), an int32
+        //                length, the text (a wrong database name);
+        //   length-only: an int32 length, the text.
+        // The old reader took the length-only form for all: it gave an empty
+        // reason for the framed form, and for bare text it took four text
+        // bytes as a length and blocked. Text never starts with 0x00 or 0xFF
+        // (0xFF is never valid UTF-8), and a length always does, so the first
+        // byte decides. The reader never reads past the frame, and ONE
+        // deadline of HandshakeErrorBound covers the whole read.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var text = new List<byte>();
+        string? bad = null;
+        int rc = 1; // 1 whole, 0 closed, -1 deadline, -2 read error
+        string errText = "";
+
+        int ReadExact(byte[] buf, int n, out int got)
+        {
+            got = 0;
+            while (got < n)
+            {
+                int left = (int)(HandshakeErrorBound.TotalMilliseconds - clock.ElapsedMilliseconds);
+                if (left <= 0) return -1;
+                try
+                {
+                    if (_s.CanTimeout) _s.ReadTimeout = left;
+                    int r = _s.Read(buf, got, n - got);
+                    if (r <= 0) return 0;
+                    got += r;
+                }
+                catch (IOException e)
+                {
+                    errText = e.Message;
+                    return clock.ElapsedMilliseconds >= HandshakeErrorBound.TotalMilliseconds - 50 || e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut } ? -1 : -2;
+                }
+            }
+            return 1;
+        }
+
+        var b = new byte[4];
+        rc = ReadExact(b, 1, out _);
+        if (rc == 1 && b[0] != 0x00 && b[0] != 0xFF)
+        {
+            // bare: one byte at a time, so no byte after the NUL is read
+            text.Add(b[0]);
+            var one = new byte[1];
+            while (text.Count < HandshakeErrorMaxText)
+            {
+                rc = ReadExact(one, 1, out _);
+                if (rc != 1 || one[0] == 0) break;
+                text.Add(one[0]);
+            }
+            if (rc == 0) rc = 1; // closed after the text: keep it
+        }
+        else if (rc == 1)
+        {
+            var rest = new byte[3];
+            rc = ReadExact(rest, 3, out _);
+            if (rc == 1)
+            {
+                rest.CopyTo(b, 1);
+                int len = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+                if (len == 0 || len == -1)
+                {
+                    // A marker, then the length; or a length-only text of
+                    // length 0. The server ends the session after a handshake
+                    // error, so a close here is the length-0 form: no text.
+                    rc = ReadExact(b, 4, out int g4);
+                    if (rc == 0 && g4 == 0) { len = 0; rc = 1; }
+                    else if (rc == 1) len = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+                }
+                if (rc == 1 && (len < 0 || len > HandshakeErrorMaxLength))
+                    bad = "the error message length is out of range";
+                else if (rc == 1 && len > 0)
+                {
+                    int want = Math.Min(len, HandshakeErrorMaxText);
+                    var body = new byte[want];
+                    rc = ReadExact(body, want, out int got);
+                    text.AddRange(body.AsSpan(0, got).ToArray());
+                    if (rc == 0) rc = 1; // closed inside the text: keep it
+                }
+            }
+        }
+        string t = Encoding.UTF8.GetString(text.ToArray());
+        int nul = t.IndexOf('\0'); if (nul >= 0) t = t[..nul];
+        int nl = t.IndexOfAny(new[] { '\r', '\n' }); if (nl >= 0) t = t[..nl];
+        t = t.Trim();
+        string why = bad is not null ? $" ({bad})"
+            : rc == -1 ? $" (the server sent no more within {HandshakeErrorBound.TotalMilliseconds:0} ms)"
+            : rc == -2 ? $" (read error: {errText})"
+            : "";
+        // An empty text must still say that the server gave no reason.
+        return (t.Length > 0 ? t : "the server gave no reason") + why;
+    }
+
+    /// <summary>#273: the one deadline of a handshake error read. Settable for tests.</summary>
+    internal static TimeSpan HandshakeErrorBound = TimeSpan.FromSeconds(5);
+    private const int HandshakeErrorMaxText = 1024;
+    private const int HandshakeErrorMaxLength = 1 << 20;
 
     // ---- connect ------------------------------------------------------------
 
@@ -688,9 +791,10 @@ public sealed class WireProtocol : IDisposable
             else if (r == 'Z') break;
             else if (r == 'E')
             {
-                var e = ReadN(Math.Min(500, _tcp!.Available > 0 ? _tcp.Available : 64));
-                throw new SmartWireException("authentication failed: "
-                    + Encoding.UTF8.GetString(e).TrimEnd('\0').Trim());
+                // #273: a wrong database name comes here in the framed form, a
+                // bad password in the bare form. Read both, never past the
+                // frame, within one deadline.
+                throw new SmartWireException("authentication failed: " + ReadErrorBody());
             }
         }
 
