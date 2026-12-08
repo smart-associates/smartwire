@@ -49,6 +49,9 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     SmartWirePreparedStatement(SmartWireConnection c, WireConnection wire, String sql) throws SQLException {
         super(c, wire);
         requireText(sql);   // #149: a null text gave a NullPointerException here
+        // #400: translate the JDBC escapes of the template once, before the
+        // placeholder count, so {fn LCASE(?)} binds as LOWER(?).
+        sql = Escapes.translate(sql);
         this.sql = sql;
         this.params = new Object[countPlaceholders(sql)];
         this.bound = new boolean[params.length];

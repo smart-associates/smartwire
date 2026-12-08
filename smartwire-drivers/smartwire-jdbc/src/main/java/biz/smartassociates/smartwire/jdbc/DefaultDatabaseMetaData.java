@@ -44,10 +44,11 @@ abstract class DefaultDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean storesMixedCaseQuotedIdentifiers() throws java.sql.SQLException { return false; }
     @Override public java.lang.String getIdentifierQuoteString() throws java.sql.SQLException { return ""; }
     @Override public java.lang.String getSQLKeywords() throws java.sql.SQLException { return ""; }
-    @Override public java.lang.String getNumericFunctions() throws java.sql.SQLException { return ""; }
-    @Override public java.lang.String getStringFunctions() throws java.sql.SQLException { return ""; }
-    @Override public java.lang.String getSystemFunctions() throws java.sql.SQLException { return ""; }
-    @Override public java.lang.String getTimeDateFunctions() throws java.sql.SQLException { return ""; }
+    // #400: the {fn} names that the escape processor maps (each one checked live).
+    @Override public java.lang.String getNumericFunctions() throws java.sql.SQLException { return Escapes.names(Escapes.NUMERIC); }
+    @Override public java.lang.String getStringFunctions() throws java.sql.SQLException { return Escapes.names(Escapes.STRING); }
+    @Override public java.lang.String getSystemFunctions() throws java.sql.SQLException { return Escapes.names(Escapes.SYSTEM); }
+    @Override public java.lang.String getTimeDateFunctions() throws java.sql.SQLException { return Escapes.names(Escapes.TIMEDATE); }
     @Override public java.lang.String getSearchStringEscape() throws java.sql.SQLException { return ""; }
     @Override public java.lang.String getExtraNameCharacters() throws java.sql.SQLException { return ""; }
     @Override public boolean supportsAlterTableWithAddColumn() throws java.sql.SQLException { return false; }
