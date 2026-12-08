@@ -731,6 +731,8 @@ sub _query {
     my $commit_err;
     if (defined(my $why = $self->_rolled_back($q, $err))) {
         @$self{qw(in_tx tx_failed tx_tag)} = (0, 0, 'ROLLBACK');
+        # The link is gone too: the closed session holds no commit.
+        $self->{closed_in_tx} = 1 unless $self->{s};
         $commit_err = ROLLED_BACK_MSG . $why . ' (SQLSTATE 40000)'
                     . ($err ? '; then: ' . _strip_at($err) : '') . "\n";
     }
@@ -773,6 +775,19 @@ sub _query {
 # tags so far.
 sub _rolled_back {
     my ($self, $q, $err) = @_;
+    my $h = $q->{heads};
+    # #282: the link failed after a "COMMIT ignored" notice. The notice is
+    # the server's own word that it rolled back; bind it only where it can
+    # belong to a COMMIT of the text and to nothing else.
+    if ($err && !defined $q->{ignored} && $h && $q->{aligned}) {
+        if (defined $q->{after_notice} && $q->{ntags} == @$h) {
+            $q->{ignored} = $q->{after_notice};
+        }
+        elsif (defined $q->{notice} && ($h->[$q->{ntags}] // '') eq 'COMMIT') {
+            $q->{ignored} = $q->{notice};
+        }
+    }
+    return qq{the server ignored COMMIT ("$q->{ignored}")} if defined $q->{ignored};
     return undef unless defined $q->{rollback_tag} && $q->{aligned};
     return undef if !$err && $q->{ntags} != @{ $q->{heads} };
     return 'the server answered COMMIT with ROLLBACK';
@@ -801,8 +816,14 @@ sub _run_query {
     while (1) {
         my $r = $self->_next_type;
         $self->_read(4);      # 4-byte marker follows every control byte
+        # #282: a message other than a notice, a log or a tag belongs to a
+        # later statement: a notice from here on is not the COMMIT's.
+        $q->{after_commit} = 0 if $r !~ /[NLC]/;
         if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
             $self->{busy} = 0;
+            # #282: a "COMMIT ignored" notice after the last tag of the text
+            # can only belong to that COMMIT.
+            $q->{ignored} //= delete $q->{after_notice} if defined $q->{after_notice};
             # GH #5: the server is ready again, so the connection is back in sync
             # and a recorded containment refusal can now be surfaced.
             if (defined $self->{ext_refused}) {
@@ -813,6 +834,7 @@ sub _run_query {
             }
             $self->_body;
             push @results, $res if $res;    # rows but no tag (not seen live)
+            Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
             return \@results;
         }
         elsif ($r eq 'I') {
@@ -868,15 +890,20 @@ sub _run_query {
             my $tag = $self->_body;
             $tag =~ s/\0.*$//s;
             $self->_note_tx_tag($tag);
+            my ($th) = split ' ', uc $tag;
+            $self->_commit_notice($q, $th // '');
             $self->_check_commit_tag($q, $tag);
+            $q->{after_commit} = ($th // '') eq 'COMMIT' ? 1 : 0;
             if ($tag eq '*ABORT STATE*') {
                 # #237: the server ignored this statement in a failed
                 # transaction. It must never read as success. Normally the
                 # driver refuses the statement before the send; this catches
                 # a failed transaction that the driver did not see (for
                 # example an NZPLSQL procedure that caught its own error).
-                $self->_drain_to_ready;
-                Carp::croak('the server ignored the statement: ' . ABORTED_MSG);
+                # #282: read on to 'Z' (the raise comes there): a later
+                # COMMIT of the text ends the transaction on the server, with
+                # a "COMMIT ignored" notice, and its tag must reach the state.
+                $q->{abort_state} = 1;
             }
             my $count = -1;
             if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
@@ -896,6 +923,7 @@ sub _run_query {
             my $emsg = $self->_body;
             $emsg =~ s/\0.*$//s;
             $emsg =~ s/^\s+|\s+$//g;
+            $self->_commit_notice($q, '');    # #282: the notice ends with its statement
             # #237: an error inside a transaction aborts it on the server.
             $self->{tx_failed} = 1 if $self->{in_tx};
             $self->{server_error} = 1;
@@ -903,7 +931,18 @@ sub _run_query {
             $self->_drain_to_ready;
             Carp::croak($emsg);
         }
-        elsif ($r =~ /[NPL]/) { $self->_body }    # notice / portal / log
+        elsif ($r eq 'N') {
+            # #282: NPS answers the COMMIT of a transaction that the server
+            # aborted with this notice and the tag COMMIT, and rolls back.
+            (my $n = $self->_body) =~ s/\0.*$//s;
+            if ($n =~ /COMMIT ignored/i) {
+                $n =~ s/^\s*NOTICE:\s*//;
+                $n =~ s/^\s+|\s+$//g;
+                $q->{notice} = $n;
+                $q->{after_notice} = $n if $q->{after_commit};
+            }
+        }
+        elsif ($r =~ /[PL]/) { $self->_body }    # portal / log
         # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
         elsif ($r eq 'u') { $unload_fh = $self->_ext_unload_init }
         elsif ($r eq 'U') {
@@ -1019,6 +1058,25 @@ sub _recover_drain {
     warn "smartwire: WARNING - the cancelled statement did not end within $DRAIN_SECONDS s; "
        . "closing the connection\n";
     $self->_close_quietly;
+}
+
+# #282: bind a "COMMIT ignored" notice to its COMMIT, at the tag or error
+# that ends a statement ($th: the first word of the tag, '' for an error).
+# A notice before the tag belongs to that statement: it counts when the tag
+# is COMMIT. A notice right after a COMMIT tag belongs to that COMMIT, unless
+# the statement that ends now could send such a notice itself (a COMMIT, or
+# a SELECT, CALL or EXECUTE that runs a procedure) or the count is not known:
+# then the driver misses it, and never invents a 40000.
+sub _commit_notice {
+    my ($self, $q, $th) = @_;
+    my $before = delete $q->{notice};
+    my $after  = delete $q->{after_notice};
+    if (defined $before && $th eq 'COMMIT') { $q->{ignored} //= $before; return }
+    return unless defined $after;
+    my $h = $q->{heads};
+    my $head = $h && $q->{aligned} ? $h->[$q->{ntags}] : undef;
+    $q->{ignored} //= $after
+        if defined $head && $head ne '' && $head !~ /\A(?:SELECT|CALL|EXEC|EXECUTE|WITH|COMMIT)\z/;
 }
 
 # #256: step the statement count with each command tag, and note a COMMIT
