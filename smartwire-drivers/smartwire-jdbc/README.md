@@ -253,11 +253,9 @@ error. The batch runs the loop when:
   NCHAR/NVARCHAR text that is not in Unicode NFC;
 - the transaction already failed (the loop gives SQLSTATE 25P02 as before).
 
-The column types are cached per connection. A CREATE, ALTER, DROP, RENAME
-or SET statement of the same connection clears the cache, and so does a
-failed load. DDL from another session is not seen until then. A batch that
-then fails is reported and loads nothing, and the next batch reads the
-catalog again.
+The driver reads the column types from `_v_relation_column` for every
+batch (one small catalog query), so the next batch sees a change of the table.
+The driver does not cache them: a stale type is not sure to fail the load.
 
 ## One-click DBeaver setup
 

@@ -245,6 +245,17 @@ public class Batch184E2E {
             System.out.println("    [" + h + "] message: " + e.getMessage());
         }
         check(h, "all-or-nothing: no load counted", ExtBatch.LOADS.get() == before, "");
+        // The README claim: the loop refuses the same too-long value (no silent cut), after the rows before it.
+        try (Connection loop = DriverManager.getConnection(base, props)) {
+            try {
+                batch(loop, "INSERT INTO SW184_A VALUES (?, ?)", rows);
+                fail(h, "all-or-nothing: the loop took the too-long value");
+            } catch (BatchUpdateException e) {
+                check(h, "all-or-nothing: the loop stops at row 38 with 37 rows committed",
+                    e.getUpdateCounts().length == 37 && count(loop, "SW184_A") == 37, e.getMessage());
+            }
+            exec(loop, "TRUNCATE TABLE SW184_A");
+        }
         check(h, "all-or-nothing: nothing was loaded", count(fast, "SW184_A") == 0, "");
         check(h, "all-or-nothing: the session works", count(fast, "SW184_A") == 0 && !fast.isClosed(), "");
         // 10 000 rows with the bad row first: the server aborts while the driver

@@ -76,7 +76,14 @@ final class ExtBatch {
         boolean word(String w) {
             blanks();
             int e = i + w.length();
-            if (e > s.length() || !s.regionMatches(true, i, w, 0, w.length())) return false;
+            if (e > s.length()) return false;
+            // ASCII only (review L2): regionMatches(true, ...) also matches a
+            // dotless i or a long s, which the server does not read as a keyword.
+            for (int k = 0; k < w.length(); k++) {
+                char c = s.charAt(i + k);
+                if (c >= 'a' && c <= 'z') c = (char) (c - 32);
+                if (c != w.charAt(k)) return false;
+            }
             if (e < s.length() && isIdentPart(s.charAt(e))) return false;
             i = e; return true;
         }
@@ -403,41 +410,30 @@ final class ExtBatch {
 
     // ---- the catalog --------------------------------------------------------
 
-    private static final Pattern DDL = Pattern.compile("(?i)\\b(ALTER|DROP|CREATE|RENAME|SET)\\b");
-
-    /** True when a statement text may change a table (over-matches; a false hit only costs one catalog read). */
-    static boolean mayChangeCatalog(String sql) { return sql != null && DDL.matcher(sql).find(); }
-
     /**
      * The target columns of the shape in parameter order, from the catalog
-     * view _v_relation_column (cached per connection), or null when the loop
+     * view _v_relation_column, or null when the loop
      * must run: the table is not a table of the current database (a view, a
      * synonym, another database, a missing table), a listed column is not
      * in it, the column count does not match, or a target column has a type
      * the fast path does not prove.
      */
     static List<Col> targets(SmartWireConnection c, Shape s) throws java.io.IOException, java.sql.SQLException {
-        String schema = s.schemaKey;
-        if (schema == null) {
-            biz.smartassociates.smartwire.jdbc.proto.WireConnection.Result r = c.metaQuery("SELECT CURRENT_SCHEMA");
-            if (r == null || r.rows.size() != 1 || r.rows.get(0)[0] == null) return null;
-            schema = r.rows.get(0)[0];
-        }
-        String key = schema + "\u0000" + s.tableKey;
-        List<Col> all = c.extBatchColumns.get(key);
-        if (all == null) {
-            biz.smartassociates.smartwire.jdbc.proto.WireConnection.Result r = c.metaQuery(
-                "SELECT ATTNAME, FORMAT_TYPE FROM _V_RELATION_COLUMN WHERE TYPE IN ('TABLE', 'TEMP TABLE') AND SCHEMA = '"
-                + lit(schema) + "' AND NAME = '" + lit(s.tableKey) + "' ORDER BY ATTNUM");
-            if (r == null || r.rows.isEmpty()) return null;
-            all = new ArrayList<>();
-            Set<String> seen = new HashSet<>();
-            for (String[] row : r.rows) {
-                if (row.length < 2 || row[0] == null || !seen.add(row[0])) return null;
-                Col k = col(row[0], row[1]);
-                all.add(k != null ? k : new Col(row[0], null, row[1], 0));   // kind null: not proven
-            }
-            c.extBatchColumns.put(key, all);
+        // Read for every batch, never cached (review M1): a cached type can be
+        // stale after a rollback of DDL, a procedure, or DDL of another
+        // session, and a load with a wrong type is not sure to fail. One small
+        // catalog query costs little next to the load.
+        String schema = s.schemaKey == null ? "CURRENT_SCHEMA" : "'" + lit(s.schemaKey) + "'";
+        biz.smartassociates.smartwire.jdbc.proto.WireConnection.Result r = c.metaQuery(
+            "SELECT ATTNAME, FORMAT_TYPE FROM _V_RELATION_COLUMN WHERE TYPE IN ('TABLE', 'TEMP TABLE') AND SCHEMA = "
+            + schema + " AND NAME = '" + lit(s.tableKey) + "' ORDER BY ATTNUM");
+        if (r == null || r.rows.isEmpty()) return null;
+        List<Col> all = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String[] row : r.rows) {
+            if (row.length < 2 || row[0] == null || !seen.add(row[0])) return null;
+            Col k = col(row[0], row[1]);
+            all.add(k != null ? k : new Col(row[0], null, row[1], 0));   // kind null: not proven
         }
         List<Col> t;
         if (s.columnKeys == null) {

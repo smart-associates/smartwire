@@ -55,7 +55,9 @@ public class ExtBatch184Test {
                 "UPDATE t SET a = ?",
                 "INSERT INTO t VALUES (?, ?",
                 "INSERT INTO t VALUES (?)) ",
-                "WITH x AS (SELECT 1) INSERT INTO t VALUES (?)"})
+                "WITH x AS (SELECT 1) INSERT INTO t VALUES (?)",
+                "\u0131nsert \u0131nto t valueS (?)",          // review L2: dotless i is not a keyword letter
+                "INSERT INTO t VALUE\u017f (?)"})
             expect("shape refused: " + no, ExtBatch.parse(no) == null, String.valueOf(ExtBatch.parse(no)));
     }
 

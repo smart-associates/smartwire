@@ -272,7 +272,6 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         try {
             count = runLoad(ExtBatch.loadSql(fastShape, cols, load.token()), load);
         } catch (SQLException e) {
-            conn.extBatchColumns.clear();   // a changed table can be the cause; read the catalog again
             String why = conn.isClosed()
                 ? "the batch load of " + n + " rows failed and the connection is closed; whether the rows were loaded is not known"
                 : "the batch load of " + n + " rows failed, none of the " + n + " rows was loaded (MAXERRORS 1)"
@@ -283,7 +282,6 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         }
         if (count != n || !load.served()) {
             // Never read as success. In a transaction, commit() must not keep it.
-            conn.extBatchColumns.clear();
             conn.markTransactionFailed();
             throw new BatchUpdateException("the batch load of " + n + " rows reported " + count + " row(s)"
                 + (load.served() ? "" : " and the server never asked for the rows")

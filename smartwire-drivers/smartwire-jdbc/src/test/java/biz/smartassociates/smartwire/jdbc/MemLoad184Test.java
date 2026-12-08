@@ -24,6 +24,8 @@ public class MemLoad184Test {
             served(logs);
             otherName(logs);
             fileNamedLikeToken(logs);
+            secondRequest(logs);
+            unloadRefused(logs);
         } finally {
             try (var s = Files.list(logs)) { s.forEach(p -> p.toFile().delete()); }
             Files.deleteIfExists(logs);
@@ -95,6 +97,44 @@ public class MemLoad184Test {
         finally { w.setMemLoad(null); }
         String sent = new String(f.sentBytes(), StandardCharsets.ISO_8859_1);
         expect("token equal to a path: memory bytes sent, the file not read", sent.contains("9\n") && !sent.contains("secret"), sent);
+    }
+
+    /** A second 'l' for the same token: refused, the rows go up once only. */
+    static void secondRequest(Path logs) throws Exception {
+        String token = "swmem-2222";
+        FakeWire f = new FakeWire();
+        f.l(token, 64).l(token, 64).Z();
+        WireConnection w = f.wire();
+        WireConnection.MemLoad m = new WireConnection.MemLoad(token, "77\n".getBytes(StandardCharsets.US_ASCII));
+        w.setMemLoad(m);
+        try { w.query("INSERT INTO t SELECT * FROM EXTERNAL '" + token + "' (a INT)"); fail("second request: no exception"); }
+        catch (IOException e) { expect("second request: refused", e.getMessage().contains("not the in-memory load"), e.getMessage()); }
+        finally { w.setMemLoad(null); }
+        String sent = new String(f.sentBytes(), StandardCharsets.ISO_8859_1);
+        expect("second request: the rows went up once", sent.indexOf("77\n") >= 0 && sent.indexOf("77\n") == sent.lastIndexOf("77\n"), sent);
+    }
+
+    /** An unload ('u') during an in-memory load: no file is created, the statement fails at 'Z'. */
+    static void unloadRefused(Path logs) throws Exception {
+        Path target = logs.resolve("unload184.txt");
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream d = new java.io.DataOutputStream(b);
+        d.write('u'); d.writeInt(-1);
+        d.write(new byte[10]); d.write(new byte[16]);
+        byte[] name = target.toString().getBytes(StandardCharsets.UTF_8);
+        d.writeInt(name.length); d.write(name);
+        d.write('U'); d.writeInt(-1); d.writeInt(0);
+        d.writeInt(1); d.writeInt(3); d.write("x|y".getBytes(StandardCharsets.US_ASCII));
+        d.writeInt(3);
+        FakeWire f = new FakeWire();
+        f.raw(b.toByteArray()).C("SELECT").Z();
+        WireConnection w = f.wire();
+        w.setMemLoad(new WireConnection.MemLoad("swmem-3333", new byte[0]));
+        try { w.query("CREATE EXTERNAL TABLE x ..."); fail("unload: no exception"); }
+        catch (IOException e) { expect("unload during a memory load: refused at 'Z'", e.getMessage().contains("during an in-memory batch load"), e.getMessage()); }
+        finally { w.setMemLoad(null); }
+        expect("unload during a memory load: no file", !Files.exists(target), target.toString());
+        expect("unload during a memory load: the session stays in step", w.isOpen(), "");
     }
 
     static void expect(String what, boolean ok, String got) {

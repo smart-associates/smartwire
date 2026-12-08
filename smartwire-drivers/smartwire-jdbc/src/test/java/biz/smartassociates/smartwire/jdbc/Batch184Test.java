@@ -17,22 +17,27 @@ public class Batch184Test {
     static final String TOKEN = "swmem-0000000000000000000000000000184a";
     static final String SQL = "INSERT INTO t (a, b) VALUES (?, ?)";
 
+    static java.nio.file.Path FILE;
+
     public static void main(String[] args) throws Exception {
         ExtBatch.tokenForTests = TOKEN;
+        FILE = java.nio.file.Files.createTempFile("sw184", ".txt");
+        java.nio.file.Files.write(FILE, "filerow184\n".getBytes(StandardCharsets.US_ASCII));
+        FILE.toFile().deleteOnExit();
         offByDefault();
         fastPath();
         loadError();
         loadErrorInTransaction();
         countMismatch();
+        neverServed();
         fallbacks();
         snapshot();
         property();
         System.out.println("[OK] Batch184Test: " + checks + " checks passed");
     }
 
-    /** The catalog answers: current schema, then the columns of T. */
+    /** The catalog answer: the columns of T (one query per batch, no cache: review M1). */
     static FakeWire catalog(FakeWire f, String... nameType) throws Exception {
-        f.select("CURRENT_SCHEMA", "ADMIN").Z();
         f.P().T("ATTNAME", "FORMAT_TYPE");
         for (int i = 0; i < nameType.length; i += 2) f.D(nameType[i], nameType[i + 1]);
         return f.C("SELECT").Z();
@@ -66,8 +71,10 @@ public class Batch184Test {
         FakeWire f = new FakeWire();
         catalog(f, "A", "INTEGER", "B", "CHARACTER VARYING(5)", "C", "DATE");
         f.l(TOKEN, 1024).e("/tmp", "T.DB", 1, "number of records loaded:    2\n").C("INSERT 0 2").Z();
-        f.select("CURRENT_SCHEMA", "ADMIN").Z();
+        catalog(f, "A", "INTEGER", "B", "CHARACTER VARYING(5)");
         f.l(TOKEN, 1024).C("INSERT 0 1").Z();
+        // A file load after the fast path: the MemLoad is gone, so the file is served.
+        f.l(FILE.toString(), 1024).C("INSERT 0 1").Z();
         SmartWireConnection c = conn(f, true);
         try (PreparedStatement ps = c.prepareStatement(SQL)) {
             ps.setInt(1, 1); ps.setString(2, "a|b"); ps.addBatch();
@@ -76,7 +83,7 @@ public class Batch184Test {
             expect("fast: counts [1, 1]", Arrays.equals(n, new int[]{1, 1}), Arrays.toString(n));
             String s = sent(f);
             expect("fast: the catalog query names the table and the schema",
-                s.contains("FROM _V_RELATION_COLUMN WHERE TYPE IN ('TABLE', 'TEMP TABLE') AND SCHEMA = 'ADMIN' AND NAME = 'T' ORDER BY ATTNUM"), s);
+                s.contains("FROM _V_RELATION_COLUMN WHERE TYPE IN ('TABLE', 'TEMP TABLE') AND SCHEMA = CURRENT_SCHEMA AND NAME = 'T' ORDER BY ATTNUM"), s);
             expect("fast: one load statement with the target columns as written and their types",
                 s.contains("INSERT INTO t (a, b) SELECT * FROM EXTERNAL '" + TOKEN + "' (C1 INTEGER, C2 CHARACTER VARYING(5)) USING (REMOTESOURCE 'odbc'"), s);
             expect("fast: the rows went up as one DATA block", s.contains("1|a\\|b\nNULL|\n"), s);
@@ -84,8 +91,10 @@ public class Batch184Test {
             ps.setInt(1, 3); ps.setString(2, "z"); ps.addBatch();
             n = ps.executeBatch();
             expect("fast: second batch [1]", Arrays.equals(n, new int[]{1}), Arrays.toString(n));
-            expect("fast: the second batch used the cached columns", sent(f).split("_V_RELATION_COLUMN", -1).length == 2, "");
+            expect("fast: the second batch read the catalog again", sent(f).split("_V_RELATION_COLUMN", -1).length == 3, "");
             expect("fast: the batch is empty after executeBatch", ps.executeBatch().length == 0, "");
+            try (Statement st = c.createStatement()) { st.execute("INSERT INTO t SELECT * FROM EXTERNAL '" + FILE + "' (a INT)"); }
+            expect("fast: a later file load reads its file (the in-memory load is not registered any more)", sent(f).contains("filerow184"), sent(f));
         }
     }
 
@@ -162,6 +171,20 @@ public class Batch184Test {
         }
     }
 
+    /** The server answers the load with a row count but never asked for the rows: not success. */
+    static void neverServed() throws Exception {
+        FakeWire f = new FakeWire();
+        catalog(f, "A", "INTEGER", "B", "CHARACTER VARYING(5)");
+        f.C("INSERT 0 1").Z();
+        try (PreparedStatement ps = conn(f, true).prepareStatement(SQL)) {
+            ps.setInt(1, 1); ps.setString(2, "a"); ps.addBatch();
+            try { ps.executeBatch(); fail("never served: no exception"); }
+            catch (BatchUpdateException e) {
+                expect("never served: the error says the server never asked for the rows", e.getMessage().contains("never asked for the rows"), e.getMessage());
+            }
+        }
+    }
+
     /** Each case runs the #138 loop: the row INSERTs go out, no load. */
     static void fallbacks() throws Exception {
         // A String for an INTEGER column.
@@ -190,6 +213,15 @@ public class Batch184Test {
             ps.setInt(1, 1); ps.setString(2, "a"); ps.addBatch();
             ps.executeBatch();
             expect("fallback no table: the loop ran", sent(h).contains("VALUES ( 1, 'a')") && !sent(h).contains("EXTERNAL"), sent(h));
+        }
+        // The same column name twice in the catalog answer (it is not one table): the loop.
+        FakeWire d = new FakeWire();
+        catalog(d, "A", "INTEGER", "B", "CHARACTER VARYING(5)", "A", "INTEGER");
+        d.C("INSERT 0 1").Z();
+        try (PreparedStatement ps = conn(d, true).prepareStatement(SQL)) {
+            ps.setInt(1, 1); ps.setString(2, "a"); ps.addBatch();
+            ps.executeBatch();
+            expect("fallback duplicate column: the loop ran", sent(d).contains("VALUES ( 1, 'a')") && !sent(d).contains("EXTERNAL"), sent(d));
         }
         // A column of the list that the table does not have: the loop gives the server error.
         FakeWire k = new FakeWire();

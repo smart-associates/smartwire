@@ -43,10 +43,6 @@ final class SmartWireConnection implements Connection {
     final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
     /** #184: the batch fast path is on (connection property batchExternalTable; default off). */
     boolean batchExternalTable;
-    /** #184: the catalog columns per "schema NUL table" for the batch fast path.
-     *  Cleared by a statement of this connection that can change a table
-     *  (see ExtBatch.mayChangeCatalog) and by a failed fast-path load. */
-    final java.util.Map<String, java.util.List<ExtBatch.Col>> extBatchColumns = new java.util.concurrent.ConcurrentHashMap<>();
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -600,8 +596,6 @@ final class SmartWireConnection implements Connection {
      */
     WireConnection.Result statementQuery(String sql) throws IOException, SQLException {
         statementNotices = java.util.Collections.emptyList();   // #151: a refused statement has none
-        // #184: DDL of this connection can change a table; read the catalog again.
-        if (!extBatchColumns.isEmpty() && ExtBatch.mayChangeCatalog(sql)) extBatchColumns.clear();
         if (txFailed && isCommit(sql)) {
             // A COMMIT of a failed transaction would answer "COMMIT" and roll
             // back on the server. As SQL text it acts as commit() does: send
