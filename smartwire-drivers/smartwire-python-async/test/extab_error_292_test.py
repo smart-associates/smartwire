@@ -75,6 +75,7 @@ class FakeNps:
         self.path, self.mode, self.block, self.log_dir = path, mode, block, log_dir
         self.frames = []
         self.blocks = 0
+        self.raw = b""
         self.cancels = []        # loop time of each cancel request
         self.closed = asyncio.Event()
         self.release = asyncio.Event()
@@ -113,6 +114,9 @@ class FakeNps:
                                      + i32(9) + b"load log\n" + i32(0)
                                      + error(ROLLED_BACK) + ready())
                         await writer.drain()
+                elif sql.startswith("RAW"):
+                    writer.write(self.raw)               # raw bytes, then silence
+                    await writer.drain()
                 elif sql == "SLOW":
                     await self.release.wait()
                     writer.write(command("SELECT 1"))
@@ -322,11 +326,97 @@ async def t_second_failure_replaces_guard():
         sw._DRAIN_SECONDS = saved
 
 
+async def t_x_without_load_frame_raises():
+    """'x' with no load frame sent keeps the old error."""
+    nps = FakeNps()
+    nps.raw = b"x" + MARK + MARK
+    async with Session(nps) as conn:
+        msg = await failure(conn, "RAW")
+        check("cancelled by server (parser abort)" in msg, f"x alone raises: {msg}")
+
+
+async def t_x_after_unload_refusal_does_not_hang():
+    """An unload refusal sends no ERROR frame and starts no guard. A real 'x'
+    then silence must end with an error, not block for ever."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        root = os.path.join(tmp, "root")
+        os.mkdir(root)
+        p = os.path.join(tmp, "outside.out").encode()
+        nps = FakeNps()
+        nps.raw = (b"u" + MARK + b"\0" * 26 + i32(len(p)) + p + b"x" + MARK + MARK)
+        async with Session(nps, local_data_dir=root) as conn:
+            check(conn._load_guard is None, "no guard before the statement")
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            msg = await failure(conn, "RAW")
+            check("parser abort" in msg, f"unload refusal then x: {msg}")
+            check(loop.time() - t0 < 5, "it did not wait for the silent server")
+
+
+async def t_wait_for_timeout_while_guard_runs():
+    saved, sw._DRAIN_SECONDS = sw._DRAIN_SECONDS, 1.0
+    nps = FakeNps(mode="silent")
+    try:
+        async with Session(nps) as conn:
+            try:
+                await asyncio.wait_for(conn.query("LOAD 1"), 0.3)
+                check(False, "the timeout must fire")
+            except asyncio.TimeoutError:
+                pass
+            for _ in range(60):                             # the drain ends and closes
+                if conn._closed:
+                    break
+                await asyncio.sleep(0.1)
+            check(conn._closed, "the connection is closed after the drain")
+            check(conn._load_guard is None, "no guard is left")
+            check(len(nps.cancels) >= 1, "a cancel was sent first (#188)")
+            others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+                      and not t.done() and "_load_guard_run" in repr(t)]
+            check(not others, f"no guard task is left: {others}")
+    finally:
+        sw._DRAIN_SECONDS = saved
+
+
+async def t_close_while_guard_runs():
+    saved, sw._DRAIN_SECONDS = sw._DRAIN_SECONDS, 1.0
+    nps = FakeNps(mode="silent")
+    try:
+        async with Session(nps) as conn:
+            task = asyncio.ensure_future(conn.query("LOAD 1"))
+            await asyncio.sleep(0.3)
+            await asyncio.wait_for(conn.close(), 8)
+            check(conn._closed and conn._load_guard is None, "closed, and no guard is left")
+            try:
+                await asyncio.wait_for(task, 5)
+            except (SmartWireError, asyncio.CancelledError):
+                pass
+            others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+                      and not t.done() and "_load_guard_run" in repr(t)]
+            check(not others, f"no guard task is left: {others}")
+    finally:
+        sw._DRAIN_SECONDS = saved
+
+
+async def t_no_stale_reason_after_success():
+    nps = FakeNps()
+    async with Session(nps) as conn:
+        await failure(conn)
+        res = await asyncio.wait_for(conn.query("SELECT 1"), 5)
+        check(res.command_tag == "SELECT 1", "a statement that succeeds after a failure")
+        check(conn._ext_load_error is None and conn._ext_refused is None, "no stale reason")
+        res = await asyncio.wait_for(conn.query("SELECT 2"), 5)
+        check(res.command_tag == "SELECT 1", "and again, with no error")
+
+
 async def main():
     logging.disable(logging.NOTSET)
     for t in (t_missing_file, t_refused_path, t_read_error_mid_file, t_transaction_failed,
               t_guard_cancels_then_closes, t_guard_without_key,
-              t_guard_stops_at_z_and_never_acts_later, t_second_failure_replaces_guard):
+              t_guard_stops_at_z_and_never_acts_later, t_second_failure_replaces_guard,
+              t_x_without_load_frame_raises, t_x_after_unload_refusal_does_not_hang,
+              t_wait_for_timeout_while_guard_runs, t_close_while_guard_runs,
+              t_no_stale_reason_after_success):
         await t()
     print(f"ok extab_error_292_test: {checks} checks")
 

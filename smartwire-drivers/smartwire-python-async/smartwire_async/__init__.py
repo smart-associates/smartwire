@@ -1112,7 +1112,7 @@ class Connection:
                         self._ext_refused = None
                         raise SmartWireError(f"external table load failed: {load_error}"
                                              f"{'; also: ' + refused if refused else ''};"
-                                             " the server sent no error")
+                                             " the server sent no error", results=results)
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
@@ -1235,10 +1235,12 @@ class Connection:
                     await self._ext_load_file()
                 elif ch == "x":
                     await self._read_n(4)
-                    if self._ext_load_error is None and self._ext_refused is None:
+                    if self._load_guard is None and self._ext_load_error is None:
                         raise SmartWireError("external table: cancelled by server (parser abort)")
                     # #292: the answer to our ERROR frame is 'x', 'e', 'E',
-                    # 'Z'. Read on: stopping here leaves the rest in the
+                    # 'Z'. Read on only then (a guard runs): an unload refusal
+                    # sends no frame and has no guard, so a silent server would
+                    # block for ever. Read on: stopping here leaves the rest in the
                     # stream and costs the connection.
                 elif ch == "e":
                     await self._ext_receive_log()
