@@ -53,6 +53,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.KerberosMutualAuthTest
   biz.smartassociates.smartwire.jdbc.SessionSettingsTest
   biz.smartassociates.smartwire.jdbc.Binary331Test
+  biz.smartassociates.smartwire.jdbc.Meta347Test
   biz.smartassociates.smartwire.jdbc.Props348Test
 )
 
@@ -100,6 +101,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta281E2E:SMARTWIRE_TEST_HOSTS"
   # #331: all 256 byte values written with setBytes and read back with getBytes, getObject and getString.
   "biz.smartassociates.smartwire.jdbc.Binary331E2E:SMARTWIRE_TEST_HOSTS"
+  # #347: SW347_CASE and "sw347_case" stay apart in getTables, getColumns and getPrimaryKeys.
+  "biz.smartassociates.smartwire.jdbc.Meta347E2E:SMARTWIRE_TEST_HOSTS"
   # #348: lower-case security keys act as the canonical key; an unknown key fails with HY024.
   "biz.smartassociates.smartwire.jdbc.Props348E2E:SMARTWIRE_TEST_HOSTS"
 )
