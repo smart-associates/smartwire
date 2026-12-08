@@ -241,7 +241,7 @@ jobs:
           EOF
       - name: renamed dialect resolves, old namespace gone
         run: |
-          pip install sqlalchemy scramp looseversion
+          pip install sqlalchemy scramp looseversion alembic
           pip install --no-deps smartwire-drivers/smartwire-python/wheels/*.whl \
                                 smartwire-drivers/smartwire-sqlalchemy/wheels/smartwire_sqlalchemy-*.whl
           python - <<'EOF'
@@ -263,6 +263,14 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/null_numeric_338_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/reflection_339_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reflection_names_432_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/types_ddl_433_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/multivalues_434_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/timetz_enum_435_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/distinct_on_498_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/bind_casts_499_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/alembic_497_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
