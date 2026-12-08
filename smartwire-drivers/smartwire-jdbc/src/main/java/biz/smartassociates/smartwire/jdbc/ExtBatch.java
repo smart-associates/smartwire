@@ -45,6 +45,9 @@ import java.util.regex.Pattern;
 final class ExtBatch {
     private ExtBatch() {}
 
+    /** The number of fast-path loads that succeeded in this JVM (diagnostics; the live test reads it). */
+    static final java.util.concurrent.atomic.AtomicLong LOADS = new java.util.concurrent.atomic.AtomicLong();
+
     // ---- SQL shape ------------------------------------------------------------
 
     /** The parts of {@code INSERT INTO t [(cols)] VALUES (?, ..., ?)}. */
@@ -274,7 +277,12 @@ final class ExtBatch {
                 else {
                     switch (col.kind) {
                         case CHAR: case VARCHAR: b = text(v, latin9); break;
-                        case NCHAR: case NVARCHAR: b = text(v, utf8); break;
+                        case NCHAR: case NVARCHAR:
+                            // NPS refuses text that is not NFC on both paths (live
+                            // 7.2 and 11.2); the loop runs and gives its own error.
+                            b = v instanceof String && !java.text.Normalizer.isNormalized((String) v, java.text.Normalizer.Form.NFC)
+                                ? null : text(v, utf8);
+                            break;
                         default: {
                             String t = scalar(col, v);
                             b = t == null ? null : t.getBytes(StandardCharsets.US_ASCII);

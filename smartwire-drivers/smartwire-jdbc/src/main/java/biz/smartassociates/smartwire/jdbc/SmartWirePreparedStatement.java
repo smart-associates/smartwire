@@ -290,6 +290,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                 + (conn.getAutoCommit() ? "; in auto-commit mode the server committed what it loaded"
                     : "; the driver marked the transaction failed, call rollback()"), "HY000", 0, new int[0]);
         }
+        ExtBatch.LOADS.incrementAndGet();
         int[] ones = new int[n];
         java.util.Arrays.fill(ones, 1);
         return ones;

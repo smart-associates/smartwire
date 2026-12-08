@@ -111,9 +111,9 @@ public class ExtBatch184Test {
         enc("CR and LF", "CHARACTER VARYING(9)", "l1\nl2\rx", "l1\\\nl2\\\rx", a);
         enc("tab and 0x01", "CHARACTER VARYING(9)", "t\tx\u0001", "t\tx\u0001", a);
         // LATIN9 for CHAR/VARCHAR, UTF-8 for NCHAR/NVARCHAR.
-        enc("VARCHAR euro and e-acute as LATIN9", "CHARACTER VARYING(9)", "€é", "€é", LATIN9);
-        enc("CHAR as LATIN9", "CHARACTER(5)", " é", " é", LATIN9);
-        enc("NVARCHAR as UTF-8, non-BMP too", "NATIONAL CHARACTER VARYING(9)", "x😀€", "x😀€", StandardCharsets.UTF_8);
+        enc("VARCHAR euro and e-acute as LATIN9", "CHARACTER VARYING(9)", "\u20ac\u00e9", "\u20ac\u00e9", LATIN9);
+        enc("CHAR as LATIN9", "CHARACTER(5)", " \u00e9", " \u00e9", LATIN9);
+        enc("NVARCHAR as UTF-8, non-BMP too", "NATIONAL CHARACTER VARYING(9)", "x\ud83d\ude00\u20ac", "x\ud83d\ude00\u20ac", StandardCharsets.UTF_8);
         // Numbers.
         enc("BIGINT max", "BIGINT", Long.MAX_VALUE, "9223372036854775807", a);
         enc("BIGINT min", "BIGINT", Long.MIN_VALUE, "-9223372036854775808", a);
@@ -145,9 +145,12 @@ public class ExtBatch184Test {
     }
 
     static void fallbacks() {
-        loop("VARCHAR with a character outside LATIN9", "CHARACTER VARYING(9)", "Ā");
-        loop("VARCHAR with a non-BMP character", "CHARACTER VARYING(9)", "😀");
+        loop("VARCHAR with a character outside LATIN9", "CHARACTER VARYING(9)", "\u0100");
+        loop("VARCHAR with a non-BMP character", "CHARACTER VARYING(9)", "\ud83d\ude00");
         loop("NVARCHAR with a lone surrogate", "NATIONAL CHARACTER VARYING(9)", "a\uD800b");
+        // NPS refuses text that is not NFC in both paths (live, 11.2 and 7.2); the loop gives its error.
+        loop("NVARCHAR not in NFC (e + combining acute)", "NATIONAL CHARACTER VARYING(9)", "e\u0301");
+        loop("NCHAR not in NFC", "NATIONAL CHARACTER(5)", "e\u0301");
         loop("NUMERIC that needs rounding", "NUMERIC(12,3)", new BigDecimal("1.2345"));
         loop("NUMERIC from Double", "NUMERIC(12,3)", 1.5);
         loop("NUMERIC from String", "NUMERIC(12,3)", "1.5");

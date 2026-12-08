@@ -196,7 +196,68 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
 What is not implemented throws a clear exception naming the method, never a
 silent wrong answer. The current edges are scrollable cursors and updatable
 result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
-time, so a large load is faster with an external table.
+time by default. For a large INSERT batch, see the opt-in fast path below.
+
+## Batch fast path (opt-in, `batchExternalTable=true`)
+
+By default a `PreparedStatement` batch runs one INSERT per row (#138). With
+the connection property `batchExternalTable=true`, the driver sends a batch
+of `INSERT INTO t [(cols)] VALUES (?, ..., ?)` as ONE external-table load
+(#184). The rows go from memory over the session socket. The driver reads
+and writes no file, also not the `.nzlog` and `.nzbad` files.
+
+```
+jdbc:smartwire://nps-host:5480/DEV?user=u&batchExternalTable=true
+```
+
+Measured on the lab appliances (2026-12-08), narrow rows (INTEGER,
+VARCHAR(20), NUMERIC(12,3)):
+
+| Rows | Mode | NPS 11.2 loop | NPS 11.2 fast | NPS 7.2 loop | NPS 7.2 fast |
+|---|---|---|---|---|---|
+| 200 | auto-commit | 7.0 s | 0.42 s | 13.2 s | 0.78 s |
+| 10 000 | one transaction | 83.5 s | 0.22 s | 274.9 s | 0.24 s |
+
+What changes with the property on:
+
+- **All or nothing.** One bad row loads no row of the batch (MAXERRORS 1).
+  `executeBatch` throws `BatchUpdateException` with no update counts. The
+  message has the server error and the rejected-row lines of the `.nzlog`.
+  The loop instead stops at the bad row, and in auto-commit mode the rows
+  before it stay committed.
+- **Update counts.** A successful batch returns 1 for each row.
+- **Transactions.** In manual-commit mode the load runs in the transaction
+  (#140). A failed load marks the transaction failed: the next statement gets
+  SQLSTATE 25P02 and `commit()` rolls back. The query timeout and `cancel()`
+  work as for one statement (#188).
+- **Wider value range.** The loop cannot store some extreme REAL and DOUBLE
+  values (for example `Float.MAX_VALUE` or `Double.MAX_VALUE`: NPS refuses
+  the literal). The fast path stores them exactly.
+
+The driver uses the fast path only when it can prove that every value loads
+exactly as the loop would store it. Else the batch runs the loop, with no
+error. The batch runs the loop when:
+
+- the SQL is any other shape: a literal, a comment, more than one row, a
+  three-part name, `RETURNING`, a second statement;
+- the table is not a table or temporary table of the current database in
+  `_v_relation_column` (a view, a synonym, another database), or a listed
+  column is not in it;
+- a target column has a type other than BYTEINT, SMALLINT, INTEGER, BIGINT,
+  NUMERIC, REAL, DOUBLE PRECISION, BOOLEAN, DATE, TIME, TIMESTAMP, CHAR,
+  VARCHAR, NCHAR or NVARCHAR;
+- a value has a Java class that is not proven for its column (for example a
+  String for an INTEGER, a Double for a REAL or a NUMERIC, a Timestamp for a
+  DATE), a NUMERIC value that needs rounding, a TIMESTAMP with nanoseconds,
+  a year outside 1 to 9999, a CHAR/VARCHAR character outside LATIN9, or
+  NCHAR/NVARCHAR text that is not in Unicode NFC;
+- the transaction already failed (the loop gives SQLSTATE 25P02 as before).
+
+The column types are cached per connection. A CREATE, ALTER, DROP, RENAME
+or SET statement of the same connection clears the cache, and so does a
+failed load. DDL from another session is not seen until then. A batch that
+then fails is reported and loads nothing, and the next batch reads the
+catalog again.
 
 ## One-click DBeaver setup
 

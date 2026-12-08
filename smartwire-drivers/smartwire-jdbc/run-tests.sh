@@ -74,6 +74,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.ForwardSecrecyE2E:SMARTWIRE_TEST_HOSTS"
   # #216: TLS connect and SELECT 1; refusal names the fix when the JVM disables TLS_RSA_* (NPS 7.x).
   "biz.smartassociates.smartwire.jdbc.StaticRsaE2E:SMARTWIRE_TEST_HOSTS"
+  # #184: batchExternalTable fast path: type matrix against the loop, all-or-nothing, transactions, timeout.
+  "biz.smartassociates.smartwire.jdbc.Batch184E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
