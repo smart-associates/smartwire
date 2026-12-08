@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func framedErr(text string) []byte {
@@ -76,4 +77,26 @@ func TestLoginRefusalBeforeRequest273(t *testing.T) {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
 	cn.c.Close()
+}
+
+// A first read of 1 to 3 bytes that start with 0x00 is the start of a framed
+// message: the reader waits for the rest and does not return an empty reason.
+func TestHandshakeErrorShortFirstRead273(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	const msg = `Database "NOPE" does not exist.`
+	for _, first := range []int{1, 2, 3} {
+		frame := framedErr(msg)
+		cn, ok, err := authWithin(t, "short", func(s net.Conn) {
+			s.Write([]byte{'R', 0, 0, 0, AUTH_REQ_PASSWORD})
+			readPassword(s)
+			s.Write(append([]byte{'E'}, frame[:first]...))
+			time.Sleep(100 * time.Millisecond)
+			s.Write(frame[first:])
+			io.Copy(io.Discard, s)
+		})
+		if ok || err == nil || !strings.Contains(err.Error(), msg) {
+			t.Errorf("first read %d bytes: ok=%v err=%v", first, ok, err)
+		}
+		cn.c.Close()
+	}
 }

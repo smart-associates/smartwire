@@ -425,6 +425,12 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 			if err == nil && cn.respAborted {
 				err = errors.New("Error operation cancel")
 			}
+			// An abort with no 'E' still fails the statement, so it must fail
+			// the transaction too, as the 'E' handler does: a later COMMIT
+			// must never report success for a transaction with a failed load.
+			if cn.respAborted && cn.isInTransaction() {
+				cn.txnStatus = txnStatusInFailedTransaction
+			}
 			cn.respAborted = false
 			if err == nil && cn.respAbort {
 				err = errTxAborted()

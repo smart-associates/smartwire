@@ -6,6 +6,7 @@ package smartwire
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -164,4 +165,27 @@ func TestLoadGuardStopsAtZ292(t *testing.T) {
 		t.Fatalf("cancels=%d bad=%v after 'Z'", cancels, cn.bad)
 	}
 	_ = os.DevNull
+}
+
+// An 'x' abort with no 'E' inside a transaction fails the transaction: the
+// next statement is refused (25P02) and Commit gives 40000, never success.
+func TestAbortWithoutErrorFailsTheTransaction292(t *testing.T) {
+	cn, _ := scriptedConn(
+		wireTagReady("BEGIN"),
+		wirePortal(), []byte{'x', 0, 0, 0, 1, 0, 0, 0, 0}, wireReady(),
+		wireTagReady("ROLLBACK"))
+	tx, err := cn.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cn.Exec("insert into t select * from external 'x'", nil); err == nil {
+		t.Fatal("the aborted load reported success")
+	}
+	if _, err := cn.Exec("select 1", nil); !errors.Is(err, ErrInFailedTransaction) {
+		t.Fatalf("next statement: %v, want ErrInFailedTransaction", err)
+	}
+	err = tx.Commit()
+	if !errors.Is(err, ErrInFailedTransaction) {
+		t.Fatalf("Commit gave %v, want 40000 (ErrInFailedTransaction)", err)
+	}
 }

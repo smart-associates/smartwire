@@ -27,6 +27,11 @@ const (
 // buf holds the whole message. It never reads past a frame: the length of a
 // framed form limits the text, and the text of the bare form ends at its NUL.
 func parseHandshakeError(buf []byte) (text string, complete bool) {
+	// One to three bytes that start with 0x00 may be the start of a framed
+	// message: wait for more, never return an empty reason.
+	if n := len(buf); n > 0 && n < 4 && buf[0] == 0 {
+		return "", false
+	}
 	if len(buf) >= 4 && bytes.Equal(buf[:4], []byte{0, 0, 0, 0}) {
 		// Framed: marker, length, text. A message with a zero marker and
 		// fewer than 8 bytes is not complete.
