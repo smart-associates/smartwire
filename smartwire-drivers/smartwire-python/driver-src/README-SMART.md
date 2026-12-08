@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.31`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.32`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.31-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.32-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -62,9 +62,15 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.31 (December 2026) — PEP 249 cursor behaviour (#407)
+## smart.32 (December 2026) — PEP 249 cursor behaviour (#407)
 
 - #407: `cursor.arraysize` survives `execute()`. `fetchmany(-1)` raises `ProgrammingError`. A closed cursor raises `InterfaceError` on fetch and `nextset()`, and drops its rows. `connection.cursor()` on a closed connection raises `ConnectionClosedError`.
+
+## smart.31 (December 2026) — timezone-aware parameters and pandas.NaT (#406)
+
+- #406 (**breaking**): a timezone-aware `datetime` parameter raises `InterfaceError` that names the parameter. NPS TIMESTAMP has no time zone, and the server dropped the offset in silence, so the stored instant was wrong. Convert the value first, for example `value.astimezone(datetime.timezone.utc).replace(tzinfo=None)`.
+- `pandas.NaT` binds as NULL, as `None` does. Before, the server refused the text `'NaT'`.
+- A timezone-aware `time` keeps its offset: a TIME WITH TIME ZONE column accepts it. A TIME column refuses it with a server error.
 
 ## smart.30 (December 2026) — typed table results (#342)
 
