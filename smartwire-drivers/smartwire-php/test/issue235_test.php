@@ -269,6 +269,71 @@ try {
     finish($nz, $pid, $log);
 }
 
+/* ---- 4. false binds as '0'; an array, object or resource is refused ---- */
+class Sw235Name { public function __toString(): string { return '1'; } }
+[$nz, $pid, $log] = open($lib);
+set_error_handler(function (int $no, string $msg): bool {
+    throw new \ErrorException($msg, 0, $no);      // a PHP warning is a failure here
+});
+try {
+    $m = mark($log);
+    $e = raises(fn() => $nz->queryParams('INSERT INTO SW235_T VALUES (?)', [false]));
+    check($e === null && $nz->updateCount() === 1, 'false binds without an error');
+    check(sent_since($log, $m) === ["INSERT INTO SW235_T VALUES ('0')"], "false is sent as '0'");
+    $m = mark($log);
+    $nz->queryParams('INSERT INTO SW235_T VALUES (?)', [true]);
+    check(sent_since($log, $m) === ["INSERT INTO SW235_T VALUES ('1')"], "true is sent as '1'");
+    $m = mark($log);
+    $nz->queryParams('INSERT INTO SW235_T VALUES (?)', [new Sw235Name()]);
+    check(sent_since($log, $m) === ["INSERT INTO SW235_T VALUES ('1')"],
+          'an object with __toString() is sent as its string');
+
+    $fh = fopen('php://memory', 'r');
+    $bad = [
+        'an array' => [[1, 2]],
+        'an object without __toString()' => [new \stdClass()],
+        'a resource' => [$fh],
+    ];
+    foreach ($bad as $what => $params) {
+        $m = mark($log);
+        $e = null;
+        try {
+            $nz->queryParams('INSERT INTO SW235_T VALUES (?)', $params);
+        } catch (\Throwable $t) {
+            $e = $t;
+        }
+        check($e instanceof SmartWireException && str_contains($e->getMessage(), 'parameter 1'),
+              "$what as a parameter is refused (" . ($e ? get_class($e) . ': ' . $e->getMessage() : 'no error') . ')');
+        check(sent_since($log, $m) === [], "$what as a parameter sends nothing");
+    }
+    fclose($fh);
+
+    // The params array must be a list: a key that is not 0..n-1 was read as
+    // a missing value and sent as NULL.
+    $m = mark($log);
+    $e = null;
+    try {
+        $nz->queryParams('INSERT INTO SW235_T VALUES (?)', ['x' => '1']);
+    } catch (\Throwable $t) {
+        $e = $t;
+    }
+    check($e instanceof SmartWireException && str_contains($e->getMessage(), 'list'),
+          'a params array with string keys is refused (' . ($e ? $e->getMessage() : 'no error') . ')');
+    check(sent_since($log, $m) === [], 'a params array with string keys sends nothing');
+    $m = mark($log);
+    $e = null;
+    try {
+        $nz->queryParams('INSERT INTO SW235_T VALUES (?)', [1 => '1']);
+    } catch (\Throwable $t) {
+        $e = $t;
+    }
+    check($e instanceof SmartWireException, 'a params array that does not start at key 0 is refused');
+    check(sent_since($log, $m) === [], 'a params array that does not start at key 0 sends nothing');
+} finally {
+    restore_error_handler();
+    finish($nz, $pid, $log);
+}
+
 if ($failed) {
     fwrite(STDERR, "$failed check(s) FAILED\n");
     exit(1);

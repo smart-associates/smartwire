@@ -203,6 +203,13 @@ var_dump($r->getValues());    // [["1", "2"]]
 `getValues()` always works. `execute()` discards the rows, so duplicate
 names are no error there.
 
+`queryParams()` and `queryResult()` take a list of parameters (keys 0, 1,
+2, ...). `null` binds as SQL NULL, `true` as `'1'` and `false` as `'0'`.
+NPS accepts both for a boolean and an integer column. An object with
+`__toString()` binds as its string. An array, any other object, a resource
+and a params array with other keys throw before anything is sent: there is
+no array binding.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
 | Capability | Status |

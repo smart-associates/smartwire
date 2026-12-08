@@ -559,6 +559,9 @@ final class SmartWire
     /**
      * Run a query with '?' placeholders bound by smartwire's injection-safe
      * client-side interpolation (quotes doubled; NULL entry = SQL NULL).
+     * (#235) $params must be a list. true binds as '1', false as '0', an
+     * object with __toString() as its string. An array, any other object
+     * or a resource throws before anything is sent.
      * @param list<?scalar> $params
      * @return list<array<string,?string>> rows keyed by column name, as query()
      * @throws SmartWireException as query(), also for duplicate column names
@@ -593,40 +596,49 @@ final class SmartWire
             return $this->afterCall(
                 fn() => $this->collect($ffi->smartwire_query($this->conn, $sql), $sql));
         }
+        // (#235) Read $params[0..n-1] only from a list. A key such as 'x' or
+        // a list that starts at 1 made $params[$i] a missing value, which
+        // PHP reads as null: the value was sent as SQL NULL in silence.
+        if (array_values($params) !== $params) {
+            throw new SmartWireException(
+                'the parameters must be a list (keys 0, 1, 2, ...); named or shifted keys are not supported');
+        }
         // Build a C char*[] of the string-rendered params; null stays NULL
         // so smartwire emits SQL NULL. Keep the per-param buffers alive until
         // after the call (owned_strings) — FFI does not copy them.
         $arr = $ffi->new("char*[$n]");
         $owned = [];
-        for ($i = 0; $i < $n; $i++) {
-            $p = $params[$i];
-            if ($p === null) {
-                $arr[$i] = null;
-            } else {
-                $s = (string) $p;
-                // GH #4. PHP strings are length-counted and may contain NUL;
-                // the C API below takes NUL-TERMINATED char*, so an embedded
-                // NUL is where the two string models disagree. libsmartwire's
-                // interpolation loop stops at the first NUL, so the parameter
-                // would be silently TRUNCATED mid-value and a shortened literal
-                // sent to the appliance -- no error, wrong query. This layer is
-                // the only one that still knows the true byte length, so the
-                // check has to happen here: by the time C sees a char* the
-                // information is already gone. Refused, not escaped -- a NUL
-                // has no representation in a Netezza string literal.
-                if (strpos($s, "\0") !== false) {
-                    throw new SmartWireException(
-                        'parameter value contains a NUL byte, which would truncate the query on the wire'
-                    );
-                }
-                $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
-                \FFI::memcpy($buf, $s, strlen($s));
-                $buf[strlen($s)] = "\0";
-                $owned[] = $buf;
-                $arr[$i] = \FFI::cast('char*', $buf);
-            }
-        }
+        // (#235) The try covers the loop: a refused parameter must also
+        // free the unmanaged buffers of the parameters before it.
         try {
+            for ($i = 0; $i < $n; $i++) {
+                $p = $params[$i];
+                if ($p === null) {
+                    $arr[$i] = null;
+                } else {
+                    $s = self::paramText($p, $i);
+                    // GH #4. PHP strings are length-counted and may contain NUL;
+                    // the C API below takes NUL-TERMINATED char*, so an embedded
+                    // NUL is where the two string models disagree. libsmartwire's
+                    // interpolation loop stops at the first NUL, so the parameter
+                    // would be silently TRUNCATED mid-value and a shortened literal
+                    // sent to the appliance -- no error, wrong query. This layer is
+                    // the only one that still knows the true byte length, so the
+                    // check has to happen here: by the time C sees a char* the
+                    // information is already gone. Refused, not escaped -- a NUL
+                    // has no representation in a Netezza string literal.
+                    if (strpos($s, "\0") !== false) {
+                        throw new SmartWireException(
+                            'parameter value contains a NUL byte, which would truncate the query on the wire'
+                        );
+                    }
+                    $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
+                    \FFI::memcpy($buf, $s, strlen($s));
+                    $buf[strlen($s)] = "\0";
+                    $owned[] = $buf;
+                    $arr[$i] = \FFI::cast('char*', $buf);
+                }
+            }
             return $this->afterCall(
                 fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
         } finally {
@@ -828,6 +840,35 @@ final class SmartWire
     {
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         return new SmartWireException("$err (sql: $sql)", $state, $results);
+    }
+
+    /**
+     * (#235) The text of one non-null parameter value. libsmartwire sends it
+     * as a quoted string literal and NPS converts it to the column type.
+     * - false is '0' and true is '1'. (string) false is '', which NPS
+     *   refuses for a boolean ("Bad boolean external representation ''")
+     *   and which is a wrong value for a text column. '0' is a valid
+     *   boolean and integer literal, as '1' is for true.
+     * - An object with __toString() is its string, as PHP casts it.
+     * - An array, an object without __toString() and a resource are
+     *   refused. (string) of an array is the text "Array" plus a PHP
+     *   warning, and it was sent as data. There is no array binding.
+     */
+    private static function paramText($p, int $i): string
+    {
+        if ($p === false) {
+            return '0';
+        }
+        if (is_scalar($p)) {
+            return (string) $p;
+        }
+        if (is_object($p) && method_exists($p, '__toString')) {
+            return (string) $p;
+        }
+        throw new SmartWireException(sprintf(
+            'parameter %d is %s; only null, bool, int, float, string and objects with '
+            . '__toString() can be bound (there is no array binding)',
+            $i + 1, get_debug_type($p)));
     }
 
     private static function isNullPtr($p): bool
