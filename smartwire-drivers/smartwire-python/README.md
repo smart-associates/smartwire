@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.22`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.23`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -169,7 +169,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.23-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -196,12 +196,42 @@ cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
 
+A load from a client file that does not open, fails in the middle, or that
+`local_data_dir` refuses raises `ProgrammingError` with the local reason and
+the server text. The connection stays open and runs the next statement
+(#292). In a transaction, call `rollback()` first.
+If the server sends no answer within 10 s, the driver sends two cancels and
+then closes the connection with `OperationalError`. This can also happen
+when the server needs longer to roll back a large failed load.
+
+## TCP keepalive (#257)
+
+NPS sends no signal when a connection dies. The driver turns TCP keepalive
+on by default, so a dead server of an idle connection is found in about 2
+minutes (the Linux default is 2 hours).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `tcp_keepalive` | `True` | `False` turns keepalive off. |
+| `tcp_keepalive_idle` | `60` | Seconds of idle time before the first probe (1 to 32767). |
+| `tcp_keepalive_interval` | `15` | Seconds between probes (1 to 32767). |
+| `tcp_keepalive_count` | `4` | Probes without an answer before the OS drops the link (1 to 127). |
+
+The driver uses `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` on Linux and
+on Windows 10 version 1709 or later; `TCP_KEEPALIVE` (the idle time),
+`TCP_KEEPINTVL` and `TCP_KEEPCNT` on macOS. Older Windows sets idle and
+interval with `SIO_KEEPALIVE_VALS` and cannot set the count (Windows uses
+10): the driver logs a WARNING. A `unix_sock` connection gets
+`SO_KEEPALIVE` only. A link that keepalive finds dead is a lost connection:
+the statement raises, and a COMMIT in flight raises
+`CommitOutcomeUnknownError`.
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.22.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.23.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`); `kerberos.py` is a wholly new file;

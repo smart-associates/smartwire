@@ -1589,6 +1589,71 @@ def _server_text(exc):
     return text
 
 
+# #257: TCP keepalive tuning. NPS sends no signal when a connection dies.
+# SO_KEEPALIVE alone waits for the OS default before the first probe (7200 s
+# on Linux and macOS), so a dead peer of an idle connection stayed unknown
+# for more than 2 hours. idle 60 s + 4 probes 15 s apart find it in about
+# 2 minutes. The bounds are the Linux limits; a value outside them would
+# fail in setsockopt after the connect.
+TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
+                          ("tcp_keepalive_interval", 15, 32767),
+                          ("tcp_keepalive_count", 4, 127))
+_MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
+
+
+def _check_keepalive_options(values):
+    """#257: each option is an integer 1..max (bool and str refused), checked
+    before any network I/O."""
+    out = []
+    for (name, _default, top), value in zip(TCP_KEEPALIVE_DEFAULTS, values):
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or not 1 <= int(value) <= top):
+            raise ProgrammingError(
+                "%s must be an integer from 1 to %d (got %r); no connection "
+                "was opened" % (name, top, value))
+        out.append(int(value))
+    return out
+
+
+def _set_tcp_keepalive(sock, idle, interval, count, log,
+                       platform=sys.platform, sockmod=socket):
+    """#257: set idle (s), interval (s) and probe count on a TCP socket with
+    the platform calls. Returns the option names that the platform cannot
+    set (they keep the OS default) and logs them at WARNING.
+
+    - Linux: TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+    - macOS: TCP_KEEPALIVE is the idle time; TCP_KEEPINTVL and TCP_KEEPCNT
+      (macOS 10.8+).
+    - Windows 10 1709+ (Python 3.7+): the three socket options. Older
+      Windows: SIO_KEEPALIVE_VALS sets idle and interval (in ms); the probe
+      count is fixed by Windows (10) and cannot be set."""
+    tcp = sockmod.IPPROTO_TCP
+    idle_opt = getattr(sockmod, "TCP_KEEPIDLE", None)
+    if idle_opt is None and platform == "darwin":
+        idle_opt = getattr(sockmod, "TCP_KEEPALIVE", _MACOS_TCP_KEEPALIVE)
+    wanted = (("tcp_keepalive_idle", idle_opt, idle),
+              ("tcp_keepalive_interval",
+               getattr(sockmod, "TCP_KEEPINTVL", None), interval),
+              ("tcp_keepalive_count",
+               getattr(sockmod, "TCP_KEEPCNT", None), count))
+    missing = [name for name, opt, _v in wanted if opt is None]
+    vals = getattr(sockmod, "SIO_KEEPALIVE_VALS", None)
+    if (platform == "win32" and vals is not None
+            and ("tcp_keepalive_idle" in missing
+                 or "tcp_keepalive_interval" in missing)):
+        # Older Windows: one ioctl for on/idle/interval.
+        sock.ioctl(vals, (1, idle * 1000, interval * 1000))
+        missing = [m for m in missing if m == "tcp_keepalive_count"]
+        wanted = [w for w in wanted if w[0] == "tcp_keepalive_count"]
+    for name, opt, value in wanted:
+        if opt is not None:
+            sock.setsockopt(tcp, opt, value)
+    if missing:
+        log.warning("TCP keepalive: this platform (%s) cannot set %s; the "
+                    "OS default applies", platform, ", ".join(missing))
+    return missing
+
+
 def create_message(code, data=b''):
     return code + i_pack(len(data) + 4) + data
 
@@ -1666,6 +1731,18 @@ _MAX_EXT_NAME = 65536      # #123: external-table file name and log dir cap, as 
 EXTAB_SOCK_DONE = 3  # normal wrap-up
 EXTAB_SOCK_FLUSH = 4  # Flush the current buffer/data
 
+# #292: the client's answer to a load that it cannot finish. NPS reads
+# exactly 8 bytes after the int32 status, whatever the int16 lengths in
+# them say. A longer frame (status + message + file name, as before) made
+# the server read byte 13 as a new command: "FATAL 1:  Socket command type
+# g unknown", and the session ended. 12 zero bytes or a 10-byte frame made
+# the server wait (live raw probes, NPS 11.2). This frame (status, int16 2
+# "ER", int16 2 "OR") gets 'x', 'e', 'E' "Transaction rolled back by
+# client", 'Z', and the session stays usable (live, NPS 11.2 and 7.2). The
+# server never shows the two strings: the local reason stays in the local
+# error only (#51). IBM nzpy sends the 4-byte status alone.
+_EXTAB_ERROR_FRAME = b"\x00\x00\x00\x02\x00\x02ER\x00\x02OR"
+
 # NZ datatype
 NzTypeRecAddr = 1
 NzTypeDouble = 2
@@ -1733,6 +1810,10 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    # #292: the local reason of a failed load and the guard of its answer.
+    _extab_load_error = None
+    _extab_load_path = None
+    _load_guard = None
     _timed_out = None
     _cancel_tls_warned = False
     _running_cursor = None
@@ -1803,7 +1884,9 @@ class Connection():
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
             char_varchar_encoding, logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None,
-            session=None, require_forward_secrecy=False):
+            session=None, require_forward_secrecy=False,
+            tcp_keepalive_idle=60, tcp_keepalive_interval=15,
+            tcp_keepalive_count=4):
         # #231: a security option must fail closed. NPS accepts any level
         # that the client sends: -1 gave a CLEARTEXT session with no error
         # on 7.2 and 11.2, True meant 1 (cleartext only), 4 gave an opaque
@@ -1821,6 +1904,9 @@ class Connection():
                 "securityLevel must be the integer 0, 1, 2 or 3 (got %r); "
                 "no connection was opened" % (securityLevel,))
         securityLevel = int(level)
+        # #257: checked before any network I/O.
+        keepalive_tuning = _check_keepalive_options(
+            (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
@@ -1975,6 +2061,12 @@ class Connection():
             if tcp_keepalive:
                 self._usock.setsockopt(
                     socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if unix_sock is None:
+                    # #257: without the tuning the OS default applies
+                    # (7200 s idle on Linux): a dead NPS of an idle
+                    # connection stays unknown for over 2 hours.
+                    _set_tcp_keepalive(self._usock, *keepalive_tuning,
+                                       log=self.log)
         except socket.error as e:
             self._usock.close()
             raise InterfaceError("communication error", e)
@@ -3388,6 +3480,12 @@ class Connection():
 
         self.error = None
         self._extab_refused = None
+        # #292: the connection stays open after a failed load, so a reason
+        # of an earlier call must never fail this statement.
+        self._extab_load_error = None
+        self._extab_load_path = None
+        # Stop a guard that an earlier call left; never only forget it.
+        self._stop_load_guard()
         cursor.notices = []
         cursor._row_count = -1
         cursor.ps = {'row_desc': []}
@@ -3458,11 +3556,17 @@ class Connection():
                                         (seq,))
                 timer.daemon = True
                 timer.start()
+        load_guard_fired = False
         try:
             response = self.connNextResultSet(cursor)
         except BaseException as exc:
-            if (self._extab_load_error is None
-                    or not isinstance(exc, Exception)):
+            load_guard_fired = self._stop_load_guard()
+            if not load_guard_fired:
+                if self._extab_load_error is not None:
+                    self.log.warning("external table load failed (%s), and "
+                                     "then the answer failed: %r",
+                                     self._extab_load_error, exc)
+                    self._extab_load_error = None
                 # #154 with rule F: the interrupted statement gives no set
                 # (no description, no partial rows); the complete sets
                 # before it stay readable.
@@ -3472,6 +3576,10 @@ class Connection():
         else:
             server = self.error
         finally:
+            # #292: stop the guard before the cancel bookkeeping below,
+            # which waits for its cancel send.
+            if self._stop_load_guard():
+                load_guard_fired = True
             if lock is not None:
                 if timer is not None:
                     timer.cancel()
@@ -3499,27 +3607,36 @@ class Connection():
                    if getattr(cursor, "query_timeout", None) is None
                    else "cursor.query_timeout",
                    _server_text(server_error)))
+        if load_guard_fired:
+            # #292: the server did not end the failed load after two
+            # cancels, and the guard shut the socket down.
+            reason = self._extab_load_error or self._extab_refused
+            where = self._extab_load_path
+            self._extab_load_error = self._extab_load_path = None
+            self._extab_refused = None
+            self._close_quietly()
+            raise OperationalError(
+                "external table load failed: %s%s; the server did not end "
+                "the failed load within %s s after %d cancel(s), so the "
+                "connection is closed (%s)"
+                % (reason, " (client path %r)" % where if where else "",
+                   DRAIN_SECONDS, self._load_guard_sent,
+                   _server_text(server)))
         if self._extab_load_error is not None:
-            # The server ends the session after a client-side load error
-            # (live, NPS 7.2 and 11.2): report the file error, and close the
-            # socket so that the next call raises ConnectionClosedError.
+            # #292: the 12-byte ERROR frame keeps the session: the server
+            # answers 'E' "Transaction rolled back by client" and 'Z'.
+            # Report the local reason with the server text, and keep the
+            # connection. execute marks an open transaction failed.
             load_error, self._extab_load_error = self._extab_load_error, None
-            for part in (self._sock, self._usock):
-                try:
-                    part.close()
-                except Exception:
-                    pass
-            self._sock = None
-
-            def _closed(*args):
-                raise ConnectionClosedError()
-            self._read = self._write = self._flush = _closed
-            where = getattr(self, "_extab_load_path", None)
-            self._extab_load_path = None
+            where, self._extab_load_path = self._extab_load_path, None
+            self._extab_refused = None
+            server_text = _server_text(server) if server is not None \
+                else "no server error"
+            self.error = None
             raise ProgrammingError(
-                "external table load failed: %s%s; the server ended the "
-                "session (%s)" % (load_error, " (client path %r)" % where
-                                  if where else "", server)) from load_error
+                "external table load failed: %s%s; server: %s"
+                % (load_error, " (client path %r)" % where if where else "",
+                   server_text)) from load_error
 
         if self.error is not None:
             refused, self._extab_refused = self._extab_refused, None
@@ -4498,15 +4615,11 @@ class Connection():
             # waits for data blocks. Send ERROR, never DONE: DONE reads as
             # an empty file, and in autocommit the server would commit a
             # 0-row load. execute raises the refusal after ReadyForQuery.
-            # The server gets a fixed text only: the detailed reason (the
-            # resolved path, the root) would let a hostile server probe the
-            # client file system. The detail stays in the local error (#51).
-            msg = b"external table path refused by client policy"
-            obj = filename.encode("utf-8", "replace")[:32767]
-            self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
-                                  h_pack(len(msg)) + msg +
-                                  h_pack(len(obj)) + obj))
-            self._flush()
+            # The server gets the fixed 12-byte frame only (#292): the
+            # detailed reason (the resolved path, the root) would let a
+            # hostile server probe the client file system. The detail stays
+            # in the local error (#51).
+            self._send_load_error()
             return
         filename = load_from
 
@@ -4515,10 +4628,20 @@ class Connection():
             if open_error is not None:
                 raise open_error
             filehandle = preopened if preopened is not None else open(filename, 'rb')
-            self.log.info("Successfully opened External"
-                          " file to read:%s", filename)
+        except Exception as e:
+            self._load_failed(e, filename, None)
+            return
+        self.log.info("Successfully opened External"
+                      " file to read:%s", filename)
+        # #292: only the file I/O is a load error. A socket error in a
+        # write is a lost link: it propagates, and execute closes.
+        try:
             while True:
-                data = filehandle.read(blockSize)
+                try:
+                    data = filehandle.read(blockSize)
+                except Exception as e:
+                    self._load_failed(e, filename, filehandle)
+                    return
                 if not data:
                     break
                 data_len = len(data)
@@ -4541,32 +4664,162 @@ class Connection():
                     self._write(val)
                     self._flush()
                 self.log.debug("No. of bytes sent to BE:%s", data_len)
-            filehandle.close()
-            val = bytearray(i_pack(EXTAB_SOCK_DONE))
-            self._write(val)
-            self._flush()
-            self.log.info("sent EXTAB_SOCK_DONE to reader")
-
-        except Exception as e:
-            self.log.error("Error opening file '%s': %s", filename, str(e))
-            # The server waits for an answer: ERROR, then the message and the
-            # object, each with an int16 length, the same frame as the
-            # server's own ERROR (#29). Without the two strings it waited for
-            # ever. Return, so that the caller reads the server's answer;
-            # execute raises the file error after it.
-            msg = str(e).encode("utf-8", "replace")[:32767]
-            obj = filename.encode("utf-8", "replace")[:32767]
-            self._extab_load_error = e
-            # #230: the server may name a relative file; the error names
-            # the client path that the driver tried, so the caller sees
-            # which directory it was relative to.
-            self._extab_load_path = os.path.abspath(filename)
-            if filehandle is not None:
+        finally:
+            try:
                 filehandle.close()
-            self._write(bytearray(i_pack(EXTAB_SOCK_ERROR) +
-                                  h_pack(len(msg)) + msg +
-                                  h_pack(len(obj)) + obj))
-            self._flush()
+            except Exception:
+                pass
+        val = bytearray(i_pack(EXTAB_SOCK_DONE))
+        self._write(val)
+        self._flush()
+        self.log.info("sent EXTAB_SOCK_DONE to reader")
+
+    def _load_failed(self, e, filename, filehandle):
+        """#29, #292: a client file that does not open, or a read error
+        in the middle of the file. The server waits for an answer: send
+        the 12-byte ERROR frame and return, so that the caller reads the
+        rest of the server's answer. execute raises the file error after
+        'Z' and keeps the connection."""
+        self.log.error("external table load: client file '%s': %s",
+                       filename, e)
+        self._extab_load_error = e
+        # #230: the server may name a relative file; the error names
+        # the client path that the driver tried, so the caller sees
+        # which directory it was relative to.
+        self._extab_load_path = os.path.abspath(filename)
+        if filehandle is not None:
+            try:
+                filehandle.close()
+            except Exception:
+                pass
+        self._send_load_error()
+
+    def _send_load_error(self):
+        """#292: send the fixed 12-byte EXTAB_ERROR frame, then guard the
+        wait for the server's answer (_start_load_guard)."""
+        self._write(bytearray(_EXTAB_ERROR_FRAME))
+        self._flush()
+        self._start_load_guard()
+
+    def _start_load_guard(self):
+        """#292: the server may wait for more frame bytes (probes E and I
+        of issue #292), and a cancel alone does not end that wait: the
+        server sent 'E' but no 'Z'. So the driver sends a cancel at half of
+        DRAIN_SECONDS and another at the full deadline, and only then shuts
+        the socket down (#188: never close without a cancel first, NPS 7.2
+        restarts). The guard acts only for the statement that started it.
+
+        When no cancel can be sent (the server sent no cancel key, or both
+        sends failed), the close at the full deadline is the last resort:
+        the alternative is a read that waits for ever. The driver logs a
+        WARNING that names the #188 risk.
+
+        The 10 s deadline can also fire when the server needs longer for
+        the rollback of a large failed load. The result is then an
+        OperationalError and a closed connection, not a ProgrammingError."""
+        # An old guard must never act on this statement.
+        self._stop_load_guard()
+        seq = getattr(self, "_running", None)
+        sock = self._usock
+        guard = {"stopped": False, "fired": threading.Event(),
+                 "lock": threading.Lock(), "timers": [], "sent": 0}
+
+        def _still_runs():
+            # Without the cancel machinery (a test double) seq is None.
+            lock = getattr(self, "_cancel_lock", None)
+            if lock is None:
+                return True
+            with lock:
+                return self._running == seq
+
+        def _half():
+            if self._cancel_load(seq, "half of"):
+                guard["sent"] += 1
+
+        def _full():
+            if self._cancel_load(seq, "all of"):
+                guard["sent"] += 1
+            with guard["lock"]:
+                if guard["stopped"] or not _still_runs():
+                    return      # 'Z' came, or a later statement runs
+                guard["fired"].set()
+            if guard["sent"] == 0:
+                self.log.warning(
+                    "external table load: no answer from the server in %s s "
+                    "and no cancel could be sent; the driver closes the "
+                    "connection as the last resort (the server may still "
+                    "run the statement; NPS 7.2 can restart, #188)",
+                    DRAIN_SECONDS)
+            else:
+                self.log.warning(
+                    "external table load: no answer from the server after "
+                    "%d cancel(s) in %s s; the connection is closed",
+                    guard["sent"], DRAIN_SECONDS)
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                pass
+        for delay, fn in ((DRAIN_SECONDS / 2.0, _half),
+                          (DRAIN_SECONDS, _full)):
+            t = threading.Timer(delay, fn)
+            t.daemon = True
+            guard["timers"].append(t)
+        self._load_guard = guard
+        for t in guard["timers"]:
+            t.start()
+
+    def _stop_load_guard(self):
+        """#292: end the guard of a failed load. Returns True when it shut
+        the socket down; _load_guard_sent keeps the number of cancels that
+        it sent. Waits for a cancel send that already started."""
+        guard, self._load_guard = self._load_guard, None
+        if guard is None:
+            return False
+        with guard["lock"]:
+            guard["stopped"] = True
+        for t in guard["timers"]:
+            t.cancel()
+        for t in guard["timers"]:
+            if t is not threading.current_thread():
+                t.join()
+        self._load_guard_sent = guard["sent"]
+        return guard["fired"].is_set()
+
+    _load_guard_sent = 0
+
+    def _cancel_load(self, seq, part):
+        """As _cancel_if_running, but no query-timeout flag: this cancel is
+        the driver's own, and its error is the load error. Returns True
+        only when a cancel was sent; every other case logs a WARNING."""
+        if self._backend_key_data is None:
+            self.log.warning("external table load: no answer at %s the drain "
+                             "deadline, and the server sent no cancel key: "
+                             "the driver cannot cancel the statement", part)
+            return False
+        lock = getattr(self, "_cancel_lock", None)
+        if lock is None:
+            self.log.warning("external table load: no answer at %s the drain "
+                             "deadline, and this connection has no cancel "
+                             "state: no cancel is sent", part)
+            return False
+        cv = self._cancel_cv()
+        with cv:
+            if self._running != seq:
+                return False
+            ticket = self._cancel_ticket()
+            self._cancel_inflight += 1
+        self.log.warning("external table load: no answer at %s the drain "
+                         "deadline (%s s): the driver sends a cancel",
+                         part, DRAIN_SECONDS)
+        try:
+            self._send_cancel(ticket)
+            return True
+        except Exception as exc:
+            self.log.warning("external table load: the cancel at %s the "
+                             "drain deadline was not sent: %s", part, exc)
+            return False
+        finally:
+            self._cancel_done(cv)
 
     ##################################################################
     #  Function: getFileFromBE - This Routine opens a file in
