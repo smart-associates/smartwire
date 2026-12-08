@@ -56,24 +56,65 @@ class SmartWireException extends \RuntimeException
     public function getResults(): array { return $this->results; }
 }
 
-/** (#175) The result of one statement of a queryMulti() call. */
+/**
+ * (#175) The result of one statement of a queryMulti() or queryResult() call.
+ * (#235) It keeps every value by column position, so two columns with the
+ * same name ("SELECT 1 AS a, 2 AS a") lose nothing: use getValues().
+ */
 final class SmartWireResult
 {
-    private array $rows;
+    /** @var list<list<?string>> */
+    private array $values;
     private array $columns;
     private ?string $tag;
     private int $updateCount;
 
-    public function __construct(array $rows, array $columns, ?string $tag, int $updateCount)
+    /**
+     * @param list<list<?string>> $values the rows, each a list of values in column order
+     * @param list<string> $columns the column names in order
+     */
+    public function __construct(array $values, array $columns, ?string $tag, int $updateCount)
     {
-        $this->rows = $rows;
+        $this->values = $values;
         $this->columns = $columns;
         $this->tag = $tag;
         $this->updateCount = $updateCount;
     }
 
-    /** @return list<array<string,?string>> rows keyed by column name, as query() gives them */
-    public function getRows(): array { return $this->rows; }
+    /**
+     * @return list<array<string,?string>> rows keyed by column name, as query() gives them
+     * @throws SmartWireException when two columns have the same name. A row
+     *         keyed by name can hold only one of them, so the other value
+     *         would be lost in silence. getValues() keeps both; or give each
+     *         column its own name with AS.
+     */
+    public function getRows(): array
+    {
+        $seen = [];
+        foreach ($this->columns as $i => $name) {
+            if (isset($seen[$name])) {
+                throw new SmartWireException(sprintf(
+                    'the result has two columns named "%s" (column %d and column %d); rows keyed '
+                    . 'by name would lose a value. Give each column its own name with AS, or use '
+                    . 'queryResult() and getValues() to read the values by position',
+                    $name, $seen[$name] + 1, $i + 1));
+            }
+            $seen[$name] = $i;
+        }
+        $rows = [];
+        foreach ($this->values as $vals) {
+            $rows[] = array_combine($this->columns, $vals);
+        }
+        return $rows;
+    }
+
+    /**
+     * (#235) The rows as lists of values in column order: $values[$row][$col],
+     * with the names in getColumns(). This works also when two columns
+     * have the same name. Values are strings; null = SQL NULL.
+     * @return list<list<?string>>
+     */
+    public function getValues(): array { return $this->values; }
 
     /** @return list<string> the column names in order; [] for DDL/DML */
     public function getColumns(): array { return $this->columns; }
@@ -93,7 +134,7 @@ final class SmartWire
 {
     /* Version surface for package verification — the installer's smoke test
        reads this to prove which SmartWire.php actually landed on disk. */
-    public const VERSION = '0.1.0';
+    public const VERSION = '0.2.8';
 
     /** (#175) Transaction states, as smartwire_transaction_status() gives them. */
     public const TX_IDLE = 0;     // no transaction open
@@ -252,7 +293,8 @@ final class SmartWire
                 }
                 $buf[$n] = "\0";
                 $owned[] = $buf;
-                $opts->$f = \FFI::cast('char*', $buf);
+                // The instance form: the static FFI::cast() is deprecated from PHP 8.3.
+                $opts->$f = $ffi->cast('char*', $buf);
             }
             $opts->port = $o['port'];
             $opts->security_level = $o['security_level'];
@@ -403,12 +445,12 @@ final class SmartWire
      *         closed") and every later call throws "connection closed".
      *         Also thrown, with nothing sent, for empty or blank SQL and for
      *         a statement in a failed transaction (see transactionStatus()).
+     *         (#235) Also thrown, after the statement ran, when two columns
+     *         have the same name: use queryResult() for such a statement.
      */
     public function query(string $sql): array
     {
-        $this->notices = [];
-        return $this->afterCall(
-            fn() => $this->collect(self::$ffi->smartwire_query($this->conn, $sql), $sql));
+        return $this->queryResult($sql)->getRows();
     }
 
     /**
@@ -423,6 +465,8 @@ final class SmartWire
     public function queryMulti(string $sql): array
     {
         $this->notices = [];
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
         return $this->afterCall(function () use ($sql): array {
             $ffi = self::$ffi;
             $results = [];
@@ -496,9 +540,7 @@ final class SmartWire
      */
     public function setQueryTimeout(int $milliseconds): void
     {
-        if ($this->conn === null) {
-            throw new SmartWireException('connection closed');
-        }
+        $this->requireOpen();
         // The C parameter is an int: FFI cuts a bigger PHP int to 32 bits,
         // and 3000000000 becomes negative (measured).
         if ($milliseconds < 0 || $milliseconds > 2147483647) {
@@ -518,55 +560,86 @@ final class SmartWire
     /**
      * Run a query with '?' placeholders bound by smartwire's injection-safe
      * client-side interpolation (quotes doubled; NULL entry = SQL NULL).
+     * (#235) $params must be a list. true binds as '1', false as '0', an
+     * object with __toString() as its string. An array, any other object
+     * or a resource throws before anything is sent.
      * @param list<?scalar> $params
+     * @return list<array<string,?string>> rows keyed by column name, as query()
+     * @throws SmartWireException as query(), also for duplicate column names
      */
     public function queryParams(string $sql, array $params): array
+    {
+        return $this->queryResult($sql, $params)->getRows();
+    }
+
+    /**
+     * (#235) Run a statement, with optional '?' parameters as queryParams(),
+     * and return its whole result: getValues() gives each row as a list in
+     * column order, getColumns() the names, getTag() and getUpdateCount()
+     * the command tag and the count. Use it when two columns can have the
+     * same name: query() and queryParams() key a row by name and throw then.
+     * For a multi-statement text it gives the result that query() gives.
+     * @param list<?scalar> $params
+     */
+    public function queryResult(string $sql, array $params = []): SmartWireResult
     {
         $ffi = self::$ffi;
         // (#175) Clear the notices of the previous call first, also when this
         // call is refused below before anything is sent.
         $this->notices = [];
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
         $n = count($params);
         // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
         // Zero parameters means there is nothing to bind — same statement,
-        // same result — so degrade to the plain query path.
+        // same result — so use the plain query path.
         if ($n === 0) {
-            return $this->query($sql);
+            return $this->afterCall(
+                fn() => $this->collect($ffi->smartwire_query($this->conn, $sql), $sql));
+        }
+        // (#235) Read $params[0..n-1] only from a list. A key such as 'x' or
+        // a list that starts at 1 made $params[$i] a missing value, which
+        // PHP reads as null: the value was sent as SQL NULL in silence.
+        if (array_values($params) !== $params) {
+            throw new SmartWireException(
+                'the parameters must be a list (keys 0, 1, 2, ...); named or shifted keys are not supported');
         }
         // Build a C char*[] of the string-rendered params; null stays NULL
         // so smartwire emits SQL NULL. Keep the per-param buffers alive until
         // after the call (owned_strings) — FFI does not copy them.
         $arr = $ffi->new("char*[$n]");
         $owned = [];
-        for ($i = 0; $i < $n; $i++) {
-            $p = $params[$i];
-            if ($p === null) {
-                $arr[$i] = null;
-            } else {
-                $s = (string) $p;
-                // GH #4. PHP strings are length-counted and may contain NUL;
-                // the C API below takes NUL-TERMINATED char*, so an embedded
-                // NUL is where the two string models disagree. libsmartwire's
-                // interpolation loop stops at the first NUL, so the parameter
-                // would be silently TRUNCATED mid-value and a shortened literal
-                // sent to the appliance -- no error, wrong query. This layer is
-                // the only one that still knows the true byte length, so the
-                // check has to happen here: by the time C sees a char* the
-                // information is already gone. Refused, not escaped -- a NUL
-                // has no representation in a Netezza string literal.
-                if (strpos($s, "\0") !== false) {
-                    throw new SmartWireException(
-                        'parameter value contains a NUL byte, which would truncate the query on the wire'
-                    );
-                }
-                $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
-                \FFI::memcpy($buf, $s, strlen($s));
-                $buf[strlen($s)] = "\0";
-                $owned[] = $buf;
-                $arr[$i] = \FFI::cast('char*', $buf);
-            }
-        }
+        // (#235) The try covers the loop: a refused parameter must also
+        // free the unmanaged buffers of the parameters before it.
         try {
+            for ($i = 0; $i < $n; $i++) {
+                $p = $params[$i];
+                if ($p === null) {
+                    $arr[$i] = null;
+                } else {
+                    $s = self::paramText($p, $i);
+                    // GH #4. PHP strings are length-counted and may contain NUL;
+                    // the C API below takes NUL-TERMINATED char*, so an embedded
+                    // NUL is where the two string models disagree. libsmartwire's
+                    // interpolation loop stops at the first NUL, so the parameter
+                    // would be silently TRUNCATED mid-value and a shortened literal
+                    // sent to the appliance -- no error, wrong query. This layer is
+                    // the only one that still knows the true byte length, so the
+                    // check has to happen here: by the time C sees a char* the
+                    // information is already gone. Refused, not escaped -- a NUL
+                    // has no representation in a Netezza string literal.
+                    if (strpos($s, "\0") !== false) {
+                        throw new SmartWireException(
+                            'parameter value contains a NUL byte, which would truncate the query on the wire'
+                        );
+                    }
+                    $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
+                    \FFI::memcpy($buf, $s, strlen($s));
+                    $buf[strlen($s)] = "\0";
+                    $owned[] = $buf;
+                    $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
+                }
+            }
             return $this->afterCall(
                 fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
         } finally {
@@ -577,7 +650,9 @@ final class SmartWire
     /** DDL/DML helper: the affected-row count (0 when the tag carries none). */
     public function execute(string $sql): int
     {
-        $this->query($sql);
+        // queryResult(), not query(): execute() discards the rows, so two
+        // columns with the same name are no error here (#235).
+        $this->queryResult($sql);
         return max(0, $this->updateCount());
     }
 
@@ -609,7 +684,41 @@ final class SmartWire
     /** Affected-row count from the last statement's command tag (-1 if none). */
     public function updateCount(): int
     {
+        $this->requireOpen();
         return (int) self::$ffi->smartwire_update_count($this->conn);
+    }
+
+    /**
+     * (#235) Throw "connection closed" after close(). close() sets the handle
+     * to null, and libsmartwire functions such as smartwire_error() and
+     * smartwire_update_count() read through the handle without a NULL check:
+     * a NULL handle crashed PHP with a segmentation fault. Every method that
+     * passes the handle to C calls this first.
+     */
+    private function requireOpen(): void
+    {
+        if ($this->conn === null) {
+            throw new SmartWireException('connection closed');
+        }
+    }
+
+    /**
+     * (#235) Refuse SQL text with a NUL byte before anything is sent. FFI
+     * passes a PHP string to a `const char *` parameter as is, and
+     * libsmartwire reads it only to the first NUL: "SELECT 1 AS a\0, 2 AS b"
+     * ran as "SELECT 1 AS a" with no error, and queryMulti() dropped every
+     * statement after the NUL. The C API takes no length, so this layer is
+     * the last one that knows the true length. A NUL has no meaning in NPS
+     * SQL text, so a refusal loses nothing.
+     */
+    private static function refuseNulInSql(string $sql): void
+    {
+        if (strpos($sql, "\0") !== false) {
+            throw new SmartWireException(
+                'the SQL text contains a NUL byte at offset ' . strpos($sql, "\0")
+                . ', which would truncate the statement on the wire; nothing was sent'
+            );
+        }
     }
 
     public function close(): void
@@ -620,8 +729,8 @@ final class SmartWire
         }
     }
 
-    /** Turn a smartwire smartwire_result* into PHP rows and free it; throw on NULL. */
-    private function collect($res, string $sql): array
+    /** Turn a smartwire smartwire_result* into a SmartWireResult and free it; throw on NULL. */
+    private function collect($res, string $sql): SmartWireResult
     {
         // A failed statement returns a NULL smartwire_result*, which PHP FFI may
         // surface as either PHP null or a CData NULL pointer — treat both as
@@ -629,7 +738,7 @@ final class SmartWire
         if (self::isNullPtr($res)) {
             throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
         }
-        return $this->toResult($res)->getRows();
+        return $this->toResult($res);
     }
 
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
@@ -643,6 +752,8 @@ final class SmartWire
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
             }
+            // (#235) Keep the values by position. A row keyed by name kept
+            // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
                 $row = [];
@@ -650,7 +761,7 @@ final class SmartWire
                     // cstr() maps a NULL char* to PHP null (= SQL NULL) and a
                     // non-null one to a UTF-8 string, across PHP versions that
                     // return char* as either CData or an auto-converted string.
-                    $row[$names[$c]] = self::cstr($ffi->smartwire_value($res, $r, $c));
+                    $row[] = self::cstr($ffi->smartwire_value($res, $r, $c));
                 }
                 $rows[] = $row;
             }
@@ -730,6 +841,35 @@ final class SmartWire
     {
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         return new SmartWireException("$err (sql: $sql)", $state, $results);
+    }
+
+    /**
+     * (#235) The text of one non-null parameter value. libsmartwire sends it
+     * as a quoted string literal and NPS converts it to the column type.
+     * - false is '0' and true is '1'. (string) false is '', which NPS
+     *   refuses for a boolean ("Bad boolean external representation ''")
+     *   and which is a wrong value for a text column. '0' is a valid
+     *   boolean and integer literal, as '1' is for true.
+     * - An object with __toString() is its string, as PHP casts it.
+     * - An array, an object without __toString() and a resource are
+     *   refused. (string) of an array is the text "Array" plus a PHP
+     *   warning, and it was sent as data. There is no array binding.
+     */
+    private static function paramText($p, int $i): string
+    {
+        if ($p === false) {
+            return '0';
+        }
+        if (is_scalar($p)) {
+            return (string) $p;
+        }
+        if (is_object($p) && method_exists($p, '__toString')) {
+            return (string) $p;
+        }
+        throw new SmartWireException(sprintf(
+            'parameter %d is %s; only null, bool, int, float, string and objects with '
+            . '__toString() can be bound (there is no array binding)',
+            $i + 1, get_debug_type($p)));
     }
 
     private static function isNullPtr($p): bool

@@ -15,8 +15,12 @@ smartwire-as-FFI-foundation thesis.
   one code path across NPS 7 + 11); this file only marshals PHP<->C.
 - API: `SmartWire::connect(host,db,user,pw[,port,securityLevel,libPath])` →
   `query(sql)` (array of rows keyed by column name, value string|null=NULL),
-  `queryParams(sql,[..])` (smartwire's injection-safe `?`; null entry = SQL NULL),
-  `execute(sql)` (count), `updateCount()`, `close()`.
+  `queryParams(sql,[..])` (smartwire's injection-safe `?`; null entry = SQL NULL,
+  false = '0', true = '1'; an array param throws), `queryResult(sql[,params])`
+  (a SmartWireResult; `getValues()` keeps duplicate column names),
+  `execute(sql)` (count), `updateCount()`, `close()`. (#235) query() and
+  queryParams() throw on duplicate column names, SQL with a NUL byte throws
+  before the send, and every call after close() throws "connection closed".
 - **PHP-FFI portability gotcha** (drove the two guards in the code): PHP 8.0
   auto-converts `const char*` returns to PHP `string` (NULL→`null`), and a
   NULL struct-pointer return (failed statement) can arrive as PHP `null`

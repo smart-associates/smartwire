@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.13`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.14`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -283,7 +283,7 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - **COMMIT ignored (#282).** NPS 7.2 and 11.2 answer the COMMIT of a transaction that the server aborted with the tag COMMIT and the notice "transaction is aborted, COMMIT ignored; now accepting queries", and roll back. `Tx.Commit` and `COMMIT`, `COMMIT WORK` or `END` as SQL text now return a `*smartwire.Error` with `Code` `40000` ("rolled back, not committed") that keeps the notice text. The match is case-insensitive, and each COMMIT of a multi-statement text is checked with the notices of its own statement. Before, the driver returned success when it had not seen the failure.
 - **COMMIT answered with ROLLBACK (#250).** When the server answers a COMMIT with the tag ROLLBACK, `Tx.Commit` and `COMMIT`, `COMMIT WORK` or `END` as SQL text return a `*smartwire.Error` with `Code` `40000` ("rolled back, not committed"); the connection stays usable. Before, the SQL text returned success and `Tx.Commit` returned a generic error and closed the connection. `END` in a failed transaction now sends ROLLBACK and returns `40000`, as `COMMIT` does. A connection lost during COMMIT still returns the I/O error and never claims a rollback: the outcome is not known.
 
-## Unreleased — transactions, result sets and notices (#152)
+## smart.14 (December 2026, release 0.2.8) — transactions, result sets and notices (#152)
 
 - **Transactions.** NPS sends ReadyForQuery with no transaction status byte, so the driver keeps the state from the command tags (BEGIN, COMMIT, ROLLBACK, `*ABORT STATE*`) and from server errors. After an error in a transaction, every statement except ROLLBACK returns a `*smartwire.Error` with `Code` `25P02`, and the driver sends nothing. `Tx.Commit` (or `COMMIT` as SQL text) of such a transaction sends ROLLBACK and returns `Code` `40000`. `errors.Is(err, smartwire.ErrInFailedTransaction)` is true for both. Before, the statements and the commit returned nil and the data was lost.
 - **Empty and comment-only SQL.** `Query("-- c")` returns rows with no columns. Before, it panicked with a nil pointer.
