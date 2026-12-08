@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.31`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.36`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.31-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.36-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,26 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.36 (December 2026) — NCHAR padded in every mode (#376)
+
+- #376 (Python part): NCHAR(n) from a table is padded to n code points also with `text_values=True`. Before, only the typed mode padded. NVARCHAR is not padded.
+
+## smart.35 (December 2026) — no result values in the DEBUG log (#392)
+
+- #392: the DEBUG log no longer writes result values. The `field=N ... value=` lines give the type and the length (`str(len=5)`). `Actual message is` gives the record size in bytes. Same rule as #343 for bound values.
+
+## smart.34 (December 2026) — TIMETZ keeps its offset (#375)
+
+- #375: a TIMETZ from a table has the form of the server text: `HH:MM:SS`, the fraction with no trailing zeros, and the offset always (`+00`, `+05:30`). Before, a zero offset and zero seconds were left out, so `23:59:59+00` came back as `23:59:59`.
+
+## smart.33 (December 2026) — NPS data errors are DataError (#409)
+
+- #409: `error-rules.json` has new rows: 'Bad numeric input format' and 'Bad float8 input format' (22P02), 'Numeric overflow' (22003), 'Invalid Date.' (22007), sqrt of a negative number (2201F) and log of zero (2201E). All raise `DataError`. Before, they raised `ProgrammingError` with no SQLSTATE.
+
+## smart.32 (December 2026) — PEP 249 cursor behaviour (#407)
+
+- #407: `cursor.arraysize` survives `execute()`. `fetchmany(-1)` raises `ProgrammingError`. A closed cursor raises `InterfaceError` on fetch and `nextset()`, and drops its rows. `connection.cursor()` on a closed connection raises `ConnectionClosedError`.
 
 ## smart.31 (December 2026) — timezone-aware parameters and pandas.NaT (#406)
 
