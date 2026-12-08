@@ -308,11 +308,38 @@ public sealed class SmartWireCommand : DbCommand
         float f => " " + f.ToString("R", CultureInfo.InvariantCulture),
         double d => " " + d.ToString("R", CultureInfo.InvariantCulture),
         decimal m => " " + m.ToString(CultureInfo.InvariantCulture),
-        DateOnly d => $"DATE '{d:yyyy-MM-dd}'",
-        TimeOnly t => $"TIME '{t:HH:mm:ss}'",
-        DateTime dt => $"TIMESTAMP '{dt:yyyy-MM-dd HH:mm:ss.ffffff}'",
-        // everything else is text: quote and double every embedded quote
-        _ => TextLiteral(v.ToString()!),
+        // #439: every value that becomes SQL text uses the invariant culture.
+        // The thread culture changed the text before: de-DE sent a date as
+        // '03.04.2026', which the server read with day and month swapped, and
+        // ar-SA or th-TH sent another calendar (year 1447 or 2569).
+        DateOnly d => "DATE '" + d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "'",
+        // #439: keep the fraction (NPS TIME holds microseconds), as DateTime does.
+        TimeOnly t => "TIME '" + t.ToString("HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "'",
+        DateTime dt => "TIMESTAMP '" + dt.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "'",
+        // #439: NPS TIMESTAMP has no time zone, and the server drops an
+        // offset in timestamp text in silence: it stores another instant.
+        // An offset of zero is UTC and has one clock time, so it binds. Any
+        // other offset is refused, as the Python driver does (#406).
+        DateTimeOffset dto when dto.Offset == TimeSpan.Zero
+            => "TIMESTAMP '" + dto.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "'",
+        DateTimeOffset dto => throw new NotSupportedException(
+            $"a DateTimeOffset parameter with offset {dto.Offset.ToString("c", CultureInfo.InvariantCulture)} has no NPS TIMESTAMP literal: "
+            + "NPS TIMESTAMP has no time zone and would drop the offset. Convert it first, for example value.UtcDateTime"),
+        // #439: the "c" format is culture invariant ([-][d.]hh:mm:ss[.fffffff]).
+        TimeSpan ts => TextLiteral(ts.ToString("c", CultureInfo.InvariantCulture)),
+        // #439: a byte[] sent its type name 'System.Byte[]' as text. Send it
+        // as a binary hex literal (VARBINARY); a text column refuses it.
+        byte[] bytes => "X'" + Convert.ToHexString(bytes) + "'",
+        // #439: an enum binds as its number, not as its name.
+        Enum e => " " + Convert.ToString(Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture), CultureInfo.InvariantCulture),
+        string s => TextLiteral(s),
+        char c => TextLiteral(c.ToString()),
+        Guid g => TextLiteral(g.ToString("D", CultureInfo.InvariantCulture)),
+        System.Numerics.BigInteger bi => " " + bi.ToString(CultureInfo.InvariantCulture),
+        // #439: an unknown type became ToString() of the thread culture, or
+        // its type name. Refuse it: the caller must convert it.
+        _ => throw new NotSupportedException(
+            $"a parameter of type {v.GetType().FullName} has no SQL literal; convert it to a string, number, DateTime, DateOnly, TimeOnly, TimeSpan or byte[]"),
     };
 
     /// <summary>

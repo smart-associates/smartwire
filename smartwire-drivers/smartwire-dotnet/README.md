@@ -199,6 +199,43 @@ the other quote character, or double the quote: `Password='"abc"'`.
   returns a reader with `FieldCount` 0. Before, it threw "statement
   returned no result set".
 
+## Parameter values (#439)
+
+The driver writes each `@name` value into the SQL text. The text never
+depends on the thread culture: a `de-DE`, `ar-SA` or `th-TH` application
+sends the same text as an `en-US` application.
+
+| .NET type | SQL text |
+|---|---|
+| `string`, `char`, `Guid` | `'text'`, each quote doubled |
+| integer types, `BigInteger`, `decimal`, `float`, `double` | the number, invariant culture |
+| `bool` | `true` / `false` |
+| `DateTime` | `TIMESTAMP 'yyyy-MM-dd HH:mm:ss.ffffff'` |
+| `DateTimeOffset` | the same, for offset zero only; another offset throws |
+| `DateOnly` | `DATE 'yyyy-MM-dd'` |
+| `TimeOnly` | `TIME 'HH:mm:ss.ffffff'` (the fraction is kept) |
+| `TimeSpan` | `'[-][d.]hh:mm:ss[.fffffff]'` |
+| `byte[]` | `X'0102AB'` (VARBINARY) |
+| an enum | its number |
+| `null`, `DBNull.Value` | `NULL` |
+
+### Release notes: behaviour changes in #439
+
+- Before, a date, a time and a `DateTimeOffset` used the thread culture.
+  Under `de-DE` the server stored a date with day and month swapped.
+- A `DateTimeOffset` with an offset other than zero throws
+  `NotSupportedException`: NPS TIMESTAMP has no time zone, and the server
+  drops the offset in silence. Bind `value.UtcDateTime` instead.
+- `TimeOnly` keeps its fraction. Before, `.5` was lost.
+- `byte[]` binds as VARBINARY. Before, the text `System.Byte[]` was sent.
+  A VARCHAR column now refuses a `byte[]` with a server error.
+- An enum binds as its number. Before, it bound as its name. Bind
+  `e.ToString()` to send the name.
+- A value of any other type throws `NotSupportedException`. Before, the
+  driver sent `ToString()` of the thread culture. Convert the value first.
+- The decoded text of a negative number is ASCII under every culture.
+  Before, `ar-SA` added U+061C, and `GetInt32` failed.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
