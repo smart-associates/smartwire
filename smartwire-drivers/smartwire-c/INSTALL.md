@@ -27,7 +27,7 @@ POSIX-only). Linux and macOS only.
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-0.1.0.rpm
+sudo rpm -i smartwire-0.2.8.rpm
 ```
 
 Expected: no error output, exit code 0. Verify:
@@ -42,7 +42,7 @@ Expected: exactly three lines — `/usr/local/lib/libsmartwire.so`,
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-0.1.0.deb
+sudo dpkg -i smartwire-0.2.8.deb
 ```
 
 Expected: `Setting up smartwire (0.1.0) ...`, no `Errors were encountered`
@@ -51,7 +51,7 @@ line. Verify: `dpkg -L smartwire` lists the same three files as above.
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-0.1.0.pkg -target /
+sudo installer -pkg smartwire-0.2.8.pkg -target /
 ```
 
 Expected: `installer: The install was successful.` printed to stdout.

@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.13`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.14`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -270,7 +270,7 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - #41: a server message length below 4 or above 256 MiB returns an error and marks the connection bad. Before, it caused a runtime panic or a large up-front allocation.
 - #45: DEBUG logging no longer writes the password message, the salt or the MD5/SHA256 digests.
 
-## Unreleased — transactions, result sets and notices (#152)
+## smart.14 (December 2026, release 0.2.8) — transactions, result sets and notices (#152)
 
 - **Transactions.** NPS sends ReadyForQuery with no transaction status byte, so the driver keeps the state from the command tags (BEGIN, COMMIT, ROLLBACK, `*ABORT STATE*`) and from server errors. After an error in a transaction, every statement except ROLLBACK returns a `*smartwire.Error` with `Code` `25P02`, and the driver sends nothing. `Tx.Commit` (or `COMMIT` as SQL text) of such a transaction sends ROLLBACK and returns `Code` `40000`. `errors.Is(err, smartwire.ErrInFailedTransaction)` is true for both. Before, the statements and the commit returned nil and the data was lost.
 - **Empty and comment-only SQL.** `Query("-- c")` returns rows with no columns. Before, it panicked with a nil pointer.

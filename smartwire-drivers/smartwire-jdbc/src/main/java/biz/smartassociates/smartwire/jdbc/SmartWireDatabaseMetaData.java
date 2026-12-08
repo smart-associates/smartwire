@@ -46,9 +46,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         catch (IOException e) { throw new SQLException(e.getMessage(), e); }
     }
     @Override public String getDriverName() { return "Smart Associates Netezza JDBC Driver"; }
-    @Override public String getDriverVersion() { return "0.1.0"; }
+    @Override public String getDriverVersion() { return "0.2.8"; }
     @Override public int getDriverMajorVersion() { return 0; }
-    @Override public int getDriverMinorVersion() { return 1; }
+    @Override public int getDriverMinorVersion() { return 2; }
     @Override public int getJDBCMajorVersion() { return 4; }
     @Override public int getJDBCMinorVersion() { return 2; }
     @Override public String getUserName() { return wire.user; }
