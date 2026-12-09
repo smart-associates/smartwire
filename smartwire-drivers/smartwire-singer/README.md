@@ -95,6 +95,8 @@ Tap:
 - A row with a NULL replication key is read by the first run, which has no
   bookmark. Later runs do not read it, because NULL matches no comparison.
   This is the Singer convention: use a key column without NULL.
+- BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
+  schema `{"type": ["string","null"], "contentEncoding": "base64"}`.
 
 Target:
 - A schema that allows `number` gives NUMERIC(38,10). A value with more
