@@ -133,7 +133,7 @@ struct smartwire_conn {
     /* (#817) The last server error text (cut) and its SQLSTATE from the
      * rules; "" when no rule matched. smartwire_sqlstate() gives the code
      * only while c->err still holds that text. */
-    char srv_err[256];
+    char *srv_err;             /* the full server text (malloc), or NULL */
     char srv_state[6];
     char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
@@ -2342,13 +2342,35 @@ sw_sqlstate_rules[] = {
 /* (#817) Remember a server error text and its SQLSTATE. */
 static void sw_note_server_error(smartwire_conn *c, const char *text)
 {
-    snprintf(c->srv_err, sizeof c->srv_err, "%s", text);
+    free(c->srv_err);
+    c->srv_err = strdup(text);          /* NULL on no memory: then no code */
     c->srv_state[0] = 0;
     for (size_t i = 0; i < sizeof sw_sqlstate_rules / sizeof sw_sqlstate_rules[0]; i++)
         if (sw_contains_ci(text, sw_sqlstate_rules[i].match)) {
             snprintf(c->srv_state, sizeof c->srv_state, "%s", sw_sqlstate_rules[i].sqlstate);
             break;
         }
+}
+
+/* (#817) Where c->err holds the last server text, or NULL. c->err has a
+ * fixed size, so a long text (with a prefix of the library) can be cut at
+ * its end: then the cut part must equal the start of the full server text,
+ * and at least 16 bytes of it must be there. */
+static const char *sw_find_server_text(const smartwire_conn *c)
+{
+    if (!c->srv_err || !c->srv_err[0]) return NULL;
+    size_t m = strlen(c->srv_err);
+    size_t elen = strlen(c->err);
+    int cut = elen + 1 >= sizeof c->err;
+    for (const char *p = strchr(c->err, c->srv_err[0]); p; p = strchr(p + 1, c->srv_err[0])) {
+        size_t n = strlen(p);
+        if (n >= m) {
+            if (strncmp(p, c->srv_err, m) == 0) return p;
+        } else if (cut && n >= 16 && strncmp(p, c->srv_err, n) == 0) {
+            return p;
+        }
+    }
+    return NULL;
 }
 
 const char *smartwire_sqlstate(const smartwire_conn *c)
@@ -2359,7 +2381,7 @@ const char *smartwire_sqlstate(const smartwire_conn *c)
      * A server text can hold user data (a value in the error), so a code
      * INSIDE the server text never counts: the library writes its own code
      * before the server text that it quotes. */
-    const char *srv = c->srv_err[0] ? strstr(c->err, c->srv_err) : NULL;
+    const char *srv = sw_find_server_text(c);
     const char *p = strstr(c->err, "(SQLSTATE ");
     if (p && (!srv || p < srv) && strlen(p) >= 16 && p[15] == ')') {
         memcpy(m->state_out, p + 10, 5);
@@ -4966,6 +4988,7 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     free(c->local_data_dir);
+    free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
     pthread_mutex_destroy(&c->cancel_mu);
     free(c);

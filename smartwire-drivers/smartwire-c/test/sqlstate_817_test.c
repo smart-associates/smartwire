@@ -85,6 +85,19 @@ int main(void)
     CHECK(r && strcmp(smartwire_sqlstate(c), "") == 0, "success clears the code");
     smartwire_result_free(r);
 
+    /* c->err has a fixed size: a long library prefix cuts the server text
+     * at the end of the buffer. The code must stay. */
+    {
+        char srv[400], pre[400];
+        snprintf(srv, sizeof srv, "ERROR:  relation does not exist %0300d", 7);
+        memset(pre, 'p', 380); pre[380] = 0;
+        sw_note_server_error(c, srv);
+        nz_set_err(c, "%s: %s", pre, srv);
+        CHECK(strlen(smartwire_error(c)) == sizeof c->err - 1 &&
+              strcmp(smartwire_sqlstate(c), "42P01") == 0,
+              "a server text cut at the end of the error buffer keeps 42P01 (%s)", smartwire_sqlstate(c));
+    }
+
     /* a client error whose text has a rule word ("out of range") */
     nz_set_err(c, "row value length -1 out of range");
     CHECK(strcmp(smartwire_sqlstate(c), "") == 0, "client error text: empty (%s)", smartwire_sqlstate(c));
