@@ -580,8 +580,13 @@ type conn struct {
 	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
 	// respOpen for the watchCancel goroutine (it must not read respOpen),
 	// so that a cancel request goes out only while a statement runs.
-	haveCancelKey   bool
-	stmtRunning     atomic.Bool
+	haveCancelKey bool
+	stmtRunning   atomic.Bool
+	// #741: sockDead is true after a read on the socket failed with EOF, a
+	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
+	// must not cancel and drain: the drain only held the pool slot for
+	// cancelDrainTimeout.
+	sockDead        atomic.Bool
 	tlsCancelWarned atomic.Bool
 
 	// openRows: the rows that own the open response (GH #152 review).
@@ -1063,7 +1068,8 @@ func parseOpts(name string, o values) error {
 			o["additionalLogFile"] = v
 		}
 	}
-	err := elog.Initialize(o["logLevel"], o["logPath"], o["additionalLogFile"])
+	// #742: a DSN configures the process-wide logger once; see logger.go.
+	err := elog.configureFromDSN(o["logLevel"], o["logPath"], o["additionalLogFile"])
 	if err != nil {
 		return err
 	}
@@ -1876,7 +1882,9 @@ func (cn *conn) Close() (err error) {
 	// the socket under a running query restarts NPS 7.2, so cancel it and
 	// wait for its answer to 'Z' first; close at once only after the drain
 	// deadline.
-	if cn.stmtRunning.Load() && cn.haveCancelKey {
+	// #741: on a dead socket the statement cannot answer, and the server
+	// already lost the session, so skip the cancel and close at once.
+	if cn.stmtRunning.Load() && cn.haveCancelKey && !cn.sockDead.Load() {
 		if !cn.cancelAndDrain() {
 			elog.Fatalf(chopPath(funName()), "the running statement did not end within %v after the cancel; closing the connection", cancelDrainTimeout)
 		}
@@ -2274,6 +2282,7 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 			return data[0], nil
 		}
 		if err != nil {
+			cn.markDeadOnReadError(err)
 			elog.Fatalf(chopPath(funName()), "single byte read failed: %v", err)
 			return data[0], err
 		}
@@ -2296,6 +2305,7 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		for totalRead < n {
 			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
+				cn.markDeadOnReadError(err)
 				// #526: keep the cause (io.EOF, a reset) for the caller.
 				elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
 				return data, err

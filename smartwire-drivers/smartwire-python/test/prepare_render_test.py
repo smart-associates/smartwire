@@ -41,7 +41,7 @@ def test_unknown_types_refused():
 
 def test_numbers_and_bools_bare():
     # A number renders with a leading space (#46); bool as true/false.
-    cases = [(7, " 7"), (-3, " -3"), (1.5, " 1.5"),
+    cases = [(7, " 7"), (-3, " -3"), (1.5, " CAST('1.5' AS DOUBLE PRECISION)"),  # #662
              (decimal.Decimal("12.50"), " 12.50"),
              (True, "true"), (False, "false")]
     for value, want in cases:
@@ -62,7 +62,8 @@ def test_numpy_scalars_and_non_finite():
         print("skip numpy scalars: numpy not installed")
     else:
         assert _prepare(np.int64(-4)) == Q.replace("?", " -4")
-        assert _prepare(np.float64(2.5)) == Q.replace("?", " 2.5")
+        assert _prepare(np.float64(2.5)) == Q.replace(
+            "?", " CAST('2.5' AS DOUBLE PRECISION)")  # #662
         assert _prepare(np.bool_(True)) == Q.replace("?", "true")
         print("ok   numpy int64, float64 and bool_ accepted")
     for bad in (float("nan"), float("inf"), decimal.Decimal("NaN")):

@@ -1,6 +1,7 @@
 package smartwire
 
 import (
+	"errors"
 	"net"
 	"time"
 )
@@ -47,7 +48,9 @@ func (cn *conn) cancelAndDrain() bool {
 	retried := false
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
-	for cn.stmtRunning.Load() {
+	// #741: stop when the reader goroutine finds the socket dead; the
+	// answer can never come then.
+	for cn.stmtRunning.Load() && !cn.sockDead.Load() {
 		now := time.Now()
 		if now.After(end) {
 			return false
@@ -59,4 +62,15 @@ func (cn *conn) cancelAndDrain() bool {
 		<-tick.C
 	}
 	return true
+}
+
+// markDeadOnReadError records a read error that ends the socket (#741): EOF,
+// a reset, a closed socket or another non-timeout network error. A read
+// timeout leaves the socket usable, so it does not count.
+func (cn *conn) markDeadOnReadError(err error) {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return
+	}
+	cn.sockDead.Store(true)
 }

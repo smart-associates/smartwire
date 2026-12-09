@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,66 @@ type NZLogger struct {
 }
 
 var elog *NZLogger = &NZLogger{}
+
+// #742: the logger is process-wide, but every new connection ran Initialize
+// on it. Initialize wrote the globals and swapped the file handle while other
+// connections logged (a data race), and a pool with no logLevel switched the
+// logging of another pool off. logMu now guards the globals, the log calls
+// read them under the lock, and a DSN configures the logger only once.
+var logMu sync.RWMutex
+
+// dsnLogSet holds the first explicit logger setting that a DSN gave
+// (logLevel, logPath, additionalLogFile). Empty means no DSN set one.
+var dsnLogSet string
+
+// configureFromDSN applies the logger setting of a DSN. A DSN with no
+// logLevel changes nothing. The first DSN with a logLevel configures the
+// logger. A later DSN with a different setting gets an error: the logger is
+// process-wide, and a pool that asks for OFF must not log SQL text because
+// another pool asked for INFO.
+func (elog *NZLogger) configureFromDSN(logLevel, logPath, additionalLogFile string) error {
+	if logLevel == "" {
+		return nil
+	}
+	// Any level other than DEBUG, INFO and FATAL logs nothing, so the paths
+	// do not matter for it and every such setting is the same as OFF.
+	key := "OFF"
+	switch lv := strings.ToUpper(logLevel); lv {
+	case "DEBUG", "INFO", "FATAL":
+		key = lv + "\x00" + logPath + "\x00" + additionalLogFile
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if dsnLogSet != "" {
+		if dsnLogSet == key {
+			return nil
+		}
+		return fmt.Errorf("smartwire: logLevel=%s logPath=%q additionalLogFile=%q conflicts with the setting of an earlier connection (logLevel=%s logPath=%q); the Go driver log is process-wide, so all connections must use the same logLevel, logPath and additionalLogFile",
+			logLevel, logPath, additionalLogFile, elog.LogLevel, elog.LogPath)
+	}
+	if err := elog.initializeLocked(logLevel, logPath, additionalLogFile); err != nil {
+		return err
+	}
+	dsnLogSet = key
+	return nil
+}
+
+// resetLoggerForTest clears the DSN setting and turns logging off.
+func resetLoggerForTest() {
+	logMu.Lock()
+	defer logMu.Unlock()
+	dsnLogSet = ""
+	_ = elog.initializeLocked("OFF", "", "")
+}
+
+// logTo writes one line to l under the read lock (#742). The prefix goes
+// into the line, because SetPrefix on a shared logger mixes the prefixes of
+// concurrent callers.
+func logTo(l **log.Logger, line string) {
+	logMu.RLock()
+	defer logMu.RUnlock()
+	loggerOr(*l).Print(line)
+}
 
 // #525: the loggers were nil until the first Initialize, which runs at the
 // end of parseOpts. A malformed DSN as the first use of the driver called
@@ -46,22 +107,35 @@ func loggerOr(l *log.Logger) *log.Logger {
  * Mostly this setting is not used
  */
 func Init() {
+	logMu.Lock()
+	defer logMu.Unlock()
+	initLocked()
+}
+
+// initLocked is Init for a caller that holds logMu. The loggers have no
+// prefix and no flags: the wrappers below put the prefix into the line.
+func initLocked() {
 
 	Debug = log.New(ioutil.Discard,
-		"DEBUG: ",
-		log.Ldate|log.Lmicroseconds|log.Lshortfile)
+		"", 0)
 
 	Info = log.New(ioutil.Discard,
-		"INFO: ",
-		log.Ldate|log.Lmicroseconds|log.Lshortfile)
+		"", 0)
 
 	Fatal = log.New(ioutil.Discard,
-		"FATAL: ",
-		log.Ldate|log.Lmicroseconds|log.Lshortfile)
+		"", 0)
 }
 
 /* Initialize logger and set output to file */
+// Initialize sets the logger for the whole process. Connections do not call
+// it (#742); they call configureFromDSN.
 func (elog *NZLogger) Initialize(logLevel, logPath, additionalLogFile string) (err error) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	return elog.initializeLocked(logLevel, logPath, additionalLogFile)
+}
+
+func (elog *NZLogger) initializeLocked(logLevel, logPath, additionalLogFile string) (err error) {
 	elog.LogLevel = logLevel
 	elog.LogPath = logPath
 	elog.AdditionalLogFile = additionalLogFile
@@ -83,7 +157,7 @@ func (elog *NZLogger) Initialize(logLevel, logPath, additionalLogFile string) (e
 	// old condition was `== "OFF" && != DEBUG && ...`, a tautology that only
 	// matched the literal "OFF" and opened a banner-only file for any typo.)
 	if elog.LogLevel != "DEBUG" && elog.LogLevel != "INFO" && elog.LogLevel != "FATAL" {
-		Init() //It will initialize and discard all stream output. Log file won't be created
+		initLocked() //It will initialize and discard all stream output. Log file won't be created
 		return
 	}
 
@@ -127,7 +201,7 @@ func (elog *NZLogger) Initialize(logLevel, logPath, additionalLogFile string) (e
 
 	logBanner(multiFileHandler)
 
-	Init()
+	initLocked()
 	switch elog.LogLevel {
 	// Sequence of log level case matters. Should not be changed
 	case "DEBUG":
@@ -158,56 +232,38 @@ func prefixString() string {
 }
 
 /* Wrappers to print functions to change pefix format */
-func (elog NZLogger) Debugf(fname string, s string, args ...interface{}) {
+func (elog *NZLogger) Debugf(fname string, s string, args ...interface{}) {
 	prefixStr := prefixString() + "[DEBUG] " + fname + " "
-	loggerOr(Debug).SetFlags(0)
-	loggerOr(Debug).SetPrefix(prefixStr)
-
-	loggerOr(Debug).Printf(s, args...)
+	logTo(&Debug, prefixStr+fmt.Sprintf(s, args...))
 }
 
 /* Used for adding debug log without format */
-func (elog NZLogger) Debugln(args ...interface{}) {
+func (elog *NZLogger) Debugln(args ...interface{}) {
 	prefixStr := prefixString() + "[DEBUG] "
-	loggerOr(Debug).SetFlags(0)
-	loggerOr(Debug).SetPrefix(prefixStr)
-
-	loggerOr(Debug).Println(args...)
+	logTo(&Debug, prefixStr+fmt.Sprintln(args...))
 }
 
 /* Info logger adds messages for client */
-func (elog NZLogger) Infof(fname string, s string, args ...interface{}) {
+func (elog *NZLogger) Infof(fname string, s string, args ...interface{}) {
 	prefixStr := prefixString() + "[INFO] " + fname + " "
-	loggerOr(Info).SetFlags(0)
-	loggerOr(Info).SetPrefix(prefixStr)
-
-	loggerOr(Info).Printf(s, args...)
+	logTo(&Info, prefixStr+fmt.Sprintf(s, args...))
 }
 
-func (elog NZLogger) Infoln(args ...interface{}) {
+func (elog *NZLogger) Infoln(args ...interface{}) {
 	prefixStr := prefixString() + "[INFO] "
-	loggerOr(Info).SetFlags(0)
-	loggerOr(Info).SetPrefix(prefixStr)
-
-	loggerOr(Info).Println(args...)
+	logTo(&Info, prefixStr+fmt.Sprintln(args...))
 }
 
 /* Fatal logs error and returns error*/
-func (elog NZLogger) Fatalf(fname string, s string, args ...interface{}) error {
+func (elog *NZLogger) Fatalf(fname string, s string, args ...interface{}) error {
 	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	loggerOr(Fatal).SetFlags(0)
-	loggerOr(Fatal).SetPrefix(prefixStr)
-
-	loggerOr(Fatal).Printf(s, args...)
+	logTo(&Fatal, prefixStr+fmt.Sprintf(s, args...))
 	return fmt.Errorf(s, args...)
 }
 
-func (elog NZLogger) Fatalln(fname string, args ...interface{}) error {
+func (elog *NZLogger) Fatalln(fname string, args ...interface{}) error {
 	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	loggerOr(Fatal).SetFlags(0)
-	loggerOr(Fatal).SetPrefix(prefixStr)
-
-	loggerOr(Fatal).Println(args...)
+	logTo(&Fatal, prefixStr+fmt.Sprintln(args...))
 	// Fatalln's args are values, not a format string + operands, so the
 	// returned error must be rendered the same way Println just rendered
 	// them. `fmt.Errorf("", args...)` produced an error whose whole text was

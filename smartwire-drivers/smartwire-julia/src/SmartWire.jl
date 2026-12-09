@@ -1242,6 +1242,7 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector
         end
         throw(SmartWireError(ABORTED_MSG))
     end
+    was_tx = c.in_tx
     results, err = run_statement(c, sql)
     err === nothing && return results
     # The server answered COMMIT itself with an error while the transaction is
@@ -1252,7 +1253,45 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector
         err *= why === nothing ? "; the transaction is rolled back" :
             "; the ROLLBACK after it failed too ($why); the connection is closed"
     end
-    throw(SmartWireError(err, results))
+    throw(SmartWireError(batch_note(c, sql, err, results, was_tx), results))
+end
+
+# Words that start a statement whose text changes the commit state. A text with
+# one of them gets no commit claim (#716).
+const TX_WORDS = ("BEGIN", "START", "COMMIT", "ROLLBACK", "ABORT", "END")
+
+# (#716) When statement k of a text fails after statements 1..k-1 ran, the
+# message must name k and say what ran. The caller reads the message, not the
+# `results` field, and the bare server text hides that rows are already in the
+# table (autocommit) or are still open in a transaction.
+# The commit state is claimed only when it is certain. "committed" needs
+# autocommit before AND after the text and a normal statement error. "not
+# committed" needs a transaction that is open or aborted and no COMMIT in the
+# text. Everything else (a transaction word in the text, text that cannot be
+# split, a closed connection, a server notice about COMMIT) keeps the plain
+# error: a wrong "committed" would hide lost data. A failure of statement 1
+# keeps its message too, because nothing ran before it.
+function batch_note(c::Connection, sql::String, err::String, results::Vector{Result}, was_tx::Bool)::String
+    n = length(results)
+    n == 0 && return err
+    c.closed && return err
+    err == XABORT_MSG && return err
+    startswith(err, "the server ignored the statement") && return err
+    heads = statement_heads(sql)
+    heads === nothing && return err
+    any(h -> h in TX_WORDS, heads) && return err
+    length(heads) > n || return err           # the tags do not match the text
+    state = if !was_tx && !c.in_tx && !c.tx_failed
+        "committed"
+    elseif was_tx && c.in_tx
+        c.tx_failed ? "not committed, the transaction is aborted: send ROLLBACK" :
+                      "not committed, the transaction is open"
+    else
+        return err
+    end
+    rows = sum(r -> r.update_count > 0 ? r.update_count : 0, results)
+    string(err, "; statement ", n + 1, " failed; ", n > 1 ? "statements 1-$n" : "statement 1",
+           " ran (", rows, rows == 1 ? " row" : " rows", ") and ", n > 1 ? "are " : "is ", state)
 end
 
 # (#237) A ROLLBACK the driver sends itself. Returns nothing, or why it failed.

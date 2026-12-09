@@ -81,8 +81,8 @@ run ~4s over the lab WAN on both generations (network-bound, unchanged).
 - Fixes go into the fork ONLY — never PR upstream (same policy as nzpy).
 - Re-run the E2E matrix after any change: connect + `?` params +
   injection-escape + NVARCHAR/VARCHAR multilingual round-trip on an NPS 7.2
-  box AND an NPS 11 box (lab: devnz <appliance-ip>, devcp4d <appliance-ip>;
-  admin/password).
+  box AND an NPS 11 box (lab: the NPS 7.2 lab appliance, the NPS 11.2 lab appliance;
+  the lab admin login (local config only)).
 
 ## Kerberos: deliberately unsupported (2026-07-29 audit)
 Calling `gss_init_sec_context()` needs cgo, and this fork is already
