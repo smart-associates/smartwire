@@ -329,7 +329,7 @@ module SmartWire
   # one row and raises StopIteration at the end. #each (and every
   # Enumerable method, such as first(10)) reads the rows; when it ends
   # before the last row, the stream is closed. #close ends the stream before
-  # the last row: the driver reads (or cancels and reads) the rest, so the
+  # the last row: the driver reads the rest (no cancel), so the
   # connection stays usable. Call #close when you stop early with #next:
   # until then the connection is busy. Client#close also closes it.
   class RowStream
@@ -686,11 +686,12 @@ module SmartWire
     # and raises QueryTimeoutError (SQLSTATE 57014).
     #
     # Early end: a break, an exception in the block, or RowStream#close
-    # before the last row. The driver never closes the socket in the middle
-    # of an answer (NPS 7.2 restarts, #188). Inside a transaction it reads
-    # the rest of the rows and drops them (a cancel would abort the
-    # transaction). Outside a transaction it cancels the statement and reads
-    # the answer to the end. The connection stays usable.
+    # before the last row. The driver never sends a cancel for an early end,
+    # in or out of a transaction: it reads the rest of the rows and drops
+    # them. It never closes the socket in the middle of an answer (NPS 7.2
+    # restarts, #188). The connection stays usable. When the server sends
+    # nothing for drain_seconds, the driver closes the connection. To stop
+    # a long statement, call Client#cancel or use timeout:.
     #
     # Busy: while a stream is open, every other statement on this
     # connection raises Error ("busy") and sends nothing. End the stream
@@ -1227,26 +1228,24 @@ module SmartWire
       end
     end
 
-    # (#816) End a stream early and keep the connection in step. Never close
-    # the socket in the middle of an answer (NPS 7.2 restarts, #188).
-    # Inside a transaction, a cancel aborts the transaction, so read the
-    # rest and drop it; the deadline restarts at each message, so a server
-    # that sends goes on, and a server that stops sending for drain_seconds
-    # ends with a close. Outside a transaction, cancel and drain.
-    def stop_stream(sql)
+    # (#816) End a stream early and keep the connection in step. Owner
+    # decision: an early end NEVER sends a cancel, in or out of a
+    # transaction (a cancel aborts a transaction, and a cancel that arrives
+    # late can hit the next statement). The driver reads the rest of the
+    # answer and drops it. Never close the socket in the middle of an answer
+    # (NPS 7.2 restarts, #188). The deadline restarts at each message, so a
+    # server that sends goes on, and a server that sends nothing for
+    # drain_seconds ends with a close. The deadline wakes the socket wait.
+    # Only Client#cancel and the each_row timeout send a cancel.
+    def stop_stream(_sql)
       @stream_stopped = true
       @wait_budget = nil
       return unless @busy && @s
+      return if drain_until(nil, idle: self.class.drain_seconds)
 
-      if @in_tx
-        return if drain_until(nil, idle: self.class.drain_seconds)
-
-        warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
-             "#{self.class.drain_seconds} s of a message; closing the connection"
-        close_quietly
-      else
-        cancel_and_drain(sql)
-      end
+      warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
+           "#{self.class.drain_seconds} s of a message; closing the connection"
+      close_quietly
     rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
       warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message}); closing the connection"
       close_quietly

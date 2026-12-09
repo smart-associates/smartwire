@@ -53,10 +53,11 @@ s.next; s.first(10); s.close
   driver cancels the statement, reads the answer to the end and raises
   `SmartWire::QueryTimeoutError` (`sqlstate` 57014).
 - Early end (`break`, an exception in the block, `RowStream#close`): the
-  driver never closes the socket in the middle of an answer (NPS 7.2
-  restarts). Outside a transaction it cancels the statement and reads the
-  rest. Inside a transaction it does not cancel: it reads the rest of the
-  rows and drops them. The connection stays usable.
+  driver never sends a cancel, in or out of a transaction. It reads the rest
+  of the rows and drops them, and never closes the socket in the middle of
+  an answer (NPS 7.2 restarts). The connection stays usable. When the server
+  sends nothing for `drain_seconds` (default 10), the driver closes the
+  connection. To stop a long statement, use `c.cancel` or `timeout:`.
 - While a stream is open, every other statement on the connection raises
   `SmartWire::Error` ("busy") and sends nothing. End the stream first. Call
   `RowStream#close` when you stop early with `next`.

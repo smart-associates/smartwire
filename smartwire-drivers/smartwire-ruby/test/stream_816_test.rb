@@ -12,7 +12,7 @@ SmartWire::Client.drain_seconds = 4
 CANCELLED = server_error('ERROR:  Query was cancelled.')
 
 # Rows until the client cancels; then the cancel answer. One writer thread.
-def rows_until_cancel(c, f, limit = 1_000_000)
+def rows_until_cancel(c, f, limit = 3000)
   base = f.cancels.size
   c.write(row_desc)
   i = 0
@@ -78,15 +78,15 @@ puts 'ok #816 rows arrive before the server ends the answer'
 k = 0
 conn.each_row('ENDLESS') { |_| break if (k += 1) == 10 }
 check(k == 10, "break: 10 rows expected, got #{k}")
-check(fake.cancels.size == 1, "break: one CancelRequest expected, got #{fake.cancels.size}")
+check(fake.cancels.empty?, "break: an early end must send no CancelRequest, got #{fake.cancels.size}")
 check(ok42?(conn) && !fake.main_eof, 'break: the next query must work on the same socket')
-puts 'ok #816 break outside a transaction: cancel + drain, next query = 42'
+puts 'ok #816 break outside a transaction: no cancel, rest drained, next query = 42'
 
 # 4. break inside a transaction: no cancel; the rest is read and dropped.
 conn.query('BEGIN')
 k = 0
 conn.each_row('R200') { |_| break if (k += 1) == 10 }
-check(fake.cancels.size == 1, "tx: no CancelRequest inside a transaction, got #{fake.cancels.size}")
+check(fake.cancels.empty?, "tx: no CancelRequest inside a transaction, got #{fake.cancels.size}")
 check(ok42?(conn), 'tx: the next query must work after the drain')
 conn.query('ROLLBACK')
 puts 'ok #816 break inside a transaction: no cancel, rest drained'
@@ -94,7 +94,7 @@ puts 'ok #816 break inside a transaction: no cancel, rest drained'
 # 5. An exception in the block: drained, the same exception reaches the caller.
 err = begin; conn.each_row('ENDLESS') { |_| raise ArgumentError, 'mine' }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
 check(err.is_a?(ArgumentError) && err.message == 'mine', "exception: own exception expected, got #{err.inspect}")
-check(fake.cancels.size == 2 && ok42?(conn), 'exception: cancel + drain, next query works')
+check(fake.cancels.empty? && ok42?(conn), 'exception: no cancel, drain, next query works')
 err = begin; conn.each_row('ENDLESS') { |_| raise SmartWire::Error, 'own error type' }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
 check(err&.message == 'own error type' && ok42?(conn), "exception of the driver type: kept and drained, got #{err.inspect}")
 puts 'ok #816 exception in the block: drained, exception unchanged'
@@ -107,10 +107,11 @@ before = fake.seen.size
 err = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
 check(err&.message&.start_with?('busy') && fake.seen.size == before, "busy: a clear error and nothing sent, got #{err.inspect}")
 s.close
-check(s.closed? && ok42?(conn), 'close: the next query must work')
+check(s.closed? && fake.cancels.empty? && ok42?(conn), 'close: no cancel, the next query must work')
 check(conn.each_row('R1000').first(3).map { |r| r[0] } == %w[1 2 3] && ok42?(conn), 'first(3) must end the stream')
 check(conn.each_row('R20').to_a.size == 20, 'to_a reads every row')
-puts 'ok #816 RowStream: next, busy error, close drains, first(3), to_a'
+check(fake.cancels.empty?, "RowStream: no CancelRequest on early ends, got #{fake.cancels.size}")
+puts 'ok #816 RowStream: next, busy error, close drains (no cancel), first(3), to_a'
 
 # 7. Slow consumer, fast server, short timeout: every row, no timeout.
 k = 0
@@ -140,7 +141,7 @@ s = conn.each_row('ENDLESS')
 s.next
 c0 = fake.cancels.size
 err = begin; conn.close; nil; rescue StandardError => e; e; end
-check(err.nil? && fake.cancels.size == c0 + 1 && s.closed?, "close with open stream: #{err.inspect}")
+check(err.nil? && fake.cancels.size == c0 && s.closed?, "close with open stream: no cancel expected, #{err.inspect}")
 puts 'ok #816 Client#close drains an open RowStream first'
 
 # 12. A network fault mid-stream: a SmartWire::Error, the connection is closed.
