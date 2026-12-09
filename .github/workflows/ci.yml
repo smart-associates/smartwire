@@ -592,6 +592,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/values_456_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/nchar_790_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/float_bind_677_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/logfile_522_test.jl
