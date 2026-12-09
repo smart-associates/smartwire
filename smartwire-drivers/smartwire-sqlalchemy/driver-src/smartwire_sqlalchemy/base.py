@@ -54,6 +54,7 @@ from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql import util as sql_util
 from sqlalchemy.schema import DDLElement
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.expression import ClauseElement, Executable
 
 from sqlalchemy.types import BOOLEAN
 from sqlalchemy.types import BIGINT
@@ -283,8 +284,13 @@ class TIME(sqltypes.TIME):
         super(TIME, self).__init__(timezone=timezone)
         self.precision = precision
 
-class TIMETZ(sqltypes.TypeEngine):
+class TIMETZ(TIME):
+    # A TIME WITH TIME ZONE. It is a TIME with timezone=True, so a reflected
+    # TIMETZ column is a time column, not a TIMESTAMP (#435).
     __visit_name__ = "TIMETZ"
+
+    def __init__(self, timezone=True, precision=None):
+        super(TIMETZ, self).__init__(timezone=True, precision=precision)
 
 class ST_GEOMETRY(sqltypes.TypeEngine):
     __visit_name__ = "ST_GEOMETRY"
@@ -353,9 +359,9 @@ ischema_names = {
     "date": DATE,
     "timestamp": TIMESTAMP,
     "timestamp": DATETIME,
-    "time with time zone": TIMETZ,
     "time": TIME,
-    "time with time zone": TIME,
+    # One key only: a second "time with time zone" key gave TIME (#435).
+    "time with time zone": TIMETZ,
     "time without time zone": TIME,
 
     "interval": INTERVAL,
@@ -387,9 +393,23 @@ class NetezzaCompiler(compiler.SQLCompiler):
             text += " OFFSET {offset}".format(offset=int(select._offset))
         return text
 
+    def render_bind_cast(self, type_, dbapi_type, sqltext):
+        # A typed bind parameter: NPS reads an untyped one as VARCHAR (#499).
+        return "CAST(%s AS %s)" % (
+            sqltext,
+            self.dialect.type_compiler_instance.process(
+                dbapi_type, identifier_preparer=self.preparer))
+
     #referenced #Issue
     def get_select_precolumns(self, select, **kw):
         log.debug("-->")
+        # SQLAlchemy 1.4/2.0 keep the columns of .distinct(col) in
+        # _distinct_on and set _distinct to True. NPS has no DISTINCT ON, and
+        # a plain DISTINCT returns other rows with no error. Refuse it (#498).
+        if getattr(select, "_distinct_on", None):
+            raise exc.CompileError(
+                "NPS does not support DISTINCT ON; use .distinct() with no "
+                "columns, or a window function such as row_number()")
         if select._distinct is not False:
             log.debug("Distinct: True")
             log.debug(select._distinct)
@@ -509,20 +529,33 @@ class NetezzaCompiler(compiler.SQLCompiler):
             return "SUBSTRING(%s FROM %s)" % (s, start)
 
 class NetezzaDDLCompiler(compiler.DDLCompiler):
-    #referenced #Check if case (not sure of having this case through sqlalchemy)
+    def _key_columns(self, cols):
+        # A list of column names, or one string "a, b". Quote each name with
+        # the dialect, so a mixed-case name stays exact (#500).
+        if isinstance(cols, str):
+            cols = [c for c in cols.split(",") if c.strip()]
+        return ", ".join(self.preparer.quote(getattr(c, "name", c).strip()) for c in cols)
+
     def post_create_table(self, table):
         log.debug("-->")
-        '''Adds the `distribute on` clause to create table expressions'''
-        if hasattr(table, 'distribute_on'):
-            clause = ' DISTRIBUTE ON {columns}'
-            if table.distribute_on.column_names[0].lower() == 'random':
-                columns = 'RANDOM'
-            else: 
-                column_list = ','.join(table.distribute_on.column_names)
-                columns = '({})'.format(column_list)
-            return clause.format(columns=columns)
-        else:
-            return ''
+        # Table options nzdbapi_distribute_on and nzdbapi_organize_on (#500).
+        # Before, only an undocumented Python attribute gave DISTRIBUTE ON,
+        # so every table from create_all was RANDOM.
+        opts = table.dialect_options["nzdbapi"]
+        dist = opts.get("distribute_on")
+        if dist is None and hasattr(table, "distribute_on"):
+            dist = table.distribute_on.column_names  # the old attribute
+        text = ""
+        if dist:
+            if isinstance(dist, str) and dist.strip().lower() == "random" or \
+                    not isinstance(dist, str) and len(dist) == 1 and str(dist[0]).lower() == "random":
+                text += " DISTRIBUTE ON RANDOM"
+            else:
+                text += " DISTRIBUTE ON (%s)" % self._key_columns(dist)
+        org = opts.get("organize_on")
+        if org:
+            text += " ORGANIZE ON (%s)" % self._key_columns(org)
+        return text
 
 class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
 
@@ -573,8 +606,24 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
         log.debug("-->")
         if not type_.precision:
             return "FLOAT"
-        else:
-            return "FLOAT(%(precision)s)" % {"precision": type_.precision}
+        # NPS refuses FLOAT(p) for p > 15 ("precision for FLOAT must be less
+        # than 16"). pandas gives Float(53) for float64. A precision above 15
+        # needs a double, so emit DOUBLE PRECISION (#433).
+        if type_.precision > 15:
+            return "DOUBLE PRECISION"
+        return "FLOAT(%(precision)s)" % {"precision": type_.precision}
+
+    def visit_text(self, type_, **kw):
+        log.debug("-->")
+        # NPS has no TEXT type. pandas gives Text for a string column. Use a
+        # VARCHAR with the given length, or dialect.text_length. NPS refuses
+        # a longer value with an error, so no data is cut off (#433).
+        return "VARCHAR(%d)" % (type_.length or self.dialect.text_length)
+
+    def visit_unicode_text(self, type_, **kw):
+        log.debug("-->")
+        # As visit_text, for national characters (#433).
+        return "NVARCHAR(%d)" % (type_.length or self.dialect.text_length)
 
     def visit_FLOAT4(self, type_, **kw):
         log.debug("-->")
@@ -658,7 +707,9 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
 
     def visit_large_binary(self, type_, **kw):
         log.debug("-->")
-        return self.visit_BYTEA(type_, **kw)
+        # NPS refuses BYTEA. VARBINARY is the NPS binary type, and it needs a
+        # length (#433).
+        return "VARBINARY(%d)" % (type_.length or self.dialect.binary_length)
 
 class NetezzaIdentifierPreparer(compiler.IdentifierPreparer):
     reserved_words = RESERVED_WORDS
@@ -749,7 +800,7 @@ oid_datatype_map = {
     1083: (TIME, False),
     1184: (TIMESTAMP, False),
     1186: (INTERVAL, False),
-    1266: (TIMESTAMP, False),
+    1266: (TIMETZ, False),  # timetz; it was TIMESTAMP (#435)
     1700: (sqltypes.Numeric, False),
     2500: (BYTEINT, False),
     2522: (sqltypes.NCHAR, True),
@@ -778,7 +829,17 @@ class NetezzaDialect(default.DefaultDialect):
     supports_comments = True
     supports_default_values = True
     supports_empty_insert = False
-    supports_multivalues_insert = True
+    # NPS refuses INSERT ... VALUES (...), (...). With False, SQLAlchemy
+    # refuses a multi-row VALUES at compile time with a clear error, and
+    # pandas to_sql(method="multi") fails before it reaches the appliance
+    # (#434). executemany is the way to insert many rows.
+    supports_multivalues_insert = False
+    # Default lengths for Text, UnicodeText and LargeBinary with no length
+    # (#433). NPS limits a row to 65535 bytes, so the maximum column length
+    # (64000) would allow only one such column per table. Set these on
+    # engine.dialect to change them.
+    text_length = 4000
+    binary_length = 32000
     default_paramstyle = "qmark"
     ischema_names = ischema_names
     requires_name_normalize = True
@@ -805,6 +866,9 @@ class NetezzaDialect(default.DefaultDialect):
                 "with_oids": None,
                 "on_commit": None,
                 "inherits": None,
+                # NPS table options (#500): a column list, or "random".
+                "distribute_on": None,
+                "organize_on": None,
             },
         ),
     ]
@@ -1029,7 +1093,9 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
                 )
         )
-        table_names = [r[0] for r in result]
+        # get_columns normalises the names (#339). The table names must use
+        # the same case, or SQLAlchemy cannot find a reflected table (#432).
+        table_names = [self.normalize_name(r[0]) for r in result]
         return table_names
 
     @reflection.cache
@@ -1046,7 +1112,7 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
                 )
         )
-        table_names = [r[0] for r in result]
+        table_names = [self.normalize_name(r[0]) for r in result]
         return table_names
 
     @reflection.cache
@@ -1060,7 +1126,7 @@ class NetezzaDialect(default.DefaultDialect):
                 sql.bindparam( "literal", str(literal), type_ = sqltypes.Unicode )
                 )
         )
-        temp_table = [row[0] for row in result]
+        temp_table = [self.normalize_name(row[0]) for row in result]
         return temp_table
 
     @reflection.cache
@@ -1079,7 +1145,7 @@ class NetezzaDialect(default.DefaultDialect):
             ).columns(viewname=sqltypes.Unicode),
             {"schema": schema if schema is not None else self.default_schema_name},
         )
-        view_name = [r[0] for r in result]
+        view_name = [self.normalize_name(r[0]) for r in result]
         return view_name
 
     @reflection.cache
@@ -1146,15 +1212,15 @@ class NetezzaDialect(default.DefaultDialect):
         table_oid = self.get_table_oid(
             connection, table_name, schema, info_cache=kw.get("info_cache")
         )
-        PK_SQL = "select attname from _v_relation_keydata where objid = :table_oid and contype = 'p'"
-        t = sql.text(PK_SQL).columns(attname=sqltypes.Unicode)
-        c = connection.execute(t, {"table_oid": table_oid})
-        cols = [r[0] for r in c.fetchall()]
-        PK_CONS_SQL = "select constraintname from _v_relation_keydata where objid = :table_oid and contype = 'p'"
-        t = sql.text(PK_CONS_SQL).columns(constraintname=sqltypes.Unicode)
-        c = connection.execute(t, {"table_oid": table_oid})
-        name = c.scalar()
-        
+        # Use the same case as get_columns, or SQLAlchemy matches no column
+        # and the reflected table has no primary key. ORDER BY conseq keeps
+        # the key order of the constraint (#432).
+        PK_SQL = ("select attname, constraintname from _v_relation_keydata "
+                  "where objid = :table_oid and contype = 'p' order by conseq")
+        c = connection.execute(sql.text(PK_SQL), {"table_oid": table_oid})
+        rows = c.fetchall()
+        cols = [self.normalize_name(r[0]) for r in rows]
+        name = self.normalize_name(rows[0][1]) if rows else None
         return {"constrained_columns": cols, "name": name}        
 
     @reflection.cache
@@ -1175,32 +1241,36 @@ class NetezzaDialect(default.DefaultDialect):
                 schema=self.denormalize_name(schema)
 
 
-        FK_SQL = "select constraintname, attname,pkschema,pkrelation,pkattname from _v_relation_keydata where objid = :table_oid and contype = 'f' and schema = :schemaname"     
+        # One catalog row per key column. Group the rows by constraint, in
+        # key order, so a composite foreign key is ONE constraint. Normalise
+        # the names like get_columns, or SQLAlchemy matches no column (#432).
+        FK_SQL = ("select constraintname, attname, pkschema, pkrelation, pkattname, conseq "
+                  "from _v_relation_keydata where objid = :table_oid and contype = 'f' "
+                  "and schema = :schemaname order by constraintname, conseq")
         c = connection.execute(
-            sql.text(FK_SQL
-            ).columns(table_oid=sqltypes.Unicode),
+            sql.text(FK_SQL),
             {"table_oid": table_oid,
              "schemaname": schema if schema is not None else self.default_schema_name},
         )
-        fkeys = []
-        for conname, attname, pkschema, pkrelation , pkattname in c.fetchall():
+        fkeys = {}
+        for conname, attname, pkschema, pkrelation, pkattname, _seq in c.fetchall():
             if schema is not None and (schema == pkschema or schema == pkschema.lower()):
-                # If the actual schema matches the schema of the table
-                # we're reflecting, then we will use that.
-                pkschema = pkschema
-            else :
+                # The referred table is in the schema that the caller named.
+                pkschema = self.normalize_name(pkschema)
+            else:
                 pkschema = None
-            pkattname = [pkattname]  
-            attname = [attname]                 
-            fkey_d = {
-                "name": conname,
-                "constrained_columns": attname,
-                "referred_schema": pkschema,
-                "referred_table": pkrelation,
-                "referred_columns": pkattname,
-            }
-            fkeys.append(fkey_d)
-        return fkeys
+            fkey_d = fkeys.get(conname)
+            if fkey_d is None:
+                fkey_d = fkeys[conname] = {
+                    "name": self.normalize_name(conname),
+                    "constrained_columns": [],
+                    "referred_schema": pkschema,
+                    "referred_table": self.normalize_name(pkrelation),
+                    "referred_columns": [],
+                }
+            fkey_d["constrained_columns"].append(self.normalize_name(attname))
+            fkey_d["referred_columns"].append(self.normalize_name(pkattname))
+        return list(fkeys.values())
 
     @reflection.cache
     def get_indexes(self, connection, table_name, schema, **kw):
@@ -1224,8 +1294,10 @@ class NetezzaDialect(default.DefaultDialect):
             name = name
             uc = uniques[name]
             uc["cols"][col_num] = col_name
-        return [            
-            {"name": name, "column_names": [uc["cols"][i] for i in uc["cols"]]}
+        # Normalise like get_columns, or SQLAlchemy matches no column (#432).
+        return [
+            {"name": self.normalize_name(name),
+             "column_names": [self.normalize_name(uc["cols"][i]) for i in sorted(uc["cols"])]}
             for name, uc in uniques.items()
         ]
 
@@ -1241,6 +1313,30 @@ class NetezzaDialect(default.DefaultDialect):
         COMMENT_SQL = "select description from _v_object_data where objid = :table_oid"
         c = connection.execute(sql.text(COMMENT_SQL), {"table_oid": table_oid})        
         return {"text": c.scalar()}
+
+    @reflection.cache
+    def get_table_options(self, connection, table_name, schema=None, **kw):
+        log.debug("-->")
+        # Return the distribution and organize keys, so a table made from
+        # reflected metadata keeps them (#500). A RANDOM table has no rows
+        # in _v_table_dist_map, and RANDOM is the default of CREATE TABLE.
+        table_oid = self.get_table_oid(
+            connection, table_name, schema, info_cache=kw.get("info_cache")
+        )
+        options = {}
+        c = connection.execute(sql.text(
+            "select attname, distseqno from _v_table_dist_map "
+            "where objid = :table_oid order by distseqno"), {"table_oid": table_oid})
+        dist = [self.normalize_name(r[0]) for r in c.fetchall()]
+        if dist:
+            options["nzdbapi_distribute_on"] = dist
+        c = connection.execute(sql.text(
+            "select attname, orgseqno from _v_table_organize_column "
+            "where objid = :table_oid order by orgseqno"), {"table_oid": table_oid})
+        org = [self.normalize_name(r[0]) for r in c.fetchall()]
+        if org:
+            options["nzdbapi_organize_on"] = org
+        return options
 
     @reflection.cache
     def get_check_constraints(self, connection, table_name, schema=None, **kw):
@@ -1260,8 +1356,16 @@ It will be constructed as
            ) DISTRIBUTE ON (NZ_DATE,NZ_DATETIME)
     ORGANIZE ON (NZ_DATE, NZ_DATETIME)
 '''
-class CreateTableAs(DDLElement):
-    """Create a CREATE TABLE AS SELECT ... statement."""
+class CreateTableAs(Executable, ClauseElement):
+    """Create a CREATE TABLE AS SELECT ... statement.
+
+    It is an executable clause, not a DDLElement (#500): the Select is
+    compiled with the statement, so its bound values reach the driver as
+    parameters. Before, str(select) put the placeholder text ':nm_1' in the
+    SQL and NPS refused it.
+    """
+    inherit_cache = False
+
     def __init__(self,
                  new_table_name,
                  select_query,
@@ -1276,34 +1380,50 @@ class CreateTableAs(DDLElement):
         self.distribute_on = distribute_on
         self.organize_on = organize_on
 
-    def distribute_clause(self):
+    def _columns(self, cols, preparer):
+        return ", ".join(preparer.quote(c.strip()) for c in cols.split(",") if c.strip())
+
+    def distribute_clause(self, preparer=None):
         log.debug("-->") 
         if self.distribute_on.lower() != 'random':
-            column_list = ''.join(self.distribute_on.split())
-            return '({})'.format(column_list)
+            if preparer is None:
+                return '({})'.format(''.join(self.distribute_on.split()))
+            return '({})'.format(self._columns(self.distribute_on, preparer))
         else:
             log.debug("Random") 
             return 'RANDOM'
 
-    def organize_clause(self):
+    def organize_clause(self, preparer=None):
         if self.organize_on:
-            column_list = ''.join(self.organize_on.split())
-            return 'ORGANIZE ON ({})'.format(column_list)
+            if preparer is None:
+                return 'ORGANIZE ON ({})'.format(''.join(self.organize_on.split()))
+            return 'ORGANIZE ON ({})'.format(self._columns(self.organize_on, preparer))
         else:
             return '' 
 
 @compiles(CreateTableAs)
-def visit_create_table_as(element, compiler, **_kwargs):
+def visit_create_table_as(element, compiler, **kw):
     log.debug("-->") 
     '''compiles a ctas statement'''
+    name = element.new_table_name
+    # A name in double quotes stays as the caller wrote it (the old usage).
+    # Any other name is quoted by the dialect when it needs quotes (#500).
+    if not name.startswith('"'):
+        name = compiler.preparer.quote(name)
     createStmt = """
         CREATE {tmp}TABLE {name} AS (
         {select}
         ) DISTRIBUTE ON {distribute}
     """.format(
         tmp = 'TEMP ' if element.temporary else '',
-        name = element.new_table_name,
-        select = element.select_query,
-        distribute = element.distribute_clause(),
+        name = name,
+        select = compiler.process(element.select_query, **kw),
+        distribute = element.distribute_clause(compiler.preparer),
     )
-    return createStmt + element.organize_clause() 
+    return createStmt + element.organize_clause(compiler.preparer)
+
+# #497: register the Alembic impl when Alembic is installed. find_spec
+# keeps a real error in alembic_impl visible; only "no Alembic" is skipped.
+import importlib.util as _importlib_util  # noqa: E402
+if _importlib_util.find_spec("alembic") is not None:
+    from . import alembic_impl  # noqa: E402,F401
