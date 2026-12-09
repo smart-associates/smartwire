@@ -10,7 +10,7 @@
 # a needless CVE scare. Reconcile this string against `git merge-base`
 # whenever the fork is rebased.)
 
-version = "1.17.6+smart.50"
+version = "1.17.6+smart.55"
 
 
 def get_versions():

@@ -98,12 +98,15 @@ jobs:
           python test/abandon_log_288_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
+          python test/execute_total_635_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
           python test/typed_values_453_test.py
           python test/maxerrors_477_test.py
           python test/params_476_test.py
+          python test/interval_real_475_test.py
+          python test/logdir_513_test.py
           python test/auth_error_273_test.py
           python test/tcp_keepalive_257_test.py
           python test/extab_error_292_test.py
@@ -113,7 +116,7 @@ jobs:
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
-          pip install scramp looseversion
+          pip install scramp looseversion numpy pandas  # numpy and pandas: #613
           python test/closed_connection_test.py
           python test/transactions_146_test.py
           python test/rowcount_total_635_test.py
@@ -168,6 +171,11 @@ jobs:
           python test/text_row_types_490_test.py
           python test/data_errors_491_test.py
           python test/param_types_492_test.py
+          python test/surrogate_612_test.py
+          python test/numpy_time_613_test.py
+          python test/option_checks_615_test.py
+          python test/type_objects_614_test.py
+          python test/cancel_text_572_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -179,6 +187,7 @@ jobs:
           python test/upload_test.py
           python test/quoting_test.py
           python test/connection_test.py
+          python test/log_default_636_test.py
           python test/identifier_lint_test.py
           python test/percent_state_test.py
           python test/procedure_list_test.py
@@ -459,6 +468,7 @@ jobs:
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
@@ -515,6 +525,7 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
       # (#134, #179) forward-secrecy warning and refusal, TLS 1.2 floor
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
       # (#188) query timeout: cancel request and drain, not a socket close
@@ -559,6 +570,8 @@ jobs:
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/rowcount_total_635_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/recover_stream_237_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -610,6 +623,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/txn_empty_multi_237_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/rowcount_total_635_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
@@ -644,6 +659,8 @@ jobs:
       - run: Rscript test/cancel_notes_318_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/cancel_close_263_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/rowcount_total_635_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r

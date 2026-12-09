@@ -2878,19 +2878,40 @@ static smartwire_result *sw_take(smartwire_conn *c, int i)
     return r;
 }
 
+/* (#635) The row count of one smartwire_query() call: the TOTAL of its INSERT,
+ * UPDATE and DELETE statements (owner rule, as the Go driver). A text with
+ * none of them keeps the last non-negative count of any statement, as before
+ * ("CREATE TABLE ...; SELECT ..." has none). Before, the count was only the
+ * last one, so "INSERT 3 rows; UPDATE 2 rows; SELECT 1" gave 2. */
+static long long sw_call_count(const smartwire_conn *c)
+{
+    long long dml = 0, last = -1;
+    int saw_dml = 0;
+    for (int i = 0; i < c->nresults; i++) {
+        const smartwire_result *r = c->results[i];
+        if (r->update_count < 0) continue;
+        last = r->update_count;
+        if (r->tag && (strncmp(r->tag, "INSERT", 6) == 0 ||
+                       strncmp(r->tag, "UPDATE", 6) == 0 ||
+                       strncmp(r->tag, "DELETE", 6) == 0)) {
+            dml += r->update_count; saw_dml = 1;
+        }
+    }
+    return saw_dml ? dml : last;
+}
+
 /* (#153 review) The rule of smartwire_query() for a multi-statement string,
  * chosen so that no old caller loses rows or a count in silence. It is what
  * the library did before #153 whenever that worked (measured live):
  *   - the result is the LAST statement result that has a row descriptor
  *     (a SELECT, also with 0 rows); with none, the last result;
- *   - smartwire_update_count() is the LAST non-negative count of any
- *     statement ("INSERT ...; SELECT ..." gives the INSERT count). */
+ *   - smartwire_update_count() is the total of the INSERT, UPDATE and DELETE
+ *     counts (#635), or with none of them the last non-negative count
+ *     ("INSERT ...; SELECT ..." gives the INSERT count). */
 static smartwire_result *sw_pick_for_query(smartwire_conn *c)
 {
-    long long count = -1;
+    long long count = sw_call_count(c);
     int pick = c->nresults - 1;
-    for (int i = 0; i < c->nresults; i++)
-        if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
     for (int i = c->nresults - 1; i >= 0; i--)
         if (c->results[i]->ncols > 0) { pick = i; break; }
     smartwire_result *r = sw_take(c, pick);
@@ -2907,9 +2928,7 @@ smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)
     smartwire_result *r = NULL;
     if (sw_exec(c, sql)) {
         /* as before #153: the count of the statements before the error */
-        long long count = -1;
-        for (int i = 0; i < c->nresults; i++)
-            if (c->results[i]->update_count >= 0) count = c->results[i]->update_count;
+        long long count = sw_call_count(c);
         results_clear(c);
         c->update_count = count;
     } else if (c->nresults == 0) {

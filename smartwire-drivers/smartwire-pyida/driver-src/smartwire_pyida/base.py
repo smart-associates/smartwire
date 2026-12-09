@@ -396,7 +396,10 @@ class IdaDataBase(object):
                 conn_kwargs.setdefault('host', '')
                 conn_kwargs.setdefault('database', '')
                 conn_kwargs.setdefault('securityLevel', 0)
-                conn_kwargs.setdefault('logLevel', 0)
+                # #636: no logLevel default here. 0 means DEBUG, and the
+                # driver default (-1, #567) leaves the application's logging
+                # configuration in charge. Forcing DEBUG wrote SQL text to
+                # the application's log.
                 self._con = nzpy.connect(**conn_kwargs)
             except IdaDataBaseError:
                 raise
