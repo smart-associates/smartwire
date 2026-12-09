@@ -1525,8 +1525,19 @@ class Connection:
             self._rollback_after_recovery = True
 
     async def execute(self, sql: str) -> int:
-        """DDL/DML helper: the affected-row count (0 when the tag has none)."""
-        return max((await self.query(sql)).update_count, 0)
+        """DDL/DML helper: the affected-row count (0 when the tag has none).
+        For SQL text with several statements it is the TOTAL of the INSERT,
+        UPDATE and DELETE statements (#635); a text with none of them gives
+        the count of its last statement."""
+        # #635: execute() used query(), which raises for a text with more
+        # than one statement. The owner rule is one total for one execute.
+        results = await self.query_all(sql)
+        dml = [r.update_count for r in results
+               if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
+               and r.update_count >= 0]
+        if dml:
+            return sum(dml)
+        return max(results[-1].update_count, 0) if results else 0
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
