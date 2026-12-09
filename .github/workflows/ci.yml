@@ -224,6 +224,7 @@ jobs:
           python smartwire-airbyte/test/connect_options_55_test.py
           python smartwire-airbyte/test/source_445_test.py
           python smartwire-airbyte/test/destination_445_test.py
+          python smartwire-airbyte/test/date_bc_680_test.py
           python smartwire-arrow/test/connect_options_55_test.py
           python smartwire-arrow/test/types_443_test.py
           python smartwire-singer/test/numeric_ps_577_test.py
