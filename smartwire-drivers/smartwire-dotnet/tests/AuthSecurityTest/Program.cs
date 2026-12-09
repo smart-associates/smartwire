@@ -6,6 +6,7 @@ Culture439.Run();
 Reader438.Run();
 Cancel440.Run();
 Async743.Run();
+Async743Race.Run();
 Types528.Run();
 Log518.Run();
 Lexer80.Run();
