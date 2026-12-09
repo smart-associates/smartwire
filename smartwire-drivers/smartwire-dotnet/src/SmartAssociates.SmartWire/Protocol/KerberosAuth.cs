@@ -168,6 +168,25 @@ internal static class KerberosAuth
         : new[] { (byte)0x83, (byte)(len >> 16), (byte)(len >> 8), (byte)len };
 
     /// <summary>
+    /// (#754) The SPN is built from the host string as given. An IP address
+    /// gives "netezza@10.x.y.z", which no KDC holds, so GSS cannot get a
+    /// service ticket. MIT GSSAPI reports that as a generic failure, which
+    /// the translators below read as "no ticket", and the caller then runs
+    /// kinit in vain. This text names the real cause. It changes no auth
+    /// flow: it only replaces the error text when the host is an IP literal.
+    /// </summary>
+    internal static SmartWireException? IpHostFailure(string host, object detail, Exception? inner = null)
+    {
+        string h = host.Trim('[', ']');
+        if (!IPAddress.TryParse(h, out _)) return null;
+        string msg =
+            $"Kerberos: the host '{host}' is an IP address, so the SPN 'netezza/{host}' is not in the KDC. " +
+            "Kerberos needs the appliance FQDN that matches the server's principal (netezza/<fqdn>) " +
+            $"as Host. If the connection still fails with the FQDN, check the ticket with klist. [{detail}]";
+        return inner is null ? new SmartWireException(msg) : new SmartWireException(msg, inner);
+    }
+
+    /// <summary>
     /// Translate a NegotiateAuthenticationStatusCode failure (the path
     /// GetOutgoingBlob uses — it returns a status enum, not an exception,
     /// so there is no exception message to pattern-match here unlike
@@ -177,7 +196,9 @@ internal static class KerberosAuth
     /// "no/invalid ticket" case, matching what we actually observed.
     /// </summary>
     internal static Exception TranslateStatusFailure(NegotiateAuthenticationStatusCode status, string host) =>
-        status switch
+        status == NegotiateAuthenticationStatusCode.CredentialsExpired
+            ? new SmartWireException("Kerberos ticket expired — run kinit and retry.")
+            : IpHostFailure(host, $"status={status}") ?? status switch
         {
             NegotiateAuthenticationStatusCode.CredentialsExpired =>
                 new SmartWireException("Kerberos ticket expired — run kinit and retry."),
@@ -205,6 +226,10 @@ internal static class KerberosAuth
     internal static Exception TranslateFailure(Exception e, string host)
     {
         string m = e.Message ?? "";
+        if (IpHostFailure(host, m, e) is { } ip
+            && !m.Contains("expired", StringComparison.OrdinalIgnoreCase)
+            && !m.Contains("Clock skew", StringComparison.OrdinalIgnoreCase))
+            return ip;
         if (m.Contains("No Kerberos credentials available", StringComparison.OrdinalIgnoreCase)
             || m.Contains("credentials cache", StringComparison.OrdinalIgnoreCase)
             || m.Contains("No credentials", StringComparison.OrdinalIgnoreCase))
