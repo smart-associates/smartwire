@@ -175,6 +175,7 @@ jobs:
           python test/password_attr_511_test.py
           python test/log_text_495_test.py
           python test/log_default_567_test.py
+          python test/default_port_750_test.py
           python test/log_handler_563_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
@@ -593,6 +594,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/values_456_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/nchar_790_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/float_bind_677_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/logfile_522_test.jl
@@ -712,6 +715,8 @@ jobs:
       - run: Rscript test/logfile_524_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/timestamp_micro_791_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/float_bind_677_test.R
         working-directory: smartwire-drivers/smartwire-r

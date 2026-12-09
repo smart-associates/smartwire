@@ -6,7 +6,7 @@ description: PHP driver for IBM® Netezza® (NPS) via FFI over smartwire — no 
 
 Phase-2 driver: a thin PHP layer over **smartwire** (the C library) via PHP's
 built-in FFI extension. No ODBC, no PDO_ODBC bridge, no compiled PHP
-extension — just `ffi.enable=1` and the `smartassociates-libnz` package
+extension — just `ffi.enable=1` and the `smartwire` C library package
 installed for the platform. This is the first consumer proving the
 smartwire-as-FFI-foundation thesis.
 
@@ -28,7 +28,7 @@ smartwire-as-FFI-foundation thesis.
   guards handle both representations.
 - No vendored binary ships in this repo (a Linux `.so` cannot ride inside a
   macOS `.pkg`/Windows `.msi`). The driver depends on the separate
-  `smartassociates-libnz` package and resolves it at runtime from
+  `smartwire` C library package and resolves it at runtime from
   `/usr/local/lib/libsmartwire.so` (Linux), `/usr/local/lib/libsmartwire.dylib`
   (macOS), or `C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`
   (Windows) — see `libraryPath()` in `src/SmartWire.php`. `SMARTWIRE_LIB`
@@ -46,7 +46,7 @@ update counts, external tables round-trip, TLS levels 2+3, error-drain
 ## Test
 ```bash
 # build smartwire first (once): (cd ../smartwire-c && make)
-# then point at it via SMARTWIRE_LIB (or install smartassociates-libnz system-wide)
+# then point at it via SMARTWIRE_LIB (or install the smartwire package system-wide)
 SMARTWIRE_LIB=$(cd ../smartwire-c && pwd)/build/libsmartwire.so \
   php -d ffi.enable=1 test/live_e2e.php   # both gens
 SMARTWIRE_LIB=$(cd ../smartwire-c && pwd)/build/libsmartwire.so \

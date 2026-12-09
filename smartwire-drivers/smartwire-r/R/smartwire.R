@@ -1915,18 +1915,21 @@ sw_query_params <- function(con, sql, params) {
       } else if (t == .SW$T_TIME) {
         .fmt_time_us(rec, pos)
       } else if (t == .SW$T_TIMESTAMP) {             # int64 µs since 2000-01-01
-        us <- .le64_num(rec, pos)
-        days <- floor(us / 86400e6)
-        rem <- us - days * 86400e6
+        # (#791) Exact seconds and microseconds, not one double: a double
+        # is exact only below 2^53 us (about 285 years from 2000), so the
+        # microseconds were lost and 9999-12-31 23:59:59.999999 rolled
+        # to year 10000.
+        sm <- .le64_sm(rec, pos)
+        days <- floor(sm[1] / 86400)
         ymd <- .j2date(days + .date2j(2000, 1, 1))
-        .fmt_date(ymd, .fmt_time(rem))
+        .fmt_date(ymd, .fmt_time_sm(sm[1] - days * 86400, sm[2]))
       } else if (t == .SW$T_INTERVAL) {              # int64 µs + int32 months
-        us <- .le64_num(rec, pos); months <- .le32(rec, pos + 8L)
-        .fmt_interval(us, months)
+        sm <- .le64_sm(rec, pos); months <- .le32(rec, pos + 8L)
+        .fmt_interval_sm(sm[1], sm[2], months)
       } else if (t == .SW$T_TIMETZ) {                # int64 µs + int32 zone secs
-        us <- .le64_num(rec, pos); zone <- .le32(rec, pos + 8L)
+        sm <- .le64_sm(rec, pos); zone <- .le32(rec, pos + 8L)
         zh <- abs(zone) %/% 3600; zm <- (abs(zone) %% 3600) %/% 60
-        paste0(.fmt_time(us), if (zone <= 0) "+" else "-", sprintf("%02d", zh),
+        paste0(.fmt_time_sm(sm[1], sm[2]), if (zone <= 0) "+" else "-", sprintf("%02d", zh),
                if (zm != 0) sprintf(":%02d", zm) else "")
       } else if (t == .SW$T_NUMERIC) {
         # size packs precision/scale; value is 1/2/4 little-endian 32-bit
@@ -1954,11 +1957,28 @@ sw_query_params <- function(con, sql, params) {
   row
 }
 
-# int64 LE as numeric (exact for |v| < 2^53 — timestamps/times always are)
+# int64 LE as numeric. Exact only for |v| < 2^53. Do NOT use it for a
+# microsecond count: the NPS range 0001 to 9999 is far above 2^53 us (#791).
 .le64_num <- function(b, o) {
   lo <- .le32u(b, o); hi <- .le32u(b, o + 4)
   if (hi >= 2147483648) (hi - 4294967296) * 4294967296 + lo
   else hi * 4294967296 + lo
+}
+
+# (#791) int64 LE microseconds as c(seconds, micro), micro in [0, 1e6), so
+# that value = seconds * 1e6 + micro, both exact. 2^32 = 4294 * 1e6 + 967296,
+# so value = (hi * 4294) * 1e6 + (hi * 967296 + lo). Both parts stay below
+# 2^53 for every int64, and the division carries the whole seconds.
+.le64_sm <- function(b, o) {
+  lo <- .le32u(b, o); hi <- .le32u(b, o + 4)
+  if (hi >= 2147483648) hi <- hi - 4294967296
+  a <- hi * 4294
+  r <- hi * 967296 + lo
+  carry <- floor(r / 1e6)
+  micro <- r - carry * 1e6
+  if (micro < 0) { micro <- micro + 1e6; carry <- carry - 1 }
+  if (micro >= 1e6) { micro <- micro - 1e6; carry <- carry + 1 }
+  c(a + carry, micro)
 }
 
 # LATIN9 (ISO 8859-15) → UTF-8 string. LATIN9 == LATIN1 except 8 positions.
@@ -2054,6 +2074,28 @@ sw_query_params <- function(con, sql, params) {
   paste(parts, collapse = " ")
 }
 
+# INTERVAL from exact seconds and microseconds (value = sec * 1e6 + micro).
+# Works on the magnitude, then puts the sign on the day part and the time
+# part, as .fmt_interval does for a small value.
+.fmt_interval_sm <- function(sec, micro, months) {
+  neg <- sec < 0
+  if (neg) {                                   # magnitude of -(sec*1e6 + micro)
+    if (micro > 0) { sec <- -sec - 1; micro <- 1e6 - micro } else sec <- -sec
+  }
+  parts <- character(0)
+  if (months != 0) {
+    y <- trunc(months / 12); m <- months - y * 12
+    if (y != 0) parts <- c(parts, sprintf("%.0f %s", y, if (abs(y) == 1) "year" else "years"))
+    if (m != 0) parts <- c(parts, sprintf("%.0f %s", m, if (abs(m) == 1) "mon" else "mons"))
+  }
+  days <- sec %/% 86400; rem <- sec - days * 86400
+  if (days != 0) parts <- c(parts, sprintf("%.0f %s", if (neg) -days else days,
+                                           if (days == 1) "day" else "days"))
+  if (rem != 0 || micro != 0 || !length(parts))
+    parts <- c(parts, paste0(if (neg) "-", .fmt_time_sm(rem, micro)))
+  paste(parts, collapse = " ")
+}
+
 .fmt_decimal <- function(digits_str, scale, neg) {
   if (scale == 0) return(paste0(if (neg) "-" else "", digits_str))
   if (nchar(digits_str) <= scale)
@@ -2069,7 +2111,13 @@ sw_query_params <- function(con, sql, params) {
   if (frac != 0) t <- paste0(t, ".", sub("0+$", "", sprintf("%06d", frac)))
   t
 }
-.fmt_time_us <- function(rec, pos) .fmt_time(.le64_num(rec, pos))
+.fmt_time_us <- function(rec, pos) { sm <- .le64_sm(rec, pos); .fmt_time_sm(sm[1], sm[2]) }
+# Time of day from whole seconds and microseconds (see .le64_sm).
+.fmt_time_sm <- function(sec, micro) {
+  t <- sprintf("%02d:%02d:%02d", sec %/% 3600, (sec %% 3600) %/% 60, sec %% 60)
+  if (micro != 0) t <- paste0(t, ".", sub("0+$", "", sprintf("%06d", micro)))
+  t
+}
 
 # Julian day conversions (PostgreSQL's date2j/j2date). trunc() gives the
 # C-style truncation toward zero the algorithm needs.

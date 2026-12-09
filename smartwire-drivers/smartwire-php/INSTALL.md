@@ -23,10 +23,15 @@ which has no Windows build — see issue #7).
 
 ## 3. Install
 
+The file names in the `installers/` folder of the repository start with the
+platform: `redhat_fedora-` for rpm, `ubuntu_debian-` for deb, `macos-` for pkg
+and `windows-` for msi. In the commands below, `<version>` is the version in
+the name of the file that you have. Run `ls installers/` to see it.
+
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-php-0.2.8.rpm
+sudo rpm -i redhat_fedora-smartwire-php-<version>.rpm
 ```
 
 Expected: rpm resolves and requires the `smartwire` package automatically —
@@ -34,13 +39,13 @@ if it's missing, the command fails with `Failed dependencies: smartwire`
 rather than installing something unusable. Install `smartwire`'s rpm first
 if you see that.
 
-Verify: `rpm -ql smartwire-php` should list exactly
-`/usr/local/lib/smartwire/SmartWire.php`.
+Verify: `rpm -ql smartwire-php` should list `/usr/local/lib/smartwire/SmartWire.php`,
+the two setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
 
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-php-0.2.8.deb
+sudo dpkg -i ubuntu_debian-smartwire-php-<version>.deb
 ```
 
 If `smartwire` (the C library) isn't already installed, `dpkg` will report
@@ -50,14 +55,14 @@ unmet dependencies; run `sudo apt-get install -f` afterward, or install
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-php-0.2.8.pkg -target /
+sudo installer -pkg macos-smartwire-php-<version>.pkg -target /
 ```
 
 The `.pkg` format has no dependency mechanism (unlike rpm/deb), so this
 package's preinstall script checks for `smartwire` itself and **refuses with
 a plain-English message** if it's missing, rather than installing a driver
 that will fail at first use. If you see that message, install
-`smartwire-<version>.pkg` first.
+`macos-smartwire-<version>.pkg` first.
 
 ## 4. Verify it worked
 
@@ -81,7 +86,7 @@ require '/usr/local/lib/smartwire/SmartWire.php';
 use SmartAssociates\SmartWire\SmartWire;
 
 $nz = SmartWire::connect('your-appliance-host', 'DEVELOPMENT', 'admin', 'yourpassword');
-foreach ($nz->query('SELECT CURRENT_DB, CURRENT_USER') as $row) {
+foreach ($nz->query('SELECT CURRENT_CATALOG, CURRENT_USER') as $row) {
     echo implode(' / ', $row), "\n";
 }
 $nz->close();
