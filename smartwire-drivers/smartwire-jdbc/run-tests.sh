@@ -75,8 +75,25 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Cancel465Test
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
+  biz.smartassociates.smartwire.jdbc.Oom473Test
+  biz.smartassociates.smartwire.jdbc.DateStyle478Test
   biz.smartassociates.smartwire.jdbc.Url509Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
+  biz.smartassociates.smartwire.jdbc.Meta504Test
+  biz.smartassociates.smartwire.jdbc.Meta506Test
+  biz.smartassociates.smartwire.jdbc.Meta505Test
+  biz.smartassociates.smartwire.jdbc.Meta545Test
+  biz.smartassociates.smartwire.jdbc.Types544Test
+  biz.smartassociates.smartwire.jdbc.Float507Test
+  biz.smartassociates.smartwire.jdbc.NString479Test
+  biz.smartassociates.smartwire.jdbc.Locale474Test
+  biz.smartassociates.smartwire.jdbc.Url597Test
+  biz.smartassociates.smartwire.jdbc.Hold598Test
+  biz.smartassociates.smartwire.jdbc.Module599Test
+  biz.smartassociates.smartwire.jdbc.LargeCount598Test
+  biz.smartassociates.smartwire.jdbc.LocaleRoot633Test
+  biz.smartassociates.smartwire.jdbc.proto.Unload466Test
+  biz.smartassociates.smartwire.jdbc.RowCountTotal635Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -148,6 +165,29 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
   # #463: sslVerify=ca with no securityLevel asks for TLS; wrong cert refused; missing file named; empty sslRootCert unset.
   "biz.smartassociates.smartwire.jdbc.Tls463E2E:SMARTWIRE_TEST_CERTS"
+  # #504: REMARKS and COLUMN_DEF from the catalog.
+  "biz.smartassociates.smartwire.jdbc.Meta504E2E:SMARTWIRE_TEST_HOSTS"
+  # #506: ResultSetMetaData source table, writability, nullability and type names.
+  "biz.smartassociates.smartwire.jdbc.Meta506E2E:SMARTWIRE_TEST_HOSTS"
+  # #505: TYPE_NAME without size and in getTypeInfo; external tables in getTables.
+  "biz.smartassociates.smartwire.jdbc.Meta505E2E:SMARTWIRE_TEST_HOSTS"
+  # #545: NULL sort flags; every metadata cell has the class its metadata names.
+  "biz.smartassociates.smartwire.jdbc.Meta545E2E:SMARTWIRE_TEST_HOSTS"
+  # #544: literal and NULL columns are VARCHAR; INTERVAL has a size.
+  "biz.smartassociates.smartwire.jdbc.Types544E2E:SMARTWIRE_TEST_HOSTS"
+  # #507: computed FLOAT4 nan, inf, -inf read as Float values.
+  "biz.smartassociates.smartwire.jdbc.Float507E2E:SMARTWIRE_TEST_HOSTS"
+  # #479: N setters into NVARCHAR; RETURN_GENERATED_KEYS refused before the INSERT.
+  "biz.smartassociates.smartwire.jdbc.NString479E2E:SMARTWIRE_TEST_HOSTS"
+  # #474: TIME ms and BC binds, and date/time reads, under ar-SA and th-TH-TH.
+  "biz.smartassociates.smartwire.jdbc.Locale474E2E:SMARTWIRE_TEST_HOSTS"
+  # #597: %xx URL login, bracketed IPv6 address, no database refused with 08001.
+  "biz.smartassociates.smartwire.jdbc.Url597E2E:SMARTWIRE_TEST_HOSTS"
+  # #598: holdability and downgrade warnings, closeOnCompletion.
+  "biz.smartassociates.smartwire.jdbc.Hold598E2E:SMARTWIRE_TEST_HOSTS"
+  # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
+  # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
+  "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

@@ -44,6 +44,11 @@ asyncpg model.
 - `query_all(sql)` runs SQL text with one or more statements and returns
   one `Result` per statement, in order. On an error in statement k,
   `e.results` holds the results before k.
+- `execute(sql)` returns the affected-row count. For SQL text with several
+  statements it is the TOTAL of the INSERT, UPDATE and DELETE statements
+  (`insert 3 rows; update 2 rows; select 1` gives 5). A text with none of
+  them gives the count of the last statement. Before, `execute()` raised
+  for a text with more than one statement (#635).
 - Empty or blank SQL raises `SmartWireError` and the driver sends nothing.
 - `Result.notices` holds the server notices of a statement, for example
   the plan of `EXPLAIN` and the answer of `SHOW`. `conn.notices` holds the

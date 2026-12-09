@@ -445,7 +445,8 @@ defmodule SmartWire do
   - A text with several statements: an error in any statement returns
     `{:error, message}`; the statements before it ran. On success the result
     is the LAST statement result that has columns (with none, the last
-    result), and `update_count` is the last count of any statement. Use
+    result), and `update_count` is the total of the INSERT, UPDATE and DELETE counts
+    (#635), or -1 when there is none. Use
     `query_multi/2` to get every result.
   """
   def query(conn, sql) do
@@ -545,13 +546,17 @@ defmodule SmartWire do
   end
 
   # (#237) The rule of query/2 for a text with several statements: the last
-  # result with columns (with none, the last result), and the last count of any
-  # statement. This is what query/2 gave before #237 whenever that worked, so
-  # no old caller loses rows or a count.
+  # result with columns (with none, the last result), and the total of the
+  # INSERT, UPDATE and DELETE counts (#635; before, the last count of any
+  # statement).
   defp pick_result([]), do: %Result{}
 
   defp pick_result(results) do
-    count = Enum.reduce(results, -1, fn r, acc -> if r.update_count >= 0, do: r.update_count, else: acc end)
+    # (#635) One call gives ONE count: the TOTAL of its INSERT, UPDATE and
+    # DELETE statements (owner rule, as the Go driver). Only those statements
+    # have a count (>= 0). Before, it was the count of the last of them, so
+    # "insert 3; update 2; select 1" gave 2. With none, -1 stays.
+    count = Enum.reduce(results, -1, fn r, acc -> if r.update_count >= 0, do: max(acc, 0) + r.update_count, else: acc end)
     pick = results |> Enum.reverse() |> Enum.find(List.last(results), &(&1.columns != []))
     %{pick | update_count: count}
   end
@@ -1083,7 +1088,7 @@ defmodule SmartWire do
     e in Error -> {:error, e.message}
   end
 
-  @doc "DDL/DML helper: `{:ok, affected_row_count}` (0 when the tag has none)."
+  @doc "DDL/DML helper: `{:ok, affected_row_count}` (0 when the tag has none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635)."
   def execute(conn, sql) do
     case query(conn, sql) do
       {:ok, %Result{update_count: n}} -> {:ok, max(n, 0)}

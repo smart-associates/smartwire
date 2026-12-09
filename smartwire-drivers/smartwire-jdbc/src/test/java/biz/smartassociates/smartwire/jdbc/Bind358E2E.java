@@ -54,7 +54,7 @@ public class Bind358E2E {
                     obj(c, L, java.time.LocalDateTime.of(2024, 6, 1, 12, 0), Types.TIMESTAMP, "TIMESTAMP", "2024-06-01 12:00:00");
                     obj(c, L, "2024-02-29", Types.DATE, "DATE", "2024-02-29");
                     obj(c, L, "1.50", Types.NUMERIC, "NUMERIC", "1.5");   // NPS prints the constant 1.50 as 1.5
-                    obj(c, L, 7, Types.VARCHAR, "VARCHAR", "7");
+                    obj(c, L, 7, Types.VARCHAR, "CHARACTER VARYING", "7");   // #506: the DDL name
                 } finally { exec(c, "DROP TABLE SW358_T IF EXISTS"); }
             } catch (Exception e) { failed++; System.out.println("FAIL " + L + ": " + e); }
         }

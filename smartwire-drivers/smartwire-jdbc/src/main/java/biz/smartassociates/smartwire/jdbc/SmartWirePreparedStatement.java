@@ -136,6 +136,43 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setDouble(int i, double x) throws SQLException { set(i, x); }
     @Override public void setBigDecimal(int i, BigDecimal x) throws SQLException { set(i, x); }
     @Override public void setString(int i, String x) throws SQLException { set(i, x); }
+    // #479: NPS NCHAR and NVARCHAR take the same UTF-8 text literal as
+    // VARCHAR (live: BMP and supplementary characters round-trip), so the N
+    // setters bind as setString. They threw, and Hibernate @Nationalized failed.
+    @Override public void setNString(int i, String x) throws SQLException { setString(i, x); }
+    @Override public void setNCharacterStream(int i, java.io.Reader r) throws SQLException { setString(i, readText(r, -1, "setNCharacterStream")); }
+    @Override public void setNCharacterStream(int i, java.io.Reader r, long n) throws SQLException { setString(i, readText(r, n, "setNCharacterStream")); }
+    @Override public void setNClob(int i, java.io.Reader r) throws SQLException { setString(i, readText(r, -1, "setNClob")); }
+    @Override public void setNClob(int i, java.io.Reader r, long n) throws SQLException { setString(i, readText(r, n, "setNClob")); }
+    @Override public void setNClob(int i, java.sql.NClob x) throws SQLException {
+        setString(i, x == null ? null : readText(x.getCharacterStream(), x.length(), "setNClob"));
+    }
+
+    /**
+     * #479: the text of a reader; n &lt; 0 reads to the end, else exactly n
+     * characters. A reader that ends early is an error, never a short value.
+     * NPS holds at most 64000 bytes in a character column; the server refuses
+     * a longer value.
+     */
+    static String readText(java.io.Reader r, long n, String method) throws SQLException {
+        if (r == null) return null;
+        if (n > Integer.MAX_VALUE - 8) throw new SQLException(method + ": length " + n + " is too large", "22001");
+        StringBuilder b = new StringBuilder(n < 0 ? 256 : (int) Math.min(n, 65536));
+        char[] buf = new char[8192];
+        try {
+            while (n < 0 || b.length() < n) {
+                int want = n < 0 ? buf.length : (int) Math.min(buf.length, n - b.length());
+                int got = r.read(buf, 0, want);
+                if (got < 0) break;
+                b.append(buf, 0, got);
+            }
+        } catch (java.io.IOException e) {
+            throw new SQLException(method + ": the reader failed: " + e.getMessage(), "HY000", e);
+        }
+        if (n >= 0 && b.length() < n)
+            throw new SQLException(method + ": the reader ended after " + b.length() + " of " + n + " characters", "22023");
+        return b.toString();
+    }
     /** #331: the bytes go as a hex literal x'..' (see {@link #literal}); the array is copied at bind time. */
     @Override public void setBytes(int i, byte[] x) throws SQLException {
         // #354: NPS holds at most 64000 bytes in a VARBINARY or ST_GEOMETRY.
@@ -363,9 +400,12 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Date) return "DATE '" + Temporal.dateText((Date) v) + "'";
         // #358: Time.toString() has no fraction, so 10:11:12.345 was sent as
         // 10:11:12. java.sql.Time holds milliseconds; send them.
+        // #474: every String.format of a value uses Locale.ROOT. The default
+        // locale wrote Arabic-Indic or Thai digits (ar-SA, th-TH), and NPS
+        // refused the literal ("Bad time external representation").
         if (v instanceof Time) {
             int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
-            return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
+            return "TIME '" + v + (ms != 0 ? String.format(java.util.Locale.ROOT, ".%03d", ms) : "") + "'";
         }
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
             ? Temporal.timestampText((Timestamp) v) : timestampText((Timestamp) v)) + "'";
@@ -486,7 +526,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     private static SQLException stringForm(String name) {
         return new SQLException(name + "(String) is not allowed on a PreparedStatement; use " + name + "()", "55000");
     }
-    @Override public long executeLargeUpdate() throws SQLException { return executeUpdate(); }   // #401
+    @Override public long executeLargeUpdate() throws SQLException { return executeLargeUpdateText(rendered()); }   // #401, #598
     @Override public boolean execute() throws SQLException { return executeText(rendered()); }
 
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */

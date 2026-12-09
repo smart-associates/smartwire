@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.48`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.56`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.48-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.56-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,34 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.56 (December 2026) — check whether a lost session still runs (#258)
+
+- #258: new, optional. `Connection.session_id` is the server session id (the backend pid of the login, `_V_SESSION.PID`). `smartwire.session_state(session_id, **connect_options)` opens a NEW connection with the options that you pass (the driver keeps no password, so you pass them again), reads the one `_V_SESSION` row of that id (no scan of the view), closes the connection and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (a row exists; `status` `active` means a statement still runs), `gone` (no row, and the new connection reads its own row) or `unknown` (connect or read failed, or the user cannot read its own row; the reason says why, a WARNING is logged, no exception). It stops nothing and cannot prove that a COMMIT landed: `CommitOutcomeUnknownError` stays "outcome unknown". Upstream: nzpy 1.17 has no such helper.
+
+## smart.55 (December 2026) — rowcount of a multi-statement text (#635)
+
+- #635: **Behaviour change.** After `cursor.execute()` of a text with several statements, `cursor.rowcount` is the total of the INSERT, UPDATE and DELETE statements (`insert 3 rows; update 2 rows; select 1` gives 5). Before, it was the count of the first statement (3). A text with none of them keeps -1, the count of a SELECT or DDL statement. `nextset()` still gives the own count of each later statement. This is the same rule as the Go driver (#530).
+
+## smart.54 (December 2026) — the NPS 11.2 cancel text is a timeout or a cancel (#572)
+
+- #572: NPS 11.2 answers a cancel with "Transaction rolled back by client", not "Query was cancelled." (7.2). A `query_timeout` on 11.2 now raises `QueryTimeoutError`, and a statement that `cancel()` stopped raises `OperationalError` with SQLSTATE 57014 and the text "the statement was cancelled by cancel()". The 11.2 text also ends a failed external-table load, so the driver maps it only when it sent a cancel for this run. Before, both raised `ServerProgrammingError: Transaction rolled back by client`. Upstream: nzpy 1.17 has no query timeout; its cancel gives the raw server error.
+
+## smart.53 (December 2026) — __all__ names and PEP 249 type objects (#614)
+
+- #614: `__all__` lists names, so `from smartwire import *` works; it now also names `STRING`, `NUMBER`, `DATETIME`, `BINARY`, `ROWID`, `LogOptions`, the transaction errors, `apilevel`, `threadsafety` and `paramstyle`. The PEP 249 type objects compare equal to every description type code of their group, as NPS 7.2 and 11.2 report them: `NUMBER` for BYTEINT, SMALLINT, INTEGER, BIGINT, NUMERIC, REAL and DOUBLE; `STRING` for CHAR, VARCHAR, NCHAR and NVARCHAR; `DATETIME` for DATE, TIME, TIMETZ, TIMESTAMP (1184) and INTERVAL; `BINARY` for VARBINARY. `smartwire.BINARY` is now a type object, not the class `bytes`; `Binary()` still gives bytes. Upstream: nzpy 1.17 `__init__.py` has the same `__all__` of objects and single-code type objects.
+
+## smart.52 (December 2026) — char_varchar_encoding and fetch_size checked when set (#615)
+
+- #615: `connect()` refuses a `char_varchar_encoding` that is not the name of a Python text encoding (an unknown name, None, an empty string, bytes) with `InterfaceError`, before any network I/O. CHAR or VARCHAR bytes that the encoding cannot decode raise `DataError` with the column number and name; the connection stays usable. `Cursor.fetch_size` accepts only an integer of 0 or more and raises `ProgrammingError` at the assignment. Before, a bad encoding raised `LookupError` or `TypeError`, bad bytes a raw `UnicodeDecodeError`, and `fetch_size = '1000'` a `TypeError`, each after the server ran the statement; `-1` and `True` worked as 1. Upstream: nzpy 1.17 stores `char_varchar_encoding` with no check (same raw errors); `fetch_size` is a smartwire option (#408).
+
+## smart.51 (December 2026) — numpy and pandas time values bind as typed literals (#613)
+
+- #613: a `numpy.timedelta64` renders as an INTERVAL literal and a `numpy.datetime64` as a quoted date or timestamp; `NaT` of both binds as NULL. A value with a part below one microsecond, and a `timedelta64` in months or years, raise `InterfaceError`. A `pandas.Timedelta` with nanoseconds raises `InterfaceError`. Before, `timedelta64` in `ns` bound as a bare integer (silent wrong data), the other units raised a raw `TypeError`, and `datetime64` was refused. Upstream: nzpy 1.17 rendered `str(arg)` ("5 nanoseconds"), which the server refuses; no silent integer.
+
+## smart.49 (December 2026) — a lone surrogate is refused before any I/O (#612)
+
+- #612: a SQL text or a parameter with a character that UTF-8 cannot encode (a lone surrogate such as `'\udcff'` from `os.fsdecode()`) raises `InterfaceError` before the driver reads or sends anything, also before the describe of `Prepare`. Before, a raw `UnicodeEncodeError` came after the driver had read 4 bytes of the previous answer, so the next `execute()` waited for ever and `query_timeout` did not fire. Upstream: nzpy 1.17 `core.py:1814` reads 4 bytes before the encode at line 1828.
 
 ## smart.48 (December 2026) — SET DATESTYLE refused, relative unload name, tcp_keepalive values (#488, #466, #450)
 

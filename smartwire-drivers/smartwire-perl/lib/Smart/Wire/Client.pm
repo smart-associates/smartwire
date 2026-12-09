@@ -679,7 +679,8 @@ sub _expect_n {
 #     tag => 'SELECT 1', update_count => -1 }
 # (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
 # A multi-statement text gives the LAST result that has columns (with none,
-# undef); last_update_count is the last count of any statement. Use
+# undef); last_update_count is the total of the INSERT, UPDATE and DELETE
+# counts of the text (#635), or -1 when it has none. Use
 # query_multi() to get every result (#237).
 #
 # Timeout and interrupt (#188): a die while a statement runs (the usual
@@ -1140,7 +1141,12 @@ sub _run_query {
             my $count = -1;
             if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
             elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
-            $self->{last_update_count} = $count if $count >= 0;
+            # #635: one call gives ONE count, the TOTAL of its INSERT, UPDATE
+            # and DELETE statements (owner rule, as the Go driver). Only
+            # those statements have a count. Before, it was the count of the
+            # last of them, so "insert 3; update 2; select 1" gave 2.
+            $self->{last_update_count} = ($self->{last_update_count} < 0 ? 0 : $self->{last_update_count}) + $count
+                if $count >= 0;
             # #237: each CommandComplete ends one statement (live NPS 7.2 and
             # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
             # kept only the last row descriptor, so earlier results were lost.
@@ -1417,6 +1423,8 @@ sub _close_quietly {
 }
 
 # DDL/DML helper: returns the affected-row count (0 when the tag has none).
+# For a multi-statement text it is the TOTAL of its INSERT, UPDATE and DELETE
+# counts (#635).
 sub do {
     my ($self, $sql) = @_;
     $self->query($sql);

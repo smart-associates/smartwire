@@ -70,6 +70,11 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   order (`data`, `tag`, `update_count`). When a statement fails, the call
   fails with the first error. `e$results` holds the results before the
   failure.
+- The row count of a multi-statement text (`sw_update_count()`, and the value
+  of `sw_execute()`) is the TOTAL of its INSERT, UPDATE and DELETE statements
+  (#635): `insert 3 rows; update 2 rows; select 1` gives 5. A text with none
+  of them gives -1 (`sw_execute()`: 0). Before #635 it was the count of the
+  last statement that had one.
 - Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
   `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`,
   `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file,

@@ -4,7 +4,7 @@
 
 from smartwire.core import (ArrayContentNotHomogenousError,
                        ArrayContentNotSupportedError,
-                       ArrayDimensionsNotConsistentError, BINARY,
+                       ArrayDimensionsNotConsistentError,
                        Binary, Connection, Cursor, DataError,
                        DatabaseError, Date, DateFromTicks, Error,
                        IntegrityError, InterfaceError, InternalError,
@@ -18,6 +18,7 @@ from smartwire.core import (ArrayContentNotHomogenousError,
 
 from ._version import get_versions
 import logging as _logging
+import collections as _collections
 
 # #567: a library adds only a NullHandler and leaves levels and handlers to
 # the application (Python logging HOWTO, "Configuring Logging for a
@@ -130,6 +131,90 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       text_values=text_values)
 
 
+# #258: the result of session_state().
+SESSION_RUNNING = "running"
+SESSION_GONE = "gone"
+SESSION_UNKNOWN = "unknown"
+
+SessionCheck = _collections.namedtuple(
+    "SessionCheck", ["state", "status", "command", "reason"])
+SessionCheck.__doc__ = """The result of session_state(). state is
+'running', 'gone' or 'unknown'. status and command come from the one
+_V_SESSION row when state is 'running' (status 'active' means a statement
+still runs), else None. reason says why when state is 'unknown'."""
+
+
+def session_state(session_id, **connect_options):
+    """Tell whether a server session still runs (#258).
+
+    Use it after a connection broke during a statement, for example after
+    CommitOutcomeUnknownError (08007). Pass the old connection's
+    `session_id` and the same options that you gave to connect() (the
+    driver keeps no password, so you pass them again). The function opens a
+    NEW connection, reads the one _V_SESSION row of that session id, closes
+    the connection and returns a SessionCheck:
+
+    - 'running': the row exists. A status of 'active' means that the
+      server still runs a statement of the old session.
+    - 'gone': no row, and the new connection can see its own row, so the
+      view is readable. The old session ended on the server.
+    - 'unknown': the helper could not tell. It could not connect, a query
+      failed, or the user cannot read its own session row.
+
+    It never raises for a server or network problem (the answer is
+    'unknown', and a WARNING is logged). It cannot prove that a COMMIT
+    landed. It reads one row by id (no scan of the view) and never stops
+    a session. The server may reuse a session id after a long time.
+    """
+    if isinstance(session_id, bool) or not isinstance(session_id, int):
+        raise ProgrammingError(
+            "session_id must be an integer, the session_id of the lost "
+            "connection (got %r)" % (session_id,))
+    log = _logging.getLogger("smartwire")
+    try:
+        conn = connect(**connect_options)
+    except Error as exc:
+        log.warning("session_state(%s): cannot connect: %s", session_id, exc)
+        return SessionCheck(SESSION_UNKNOWN, None, None,
+                            "cannot connect: %s" % (exc,))
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        # The ids are integers (checked here and by the server), so they go
+        # into the text and no value is bound.
+        cur.execute("select status, command from _v_session where pid = %d"
+                    % session_id)
+        row = cur.fetchone()
+        if row is not None:
+            return SessionCheck(SESSION_RUNNING, row[0], row[1], None)
+        # No row can also mean "this user may not see sessions". Read the
+        # own row of the new connection: if it is missing, the view is
+        # not readable, and "gone" would be a false answer.
+        own = conn.session_id
+        if own is None:
+            return SessionCheck(SESSION_UNKNOWN, None, None,
+                                "the server sent no session id at login")
+        cur.execute("select count(*) from _v_session where pid = %d" % own)
+        if cur.fetchone()[0] < 1:
+            log.warning("session_state(%s): the user cannot read its own "
+                        "_V_SESSION row", session_id)
+            return SessionCheck(SESSION_UNKNOWN, None, None,
+                                "the user cannot read its own _V_SESSION "
+                                "row, so a missing row proves nothing")
+        return SessionCheck(SESSION_GONE, None, None, None)
+    except Error as exc:
+        log.warning("session_state(%s): the check failed: %s",
+                    session_id, exc)
+        return SessionCheck(SESSION_UNKNOWN, None, None,
+                            "the check failed: %s" % (exc,))
+    finally:
+        try:
+            conn.close()
+        except Exception as exc:
+            log.warning("session_state(%s): close failed: %s",
+                        session_id, exc)
+
+
 apilevel = "2.0"
 """The DBAPI level supported, currently "2.0".
 This property is part of the `DBAPI 2.0 specification
@@ -149,33 +234,75 @@ paramstyle = 'qmark'
 
 max_prepared_statements = 1000
 
-# I have no idea what this would be used for by a client app.  Should it be
-# TEXT, VARCHAR, CHAR?  It will only compare against row_description's
-# type_code if it is this one type.  It is the varchar type oid for now, this
-# appears to match expectations in the DB API 2.0 compliance test suite.
 
-STRING = 1043
-"""String type oid."""
+class DBAPITypeObject(object):
+    """#614: a PEP 249 type object. It compares equal to each description
+    type code of its group, so `desc[1] == smartwire.NUMBER` works for every
+    numeric column, not only NUMERIC."""
+
+    def __init__(self, name, *codes):
+        self.name = name
+        self.values = frozenset(codes)
+
+    def __eq__(self, other):
+        if isinstance(other, DBAPITypeObject):
+            return self.values == other.values
+        return other in self.values
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(self.values)
+
+    def __repr__(self):
+        return "<smartwire type object %s %s>" % (self.name,
+                                                  sorted(self.values))
 
 
-NUMBER = 1700
-"""Numeric type oid"""
+# #614: the type codes that NPS 7.2 and NPS 11.2 report in
+# cursor.description, measured live on both (2026-12-09). The old objects
+# were single codes (STRING 1043, NUMBER 1700, DATETIME 1114) and BINARY was
+# the class bytes: INT, DOUBLE, CHAR, NVARCHAR, DATE and TIMESTAMP (1184)
+# matched no group. A new type code is a new member of its set here.
+STRING = DBAPITypeObject(
+    "STRING", 1042, 1043, 2522, 2530,  # CHAR, VARCHAR, NCHAR, NVARCHAR
+    25, 705, 19)                       # text, unknown, name
+"""Character types."""
 
-DATETIME = 1114
-"""Timestamp type oid"""
+NUMBER = DBAPITypeObject(
+    "NUMBER", 2500, 21, 23, 20,        # BYTEINT, SMALLINT, INTEGER, BIGINT
+    1700, 700, 701)                    # NUMERIC, REAL, DOUBLE PRECISION
+"""Numeric types."""
 
-ROWID = 26
+DATETIME = DBAPITypeObject(
+    "DATETIME", 1082, 1083, 1266,      # DATE, TIME, TIMETZ
+    1114, 1184, 1186)                  # TIMESTAMP, TIMESTAMP (NPS), INTERVAL
+"""Date, time and interval types."""
+
+BINARY = DBAPITypeObject(
+    "BINARY", 2568, 2569, 17)          # VARBINARY, hex literal, bytea
+"""Binary types. Binary() (the constructor) gives bytes."""
+
+ROWID = DBAPITypeObject("ROWID", 26)
 """ROWID type oid"""
 
+# #614: __all__ must hold names (str). It held the objects, so
+# `from smartwire import *` raised TypeError.
 __all__ = [
-    Warning, DataError, DatabaseError, connect, InterfaceError,
-    ProgrammingError, Error, OperationalError, IntegrityError, InternalError,
-    NotSupportedError, QueryTimeoutError, CommitOutcomeUnknownError,
-    ArrayContentNotHomogenousError,
-    ArrayDimensionsNotConsistentError, ArrayContentNotSupportedError,
-    Connection, Cursor, Binary, Date, DateFromTicks, Time, TimeFromTicks,
-    Timestamp, TimestampFromTicks, BINARY, Interval, PGEnum, PGJson, PGJsonb,
-    PGTsvector, PGText, PGVarchar]
+    "Warning", "DataError", "DatabaseError", "connect", "InterfaceError",
+    "ProgrammingError", "Error", "OperationalError", "IntegrityError",
+    "InternalError", "NotSupportedError", "QueryTimeoutError",
+    "CommitOutcomeUnknownError", "TransactionAbortedError",
+    "session_state", "SessionCheck", "SESSION_RUNNING", "SESSION_GONE",
+    "SESSION_UNKNOWN",
+    "TransactionRolledBackError", "ArrayContentNotHomogenousError",
+    "ArrayDimensionsNotConsistentError", "ArrayContentNotSupportedError",
+    "Connection", "Cursor", "Binary", "Date", "DateFromTicks", "Time",
+    "TimeFromTicks", "Timestamp", "TimestampFromTicks", "Interval",
+    "PGEnum", "PGJson", "PGJsonb", "PGTsvector", "PGText", "PGVarchar",
+    "LogOptions", "STRING", "NUMBER", "DATETIME", "BINARY", "ROWID",
+    "apilevel", "threadsafety", "paramstyle"]
 
 """Version string for smartwire.
     .. versionadded:: 1.9.11

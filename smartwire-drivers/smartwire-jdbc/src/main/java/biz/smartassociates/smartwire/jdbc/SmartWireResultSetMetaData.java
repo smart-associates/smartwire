@@ -17,7 +17,50 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     private final WireConnection.Result result;
 
     /** Review M4: keeps only the column names and types, never the rows. */
-    SmartWireResultSetMetaData(WireConnection.Result result) { this.result = result.shape(); }
+    SmartWireResultSetMetaData(WireConnection.Result result) { this(result, null, null); }
+
+    /** #506: the connection and SQL text find the source table, once, on first use. */
+    private final SmartWireConnection conn;
+    private final String sql;
+    private ResultSource.Col[] source;
+    private boolean sourceDone;
+
+    /**
+     * #544: OID 705 ("unknown") is a string literal or a NULL in a SELECT
+     * with FROM. The row descriptor has no length, so the length is the
+     * longest value of the rows (0 = not known, e.g. no rows).
+     */
+    static final int OID_UNKNOWN = 705;
+    private final int[] unknownLength;
+
+    SmartWireResultSetMetaData(WireConnection.Result result, SmartWireConnection conn, String sql) {
+        int[] len = null;
+        for (int i = 0; i < result.oids.length; i++) {
+            if (result.oids[i] != OID_UNKNOWN) continue;
+            if (len == null) len = new int[result.oids.length];
+            for (String[] row : result.rows)
+                if (row[i] != null) len[i] = Math.max(len[i], row[i].codePointCount(0, row[i].length()));
+        }
+        this.unknownLength = len;
+        this.result = result.shape();
+        this.conn = conn;
+        this.sql = sql;
+    }
+
+    /** #506: the source column of c, or null when not known. */
+    private synchronized ResultSource.Col src(int c) {
+        if (!sourceDone) {
+            sourceDone = true;
+            source = ResultSource.lookup(conn, sql, result.colNames);
+        }
+        return source == null ? null : source[c - 1];
+    }
+
+    /**
+     * #506: precision and display size of INTERVAL, the same number as the
+     * PostgreSQL JDBC driver. 0 made a grid show an empty column.
+     */
+    static final int INTERVAL_SIZE = 49;
 
     int oid(int column) { return result.oids[column - 1]; }
 
@@ -60,6 +103,8 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 1186: return Types.OTHER;                 // interval: JDBC has no interval type
             case 18: case 1042: return Types.CHAR;         // char/bpchar
             case 1043: return Types.VARCHAR;               // varchar
+            // #544: the value is text (getObject gives a String); OTHER made Spark refuse the query.
+            case OID_UNKNOWN: return Types.VARCHAR;
             case 2522: return Types.NCHAR;                 // nchar
             case 2530: return Types.NVARCHAR;              // nvarchar
             case 25: return Types.LONGVARCHAR;             // text
@@ -68,30 +113,34 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
         }
     }
 
-    /** Human-readable NPS type name for the column. */
+    /**
+     * #506: the type name as DDL and getColumns TYPE_NAME write it (the base
+     * name of the catalog FORMAT_TYPE, with no size). It was the internal
+     * name (INT4, BPCHAR, FLOAT8), so a tool matched no getColumns or
+     * getTypeInfo row and wrote DDL that NPS refuses.
+     */
     @Override
     public String getColumnTypeName(int c) {
         switch (oid(c)) {
-            case 16: return "BOOL";
-            case 21: return "INT2";
-            case 23: return "INT4";
-            case 20: return "INT8";
-            case 700: return "FLOAT4";
-            case 701: return "FLOAT8";
+            case 16: return "BOOLEAN";
+            case 21: return "SMALLINT";
+            case 23: return "INTEGER";
+            case 20: return "BIGINT";
+            case 700: return "REAL";
+            case 701: return "DOUBLE PRECISION";
             case 1700: return "NUMERIC";
             case 1082: return "DATE";
             case 1083: return "TIME";
             case 1114: case 1184: return "TIMESTAMP";
             case 2500: return "BYTEINT";
-            case 1266: return "TIMETZ";
+            case 1266: return "TIME WITH TIME ZONE";
             case 1186: return "INTERVAL";
-            case 18: return "CHAR";
-            case 1042: return "BPCHAR";
-            case 1043: return "VARCHAR";
-            case 2522: return "NCHAR";
-            case 2530: return "NVARCHAR";
+            case 18: case 1042: return "CHARACTER";
+            case 1043: case OID_UNKNOWN: return "CHARACTER VARYING";
+            case 2522: return "NATIONAL CHARACTER";
+            case 2530: return "NATIONAL CHARACTER VARYING";
             case 25: return "TEXT";
-            case 2568: return "VARBINARY";
+            case 2568: return "BINARY VARYING";
             default: return "OTHER";
         }
     }
@@ -118,9 +167,13 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     @Override public boolean isCaseSensitive(int c) { return true; }
     @Override public boolean isSearchable(int c) { return true; }
     @Override public boolean isCurrency(int c) { return false; }
-    @Override public int isNullable(int c) { return columnNullableUnknown; }
+    // #506: from the catalog when the source column is known (as getColumns NULLABLE).
+    @Override public int isNullable(int c) {
+        ResultSource.Col s = src(c);
+        return s == null ? columnNullableUnknown : s.notNull ? columnNoNulls : columnNullable;
+    }
     @Override public boolean isSigned(int c) { int t = getColumnType(c); return t == Types.TINYINT || t == Types.INTEGER || t == Types.SMALLINT || t == Types.BIGINT || t == Types.REAL || t == Types.DOUBLE || t == Types.NUMERIC; }
-    @Override public String getSchemaName(int c) { return ""; }
+    @Override public String getSchemaName(int c) { ResultSource.Col s = src(c); return s == null ? "" : s.schema; }
 
     /**
      * #281: precision from the row descriptor. NUMERIC: the declared digits;
@@ -145,8 +198,11 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 21: return 5;
             case 23: return 10;
             case 20: return 19;
-            case 700: return 8;
-            case 701: return 17;
+            // #506: the same digits as getColumns COLUMN_SIZE and getTypeInfo PRECISION.
+            case 700: return 7;
+            case 701: return 15;
+            case 1186: return INTERVAL_SIZE;
+            case OID_UNKNOWN: return unknownLength == null ? 0 : unknownLength[c - 1];
             case 16: return 1;
             case 1082: return 10;                            // yyyy-mm-dd
             case 1083: return 15;                            // hh:mm:ss.ffffff
@@ -182,10 +238,12 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             default: return getPrecision(c);
         }
     }
-    @Override public String getTableName(int c) { return ""; }
-    @Override public String getCatalogName(int c) { return ""; }
-    @Override public boolean isReadOnly(int c) { return true; }
-    @Override public boolean isWritable(int c) { return false; }
+    // #506: a column of a plain table named by the SQL text is writable; any
+    // other column (an expression, a view, an unknown source) stays read-only.
+    @Override public String getTableName(int c) { ResultSource.Col s = src(c); return s == null ? "" : s.table; }
+    @Override public String getCatalogName(int c) { ResultSource.Col s = src(c); return s == null ? "" : s.catalog; }
+    @Override public boolean isReadOnly(int c) { return !isWritable(c); }
+    @Override public boolean isWritable(int c) { ResultSource.Col s = src(c); return s != null && s.writable; }
     @Override public boolean isDefinitelyWritable(int c) { return false; }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {

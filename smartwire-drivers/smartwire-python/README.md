@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.48`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.56`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -59,6 +59,18 @@ when your SQL text sends them.
 - NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
   runs every transaction as SERIALIZABLE.
 
+## Did the lost session still run? (#258)
+
+After a connection breaks during a statement (for example `CommitOutcomeUnknownError`), ask the server whether the old session still exists. Read `conn.session_id` before the loss (it stays readable after it). Then call `smartwire.session_state()` with that id and the same options as `connect()`:
+
+```python
+res = smartwire.session_state(session_id, host=..., database=..., user=..., password=...)
+res.state    # 'running', 'gone' or 'unknown'
+res.status   # 'active' when the old statement still runs
+```
+
+The helper opens a new connection and reads the one `_V_SESSION` row of that id. It stops nothing. `gone` means the session ended; it does not prove that a COMMIT landed, so read your data before you run the transaction again. `unknown` (no connect, a failed read, or a user that cannot read its own session row) never reads as `gone`.
+
 ## Large results stream (#408)
 
 `execute()` returns after the first batch of rows (`cursor.fetch_size`,
@@ -91,8 +103,11 @@ cur.nextset()       # None          no more sets
   raises `ProgrammingError`. Call `nextset()` to reach the next statement.
   Code that read the rows of a later `SELECT` directly after `execute()`
   must call `nextset()` now.
-- `rowcount` is the update count of the current statement. Before, it was
-  the sum over all statements.
+- Right after `execute()`, `rowcount` is the TOTAL of the INSERT, UPDATE
+  and DELETE statements of the text (`insert 3 rows; update 2 rows; select 1`
+  gives 5), the same rule as the Go driver (#635). A text with none of them
+  gives -1. After `nextset()`, `rowcount` is the update count of that
+  statement.
 - An error in statement k: NPS stops the statement list there, and
   `execute()` raises. Statements 1 to k-1 stay done; with autocommit they
   are committed. Their sets stay readable with `fetch*()` and `nextset()`.
@@ -180,7 +195,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.48-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.56-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -276,7 +291,7 @@ These changes alter what your code receives. Read them before you upgrade.
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.48.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.56.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`); `kerberos.py` is a wholly new file;

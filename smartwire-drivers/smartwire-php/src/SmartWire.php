@@ -659,7 +659,7 @@ final class SmartWire
         }
     }
 
-    /** DDL/DML helper: the affected-row count (0 when the tag carries none). */
+    /** DDL/DML helper: the affected-row count (0 when the tag carries none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635). */
     public function execute(string $sql): int
     {
         // queryResult(), not query(): execute() discards the rows, so two
@@ -693,7 +693,7 @@ final class SmartWire
         ];
     }
 
-    /** Affected-row count from the last statement's command tag (-1 if none). */
+    /** Affected-row count of the last call: the total of its INSERT, UPDATE and DELETE counts (#635); -1 if none. */
     public function updateCount(): int
     {
         $this->requireOpen();

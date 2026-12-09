@@ -29,6 +29,12 @@ try (PreparedStatement ps = c.prepareStatement(
 
 URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=]`
 
+URL rules (#597):
+
+- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/SWTEST`.
+- The driver decodes `%xx` escapes (UTF-8) in the database and in the query keys and values. Write `%26` for `&`, `%3D` for `=`, `%23` for `#` and `%25` for `%`. A `+` stays a `+`.
+- The URL must name the database, or the `database` property must give it. One host only: the driver refuses a multi-host URL.
+
 Connection property keys match without case (`sslverify` is `sslVerify`).
 The driver refuses an unknown key with SQLSTATE HY024 before it opens a
 socket, so a misspelt security setting cannot give a cleartext login. The
@@ -196,6 +202,12 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
   A COMMIT or ROLLBACK inside a multi-statement text ends the transaction:
   in manual-commit mode, the statements after it in the same text run in
   auto-commit, and `rollback()` cannot undo them. The driver logs a warning.
+- `executeUpdate` and `executeLargeUpdate` of a text with several statements
+  return the total row count of its INSERT, UPDATE, DELETE and MERGE
+  statements (#635). For example, `INSERT` 3 rows and `UPDATE` 2 rows
+  return 5. A text with no such statement returns the count of its last
+  statement. `execute()`, `getUpdateCount()` and `getMoreResults()` still
+  give one count for each statement, as JDBC specifies.
 - `setAutoCommit(true)` commits an open transaction.
 - Closing the connection with an open transaction rolls it back.
 - NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
@@ -232,6 +244,12 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   (`0.3333333333333333`). To keep all digits, store the value in a DOUBLE
   PRECISION column and read it from there. A cast to NUMERIC does not help:
   the cast also gives 14 digits (`0.33333333333333000000`).
+
+## Result types for Spark and other frameworks (#544, #506)
+
+- A string literal or a NULL in a SELECT list with a FROM clause comes from NPS with the type "unknown" (OID 705). The driver reports it as `VARCHAR` (`CHARACTER VARYING`). Its precision is the length of the longest value in the result, or 0 when the result has no rows.
+- `INTERVAL` stays `Types.OTHER`, because JDBC has no interval type. `getObject` returns the server text as a `String`, and the precision and display size are 49. Apache Spark refuses `Types.OTHER`. Cast the column in the query, for example `CAST(iv AS VARCHAR(49))`.
+- `TIME WITH TIME ZONE` is `Types.TIME_WITH_TIMEZONE` (JDBC 4.2, #229). Spark 3.5 refuses this type too. Cast it in the query, for example `CAST(tz AS VARCHAR(21))`.
 
 ## Timestamp precision (#405)
 
@@ -337,7 +355,10 @@ The JDK supports them on Linux and macOS (Java 11 and later) and on Windows
 from Java 22. Where the JDK or the platform cannot set a value, keepalive
 stays on with the operating-system value for it (Windows: 2 hours idle). The
 driver then logs one WARNING that names the value. A Java runtime without
-the `jdk.net` module gives the same result.
+the `jdk.net` module gives the same result. On the Java module path, the jar is an automatic
+module and the module system does not resolve `jdk.net` for it (#599). Add
+`--add-modules jdk.net` to the `java` command to use the three values there.
+The WARNING names this cause.
 
 A connection that keepalive finds dead is a lost connection: the statement
 in flight fails with SQLSTATE 08006, and a COMMIT in flight reports that its

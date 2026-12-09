@@ -143,17 +143,17 @@ final class Temporal {
     /** "yyyy-mm-dd hh:mm:ss[.fffffffff]" with " BC" for a BC value. */
     static String timestampText(Timestamp ts) {
         Fields f = fields(ts.getTime(), TimeZone.getDefault());
-        String s = String.format("%04d-%02d-%02d %02d:%02d:%02d", f.year <= 0 ? 1 - f.year : f.year,
+        String s = String.format(java.util.Locale.ROOT, "%04d-%02d-%02d %02d:%02d:%02d", f.year <= 0 ? 1 - f.year : f.year,
             f.month, f.day, f.hour, f.minute, f.second);
         if (ts.getNanos() != 0) {
-            String n = String.format("%09d", ts.getNanos()).replaceAll("0+$", "");
+            String n = String.format(java.util.Locale.ROOT, "%09d", ts.getNanos()).replaceAll("0+$", "");
             s += "." + n;
         }
         return f.year <= 0 ? s + " BC" : s;
     }
 
     private static String ymd(Fields f) {
-        String s = String.format("%04d-%02d-%02d", f.year <= 0 ? 1 - f.year : f.year, f.month, f.day);
+        String s = String.format(java.util.Locale.ROOT, "%04d-%02d-%02d", f.year <= 0 ? 1 - f.year : f.year, f.month, f.day);
         return f.year <= 0 ? s + " BC" : s;
     }
 }

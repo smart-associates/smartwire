@@ -293,6 +293,16 @@ CLR type that `GetFieldType` gives:
   works. `GetString` gives one character per byte. Before, a computed
   value gave the text `X'FF01'`, and a table value gave the raw text.
 
+### Release notes: behaviour changes in #518
+
+- With `LocalDataDir` set, the server's load log (`.nzlog`, `.nzbad`)
+  goes to the same file name inside `LocalDataDir`. The server's default
+  directory (`/tmp`) is outside it. Before, the driver refused the path
+  and the statement failed after the server had committed the rows.
+- A load log that the driver cannot write (refused path, I/O error) is
+  skipped. The driver writes a WARNING to stderr and adds a notice to
+  `Notices`. The load result does not change.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
