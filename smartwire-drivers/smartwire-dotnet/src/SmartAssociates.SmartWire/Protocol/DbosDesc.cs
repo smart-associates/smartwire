@@ -157,8 +157,15 @@ internal sealed class DbosDesc
         // #528: the size of NCHAR is its width in characters (NCHAR(4) has
         // size 4, measured on NPS 7.2 and 11.2). Dividing it by 4 padded
         // 'ab' to 1 character, so the blanks of NCHAR(4) were lost.
+        // #789: String.PadRight counts UTF-16 units, so an emoji (a surrogate
+        // pair, one character to the server) removed one blank. Count
+        // runes (code points), the unit of the server field size.
         if (type == NZ_NCHAR)
-            s = s.PadRight(flen);
+        {
+            int chars = 0;
+            foreach (var _ in s.EnumerateRunes()) chars++;
+            if (chars < flen) s += new string(' ', flen - chars);
+        }
         return s;
     }
     private static string DecodeBinary(byte[] rec, int pos)
