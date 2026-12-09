@@ -2087,7 +2087,16 @@ defmodule SmartWire do
   def literal(nil), do: "NULL"
   def literal(true), do: "true"
   def literal(false), do: "false"
-  def literal(v) when is_integer(v) or is_float(v), do: " " <> to_string(v)
+  def literal(v) when is_integer(v), do: " " <> Integer.to_string(v)
+
+  # #677: NPS reads a bare number as NUMERIC first. A float with 17 digits and
+  # a large or small exponent (1.2345678901234567e38, 1.7976931348623157e308)
+  # then fails with "make_const: numeric value out of range". The cast sends
+  # the shortest round-trip text to the float8 input, which reads it back bit
+  # for bit. JDBC does the same (#268/#358). Elixir has no NaN or infinity
+  # float, so every float here is finite.
+  def literal(v) when is_float(v),
+    do: " CAST('" <> :erlang.float_to_binary(v, [:short]) <> "' AS DOUBLE PRECISION)"
 
   # The simple-query wire message is the SQL text followed by a single
   # trailing NUL, so the appliance reads the query as a NUL-terminated
