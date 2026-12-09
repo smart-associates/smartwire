@@ -3684,7 +3684,17 @@ class Connection():
                 f = float(arg)
                 if not math.isfinite(f):
                     raise InterfaceError("parameter %r is not a finite number" % arg)
-                return ' ' + repr(f)
+                # #662: NPS reads a bare number as a NUMERIC constant first.
+                # A float with 17 digits and a large or small exponent
+                # (1.2345678901234567e+38, sys.float_info.max) has more than
+                # 38 digits in plain form, and NPS refused it with
+                # "make_const: numeric value out of range". The quoted text
+                # of the cast goes to the float8 input, which reads the
+                # shortest repr back bit for bit. The same rule as JDBC
+                # #268/#358: every float goes as the cast, so the type is
+                # always DOUBLE PRECISION. float() of a numpy.float32 is its
+                # exact double, which a REAL column stores unchanged.
+                return " CAST('" + repr(f) + "' AS DOUBLE PRECISION)"
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
                 "Decimal, bool, bytes, a date or time type, timedelta, "
