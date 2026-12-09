@@ -194,7 +194,12 @@ async def _connect(cfg: Dict[str, Any]):
         # options through; omitting them silently meant "no verification".
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
-        local_data_dir=cfg.get("local_data_dir"))
+        local_data_dir=cfg.get("local_data_dir"),
+        # #453: smartwire_async gives typed values since 0.3.9. This
+        # connector parses the server's text by type OID, and that text
+        # keeps BC dates and the exact bookmark text, which typed values
+        # cannot hold. So it asks for the text form.
+        text_values=True)
 
 
 def _streams(cfg: Dict[str, Any]) -> List[Dict[str, str]]:

@@ -544,13 +544,28 @@ function set_keepalive!(sock::TCPSocket, idle::Integer, interval::Integer, count
     nothing
 end
 
+"""
+    parse_keepalive(v) -> Bool
+
+`tcp_keepalive` as a Bool (#450): a Bool, or true/false/1/0/yes/no/on/off in
+any case. Anything else throws.
+"""
+parse_keepalive(v::Bool) = v
+function parse_keepalive(v::AbstractString)
+    t = lowercase(strip(v))
+    t in ("true", "1", "yes", "on") && return true
+    t in ("false", "0", "no", "off") && return false
+    throw(SmartWireError("tcp_keepalive must be true or false (true/false, 1/0, yes/no, " *
+        "on/off), got $(repr(v)); nothing was sent"))
+end
+
 function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false,
-                 tcp_keepalive::Bool=true, tcp_keepalive_idle::Integer=60,
+                 tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4)
     # (#238) Check security_level before any I/O. A value outside 0..3 reached
     # the server, which answered with an unframed error the driver misread as
@@ -561,6 +576,9 @@ function connect(; host::String, database::String, user::String,
             "unsecured, 1 only unsecured, 2 prefer TLS, 3 only TLS), got " *
             "$(repr(security_level)); nothing was sent"))
     end
+    # (#450) A string option (from a DSN or ENV) is parsed, never taken as
+    # true because it is not empty. Anything else is refused before any I/O.
+    tcp_keepalive = parse_keepalive(tcp_keepalive)
     if require_forward_secrecy
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -743,7 +761,8 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
     query(c, "set nz_encoding to 'utf8'")
-    query(c, "set DateStyle to 'ISO'")
+    # #488: the only DateStyle statement the driver itself may send.
+    run_call(c, "set DateStyle to 'ISO'"; own_datestyle=true)
     c
 end
 
@@ -1178,9 +1197,31 @@ function first_keyword_is(sql::AbstractString, kw::AbstractString)::Bool
 end
 
 # (#237) One call: the guards, the statement, and the COMMIT rules.
-function run_call(c::Connection, sql::String)::Vector{Result}
+# (#488) The driver reads DATE and TIMESTAMP text in the ISO style only.
+# After another DateStyle the reads give wrong values or text, so a SET
+# DATESTYLE is refused before anything is sent.
+const DATESTYLE_REFUSED = "SET DATESTYLE is refused: the driver reads DATE and " *
+    "TIMESTAMP text in the ISO style only, and another DateStyle makes it decode " *
+    "dates wrongly (#488); format a date in SQL with TO_CHAR"
+const _SQL_NOT_CODE = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/"s
+const _SET_DATESTYLE = r"(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![A-Za-z0-9_])"i
+
+"""
+    sets_datestyle(sql) -> Bool
+
+True when a statement of `sql` is SET [SESSION|LOCAL] DATESTYLE (#488).
+Literals, quoted identifiers and comments are removed first. An unterminated
+literal or comment keeps its text, so the check can only refuse too much.
+"""
+function sets_datestyle(sql::AbstractString)::Bool
+    occursin(r"DATESTYLE"i, sql) || return false
+    occursin(_SET_DATESTYLE, replace(sql, _SQL_NOT_CODE => " "))
+end
+
+function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector{Result}
     c.closed && throw(SmartWireError("connection is closed"))
     sql_blank(sql) && throw(SmartWireError("empty SQL statement: nothing was sent to the server"))
+    !own_datestyle && sets_datestyle(sql) && throw(SmartWireError(DATESTYLE_REFUSED))
     # In a failed transaction the server ignores every statement and still
     # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
     # back. So refuse the statement here, and make COMMIT a ROLLBACK that
@@ -1932,6 +1973,12 @@ literal(v::Real) = throw(SmartWireError(
 # the closing quote and any trailing predicate an application relies on
 # for authorization. That's a NUL-truncation injection vector, so it is
 # refused rather than passed through.
+# (#456) Bytes go as a hex literal. Any other collection has no SQL literal:
+# string(UInt8[0,255,1]) is Julia text ("UInt8[0x00, ..."), and sending it
+# would store wrong data without an error.
+literal(v::Vector{UInt8}) = "x'" * bytes2hex(v) * "'"
+literal(v::Union{AbstractVector,Tuple,AbstractDict,AbstractSet}) = throw(SmartWireError(
+    "a $(typeof(v)) parameter has no SQL literal; send one value, or a Vector{UInt8} for bytes"))
 function literal(v)
     s = string(v)
     occursin('\0', s) && throw(SmartWireError("parameter value contains a NUL byte, which would truncate the query on the wire"))
@@ -1977,6 +2024,9 @@ function checked_ext_path(c::Connection, candidate::AbstractString)
         return ext_refuse!(c, "external-table containment: local_data_dir " *
                               "\"$(c.local_data_dir)\" cannot be resolved: $e")
     end
+    # #466: a relative name resolves against local_data_dir, not the process
+    # working directory. All drivers use the same rule.
+    isabspath(candidate) || (candidate = joinpath(root, candidate))
     base = basename(candidate)
     if isempty(base) || base == "." || base == ".."
         return ext_refuse!(c, "external-table path refused: the server asked for " *
@@ -2062,7 +2112,9 @@ end
 
 function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool)
     if c.local_data_dir === nothing
-        return open(path, write ? "a" : "r")
+        # #466 (owner decision): an unload replaces the file. Append made a
+        # repeated export duplicate the rows.
+        return open(path, write ? "w" : "r")
     end
     nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
     link_msg = "external-table path refused: \"$path\" is a symbolic link and " *
@@ -2074,7 +2126,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
     end
     io = if nofollow != 0
         flags = (write ? (Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT |
-                          Base.Filesystem.JL_O_APPEND) : Base.Filesystem.JL_O_RDONLY) | nofollow
+                          0) : Base.Filesystem.JL_O_RDONLY) | nofollow
         # #109: walk from a root descriptor, so a parent directory swapped for
         # a symlink after the check cannot move the O_CREAT outside the root.
         walked = ext_walk_openat(c, path, flags)
@@ -2123,6 +2175,9 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
                 "\"$real_fd\", outside the configured local_data_dir \"$root\" " *
                 "(a directory changed between the check and the open)"))
         end
+        # #466: empty the file only after the checks, so a refused file (a
+        # hard link) keeps its content.
+        write && isfile(st) && truncate(io, 0)
     catch
         Base.close(io)
         rethrow()
@@ -2347,8 +2402,30 @@ function ext_receive_log(c::Connection)
     # A refusal must NOT return early: the log stream is already in flight and
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
-    log_to = checked_ext_path(c, joinpath(dir, String(name) * suffix))
-    io = open_ext_write(c, log_to)
+    log_path = joinpath(dir, String(name) * suffix)
+    # (#522) With local_data_dir set, the server's log directory (/tmp by
+    # default) lies outside it. Containment would refuse it and fail a load
+    # that the server had already committed, so a retry would load the rows
+    # twice. Write the same base name INSIDE local_data_dir instead. A log file
+    # is a courtesy: when it cannot be written, skip it with a warning and never
+    # fail the load (the Go #333 rule).
+    c.local_data_dir === nothing || (log_path = joinpath(c.local_data_dir, basename(log_path)))
+    prev_refused = c.ext_refused
+    log_to = checked_ext_path(c, log_path)
+    io = try
+        open_ext_write(c, log_to)
+    catch e
+        # An open that fails (a directory with that name, no rights): the log
+        # stream is in flight, so drain it into the null device below.
+        c.ext_refused = prev_refused
+        @warn "smartwire: the server's log file \"$log_path\" was not written: $(sprint(showerror, e))"
+        open(Sys.iswindows() ? "NUL" : "/dev/null", "a")
+    end
+    if c.ext_refused !== prev_refused
+        why = c.ext_refused
+        c.ext_refused = prev_refused          # a log problem must not fail the load
+        @warn "smartwire: the server's log file \"$log_path\" was not written: $why"
+    end
     try
         while true
             n = read_i32(c)
@@ -2458,7 +2535,9 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
                 t == T_VARFIXEDCHAR ? rpad(s, flen) : s
             elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
                 s = String(varying(rec, pos))                    # UTF-8 on the wire
-                t == T_NCHAR ? rpad(s, flen ÷ 4) : s             # size = bytes, 4/char
+                # (#456) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
+                # characters, not 4 * n bytes. flen ÷ 4 padded NCHAR(6) to 1.
+                t == T_NCHAR ? rpad(s, flen) : s
             elseif t in (T_BINARY, T_VARBINARY, T_GEOMETRY)
                 String(copy(varying(rec, pos)))                  # raw bytes
             elseif t == T_DATE                                   # days since 2000-01-01
@@ -2471,15 +2550,11 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
                 days = fld(us, 86_400_000_000)                   # floor: rem >= 0
                 rem_us = us - days * 86_400_000_000
                 y, m, dd = j2date(days + date2j(2000, 1, 1))
-                fmt_date(y, m, dd) * " " * fmt_time(rem_us)
+                fmt_date(y, m, dd, fmt_time(rem_us))
             elseif t == T_INTERVAL                               # µs + months
                 us = le64(rec, pos)
                 months = le32(rec, pos + 8)
-                s = months != 0 ? "$(div(months,12)) years $(mod(months,12)) mons " : ""
-                days = div(us, 86_400_000_000)
-                rem_us = rem(us, 86_400_000_000)
-                s *= days != 0 ? "$days days " : ""
-                s * fmt_time(abs(rem_us))
+                fmt_interval(us, months)
             elseif t == T_TIMETZ                                 # µs + zone secs (west+)
                 us = le64(rec, pos)
                 zone = le32(rec, pos + 8)
@@ -2512,7 +2587,33 @@ end
 
 trim_float(v) = (s = string(v); endswith(s, ".0") ? s[1:end-2] : s)
 
-fmt_date(y, m, d) = lpad(y, 4, '0') * "-" * lpad(m, 2, '0') * "-" * lpad(d, 2, '0')
+# (#456) A year before 1 prints as the server prints it: "0044-03-15 BC". The
+# year from j2date is astronomical (0 is 1 BC). A time of day goes before BC.
+# lpad(-43, 4, '0') gave "0-43-03-15", which no caller can parse.
+function fmt_date(y, m, d, time=nothing)
+    bc = y <= 0
+    s = lpad(bc ? 1 - y : y, 4, '0') * "-" * lpad(m, 2, '0') * "-" * lpad(d, 2, '0')
+    time === nothing || (s *= " " * time)
+    bc ? s * " BC" : s
+end
+
+# (#456) An interval as NPS prints it: "-1 day -02:00:00", "1 year 2 mons".
+# Each part keeps its own sign. The time part went through abs() before, so
+# the caller read -1 day +2 h.
+function fmt_interval(us, months)
+    parts = String[]
+    if months != 0
+        y = div(months, 12); m = rem(months, 12)
+        y != 0 && push!(parts, "$y " * (abs(y) == 1 ? "year" : "years"))
+        m != 0 && push!(parts, "$m " * (abs(m) == 1 ? "mon" : "mons"))
+    end
+    days = div(us, 86_400_000_000)
+    rem_us = rem(us, 86_400_000_000)
+    days != 0 && push!(parts, "$days " * (abs(days) == 1 ? "day" : "days"))
+    (rem_us != 0 || isempty(parts)) &&
+        push!(parts, (rem_us < 0 ? "-" : "") * fmt_time(abs(rem_us)))
+    join(parts, " ")
+end
 
 function fmt_decimal(v::Int128, scale::Int)
     scale == 0 && return string(v)

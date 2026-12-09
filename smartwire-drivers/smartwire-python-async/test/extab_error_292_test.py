@@ -327,12 +327,17 @@ async def t_second_failure_replaces_guard():
 
 
 async def t_x_without_load_frame_raises():
-    """'x' with no load frame sent keeps the old error."""
+    """'x' with no load frame sent keeps the old error. #477: the driver
+    reads on under the guard, so a silent server ends after the cancels."""
+    saved, sw._DRAIN_SECONDS = sw._DRAIN_SECONDS, 1.0
     nps = FakeNps()
     nps.raw = b"x" + MARK + MARK
-    async with Session(nps) as conn:
-        msg = await failure(conn, "RAW")
-        check("cancelled by server (parser abort)" in msg, f"x alone raises: {msg}")
+    try:
+        async with Session(nps) as conn:
+            msg = await failure(conn, "RAW")
+            check("cancelled by server (parser abort)" in msg, f"x alone raises: {msg}")
+    finally:
+        sw._DRAIN_SECONDS = saved
 
 
 async def t_x_after_unload_refusal_does_not_hang():
@@ -343,6 +348,7 @@ async def t_x_after_unload_refusal_does_not_hang():
         root = os.path.join(tmp, "root")
         os.mkdir(root)
         p = os.path.join(tmp, "outside.out").encode()
+        saved, sw._DRAIN_SECONDS = sw._DRAIN_SECONDS, 1.0
         nps = FakeNps()
         nps.raw = (b"u" + MARK + b"\0" * 26 + i32(len(p)) + p + b"x" + MARK + MARK)
         async with Session(nps, local_data_dir=root) as conn:
@@ -350,8 +356,10 @@ async def t_x_after_unload_refusal_does_not_hang():
             loop = asyncio.get_running_loop()
             t0 = loop.time()
             msg = await failure(conn, "RAW")
-            check("parser abort" in msg, f"unload refusal then x: {msg}")
+            # #477: the guard ends the silent wait; the refusal is the reason.
+            check("outside the configured local_data_dir" in msg, f"unload refusal then x: {msg}")
             check(loop.time() - t0 < 5, "it did not wait for the silent server")
+        sw._DRAIN_SECONDS = saved
 
 
 async def t_wait_for_timeout_while_guard_runs():
