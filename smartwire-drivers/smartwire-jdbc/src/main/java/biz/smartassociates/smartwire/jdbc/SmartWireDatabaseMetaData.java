@@ -591,7 +591,19 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "CHAR_OCTET_LENGTH","ORDINAL_POSITION","IS_NULLABLE","SPECIFIC_NAME"}, java.util.Collections.emptyList());
     }
     @Override public ResultSet getClientInfoProperties() {
-        return local(new String[]{"NAME","MAX_LEN","DEFAULT_VALUE","DESCRIPTION"}, java.util.Collections.emptyList());
+        // #691: ApplicationName, the session's CLIENT_APPLICATION_NAME.
+        return local(new String[]{"NAME","MAX_LEN","DEFAULT_VALUE","DESCRIPTION"}, java.util.Collections.singletonList(
+            new String[]{SmartWireConnection.APP_INFO, "512", null, "CLIENT_APPLICATION_NAME of the session (printable ASCII)"}));
+    }
+    /**
+     * #691: NPS keeps no column grants in a catalog view this driver reads, so
+     * the result is empty with the JDBC columns. It threw
+     * SQLFeatureNotSupportedException before; DBeaver calls it for the
+     * column permission view. getTablePrivileges gives the table grants.
+     */
+    @Override public ResultSet getColumnPrivileges(String c, String s, String t, String col) {
+        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","GRANTOR","GRANTEE","PRIVILEGE","IS_GRANTABLE"},
+            java.util.Collections.emptyList());
     }
     private static final String[] ROW_ID_COLUMNS = {"SCOPE","COLUMN_NAME","DATA_TYPE","TYPE_NAME","COLUMN_SIZE",
         "BUFFER_LENGTH","DECIMAL_DIGITS","PSEUDO_COLUMN"};
