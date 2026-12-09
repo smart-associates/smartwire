@@ -15,28 +15,34 @@
 
 ## 3. Install
 
+The file names in the `installers/` folder of the repository start with the
+platform: `redhat_fedora-` for rpm, `ubuntu_debian-` for deb, `macos-` for pkg
+and `windows-` for msi. In the commands below, `<version>` is the version in
+the name of the file that you have. Run `ls installers/` to see it.
+
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-dotnet-0.2.8.rpm
+sudo rpm -i redhat_fedora-smartwire-dotnet-<version>.rpm
 ```
 
 Expected: exit code 0, no error lines. Verify: `rpm -ql smartwire-dotnet`
-should list exactly `/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`.
+should list `/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`, the two
+setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
 
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-dotnet-0.2.8.deb
+sudo dpkg -i ubuntu_debian-smartwire-dotnet-<version>.deb
 ```
 
-Expected: `Setting up smartwire-dotnet (0.1.0) ...`. Verify with
+Expected: `Setting up smartwire-dotnet (<version>) ...`. Verify with
 `dpkg -L smartwire-dotnet`.
 
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-dotnet-0.2.8.pkg -target /
+sudo installer -pkg macos-smartwire-dotnet-<version>.pkg -target /
 ```
 
 Expected: `installer: The install was successful.`
@@ -44,7 +50,7 @@ Expected: `installer: The install was successful.`
 ### MSI (Windows)
 
 ```powershell
-msiexec /i smartwire-dotnet-0.2.8.msi /qn /norestart /l*v install.log
+msiexec /i windows-smartwire-dotnet-<version>.msi /qn /norestart /l*v install.log
 ```
 
 Expected exit code `0` (or `3010` — reboot required to finish a deferred
@@ -73,9 +79,21 @@ environment variable changes don't apply to already-open shells.
 
 ## 5. First query
 
-Reference the DLL from your project (`dotnet add reference
-/path/to/SmartAssociates.SmartWire.dll`, or a `<Reference>` in your
-`.csproj`), then:
+Reference the DLL from your project with a `<Reference>` item in your `.csproj`.
+Do not use `dotnet add reference`: that command takes a project file, and it
+fails with "Project '...dll' is invalid" for a DLL. On Linux the path is
+`/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`. On Windows it is
+`C:\Program Files\Smart Associates\SmartWire\lib\SmartAssociates.SmartWire.dll`.
+
+```xml
+<ItemGroup>
+  <Reference Include="SmartAssociates.SmartWire">
+    <HintPath>/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll</HintPath>
+  </Reference>
+</ItemGroup>
+```
+
+Then:
 
 ```csharp
 using SmartAssociates.SmartWire;
@@ -85,7 +103,7 @@ using var conn = new SmartWireConnection(
 conn.Open();
 
 using var cmd = conn.CreateCommand();
-cmd.CommandText = "SELECT CURRENT_DB, CURRENT_USER";
+cmd.CommandText = "SELECT CURRENT_CATALOG, CURRENT_USER";
 using var rdr = cmd.ExecuteReader();
 while (rdr.Read())
     Console.WriteLine($"{rdr.GetString(0)} / {rdr.GetString(1)}");
