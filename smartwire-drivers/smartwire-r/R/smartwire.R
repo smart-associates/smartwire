@@ -1659,8 +1659,28 @@ sw_query_params <- function(con, sql, params) {
   # A refusal must NOT return early: the log stream is already in flight and
   # abandoning it mid-message desyncs the connection. Drain to the terminator
   # either way and write nothing.
-  log_to <- .checked_ext_path(con, file.path(dir, paste0(rawToChar(name), suffix)))
-  fh <- .open_ext_write(con, log_to)
+  log_path <- file.path(dir, paste0(rawToChar(name), suffix))
+  # (#524) With local_data_dir set, the server's log directory (/tmp by
+  # default) lies outside it. Containment would refuse it and fail a load that
+  # the server had already committed, so a retry would load the rows twice.
+  # Write the same base name INSIDE local_data_dir instead. A log file is a
+  # courtesy: when it cannot be written, skip it with a warning and never fail
+  # the load (the Go #333 rule).
+  if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
+  prev_refused <- con$ext_refused
+  log_to <- .checked_ext_path(con, log_path)
+  fh <- tryCatch(.open_ext_write(con, log_to), error = function(e) {
+    # An open that fails (a directory with that name, no rights): the log
+    # stream is in flight, so drain it into the null device below.
+    con$ext_refused <- prev_refused
+    .sw_warn("the server's log file '", log_path, "' was not written: ", conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+  if (!identical(con$ext_refused, prev_refused)) {
+    why <- con$ext_refused
+    con$ext_refused <- prev_refused         # a log problem must not fail the load
+    .sw_warn("the server's log file '", log_path, "' was not written: ", why)
+  }
   repeat {
     n <- .unpack_i32(.sw_read(con, 4))
     if (n == 0) break                      # zero length = end of file stream

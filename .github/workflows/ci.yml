@@ -544,6 +544,8 @@ jobs:
         with: {version: "1"}
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/values_456_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/logfile_522_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/local_data_dir_51_test.jl
@@ -621,6 +623,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/logfile_523_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/values_457_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/unknown_option_534_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_wording_302_test.exs
@@ -629,6 +635,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/logfile_524_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
         working-directory: smartwire-drivers/smartwire-r
