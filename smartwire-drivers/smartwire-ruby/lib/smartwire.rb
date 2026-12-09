@@ -1457,6 +1457,20 @@ module SmartWire
 
         security_level = 2 if security_level.zero?
       end
+      # (#752) A certificate check (ssl_verify ca/full or ssl_root_cert) needs
+      # a TLS session. Level 1 never asks for TLS, so the two options
+      # contradict each other: refuse before any network I/O. Before, the
+      # server answered 'N' and the error blamed an on-path attacker. Level 0
+      # asks for TLS like level 2, or the server answers 'N' to level 0 even
+      # when it offers TLS.
+      if tls_verification_requested?
+        if security_level == 1
+          raise Error, 'ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only ' \
+                       'cleartext; use security_level 2 or 3, or remove the certificate setting. ' \
+                       'No connection was opened.'
+        end
+        security_level = 2 if security_level.zero?
+      end
       begin
         @s = if @io_deadline
                TCPSocket.new(host, port, connect_timeout: [@io_deadline - mono, 0.001].max)
