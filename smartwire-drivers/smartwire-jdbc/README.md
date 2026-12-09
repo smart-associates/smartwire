@@ -254,6 +254,46 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   PRECISION column and read it from there. A cast to NUMERIC does not help:
   the cast also gives 14 digits (`0.33333333333333000000`).
 
+## Large results stream (#816)
+
+A result set reads its rows from the socket as `next()` advances, in
+batches of the fetch size. The default batch is 1000 rows. Set another size
+with `Statement.setFetchSize` or `ResultSet.setFetchSize`. Measured with a
+fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
+
+- The result set is `TYPE_FORWARD_ONLY`. The driver changes a request for a
+  scrollable type to `TYPE_FORWARD_ONLY` and adds a warning to the connection.
+- When you close a result set or its statement before the last row, the
+  driver reads the rest of the answer and drops it. It never sends a cancel
+  for a close (#828), and it never closes the socket in the middle of an
+  answer, because that restarts NPS 7.2 (#188). The time of the close grows
+  with the unread rows. To stop a large query, use `LIMIT`,
+  `Statement.setMaxRows` or `Statement.cancel()`.
+- `Statement.cancel()` also works between two `next()` calls. The driver
+  sends the cancel, and the next `next()` throws SQLSTATE 57014.
+- When a second statement runs on the connection while a result set is
+  open, the driver first reads the rest of the open set into memory. The
+  open set stays readable. Memory then grows with the rest of that set, as
+  in releases before #816.
+- An error that the server sends after some rows (for example a division by
+  zero in row 300) comes from `next()` after those rows, with its SQLSTATE.
+  It never reads as the end of the set.
+- Only one row set of an SQL text streams. In a text with several
+  statements, the driver reads each result after the streamed set whole.
+- `Connection.close()` reads the rest of an open set before it closes the
+  socket.
+- The return row of a `CallableStatement` does not stream.
+- `Statement.setQueryTimeout` applies to the execute and to EACH later
+  batch read on its own. One read can wait up to the timeout. The total
+  time of many batch reads can be longer. The time of your code between
+  two `next()` calls never counts, so a slow reader of a finished query
+  reads every row. A server stall in one batch read times out with
+  SQLSTATE 57014. In `executeBatch`, the deadline of the batch stays the limit.
+- Do not use one Connection from two threads at the same time. The rows
+  of an open result set are not safe for use by two threads.
+- The server error text stays unchanged in the message. The SQLSTATE is a
+  separate field (`SQLException.getSQLState()`).
+
 ## Result types for Spark and other frameworks (#544, #506)
 
 - A string literal or a NULL in a SELECT list with a FROM clause comes from NPS with the type "unknown" (OID 705). The driver reports it as `VARCHAR` (`CHARACTER VARYING`). Its precision is the length of the longest value in the result, or 0 when the result has no rows.

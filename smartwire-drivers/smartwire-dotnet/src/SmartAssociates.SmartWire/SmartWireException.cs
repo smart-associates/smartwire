@@ -10,17 +10,25 @@ namespace SmartAssociates.SmartWire;
 public sealed class SmartWireException : DbException
 {
     public SmartWireException(string message) : base(message) { }
-    public SmartWireException(string message, Exception inner) : base(message, inner) { }
+    /// <summary>#817: a wrapper (for example "the connection is closed")
+    /// keeps the SQLSTATE of the server error it wraps.</summary>
+    public SmartWireException(string message, Exception inner) : base(message, inner)
+    { _sqlState = (inner as SmartWireException)?.SqlState; }
 
     /// <summary>#155: an error with a SQLSTATE, for the client-side
     /// transaction checks (25P02: the transaction is aborted; 40000: the
-    /// transaction was rolled back, not committed).</summary>
-    public SmartWireException(string message, string sqlState) : base(message) { _sqlState = sqlState; }
-    public SmartWireException(string message, string sqlState, Exception inner) : base(message, inner) { _sqlState = sqlState; }
+    /// transaction was rolled back, not committed). #817: also a server
+    /// error, with the SQLSTATE that error-rules.json gives (null when no
+    /// row matches).</summary>
+    public SmartWireException(string message, string? sqlState) : base(message) { _sqlState = sqlState; }
+    public SmartWireException(string message, string? sqlState, Exception inner) : base(message, inner) { _sqlState = sqlState; }
 
     private readonly string? _sqlState;
 
-    /// <summary>The SQLSTATE of a client-side transaction error, else null:
-    /// the NPS error message carries no SQLSTATE.</summary>
+    /// <summary>The SQLSTATE of the error, else null. NPS sends no SQLSTATE,
+    /// so for a server error the driver maps the server text with the rows
+    /// of error-rules.json (#817: "relation does not exist" gives 42P01). A
+    /// client-side transaction error has its own code (25P02, 40000, 08007);
+    /// a cancel or a query timeout gives 57014.</summary>
     public override string? SqlState => _sqlState;
 }
