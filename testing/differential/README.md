@@ -25,11 +25,17 @@ Options: `--systems a,b`, `--drivers python,jdbc`, `--no-setup`, `--keep`, `--ou
 
 ## Database
 
-The tables go into the database `policy.test_database` (default `SMARTWIRE_DEV`). When the login may not create that database and it does not exist, the module uses the `database` of the system and prints a NOTE.
+The tables go into the database `policy.test_database` (default `SMARTWIRE_DEV`). When the login may not create that database and it does not exist, the module uses the `database` of the system and prints a NOTE. When the database exists but the login cannot open it, the module also uses the `database` of the system, and the NOTE gives the reason. A database that exists and opens is used even when it holds no SWDIFF tables (#693).
+
+## Table prefix
+
+Each run uses the prefix `SWDIFF_<random6>_` (for example `SWDIFF_K3J9QZ_INT`). `run.py` prints it. Setup, the runners and the drop all use the same prefix, so two runs at once never share a table (#693).
+
+To keep the tables of a run for a manual look, run with `--keep` and note the prefix. Then run `run.py --no-setup --prefix <prefix>` or `setup.py --drop --prefix <prefix>`.
 
 ## Safety
 
-- All objects are `SWDIFF_*` tables in the test database. `run.py` drops them at the end.
+- All objects are tables with the run prefix in the test database. `run.py` drops them at the end.
 - All statements are short. The data is small (the largest table has 1024 rows).
 - A runner always reads each result to the end before it closes the connection. NPS 7.2 restarts when a client closes a socket mid-query.
 - The credentials go to a runner in a 0600 file in a private temporary directory. Reports name systems, never hosts.
