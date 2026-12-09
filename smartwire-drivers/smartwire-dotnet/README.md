@@ -222,10 +222,19 @@ at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
 - The `CancellationToken` of `ReadAsync` covers the wait for a row. It sends
   the server cancel for this statement only. The driver then reads the
   answer to its end, and the connection stays usable.
-- `CommandTimeout` covers the statement until the server has sent its last
-  row. When it expires, the driver cancels the statement and drops the rest;
-  the next `Read` throws "query timeout expired" with `SqlState` 57014.
+- `CommandTimeout` counts only the time that the driver waits for the
+  server, as in SqlClient. While the reader's buffer is full and the caller
+  does not read, the timeout pauses: a slow caller is never timed out. When a
+  server stalls longer than the timeout, the driver cancels the statement,
+  drops the rest and reads the answer to its end. The next `Read` throws
+  "query timeout expired" with `SqlState` 57014. After a `Cancel()` or a
+  token cancel, the next `Read` throws "statement cancelled" with 57014.
   After any cancel, the reader never ends as a success.
+- A reader that is never disposed keeps its producer thread (it wakes every
+  100 ms) and keeps the connection busy. `Connection.Close` cancels the
+  statement, drains it, ends the thread and frees the connection. After
+  `Connection.Close`, the reader throws on `Read`, also when the rest of the
+  answer was already in its buffer.
 - `RecordsAffected` and the reader's `Notices` are complete after the last
   row is read or the reader is closed.
 - `ExecuteScalar` and `ExecuteNonQuery` still read the whole answer.

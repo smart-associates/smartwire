@@ -17,6 +17,21 @@ internal static class Stream816
     /// the rest only after the test opens the gate.</summary>
     internal static bool Answer(Nps f, NetworkStream ns, string sql)
     {
+        if (sql == "STALL")
+        {
+            // ten rows, then no more until a cancel (at most 20 s)
+            f.SetBusy(true);
+            ns.Write(RowDesc("S", 23));
+            for (int i = 1; i <= 10; i++) ns.Write(Row(i.ToString()));
+            ns.Flush();
+            bool stallHit = false;
+            for (int k = 0; k < 400 && !stallHit; k++) { stallHit = f.TakeCancelHit(); if (!stallHit) Thread.Sleep(50); }
+            f.SetBusy(false);
+            ns.Write(stallHit ? Frame('E', Encoding.UTF8.GetBytes(f.CancelText + "\n\0")) : Tag("SELECT"));
+            ns.Write(Z);
+            ns.Flush();
+            return true;
+        }
         if (sql == "GATED")
         {
             ns.Write(Cat(RowDesc("G", 23), Row("1")));
@@ -217,23 +232,37 @@ internal static class Stream816
             T.Check(f.RowsWritten < 3000000, "#816 the server stopped early");
             T.Check(Scalar(c, "SELECT 42") == "42", "#816 the connection stays usable after a token cancel");
         }
-        // 8. A query timeout while the caller does not read: the driver
-        //    cancels and drains; the next Read gives the timeout (57014).
+        // 8. PR #821 review: the timeout counts only the time spent waiting
+        //    for the server. A fast server and a slow caller (2 s of pauses,
+        //    CommandTimeout 1 s) read every row, with no cancel.
         {
             using var f = new Nps { LateCancelMs = 0 };
             using var c = Open(f);
             using var cmd = c.CreateCommand();
-            cmd.CommandText = "MANY 3000000";
+            cmd.CommandText = "MANY 8192";
             cmd.CommandTimeout = 1;
             int got = 0;
             string e = Err(() =>
             {
                 using var r = cmd.ExecuteReader();
-                while (got < 10 && r.Read()) got++;
-                Thread.Sleep(3000);
-                while (r.Read()) got++;
+                while (r.Read()) if (++got % 1000 == 0) Thread.Sleep(250);
             });
-            T.Check(e.Contains("query timeout expired") && e.Contains("[57014]"), $"#816 a timeout during a stream reaches Read: {e}");
+            T.Check(e == "no error" && got == 8192, $"#816 a slow caller is not timed out ({got} rows): {e}");
+            T.Check(!f.EventList().Contains("cancel"), "#816 no cancel was sent for a slow caller");
+        }
+        // 8b. A server that really stalls still times out: the next Read gives
+        //     "query timeout expired" (57014), and the socket stays open.
+        {
+            using var f = new Nps { LateCancelMs = 0 };
+            using var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "STALL";
+            cmd.CommandTimeout = 1;
+            int got = 0;
+            var sw = Stopwatch.StartNew();
+            string e = Err(() => { using var r = cmd.ExecuteReader(); while (r.Read()) got++; });
+            T.Check(got == 10 && e.Contains("query timeout expired") && e.Contains("[57014]"), $"#816 a stalled server times out ({got} rows, {sw.ElapsedMilliseconds} ms): {e}");
+            T.Check(sw.ElapsedMilliseconds < 8000, "#816 the stall timeout comes soon");
             T.Check(!f.EventList().Contains("eof"), "#816 the timeout did not close the socket");
             T.Check(Scalar(c, "SELECT 42") == "42", "#816 the connection stays usable after the timeout");
         }
@@ -253,6 +282,21 @@ internal static class Stream816
             int ci = ev.IndexOf("cancel"), ei = ev.IndexOf("eof");
             T.Check(ci >= 0 && ei > ci, $"#816 Close cancels and drains before it closes the socket ({string.Join(",", ev)})");
             T.Check(Err(() => { while (r.Read()) { } }) != "no error", "#816 the reader of a closed connection does not end as a success");
+            T.Check(((SmartWireDataReader)r).ProducerDone, "#816 Connection.Close frees the producer thread of a never-disposed reader");
+            r.Dispose();
+        }
+        // 10. PR #821 review: a reader whose whole answer is in its buffer
+        //     refuses use after Connection.Close; it never ends as a success.
+        {
+            using var f = new Nps();
+            var c = Open(f);
+            var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT 5";
+            var r = cmd.ExecuteReader();
+            Thread.Sleep(200);
+            c.Close();
+            string e = Err(() => r.Read());
+            T.Check(e.Contains("connection of this data reader is closed"), $"#816 a buffered reader refuses use after Connection.Close: {e}");
             r.Dispose();
         }
     }

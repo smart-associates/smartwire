@@ -1191,6 +1191,12 @@ public sealed class WireProtocol : IDisposable
             throw new SmartWireException(ReaderOpenError);
     }
 
+    internal void ClaimReader(RowStream s)
+    {
+        if (Interlocked.CompareExchange(ref _openReader, s, null) is not null)
+            throw new SmartWireException(ReaderOpenError);
+    }
+
     internal void ReaderEnded(RowStream s) => Interlocked.CompareExchange(ref _openReader, null, s);
     internal static bool IsBusy(SmartWireException e) => e.Message is BusyError or ReaderOpenError;
 

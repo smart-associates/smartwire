@@ -83,6 +83,23 @@ foreach (var host in hosts.Split(','))
         Console.WriteLine($"#816 {n} rows in {sw.ElapsedMilliseconds} ms; managed heap growth at most {peak / 1024} KiB; process peak working set {Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024)} MiB");
         Check(n == total && sum == total * (total + 1) / 2, "#816 every row arrives once");
         Check(peak < 16L * 1024 * 1024, "#816 memory stays flat");
+        // PR #821 review: a slow caller is never timed out.
+        {
+            int slow = 0;
+            string err = "none";
+            sw.Restart();
+            try
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT ID FROM T816N_BIG WHERE ID <= 8192";
+                cmd.CommandTimeout = 2;
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) if (++slow % 1000 == 0) Thread.Sleep(400);
+            }
+            catch (SmartWireException e) { err = $"{e.SqlState} {e.Message}"; }
+            Console.WriteLine($"#816 slow caller: {slow} rows in {sw.ElapsedMilliseconds} ms, error {err}");
+            Check(slow == 8192 && err == "none", "#816 a slow caller with CommandTimeout 2 reads every row");
+        }
         // token cancel during ReadAsync
         int got = 0;
         string how = "no cancel";

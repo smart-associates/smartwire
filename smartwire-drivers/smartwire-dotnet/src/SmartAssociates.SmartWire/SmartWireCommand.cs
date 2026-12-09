@@ -107,8 +107,9 @@ public sealed class SmartWireCommand : DbCommand
         var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
         var conn = Conn;
         var sink = new RowStream(conn.Wire);
+        // PR #821 review: claim the connection in one atomic step.
         conn.Wire.CheckNoReader();
-        conn.Wire.OpenReader = sink;
+        conn.Wire.ClaimReader(sink);
         var th = new Thread(() =>
         {
             sink.ProducerThreadId = Environment.CurrentManagedThreadId;
@@ -116,13 +117,18 @@ public sealed class SmartWireCommand : DbCommand
             t_asyncRun = run;
             try { Run(sql, sink); }
             catch (Exception e) { sink.EndError = e; }
-            finally { sink.Finish(); }
+            finally { sink.ProducerThreadId = -1; sink.Finish(); }
         }) { IsBackground = true, Name = "smartwire-reader" };
         th.Start();
         sink.Started.Wait();
         var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
         reader.Start(); // waits for the first result set; throws an early error
         return reader;
+    }
+
+    private sealed class StopOnDispose(PausableDeadline d) : IDisposable
+    {
+        public void Dispose() => d.Stop();
     }
 
     /// <summary>Sum of the counts of the statements that have one, else -1.</summary>
@@ -183,11 +189,15 @@ public sealed class SmartWireCommand : DbCommand
         {
             if (timeout == 0) return wire.Query(sql, sink);
             int fired = 0;
-            using var timer = new Timer(_ =>
+            TimerCallback onTimeout = _ =>
             {
                 // The flag is set before the send: the server error can arrive
                 // before CancelRunning returns.
                 Volatile.Write(ref fired, 1);
+                // PR #821 review: when the server ends with no error but the
+                // reader dropped rows, the reader still says "timeout".
+                if (sink is RowStream ts)
+                    ts.DropReason = $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; the rest of the rows was dropped";
                 try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
                 catch (Exception e)
                 {
@@ -197,7 +207,12 @@ public sealed class SmartWireCommand : DbCommand
                     Console.Error.WriteLine(w);
                     SessionSettings.Debug?.Invoke(w);
                 }
-            }, null, timeout * 1000, Timeout.Infinite);
+            };
+            // PR #821 review: a streamed statement pauses the timeout while
+            // the reader's buffer is full (see RowStream.Put).
+            var clock = new PausableDeadline(onTimeout, timeout * 1000);
+            using var stopClock = new StopOnDispose(clock);
+            if (sink is RowStream rs) rs.Clock = clock;
             try
             {
                 return wire.Query(sql, sink);

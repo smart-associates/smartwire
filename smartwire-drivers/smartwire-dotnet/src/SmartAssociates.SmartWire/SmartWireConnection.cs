@@ -267,6 +267,9 @@ public sealed class SmartWireConnection : DbConnection
         // drained first; the socket is never closed under it at once.
         Wire.CloseAfterDrain();
         // #816: an open reader of the closed session holds nothing any more.
+        // PR #821 review: the reader refuses use, so its buffered rows never
+        // read as a complete result.
+        if (Wire.OpenReader is { } open) open.ConnectionClosed = true;
         Wire.OpenReader = null;
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.

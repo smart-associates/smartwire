@@ -54,15 +54,33 @@ internal sealed class RowStream : IRowSink
 
     private void Put(object ev)
     {
-        while (!_ch.Writer.TryWrite(ev))
+        if (_ch.Writer.TryWrite(ev)) return;
+        // PR #821 review: the query timeout counts only the time spent
+        // waiting for the server, never the time the producer waits for the
+        // caller (as SqlClient). Pause the timeout while the buffer is full.
+        Clock?.Pause();
+        try
         {
-            if (Dropping()) return;
-            // Wake every 100 ms to see a cancel or a close of the reader.
-            using var cts = new CancellationTokenSource(100);
-            try { _ch.Writer.WaitToWriteAsync(cts.Token).AsTask().Wait(); }
-            catch (AggregateException) { /* the 100 ms passed */ }
+            while (!_ch.Writer.TryWrite(ev))
+            {
+                if (Dropping()) return;
+                // Wake every 100 ms to see a cancel or a close of the reader.
+                using var cts = new CancellationTokenSource(100);
+                try { _ch.Writer.WaitToWriteAsync(cts.Token).AsTask().Wait(); }
+                catch (AggregateException) { /* the 100 ms passed */ }
+            }
         }
+        finally { Clock?.Resume(); }
     }
+
+    /// <summary>The query timeout of the running statement, or null.</summary>
+    internal volatile PausableDeadline? Clock;
+    /// <summary>PR #821 review: Connection.Close ended the session of this
+    /// reader; the reader refuses use, so buffered rows never read as a
+    /// complete result.</summary>
+    internal volatile bool ConnectionClosed;
+    /// <summary>The error text when rows were dropped after a query timeout.</summary>
+    internal volatile string? DropReason;
 
     public void Set(NpsResult header) { if (!Dropping()) Put(header); }
     public void Row(Func<string?[]> decode) { if (!Dropping()) Put(decode()); }
@@ -79,6 +97,53 @@ internal sealed class RowStream : IRowSink
     {
         Finished.Set();
         _ch.Writer.TryComplete();
+    }
+}
+
+/// <summary>
+/// PR #821 review: a one-shot timer that can pause. The query timeout of a
+/// streamed statement pauses while the producer waits for the caller to
+/// read, so it counts only the time spent waiting for the server.
+/// </summary>
+internal sealed class PausableDeadline
+{
+    private readonly Timer _timer;
+    private readonly object _lk = new();
+    private readonly System.Diagnostics.Stopwatch _sinceResume = System.Diagnostics.Stopwatch.StartNew();
+    private long _remainingMs;
+    private bool _paused, _stopped;
+
+    internal PausableDeadline(TimerCallback fire, int ms)
+    {
+        _remainingMs = ms;
+        _timer = new Timer(fire, null, ms, Timeout.Infinite);
+    }
+
+    internal void Pause()
+    {
+        lock (_lk)
+        {
+            if (_paused || _stopped) return;
+            _remainingMs -= _sinceResume.ElapsedMilliseconds;
+            _paused = true;
+            _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
+
+    internal void Resume()
+    {
+        lock (_lk)
+        {
+            if (!_paused || _stopped) return;
+            _paused = false;
+            _sinceResume.Restart();
+            _timer.Change(Math.Max(_remainingMs, 1), Timeout.Infinite);
+        }
+    }
+
+    internal void Stop()
+    {
+        lock (_lk) { _stopped = true; _timer.Dispose(); }
     }
 }
 
@@ -175,8 +240,8 @@ public sealed class SmartWireDataReader : DbDataReader
         if (_s.DroppedAfterCancel)
         {
             _errorSeen = true;
-            throw new SmartWireException(
-                "statement cancelled: the driver sent a cancel request, and the rest of the rows was dropped", "57014");
+            throw new SmartWireException(_s.DropReason
+                ?? "statement cancelled: the driver sent a cancel request, and the rest of the rows was dropped", "57014");
         }
     }
 
@@ -242,9 +307,14 @@ public sealed class SmartWireDataReader : DbDataReader
     /// connection takes the next command again.</summary>
     private void ReleaseConnection() => _s.Wire?.ReaderEnded(_s);
 
+    /// <summary>PR #821 review: true once the producer thread has ended.</summary>
+    internal bool ProducerDone => _s.Finished.IsSet;
+
     private void Open()
     {
         if (_closed) throw new InvalidOperationException("the data reader is closed");
+        if (_s.ConnectionClosed)
+            throw new SmartWireException("the connection of this data reader is closed; the rest of the result is lost");
     }
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts of the text;
     /// -1 when no statement has a count (SELECT only). #816: final after the
