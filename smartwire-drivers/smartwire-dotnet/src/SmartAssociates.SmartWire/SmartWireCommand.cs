@@ -93,14 +93,42 @@ public sealed class SmartWireCommand : DbCommand
     /// (#155: NextResult). A text with no result set (INSERT, EXPLAIN,
     /// SHOW) gives a reader with FieldCount 0; its notices are in
     /// <see cref="SmartWireDataReader.Notices"/>.</summary>
+    // #816: the reader held the whole result: this method read every row
+    // into a list before it returned. Now a producer thread runs the
+    // unchanged statement path (transaction tracking, timeout, cancel,
+    // drain) with a row sink, and the reader takes the rows from a bounded
+    // buffer. The producer holds the connection lock until the server's
+    // 'Z', so a second command on the connection gets a clear busy error
+    // (ReaderOpenError). The method returns at the first result set (or the
+    // end), so an error before the first row still throws here.
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        var results = Run(Render());
-        long n = AffectedRows(results);
-        return new SmartWireDataReader(
-            results.Select(s => s.ResultSet).OfType<Protocol.NpsResult>().ToList(),
-            n >= 0 ? (int)Math.Min(n, int.MaxValue) : -1,
-            Notices);
+        string sql = Render();
+        var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
+        var conn = Conn;
+        var sink = new RowStream(conn.Wire);
+        // PR #821 review: claim the connection in one atomic step.
+        conn.Wire.CheckNoReader();
+        conn.Wire.ClaimReader(sink);
+        var th = new Thread(() =>
+        {
+            sink.ProducerThreadId = Environment.CurrentManagedThreadId;
+            sink.Started.Set();
+            t_asyncRun = run;
+            try { Run(sql, sink); }
+            catch (Exception e) { sink.EndError = e; }
+            finally { sink.ProducerThreadId = -1; sink.Finish(); }
+        }) { IsBackground = true, Name = "smartwire-reader" };
+        th.Start();
+        sink.Started.Wait();
+        var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
+        reader.Start(); // waits for the first result set; throws an early error
+        return reader;
+    }
+
+    private sealed class StopOnDispose(PausableDeadline d) : IDisposable
+    {
+        public void Dispose() => d.Stop();
     }
 
     /// <summary>Sum of the counts of the statements that have one, else -1.</summary>
@@ -117,7 +145,7 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one SQL text through the connection's transaction
     /// tracking (#155) and return the answer of every statement in it.</summary>
-    private List<Protocol.NpsStatementResult> Run(string sql)
+    private List<Protocol.NpsStatementResult> Run(string sql, Protocol.IRowSink? sink = null)
     {
         // #155: NPS answers an empty or blank text with EmptyQueryResponse.
         // Refuse it here with a clear error and send nothing.
@@ -139,7 +167,7 @@ public sealed class SmartWireCommand : DbCommand
         try
         {
             // Copy the results while the connection lock is held.
-            return conn.Tracked(sql, s => { RunTimed(s); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
+            return conn.Tracked(sql, s => { RunTimed(s, sink); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
         }
         finally
         {
@@ -149,7 +177,7 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one statement under the timeout (#102). The timer
     /// cancels only the statement that this call starts.</summary>
-    private Protocol.NpsResult? RunTimed(string sql)
+    private Protocol.NpsResult? RunTimed(string sql, Protocol.IRowSink? sink)
     {
         var wire = Conn.Wire;
         int timeout = CommandTimeout;
@@ -159,13 +187,17 @@ public sealed class SmartWireCommand : DbCommand
         Interlocked.Exchange(ref _currentRun, runId);
         try
         {
-            if (timeout == 0) return wire.Query(sql);
+            if (timeout == 0) return wire.Query(sql, sink);
             int fired = 0;
-            using var timer = new Timer(_ =>
+            TimerCallback onTimeout = _ =>
             {
                 // The flag is set before the send: the server error can arrive
                 // before CancelRunning returns.
                 Volatile.Write(ref fired, 1);
+                // PR #821 review: when the server ends with no error but the
+                // reader dropped rows, the reader still says "timeout".
+                if (sink is RowStream ts)
+                    ts.DropReason = $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; the rest of the rows was dropped";
                 try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
                 catch (Exception e)
                 {
@@ -175,10 +207,15 @@ public sealed class SmartWireCommand : DbCommand
                     Console.Error.WriteLine(w);
                     SessionSettings.Debug?.Invoke(w);
                 }
-            }, null, timeout * 1000, Timeout.Infinite);
+            };
+            // PR #821 review: a streamed statement pauses the timeout while
+            // the reader's buffer is full (see RowStream.Put).
+            var clock = new PausableDeadline(onTimeout, timeout * 1000);
+            using var stopClock = new StopOnDispose(clock);
+            if (sink is RowStream rs) rs.Clock = clock;
             try
             {
-                return wire.Query(sql);
+                return wire.Query(sql, sink);
             }
             // A timeout only when the timer fired AND the server reports the
             // cancel: during a failed cancel the flag is set, and an unrelated
@@ -188,7 +225,7 @@ public sealed class SmartWireCommand : DbCommand
             catch (SmartWireException e) when (Volatile.Read(ref fired) == 1 && wire.IsClosed)
             {
                 throw new SmartWireException(
-                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
+                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", "57014", e);
             }
             // #188, measured on NPS 7.2: a cancelled CALL can end with
             // "Current transaction block is aborted" instead. #440, measured
@@ -200,7 +237,7 @@ public sealed class SmartWireCommand : DbCommand
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";
                 throw new SmartWireException(
-                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
+                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", "57014", e);
             }
         }
         // #440: the same server texts after Cancel() of this run. Before,
@@ -208,7 +245,7 @@ public sealed class SmartWireCommand : DbCommand
         catch (SmartWireException e) when (Interlocked.Read(ref _cancelledRun) == runId && IsCancelAnswer(e, wire))
         {
             throw new SmartWireException(
-                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", e);
+                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", "57014", e);
         }
         finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
