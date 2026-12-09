@@ -294,6 +294,9 @@ int main(void)
     int flc = fcntl(C->fd, F_GETFL, 0);
     fcntl(C->fd, F_SETFL, flc | O_NONBLOCK);              /* as after a real login */
     C->nonblocking = 1;
+    /* slow live server: gaps (50 ms) under the drain timeout (300 ms), the
+     * whole rest (1.5 s) over it: no error */
+    C->drain_timeout_ms = 300;
     s = smartwire_stream_open(C, "SLOWBIG");
     for (int i = 0; s && i < 10; i++) smartwire_stream_next(s);
     long long t0 = sw_now_ms();
@@ -304,6 +307,7 @@ int main(void)
           "SLOWBIG: the close reads the rest, keeps the socket (rc %d, %lld ms: %s)",
           rc, took, smartwire_error(C));
     CHECK(in_step(), "SLOWBIG: the connection is in step");
+    C->drain_timeout_ms = 0;
     fcntl(C->fd, F_SETFL, flc);
     C->nonblocking = 0;
 
@@ -359,24 +363,24 @@ int main(void)
     CHECK(nsel == 8, "log: only the 8 in-step queries reached the server, the refused "
           "ones did not (%d)", nsel);
 
-    /* 13. A silent server during an early close: the close does not wait
-     * forever. After the no-data limit it fails, with an error, and the
-     * connection is closed (no cancel key here: nothing is sent). */
+    /* 13. A silent server during an early close: after the drain timeout
+     * the library closes the connection with an error, and sends NO cancel
+     * (this fake answers none: a cancel would add a 5 s wait). */
     start();
-    C->have_key = 0;
     fcntl(C->fd, F_SETFL, fcntl(C->fd, F_GETFL, 0) | O_NONBLOCK);
     C->nonblocking = 1;
-    sw_stream_idle_ms = 300;
+    C->drain_timeout_ms = 300;
     s = smartwire_stream_open(C, "STALL");
     smartwire_stream_next(s);
     t0 = sw_now_ms();
     rc = smartwire_stream_close(s);
     took = sw_now_ms() - t0;
-    CHECK(rc == -1 && C->closed && strstr(smartwire_error(C), "sent no data") && took < 1000,
+    CHECK(rc == -1 && C->closed && strstr(smartwire_error(C), "drain timeout") &&
+          strstr(smartwire_error(C), "may still run the statement") && took < 1000,
           "silent server: the close fails after the no-data limit (rc %d, %lld ms: %s)",
           rc, took, smartwire_error(C));
     stop();
-    sw_stream_idle_ms = 10000;
+    CHECK(strstr(sentlog, "CANCEL") == NULL, "silent server: no CancelRequest");
 
     /* 12. A real server stall still times out (own connection; the drain
      * deadline is short, and this fake answers no cancel). */
