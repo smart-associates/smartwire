@@ -40,6 +40,10 @@ internal static class Wire155
         /// the statement that runs THEN (none: the cancel is dropped), and
         /// closes the cancel socket only after that.</summary>
         public int LateCancelMs = -1;
+        /// <summary>#440: the error text of a cancelled statement. NPS 7.2
+        /// says "Query was cancelled."; NPS 11.2 says "Transaction rolled
+        /// back by client" (measured live).</summary>
+        public string CancelText = "ERROR:  Query was cancelled.";
         /// <summary>F2 addendum 2: SLOWISH holds its answer until a cancel
         /// arrives (at most 10 s; an ignored cancel counts too), then ends on
         /// its own. A cancel that is not ignored is then
@@ -180,7 +184,7 @@ internal static class Wire155
                             if (sql == "BEGIN") _inTx = true;
                             if (sql == "COMMIT") _failed = true;
                         }
-                        ns.Write(Cat(Frame('E', Encoding.UTF8.GetBytes("ERROR:  Query was cancelled.\n\0")), Z));
+                        ns.Write(Cat(Frame('E', Encoding.UTF8.GetBytes(CancelText + "\n\0")), Z));
                         ns.Flush();
                         continue;
                     }
@@ -229,6 +233,9 @@ internal static class Wire155
                 if (u == "SELECT VERSION()" && VersionError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  version refused\n\0"))); break; }
                 if (u.StartsWith("UNLOAD ")) { o.Add(UnloadFrames(st[7..], "x")); if (UnloadThenError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  unload failed on the server\n\0"))); break; } o.Add(Tag("UNLOAD")); continue; }
                 if (u == "SLOWISH") { o.Add(RowDesc("S", 23)); o.Add(Row("7")); o.Add(Tag("SELECT")); continue; }
+                // #438: a SQL NULL row and a result set with no row.
+                if (u == "NULLROW") { o.Add(RowDesc("N", 23)); o.Add(Frame('D', new byte[] { 0x00 })); o.Add(Tag("SELECT")); continue; }
+                if (u == "NOROW") { o.Add(RowDesc("N", 23)); o.Add(Tag("SELECT")); continue; }
                 if (u == "SLOW") { o.Add(RowDesc("S", 23)); o.Add(Row("1")); o.Add(Tag("SELECT")); continue; }
                 if (u == "BADROW") { o.Add(Row("1")); o.Add(Tag("SELECT")); continue; } // 'D' before 'T'
                 if (u == "BADUTF8") { o.Add(RowDesc("B", 25)); o.Add(Frame('D', Cat(new byte[] { 0x80 }, BE(6), new byte[] { 0xC3, 0x28 }))); o.Add(Tag("SELECT")); continue; }

@@ -131,6 +131,7 @@ async def with_conn(fn, key=True, host="127.0.0.1"):
     port = server.sockets[0].getsockname()[1]
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     conn = Connection(reader, writer, host, "SWTEST", "test-user")
+    conn._text_values = True   # #453: these tests check the protocol, not types
     conn.port = port
     if key:
         conn._backend_key = (PID, KEY)

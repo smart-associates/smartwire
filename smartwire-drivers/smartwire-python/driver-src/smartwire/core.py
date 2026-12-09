@@ -83,6 +83,103 @@ class LogOptions(enum.IntFlag):
     Logfile = enum.auto()  # add
 
 
+class _ConnectionLog(object):
+    """#563: the log of one connection. Before, each connection set the
+    level and the propagate flag of the logger that all connections to one
+    database share, and added a file handler to it that close() never
+    removed: one leaked file descriptor per connection, each record written
+    once per earlier connection, and the last connection's level applied
+    to all. Now the level, the propagate flag and the handlers belong to
+    this object; the shared logger only gives the name and, with
+    LogOptions.Inherit, passes records to the application's handlers.
+    close() closes the handlers of this connection."""
+
+    def __init__(self, database, level, options):
+        self.logger = logging.getLogger(
+            "smartwire.Connection[" + database + "}]")
+        self.name = self.logger.name
+        self.level = logging.NOTSET if level is None else level
+        self.propagate = bool(options & LogOptions.Inherit)
+        self.handlers = []
+        if options & LogOptions.Logfile:
+            h = logging.handlers.RotatingFileHandler(
+                'smartwire.log', maxBytes=1024 ** 3 * 10)
+            h.setFormatter(logging.Formatter(
+                '%(asctime)s (%(process)s) [%(name)s:%(filename)s:'
+                '%(lineno)s] %(levelname)s: %(message)s',
+                datefmt='%Y-%m-%d %H:%M:%S.000000 %Z'))
+            self.handlers.append(h)
+
+    def setLevel(self, level):
+        self.level = level
+
+    def addHandler(self, handler):
+        if handler not in self.handlers:
+            self.handlers.append(handler)
+
+    def removeHandler(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+
+    def isEnabledFor(self, level):
+        if self.level != logging.NOTSET:
+            return level >= self.level
+        # #567: no level of its own: the application's configuration.
+        return self.logger.isEnabledFor(level)
+
+    def log(self, level, msg, *args, exc_info=None, extra=None,
+            stack_info=False, stacklevel=1):
+        if not self.isEnabledFor(level):
+            return
+        if exc_info and not isinstance(exc_info, tuple):
+            exc_info = (sys.exc_info() if not isinstance(exc_info,
+                                                         BaseException)
+                        else (type(exc_info), exc_info,
+                              exc_info.__traceback__))
+        try:
+            fn, lno, func, sinfo = self.logger.findCaller(stack_info,
+                                                         stacklevel + 1)
+        except (TypeError, ValueError):
+            fn, lno, func, sinfo = "(unknown file)", 0, "(unknown)", None
+        record = self.logger.makeRecord(self.name, level, fn, lno, msg,
+                                        args, exc_info, func, extra, sinfo)
+        for h in list(self.handlers):
+            if record.levelno >= h.level:
+                h.handle(record)
+        if self.propagate and not self.logger.disabled:
+            # The shared logger's own handlers and the application's.
+            self.logger.handle(record)
+
+    def debug(self, msg, *args, **kw):
+        self.log(logging.DEBUG, msg, *args, **kw)
+
+    def info(self, msg, *args, **kw):
+        self.log(logging.INFO, msg, *args, **kw)
+
+    def warning(self, msg, *args, **kw):
+        self.log(logging.WARNING, msg, *args, **kw)
+
+    warn = warning
+
+    def error(self, msg, *args, **kw):
+        self.log(logging.ERROR, msg, *args, **kw)
+
+    def exception(self, msg, *args, exc_info=True, **kw):
+        self.log(logging.ERROR, msg, *args, exc_info=exc_info, **kw)
+
+    def critical(self, msg, *args, **kw):
+        self.log(logging.CRITICAL, msg, *args, **kw)
+
+    def close(self):
+        """Close and drop the handlers of this connection."""
+        handlers, self.handlers = self.handlers, []
+        for h in handlers:
+            try:
+                h.close()
+            except Exception:
+                pass
+
+
 class Interval():
     """An Interval represents a measurement of time.  In PostgreSQL, an
     interval is defined in the measure of months, days, and microseconds; as
@@ -2119,7 +2216,7 @@ class Connection():
             error.__name__, stacklevel=3)
         return error
 
-    def __init__(
+    def _init(
             self, user, host, unix_sock, port, database, password, ssl,
             securityLevel, timeout, application_name,
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
@@ -2220,7 +2317,18 @@ class Connection():
         self.max_prepared_statements = int(max_prepared_statements)
 
         # honor logging.* log level constants if specified
-        if logLevel not in (logging.DEBUG, logging.ERROR,
+        # #567: the SQLAlchemy dialect types URL options by the default in
+        # the connect() signature; with the default None, ?logLevel=40
+        # arrives as the str '40'. Accept a decimal str, refuse other text.
+        if isinstance(logLevel, str):
+            if not logLevel.strip().isdigit():
+                raise ProgrammingError(
+                    "logLevel must be None, 0, 1, 2 or a logging level, not "
+                    "%r; no connection was opened" % (logLevel,))
+            logLevel = int(logLevel.strip())
+        if logLevel is None or logLevel == -1:
+            logLevel = None     # #567: no level set; see below
+        elif logLevel not in (logging.DEBUG, logging.ERROR,
                             logging.CRITICAL, logging.FATAL,
                             logging.WARN, logging.WARNING):
             if logLevel == 0:
@@ -2240,22 +2348,13 @@ class Connection():
         # end. An empty name lets the server give its reason.
         if database is None:
             database = ""
-        self.log = logging.getLogger(
-            "smartwire.Connection[" + database + "}]")
-        self.log.setLevel(logLevel)
-
-        if logOptions & LogOptions.Logfile:
-            h = logging.handlers.\
-                RotatingFileHandler('smartwire.log', maxBytes=1024 ** 3 * 10)
-            fmt = logging.Formatter(
-                '%(asctime)s (%(process)s) [%(name)s:%(filename)s:'
-                '%(lineno)s] %(levelname)s: %(message)s',
-                datefmt='%Y-%m-%d %H:%M:%S.000000 %Z')
-            h.setFormatter(fmt)
-            self.log.addHandler(h)
-        if not logOptions & LogOptions.Inherit:
-            # don't send log messages to the parent loggers
-            self.log.propagate = False
+        # #567: before, the default logLevel=0 set DEBUG, and every SQL
+        # text reached the application's handlers even when the
+        # application logged at WARNING. Only an explicit logLevel sets a
+        # level now. #563: the level, the propagate flag and the log file
+        # belong to this connection (_ConnectionLog), not to the logger
+        # that all connections to the database share.
+        self.log = _ConnectionLog(database, logLevel, logOptions)
 
         if user is None:
             raise InterfaceError(
@@ -2266,10 +2365,10 @@ class Connection():
         else:
             self.user = user
 
-        if isinstance(password, str):
-            self.password = password.encode('utf8')
-        else:
-            self.password = password
+        # #511: the password is not kept on the connection. Before,
+        # Connection.password held it for the life of the object, also
+        # after close(), and nothing read it after the login. The handshake
+        # gets it as an argument only.
 
         self.autocommit = True
 
@@ -2689,6 +2788,18 @@ class Connection():
         self.in_transaction = False
         self.query_timeout = self._session_query_timeout
         self._apply_session_settings()
+
+    def __init__(self, *args, **kwargs):
+        try:
+            self._init(*args, **kwargs)
+        except BaseException:
+            # #563: a failed connect must not leave its log file open.
+            log = self.__dict__.get("log")
+            if isinstance(log, _ConnectionLog):
+                log.close()
+            raise
+    # The signature of _init, for inspect.signature(Connection.__init__).
+    __init__.__wrapped__ = _init
 
     def _apply_session_settings(self):
         """Run the active 'set' rows in rule_order (s.6). A failure closes
@@ -3199,6 +3310,10 @@ class Connection():
         finally:
             self._usock.close()
             self._sock = None
+            # #563: close the log file of this connection.
+            log = self.__dict__.get("log")
+            if isinstance(log, _ConnectionLog):
+                log.close()
             # The server rolls back an open transaction when the session
             # ends; close() never commits.
             self.in_transaction = False
@@ -3568,8 +3683,9 @@ class Connection():
                     raise
                 own._stream_error = exc
             except Exception as exc:
+                # #495: the type only; the text can carry values.
                 self.log.warning("the open result failed while the driver "
-                                 "read its rest: %r", exc)
+                                 "read its rest: %s", type(exc).__name__)
                 own._stream_error = None if discard else exc
 
     def _abort_stream(self):
@@ -4249,7 +4365,13 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
-                self.log.debug("Response received from backend:%s", self.error)
+                # #495: error text can carry row and bound values (RAISE
+                # EXCEPTION, conversion errors), as #343 and #392. The log
+                # gets the length and the SQLSTATE; the exception the text.
+                self.log.debug("Response received from backend: an error "
+                               "(%d characters, sqlstate %s)",
+                               len(self.error),
+                               _server_error(self.error).sqlstate)
                 continue
             if response == ROW_DESCRIPTION:
                 length = i_unpack(self._read(4))[0]
@@ -4370,14 +4492,18 @@ class Connection():
                 notice = str(data, self._client_encoding)
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
-                notice = notice.strip().rstrip('\x00')
+                # #495: the NUL first, then the white space; in the other
+                # order the trailing newline stayed in cursor.notices.
+                notice = notice.rstrip('\x00').strip()
                 _add_notice(cursor, notice)
                 if "commit ignored" in notice.lower():
                     # #282: NPS answers the COMMIT of a transaction that it
                     # aborted with this notice and the tag COMMIT, and rolls
                     # back. _record_tag binds it to the next tag only.
                     self._commit_ignored_pending = notice
-                self.log.debug("Response received from backend:%s", notice)
+                # #495: the notice text can carry values (RAISE NOTICE).
+                self.log.debug("Response received from backend: a notice "
+                               "(%d characters)", len(notice))
 
             if response == b"I":
                 # EmptyQueryResponse: I ffffffff 00000001 00 (measured).

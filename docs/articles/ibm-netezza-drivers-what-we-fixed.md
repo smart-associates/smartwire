@@ -621,6 +621,64 @@ short, and the padding was right only for ASCII. The server sends NCHAR(n)
 without its blanks and gives n characters as the field size. The driver now
 pads to n characters. This fix is in 0.2.9.
 
+**The whole result sits in memory (nzpy).** The result reader puts every row
+into the cursor before `execute()` returns: `cursor._cached_rows.append(row)`
+(`nzpy/core.py` lines 2264 and 2567). A query that returns many rows needs
+memory for all of them before the first `fetchone()`, and `fetchone()` gives no
+saving. The driver now returns after the first batch (`cursor.fetch_size`,
+default 1000) and reads the next batch from the socket at each fetch. A close
+with an open result cancels the query and reads to the end of the answer, so
+the session stays clean. `fetch_size = 0` gives the old behaviour. This fix is
+in 0.2.9.
+
+**A negative INTERVAL from a table loses its sign (nzpy).** `interval2tm` splits
+the months with `int(interval_month / 12)` and `interval_month % 12`
+(`nzpy/core.py` lines 2933-2934). Python `%` rounds toward minus infinity, so
+`-3 mons` came back as `9 mons`, and `-00:00:01` came back as
+`-1 day +23:59:59`. The server prints `-3 mons` and `-00:00:01`. The driver now
+rounds toward zero, as the server does. This fix is in 0.2.9.
+
+**Go: a read-only transaction is not read-only (nzgo).** `BeginTx` adds
+`READ ONLY` to a mode string (`conn_go18.go` line 65) and passes it to
+`begin`. `begin` ignores the mode and sends only `BEGIN` (`conn.go` lines 758
+and 765). So `sql.TxOptions{ReadOnly: true}` gave a writable transaction, with
+no error. NPS has no `BEGIN READ ONLY`. The driver now sends
+`SET TRANSACTION READ ONLY` after `BEGIN`. If the server refuses it, `BeginTx`
+rolls back and returns an error, so a writable transaction never stands in for
+a read-only one. This fix is in 0.2.9.
+
+**Go: a table column and an expression give different Go types (nzgo).** For a
+column of a table, the result reader writes DATE, TIME, TIMETZ and TIMESTAMP as
+formatted strings (`conn.go` lines 3035, 3050, 3079 and 3106). For an expression
+the same types are `time.Time`. A `rows.Scan` into a `time.Time` worked for one
+path and failed for the other. The driver now returns `time.Time` for both
+paths. A BC year uses the astronomical year, so 1 BC is year 0. This fix is in
+0.2.9.
+
+**pyida: `describe()` fails on a small table (nzpyida).** `_get_percentiles`
+reads the percentile rows with `list(df)` and then indexes that list by row
+number (`nzpyida/statistics.py` lines 164, 167 and 171). The list holds each row
+number once. So when two percentile windows share a row, as on any small table,
+the index is wrong and the call raises `IndexError`. The query has no `ORDER BY`
+on the row number. `describe()` then builds the frame from `itertuples()`
+(line 599), which gives namedtuple cells. The driver now looks up the rows by
+row number, orders them, and returns NaN with no query for a column that has no
+value. A one-column `describe()` has float cells. This fix is in 0.2.9.
+
+**pyida: `min()` and `max()` give NaN for a text column (nzpyida).** `ida_min`
+and `ida_max` replace the result with NaN when the column has a NULL and the
+value is not a number (`nzpyida/statistics.py` lines 978 and 997). A VARCHAR
+column with one NULL therefore had no minimum and no maximum. The driver now
+keeps the non-NULL extreme, and it works for a single text column. This fix is
+in 0.2.9.
+
+**pyida: a user with no right on `_V_OBJECT` cannot connect (nzpyida).** The
+ODBC constructor detects Netezza with `select count(*) from _V_OBJECT`
+(`nzpyida/base.py` line 324). A normal user has no right on the table below
+that view, so the probe failed. The code then tried the Db2 probe and raised `IdaDataBaseError`. The driver now
+probes with `select count(*) from _v_dual`. Db2 has no `_v_dual`, so the Db2
+probe still runs there. This fix is in 0.2.9.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
@@ -906,6 +964,17 @@ come from the JDBC interface contract.
 - *Escape syntax was not translated.* The driver sent `{fn}`, `{d}`, `{ts}`,
   `{oj}` and `{escape}` to NPS as typed, and NPS refused them. The driver now
   translates these escapes, and `nativeSQL` returns the translated text.
+
+**The driver wrote to stdout and stderr, fixed in 0.2.9.** This is a defect of
+our own driver. A connect printed the lines `negotiated CP_VERSION` and
+`auth=...` to stdout. The unverified-TLS warning, the Kerberos no-AP-REP
+warning and the authentication trace went to stderr. An application that owns
+its console, or a tool that reads stdout, got noise from the driver. All of
+this output now goes to `java.util.logging`. The connect lines and the
+Kerberos principal are at level FINE. The command-line tool keeps its console
+output. The same release adds the Maven Central metadata (licence, developer
+and SCM data, module name) and a release profile that builds the sources jar
+and the javadoc jar and signs them with GPG.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a

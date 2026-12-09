@@ -18,7 +18,7 @@
 #     conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
 #                                     user="admin", password="secret")
 #     res = await conn.query("SELECT id, name FROM customers")
-#     for row in res.rows:              # values are str (bytes for VARBINARY and ST_GEOMETRY); None = SQL NULL
+#     for row in res.rows:              # typed values (#453): int, float, bool, Decimal, date, time, datetime, str, bytes; None = SQL NULL
 #         print(row)
 #     res = await conn.query_params(
 #         "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
@@ -46,8 +46,10 @@ import socket as _socket
 import ssl as _ssl
 import sys as _sys
 import struct
+import datetime as _dt
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from decimal import Decimal
+from typing import Any, List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 
@@ -72,7 +74,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.7"
+__version__ = "0.3.9"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -192,14 +194,18 @@ _COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outco
 @dataclass
 class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
-    lists of str (bytes for VARBINARY and ST_GEOMETRY; None = SQL NULL) rendered exactly as the appliance's text
-    format. `update_count` is the affected-row count for DML (-1 if the
+    lists of typed values (#453): int (BYTEINT to BIGINT), float (REAL, DOUBLE),
+    bool, Decimal (NUMERIC), date, time, datetime, bytes (VARBINARY and
+    ST_GEOMETRY), str for the other types (CHAR, NCHAR, INTERVAL, TIME WITH
+    TIME ZONE); None = SQL NULL. A BC DATE or TIMESTAMP raises SmartWireError
+    (sqlstate 22008). connect(text_values=True) gives str as the appliance's
+    text format, the form of 0.3.8 and older. `update_count` is the affected-row count for DML (-1 if the
     command tag carried none). `command_tag` is the server's tag for the
     statement, for example "INSERT 0 5" or "CREATE TABLE". `notices` holds
     the server notices of the statement (EXPLAIN plans, SHOW answers,
     warnings), without the "NOTICE:" prefix, at most 100."""
     columns: List[Tuple[str, int]] = field(default_factory=list)
-    rows: List[List[Optional[str]]] = field(default_factory=list)
+    rows: List[List[Any]] = field(default_factory=list)
     update_count: int = -1
     command_tag: str = ""
     notices: List[str] = field(default_factory=list)
@@ -216,9 +222,15 @@ class _Dbos:
     (bit k = PHYSICAL field k, LSB-first per byte)."""
 
     __slots__ = ("nulls_allowed", "fixed_fields_size", "num_fields",
-                 "ftype", "fsize", "foffset", "fphys", "ffixed")
+                 "ftype", "fsize", "foffset", "fphys", "ffixed",
+                 "text_values", "type_error")
 
-    def __init__(self, body: bytes):
+    def __init__(self, body: bytes, text_values: bool = False):
+        # #453: False gives typed values; True gives the str form of 0.3.8.
+        self.text_values = text_values
+        # #453: the first value that cannot be typed (a BC date). The caller
+        # raises after the answer ends, so the stream stays in step.
+        self.type_error: Optional[str] = None
         hdr = struct.unpack(">9i", body[:36])
         self.nulls_allowed = hdr[1]
         self.fixed_fields_size = hdr[6]
@@ -268,7 +280,16 @@ class _Dbos:
             ph = self.fphys[i]
             if self.nulls_allowed and (rec[2 + ph // 8] >> (ph % 8)) & 1:
                 continue                      # stays None = SQL NULL
-            row[i] = self._field(rec, i)
+            v = self._field(rec, i)
+            if not self.text_values and isinstance(v, str):
+                conv = _TYPED_DBOS.get(self.ftype[i])
+                if conv is not None:
+                    try:
+                        v = conv(v)
+                    except _TypedValueError as exc:
+                        if self.type_error is None:
+                            self.type_error = str(exc)
+            row[i] = v
         return row
 
     def _varying(self, rec: bytes, p: int) -> bytes:
@@ -300,22 +321,26 @@ class _Dbos:
             return s.ljust(flen) if t == _T_VARFIXEDCHAR else s
         if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
             s = self._varying(rec, p).decode("utf-8", "replace")
-            return s.ljust(flen // 4) if t == _T_NCHAR else s  # size=bytes, 4/char
+            # #453 (as sync #376): NCHAR(n) is fixed width, but the server
+            # sends it without the trailing blanks. The field size is n
+            # characters, not bytes (measured on NPS 7.2 and 11.2), so pad
+            # to n code points. The old flen // 4 padded NCHAR(4) to 1.
+            return s.ljust(flen) if t == _T_NCHAR else s
         if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
             # #449: binary data is bytes. Text decoding made 0xff into 'ÿ'
             # and lost the type; the caller could not tell bytes from text.
             return bytes(self._varying(rec, p))
         if t == _T_DATE:                       # int32 days since 2000-01-01
             days = struct.unpack_from("<i", rec, p)[0]
-            y, m, d = _j2date(days + _date2j(2000, 1, 1))
-            return f"{y:04d}-{m:02d}-{d:02d}"
+            # #452: 4-digit year and the BC marker; see _iso_date.
+            return _iso_date(days)
         if t == _T_TIME:
             return _fmt_time(struct.unpack_from("<q", rec, p)[0])
         if t == _T_TIMESTAMP:                  # int64 µs since 2000-01-01
             us = struct.unpack_from("<q", rec, p)[0]
             days, rem = divmod(us, 86_400_000_000)  # Python divmod floors
-            y, m, d = _j2date(days + _date2j(2000, 1, 1))
-            return f"{y:04d}-{m:02d}-{d:02d} {_fmt_time(rem)}"
+            date_text, bc = _iso_date_parts(days)
+            return f"{date_text} {_fmt_time(rem)}{bc}"
         if t == _T_INTERVAL:                   # int64 µs + int32 months
             us = struct.unpack_from("<q", rec, p)[0]
             months = struct.unpack_from("<i", rec, p + 8)[0]
@@ -417,6 +442,91 @@ def _fmt_time(us: int) -> str:
 # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm needs
 # C-style truncation toward zero; Python's // floors, so use int(a/b) —
 # every operand here is small enough for exact float division.
+def _iso_date_parts(days_since_2000: int) -> Tuple[str, str]:
+    """#452: the date text and the BC suffix of a dbos day number, as the
+    server prints them. _j2date gives the astronomical year (0 = 1 BC,
+    -43 = 44 BC). The old f"{y:04d}" gave "-043-03-15" for 44 BC, so a BC
+    date read as garbage or as an AD date. The year always has 4 digits,
+    and a BC year keeps the server's " BC" marker (as sync #340)."""
+    y, m, d = _j2date(days_since_2000 + _date2j(2000, 1, 1))
+    if y <= 0:
+        return f"{1 - y:04d}-{m:02d}-{d:02d}", " BC"
+    return f"{y:04d}-{m:02d}-{d:02d}", ""
+
+
+def _iso_date(days_since_2000: int) -> str:
+    text, bc = _iso_date_parts(days_since_2000)
+    return text + bc
+
+
+class _TypedValueError(ValueError):
+    """#453: a value that has no Python type (a BC date)."""
+
+
+def _typed_date(text: str) -> _dt.date:
+    """#453: the date of an ISO date text. Python date cannot hold a BC
+    date: raise, never return the AD date (as sync #342)."""
+    if text.endswith(" BC"):
+        raise _TypedValueError(
+            f"DATE value {text!r} is BC; Python datetime.date cannot hold a BC date."
+            " Select it with to_char(col, 'YYYY-MM-DD BC'), or connect with text_values=True")
+    return _dt.date(int(text[:4]), int(text[5:7]), int(text[8:10]))
+
+
+_TIME_RE = re.compile(r"^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?$")
+_TS_RE = re.compile(r"^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?( BC)?$")
+
+
+def _typed_time(text: str) -> Any:
+    """#453: the time of a TIME text. Other text stays text, as sync."""
+    m = _TIME_RE.match(text)
+    if m is None:
+        return text
+    return _dt.time(int(m.group(1)), int(m.group(2)), int(m.group(3) or 0),
+                    int((m.group(4) or "").ljust(6, "0")))
+
+
+def _typed_timestamp(text: str) -> Any:
+    """#453: the datetime of a TIMESTAMP text of either path. The server
+    text can omit the seconds ('0044-03-15 10:00 BC'). BC raises. Text of
+    another form stays text, as the sync driver does."""
+    m = _TS_RE.match(text.strip())
+    if m is None:
+        return text
+    if m.group(8):
+        raise _TypedValueError(
+            f"TIMESTAMP value {text!r} is BC; Python datetime cannot hold a BC date."
+            " Select it with to_char, or connect with text_values=True")
+    return _dt.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                        int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                        int((m.group(7) or "").ljust(6, "0")))
+
+
+# #453: the Python type of each column type. Rows were all str before, so
+# max() and sorted() compared text ('10.00' < '9.00'). INTERVAL and TIME
+# WITH TIME ZONE stay str, as in the sync driver (#342). The dbos decoder
+# prints its own text first, so both maps read text.
+_TYPED_DBOS = {
+    _T_INT1: int, _T_INT2: int, _T_INT: int, _T_INT8: int,
+    _T_DOUBLE: float, _T_FLOAT: float, _T_BOOL: lambda s: s == "true",
+    _T_NUMERIC: Decimal, _T_DATE: _typed_date, _T_TIME: _typed_time,
+    _T_TIMESTAMP: _typed_timestamp,
+}
+# The 'D' row path (a query with no table) gives the server's text by type
+# OID. OIDs measured on NPS 7.2 and 11.2: BYTEINT 2500, TIMESTAMP 1184.
+_TYPED_OID = {
+    2500: int, 21: int, 23: int, 20: int, 700: float, 701: float,
+    16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
+    1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
+}
+
+
+def _typed_text(oid: int, text: str) -> Any:
+    """#453: one 'D' row value as its Python type."""
+    conv = _TYPED_OID.get(oid)
+    return text if conv is None else conv(text)
+
+
 def _tdiv(a: int, b: int) -> int:
     return int(a / b)
 
@@ -465,6 +575,8 @@ class Connection:
         self.database = database
         self.user = user
         self._dbos: Optional[_Dbos] = None
+        # #453: True gives every value as str (the form of 0.3.8 and older).
+        self._text_values = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
         # sent, then query() reads the server's answer and raises this. The
         # server ends the session, so _closed fails every later call at once.
@@ -827,6 +939,10 @@ class Connection:
         # can run, and the caller almost always has a bug upstream.
         if not sql or not sql.strip():
             raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
+        # #488: the driver sets DateStyle ISO at connect and reads ISO date
+        # text only. Refuse SET DATESTYLE before the send.
+        if not getattr(self, "_own_datestyle", False) and _sets_datestyle(sql):
+            raise SmartWireError(_DATESTYLE_REFUSED)
         self._busy = True
         # #188: the answer is read in its own task. When the caller is
         # cancelled (asyncio.CancelledError, also the timeout of
@@ -1089,6 +1205,7 @@ class Connection:
         self.notices = []
         abort_state = False      # #156: the server ignored a statement
         commit_ignored = False   # #156: COMMIT of an aborted transaction
+        type_error = None        # #453: a value with no Python type
         self._dbos = None            # descriptor is per-statement
         unload = None
         try:
@@ -1131,6 +1248,10 @@ class Connection:
                     if abort_state:
                         raise SmartWireError("the server ignored the statement: " + _TX_ABORTED,
                                              sqlstate="25P02", results=results)
+                    if type_error is not None:
+                        # #453: raised after 'Z', so the connection stays
+                        # usable. Never give the value as an AD date.
+                        raise SmartWireError(type_error, sqlstate="22008", results=results)
                     return results
                 if ch == "I":
                     # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
@@ -1164,14 +1285,20 @@ class Connection:
                         # on our UTF-8 session every 'D' value is UTF-8
                         row[i] = body[p:p + incl - 4].decode()
                         p += incl - 4
+                        if not self._text_values:
+                            try:
+                                row[i] = _typed_text(res.columns[i][1], row[i])
+                            except _TypedValueError as exc:
+                                type_error = type_error or str(exc)
                     res.rows.append(row)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
-                    self._dbos = _Dbos(await self._read_body())
+                    self._dbos = _Dbos(await self._read_body(), self._text_values)
                 elif ch == "Y":        # dbos data tuple
                     body = await self._read_body()
                     if self._dbos is None:
                         raise SmartWireError("'Y' before 'X'")
                     res.rows.append(self._dbos.decode(body, len(res.columns)))
+                    type_error = type_error or self._dbos.type_error
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
                     res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
                     tag = res.command_tag.split()
@@ -1468,6 +1595,10 @@ class Connection:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{candidate!r}, whose final component is not a file name")
             return None
+        # #466: a relative name resolves against local_data_dir, not the
+        # process working directory. All drivers use the same rule.
+        if not _os.path.isabs(candidate):
+            candidate = _os.path.join(root, candidate)
         parent = _os.path.dirname(candidate) or "."
         try:
             resolved = _os.path.join(_os.path.realpath(parent), base)
@@ -1616,9 +1747,12 @@ class Connection:
         if target is None:
             return open(_os.devnull, "ab")
         if not getattr(self, "_local_data_dir", None):
-            return open(target, "ab")
+            return _truncate_regular(open(target, "ab"))
         f = self._open_contained(target, True)
-        return f if f is not None else open(_os.devnull, "ab")
+        # #466 (owner decision): an unload replaces the file; append made a
+        # repeated export duplicate the rows. The truncate comes after the
+        # #51 checks, so a refused file keeps its content.
+        return _truncate_regular(f) if f is not None else open(_os.devnull, "ab")
 
     async def _ext_unload_init(self):
         await self._read_n(26)                    # 10 preamble + 16 reserved
@@ -1937,6 +2071,37 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     return (commits, rollbacks)
 
 
+def _truncate_regular(f):
+    """#466: empty an opened regular file (not a FIFO) before the unload."""
+    import stat as _stat
+    if _stat.S_ISREG(_os.fstat(f.fileno()).st_mode):
+        f.truncate(0)
+    return f
+
+
+_SET_DATESTYLE_RE = re.compile(
+    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b",
+    re.IGNORECASE | re.DOTALL)
+_DATESTYLE_REFUSED = (
+    "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
+    "the ISO style only, and another DateStyle makes it decode dates wrongly "
+    "(#488); nothing was sent. Format a date in SQL with TO_CHAR.")
+
+
+def _sets_datestyle(sql: str) -> bool:
+    """#488: True when a statement of the SQL text is SET DATESTYLE.
+    Statements split at a ';' outside literals, quoted identifiers and
+    comments. Text that cannot be split counts as a SET DATESTYLE when the
+    words occur anywhere: the check may refuse too much, never too little."""
+    if not _SET_DATESTYLE_RE.search(sql):
+        return False
+    try:
+        starts = [0] + [p + 1 for p in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    return any(_SET_DATESTYLE_RE.match(sql, i) for i in starts)
+
+
 def _code_positions(sql: str, chars: str) -> list:
     """Indexes of each character of `chars` outside literals, quoted
     identifiers and comments. The rules of _placeholder_positions."""
@@ -2107,6 +2272,20 @@ _TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
 _MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
 
 
+def _keepalive_flag(value) -> bool:
+    """#450: tcp_keepalive as a bool; anything unknown raises before I/O."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off"):
+            return False
+    raise SmartWireError(f"tcp_keepalive must be true or false (got {value!r}); "
+                         "no connection was opened")
+
+
 def _check_keepalive_options(values) -> List[int]:
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -2167,7 +2346,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive: bool = True,
                   tcp_keepalive_idle: int = 60,
                   tcp_keepalive_interval: int = 15,
-                  tcp_keepalive_count: int = 4) -> Connection:
+                  tcp_keepalive_count: int = 4,
+                  text_values: bool = False) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -2259,7 +2439,14 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise SmartWireError(f"port must be an integer from 1 to 65535 (got {port!r});"
                              " no connection was opened")
     port = int(pnum)
+    # #453: a bool only. "no" is truthy, so a string would read as True.
+    if not isinstance(text_values, bool):
+        raise SmartWireError(f"text_values must be True or False (got {text_values!r});"
+                             " no connection was opened")
     # #257: checked before any network I/O.
+    # #450: a truth test made any non-empty string ("no", "off") turn
+    # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
+    tcp_keepalive = _keepalive_flag(tcp_keepalive)
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
@@ -2283,6 +2470,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                 _set_tcp_keepalive(sock, *keepalive_tuning)
         c = Connection(reader, writer, host, database, user)
         c.port = port
+        c._text_values = text_values         # #453
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
         c._ext_refused = None
         await _login(c, reader, writer, host=host, database=database, user=user,
@@ -2532,4 +2720,9 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
     await c.query("set nz_encoding to 'utf8'")
-    await c.query("set DateStyle to 'ISO'")
+    # #488: the one SET DATESTYLE the driver sends itself.
+    c._own_datestyle = True
+    try:
+        await c.query("set DateStyle to 'ISO'")
+    finally:
+        c._own_datestyle = False

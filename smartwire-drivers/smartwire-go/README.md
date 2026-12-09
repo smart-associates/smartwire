@@ -121,6 +121,27 @@ Two honest workarounds:
 2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
    or Rust smartwire drivers all implement it live against NPS.
 
+## Behaviour changes in 0.2.9
+
+These changes alter what your code receives. Read them before you upgrade.
+
+- **Read-only transactions (#429).** `BeginTx` with `ReadOnly: true` sends
+  `SET TRANSACTION READ ONLY` after `BEGIN`. If the server refuses it, `BeginTx`
+  rolls back and returns the error. A writable transaction never stands in for a
+  read-only one. NPS runs every isolation level as SERIALIZABLE.
+- **One Go type for each column type (#374, #428).** A table column gives the
+  same Go type as an expression. DATE, TIME, TIMETZ and TIMESTAMP are
+  `time.Time` (a BC year uses the astronomical year, so 1 BC is year 0).
+  DOUBLE PRECISION is `float64`, FLOAT4 is `float64`, VARBINARY is `[]byte`,
+  BOOLEAN is `bool`, and INTEGER, SMALLINT and BYTEINT are `int64`. NUMERIC and
+  NVARCHAR are `string`. Before, a `Scan` into the natural Go type failed.
+- **Text dates (#374).** A date or timestamp text has a four-digit year and a
+  ` BC` marker. TIMETZ keeps its offset and its seconds. TIME keeps its
+  microseconds.
+- **NCHAR (#376).** NCHAR(n) is padded to n characters, not n bytes.
+- **Load log (#333).** The driver writes the server's load log files inside
+  `localdatadir` only.
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzgo, used and redistributed under the
