@@ -69,6 +69,11 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Temporal359Test
   biz.smartassociates.smartwire.jdbc.Escape400Test
   biz.smartassociates.smartwire.jdbc.Pool349Test
+  biz.smartassociates.smartwire.jdbc.Binary354Test
+  biz.smartassociates.smartwire.jdbc.Privs423Test
+  biz.smartassociates.smartwire.jdbc.Lob403Test
+  biz.smartassociates.smartwire.jdbc.Cancel465Test
+  biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -128,6 +133,16 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Temporal359E2E:SMARTWIRE_TEST_HOSTS"
   # #349: isValid on a stalled relay, SQLSTATE of server errors, setReadOnly, setCatalog, getSchema.
   "biz.smartassociates.smartwire.jdbc.Pool349E2E:SMARTWIRE_TEST_HOSTS"
+  # #354: ST_GEOMETRY bytes from a table and a cast, 64000-byte VARBINARY, 64001 refused.
+  "biz.smartassociates.smartwire.jdbc.Binary354E2E:SMARTWIRE_TEST_HOSTS"
+  # #423: getTablePrivileges of a new table gives its owner with SELECT, INSERT, UPDATE, DELETE.
+  "biz.smartassociates.smartwire.jdbc.Privs423E2E:SMARTWIRE_TEST_HOSTS"
+  # #403: streams, Clob and Blob written and read back over NVARCHAR and VARBINARY.
+  "biz.smartassociates.smartwire.jdbc.Lob403E2E:SMARTWIRE_TEST_HOSTS"
+  # #465: timeout and cancel give 57014 on NPS 11.2 (skips NPS 7.x, #188).
+  "biz.smartassociates.smartwire.jdbc.Cancel465E2E:SMARTWIRE_TEST_HOSTS"
+  # #464: DriverManager.setLoginTimeout(3) bounds a dead-host connect; a login to each appliance works.
+  "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

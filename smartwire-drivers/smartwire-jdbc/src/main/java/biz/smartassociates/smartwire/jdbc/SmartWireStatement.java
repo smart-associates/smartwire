@@ -80,6 +80,18 @@ class SmartWireStatement implements Statement {
     static final String QUERY_CANCELLED = "Query was cancelled";
     /** #188 (F2 addendum): the server text when the cancel lands inside an NZPLSQL statement. */
     static final String BLOCK_ABORTED = "Current transaction block is aborted";
+    /** #465: the server text when the cancel lands in a running scan (live, NPS 11.2: a cancelled cross join). */
+    static final String ROLLED_BACK_BY_CLIENT = "Transaction rolled back by client";
+
+    /**
+     * #465: the server text of a statement that a cancel stopped. A caller
+     * checks it only when the driver sent a cancel for the run. Before, NPS
+     * 11.2's "Transaction rolled back by client" was not in the list, so a
+     * timeout or cancel gave a plain SQLException with SQLSTATE null.
+     */
+    static boolean cancelText(String m) {
+        return m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED) || m.contains(ROLLED_BACK_BY_CLIENT);
+    }
 
     /** #188: run r on the timer thread after ms milliseconds (the drain deadline). */
     static java.util.concurrent.ScheduledFuture<?> schedule(Runnable r, long ms) {
@@ -178,10 +190,10 @@ class SmartWireStatement implements Statement {
             // cancel: while a failed cancel is still in progress, the flag is
             // set, and an unrelated error of the statement must stay itself
             // (9.9.3; found by a CI run under load). NPS gives one of two texts (F2 addendum).
-            if (fired.get() && cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
+            if (fired.get() && cancelled && cancelText(m))
                 throw new SQLTimeoutException("the query timeout of " + timeout
                     + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
-            if (cancelled && (m.contains(QUERY_CANCELLED) || m.contains(BLOCK_ABORTED)))
+            if (cancelled && cancelText(m))
                 throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
