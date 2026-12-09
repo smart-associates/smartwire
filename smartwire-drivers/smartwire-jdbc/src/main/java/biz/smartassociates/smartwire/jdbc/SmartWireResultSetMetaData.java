@@ -25,7 +25,23 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
     private ResultSource.Col[] source;
     private boolean sourceDone;
 
+    /**
+     * #544: OID 705 ("unknown") is a string literal or a NULL in a SELECT
+     * with FROM. The row descriptor has no length, so the length is the
+     * longest value of the rows (0 = not known, e.g. no rows).
+     */
+    static final int OID_UNKNOWN = 705;
+    private final int[] unknownLength;
+
     SmartWireResultSetMetaData(WireConnection.Result result, SmartWireConnection conn, String sql) {
+        int[] len = null;
+        for (int i = 0; i < result.oids.length; i++) {
+            if (result.oids[i] != OID_UNKNOWN) continue;
+            if (len == null) len = new int[result.oids.length];
+            for (String[] row : result.rows)
+                if (row[i] != null) len[i] = Math.max(len[i], row[i].codePointCount(0, row[i].length()));
+        }
+        this.unknownLength = len;
         this.result = result.shape();
         this.conn = conn;
         this.sql = sql;
@@ -87,6 +103,8 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 1186: return Types.OTHER;                 // interval: JDBC has no interval type
             case 18: case 1042: return Types.CHAR;         // char/bpchar
             case 1043: return Types.VARCHAR;               // varchar
+            // #544: the value is text (getObject gives a String); OTHER made Spark refuse the query.
+            case OID_UNKNOWN: return Types.VARCHAR;
             case 2522: return Types.NCHAR;                 // nchar
             case 2530: return Types.NVARCHAR;              // nvarchar
             case 25: return Types.LONGVARCHAR;             // text
@@ -118,7 +136,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 1266: return "TIME WITH TIME ZONE";
             case 1186: return "INTERVAL";
             case 18: case 1042: return "CHARACTER";
-            case 1043: return "CHARACTER VARYING";
+            case 1043: case OID_UNKNOWN: return "CHARACTER VARYING";
             case 2522: return "NATIONAL CHARACTER";
             case 2530: return "NATIONAL CHARACTER VARYING";
             case 25: return "TEXT";
@@ -184,6 +202,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 700: return 7;
             case 701: return 15;
             case 1186: return INTERVAL_SIZE;
+            case OID_UNKNOWN: return unknownLength == null ? 0 : unknownLength[c - 1];
             case 16: return 1;
             case 1082: return 10;                            // yyyy-mm-dd
             case 1083: return 15;                            // hh:mm:ss.ffffff
