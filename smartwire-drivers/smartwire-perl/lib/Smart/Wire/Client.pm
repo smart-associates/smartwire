@@ -929,9 +929,8 @@ sub query_multi {
 #   $st->finish;                       # optional: an early end
 # Only one statement: a text of more than one statement croaks (use query
 # or query_multi). One connection carries one answer at a time. Another
-# statement on the connection while a stream is open first reads the rest
-# of that stream into the stream's own memory, so no row is lost; the
-# memory cost is then that of query().
+# statement on the connection while a stream is open croaks with BUSY_MSG
+# and sends nothing; the stream stays open and usable.
 # An early finish (finish, the stream going out of scope, a die in the loop
 # of the caller) never closes the socket mid-answer (NPS 7.2 restarts,
 # #188) and never cancels: it reads and discards the rest of the rows. A
@@ -944,7 +943,7 @@ sub query_stream {
         unless $heads && @$heads == 1;
     local $SIG{PIPE} = 'IGNORE';
     $sql = $self->_query_start($sql);
-    my $st = bless { c => $self, sql => $sql, buf => [] }, 'Smart::Wire::Client::Stream';
+    my $st = bless { c => $self, sql => $sql }, 'Smart::Wire::Client::Stream';
     my $ok = eval {
         my $s = $self->{s};
         $self->{busy} = 1;
@@ -970,13 +969,18 @@ sub query_stream {
     return $st;
 }
 
+use constant BUSY_MSG => "busy: a streamed result is open on this connection; "
+    . "fetch it to the end or finish it first, or use a second connection\n";
+
 # The checks and the state reset before a SQL text goes to the server.
 sub _query_start {
     my ($self, $sql) = @_;
-    # #816: one connection carries one answer at a time. An open stream of
-    # another statement must not lose its rows, so read its rest into its
-    # own buffer first (the memory cost is then that of the old driver).
-    if (my $st = $self->{stream}) { $st->_buffer_rest }
+    # #816: one connection carries one answer at a time. Refuse a second
+    # statement while a stream is open, and send nothing. Review of PR #827:
+    # the old way read the rest of the stream into memory first, so the
+    # common loop "while (fetch) { do(INSERT) }" held every row. Memory must
+    # stay flat; the caller finishes the stream or uses a second connection.
+    Carp::croak(BUSY_MSG) if $self->{stream};
     $self->{failed_statement} = undef;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
@@ -2480,8 +2484,6 @@ use constant CLOSED_MSG => "the connection was closed before the end of the stre
 
 sub next_row {
     my $st = shift;
-    return shift @{ $st->{buf} } if @{ $st->{buf} };
-    if (defined $st->{err}) { my $e = delete $st->{err}; die $e }    # from _buffer_rest
     # A disconnect ended the stream before its last row: that is never a
     # normal end of the rows.
     die CLOSED_MSG if $st->{closed_early};
@@ -2526,21 +2528,9 @@ sub _end {
     $c->_query_end($st->{sql}, $err, $err ? () : ($results // []));
 }
 
-# Another statement needs the connection: keep the rest of the rows here.
-sub _buffer_rest {
-    my $st = shift;
-    while (!$st->{done}) {
-        my $row = eval { $st->_pull(0) };
-        if (!defined $row) { $st->{err} = $@ if $@; last }
-        push @{ $st->{buf} }, $row;
-    }
-}
-
 # End the stream before its last row. See query_stream for the rules.
 sub finish {
     my $st = shift;
-    @{ $st->{buf} } = ();
-    delete $st->{err};
     return 1 if $st->{done};
     my $c = $st->{c};
     if (!$c->{s}) { $st->{done} = 1; $c->{stream} = undef; return 1 }

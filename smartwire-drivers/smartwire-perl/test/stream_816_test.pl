@@ -230,18 +230,30 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     check(!grep({ /^cancel/ } @$rep) && !grep({ /^eof/ } @$rep), 'die in the loop: drain, no cancel, no close');
 }
 
-{   # 6. #816: a second statement while a stream is open reads the rest of
-    # the stream into its memory first; no row is lost.
+{   # 6. #816 (review of PR #827): a second statement while a stream is
+    # open fails with a clear "busy" error and sends nothing. The old way
+    # read the rest of the stream into memory: with the common DBI loop
+    # "while (fetch) { $dbh->do(...) }" that held every row. Memory must
+    # stay flat, so this case streams 1,000,000 rows and checks VmHWM.
+    my $hwm = sub { open my $f, '<', '/proc/self/status' or return 0; my ($k) = map { /^VmHWM:\s+(\d+)/ ? $1 : () } <$f>; $k // 0 };
     my ($port, $pid, $r) = fake();
     my $dbh = dbh($port);
-    my $a = $dbh->prepare('ROWS 30');
+    $dbh->{PrintError} = 0;
+    my $a = $dbh->prepare('ROWS 1000000');
     $a->execute;
     my $n = 0;
     $a->fetchrow_arrayref and $n++ for 1 .. 5;
-    my $v = $dbh->selectrow_array('SELECT 42');
-    check(defined $v && $v == 42, 'second statement: it runs');
-    $n++ while $a->fetchrow_arrayref;
-    check($n == 30 && !$a->err, "second statement: the first stream still gives all 30 rows (got $n)");
+    check($a->rows == 5, 'rows: the rows fetched so far (got ' . $a->rows . ')');
+    my $before = $hwm->();
+    my $v = eval { $dbh->selectrow_array('SELECT 42') };
+    my $after = $hwm->();
+    check(!defined $v && ($dbh->errstr // '') =~ /^busy: a streamed result is open/, 'second statement: the busy error (got ' . ($dbh->errstr // 'none') . ')');
+    check(($after - $before) < 20_000, "second statement: memory stays flat (VmHWM +" . ($after - $before) . " KB)");
+    $n++ while $n < 1000 && $a->fetchrow_arrayref;
+    check($n == 1000 && !$a->err, "second statement: the stream goes on after the busy error (got $n)");
+    $a->finish;
+    my $w = $dbh->selectrow_array('SELECT 42');
+    check(defined $w && $w == 42, 'second statement: it runs after finish');
     $dbh->disconnect;
     report($pid, $r);
 }

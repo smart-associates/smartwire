@@ -88,7 +88,8 @@ when you ask for it, so memory stays flat for any row count (measured live:
 text of more statements reads its whole answer first, as before.
 `fetchall_*` and `selectall_*` still work and keep all rows in memory, as
 they must. For a streamed SELECT, `execute` returns -1 (the row count is not
-known yet) and `rows` gives the rows fetched so far. The native API has the
+known yet). `$sth->rows` gives the rows fetched so far, and the full
+count only after the last row. The native API has the
 same form: `my $st = $client->query_stream($sql); while (my $row =
 $st->next_row) { ... }`. `$client->query` still reads the whole answer.
 
@@ -105,9 +106,12 @@ $st->next_row) { ... }`. `$client->query` still reads the whole answer.
   fails with the reason. It sends no cancel, also in this case. Only
   `$sth->cancel` (or `$client->cancel`) and the query timeout send a cancel.
 - One connection carries one answer at a time. A second statement on the
-  connection while a stream is open first reads the rest of that stream
-  into the memory of its handle, so no row is lost. The memory cost is
-  then that of a whole result.
+  connection while a stream is open (also `commit`, `rollback` and `ping`)
+  fails with "busy: a streamed result is open on this connection" and
+  sends nothing. The stream stays open and usable. Fetch it to the end or
+  call `$sth->finish` first, or run the second statement on a second
+  connection. For `while (fetch) { $dbh->do(...) }` use a second `$dbh`.
+  The driver never buffers the rest of a stream, so memory stays flat.
 - A lost link during a fetch fails the fetch with the driver error, and
   the connection is closed. A `disconnect` while a stream is open ends the
   stream by the rules above, and the next fetch fails with "the connection
