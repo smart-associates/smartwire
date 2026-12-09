@@ -109,7 +109,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override public boolean supportsCorrelatedSubqueries() { return true; }
     @Override public boolean supportsUnion() { return true; }
     @Override public boolean supportsUnionAll() { return true; }
-    @Override public boolean nullsAreSortedHigh() { return true; }
+    // #545: NPS sorts NULL low: first in ASC, last in DESC (live, 7.2 and 11.2).
+    @Override public boolean nullsAreSortedHigh() { return false; }
+    @Override public boolean nullsAreSortedLow() { return true; }
     @Override public boolean supportsNonNullableColumns() { return true; }
     @Override public boolean supportsMinimumSQLGrammar() { return true; }
     @Override public boolean supportsCoreSQLGrammar() { return true; }
@@ -146,10 +148,31 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     // ---- catalogue reflection ----------------------------------------------
 
+    /**
+     * #545: the JDBC type of each metadata column that is not a String (the
+     * javadoc of each DatabaseMetaData method). Before, every column was
+     * VARCHAR, so (Integer) getObject("DATA_TYPE") threw ClassCastException.
+     * A JDBC "short" column is int2: getObject gives Integer, as JDBC maps SMALLINT.
+     */
+    private static final java.util.Map<String, Integer> COLUMN_OIDS = new java.util.HashMap<>();
+    static {
+        for (String c : new String[]{"DATA_TYPE", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "NUM_PREC_RADIX",
+                "NULLABLE", "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION", "PRECISION",
+                "LENGTH", "MAX_LEN"})
+            COLUMN_OIDS.put(c, 23);
+        for (String c : new String[]{"SOURCE_DATA_TYPE", "KEY_SEQ", "UPDATE_RULE", "DELETE_RULE", "DEFERRABILITY",
+                "SEARCHABLE", "MINIMUM_SCALE", "MAXIMUM_SCALE", "TYPE", "SCOPE", "PSEUDO_COLUMN", "PROCEDURE_TYPE",
+                "COLUMN_TYPE", "FUNCTION_TYPE", "SCALE", "RADIX"})
+            COLUMN_OIDS.put(c, 21);
+        for (String c : new String[]{"CARDINALITY", "PAGES"}) COLUMN_OIDS.put(c, 20);
+        for (String c : new String[]{"CASE_SENSITIVE", "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE", "AUTO_INCREMENT", "NON_UNIQUE"})
+            COLUMN_OIDS.put(c, 16);
+    }
+
     /** Build a client-side result set (no server round trip). */
     private static ResultSet local(String[] cols, java.util.List<String[]> rows) {
         int[] oids = new int[cols.length];
-        java.util.Arrays.fill(oids, Wire.OID_VARCHAR);
+        for (int i = 0; i < cols.length; i++) oids[i] = COLUMN_OIDS.getOrDefault(cols[i], Wire.OID_VARCHAR);
         WireConnection.Result r = new WireConnection.Result(cols, oids);
         r.rows.addAll(rows);
         return new SmartWireResultSet(null, r);
@@ -281,41 +304,54 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     @Override
     public ResultSet getTableTypes() throws SQLException {
         java.util.List<String[]> rows = new java.util.ArrayList<>();
-        rows.add(new String[]{"TABLE"}); rows.add(new String[]{"VIEW"});
+        // #505: NPS external tables are a table type of their own (OBJTYPE
+        // 'EXTERNAL TABLE'); JDBC orders the rows by TABLE_TYPE.
+        rows.add(new String[]{"EXTERNAL TABLE"}); rows.add(new String[]{"TABLE"}); rows.add(new String[]{"VIEW"});
         return local(new String[]{"TABLE_TYPE"}, rows);
     }
 
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern,
                                String[] types) throws SQLException {
-        boolean wantTables = true, wantViews = true;
+        boolean wantTables = true, wantViews = true, wantExternal = true;
         if (types != null && types.length > 0) {
-            wantTables = false; wantViews = false;
+            wantTables = false; wantViews = false; wantExternal = false;
             for (String t : types) {
                 if ("TABLE".equalsIgnoreCase(t)) wantTables = true;
                 if ("VIEW".equalsIgnoreCase(t)) wantViews = true;
+                if ("EXTERNAL TABLE".equalsIgnoreCase(t)) wantExternal = true;
             }
         }
         String[] cols = {"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","TABLE_TYPE","REMARKS"};
         java.util.List<String[]> rows = new java.util.ArrayList<>();
+        // #504: REMARKS is the catalog DESCRIPTION (COMMENT ON). It was always NULL.
         try {
-            if (wantTables) {
+            // #505: _v_table also lists external tables (OBJTYPE 'EXTERNAL TABLE',
+            // live 7.2 and 11.2); before, the filter objtype='TABLE' hid them.
+            if (wantTables || wantExternal) {
+                String kinds = wantTables && wantExternal ? "objtype IN ('TABLE', 'EXTERNAL TABLE')"
+                    : wantTables ? "objtype='TABLE'" : "objtype='EXTERNAL TABLE'";
                 WireConnection.Result r = catalogQuery(catalog, "_v_table",
-                    "SELECT database, schema, tablename FROM " + FROM + " WHERE objtype='TABLE'"
+                    "SELECT database, schema, tablename, description, objtype FROM " + FROM + " WHERE " + kinds
                     + like("schema", schemaPattern) + like("tablename", tableNamePattern)
                     + " ORDER BY tablename");
-                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "TABLE", null});
+                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], row[4], row[3]});
             }
             if (wantViews) {
                 WireConnection.Result r = catalogQuery(catalog, "_v_view",
-                    "SELECT database, schema, viewname FROM " + FROM + " WHERE 1=1"
+                    "SELECT database, schema, viewname, description FROM " + FROM + " WHERE 1=1"
                     + like("schema", schemaPattern) + like("viewname", tableNamePattern)
                     + " ORDER BY viewname");
-                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", null});
+                for (String[] row : r.rows) rows.add(new String[]{row[0], row[1], row[2], "VIEW", row[3]});
             }
         } catch (IOException e) {
             throw new SQLException("getTables failed: " + e.getMessage(), e);
         }
+        // #505: JDBC orders by TABLE_TYPE, TABLE_CAT, TABLE_SCHEM, TABLE_NAME.
+        rows.sort(java.util.Comparator.comparing((String[] x) -> x[3])
+            .thenComparing(x -> x[0], java.util.Comparator.nullsFirst(java.util.Comparator.<String>naturalOrder()))
+            .thenComparing(x -> x[1], java.util.Comparator.nullsFirst(java.util.Comparator.<String>naturalOrder()))
+            .thenComparing(x -> x[2]));
         return local(cols, rows);
     }
 
@@ -328,7 +364,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "IS_NULLABLE","SCOPE_CATALOG","SCOPE_SCHEMA","SCOPE_TABLE","SOURCE_DATA_TYPE",
             "IS_AUTOINCREMENT","IS_GENERATEDCOLUMN"};
         return mappedCatalog(catalog, "_v_relation_column",
-            "SELECT name, attname, format_type, attnum, attnotnull, schema, database"
+            // #504: DESCRIPTION gives REMARKS and COLDEFAULT gives COLUMN_DEF, as
+            // the catalog text (e.g. 7, 'zz'::"NVARCHAR", NOW()). Both were always NULL.
+            "SELECT name, attname, format_type, attnum, attnotnull, schema, database, description, coldefault"
             + " FROM " + FROM + " WHERE 1=1"
             + like("schema", schemaPattern) + like("name", tableNamePattern) + like("attname", columnNamePattern)
             + " ORDER BY name, attnum",
@@ -343,16 +381,27 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 if (digits == null) digits = fixedDigits(fmt);
                 boolean notNull = "t".equalsIgnoreCase(r[4]);
                 return new String[]{ r[6], r[5], r[0], r[1],
-                    String.valueOf(jdbc), fmt, size, null, digits, "10",
-                    String.valueOf(notNull ? columnNoNulls : columnNullable), null,
-                    null, null, null, isText(jdbc) ? size : null, r[3],
+                    // #505: TYPE_NAME without the size; COLUMN_SIZE and
+                    // DECIMAL_DIGITS carry it. "NUMERIC(18,4)" made a tool write
+                    // NUMERIC(18,4)(18,4) and match no getTypeInfo row.
+                    String.valueOf(jdbc), baseTypeName(fmt), size, null, digits, "10",
+                    String.valueOf(notNull ? columnNoNulls : columnNullable), r[7],
+                    r[8], null, null, isText(jdbc) ? size : null, r[3],
                     notNull ? "NO" : "YES", null, null, null, null, "NO", "NO" };
             });
     }
 
+    /** #505: the FORMAT_TYPE without its "(...)" part: "CHARACTER VARYING(20)" gives "CHARACTER VARYING". */
+    static String baseTypeName(String fmt) {
+        int a = fmt.indexOf('(');
+        return a < 0 ? fmt : fmt.substring(0, a).trim();
+    }
+
+    // #633: every case conversion here uses Locale.ROOT. Under a Turkish default
+    // locale "i" becomes a dotted capital I, and type names and key rules no longer match.
     /** Map a catalog FORMAT_TYPE string to a {@link Types} constant. */
     private static int jdbcTypeOf(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("CHARACTER VARYING")) return Types.VARCHAR;
         if (f.startsWith("NATIONAL CHARACTER VARYING")) return Types.NVARCHAR;
         if (f.startsWith("NATIONAL CHARACTER")) return Types.NCHAR;
@@ -386,7 +435,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * hh:mm:ss.ffffff (15), with +hh:mm (21), and a date before it (26).
      */
     static String fixedSize(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("TIMESTAMP")) return "26";
         if (f.startsWith("TIME WITH")) return "21";
         switch (f) {
@@ -399,13 +448,14 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             case "DOUBLE PRECISION": return "15";
             case "DATE": return "10";
             case "TIME": return "15";
+            case "INTERVAL": return String.valueOf(SmartWireResultSetMetaData.INTERVAL_SIZE);   // #506
             default: return null;
         }
     }
 
     /** #228: DECIMAL_DIGITS of a type with no "(p,s)": 0 for an integer, 6 (microseconds) for a time. */
     static String fixedDigits(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("TIME")) return "6";
         switch (f) {
             case "BYTEINT": case "SMALLINT": case "INTEGER": case "BIGINT": case "OID": return "0";
@@ -477,7 +527,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     /** #228: the UPDT_TYPE / DEL_TYPE text of the catalog as a JDBC rule. */
     static int keyRule(String t) {
-        String s = t == null ? "" : t.trim().toUpperCase();
+        String s = t == null ? "" : t.trim().toUpperCase(java.util.Locale.ROOT);
         switch (s) {
             case "CASCADE": return importedKeyCascade;
             case "SET NULL": return importedKeySetNull;
@@ -490,7 +540,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     /** #228: the DEFERRABLE / DEFERRED texts of the catalog as JDBC DEFERRABILITY. */
     static int deferrability(String deferrable, String deferred) {
         if (deferrable == null || !deferrable.trim().equalsIgnoreCase("DEFERRABLE")) return importedKeyNotDeferrable;
-        return deferred != null && deferred.toUpperCase().contains("DEFERRED")
+        return deferred != null && deferred.toUpperCase(java.util.Locale.ROOT).contains("DEFERRED")
             ? importedKeyInitiallyDeferred : importedKeyInitiallyImmediate;
     }
 
@@ -688,7 +738,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 String fmt = types.get(i) == null ? "" : types.get(i);
                 String size = sizeOf(fmt), digits = digitsOf(fmt);
                 // RETURNS REFTABLE(...) returns a table: a result column, not a scalar return.
-                boolean table = i == 0 && fmt.toUpperCase().startsWith("REFTABLE");
+                boolean table = i == 0 && fmt.toUpperCase(java.util.Locale.ROOT).startsWith("REFTABLE");
                 rows.add(new String[]{ r[0], r[1], r[2], name,
                     String.valueOf(i == 0 ? (table ? procedureColumnResult : procedureColumnReturn) : procedureColumnIn),
                     String.valueOf(jdbcTypeOf(fmt)), fmt, size, size, digits, "10",
@@ -754,22 +804,45 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "CREATE_PARAMS","NULLABLE","CASE_SENSITIVE","SEARCHABLE","UNSIGNED_ATTRIBUTE",
             "FIXED_PREC_SCALE","AUTO_INCREMENT","LOCAL_TYPE_NAME","MINIMUM_SCALE","MAXIMUM_SCALE",
             "SQL_DATA_TYPE","SQL_DATETIME_SUB","NUM_PREC_RADIX"};
+        // #505: ordered by DATA_TYPE as JDBC requires, with every type that
+        // getColumns reports (TIME WITH TIME ZONE, BINARY VARYING, INTERVAL were
+        // missing), and CREATE_PARAMS for the types that take a size. The names
+        // are the getColumns TYPE_NAME and ResultSetMetaData names (#506).
+        // NUMERIC takes a scale of 0..38 (live: NUMERIC(38,38), 7.2 and 11.2).
+        // {name, DATA_TYPE, PRECISION, CREATE_PARAMS, MAXIMUM_SCALE}
         Object[][] types = {
-            {"BOOLEAN",Types.BOOLEAN,1},{"BYTEINT",Types.TINYINT,3},{"SMALLINT",Types.SMALLINT,5},
-            {"INTEGER",Types.INTEGER,10},{"BIGINT",Types.BIGINT,19},{"REAL",Types.REAL,7},
-            {"DOUBLE PRECISION",Types.DOUBLE,15},{"NUMERIC",Types.NUMERIC,38},
-            {"CHARACTER",Types.CHAR,64000},{"CHARACTER VARYING",Types.VARCHAR,64000},
-            {"NATIONAL CHARACTER",Types.NCHAR,16000},{"NATIONAL CHARACTER VARYING",Types.NVARCHAR,16000},
-            {"DATE",Types.DATE,10},{"TIME",Types.TIME,15},{"TIMESTAMP",Types.TIMESTAMP,26},
+            {"NATIONAL CHARACTER VARYING", Types.NVARCHAR, 16000, "length", 0},
+            {"NATIONAL CHARACTER", Types.NCHAR, 16000, "length", 0},
+            {"BIGINT", Types.BIGINT, 19, null, 0},
+            {"BYTEINT", Types.TINYINT, 3, null, 0},
+            {"BINARY VARYING", Types.VARBINARY, 64000, "length", 0},
+            {"CHARACTER", Types.CHAR, 64000, "length", 0},
+            {"NUMERIC", Types.NUMERIC, 38, "precision,scale", 38},
+            {"INTEGER", Types.INTEGER, 10, null, 0},
+            {"SMALLINT", Types.SMALLINT, 5, null, 0},
+            {"REAL", Types.REAL, 7, null, 0},
+            {"DOUBLE PRECISION", Types.DOUBLE, 15, null, 0},
+            {"CHARACTER VARYING", Types.VARCHAR, 64000, "length", 0},
+            {"BOOLEAN", Types.BOOLEAN, 1, null, 0},
+            {"DATE", Types.DATE, 10, null, 0},
+            {"TIME", Types.TIME, 15, null, 6},
+            {"TIMESTAMP", Types.TIMESTAMP, 26, null, 6},
+            {"INTERVAL", Types.OTHER, SmartWireResultSetMetaData.INTERVAL_SIZE, null, 6},
+            {"TIME WITH TIME ZONE", Types.TIME_WITH_TIMEZONE, 21, null, 6},
         };
+        java.util.Arrays.sort(types, java.util.Comparator.comparingInt(t -> (Integer) t[1]));
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         for (Object[] t : types) {
-            boolean text = ((Integer)t[1]) == Types.CHAR || ((Integer)t[1]) == Types.VARCHAR
-                        || ((Integer)t[1]) == Types.NCHAR || ((Integer)t[1]) == Types.NVARCHAR;
-            rows.add(new String[]{ (String)t[0], String.valueOf(t[1]), String.valueOf(t[2]),
-                text ? "'" : null, text ? "'" : null, null,
+            int dt = (Integer) t[1];
+            boolean text = dt == Types.CHAR || dt == Types.VARCHAR || dt == Types.NCHAR || dt == Types.NVARCHAR;
+            boolean number = dt == Types.TINYINT || dt == Types.SMALLINT || dt == Types.INTEGER || dt == Types.BIGINT
+                || dt == Types.REAL || dt == Types.DOUBLE || dt == Types.NUMERIC;
+            String quote = text || dt == Types.OTHER ? "'" : null;
+            rows.add(new String[]{ (String) t[0], String.valueOf(dt), String.valueOf(t[2]),
+                quote, quote, (String) t[3],
                 String.valueOf(typeNullable), String.valueOf(text), String.valueOf(typeSearchable),
-                "false", "false", "false", (String)t[0], "0", "0", null, null, "10" });
+                "false", "false", "false", (String) t[0], "0", String.valueOf(t[4]),
+                null, null, number ? "10" : null });
         }
         return local(cols, rows);
     }

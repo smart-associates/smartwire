@@ -11,6 +11,7 @@ import getpass
 import logging
 import logging.handlers
 import math
+import codecs
 import numbers
 import platform
 import re
@@ -536,6 +537,18 @@ ERROR_RULES = _load_error_rules()
 def server_error_text(text):
     """#337: the server text without the trailing newline and NUL byte."""
     return str(text).rstrip("\x00").rstrip()
+
+
+# #572: the server texts of a cancelled statement. NPS 7.2 sends the first,
+# NPS 11.2 the second (measured live). The second also ends a failed
+# external-table load, so a caller must also know that a cancel was sent.
+CANCEL_TEXT_72 = "Query was cancelled"
+ROLLED_BY_CLIENT = "Transaction rolled back by client"
+
+
+def _is_cancel_text(text):
+    text = str(text)
+    return CANCEL_TEXT_72 in text or ROLLED_BY_CLIENT in text
 
 
 def _server_error(text, default="ProgrammingError", prefix=""):
@@ -1191,7 +1204,9 @@ class Cursor():
         This read-only attribute contains the number of rows that the last
         ``execute()`` or ``executemany()`` method produced (for query
         statements like ``SELECT``) or affected (for modification statements
-        like ``UPDATE``).
+        like ``UPDATE``). For a text with several statements it is, after
+        ``execute()``, the total of its INSERT, UPDATE and DELETE statements
+        (#635); ``nextset()`` gives the count of each later statement.
         The value is -1 if:
         - No ``execute()`` or ``executemany()`` method has been performed yet
           on the cursor.
@@ -1229,9 +1244,27 @@ class Cursor():
         self.query_timeout = None
         # #408: rows for each read of an open result (see FETCH_SIZE).
         self.fetch_size = FETCH_SIZE
+
         # #408: an error of this cursor's result that came while the driver
         # read the rest for another statement. The next fetch raises it.
         self._stream_error = None
+
+    @property
+    def fetch_size(self):
+        """#408: rows for each read of an open result; 0 reads it all."""
+        return self._fetch_size
+
+    @fetch_size.setter
+    def fetch_size(self, value):
+        # #615: the answer reader compared the row count with this value in
+        # the middle of an answer: '1000' raised TypeError there and lost
+        # the result, -1 and True worked as 1. Check at the assignment.
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or value < 0):
+            raise ProgrammingError(
+                "fetch_size must be an integer of 0 or more (got %r)"
+                % (value,))
+        self._fetch_size = int(value)
 
     def _end_own_stream(self):
         # #408: see Connection._end_stream. A stand-in connection of a test
@@ -1976,6 +2009,19 @@ TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
 _MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
 
 
+def _check_encoding(name):
+    """#615: the codec name of char_varchar_encoding, or InterfaceError."""
+    if isinstance(name, str) and name:
+        try:
+            return codecs.lookup(name).name
+        except LookupError:
+            pass
+    raise InterfaceError(
+        "char_varchar_encoding must be the name of a Python text encoding, "
+        "for example 'latin9' or 'utf8' (got %r); no connection was opened"
+        % (name,))
+
+
 def _check_keepalive_options(values):
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -2192,6 +2238,8 @@ class Connection():
     _extab_load_path = None
     _load_guard = None
     _timed_out = None
+    # #572: the run (statement seq) that cancel() sent a cancel for.
+    _user_cancelled = None
     _cancel_tls_warned = False
     _running_cursor = None
     _backend_key_data = None
@@ -2293,6 +2341,11 @@ class Connection():
                                                     tcp_keepalive)
         keepalive_tuning = _check_keepalive_options(
             (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
+        # #615: the driver first used the encoding to decode a CHAR or
+        # VARCHAR row, after the server ran the statement, so a bad name
+        # (LookupError) or None (TypeError) lost the result. Check it here,
+        # before any network I/O, as securityLevel (#231).
+        char_varchar_encoding = _check_encoding(char_varchar_encoding)
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
@@ -2929,9 +2982,17 @@ class Connection():
                 return False        # s.9.9.4: nothing runs, key or not
             self._require_cancel_key("cancel()")
             ticket = self._cancel_ticket()
+            run = self._running
             self._cancel_inflight += 1
         try:
-            return self._send_cancel(ticket)
+            sent = self._send_cancel(ticket)
+            if sent:
+                # #572: only a sent cancel lets the end of this run read
+                # "Transaction rolled back by client" as a cancel. The end
+                # of the run waits for this send; the next run resets it.
+                with cv:
+                    self._user_cancelled = run
+            return sent
         finally:
             self._cancel_done(cv)
 
@@ -3475,6 +3536,22 @@ class Connection():
                     "Convert it first, for example "
                     "value.astimezone(datetime.timezone.utc)"
                     ".replace(tzinfo=None)" % pos)
+            # #613: numpy.timedelta64 is a numpy integer, so the number path
+            # below bound a nanosecond value as a bare integer (silent wrong
+            # data) and raised a raw TypeError for the other units.
+            # numpy.datetime64 was refused. Both render as typed literals.
+            if (type(arg).__module__ == 'numpy'
+                    and type(arg).__name__ in ('timedelta64', 'datetime64')):
+                return _numpy_time_literal(arg, pos)
+            # #613: pandas.Timedelta keeps nanoseconds that the timedelta
+            # fields below do not show. NPS INTERVAL stops at microseconds,
+            # so the driver refuses a value that would lose them.
+            if (isinstance(arg, datetime.timedelta)
+                    and type(arg).__module__.startswith('pandas')
+                    and getattr(arg, 'nanoseconds', 0)):
+                raise InterfaceError(
+                    "parameter %d (%r) has nanoseconds; NPS INTERVAL keeps "
+                    "only microseconds" % (pos, arg))
             # #492: the exported Interval and timedelta render as a typed
             # INTERVAL literal; the text has only digits, signs, spaces and
             # colons. Before, both were refused, so smartwire.Interval was
@@ -3595,6 +3672,9 @@ class Connection():
                 "got %d parameters but the statement has %d ? placeholders"
                 % (len(args), bound))
         query = ''.join(out)
+        # #612: refuse a text that UTF-8 cannot encode before the describe
+        # below sends anything.
+        _encode_sql(query)
 
         if statement.find('select') == 0 or statement.find('SELECT') == 0:
             # The "<query> ANALYZE" round-trip is a prepare/describe that
@@ -4150,6 +4230,14 @@ class Connection():
             # s.9.6.1: never leave a timeout unenforced in silence.
             self._require_cancel_key("query_timeout")
 
+        # #612: encode BEFORE the read below. The read takes the 4 bytes of
+        # the previous answer; an encode error after it (a lone surrogate
+        # such as '\udcff' from os.fsdecode) left the stream 4 bytes out of
+        # step, and the next execute() waited for ever. Nothing is sent or
+        # read when the text cannot be encoded.
+        if isinstance(query, str):
+            query = _encode_sql(query)
+
         if self.status == CONN_EXECUTING:
             self._read(4)
 
@@ -4162,9 +4250,6 @@ class Connection():
         if self.commandNumber > 100000:
             self.commandNumber = 1
 
-        if query is not None:
-            if isinstance(query, str):
-                query = query.encode('utf8')
         buf.extend(query + NULL_BYTE)
         # The command tags of this SQL text (#146, #154).
         self._last_tx_tag = None
@@ -4197,6 +4282,7 @@ class Connection():
                 seq = self._running = self._statement_seq
                 self._running_cursor = cursor
                 self._timed_out = None
+                self._user_cancelled = None
             if timeout:
                 timer = threading.Timer(timeout, self._cancel_if_running,
                                         (seq,))
@@ -4247,7 +4333,7 @@ class Connection():
         # error must stay itself (9.9.3; found by a JDBC CI run under load).
         if (seq is not None and self._timed_out == seq
                 and self.error is not None
-                and "Query was cancelled" in str(self.error)
+                and _is_cancel_text(self.error)
                 and self._extab_load_error is None):
             server_error, self.error = self.error, None
             self._extab_refused = None
@@ -4298,6 +4384,19 @@ class Connection():
                                        "external-table file: %s)"
                                        % (self.error.rstrip("\x00 \n"),
                                           refused))
+            # #572: NPS 11.2 answers a cancel with "Transaction rolled back
+            # by client", not "Query was cancelled." (7.2). The same text
+            # ends a failed external-table load, so it means a cancel only
+            # when cancel() sent one for this run.
+            if (seq is not None and self._user_cancelled == seq
+                    and ROLLED_BY_CLIENT in self.error):
+                exc = ServerOperationalError(
+                    "the statement was cancelled by cancel(); server: %s"
+                    % _server_text(self.error))
+                exc.sqlstate = "57014"
+                exc.sqlstate_source = "cancel"
+                self.error = None
+                raise exc
             # #337: the class and SQLSTATE come from error-rules.json.
             raise _server_error(self.error)
 
@@ -4347,6 +4446,16 @@ class Connection():
         if done:
             cursor.ps, cursor._cached_rows, cursor._row_count = done[0]
             cursor._pending_sets = deque(done[1:])
+            # #635: the owner rule is one row count for one execute(): the
+            # total of the INSERT, UPDATE and DELETE statements. Only those
+            # statements have a count (-1 is none). Before, rowcount was the
+            # count of the first statement, so a caller that checked it
+            # after "insert ...; update ...; select ..." saw a wrong number.
+            # A text with no such statement keeps -1. nextset() still gives
+            # the own count of each later statement.
+            counts = [d[2] for d in done if d[2] != -1]
+            if counts:
+                cursor._row_count = sum(counts)
 
     def connNextResultSet(self, cursor):
         """Read the whole answer to 'Z'."""
@@ -4622,6 +4731,28 @@ class Connection():
             pass
         raise InterfaceError("malformed server message: " + msg)
 
+    def _decode_char(self, cursor, raw, cur_field):
+        """#615: decode a CHAR or VARCHAR value with char_varchar_encoding.
+
+        Bytes that the encoding cannot decode raise DataError with the
+        column, not a raw UnicodeDecodeError. The answer reader reads the
+        rest of the answer, so the connection stays usable."""
+        try:
+            return str(raw, self._char_varchar_encoding)
+        except UnicodeDecodeError as e:
+            name = "%d" % (cur_field + 1)
+            try:
+                name = "%d (%s)" % (cur_field + 1, cursor.ps['row_desc']
+                                    [cur_field]['name'].decode('utf8',
+                                                               'replace'))
+            except (AttributeError, IndexError, KeyError, TypeError):
+                pass  # no row description: the column number alone
+            raise DataError(
+                "column %s: the bytes of a CHAR or VARCHAR value are not "
+                "valid %s (%s); set char_varchar_encoding to the encoding "
+                "of the database" % (name, self._char_varchar_encoding,
+                                     e.reason)) from None
+
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
         numFields = tupdesc.numFields
@@ -4703,7 +4834,8 @@ class Connection():
                 memsize = 1
 
             if fldtype == NzTypeChar:
-                value = str(fieldDataP[:fldlen], self._char_varchar_encoding)
+                value = self._decode_char(cursor, fieldDataP[:fldlen],
+                                          cur_field)
                 row.append(value)
                 self.log.debug("field=%d, datatype=CHAR, "
                                "value_info=%s", cur_field + 1, _value_size(value))
@@ -4736,8 +4868,8 @@ class Connection():
             if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
-                value = str(fieldDataP[2:cursize + 2],
-                            self._char_varchar_encoding)
+                value = self._decode_char(cursor, fieldDataP[2:cursize + 2],
+                                          cur_field)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, "
                                "value_info=%s", cur_field + 1,
@@ -6210,6 +6342,68 @@ def _unit(value, name, plural, before):
     # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
     text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
     return text if value in (1, -1) else text + plural
+
+
+def _encode_sql(query):
+    """#612: the UTF-8 bytes of a SQL text, or InterfaceError before any I/O.
+
+    A lone surrogate ('\udcff', from os.fsdecode or surrogateescape) has no
+    UTF-8 form. The caller must call this before it reads or sends."""
+    try:
+        return query.encode('utf8')
+    except UnicodeEncodeError as e:
+        raise InterfaceError(
+            "the SQL text or a parameter has a character that UTF-8 cannot "
+            "encode (%r at position %d); nothing was sent"
+            % (e.object[e.start:e.end], e.start)) from None
+
+
+# #613: the length of one numpy time unit in attoseconds (exact integers).
+_NUMPY_UNIT_AS = {
+    'as': 1, 'fs': 10 ** 3, 'ps': 10 ** 6, 'ns': 10 ** 9, 'us': 10 ** 12,
+    'ms': 10 ** 15, 's': 10 ** 18, 'm': 60 * 10 ** 18, 'h': 3600 * 10 ** 18,
+    'D': 86400 * 10 ** 18, 'W': 7 * 86400 * 10 ** 18,
+}
+
+
+def _numpy_time_literal(arg, pos):
+    """#613: the SQL literal of a numpy.timedelta64 or numpy.datetime64.
+
+    NaT gives NULL, as pandas.NaT does (#406). A timedelta64 gives an
+    INTERVAL literal, a datetime64 a quoted date or timestamp. A value
+    below microseconds, or a timedelta64 in months or years (no fixed
+    length), raises InterfaceError: the driver never drops data in silence.
+    """
+    import numpy  # the caller passed a numpy value, so numpy is present
+    if numpy.isnat(arg):
+        return 'NULL'
+    is_delta = type(arg).__name__ == 'timedelta64'
+    unit, step = numpy.datetime_data(arg.dtype)
+    if not is_delta and unit in ('Y', 'M'):
+        # A calendar unit of a date converts exactly to days.
+        arg = arg.astype('datetime64[D]')
+        unit, step = 'D', 1
+    if unit not in _NUMPY_UNIT_AS:
+        raise InterfaceError(
+            "parameter %d (%r) is in the unit '%s', which has no fixed "
+            "length; convert it to days or a smaller unit" % (pos, arg, unit))
+    micros, rest = divmod(int(arg.astype('int64')) * step
+                          * _NUMPY_UNIT_AS[unit], 10 ** 12)
+    if rest:
+        raise InterfaceError(
+            "parameter %d (%r) has a part below one microsecond, which NPS "
+            "does not keep" % (pos, arg))
+    if is_delta:
+        return _interval_literal(None, 0, micros)
+    try:
+        value = Datetime(1970, 1, 1) + Timedelta(microseconds=micros)
+    except OverflowError:
+        raise InterfaceError(
+            "parameter %d (%r) is outside the Python datetime range"
+            % (pos, arg)) from None
+    if unit in ('D', 'W'):
+        return "'" + str(value.date()) + "'"
+    return "'" + str(value) + "'"
 
 
 def _interval_literal(months, days, microseconds):

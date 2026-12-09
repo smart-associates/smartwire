@@ -104,12 +104,129 @@ public final class WireConnection {
      *  ahead), so a lying length cannot force a large allocation (#67). */
     byte[] readN(int n) throws IOException {
         if(n<0 || n>MAX_MESSAGE_BYTES) throw malformed("wire length "+n+" out of range 0.."+MAX_MESSAGE_BYTES);
-        byte[] b=new byte[Math.min(n, 1<<20)]; int off=0;
-        while(off<n){
-            if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
-            int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
+        int off=0;
+        try {
+            java.util.function.IntConsumer hook=readNHookForTests;
+            if(hook!=null) hook.accept(n);
+            byte[] b=new byte[Math.min(n, 1<<20)];
+            while(off<n){
+                if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
+                int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
+            }
+            return b;
+        } catch(OutOfMemoryError e){
+            // #473: where the reader stands. A read of 4 bytes or less is a
+            // header field (marker, length) or too small to tell from one, so
+            // the position is unknown and the caller must close. A longer
+            // read is a body: the drain skips its unread rest, plus the rest
+            // of a chunked notice (oomExtra).
+            if(oomState==OOM_NONE){
+                if(n<=4) oomState=OOM_UNKNOWN;
+                else { oomState=OOM_BODY; oomSkip=(long)(n-off)+oomExtra; }
+            }
+            throw e;
         }
-        return b;
+    }
+
+    /** #473: no OutOfMemoryError in readN (the reader is at a message boundary). */
+    static final int OOM_NONE=0;
+    /** #473: an OutOfMemoryError in a body read; oomSkip bytes of the answer are unread. */
+    static final int OOM_BODY=1;
+    /** #473: an OutOfMemoryError in a header read: the position in the stream is unknown. */
+    static final int OOM_UNKNOWN=2;
+    private int oomState=OOM_NONE;
+    /** #473: bytes of a chunked notice after the chunk that readN reads now. */
+    private long oomExtra;
+    /** #473: the command tags that the drain read after the error ("COMMIT", "ROLLBACK", ...). */
+    public final java.util.List<String> drainTags=new java.util.ArrayList<>();
+
+    /** Tests (#473): runs at the start of readN with the length; it can throw OutOfMemoryError. */
+    public static volatile java.util.function.IntConsumer readNHookForTests;
+
+    /** #473: bytes of a message body that an OutOfMemoryError left unread. */
+    private long oomSkip;
+    /** #473: an OutOfMemoryError ended a query before its 'Z'. */
+    private boolean oomPending;
+
+    /**
+     * #473: an OutOfMemoryError while a result arrives. Before, the driver
+     * closed the socket at once, while the server still sent rows: on NPS
+     * 7.2 a client close under a running query restarts the appliance
+     * (#188). Now the driver sends a cancel request and reads the rest of
+     * the answer up to 'Z' without keeping it (skips, no allocation), within
+     * deadlineMs. True when the session is in step again (the caller keeps
+     * it); false when the drain failed, and the caller closes as the last
+     * step. The reader is at a message boundary, or inside a body whose
+     * unread length readN recorded.
+     */
+    public boolean drainAfterOom(long deadlineMs){
+        long skip=oomSkip; oomSkip=0;
+        int state=oomState; oomState=OOM_NONE; oomExtra=0;
+        drainTags.clear();
+        if(!oomPending) return true;   // the 'Z' was read: the session is in step
+        oomPending=false;
+        if(state==OOM_UNKNOWN){
+            // A header read failed: a drain could misframe and read a false 'Z'.
+            LOG.warning("the OutOfMemoryError hit a message header; the read position is unknown, so the driver closes");
+            return false;
+        }
+        int oldTimeout=0;
+        try { oldTimeout=sock.getSoTimeout(); } catch(IOException | RuntimeException e){ return false; }
+        try { if(haveBackendKey) sendCancel(); }
+        catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+        long until=System.nanoTime()+deadlineMs*1_000_000L;
+        try {
+            skipBytes(skip, until);
+            while(true){
+                int t=timedRead(until);
+                if("ZITDCENPLXY".indexOf(t)<0) return false;   // an unframed message (external table): give up
+                skipBytes(4, until);
+                byte[] lb=new byte[4];
+                for(int i=0;i<4;i++) lb[i]=(byte)timedRead(until);
+                int len=((lb[0]&0xFF)<<24)|((lb[1]&0xFF)<<16)|((lb[2]&0xFF)<<8)|(lb[3]&0xFF);
+                if(len<0 || len>MAX_MESSAGE_BYTES) return false;
+                if(t=='C' && len<=4096){
+                    // A command tag after the error: COMMIT, ROLLBACK and BEGIN
+                    // change the transaction state, so read it as query() does.
+                    java.util.function.IntConsumer hook=readNHookForTests;
+                    if(hook!=null) hook.accept(len);   // tests: an OutOfMemoryError in the drain
+                    byte[] body=new byte[len];
+                    for(int i=0;i<len;i++) body[i]=(byte)timedRead(until);
+                    String tag=new String(body,StandardCharsets.UTF_8).trim();
+                    int z=tag.indexOf('\0'); if(z>=0) tag=tag.substring(0,z);
+                    parseCommandTag(tag);
+                    drainTags.add(tag);
+                    continue;
+                }
+                skipBytes(len, until);
+                if(t=='Z') return true;
+            }
+        } catch(IOException | RuntimeException | OutOfMemoryError e){
+            // Any failure of the drain (also a second OutOfMemoryError): the caller closes.
+            LOG.warning("the drain after the OutOfMemoryError failed: "+e);
+            return false;
+        } finally {
+            try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(oldTimeout); } catch(IOException ignore){ }
+        }
+    }
+
+    private int timedRead(long until) throws IOException {
+        long left=(until-System.nanoTime())/1_000_000L;
+        if(left<=0) throw new IOException("the drain deadline passed");
+        sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+        return readByte();
+    }
+
+    private void skipBytes(long n, long until) throws IOException {
+        byte[] buf=new byte[8192];
+        while(n>0){
+            long left=(until-System.nanoTime())/1_000_000L;
+            if(left<=0) throw new IOException("the drain deadline passed");
+            sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+            int r=in.read(buf,0,(int)Math.min(buf.length,n));
+            if(r<0) throw new EOFException();
+            n-=r;
+        }
     }
     /** Read an int32 length and require lo <= n <= hi. */
     int readLen(int lo, int hi, String what) throws IOException {
@@ -468,21 +585,21 @@ public final class WireConnection {
         if(t==null) return "none";
         if(t.length==0) return "empty";
         StringBuilder b=new StringBuilder();
-        b.append(t.length).append(" bytes, outer tag 0x").append(String.format("%02x", t[0]&0xFF));
+        b.append(t.length).append(" bytes, outer tag 0x").append(String.format(java.util.Locale.ROOT, "%02x", t[0]&0xFF));
         int i=1;
         if(i<t.length){ int l=t[i]&0xFF; i+= (l&0x80)!=0 ? 1+(l&0x7F) : 1; }
         if((t[0]&0xFF)==0x60 && i+1<t.length && t[i]==0x06){
             int ol=t[i+1]&0xFF; StringBuilder oid=new StringBuilder();
-            for(int k=0;k<ol && i+2+k<t.length;k++) oid.append(String.format("%02x", t[i+2+k]&0xFF));
+            for(int k=0;k<ol && i+2+k<t.length;k++) oid.append(String.format(java.util.Locale.ROOT, "%02x", t[i+2+k]&0xFF));
             b.append(", mech OID ").append(oid);
             i+=2+ol;
-            if(i+1<t.length){ b.append(", token id ").append(String.format("%02x%02x", t[i]&0xFF, t[i+1]&0xFF)); i+=2; }
-            if(i<t.length) b.append(", inner tag 0x").append(String.format("%02x", t[i]&0xFF));
+            if(i+1<t.length){ b.append(", token id ").append(String.format(java.util.Locale.ROOT, "%02x%02x", t[i]&0xFF, t[i+1]&0xFF)); i+=2; }
+            if(i<t.length) b.append(", inner tag 0x").append(String.format(java.util.Locale.ROOT, "%02x", t[i]&0xFF));
         }
         // AP-REQ ap-options: the BIT STRING after [2] (a2 07 03 05 00).
         for(int k=0;k+8<t.length && k<64;k++)
             if((t[k]&0xFF)==0xa2 && t[k+1]==0x07 && t[k+2]==0x03 && t[k+3]==0x05 && t[k+4]==0x00){
-                b.append(String.format(", ap-options %02x%02x%02x%02x", t[k+5]&0xFF, t[k+6]&0xFF, t[k+7]&0xFF, t[k+8]&0xFF));
+                b.append(String.format(java.util.Locale.ROOT, ", ap-options %02x%02x%02x%02x", t[k+5]&0xFF, t[k+6]&0xFF, t[k+7]&0xFF, t[k+8]&0xFF));
                 break;
             }
         return b.toString();
@@ -910,6 +1027,22 @@ public final class WireConnection {
      * macOS on JDK 11+, Windows from JDK 22). Where an option is missing, the
      * OS default applies, and the driver logs it once at WARNING.
      */
+    /**
+     * #599: the cause and the remedy when jdk.net cannot be loaded. On the
+     * module path the runtime has jdk.net, but this jar is an automatic
+     * module, so the module system does not resolve jdk.net. The old text
+     * said the runtime had no jdk.net, which was false there.
+     */
+    static String jdkNetMessage(boolean runtimeHasJdkNet){
+        String what="the driver cannot set the TCP keepalive idle, interval and count;"
+            +" TCP keepalive is on, with the OS defaults";
+        return runtimeHasJdkNet
+            ? "the jdk.net module is not resolved (the driver runs on the module path); "+what
+              +". Add --add-modules jdk.net to the java command to use the keepalive properties"
+            : "this Java runtime has no jdk.net module (a trimmed jlink image); "+what
+              +". Add jdk.net to the image to use the keepalive properties";
+    }
+
     void applyKeepAlive(Socket s) throws IOException {
         if(!tcpKeepAlive){ s.setKeepAlive(false); return; }
         s.setKeepAlive(true);
@@ -922,8 +1055,7 @@ public final class WireConnection {
             // A trimmed runtime (jlink) without the jdk.net module: keepalive
             // stays on with the OS values; the connection must not fail.
             if(keepAliveWarned.add("jdk.net"))
-                LOG.warning("this Java runtime has no jdk.net module, so the driver cannot set the TCP keepalive"
-                    +" idle, interval and count; TCP keepalive is on, with the OS defaults ("+noJdkNet+")");
+                LOG.warning(jdkNetMessage(java.lang.module.ModuleFinder.ofSystem().find("jdk.net").isPresent())+" ("+noJdkNet+")");
         }
     }
 
@@ -1027,10 +1159,10 @@ public final class WireConnection {
         /** The rows, or null for a statement with no row set. */
         public final Result rows;
         /** -1 for a row set; else the row count of the tag (0 when it has none). */
-        public final int updateCount;
+        public final long updateCount;   // #598: a count above Integer.MAX_VALUE is real
         /** The command tag, for example "INSERT 0 1" or "SELECT". */
         public final String tag;
-        public Step(Result rows, int updateCount, String tag){ this.rows=rows; this.updateCount=updateCount; this.tag=tag; }
+        public Step(Result rows, long updateCount, String tag){ this.rows=rows; this.updateCount=updateCount; this.tag=tag; }
     }
 
     /** #150: the results of the last query() call, one per completed statement.
@@ -1049,7 +1181,7 @@ public final class WireConnection {
 
     /** Affected-row count parsed from the last command tag ('C' message),
      *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
-    public int lastUpdateCount = -1;
+    public long lastUpdateCount = -1;
     /** The last command tags of the last query, for diagnostics (at most MAX_NOTICES). */
     public final java.util.List<String> lastCommandTags = new java.util.ArrayList<>();
     /** #140: the last transaction tag of the last query (BEGIN, COMMIT or ROLLBACK), or null.
@@ -1297,7 +1429,7 @@ public final class WireConnection {
             case NZ_TIMETZ: {            // int64 microseconds + int32 zone seconds (west positive)
                 long us=leI64(rec,p); int zone=leI32(rec,p+8);
                 int zh=Math.abs(zone)/3600, zm=(Math.abs(zone)%3600)/60;
-                row[i]=fmtTime(us)+(zone<=0?"+":"-")+String.format("%02d",zh)+(zm!=0?String.format(":%02d",zm):"");
+                row[i]=fmtTime(us)+(zone<=0?"+":"-")+String.format(java.util.Locale.ROOT, "%02d",zh)+(zm!=0?String.format(java.util.Locale.ROOT, ":%02d",zm):"");
                 break;
             }
             case NZ_NUMERIC: {
@@ -1343,8 +1475,8 @@ public final class WireConnection {
      *  the " BC" guards of getDate and getTimestamp fire. */
     static String fmtDate(long daysSince2000){
         int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
-        return ymd[0]>0 ? String.format("%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
-                        : String.format("%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+        return ymd[0]>0 ? String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
+                        : String.format(java.util.Locale.ROOT, "%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
     }
 
     /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
@@ -1376,8 +1508,8 @@ public final class WireConnection {
 
     private static String fmtTime(long micros){
         long s=micros/1_000_000L, frac=micros%1_000_000L;
-        String t=String.format("%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
-        return frac!=0 ? t+String.format(".%06d",frac).replaceAll("0+$","") : t;
+        String t=String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
+        return frac!=0 ? t+String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$","") : t;
     }
 
     /** Gregorian calendar → Julian day number (PostgreSQL's date2j). */
@@ -1430,6 +1562,7 @@ public final class WireConnection {
         lastSteps.clear();
         lastDroppedSteps=0;
         lastCommandTags.clear();
+        oomState=OOM_NONE; oomSkip=0; oomExtra=0;   // #473
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         extAborted=false;
         // #292: a failed load records its reason for the call that had it.
@@ -1512,7 +1645,7 @@ public final class WireConnection {
             case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
                 rbuf=readN(readI32());
                 String tag=new String(rbuf,StandardCharsets.UTF_8).trim();
-                int count=parseCommandTag(tag);
+                long count=parseCommandTag(tag);
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
                 if(lastSteps.size()<MAX_STEPS)
@@ -1617,6 +1750,9 @@ public final class WireConnection {
                 throw new IOException(why+wd+"; "+e.getMessage(), e);
             }
             throw e;
+        } catch(OutOfMemoryError e){
+            oomPending=!synced;   // #473: the answer is not read to its 'Z'; drainAfterOom reads the rest
+            throw e;
         } finally {
             setReading(false);
             // #292: stop the watchdog of a failed load. This waits for a
@@ -1641,10 +1777,21 @@ public final class WireConnection {
         String marker=" [notice cut by the driver: "+n+" bytes]";
         if(n<=MAX_NOTICE_BYTES) return new String(readN(n),StandardCharsets.UTF_8).trim();
         int keep=MAX_NOTICE_BYTES-marker.length()-8;
-        String head=new String(readN(keep),StandardCharsets.UTF_8);
         int rest=n-keep;
-        while(rest>0) rest-=readN(Math.min(rest, 1<<20)).length;
-        return head+marker;
+        try {
+            oomExtra=rest;   // #473: an OutOfMemoryError in a chunk must skip the whole rest
+            String head=new String(readN(keep),StandardCharsets.UTF_8);
+            while(rest>0){
+                int chunk=Math.min(rest, 1<<20);
+                oomExtra=rest-chunk;
+                rest-=readN(chunk).length;
+            }
+            return head+marker;
+        } catch(OutOfMemoryError e){
+            // #473: an error outside readN (the decode of the head) leaves the rest unread.
+            if(oomState==OOM_NONE){ oomState=OOM_BODY; oomSkip=rest; }
+            throw e;
+        } finally { oomExtra=0; }
     }
 
     /** Keep at most MAX_NOTICES notices and MAX_NOTICE_BYTES characters; the oldest drop. */
@@ -1672,18 +1819,20 @@ public final class WireConnection {
     /** Extract the affected-row count from a command tag. Tags look like
      *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT".
      *  Returns the count of this tag, or -1 when it has none. */
-    private int parseCommandTag(String tag){
+    private long parseCommandTag(String tag){
         lastCommandTags.add(tag);
         if(lastCommandTags.size()>MAX_NOTICES) lastCommandTags.remove(0);
         String head=tag.split("\\s+",2)[0].toUpperCase(java.util.Locale.ROOT);
         if(head.equals("BEGIN")||head.equals("COMMIT")||head.equals("ROLLBACK")){ lastTxTag=head; tagsAfterTxTag=0; }
         else { tagsAfterTxTag++; if(tag.equals("*ABORT STATE*")) sawAbortState=true; }
         String[] parts=tag.split("\\s+");
-        int count=-1;
+        // #598: a long. Integer.parseInt failed above 2147483647 rows, and the
+        // ignored exception made the statement report 0 rows.
+        long count=-1;
         try {
-            if(parts.length>=3 && parts[0].equals("INSERT")) count=Integer.parseInt(parts[2]);
+            if(parts.length>=3 && parts[0].equals("INSERT")) count=Long.parseLong(parts[2]);
             else if(parts.length>=2 && (parts[0].equals("UPDATE")||parts[0].equals("DELETE")))
-                count=Integer.parseInt(parts[1]);
+                count=Long.parseLong(parts[1]);
         } catch(NumberFormatException ignore){ /* tag without a count — leave -1 */ }
         if(count>=0) lastUpdateCount=count;
         return count;
@@ -1720,7 +1869,9 @@ public final class WireConnection {
             if(extRefused==null) extRefused="external table: the server asked to unload to '"+fname+"' during an in-memory batch load; refused";
         } else try {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
-            f=openExtOut(checked);       // append semantics, matching the reference drivers (GH #51)
+            // #466: an unload REPLACES the file, as the Python driver does. Append
+            // made a repeated export double the rows of the file.
+            f=openExtOut(checked, true);
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -1839,6 +1990,10 @@ public final class WireConnection {
             return candidate;
         }
         java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
+        // #466: a relative name resolves against localDataDir, not the JVM
+        // working directory (the same rule as the other drivers). Without
+        // localDataDir it still resolves against the working directory.
+        if (!candidate.isAbsolute()) candidate = new java.io.File(root, candidate.getPath());
         // GH #51: canonicalise the PARENT and re-attach the final component, so
         // that a symlink AT the final component survives to the no-follow open
         // (getCanonicalFile() on the whole path would silently follow it).
@@ -1924,20 +2079,22 @@ public final class WireConnection {
         } catch(IOException absent){ return null; }
     }
 
-    /** (#51) Open for append/create; unset localDataDir keeps the old open. */
-    private java.io.OutputStream openExtOut(java.io.File f) throws IOException {
-        if(localDataDir==null) return new FileOutputStream(f,true);
+    /** (#51) Open for append/create; unset localDataDir keeps the old open.
+     *  #466: with truncate, the file is emptied, but only AFTER the checks of
+     *  the opened file pass, so a refused file is never changed. */
+    private java.io.OutputStream openExtOut(java.io.File f, boolean truncate) throws IOException {
+        if(localDataDir==null) return new FileOutputStream(f,!truncate);
         java.nio.file.Path p=f.toPath();
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         if(java.nio.file.Files.isSymbolicLink(p))
             throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
         Object key=extFileKey(p);
-        java.io.OutputStream o;
+        java.nio.channels.SeekableByteChannel o;
         try {
             java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
             java.nio.file.Path dir=p.toAbsolutePath().getParent();
             if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p);
-            else o=java.nio.file.Files.newOutputStream(p,java.nio.file.StandardOpenOption.CREATE,
+            else o=java.nio.file.Files.newByteChannel(p,java.nio.file.StandardOpenOption.CREATE,
                 java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
         } catch(ExtRefusedException e){
             throw e;
@@ -1946,9 +2103,12 @@ public final class WireConnection {
                 throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
             throw e;
         }
-        try { extCheckOpened(p,key,false); }
+        try {
+            extCheckOpened(p,key,false);
+            if(truncate) o.truncate(0);
+        }
         catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
-        return o;
+        return java.nio.channels.Channels.newOutputStream(o);
     }
 
     /** Tests: runs after the walk opened the root, so a test can swap a
@@ -1973,7 +2133,7 @@ public final class WireConnection {
      * Windows) the write is refused: a name-based open would follow the
      * swapped directory.
      */
-    private java.io.OutputStream openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
+    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         java.nio.file.Path rel;
         try { rel=root.relativize(p.toAbsolutePath()); }
@@ -2004,7 +2164,7 @@ public final class WireConnection {
             java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>(java.util.Arrays.asList(
                 java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,
                 java.nio.file.StandardOpenOption.APPEND,nf));
-            return java.nio.channels.Channels.newOutputStream(d.newByteChannel(rel.getFileName(),o));
+            return d.newByteChannel(rel.getFileName(),o);
         } finally {
             for(java.io.Closeable c:open) try{ c.close(); }catch(IOException ignore){}
         }
@@ -2271,7 +2431,7 @@ public final class WireConnection {
         java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=openExtOut(f);                  // GH #51
+            sink=openExtOut(f, false);           // GH #51; the load log appends
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here

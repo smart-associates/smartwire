@@ -53,8 +53,8 @@ public class Meta281Test {
             col(m, h, 14, 19, 0, 20);      // BIGINT
             col(m, h, 15, 5, 0, 6);        // SMALLINT
             col(m, h, 16, 3, 0, 4);        // BYTEINT
-            col(m, h, 17, 8, 0, 15);       // REAL
-            col(m, h, 18, 17, 0, 25);      // DOUBLE PRECISION
+            col(m, h, 17, 7, 0, 15);       // REAL (#506: 7, as getColumns)
+            col(m, h, 18, 15, 0, 25);      // DOUBLE PRECISION (#506: 15, as getColumns)
             col(m, h, 19, 1, 0, 1);        // BOOLEAN
             col(m, h, 20, 0, 0, 0);        // NUMERIC with no modifier: not known
             expect(h + "VARBINARY reads as VARBINARY", m.getColumnType(8) == Types.VARBINARY, "" + m.getColumnType(8));

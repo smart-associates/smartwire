@@ -38,9 +38,12 @@ public class ExtTabParentSwap122Test {
     }
 
     static Object call(WireConnection wc, String name, File f) throws Exception {
-        Method m = WireConnection.class.getDeclaredMethod(name, File.class);
+        // #466: openExtOut takes a truncate flag; an unload passes true.
+        boolean open = name.equals("openExtOut");
+        Method m = open ? WireConnection.class.getDeclaredMethod(name, File.class, boolean.class)
+                        : WireConnection.class.getDeclaredMethod(name, File.class);
         m.setAccessible(true);
-        try { return m.invoke(wc, f); }
+        try { return open ? m.invoke(wc, f, true) : m.invoke(wc, f); }
         catch (InvocationTargetException e) {
             if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
             throw e;

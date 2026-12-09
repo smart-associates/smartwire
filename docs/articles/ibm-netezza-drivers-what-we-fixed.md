@@ -265,6 +265,28 @@ answers `S` or `N`. An on-path attacker can change `S` to `N`.
   that imported it, took over the host application's root logger, and made
   two processes fight over one file lock (IBM issue #14). Logging is now
   opt-in.
+- **nzpy** set its logger to DEBUG by default. `connect()` has
+  `logLevel=0` (`nzpy/__init__.py` line 52), and 0 maps to `logging.DEBUG`
+  (`nzpy/core.py` lines 1159-1160 and 1172). An application at WARNING still
+  got about 88 lines for each connect and the SQL text of each statement.
+  The default now leaves the logger level to the application.
+- **nzpyida** passed the same `logLevel=0` to nzpy by default
+  (`nzpyida/base.py` line 240). It no longer forces DEBUG.
+- **nzpy** kept the plaintext password in `Connection.password` after the
+  login and after `close()` (`nzpy/core.py` lines 1196-1199). The driver now
+  gives the password to the login only and does not keep it.
+- **nzgo** put the password into connection errors. `ParseURL` returns the
+  error of `url.Parse` as is (`url.go` line 33), and that error contains the
+  whole URL. A connection string without `=` gave `missing "=" after ...`
+  with the text of the key (`conn.go` line 689). The errors no longer contain
+  the password.
+
+### A bad connection string (nzgo)
+
+A malformed connection string as the first use of the driver crashed the
+process with a nil pointer panic. `parseOpts` (`conn.go` line 660) reports
+its errors through `elog.Fatalf` before the logger has started. The driver
+now returns an error.
 
 ### Kerberos (nzpy)
 
@@ -679,6 +701,121 @@ that view, so the probe failed. The code then tried the Db2 probe and raised `Id
 probes with `select count(*) from _v_dual`. Db2 has no `_v_dual`, so the Db2
 probe still runs there. This fix is in 0.2.9.
 
+**A lone surrogate stops the connection (nzpy).** When a statement is still
+open, `execute` first reads 4 bytes of the earlier answer (`nzpy/core.py`
+line 1814), and only then encodes the SQL text as UTF-8 (line 1828). A
+parameter with a lone surrogate, such as `'\ud800'`, failed that encode with
+a raw `UnicodeEncodeError`. The 4 bytes were gone, so the next `execute` on
+the connection waited for ever. The driver now encodes the text before it
+reads or sends, and raises `InterfaceError`.
+
+**`from nzpy import *` fails, and the type objects match almost nothing
+(nzpy).** `__all__` holds the objects, not their names (`nzpy/__init__.py`
+line 100), so `import *` raises `TypeError`. The PEP 249 type objects
+`STRING`, `NUMBER` and `DATETIME` are single type codes (lines 87-97). So
+`description[0][1] == STRING` was false for CHAR, NVARCHAR and the other text
+types. The type objects now compare equal to every code of their group.
+
+**Bad option values fail after the statement ran (nzpy).** nzpy stores
+`char_varchar_encoding` with no check (`nzpy/core.py` line 1146) and uses it
+first when it decodes a row (line 2085). A wrong name raised a raw
+`LookupError` after the server had run the statement. The driver now checks
+the value in `connect()`.
+
+**Each connect adds one more log file handler (nzpy).** With
+`LogOptions.Logfile`, each connect adds a `RotatingFileHandler` for
+`nzpy.log` to the logger (`nzpy/core.py` lines 1174-1182), and `close()`
+never removes it. Each connection kept one open file, and each record went
+to the file once for each earlier connection. The handler now belongs to the
+connection, and `close()` removes it.
+
+**Errors outside the PEP 249 classes (nzpy).** `connect()` raised
+`FileNotFoundError` for a missing CA file (`nzpy/handshake.py` line 294), and
+`TypeError` for `database=None` (`nzpy/core.py` line 1171). An
+authentication failure logged a warning and lost the server reason
+(`nzpy/handshake.py` line 516). A missing CA file now raises
+`InterfaceError`, `database=None` sends an empty name, and a failed login
+keeps the server text.
+
+**A dict parameter is sent as its repr (nzpy).** `execute` quotes `str(arg)`
+for a `dict` (`nzpy/core.py` line 1781). So `{'a': 1}` was stored as the text
+`{'a': 1}`, which is not JSON. The driver now refuses a dict parameter.
+
+**timedelta and the exported wrapper types make invalid SQL (nzpy).** A
+`datetime.timedelta`, an `Interval` or a `PGJson` went into the SQL text as
+`str(arg)` with no quotes (`nzpy/core.py` lines 1793-1794). `5 days, 0:00:00`
+is not valid SQL, so the statement failed. These types now bind as quoted,
+typed values.
+
+**BYTEINT and VARBINARY with no table return text (nzpy).** For a query with
+no table, every type code that is not in the reader table falls back to text
+(`nzpy/core.py` lines 1336-1337). `SELECT 1::BYTEINT` gave `'1'`, and a
+VARBINARY gave the text `X'..'`. These now return `int` and `bytes`.
+
+**`SET DATESTYLE` turns dates into strings (nzpy).** `date_in` reads the
+date as ISO text and returns the raw string when it cannot
+(`nzpy/core.py` lines 1322-1327). After a SQL `SET DATESTYLE`, each date with
+no table came back as a `str`, with no error. The driver now refuses
+`SET DATESTYLE` with `NotSupportedError`.
+
+**`tcp_keepalive='no'` turns keepalive on (nzpy).** The option is tested for
+truth (`nzpy/core.py` line 1228), so every non-empty string turns keepalive
+on. The driver now accepts a bool or true, false, yes, no, on, off, 1 and 0,
+and refuses other values.
+
+**Go: a multi-statement Exec counts only the last statement (nzgo).**
+`simpleExec` keeps the result of each command-complete message over the one
+before (`conn.go` line 920). So `RowsAffected` gave the count of the last
+statement only. It now gives the total of the INSERT, UPDATE and DELETE
+statements.
+
+**Go: login and DSN errors mislead (nzgo).** A server that asks for an
+authentication method that the driver does not use gave
+`Unknown authentication response: 2` (`conn.go` line 3326), with no hint of
+the cause. A negative `connect_timeout` was accepted (line 576), and a bad
+port reached the dial (line 620). These now give clear errors before the
+connect.
+
+**SQLAlchemy: names, keys and foreign keys from reflection (nzalchemy).**
+Reflection returned the upper-case names of the catalog without
+normalisation, lost the order of a composite primary key, and split a
+composite foreign key into one key for each column (`nzalchemy/base.py`
+lines 1019, 1139 and 1168). Reflection now gives lower-case names, keeps the
+key order and groups each foreign key.
+
+**SQLAlchemy: DDL that NPS refuses (nzalchemy).** `Float(53)` compiled to a
+type that NPS refuses (`visit_FLOAT`, `nzalchemy/base.py` line 570), and
+`LargeBinary` compiled to BYTEA (line 657). `Text` had no mapping. So pandas
+`to_sql` failed for float and string columns. Each now compiles to an NPS
+type.
+
+**SQLAlchemy: multi-row VALUES (nzalchemy).** The dialect sets
+`supports_multivalues_insert = True` (`nzalchemy/base.py` line 773), but NPS
+refuses a multi-row VALUES. `to_sql(method='multi')` failed. The flag is now
+false.
+
+**SQLAlchemy: TIMETZ reflects as TIMESTAMP (nzalchemy).** The type table maps
+the TIMETZ code 1266 to `TIMESTAMP` (`nzalchemy/base.py` line 744). It now
+maps to a time type with a time zone.
+
+**SQLAlchemy: number parameters reach NPS as text (nzalchemy).** The dialect
+adds no cast to a bound parameter, and nzpy sends it untyped. So
+`sum(case(...))` and `? + ?` failed on the server. On SQLAlchemy 2.0 the
+dialect now casts integer and float parameters.
+
+**SQLAlchemy: no DISTRIBUTE ON, and CREATE TABLE AS loses its parameters
+(nzalchemy).** `post_create_table` reads an attribute that a `Table` cannot
+get (`nzalchemy/base.py` line 514), so there was no way to set
+`DISTRIBUTE ON`. `CreateTableAs` puts `str(select)` into the DDL (line 1293),
+so a bound value became the text `:param_1`. The dialect now takes the
+table options `nzdbapi_distribute_on` and `nzdbapi_organize_on`, and sends
+bound values as parameters.
+
+**pyida: `covar` and `corr` need a right on `_V_OBJECT` (nzpyida).** The two
+functions first count rows in `_V_OBJECT` (`nzpyida/statistics.py` lines 716
+and 839). A normal user cannot read it, so the call failed. Each check now
+calls the function with constant arguments, which every user may do.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
@@ -975,6 +1112,63 @@ Kerberos principal are at level FINE. The command-line tool keeps its console
 output. The same release adds the Maven Central metadata (licence, developer
 and SCM data, module name) and a release profile that builds the sources jar
 and the javadoc jar and signs them with GPG.
+
+**More defects fixed in 0.2.9.** These are defects of our own driver.
+- *Pool and tool contract.* `isValid` now obeys its timeout, and
+  `setNetworkTimeout` throws instead of doing nothing. Server errors carry an
+  SQLSTATE, `NO_GENERATED_KEYS` no longer throws, and `setReadOnly`,
+  `setCatalog` and `setSchema` reach the server.
+- *Binary values.* ST_GEOMETRY reads as bytes, not as text.
+  `getBinaryStream` gives the bytes of `getBytes`. `setBytes` refuses more
+  than 64000 bytes before the send.
+- *Stream and LOB methods.* `getCharacterStream`, `getBinaryStream`,
+  `getClob`, `getBlob`, `setCharacterStream`, `setBinaryStream` and
+  `createClob` work. They threw `SQLFeatureNotSupportedException`.
+- *`setNString`, `setNCharacterStream` and `setNClob`* bind as text. They
+  threw.
+- *Computed FLOAT4.* A computed `nan`, `inf` or `-inf` reads as a value, not
+  an error.
+- *Privileges.* `getTablePrivileges` reads the grants. An empty set made tools
+  show "no grants".
+- *Timeout errors.* On NPS 11.2 a query timeout or `cancel()` throws
+  `SQLTimeoutException` with SQLSTATE 57014, not "Transaction rolled back by
+  client".
+- *TLS without `securityLevel`.* `sslVerify=ca` or `sslRootCert` alone now asks
+  for TLS. A missing certificate file gives its own error.
+- *Login timeout.* `DriverManager.setLoginTimeout` bounds the connect to a
+  dead host or a silent port.
+- *Out of memory in a result.* An `OutOfMemoryError` while a result arrives
+  cancels the query and reads the answer to the end before any close, which
+  keeps NPS 7.2 running.
+- *Locale.* Every `String.format` and every case conversion uses
+  `Locale.ROOT`. `setTime` with milliseconds failed under an ar-SA or th-TH
+  default locale.
+- *`SET DATESTYLE`.* A SQL `SET DATESTYLE` to a style that the driver cannot
+  read is refused. Before, it broke every DATE and TIMESTAMP read.
+- *Catalog metadata.* `getTables` and `getColumns` give REMARKS and
+  COLUMN_DEF from the catalog. TYPE_NAME has no size, `getTypeInfo` is
+  complete, `getTables` shows external tables, the metadata columns have
+  their JDBC types, and the NULL sort order is right.
+- *Result metadata.* `ResultSetMetaData` gives the table, schema and catalog,
+  the writability and the nullability, and the same type names as
+  `getColumns`. A literal or NULL column reports VARCHAR, not `Types.OTHER`
+  with size 0, so Spark accepts the query.
+- *Password in URL errors.* A malformed URL no longer puts the password in
+  the exception message.
+- *`{fn LOCATE(?, ?)}`* keeps the order of the bound values. It swapped them.
+- *URL parsing.* IPv6 hosts work, `%xx` values are decoded, and a bad port or
+  a missing database gives a clear error, not a `NullPointerException`.
+- *Holdability.* `setHoldability(HOLD_CURSORS_OVER_COMMIT)` now leaves an
+  `SQLWarning`, and an invalid value gives SQLSTATE HY024.
+- *Module path.* On the Java module path the keepalive warning names the
+  cause, and `getParentLogger` returns the driver logger.
+- *Large update counts.* A count above 2,147,483,647 rows is read as a long.
+  Before, it was 0. The int forms give `Integer.MAX_VALUE`.
+- *Unload.* A remote unload replaces the file. It appended, so a repeated
+  export duplicated the rows. A relative file name resolves against
+  `localDataDir`.
+- *Multi-statement update count.* `executeUpdate` of a text with several
+  statements returns the total of its INSERT, UPDATE and DELETE statements.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a

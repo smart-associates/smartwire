@@ -25,7 +25,9 @@ class SmartWireStatement implements Statement {
     private final SmartWireConnection connection;
     private final WireConnection wire;
     private SmartWireResultSet currentResultSet;
-    private int updateCount = -1;
+    private long updateCount = -1;   // #598: long, see getLargeUpdateCount
+    /** #635: the row count of the whole SQL text for executeUpdate, or -1 for a text of one statement. */
+    private long textCount = -1;
     /** #150: the results after the current one, in order. */
     private final java.util.ArrayDeque<WireConnection.Step> moreResults = new java.util.ArrayDeque<>();
     /** #151: the notices of the last execute, as SQLWarnings; cleared at the next execute. */
@@ -195,6 +197,9 @@ class SmartWireStatement implements Statement {
                     + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
             if (cancelled && cancelText(m))
                 throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
+            // #473: the driver cancelled and drained after an OutOfMemoryError; the session is in step.
+            if (e instanceof SmartWireConnection.OutOfMemoryRecovered)
+                throw new SQLException(failPrefix + e.getMessage(), "53200", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             // #249: the connection failed during a COMMIT or END of the text.
@@ -297,9 +302,13 @@ class SmartWireStatement implements Statement {
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
+    /** #506: the SQL text of the last execute, for the source table of its result. */
+    String resultSql;
+
     private ResultSet executeQueryImpl(String sql) throws SQLException {
         checkOpen();
         clearResults();
+        resultSql = sql;
         WireConnection.Result r = run(sql, "Query failed: ");
         java.util.List<WireConnection.Step> steps = runSteps;
         runSteps = null;   // review M4: the results move to moreResults; keep no second reference
@@ -327,12 +336,14 @@ class SmartWireStatement implements Statement {
     private boolean executeImpl(String sql) throws SQLException {
         checkOpen();
         clearResults();
+        resultSql = sql;
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
             java.util.List<WireConnection.Step> steps = runSteps;
             runSteps = null;   // review M4: the results move to moreResults; keep no second reference
             if (steps != null && !steps.isEmpty()) {
                 // #150: the first result now, the others through getMoreResults().
+                if (steps.size() > 1) textCount = textCount(steps);
                 WireConnection.Step first = steps.remove(0);
                 moreResults.addAll(steps);
                 return show(first);
@@ -361,7 +372,12 @@ class SmartWireStatement implements Statement {
     @Override
     public int executeUpdate(String sql) throws SQLException { return executeUpdateText(escaped(sql)); }
 
-    int executeUpdateText(String sql) throws SQLException {
+    int executeUpdateText(String sql) throws SQLException { return clamp(executeLargeUpdateText(sql)); }
+
+    /** #598: JDBC int count forms give Integer.MAX_VALUE for a larger count; the Large forms give the count. */
+    static int clamp(long n) { return n > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) n; }
+
+    long executeLargeUpdateText(String sql) throws SQLException {
         executeText(sql);
         // Review L7: JDBC executeUpdate takes no statement that returns rows.
         // The text ran on the server; say so, never return 0 for rows.
@@ -370,7 +386,30 @@ class SmartWireStatement implements Statement {
             throw new SQLException("executeUpdate: a statement of the SQL text returned a result set (the text ran);"
                 + " use execute() or executeQuery() for statements that return rows", "07000");
         }
+        // #635 (owner rule, the same in every driver): executeUpdate of a text
+        // with several statements returns the total count, not the first one.
+        if (textCount >= 0) return textCount;
         return updateCount < 0 ? 0 : updateCount;
+    }
+
+    /**
+     * #635: the sum of the INSERT, UPDATE, DELETE and MERGE counts of the text.
+     * A text with no such statement gives the count of its last statement.
+     */
+    static long textCount(java.util.List<WireConnection.Step> steps) {
+        long total = 0;
+        boolean dml = false;
+        for (WireConnection.Step s : steps) {
+            String t = s.tag == null ? "" : s.tag.toUpperCase(java.util.Locale.ROOT);
+            if (s.rows == null && (t.startsWith("INSERT ") || t.startsWith("UPDATE ")
+                    || t.startsWith("DELETE ") || t.startsWith("MERGE "))) {
+                total += Math.max(s.updateCount, 0);
+                dml = true;
+            }
+        }
+        if (dml) return total;
+        WireConnection.Step last = steps.get(steps.size() - 1);
+        return Math.max(last.updateCount, 0);
     }
 
     /** A procedure call returns a row and still allows executeUpdate (CallableStatement). */
@@ -405,10 +444,11 @@ class SmartWireStatement implements Statement {
         moreResults.clear();
         currentResultSet = null;
         updateCount = -1;
+        textCount = -1;
     }
 
     @Override public ResultSet getResultSet() { return currentResultSet; }
-    @Override public int getUpdateCount() { return updateCount; }
+    @Override public int getUpdateCount() { return clamp(updateCount); }
     @Override public boolean getMoreResults() throws SQLException { return getMoreResults(CLOSE_CURRENT_RESULT); }
 
     /** #150: move to the next result of the SQL text. */
@@ -439,6 +479,7 @@ class SmartWireStatement implements Statement {
     }
     @Override public boolean isClosed() { return closed; }
     @Override public Connection getConnection() { return connection; }
+    SmartWireConnection connectionForMeta() { return connection; }
 
     // Reasonable no-op/default behaviour for the common tuning knobs.
     /** #161: 0 = no limit. */
@@ -563,7 +604,7 @@ class SmartWireStatement implements Statement {
         }
         if (steps == null || steps.size() != 1 || steps.get(0).rows != null) return -1;
         String tag = steps.get(0).tag;
-        return tag != null && tag.startsWith("INSERT ") ? steps.get(0).updateCount : -1;
+        return tag != null && tag.startsWith("INSERT ") ? clamp(steps.get(0).updateCount) : -1;
     }
 
     @Override public int[] executeBatch() throws SQLException {
@@ -614,7 +655,7 @@ class SmartWireStatement implements Statement {
                     + " returned a result set; a batch takes only statements that return an update count"
                     + " (the statement ran)" + ranNote(i), "0A000", 0, java.util.Arrays.copyOf(counts, i));
             }
-            counts[i] = Math.max(updateCount, 0);
+            counts[i] = clamp(Math.max(updateCount, 0));
             keep(kept, keptChars, notices);
         }
         } finally {
@@ -650,14 +691,14 @@ class SmartWireStatement implements Statement {
     // interface defaults throw UnsupportedOperationException, a RuntimeException
     // that code which catches SQLException (Spring, pools) never catches. The
     // counts of NPS fit in int here, so the Large forms widen the int forms.
-    @Override public long executeLargeUpdate(String sql) throws SQLException { return executeUpdate(sql); }
+    @Override public long executeLargeUpdate(String sql) throws SQLException { return executeLargeUpdateText(escaped(sql)); }
     @Override public long[] executeLargeBatch() throws SQLException {
         int[] n = executeBatch();
         long[] out = new long[n.length];
         for (int i = 0; i < n.length; i++) out[i] = n[i];
         return out;
     }
-    @Override public long getLargeUpdateCount() throws SQLException { return getUpdateCount(); }
+    @Override public long getLargeUpdateCount() throws SQLException { return updateCount; }
     @Override public long getLargeMaxRows() throws SQLException { return getMaxRows(); }
     @Override public void setLargeMaxRows(long max) throws SQLException {
         if (max > Integer.MAX_VALUE)

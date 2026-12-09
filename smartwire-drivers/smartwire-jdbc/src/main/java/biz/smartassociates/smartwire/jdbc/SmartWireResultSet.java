@@ -37,7 +37,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     SmartWireResultSet(SmartWireStatement statement, WireConnection.Result result) {
         this.statement = statement;
         this.result = result;
-        this.meta = new SmartWireResultSetMetaData(result);
+        // #506: the statement text lets the metadata find the source table.
+        this.meta = new SmartWireResultSetMetaData(result,
+            statement == null ? null : statement.connectionForMeta(), statement == null ? null : statement.resultSql);
         this.fetchSize = statement == null ? 0 : statement.fetchSizeHint();
     }
 
@@ -223,15 +225,36 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public float getFloat(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return 0f;
-        try { return Float.parseFloat(v.trim()); }
+        // Float.parseFloat for a number: a cast of the double can round twice.
+        try { double d = special(v.trim()); return d != 0 ? (float) d : Float.parseFloat(v.trim()); }
         catch (NumberFormatException e) { throw cannotConvert(c, "float", v.trim(), "22018", e); }
     }
 
     @Override public double getDouble(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return 0d;
-        try { return Double.parseDouble(v.trim()); }
+        try { return parseFloating(v.trim()); }
         catch (NumberFormatException e) { throw cannotConvert(c, "double", v.trim(), "22018", e); }
+    }
+
+    /**
+     * #507: NPS writes a computed FLOAT4 NaN or infinity as nan, inf, -inf,
+     * and a stored one (and FLOAT8) as NaN, Infinity. Java parses only the
+     * second form, so a computed REAL made the whole row unreadable.
+     */
+    static double parseFloating(String t) {
+        double d = special(t);
+        return d == 0 ? Double.parseDouble(t) : d;
+    }
+
+    /** NaN or an infinity for the special forms, else 0 (then the caller parses the number). */
+    private static double special(String t) {
+        switch (t.toLowerCase(java.util.Locale.ROOT)) {
+            case "nan": return Double.NaN;
+            case "inf": case "+inf": case "infinity": case "+infinity": return Double.POSITIVE_INFINITY;
+            case "-inf": case "-infinity": return Double.NEGATIVE_INFINITY;
+            default: return 0;
+        }
     }
 
     @Override public BigDecimal getBigDecimal(int c) throws SQLException {

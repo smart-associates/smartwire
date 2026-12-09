@@ -100,6 +100,66 @@ public final class SqlLexer {
         return out;
     }
 
+    /**
+     * #478: the statements of the SQL text that set or reset DATESTYLE
+     * (SET [SESSION] DATESTYLE TO|= v, RESET DATESTYLE), each as the value
+     * text: the words and literals after TO or '=', joined by ',' and upper
+     * case; "" for RESET. Same split rules as txControls: quotes, comments
+     * and procedure bodies are not statements.
+     */
+    public static java.util.List<String> dateStyleSets(String sql) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (sql == null) return out;
+        int n = sql.length(), i = 0;
+        java.util.List<String> words = new java.util.ArrayList<>();
+        while (i <= n) {
+            char c = i < n ? sql.charAt(i) : ';';
+            if (Character.isWhitespace(c)) { i++; continue; }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; continue; }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') { int e = skipBlockComment(sql, i); if (e < 0) break; i = e; continue; }
+            if (c == '\'' || c == '"') {
+                int j = i + 1;
+                StringBuilder lit = new StringBuilder();
+                while (j < n) {
+                    if (sql.charAt(j) == c) { if (j + 1 < n && sql.charAt(j + 1) == c) { lit.append(c); j += 2; continue; } break; }
+                    lit.append(sql.charAt(j++));
+                }
+                words.add(lit.toString().toUpperCase(java.util.Locale.ROOT));
+                i = j + 1;
+                continue;
+            }
+            if (c == ';') { dateStyle(words, out); words.clear(); i++; continue; }
+            if (!wordChar(c)) { words.add(String.valueOf(c)); i++; continue; }
+            int j = i;
+            while (j < n && wordChar(sql.charAt(j))) j++;
+            String w = sql.substring(i, j).toUpperCase(java.util.Locale.ROOT);
+            i = j;
+            if (w.equals("BEGIN_PROC") && isCreateProcedure(words)) {
+                int e = indexOfWord(sql, "END_PROC", i);
+                i = e < 0 ? n : e + "END_PROC".length();
+            }
+            if (words.size() < 64) words.add(w);
+        }
+        return out;
+    }
+
+    private static void dateStyle(java.util.List<String> w, java.util.List<String> out) {
+        if (w.size() >= 2 && w.get(0).equals("RESET") && w.get(1).equals("DATESTYLE")) { out.add(""); return; }
+        if (w.isEmpty() || !w.get(0).equals("SET")) return;
+        int k = 1;
+        if (k < w.size() && (w.get(k).equals("SESSION") || w.get(k).equals("LOCAL"))) k++;
+        if (k >= w.size() || !w.get(k).equals("DATESTYLE")) return;
+        k++;
+        if (k < w.size() && (w.get(k).equals("TO") || w.get(k).equals("="))) k++;
+        StringBuilder v = new StringBuilder();
+        for (; k < w.size(); k++) {
+            String t = w.get(k).trim();
+            if (t.equals(",") || t.isEmpty()) continue;
+            for (String part : t.split("\\s*,\\s*")) { if (v.length() > 0) v.append(','); v.append(part.trim()); }
+        }
+        out.add(v.toString());
+    }
+
     /** The statement starts CREATE PROCEDURE or CREATE OR REPLACE PROCEDURE. */
     private static boolean isCreateProcedure(java.util.List<String> w) {
         if (w.size() >= 2 && w.get(0).equals("CREATE") && w.get(1).equals("PROCEDURE")) return true;
