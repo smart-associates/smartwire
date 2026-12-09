@@ -2283,7 +2283,29 @@ defmodule SmartWire do
     suffix = %{1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats"} |> Map.get(log_type, ".log")
     # A refusal must NOT return early: the log stream is already in flight.
     # Drain to the terminator and write nothing.
-    f = open_ext_write(conn, checked_ext_path(conn, Path.join(dir, name <> suffix)))
+    log_path = Path.join(dir, name <> suffix)
+
+    # (#523) With local_data_dir set, the server's log directory (/tmp by
+    # default) lies outside it. Containment would refuse it and fail a load
+    # that the server had already committed, so a retry would load the rows
+    # twice. Write the same base name INSIDE local_data_dir instead. A log file
+    # is a courtesy: when it cannot be written, skip it with a warning and never
+    # fail the load (the Go #333 rule).
+    log_path =
+      if conn.local_data_dir in [nil, ""],
+        do: log_path,
+        else: Path.join(conn.local_data_dir, Path.basename(log_path))
+
+    key = {__MODULE__, :ext_refused}
+    prev = Process.get(key)
+    f = open_ext_write(conn, checked_ext_path(conn, log_path))
+
+    if Process.get(key) != prev do
+      why = Process.get(key)
+      if prev == nil, do: Process.delete(key), else: Process.put(key, prev)
+      Logger.warning("smartwire: the server's log file #{inspect(log_path)} was not written: #{why}")
+    end
+
     receive_log_blocks(conn, f)
     File.close(f)
   end
