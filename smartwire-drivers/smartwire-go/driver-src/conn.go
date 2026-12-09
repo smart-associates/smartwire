@@ -4513,7 +4513,14 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				return "", fmt.Errorf("parameter value %v is not a finite number; NaN and infinity have no SQL literal", v)
 			}
-			return fmt.Sprintf(" %v", v), nil
+			// (#677) NPS reads a bare number as NUMERIC first. A double with 17
+			// digits and a large or small exponent (1.2345678901234567e+38,
+			// MaxFloat64, SmallestNonzeroNormal) then fails with "make_const:
+			// numeric value out of range". The cast sends the shortest
+			// round-trip text to the float8 input, which reads it back bit for
+			// bit. JDBC does the same (#268/#358). A float32 goes as its exact
+			// double value, which a REAL column stores unchanged.
+			return " CAST('" + strconv.FormatFloat(f, 'g', -1, 64) + "' AS DOUBLE PRECISION)", nil
 		case time.Time:
 			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil
 		case string:
