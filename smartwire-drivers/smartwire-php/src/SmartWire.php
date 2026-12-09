@@ -219,6 +219,7 @@ final class SmartWire
         int smartwire_stream_next(smartwire_stream *s);
         const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
         int smartwire_stream_close(smartwire_stream *s);
+        const char *smartwire_stream_error(const smartwire_stream *s);
         const char *smartwire_sqlstate(const smartwire_conn *c);
         C;
 
@@ -522,6 +523,7 @@ final class SmartWire
             }
         }
         $conn = $this->conn;
+        $key = self::registerStream($s);
         try {
             $res = $ffi->smartwire_stream_result($s);
             $ncols = $ffi->smartwire_ncols($res);
@@ -535,14 +537,23 @@ final class SmartWire
             while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
                 yield array_combine($names, self::rowValues($res, 0, $ncols));
             }
-            if ($rc < 0 && $this->conn !== null) {
-                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+            if ($rc < 0) {
+                // After close() of the connection the stream fails too: the
+                // rows that libsmartwire drained are lost, and that must never
+                // read as the end of the result.
+                throw self::failure((string) self::cstr($ffi->smartwire_stream_error($s)), $sql, [],
                                     $this->libSqlState());
             }
         } finally {
             // Before the end this reads the rest of the answer (or cancels,
             // then reads it). After close() libsmartwire already did that,
             // and this only frees the stream.
+            // The shutdown function may have closed it already (a fatal
+            // error skips this block until the engine frees the generator).
+            if (!isset(self::$openStreams[$key])) {
+                return;
+            }
+            unset(self::$openStreams[$key]);
             $crc = $ffi->smartwire_stream_close($s);
             if ($crc !== 0 && $this->conn === $conn && $conn !== null) {
                 error_log('SmartWire WARNING: the close of a stream ' . ($crc < 0
@@ -552,6 +563,43 @@ final class SmartWire
             if ($this->conn !== null) {
                 $this->takeNotices();
             }
+        }
+    }
+
+    /** @var array<int, \FFI\CData> (#816) the streams that are still open */
+    private static array $openStreams = [];
+    private static int $streamSeq = 0;
+    private static bool $shutdownSet = false;
+    private static ?string $shutdownReserve = null;
+
+    /**
+     * (#816) Keep the stream in a list that a shutdown function drains. A
+     * fatal error (memory_limit, max_execution_time) inside the foreach does
+     * not run the generator's finally block, so without this the process
+     * would end with the socket in the middle of an answer. NPS 7.2 restarts
+     * when a client closes its socket under a running statement (#188).
+     */
+    private static function registerStream($s): int
+    {
+        if (!self::$shutdownSet) {
+            self::$shutdownSet = true;
+            register_shutdown_function([self::class, 'drainOpenStreams']);
+            self::$shutdownReserve = str_repeat("\0", 256 * 1024);
+        }
+        $key = ++self::$streamSeq;
+        self::$openStreams[$key] = $s;
+        return $key;
+    }
+
+    /** @internal (#816) The shutdown function: read the rest of every open stream. */
+    public static function drainOpenStreams(): void
+    {
+        // A memory_limit fatal error leaves no free memory: give back the
+        // reserve first, so this function can run at all.
+        self::$shutdownReserve = null;
+        foreach (self::$openStreams as $key => $s) {
+            unset(self::$openStreams[$key]);
+            self::$ffi->smartwire_stream_close($s);
         }
     }
 

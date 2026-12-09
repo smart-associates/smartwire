@@ -272,6 +272,8 @@ foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
 - A `break` out of the `foreach` reads the rest of the answer and drops it. The driver never closes the socket mid-answer (NPS 7.2 restarts when a client does that). Outside a transaction, when the rest takes longer than about 1 s, the driver cancels the statement first. Inside a transaction it sends no cancel, because a cancel makes the transaction fail.
 - While a stream is open, every other query call on the connection throws "a stream is open on this connection".
 - `stream()` gives the rows of one statement and takes no parameters.
+- When the connection is closed with `close()` before the end of a stream, the next step of the `foreach` throws "the connection was closed before the end of the stream". The dropped rows never read as a complete result.
+- A fatal error inside the `foreach` (for example `max_execution_time`) skips the generator's `finally` block. A shutdown function of the driver then reads the rest of each open stream. **Limit:** after a `memory_limit` fatal error, PHP 8.0 runs no shutdown function and no `atexit()` handler (measured), so no code can read the rest. Size `memory_limit` so that the loop body cannot exhaust it.
 
 ## SQLSTATE of a server error (#817)
 

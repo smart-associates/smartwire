@@ -195,7 +195,8 @@ try {
     $g->current();
     $nz->close();
     $e = raises(function () use ($g) { $g->next(); });
-    check(true, 'close() with an open stream does not crash (' . msg($e) . ')');
+    check($e !== null && str_contains($e->getMessage(), 'closed before the end of the stream'),
+          'close() with an open stream: the generator throws, never a normal end (' . msg($e) . ')');
     unset($g);
 } finally {
     finish($nz, $pid);
