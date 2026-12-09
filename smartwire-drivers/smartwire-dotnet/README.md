@@ -236,6 +236,63 @@ sends the same text as an `en-US` application.
 - The decoded text of a negative number is ASCII under every culture.
   Before, `ar-SA` added U+061C, and `GetInt32` failed.
 
+## Reader value types (#438)
+
+`GetValue`, `GetFieldValue<T>`, the indexer and `ExecuteScalar` return the
+CLR type that `GetFieldType` gives:
+
+| NPS type | CLR type |
+|---|---|
+| BOOLEAN | `bool` |
+| BYTEINT, SMALLINT | `short` |
+| INTEGER | `int` |
+| BIGINT | `long` |
+| REAL / DOUBLE PRECISION | `float` / `double` |
+| NUMERIC | `decimal` (a value with more than 28 digits throws; read it with `GetString`) |
+| DATE, TIMESTAMP | `DateTime` |
+| TIME | `TimeSpan` (also `GetTimeSpan`) |
+| VARBINARY, ST_GEOMETRY | `byte[]` (also `GetBytes`) |
+| other types (text, INTERVAL, TIMETZ) | `string` |
+
+### Release notes: behaviour changes in #438
+
+- `GetValue` and `ExecuteScalar` returned a `string` for every column.
+  They now return the typed value. Code that cast the value to `string`
+  must use `GetString` or `Convert.ToString(v, CultureInfo.InvariantCulture)`.
+- `ExecuteScalar` returns `DBNull.Value` for a SQL NULL, and `null` only
+  when there is no row.
+- `GetDateTime` of a TIME column throws `InvalidCastException`. Before, it
+  added the date of today.
+- `GetBoolean` throws `InvalidCastException` for a text that is not a
+  boolean. Before, it returned `false`.
+- `GetChar` of an empty string throws `InvalidCastException`.
+- `GetSchemaTable` returns a table, so `DataTable.Load` works. Size,
+  precision and nullability are unknown and are DBNull or `true`.
+- After `Close()`, `IsClosed` is `true`, and `Read()` throws
+  `InvalidOperationException`.
+
+### Release notes: behaviour changes in #440
+
+- On NPS 11.2 a cancelled statement ends with the server text
+  `Transaction rolled back by client`. After a `CommandTimeout` the error
+  now says `query timeout expired`. After `Cancel()` it says
+  `statement cancelled`. The server text stays in the message.
+- A command whose `Transaction` belongs to another connection throws
+  `InvalidOperationException` and sends nothing. Before, the command ran
+  outside the transaction.
+
+### Release notes: behaviour changes in #528
+
+- A BC date or timestamp reads as the server writes it: `0044-03-15 BC`.
+  Before, it read as `-0043-03-15`. `GetValue` of a BC value throws,
+  because `System.DateTime` has no year before 1 AD; use `GetString`.
+- A negative INTERVAL keeps its sign: `-22:00:00`. Before, the sign was
+  lost.
+- NCHAR(n) is padded to n characters, as CHAR(n) is.
+- VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
+  works. `GetString` gives one character per byte. Before, a computed
+  value gave the text `X'FF01'`, and a table value gave the raw text.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other

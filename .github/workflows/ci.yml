@@ -34,6 +34,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: changed driver folders
+    runs-on: ubuntu-latest
+    outputs:
+      all: ${{ steps.d.outputs.all }}
+      list: ${{ steps.d.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - id: d
+        name: list the folders this PR changes (push to main runs every job)
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then echo "all=1" >> "$GITHUB_OUTPUT"; echo "list=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$files"
+          all=0
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|testing/)'; then all=1; fi
+          list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
+          echo "all=$all" >> "$GITHUB_OUTPUT"
+          echo "list= $list" >> "$GITHUB_OUTPUT"
+
   gates:
     name: packaging gates (licence, naming, manifests)
     runs-on: ubuntu-latest
@@ -52,6 +73,8 @@ jobs:
       - run: python -m pytest testing/differential/tests -q -p no:cacheprovider
 
   python:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' python ') || contains(needs.changes.outputs.list, ' python-async ') || contains(needs.changes.outputs.list, ' pyida ') || contains(needs.changes.outputs.list, ' sqlalchemy ') || contains(needs.changes.outputs.list, ' airbyte ') || contains(needs.changes.outputs.list, ' singer ') || contains(needs.changes.outputs.list, ' arrow ') }}
     name: python drivers (async tests, wheels rebuild + match shipped)
     runs-on: ubuntu-latest
     steps:
@@ -148,6 +171,7 @@ jobs:
           python test/parameter_injection_70_test.py
           python test/tapply_quoting_94_test.py
           python test/describe_436_test.py
+          python test/covar_corr_probe_542_test.py
           python test/odbc_probe_437_test.py
           pip install pytest
           python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
@@ -241,7 +265,7 @@ jobs:
           EOF
       - name: renamed dialect resolves, old namespace gone
         run: |
-          pip install sqlalchemy scramp looseversion
+          pip install sqlalchemy scramp looseversion alembic
           pip install --no-deps smartwire-drivers/smartwire-python/wheels/*.whl \
                                 smartwire-drivers/smartwire-sqlalchemy/wheels/smartwire_sqlalchemy-*.whl
           python - <<'EOF'
@@ -263,6 +287,14 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/url_options_277_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/null_numeric_338_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/reflection_339_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reflection_names_432_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/types_ddl_433_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/multivalues_434_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/timetz_enum_435_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/distinct_on_498_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/bind_casts_499_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/alembic_497_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -275,6 +307,8 @@ jobs:
           EOF
 
   go:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' go ') }}
     name: go driver (build, vet, test, gofmt, cross-compile)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-go}}
@@ -296,6 +330,8 @@ jobs:
           for f in *_manual.go; do go build -o /dev/null "$f"; done
 
   c:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' c ') || contains(needs.changes.outputs.list, ' php ') }}
     name: C library (build + offline checks)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-c}}
@@ -306,6 +342,8 @@ jobs:
       - run: make check
 
   rust:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' rust ') }}
     name: rust driver (cargo test)
     runs-on: ubuntu-latest
     steps:
@@ -316,6 +354,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' jdbc ') }}
     name: JDBC driver (mvn verify = 71 offline checks)
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
@@ -360,6 +400,8 @@ jobs:
         run: python3 -m pytest -q packaging/tests/test_native_pins_92.py
 
   dotnet:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' dotnet ') }}
     name: .NET driver (offline error-frame suite)
     runs-on: ubuntu-latest
     steps:
@@ -376,6 +418,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
 
   scripting:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' ruby ') || contains(needs.changes.outputs.list, ' perl ') || contains(needs.changes.outputs.list, ' php ') || contains(needs.changes.outputs.list, ' c ') }}
     name: ruby / perl / php offline suites
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: smartwire-drivers}}
@@ -396,6 +440,9 @@ jobs:
       - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
+      - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
+      - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
       - run: ruby smartwire-ruby/test/handshake_exttab_271_test.rb
@@ -431,6 +478,14 @@ jobs:
       - run: perl smartwire-perl/test/test_gaps_329_test.pl
       # (#257) TCP keepalive on by default: options read back from the socket
       - run: perl smartwire-perl/test/tcp_keepalive_257_test.pl
+      # (#481) DBI AutoCommit=0 and begin_work open real transactions
+      - run: perl smartwire-perl/test/tx_autocommit_481_test.pl
+      # (#484) a string parameter goes quoted; bind_param types
+      - run: perl smartwire-perl/test/string_param_484_test.pl
+      # (#485) NCHAR padding, BC dates, INTERVAL sign, REAL, Infinity
+      - run: perl smartwire-perl/test/decode_485_test.pl
+      # (#533) DOUBLE read and bound with all digits
+      - run: perl smartwire-perl/test/double_533_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -453,6 +508,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
 
   other-runtimes:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' julia ') || contains(needs.changes.outputs.list, ' elixir ') || contains(needs.changes.outputs.list, ' r ') }}
     name: julia / elixir / R offline suites
     runs-on: ubuntu-latest
     steps:
@@ -461,7 +518,12 @@ jobs:
         with: {version: "1"}
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/logfile_522_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/local_data_dir_51_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
+      - run: julia --project=. test/unload_datestyle_466_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -501,6 +563,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/keepalive_windows_warn_336_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/unload_datestyle_466_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/keepalive_257_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_44_48_test.exs
@@ -539,6 +603,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/values_455_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/local_data_dir_51_test.R
         working-directory: smartwire-drivers/smartwire-r
