@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.48`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.49`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.48-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.49-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.49 (December 2026) — rowcount of a multi-statement text (#635)
+
+- #635: **Behaviour change.** After `cursor.execute()` of a text with several statements, `cursor.rowcount` is the total of the INSERT, UPDATE and DELETE statements (`insert 3 rows; update 2 rows; select 1` gives 5). Before, it was the count of the first statement (3). A text with none of them keeps -1, the count of a SELECT or DDL statement. `nextset()` still gives the own count of each later statement. This is the same rule as the Go driver (#530).
 
 ## smart.48 (December 2026) — SET DATESTYLE refused, relative unload name, tcp_keepalive values (#488, #466, #450)
 

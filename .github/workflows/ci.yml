@@ -116,6 +116,7 @@ jobs:
           pip install scramp looseversion
           python test/closed_connection_test.py
           python test/transactions_146_test.py
+          python test/rowcount_total_635_test.py
           python test/cancel_188_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_ciphers_202_test.py
