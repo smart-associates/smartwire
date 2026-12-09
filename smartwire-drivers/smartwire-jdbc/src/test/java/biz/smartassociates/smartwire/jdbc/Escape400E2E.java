@@ -55,6 +55,11 @@ public class Escape400E2E {
                     ps.setString(1, "AB");
                     try (ResultSet rs = ps.executeQuery()) { rs.next(); check(l, "prepared {fn LCASE(?)} = ab", "ab".equals(rs.getString(1))); }
                 }
+                // #510: bound values keep their argument order in LOCATE.
+                try (PreparedStatement ps = c.prepareStatement("SELECT {fn LOCATE(?, ?)}")) {
+                    ps.setString(1, "b"); ps.setString(2, "abc");
+                    try (ResultSet rs = ps.executeQuery()) { rs.next(); check(l, "prepared {fn LOCATE(?, ?)} = 2", rs.getInt(1) == 2); }
+                }
                 check(l, "nativeSQL", "SELECT NOW()".equals(c.nativeSQL("SELECT {fn NOW()}")));
                 s.setEscapeProcessing(false);
                 try { s.executeQuery("SELECT {fn UCASE('a')}"); check(l, "escapes off: server refuses the brace", false); }
