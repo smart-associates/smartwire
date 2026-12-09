@@ -122,6 +122,9 @@ jobs:
           python test/unload_datestyle_keepalive_466_test.py
           python test/nofrom_varbinary_672_test.py
           python test/hostile_frames_739_test.py
+          python test/reset_mid_query_744_test.py
+          python test/tls_option_values_751_test.py
+          python test/verify_level_752_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |

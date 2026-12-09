@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.22"
+__version__ = "0.3.23"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -757,7 +757,19 @@ class Connection:
     async def _send(self, payload: bytes) -> None:
         # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
         self._w.write(struct.pack(">i", len(payload) + 4) + payload)
-        await self._w.drain()
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """Flush the written bytes. Every send on the session socket must
+        use this, never self._w.drain() directly."""
+        try:
+            await self._w.drain()
+        except ConnectionError as e:
+            # #744: the server or the network reset the link before or during
+            # the send (an appliance restart, a firewall). The client closed
+            # nothing. Same handling as a reset during a read.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost while sending: {e}") from e
 
     async def _read_n(self, n: int) -> bytes:
         try:
@@ -767,6 +779,13 @@ class Connection:
             # cause, so the log does not blame the client for the close.
             self._abandon(peer_closed=True)    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
+        except ConnectionError as e:
+            # #744: a TCP reset (an appliance restart, a firewall) is also a
+            # close by the server or the network, not by the client. Raise
+            # the driver's error class, so that the caller's SmartWireError
+            # handler catches it, and log the real cause.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost mid-message: {e}") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
@@ -902,7 +921,7 @@ class Connection:
 
     async def _write_lp(self, payload: bytes) -> None:
         self._w.write(struct.pack(">i", len(payload)) + payload)
-        await self._w.drain()
+        await self._drain()
 
     async def _read_lp(self) -> bytes:
         n = await self._read_i32()
@@ -1311,7 +1330,7 @@ class Connection:
             await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
                                   "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
-        await self._w.drain()
+        await self._drain()
 
         # #156: multi-statement SQL sends T/D/C for each statement before one
         # 'Z'. A CommandComplete 'C' ends one statement: it closes the
@@ -2015,7 +2034,7 @@ class Connection:
         target = self._checked_ext_path(path)
         f = self._open_ext_append(target)
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
-        await self._w.drain()
+        await self._drain()
         return f
 
     async def _ext_unload_data(self, f) -> None:
@@ -2043,7 +2062,7 @@ class Connection:
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
         self._w.write(struct.pack(">i", 1))       # client version = 1
-        await self._w.drain()
+        await self._drain()
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
@@ -2103,11 +2122,11 @@ class Connection:
                 if not data:
                     break                         # EOF (#71: never spin on b"")
                 self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
-                await self._w.drain()
+                await self._drain()
                 if len(data) < block:
                     break                         # short block = EOF
         self._w.write(struct.pack(">i", _EXTAB_DONE))
-        await self._w.drain()
+        await self._drain()
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
         # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
@@ -2124,7 +2143,7 @@ class Connection:
         path, the errno) stays in the local error: sent to a hostile server it
         would let that server probe the client file system (#51)."""
         self._w.write(_EXTAB_ERROR_FRAME)
-        await self._w.drain()
+        await self._drain()
         await self._start_load_guard()
 
     async def _start_load_guard(self) -> None:
@@ -2504,6 +2523,39 @@ def _forward_secret(protocol: str, cipher: str) -> bool:
     return c.startswith(("ECDHE-", "DHE-", "EDH-"))
 
 
+def _check_tls_options(ssl_verify, ssl_root_cert):
+    """#751: check ssl_verify and ssl_root_cert before any network I/O and
+    return them normalised as (mode, root_cert).
+
+    Before, an empty value read as "not set": ssl_root_cert="" or
+    ssl_verify="" (a config file with an unset variable) gave a TLS session
+    with NO certificate check, and the caller did not know. A bool raised a
+    raw AttributeError. A wrong value must fail, never weaken the check, so
+    only None means "not set"."""
+    if ssl_verify is None:
+        mode = "none"
+    elif isinstance(ssl_verify, str) and ssl_verify.strip().lower() in ("none", "ca", "full"):
+        mode = ssl_verify.strip().lower()
+    else:
+        raise SmartWireError(
+            f'ssl_verify must be "none", "ca" or "full" (got {ssl_verify!r}); no connection'
+            ' was opened. Use "ca" with ssl_root_cert for a self-signed appliance'
+            ' certificate.')
+    root = ssl_root_cert
+    if root is not None:
+        if isinstance(root, _os.PathLike):
+            root = _os.fspath(root)
+        if not isinstance(root, str) or not root.strip():
+            raise SmartWireError(
+                f"ssl_root_cert must be the path of a PEM file, or None for no certificate"
+                f" (got {ssl_root_cert!r}); no connection was opened")
+        # Naming a certificate to trust and then not verifying against it is
+        # never what anyone means, so a root cert on its own implies "ca".
+        if mode == "none":
+            mode = "ca"
+    return mode, root
+
+
 def _build_ssl_context(ssl_verify, ssl_root_cert):
     """Build the client SSL context for the requested verification mode."""
     mode = (ssl_verify or "none").strip().lower()
@@ -2666,6 +2718,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       full -- "ca" plus hostname/IP checking.
     ssl_root_cert: PEM file holding the appliance certificate or its CA;
       setting it implies ssl_verify="ca" (never "full").
+    A certificate check needs TLS (#752): with security_level=0 the
+      driver asks for TLS as level 2 does; security_level=1 raises
+      SmartWireError before any network I/O. An empty or non-text value of
+      either option raises SmartWireError (#751); None means "not set".
 
     local_data_dir (GH #5): confine external-table local file I/O to this
       directory. None (the default) leaves behaviour unchanged. Honest threat
@@ -2744,6 +2800,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
     tcp_keepalive = _keepalive_flag(tcp_keepalive)
+    # #751: an empty or a non-text TLS option must fail here, never turn
+    # the certificate check off.
+    ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
@@ -2754,6 +2813,21 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # the option would refuse a server that offers TLS. Ask for TLS, as
         # level 2 ("prefer secured") does.
         security_level = 2
+    if ssl_verify != "none":
+        # #752: a certificate check (ssl_verify "ca"/"full", or ssl_root_cert,
+        # which implies "ca") needs a TLS session. Before, the driver sent
+        # level 0 or 1, the server correctly answered 'N', and the error
+        # blamed an on-path attacker. Level 1 contradicts the check: refuse
+        # before any network I/O. Level 0 asks for TLS, as level 2 does (the
+        # same rule as #134 above and JDBC #463). The 'N' guard in _login
+        # still refuses cleartext, so this never weakens the check.
+        if security_level == 1:
+            raise SmartWireError(
+                f"ssl_verify={ssl_verify}{' with ssl_root_cert' if ssl_root_cert else ''} needs"
+                " TLS, but security_level=1 allows only cleartext; use security_level 2 or 3,"
+                " or remove the certificate options. No connection was opened.")
+        if security_level == 0:
+            security_level = 2
     reader, writer = await asyncio.open_connection(host, port)
     c = None
     try:
