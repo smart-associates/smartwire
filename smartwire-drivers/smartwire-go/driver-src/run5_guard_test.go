@@ -32,7 +32,7 @@ func TestNonFiniteFloatRefusedAndNoQuerySent(t *testing.T) {
 		}
 	}
 	q, err := nzInterpolate("SELECT ?", []driver.Value{12.5})
-	if err != nil || q != "SELECT  12.5" {
+	if err != nil || q != "SELECT  CAST('12.5' AS DOUBLE PRECISION)" {
 		t.Fatalf("finite control: %q %v", q, err)
 	}
 }
