@@ -82,6 +82,26 @@ def _json_schema(oid: int) -> Dict[str, Any]:
     return {"type": ["null", "string"]}
 
 
+def _sized(schema: Dict[str, Any], col: Any) -> Dict[str, Any]:
+    """#577: add the declared size of the column, when the driver sent it.
+    NUMERIC(p,s) gets x-precision and x-scale (JSON Schema validators
+    ignore unknown keys; the smartwire targets create NUMERIC(p,s) from
+    them). A character column gets maxLength."""
+    p, s, n = (getattr(col, "precision", None), getattr(col, "scale", None),
+               getattr(col, "length", None))
+    if p is not None and s is not None:
+        schema["x-precision"], schema["x-scale"] = p, s
+    elif n is not None and "string" in schema.get("type", []) and "format" not in schema:
+        schema["maxLength"] = n
+    return schema
+
+
+def _schema_props(res) -> Dict[str, Any]:
+    """#577: one JSON Schema property per result column, with sizes."""
+    info = getattr(res, "column_info", None) or [None] * len(res.columns)
+    return {col: _sized(_json_schema(oid), ci) for (col, oid), ci in zip(res.columns, info)}
+
+
 class _ExactNumber(str):
     """The NPS text of a NUMERIC value. _emit writes it as a bare JSON
     number with all its digits. A float keeps only 17 digits, so
@@ -255,7 +275,7 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         try:
             for s in _streams(cfg):
                 res = await c.query(_probe_sql(s["sql"]))
-                props = {col: _json_schema(oid) for col, oid in res.columns}
+                props = _schema_props(res)
                 streams.append({
                     "name": s["name"],
                     "json_schema": {"type": "object", "properties": props},
@@ -370,13 +390,30 @@ def _column_types(props: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
     return {c: _sql_type(p, default) for c, p in props.items()}
 
 
+def _declared_numeric(prop: Dict[str, Any]) -> Optional[str]:
+    """#577: "numeric(p,s)" from the x-precision and x-scale keys that
+    tap-smartwire and source-smartwire write for an NPS NUMERIC(p,s).
+    None when the schema has no valid pair: the column is then numeric(38,10)."""
+    p, s = prop.get("x-precision"), prop.get("x-scale")
+    if (isinstance(p, int) and isinstance(s, int) and not isinstance(p, bool)
+            and not isinstance(s, bool) and 1 <= p <= 38 and 0 <= s <= p):
+        return "numeric(%d,%d)" % (p, s)
+    return None
+
+
+def _numeric_scale(typ: str) -> Optional[int]:
+    """#577: the scale of a "numeric(p,s)" column type, else None."""
+    m = _re.match(r"^numeric\((\d+),(\d+)\)$", typ)
+    return int(m.group(2)) if m else None
+
+
 def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
     t = _base_type(prop)
     fmt = prop.get("format")
     if t == "integer":
         return "bigint"
     if t == "number":
-        return _NUM_TYPE
+        return _declared_numeric(prop) or _NUM_TYPE
     if t == "boolean":
         return "boolean"
     if fmt == "date":
@@ -419,14 +456,14 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
     silence and never puts a long value into the error text."""
     if v is None:
         return None
-    if typ == _NUM_TYPE and not isinstance(v, bool):
+    scale = _numeric_scale(typ)          # #577: the column's own scale
+    if scale is not None and not isinstance(v, bool):
         d = _decimal.Decimal(str(v))
-        # The default context has 28 digits; NUMERIC(38,10) needs 38.
-        ctx = _decimal.Context(prec=100)
-        if d.is_finite() and d != d.quantize(_decimal.Decimal(1).scaleb(-_NUM_SCALE),
-                                              context=ctx):
+        ctx = _decimal.Context(prec=100)   # NUMERIC(38,x) needs 38 digits
+        if d.is_finite() and d != d.quantize(
+                _decimal.Decimal(1).scaleb(-scale), context=ctx):
             raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
-                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+                             f"{scale} decimal places of {typ}")
         return d
     if typ == "timestamp" and isinstance(v, str):
         return _to_nps_timestamp(v)

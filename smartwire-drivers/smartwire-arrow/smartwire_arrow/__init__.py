@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
         "smartwire-python-async"))
     import smartwire_async
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow"]
 
@@ -183,6 +183,11 @@ async def _fetch(host: str, database: str, user: str, password: str,
     try:
         res = (await conn.query_params(sql, params) if params
                else await conn.query(sql))
+        # #577: (name, oid, precision, scale), so NUMERIC(p,s) maps to
+        # decimal128(p,s). An older driver has no column_info: 2 items.
+        info = getattr(res, "column_info", None)
+        if info and len(info) == len(res.columns):
+            return [(c.name, c.type_oid, c.precision, c.scale) for c in info], res.rows
         return res.columns, res.rows
     finally:
         await conn.close()
@@ -192,8 +197,14 @@ def _to_table(columns, rows) -> pa.Table:
     """Build a typed pyarrow.Table from the driver's (columns, rows)."""
     arrays = []
     names = []
-    for c, (name, oid) in enumerate(columns):
+    for c, column in enumerate(columns):
+        name, oid = column[0], column[1]
         typ = _arrow_type(oid)
+        # #577: the declared NUMERIC(p,s), when the driver sent it.
+        exact = (oid == _OID_NUMERIC and len(column) >= 4 and column[2] is not None
+                 and column[3] is not None and 1 <= column[2] <= 38)
+        if exact:
+            typ = pa.decimal128(column[2], column[3])
         try:
             col = [_parse(oid, row[c]) for row in rows]
         except ValueError as e:
@@ -208,10 +219,14 @@ def _to_table(columns, rows) -> pa.Table:
             continue
         try:
             arrays.append(pa.array(col, type=typ))
-        except (pa.ArrowInvalid, pa.ArrowTypeError):
-            # Numeric scale/precision can vary per column; fall back to a
-            # string column rather than lose the query. (A future refinement
-            # is to derive decimal scale from atttypmod.)
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+            if exact:
+                # #577: the declared type holds every value; a failure here
+                # is a defect, never a silent string column.
+                raise ValueError("smartwire_arrow: column %r NUMERIC(%d,%d): %s"
+                                 % (name, column[2], column[3], e)) from e
+            # No declared size (a driver before #577): a value that does not
+            # fit decimal128(38,10) gives a string column, not a lost query.
             arrays.append(pa.array([None if v is None else str(v) for v in col],
                                    type=pa.string()))
         names.append(name)
