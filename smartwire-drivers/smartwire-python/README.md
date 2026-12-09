@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.36`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.48`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
@@ -58,6 +58,17 @@ when your SQL text sends them.
   statements after it commit at once, and the driver warns.
 - NPS refuses `GROOM` and `GENERATE STATISTICS` inside a transaction. NPS
   runs every transaction as SERIALIZABLE.
+
+## Large results stream (#408)
+
+`execute()` returns after the first batch of rows (`cursor.fetch_size`,
+default 1000). Each fetch reads the next batch from the socket, so memory
+does not grow with the result. Set `cursor.fetch_size = 0` to read the
+whole result in `execute()`. A new statement, `commit()` or `rollback()` on
+the connection reads the rest of an open result first. The rows of another
+cursor stay readable, in memory. An error after rows raises at the fetch
+that meets it. One thread at a time may use the connection, also while a
+result is open. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
 
 ## Multi-statement SQL and `nextset()`
 
@@ -169,7 +180,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.36-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.48-py3-none-any.whl
 ```
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
@@ -226,12 +237,46 @@ interval with `SIO_KEEPALIVE_VALS` and cannot set the count (Windows uses
 the statement raises, and a COMMIT in flight raises
 `CommitOutcomeUnknownError`.
 
+## Behaviour changes in 0.2.9
+
+These changes alter what your code receives. Read them before you upgrade.
+
+- **Table results are typed (#342).** For a query on a table, NUMERIC, DATE,
+  TIME and TIMESTAMP columns return `Decimal`, `date`, `time` and `datetime`,
+  as a query with no table does. Before, a table gave strings. Connect with
+  `text_values=True` to get the old strings. `cursor.description` has seven
+  items. NCHAR(n) is padded to n characters in every mode (#376).
+- **BC dates (#340).** A DATE or TIMESTAMP keeps a four-digit year and the
+  ` BC` marker. A BC value in typed mode raises `DataError`, not a wrong AD
+  date. The years 1 to 99 come back as real dates.
+- **VARBINARY and ST_GEOMETRY return `bytes` (#341).** All 256 byte values
+  stay intact. Before, the driver decoded them as text.
+- **Error classes (#337, #409).** A server error maps to a PEP 249 class with
+  a `sqlstate`, and the NUL byte at the end of the text is gone. A failed
+  login is `OperationalError` (28P01). Input format, numeric overflow,
+  invalid date, square root of a negative number and log of zero are
+  `DataError`.
+- **Cursor rules (#407).** `arraysize` stays set after `clear()`. A negative
+  fetch size raises `ProgrammingError`. A closed cursor or connection raises
+  `InterfaceError`.
+- **TIMETZ keeps its offset (#375).** A table value reads as `23:59:59+00`,
+  as a query with no table does.
+- **Parameters (#406).** A timezone-aware `datetime` parameter raises
+  `InterfaceError`, so that the offset is never lost without notice. `pandas.NaT` binds as
+  NULL.
+- **Negative INTERVAL (#489).** A negative INTERVAL from a table keeps its
+  sign (`-3 mons`, `-00:00:01`).
+- **Logs (#343, #392).** The DEBUG log holds no bound value and no result
+  value, only types and lengths.
+- **Streaming (#408).** `execute()` returns after the first batch of rows. See
+  "Large results stream".
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.36.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.48.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`); `kerberos.py` is a wholly new file;

@@ -160,9 +160,10 @@ public sealed class SmartWireConnection : DbConnection
             Wire.TcpKeepAlive = tka switch
             {
                 null or "" => true,
-                _ when tka.Equals("true", StringComparison.OrdinalIgnoreCase) => true,
-                _ when tka.Equals("false", StringComparison.OrdinalIgnoreCase) => false,
-                _ => throw new SmartWireException("connection string: TcpKeepalive must be true or false"),
+                // #450: the same words as every driver, in any case.
+                _ when tka.Trim().ToLowerInvariant() is "true" or "1" or "yes" or "on" => true,
+                _ when tka.Trim().ToLowerInvariant() is "false" or "0" or "no" or "off" => false,
+                _ => throw new SmartWireException("connection string: TcpKeepalive must be true or false (true/false/1/0/yes/no/on/off)"),
             };
             Wire.TcpKeepAliveIdle = ParseIntKey(p, "tcpkeepaliveidle", "TcpKeepaliveIdle", 60, 1, 32767,
                 "TcpKeepaliveIdle must be a whole number of seconds from 1 to 32767");
@@ -620,6 +621,41 @@ public sealed class SmartWireConnection : DbConnection
     /// tag for it).</summary>
     internal static List<string> StatementKeywords(string sql)
     {
+        var kws = new List<string>();
+        foreach (var p in StatementParts(sql))
+        {
+            if (IsBlankOrComment(p)) continue;
+            kws.Add(FirstKeyword(p));
+        }
+        return kws;
+    }
+
+    /// <summary>#488: the refusal text for a SQL SET DATESTYLE.</summary>
+    internal const string DatestyleRefused =
+        "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in the ISO style only, "
+        + "and another DateStyle makes it decode dates wrongly (#488); format a date in SQL with TO_CHAR";
+
+    /// <summary>#488: true when a statement of the text is SET [SESSION |
+    /// LOCAL] DATESTYLE. The driver sets DateStyle ISO at connect and parses
+    /// ISO date text only, so another style breaks every later date read.
+    /// </summary>
+    internal static bool SetsDatestyle(string sql)
+    {
+        if (sql.IndexOf("DATESTYLE", StringComparison.OrdinalIgnoreCase) < 0) return false;
+        foreach (var p in StatementParts(sql))
+        {
+            if (KeywordFrom(p, 0, out int e) != "SET") continue;
+            string w = KeywordFrom(p, e, out int e2);
+            if (w is "SESSION" or "LOCAL") w = KeywordFrom(p, e2, out _);
+            if (w == "DATESTYLE") return true;
+        }
+        return false;
+    }
+
+    /// <summary>The statements of a SQL text, split at ';' outside quotes,
+    /// comments and procedure bodies.</summary>
+    private static List<string> StatementParts(string sql)
+    {
         var parts = new List<string>();
         int start = 0, i = 0, n = sql.Length;
         bool inBody = false;
@@ -659,13 +695,7 @@ public sealed class SmartWireConnection : DbConnection
             else i++;
         }
         parts.Add(sql[start..]);
-        var kws = new List<string>();
-        foreach (var p in parts)
-        {
-            if (IsBlankOrComment(p)) continue;
-            kws.Add(FirstKeyword(p));
-        }
-        return kws;
+        return parts;
     }
 
     /// <summary>#290: NPS accepts nested comments, so a comment ends at the

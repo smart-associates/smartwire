@@ -115,7 +115,10 @@ public class SmartWireDriver implements Driver {
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
     public static Params parse(String url, Properties info) throws SQLException {
         if (url == null || !url.startsWith(URL_PREFIX + "//")) {
-            throw new SQLException("Invalid Netezza JDBC URL: " + url);
+            // #509: never echo the URL. Its query string and user-info can hold
+            // a password, and pools and tools log this message.
+            throw new SQLException("Invalid Netezza JDBC URL: it must start with "
+                + URL_PREFIX + "//host[:port]/database (the URL is not shown)", "08001");
         }
         Params p = new Params();
         String rest = url.substring((URL_PREFIX + "//").length());
@@ -125,10 +128,21 @@ public class SmartWireDriver implements Driver {
         int slash = rest.indexOf('/');
         String hostPort = slash >= 0 ? rest.substring(0, slash) : rest;
         if (slash >= 0 && slash + 1 < rest.length()) p.database = rest.substring(slash + 1);
+        // #509: the user:password@host form is not supported. Refuse it with a
+        // fixed text, because the part before '@' can be a password.
+        if (hostPort.indexOf('@') >= 0) {
+            throw new SQLException("Invalid Netezza JDBC URL: the user:password@host form is not"
+                + " supported; give user and password as properties (the URL is not shown)", "08001");
+        }
         int colon = hostPort.indexOf(':');
         if (colon >= 0) {
             p.host = hostPort.substring(0, colon);
-            p.port = Integer.parseInt(hostPort.substring(colon + 1));
+            // #509: NumberFormatException text holds the input; keep no cause.
+            try { p.port = Integer.parseInt(hostPort.substring(colon + 1)); }
+            catch (NumberFormatException e) {
+                throw new SQLException("Invalid Netezza JDBC URL: the port is not a number"
+                    + " (the URL is not shown)", "08001");
+            }
         } else if (!hostPort.isEmpty()) {
             p.host = hostPort;
         }
@@ -342,6 +356,8 @@ public class SmartWireDriver implements Driver {
             // here would make every pinned connection fail on the name check.
             case "localDataDir": p.localDataDir = v; break;
             case "sslRootCert":
+                // #463: an empty value (a tool template) is "not set".
+                if (v == null || v.isEmpty()) { p.sslRootCert = null; break; }
                 p.sslRootCert = v;
                 if ("none".equals(p.sslVerify)) p.sslVerify = "ca";
                 break;

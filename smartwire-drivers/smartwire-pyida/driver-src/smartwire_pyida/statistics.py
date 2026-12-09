@@ -32,6 +32,16 @@ Statistics module for IdaDataFrames
 """
 
 
+def _as_row(value):
+    """
+    Smart Associates (#436): one list value for each column. One column gives
+    a scalar, and a string is a scalar, not a sequence of characters.
+    """
+    if isinstance(value, six.string_types) or not hasattr(value, "__iter__"):
+        return [value]
+    return list(value)
+
+
 def _numeric_stats(idadf, stat, columns):
     """
     Compute various stats from one or several numerical columns of an IdaDataFrame.
@@ -148,35 +158,36 @@ def _get_percentiles(idadf, percentiles, columns):
         indexes = [float(x) * float(nb_not_missing - 1) + 1 for x in percentiles]
         low = [math.floor(x) for x in indexes]
         high = [math.ceil(x) for x in indexes]
-        tuplelist = []
-        i = 0
-        for flag in [((x + 1) == y) for x, y in zip(low, high)]:
-            if flag:
-                tuplelist.append((i, i + 1))
-                i += 2
-            else:
-                tuplelist.append((i, i))
-                i += 1
-        unique = low + high
-        unique = set(unique)
-        unique = sorted(unique)
-        unique = [str(x) for x in unique]
-        indexes_string = ",".join(unique)
+        # Smart Associates (#436): a row number can serve two percentiles on a
+        # small table, so the rows are looked up by number. Upstream paired
+        # the rows by position in a list of unique numbers and raised
+        # IndexError when two percentile windows shared a row.
+        wanted = sorted(set(low + high))
+        indexes_string = ",".join(str(x) for x in wanted)
         qcol = quote_identifier(column)
+        if nb_not_missing < 1:
+            # No value, no percentile and no query. Say NaN, as pandas does.
+            data[column] = [np.nan for _ in percentiles]
+            continue
+        # ORDER BY rn: without it the appliance may return the rows in any
+        # order (NPS 7.2 returned them reversed), and a percentile then reads
+        # the wrong value.
         df = idadf.ida_query("(SELECT " + qcol + " AS " + qcol + " FROM (SELECT " +
                              "ROW_NUMBER() OVER(ORDER BY " + qcol + ") as rn, " +
                              qcol + " FROM (SELECT * FROM " + name +
                              " WHERE " + qcol + " IS NOT NULL " +
-                             ") AS T1) AS T2 WHERE rn  in(" + indexes_string + "))")
+                             ") AS T1) AS T2 WHERE rn  in(" + indexes_string +
+                             ") ORDER BY rn)")
 
-        # indexvalues = list(df[df.columns[0]])
         indexvalues = list(df)
-        # import pdb ; pdb.set_trace()
-        # print(tuplelist)
-        # print(indexvalues)
-        indexfinal = [(float(str(indexvalues[x[0]])) + float(str(indexvalues[x[1]]))) / 2 for x in tuplelist]
-        new_data = pd.DataFrame(indexfinal)
-        data[column] = (new_data.T).values[0]
+        if len(indexvalues) != len(wanted):
+            raise RuntimeError(
+                "percentile query for column %s returned %d rows, expected %d"
+                % (column, len(indexvalues), len(wanted)))
+        by_row = dict(zip(wanted, indexvalues))
+        indexfinal = [(float(str(by_row[lo])) + float(str(by_row[hi]))) / 2
+                      for lo, hi in zip(low, high)]
+        data[column] = indexfinal
 
     percentile_names = [x for x in percentiles]
     data.index = percentile_names
@@ -599,15 +610,15 @@ def describe(idadf, percentiles=[0.25, 0.50, 0.75]):
             data.append(_categorical_stats(idadf, "top", columns))
             data.append(_categorical_stats(idadf, "freq", columns))
     else:
-        data.append(_numeric_stats(idadf, "count", columns))
-        data.append(_numeric_stats(idadf, "mean", columns))
-        data.append(_numeric_stats(idadf, "std", columns))
-        data.append(_numeric_stats(idadf, "min", columns))
+        for stat in ("count", "mean", "std", "min"):
+            data.append(_as_row(_numeric_stats(idadf, stat, columns)))
         if percentiles is not None:
             perc = (_get_percentiles(idadf, percentiles, columns))
-            for tup in perc.itertuples(index=False):
-                data.append(tup)
-        data.append(_numeric_stats(idadf, "max", columns))
+            # Smart Associates (#436): plain lists. itertuples() gave
+            # namedtuples, which became the cell value when there was one column.
+            for row in perc.values.tolist():
+                data.append(row)
+        data.append(_as_row(_numeric_stats(idadf, "max", columns)))
 
     data = pd.DataFrame(data)
     data.columns = columns
@@ -714,6 +725,29 @@ def cov(idadf, other=None):
     return result_df
 
 
+def _check_function_installed(idadb, function_name, probe_query):
+    """
+    Raise NotImplementedError when a Netezza aggregate is not installed.
+
+    Smart Associates (#542): the check used to count rows in _V_OBJECT. A
+    least-privilege user cannot read that system table, so the check failed
+    with a permission error before the statistic ran. The probe now calls the
+    function with constant arguments. Any user may call it.
+
+    Only a "does not exist" answer means the function is missing. Any other
+    error, such as a permission error, is raised as it is. A failed probe must
+    never read as a missing or a present function.
+    """
+    try:
+        idadb.ida_scalar_query(probe_query)
+    except Exception as e:
+        message = str(e).lower()
+        if function_name.lower() in message and "does not exist" in message:
+            raise NotImplementedError(
+                "The %s function is not installed on the Netezza database." % function_name)
+        raise
+
+
 def cov_old(idadf, other=None):
     """
     See IdaDataFrame.cov
@@ -723,9 +757,7 @@ def cov_old(idadf, other=None):
 
     # check if the covariance function is installed on the Netezza system
     if idadf._idadb._is_netezza_system():
-        covar_query = "SELECT count(*) from _V_OBJECT  where OBJNAME like 'COVAR_SAMP#%' AND OBJDB = CURRENT_DB"
-        if idadf._idadb.ida_scalar_query(covar_query) == 0:
-            raise NotImplementedError("The COVAR_SAMP function is not installed on the Netezza database.")
+        _check_function_installed(idadf._idadb, "COVAR_SAMP", "SELECT COVAR_SAMP(1, 2)")
 
     columns = idadf._get_numerical_columns()
     if len(columns) < 2:
@@ -860,9 +892,7 @@ def corr_old(idadf, features=None, ignore_indexer=True):
 
     # check if the corr function is installed on the Netezza system
     if idadf._idadb._is_netezza_system():
-        corr_query = "SELECT count(*) from _V_OBJECT  where OBJNAME like 'CORR#%' AND OBJDB = CURRENT_DB"
-        if idadf._idadb.ida_scalar_query(corr_query) == 0:
-            raise NotImplementedError("The CORR function is not installed on the Netezza database.")
+        _check_function_installed(idadf._idadb, "CORR", "SELECT CORR(1, 2)")
 
     numerical_columns = idadf._get_numerical_columns()
     if len(numerical_columns) < 2:
@@ -1001,11 +1031,12 @@ def ida_min(idadf):
     """
     See idadataFrame.min
     """
-    na_tuple = _get_number_of_nas(idadf, idadf.columns)
     min_tuple = _numeric_stats(idadf, "min", idadf.columns)
-    if not hasattr(min_tuple, "__iter__"): min_tuple = (min_tuple,)  # dirty fix
-    min_list = [np.nan if ((y > 0) and not isinstance(x, Number))
-                else x for x, y in zip(min_tuple, na_tuple)]
+    min_tuple = _as_row(min_tuple)
+    # Smart Associates (#436): SQL MIN ignores NULL, so a non-numeric
+    # result with NULLs in the column is a real value. Upstream turned it
+    # into NaN. NaN stays only when no value exists.
+    min_list = [np.nan if x is None else x for x in min_tuple]
     min_tuple = tuple(min_list)
     result = pd.Series(min_tuple)
     result.index = idadf.columns
@@ -1020,11 +1051,12 @@ def ida_max(idadf):
     """
     See idadataFrame.max
     """
-    na_tuple = _get_number_of_nas(idadf, idadf.columns)
     max_tuple = _numeric_stats(idadf, "max", idadf.columns)
-    if not hasattr(max_tuple, "__iter__"): max_tuple = (max_tuple,)  # dirty fix
-    max_list = [np.nan if ((y > 0) and not isinstance(x, Number))
-                else x for x, y in zip(max_tuple, na_tuple)]
+    max_tuple = _as_row(max_tuple)
+    # Smart Associates (#436): SQL MAX ignores NULL, so a non-numeric
+    # result with NULLs in the column is a real value. Upstream turned it
+    # into NaN. NaN stays only when no value exists.
+    max_list = [np.nan if x is None else x for x in max_tuple]
     max_tuple = tuple(max_list)
     result = pd.Series(max_tuple)
     result.index = idadf.columns

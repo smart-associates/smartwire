@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.36`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.48`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.36-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.48-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,60 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.48 (December 2026) — SET DATESTYLE refused, relative unload name, tcp_keepalive values (#488, #466, #450)
+
+- #488: `cursor.execute()` refuses `SET DATESTYLE` (also `SET SESSION DATESTYLE` and inside a statement list) with `NotSupportedError` before it sends anything. The driver reads ISO date text only; after another style a DATE or TIMESTAMP without a table came back as `str`. Upstream: nzpy 76434bb `core.py:1322-1327`.
+- #466: with `local_data_dir`, a relative external-table file name resolves against `local_data_dir`, not the process working directory. An unload replaces an existing file (all drivers now do the same).
+- #450: `tcp_keepalive` accepts a bool or `true/false/1/0/yes/no/on/off` (any case). Before, `'no'` turned keepalive on. Any other value raises `ProgrammingError` before a socket opens.
+
+## smart.47 (December 2026) — timedelta, Interval and the PG wrapper types bind as parameters (#492)
+
+- #492: a `datetime.timedelta` or a `smartwire.Interval` parameter renders as a typed literal (`interval '0 days -23:59:55'`, `interval '-3 mons 2 days 00:00:01'`). `PGJson` and `PGJsonb` render as the quoted JSON text, `PGEnum` and `PGTsvector` as the quoted text, with the same quote and NUL guard as `str`. `PGJson(value)` is the typed form of `json.dumps(value)` for a dict (#480). NPS 7.2 has no JSON type: cast where the server has one. Before, `execute()` refused all of them. Upstream: nzpy 76434bb `nzpy/core.py:1793` rendered them with `str(arg)` unquoted (invalid SQL).
+
+## smart.46 (December 2026) — per-connection log file and level (#563)
+
+- #563: the log level, the propagate choice (`LogOptions.Inherit`) and the `LogOptions.Logfile` handler belong to each connection. `close()`, and a failed connect, close the log file. Before, every connect added a `RotatingFileHandler` to the logger that all connections to one database share, and nothing removed it: one file descriptor per connection, and each record written once per earlier connection. The last connection's level also changed all the others. `connection.log` keeps `debug()`, `info()`, `warning()`, `setLevel()`, `addHandler()` and `removeHandler()`.
+
+## smart.45 (December 2026) — the default sets no DEBUG level (#567)
+
+- #567: `connect()` has `logLevel=-1` as the default (`None` also works) and sets no level, so the driver logger follows the application's logging configuration. Before, the default `logLevel=0` set DEBUG, and every SQL text reached the application's handlers also when the application logged at WARNING. An explicit `logLevel` (0 = DEBUG, 1 = INFO, 2 = WARNING, or a `logging` level) still sets the level. The `smartwire` logger has a `NullHandler`.
+
+## smart.44 (December 2026) — no notice or error text in the DEBUG log (#495)
+
+- #495: the DEBUG log writes the length (and the SQLSTATE for an error) of each server notice and error, not the text. RAISE NOTICE, RAISE EXCEPTION and conversion errors carry row and bound values, as #343 and #392. The full text stays in `cursor.notices` and in the exception. A notice in `cursor.notices` has no trailing newline. Upstream: nzpy 76434bb `core.py:1879`, `1966`, `1975`.
+
+## smart.43 (December 2026) — no password on the connection object (#511)
+
+- #511: `Connection.password` is gone. The password goes to the handshake as an argument only. Before, the attribute held it for the life of the object, also after `close()`, and nothing read it after the login.
+
+## smart.42 (December 2026) — a dict parameter is refused (#480)
+
+- #480: a `dict` parameter raises `NotSupportedError` and nothing is sent. Before, the driver stored the Python repr (`{'a': 1}`), which is not JSON. Pass `json.dumps(value)` for JSON text. Upstream: nzpy 76434bb `core.py:1781`. The negative INTERVAL month sign of #480 is fixed under #489.
+
+## smart.41 (December 2026) — overflow, precision, log and NaN errors are DataError (#491)
+
+- #491: four new rows in `error-rules.json` (rule_order 56, 57, 78, 79): `overflow in N bit arithmetic` (8, 16, 32, 64) and `Precision range error` give `DataError` 22003, `can't take log of a negative number` gives 2201E, `Float8 result is a NaN` gives 22000. Before, they were `ProgrammingError` with no SQLSTATE. The texts are live-proven on NPS 7.2 and 11.2. Upstream: nzpy 76434bb raises ProgrammingError for every server error; the rule table is our design (#337).
+
+## smart.40 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
+
+- #490: a query with no FROM gives BYTEINT (OID 2500) as `int` and VARBINARY (OID 2568) and a hex literal (OID 2569, for example `SELECT ?` with `bytes`) as `bytes`, in both `text_values` modes, as the table path does. Before, they were `str` (`'5'`, `"X'00FF27'"`). A server text that is not `X'..'` raises `InterfaceError`. Note: on this path NPS sends `'-inf'::float8` as `Infinity`; the driver cannot correct the server text. Upstream: nzpy 76434bb `nzpy/core.py:1336-1337`.
+
+## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
+
+- #489: an INTERVAL column from a table now gives the same text as the server (`iv::varchar`). Before, the month and time parts were split with a floor division, so `-3 mons` read as `9 mons` and `-00:00:01` read as `-1 day +23:59:59`. The time part is now always `HH:MM:SS` with the fraction only when it is not zero (`01:00:00`, not `01:00`), as the server writes it. Upstream: nzpy 76434bb `nzpy/core.py:2933-2934`.
+
+## smart.39 (December 2026) — cancel is an OperationalError; query_timeout is checked (#448)
+
+- #448: a statement that `cancel()` stops raises `ServerOperationalError` (an `OperationalError`, SQLSTATE 57014, rule 120 of `error-rules.json`; it is also a `ProgrammingError` for one release, as the other #337 classes). `connection.query_timeout` and `cursor.query_timeout` must be a finite number of seconds in the range of the `query_timeout` catalog row (0 to 2147483; 0 means no limit). Another value raises `ProgrammingError` at `execute()`, and nothing is sent. The timeout message names its source: `cursor.query_timeout`, `connection.query_timeout` or the session setting.
+
+## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
+
+- #446: a read timeout, a reset or a Kerberos failure in the login phase raises `OperationalError` (the original exception is `__cause__`). A socket timeout or a lost link during `execute()` or a fetch raises `OperationalError`. A `ca_certs` file that cannot be read raises `InterfaceError` and never falls back to cleartext. `port` that is not an integer from 1 to 65535, or an infinite `timeout`, raises `ProgrammingError` before a socket opens. `database=None` sends an empty name, and the server reason ("No database name specified.") is in the error, as for an empty user name. Upstream: nzpy 76434bb `handshake.py:294`, `core.py:1520`, `core.py:1171`, `handshake.py:516`.
+
+## smart.37 (December 2026) — results stream from the socket (#408)
+
+- #408: `execute()` returns after the first batch of rows. `fetchone()`, `fetchmany()`, `fetchall()` and iteration read the next batch from the socket when they need it. The memory stays bounded by the batch, not by the result. `cursor.fetch_size` (default `smartwire.core.FETCH_SIZE`, 1000 rows) sets the batch; 0 reads the whole result in `execute()`, as before. An error that the server sends after rows raises at the fetch that meets it. A new statement, `commit()` or `rollback()` reads the rest of an open result first: the rows of the same cursor are discarded, the rows of another cursor stay in memory. `close()` of the connection cancels an open result and drains it to ReadyForQuery (#188). A `query_timeout` also counts the time while the application reads. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time. Upstream: nzpy 76434bb `core.py` lines 2264 and 2567 buffer every row before `execute()` returns.
 
 ## smart.36 (December 2026) — NCHAR padded in every mode (#376)
 

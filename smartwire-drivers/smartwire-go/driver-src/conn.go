@@ -460,6 +460,11 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 	}
 	root, _ = filepath.Abs(root)
 
+	// #466: a relative name resolves against localdatadir, not the process
+	// working directory. All drivers use the same rule.
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
 	base := filepath.Base(candidate)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		cn.extRefuse(fmt.Sprintf("external-table path refused: the server asked for %q, "+
@@ -748,7 +753,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #226: NewConnector checks this too; a Connector made in another way
 	// must not reach the dial with an unknown key, an invalid sslmode or
 	// securityLevel, or a root certificate that does not exist.
-	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkRootCert} {
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert} {
 		if err = check(o); err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
@@ -888,6 +893,51 @@ func (s *scanner) SkipSpaces() (rune, bool) {
 	return r, ok
 }
 
+// nextWordHasEquals reports whether the unquoted word that starts at i holds
+// an "=" before the next space (#527).
+func nextWordHasEquals(rs []rune, i int) bool {
+	for ; i < len(rs) && !unicode.IsSpace(rs[i]); i++ {
+		switch rs[i] {
+		case '\\':
+			i++
+		case '=':
+			return true
+		}
+	}
+	return false
+}
+
+// errMissingEquals is the error for a word with no "=" (#527). A word that
+// looks like a URL is not shown: "netezza://u:secret@h/db" is a URL with a
+// scheme that the driver does not know, and it can hold the password. Other
+// words are shown only when they look like a key name.
+func errMissingEquals(word string) error {
+	if strings.Contains(word, "://") {
+		return fmterrorf("connection string: a URL must start with postgres:// or postgresql://; " +
+			"the text is not shown because it can contain a password")
+	}
+	if !safeToShow(word) {
+		return fmterrorf(`connection string: missing "=" after a word that is not a key name; ` +
+			"the word is not shown because it can contain a password")
+	}
+	return fmterrorf(`missing "=" after %q in connection info string`, word)
+}
+
+// safeToShow reports whether a DSN word or value can go into an error text:
+// only short words made of letters, digits, "_", "-", "." and "/" (#527).
+// Any other text can be a part of a password.
+func safeToShow(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	for _, r := range v {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' || r == '/') {
+			return false
+		}
+	}
+	return true
+}
+
 // parseOpts parses the options from name and adds them to the values.
 //
 // The parsing code is based on conninfo_parse from libpq's fe-connect.c
@@ -937,7 +987,7 @@ func parseOpts(name string, o values) error {
 			if afterBarePassword {
 				return errBarePassword()
 			}
-			return elog.Fatalf(chopPath(funName()), `missing "=" after %q in connection info string"`, string(keyRunes))
+			return errMissingEquals(string(keyRunes))
 		}
 
 		// N4: check the word after a bare password here, before any branch
@@ -949,10 +999,23 @@ func parseOpts(name string, o values) error {
 		}
 
 		// Skip any whitespace after the =
+		afterEq := s.i
 		if r, ok = s.SkipSpaces(); !ok {
 			// If we reach the end here, the last value is just an empty string as per libpq.
 			o[key] = ""
 			break
+		}
+		// #527: "sslmode= password=x" (an empty variable in a template) made
+		// libpq-style parsing take "password=x" as the sslmode value. The
+		// password was then not sent, and the sslmode error showed it. When
+		// spaces follow the "=" and the next word is itself "key=value", the
+		// value is empty and the next word is the next key. "host = h" still
+		// works, because "h" has no "=".
+		if s.i-1 > afterEq && r != '\'' && nextWordHasEquals(s.s, s.i-1) {
+			o[key] = ""
+			s.i--
+			afterBarePassword = false
+			continue
 		}
 
 		afterBarePassword = key == "password" && r != '\''
@@ -960,7 +1023,9 @@ func parseOpts(name string, o values) error {
 			for !unicode.IsSpace(r) {
 				if r == '\\' {
 					if r, ok = s.Next(); !ok {
-						return elog.Fatalf(chopPath(funName()), `missing character after backslash`)
+						// #525: parseOpts runs before elog.Initialize, so its
+						// errors are plain errors and are not logged.
+						return fmterrorf(`missing character after backslash`)
 					}
 				}
 				valRunes = append(valRunes, r)
@@ -973,7 +1038,7 @@ func parseOpts(name string, o values) error {
 		quote:
 			for {
 				if r, ok = s.Next(); !ok {
-					return elog.Fatalf(chopPath(funName()), `unterminated quoted string literal in connection string`)
+					return fmterrorf(`unterminated quoted string literal in connection string`)
 				}
 				switch r {
 				case '\'':
@@ -1066,6 +1131,13 @@ func (cn *conn) begin(readOnly bool) (_ driver.Tx, err error) {
 		}
 	}
 	return cn, nil
+}
+
+// dbosTime428 builds the time.Time of a DBOS DATE or TIMESTAMP value (GH #428)
+// in the same location as ParseTimestamp(nil, ...) on the text row path, so
+// both paths give equal values. year is astronomical: 0 is 1 BC.
+func dbosTime428(year, month, day, hour, minute, second, nanos int) time.Time {
+	return time.Date(year, time.Month(month), day, hour, minute, second, nanos, globalLocationCache.getLocation(0))
 }
 
 // closeTxn runs the watchCancel finish of the transaction once. GH #152
@@ -1201,6 +1273,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		return emptyRows, commandTag, err
 	}
 	res = emptyRows
+	var total rowTotal
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
@@ -1213,7 +1286,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if perr != nil {
 				return emptyRows, t, perr
 			}
-			res, commandTag = r, t
+			res, commandTag = total.add(r, t), t
 		case 'Z':
 			if after != nil {
 				return emptyRows, commandTag, after
@@ -1740,6 +1813,9 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 	if cn.bad {
 		return nil, driver.ErrBadConn
 	}
+	if setsDatestyle(q) { // #488: nothing is sent
+		return nil, errSetDatestyle
+	}
 	defer cn.errRecover(&err)
 	if len(q) >= 4 && strings.EqualFold(q[:4], "COPY") {
 		s, err := cn.prepareCopyIn(q)
@@ -1792,6 +1868,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	}
 	if cn.inCopy {
 		return nil, errCopyInProgress
+	}
+	if setsDatestyle(query) { // #488: nothing is sent
+		return nil, errSetDatestyle
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleQuery" interface, which is
@@ -1855,6 +1934,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err error) {
 	if cn.bad {
 		return nil, driver.ErrBadConn
+	}
+	if setsDatestyle(query) { // #488: nothing is sent
+		return nil, errSetDatestyle
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleExec" interface, which is
@@ -2146,13 +2228,16 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 	for {
 		data := make([]byte, 1)
 		nread, err := cn.c.Read(data[:])
-		if nread == 0 {
-			return data[0], elog.Fatalf(chopPath(funName()), "Single Byte Read failed; 0 bytes read")
+		// #526: the error comes first. A read of 0 bytes with io.EOF is a
+		// closed connection; the old order tested nread first and lost it.
+		if nread == 1 {
+			return data[0], nil
 		}
 		if err != nil {
-			return data[0], elog.Fatalf(chopPath(funName()), "Error reading single byte : %q", err)
+			elog.Fatalf(chopPath(funName()), "single byte read failed: %v", err)
+			return data[0], err
 		}
-		return data[0], nil
+		return data[0], io.ErrNoProgress
 	}
 }
 
@@ -2171,7 +2256,9 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		for totalRead < n {
 			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
-				return data, elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				// #526: keep the cause (io.EOF, a reset) for the caller.
+				elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				return data, err
 			}
 			totalRead = totalRead + nread
 		}
@@ -2920,51 +3007,6 @@ func abs(n int) int {
 
 }
 
-func timetz_out_timetzadt(time_arg *TimeTzADT) string {
-
-	tm := timeStamp{
-		tm_year: 0,
-		tm_mon:  0,
-		tm_mday: 0,
-		tm_hour: 0,
-		tm_min:  0,
-		tm_sec:  0,
-	}
-
-	time := time_arg.time / 1000000 // NZ microsecs
-	fusec := (time_arg.time % 1000000)
-
-	tm.tm_hour = int(time / 3600)
-	time = time % 3600
-	tm.tm_min = int(time / 60)
-	tm.tm_sec = int(time % 60)
-
-	// #374: EncodeTimeOnly wrote no offset for zone 0 (23:59:59+00:00 came
-	// back as 23:59:59), dropped ":00" seconds and wrote "+05" without its
-	// minutes. Write HH:MM:SS[.ffffff]+HH:MM always. NPS stores the zone in
-	// seconds WEST of UTC, so the sign flips.
-	str := fmt.Sprintf("%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec)
-	if fusec != 0 {
-		str += "." + strings.TrimRight(fmt.Sprintf("%06d", fusec), "0")
-	}
-	off, sign := -time_arg.zone, "+"
-	if off < 0 {
-		off, sign = -off, "-"
-	}
-	return str + fmt.Sprintf("%s%02d:%02d", sign, off/3600, off%3600/60)
-}
-
-// formatYMD374 gives the ISO date text with a 4-digit year, and " BC" for
-// a year <= 0 (#374). j2date gives the astronomical year: 0 is 1 BC, -43
-// is 44 BC. The old "%02d" gave "01-01-01" for year 1 and "-43-03-15" for
-// 44 BC, which no parser reads as the right date.
-func formatYMD374(y, m, d int) (string, string) {
-	if y <= 0 {
-		return fmt.Sprintf("%04d-%02d-%02d", 1-y, m, d), " BC"
-	}
-	return fmt.Sprintf("%04d-%02d-%02d", y, m, d), ""
-}
-
 /* EncodeTimeOnly()
  * Encode time fields only.
  */
@@ -3342,7 +3384,14 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeNVarChar:
-			fallthrough
+			// GH #428: NVARCHAR is UTF-8 text, a string, as on the text row
+			// path. It shared the VARBINARY block and came back as []byte.
+			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
+			fieldDataP.next(2)
+			dest[field_lf] = string(fieldDataP.next(cursize))
+			fldlen = cursize
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
+
 		case NzTypeVarBinary:
 			// #374: VARBINARY is bytes. It shared the string block below, so a
 			// caller got a string, and an 0xff byte became U+FFFD when the
@@ -3406,7 +3455,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
 			bits := binary.LittleEndian.Uint32(fixedField(byteBuf, 4))
-			dest[field_lf] = math.Float32frombits(bits)
+			// GH #428: float64, as the text row path gives for FLOAT4. The
+			// widening is exact, so no digit changes.
+			dest[field_lf] = float64(math.Float32frombits(bits))
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeDate:
@@ -3419,9 +3470,13 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				byteBuf := fieldDataP[:fldlen]
 				workspace = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 				j2date((workspace + date2j(2000, 1, 1)), &date_value.year, &date_value.month, &date_value.day)
-				ymd, bc := formatYMD374(date_value.year, date_value.month, date_value.day)
-				dest[field_lf] = ymd + bc
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				// GH #428: a time.Time, as the text row path (parseTs) gives and
+				// as ColumnTypeScanType says. Before, a table DATE was a string,
+				// so Scan into time.Time failed. j2date gives the astronomical
+				// year, so a BC date has year <= 0 (1 BC is year 0, 44 BC is
+				// -43), exactly as ParseTimestamp gives for "0044-03-15 BC".
+				dest[field_lf] = dbosTime428(date_value.year, date_value.month, date_value.day, 0, 0, 0, 0)
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 				//fldlen = memsize
 			}
 			break
@@ -3435,15 +3490,12 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				}
 				workspace = int64(binary.LittleEndian.Uint64(fieldDataP[:fldlen]))
 				time2struct(workspace, &time_value)
-				timeStr := fmt.Sprintf("%02d:%02d:%02d", int(time_value.hour), int(time_value.minute), int(time_value.second))
-				// #374: time2struct drops the microseconds, so 23:59:59.999999
-				// came back as 23:59:59. Add them as TIMESTAMP does: %06d with
-				// the trailing zeros trimmed.
-				if us := workspace % 1000000; us != 0 {
-					timeStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
-				}
-				dest[field_lf] = timeStr
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				// GH #428: a time.Time on 0000-01-01 UTC, as time.Parse gives on
+				// the text row path. #374: keep the microseconds that
+				// time2struct drops.
+				dest[field_lf] = time.Date(0, time.January, 1, int(time_value.hour), int(time_value.minute),
+					int(time_value.second), int(workspace%1000000)*1000, time.UTC)
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 				fldlen = memsize
 			}
 			break
@@ -3471,8 +3523,12 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			byteBuf := fieldDataP[fldlen-4 : fldlen]
 			timetz_value.zone = int(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			/*** convert to TIME_STRUCT ***/
-			dest[field_lf] = timetz_out_timetzadt(&timetz_value)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			// GH #428: a time.Time on 0000-01-01 in a fixed zone, as the text
+			// row path gives. NPS stores the zone in seconds WEST of UTC, so
+			// the Go offset is -zone.
+			dest[field_lf] = time.Date(0, time.January, 1, 0, 0, 0, 0,
+				time.FixedZone("", -timetz_value.zone)).Add(time.Duration(timetz_value.time) * time.Microsecond)
+			elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 			break
 
 		case NzTypeTimestamp:
@@ -3504,15 +3560,13 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 				// 1000x for any fraction with leading zeros. Render microseconds
 				// %06d with trailing zeros trimmed, exactly like the C reference
 				// (fmt_time_us) and the Rust/JDBC/.NET ports.
-				ymd, bc := formatYMD374(timestamp_value.year, timestamp_value.month, timestamp_value.day)
-				tsStr := fmt.Sprintf("%s %02d:%02d:%02d", ymd, timestamp_value.hour, timestamp_value.minute, timestamp_value.second)
-				if us := timestamp_value.fraction / 1000; us != 0 {
-					tsStr += "." + strings.TrimRight(fmt.Sprintf("%06d", us), "0")
-				}
-				tsStr += bc
-				dest[field_lf] = tsStr
+				// GH #428: a time.Time, as the text row path gives (see DATE).
+				// fraction is in nanoseconds (timestamp2struct multiplies the
+				// wire microseconds by 1000).
+				dest[field_lf] = dbosTime428(timestamp_value.year, timestamp_value.month, timestamp_value.day,
+					timestamp_value.hour, timestamp_value.minute, timestamp_value.second, timestamp_value.fraction)
 				fldlen = memsize
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
 			}
 			break
 
@@ -3780,8 +3834,16 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		}
 		res, err = cn.Conn_processAuthResponse() //process server response
 
+	case AUTH_REQ_KRB4, AUTH_REQ_KRB5:
+		// #531: the text was "Unknown authentication response: 2". NPS asks
+		// for Kerberos for a Kerberos user, and also for a user that does
+		// not exist, so the text names both causes.
+		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login (authentication code %d), "+
+			"which the smartwire Go driver does not support (see the Kerberos section of the smartwire-go README); "+
+			"NPS also asks for it when the user does not exist on the server", code)
+		res = false
 	default:
-		err = elog.Fatalf(chopPath(funName()), "Unknown authentication response: %d", code)
+		err = elog.Fatalf(chopPath(funName()), "unsupported authentication method (code %d) requested by the server", code)
 		res = false
 	}
 	if err != nil {
@@ -4596,6 +4658,30 @@ func (st *stmt) NumInput() int {
 // returns the number of rows affected (if applicable) and a string
 // identifying only the command that was executed, e.g. "ALTER TABLE".  If the
 // command tag could not be parsed, parseComplete returns error.
+// rowTotal is the RowsAffected of one Exec (#530). An Exec of several
+// statements reported the count of the last statement only, so a caller
+// that checked RowsAffected after a batch got a wrong number. The rule:
+// the total of the INSERT, UPDATE and DELETE statements of the text; when
+// the text has none of them, the count of the last statement (a single
+// SELECT keeps its count, a DDL statement gives 0).
+type rowTotal struct {
+	sum int64
+	dml bool
+}
+
+func (t *rowTotal) add(r driver.Result, tag string) driver.Result {
+	switch tag {
+	case "INSERT", "UPDATE", "DELETE":
+		n, _ := r.RowsAffected()
+		t.sum += n
+		t.dml = true
+	}
+	if t.dml {
+		return driver.RowsAffected(t.sum)
+	}
+	return r
+}
+
 func (cn *conn) parseComplete(commandTag string) (driver.Result, string, error) {
 	commandsWithAffectedRows := []string{
 		"SELECT ",
@@ -5002,6 +5088,7 @@ func (cn *conn) postExecuteWorkaround() error {
 
 // Only for Exec(), since we ignore the returned data
 func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, commandTag string, err error) {
+	var total rowTotal
 	for {
 		t, r := cn.recv1()
 		switch t {
@@ -5011,6 +5098,9 @@ func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, co
 				return nil, "", elog.Fatalf(chopPath(funName()), "unexpected CommandComplete after error %s", err)
 			}
 			res, commandTag, err = cn.parseComplete(r.string())
+			if err == nil {
+				res = total.add(res, commandTag)
+			}
 		case 'Z':
 			cn.processReadyForQuery(r)
 			if res == nil && err == nil {
