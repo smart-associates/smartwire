@@ -500,7 +500,8 @@ final class SmartWire
      *   throws "a stream is open on this connection".
      * - It gives the rows of ONE statement. It takes no parameters: put
      *   literal values in the SQL text with care, or use queryParams().
-     * - The query timeout counts to the end of the stream.
+     * - The query timeout counts only the time the driver waits for the
+     *   server, not the time the caller holds a row.
      * @return \Generator<int, array<string,?string>>
      * @throws SmartWireException as query() does, also in the middle of the
      *         rows: the rows before the error were already given.
