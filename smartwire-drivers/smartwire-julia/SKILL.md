@@ -31,8 +31,7 @@ networks. No build step.
   user explicitly says. The blog says "coming soon".
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
-<appliance-ip> (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
+All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
 type matrix), error-drain on 'E', injection-safe params (hostile input
 inert), real update counts, external tables both directions + log files,
 TLS security_level 2/3 both gens both levels.
@@ -46,8 +45,7 @@ julia test/tls_e2e.jl      # TLS live, both gens
 
 ## Acceptance bar (met)
 Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
-LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
-<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: the NPS 7.2 lab appliance / the NPS 11.2 lab appliance, DEVELOPMENT, the lab admin login (local config only); clean up
 julia_* test tables after E2E.
 
 ---

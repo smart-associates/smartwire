@@ -13,8 +13,8 @@ root-caused. It is not nzpy's transfer code (that is fine); it is the
 
 | Server | `REMOTESOURCE 'python'` | `REMOTESOURCE 'odbc'/'jdbc'` from nzpy |
 |---|---|---|
-| NPS 7.2.1.11 (devnz, Striper) | ✗ rejected — literal unknown ("invalid value") | ✓ works — cross-check doesn't know client type 13 (python), so no restriction matches |
-| NPS 11.2.1.10 (devcp4d) | ✓ works | ✗ rejected — "not defined to load/unload using a python client" |
+| NPS 7.2.1.11 (the NPS 7.2 lab appliance, Striper) | ✗ rejected — literal unknown ("invalid value") | ✓ works — cross-check doesn't know client type 13 (python), so no restriction matches |
+| NPS 11.2.1.10 (the NPS 11.2 lab appliance) | ✓ works | ✗ rejected — "not defined to load/unload using a python client" |
 
 No single literal works on both generations. The accepted-literal list is
 compiled into the appliance backend (`et::ETOptions::setRemoteSource` in
@@ -57,9 +57,9 @@ Round-trip unload (`CREATE EXTERNAL TABLE '<local file>' USING (REMOTESOURCE
 'python' ...) AS SELECT`) + load (`INSERT ... SELECT * FROM EXTERNAL`)
 against:
 
-- devnz — NPS 7.2.1.11-P2 ✓
+- the NPS 7.2 lab appliance — NPS 7.2.1.11-P2 ✓
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
-- devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
+- the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
 ## smart.58 (December 2026) — every float parameter binds as DOUBLE PRECISION (#662)
@@ -231,7 +231,7 @@ against:
    11.2.1.10 that Netezza treats them literally in string literals.
 
 E2E (July 2026): parameterized SELECT/INSERT + nasty-string round-trips
-(`O'Brien`, `back\slash`, unicode) PASS on devnz 7.2 and devcp4d 11.2;
+(`O'Brien`, `back\slash`, unicode) PASS on the NPS 7.2 lab appliance 7.2 and the NPS 11.2 lab appliance 11.2;
 full external-table matrix re-verified on all three lab systems.
 
 ## smart.3 additions (July 2026) — from the upstream issue tracker review

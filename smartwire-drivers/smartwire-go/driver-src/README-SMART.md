@@ -90,7 +90,7 @@ phantom v13/v14 tags without go.mod that break `go get`, IBM #57).
 
 ## Verified E2E (July 2026)
 
-NPS 7.2.1.11 (devnz) and NPS 11.2.1.10 (devcp4d): connect, plain + `?`
+NPS 7.2.1.11 (the NPS 7.2 lab appliance) and NPS 11.2.1.10 (the NPS 11.2 lab appliance): connect, plain + `?`
 parameterised queries, injection-safe escaping (`O'Brien`), nil/bool,
 quoted identifiers, NVARCHAR + VARCHAR multilingual round-trip, and
 external-table unload + reload round-trip — all on BOTH generations.

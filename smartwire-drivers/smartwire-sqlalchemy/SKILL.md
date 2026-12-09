@@ -90,8 +90,8 @@ the smartwire-python skill).
 - Rebase on new IBM releases; bump `11.1.x+smart.N` in
   `smartwire_sqlalchemy/__init__.py`; rebuild the wheel; refresh this skill's wheels.
 - Re-run the E2E matrix after any change: reflection + DML + multilingual
-  round-trip on an NPS 7.2 box AND an NPS 11 box (lab: devnz <appliance-ip>,
-  devcp4d <appliance-ip>; admin/password).
+  round-trip on an NPS 7.2 box AND an NPS 11 box (lab: the NPS 7.2 lab appliance,
+  the NPS 11.2 lab appliance; the lab admin login (local config only)).
 
 ## External-facing write-up
 Commercial blog post: `blog.html` (Smart Associates web theme, publication-

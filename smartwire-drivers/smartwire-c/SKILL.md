@@ -60,7 +60,7 @@ cc -DSMARTWIRE_NO_TLS ...  # zero-dependency build (TLS requests then error clea
 ```
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
+Both the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2,
 SHA-256): full type matrix (D + dbos), injection-safe params, update
 counts, external tables round-trip + log files, TLS levels 2+3 (OpenSSL
 verify-none; since #179 TLS 1.2+ at OpenSSL security level 1, which still
