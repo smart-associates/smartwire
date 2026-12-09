@@ -2227,13 +2227,16 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 	for {
 		data := make([]byte, 1)
 		nread, err := cn.c.Read(data[:])
-		if nread == 0 {
-			return data[0], elog.Fatalf(chopPath(funName()), "Single Byte Read failed; 0 bytes read")
+		// #526: the error comes first. A read of 0 bytes with io.EOF is a
+		// closed connection; the old order tested nread first and lost it.
+		if nread == 1 {
+			return data[0], nil
 		}
 		if err != nil {
-			return data[0], elog.Fatalf(chopPath(funName()), "Error reading single byte : %q", err)
+			elog.Fatalf(chopPath(funName()), "single byte read failed: %v", err)
+			return data[0], err
 		}
-		return data[0], nil
+		return data[0], io.ErrNoProgress
 	}
 }
 
@@ -2252,7 +2255,9 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		for totalRead < n {
 			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
-				return data, elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				// #526: keep the cause (io.EOF, a reset) for the caller.
+				elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				return data, err
 			}
 			totalRead = totalRead + nread
 		}
