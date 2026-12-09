@@ -29,6 +29,9 @@ on:
 # A new push to a PR branch cancels the older run of the same branch: the old
 # result can never be merged, and it holds a runner that the queue needs.
 # Runs on main are never cancelled.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -334,7 +337,7 @@ jobs:
 
   go:
     needs: changes
-    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' go ') }}
+    if: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && (needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' go ')) }}
     name: go driver (build, vet, test, gofmt, cross-compile)
     runs-on: [self-hosted, smartwire-lab]
     defaults: {run: {working-directory: smartwire-drivers/smartwire-go}}
@@ -381,7 +384,7 @@ jobs:
 
   jvm:
     needs: changes
-    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' jdbc ') }}
+    if: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && (needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' jdbc ')) }}
     name: JDBC driver (mvn verify = 71 offline checks)
     runs-on: [self-hosted, smartwire-lab]
     defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
@@ -427,7 +430,7 @@ jobs:
 
   dotnet:
     needs: changes
-    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' dotnet ') }}
+    if: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && (needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' dotnet ')) }}
     name: .NET driver (offline error-frame suite)
     runs-on: [self-hosted, smartwire-lab]
     steps:
