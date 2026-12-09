@@ -11,6 +11,7 @@ import getpass
 import logging
 import logging.handlers
 import math
+import codecs
 import numbers
 import platform
 import re
@@ -1229,9 +1230,27 @@ class Cursor():
         self.query_timeout = None
         # #408: rows for each read of an open result (see FETCH_SIZE).
         self.fetch_size = FETCH_SIZE
+
         # #408: an error of this cursor's result that came while the driver
         # read the rest for another statement. The next fetch raises it.
         self._stream_error = None
+
+    @property
+    def fetch_size(self):
+        """#408: rows for each read of an open result; 0 reads it all."""
+        return self._fetch_size
+
+    @fetch_size.setter
+    def fetch_size(self, value):
+        # #615: the answer reader compared the row count with this value in
+        # the middle of an answer: '1000' raised TypeError there and lost
+        # the result, -1 and True worked as 1. Check at the assignment.
+        if (not isinstance(value, numbers.Integral) or isinstance(value, bool)
+                or value < 0):
+            raise ProgrammingError(
+                "fetch_size must be an integer of 0 or more (got %r)"
+                % (value,))
+        self._fetch_size = int(value)
 
     def _end_own_stream(self):
         # #408: see Connection._end_stream. A stand-in connection of a test
@@ -1976,6 +1995,19 @@ TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
 _MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
 
 
+def _check_encoding(name):
+    """#615: the codec name of char_varchar_encoding, or InterfaceError."""
+    if isinstance(name, str) and name:
+        try:
+            return codecs.lookup(name).name
+        except LookupError:
+            pass
+    raise InterfaceError(
+        "char_varchar_encoding must be the name of a Python text encoding, "
+        "for example 'latin9' or 'utf8' (got %r); no connection was opened"
+        % (name,))
+
+
 def _check_keepalive_options(values):
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -2293,6 +2325,11 @@ class Connection():
                                                     tcp_keepalive)
         keepalive_tuning = _check_keepalive_options(
             (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
+        # #615: the driver first used the encoding to decode a CHAR or
+        # VARCHAR row, after the server ran the statement, so a bad name
+        # (LookupError) or None (TypeError) lost the result. Check it here,
+        # before any network I/O, as securityLevel (#231).
+        char_varchar_encoding = _check_encoding(char_varchar_encoding)
         # #134: checked before any network I/O, as the session settings.
         self._require_forward_secrecy = handshake.parse_bool_option(
             "require_forward_secrecy", require_forward_secrecy)
@@ -4646,6 +4683,28 @@ class Connection():
             pass
         raise InterfaceError("malformed server message: " + msg)
 
+    def _decode_char(self, cursor, raw, cur_field):
+        """#615: decode a CHAR or VARCHAR value with char_varchar_encoding.
+
+        Bytes that the encoding cannot decode raise DataError with the
+        column, not a raw UnicodeDecodeError. The answer reader reads the
+        rest of the answer, so the connection stays usable."""
+        try:
+            return str(raw, self._char_varchar_encoding)
+        except UnicodeDecodeError as e:
+            name = "%d" % (cur_field + 1)
+            try:
+                name = "%d (%s)" % (cur_field + 1, cursor.ps['row_desc']
+                                    [cur_field]['name'].decode('utf8',
+                                                               'replace'))
+            except (AttributeError, IndexError, KeyError, TypeError):
+                pass  # no row description: the column number alone
+            raise DataError(
+                "column %s: the bytes of a CHAR or VARCHAR value are not "
+                "valid %s (%s); set char_varchar_encoding to the encoding "
+                "of the database" % (name, self._char_varchar_encoding,
+                                     e.reason)) from None
+
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
         numFields = tupdesc.numFields
@@ -4727,7 +4786,8 @@ class Connection():
                 memsize = 1
 
             if fldtype == NzTypeChar:
-                value = str(fieldDataP[:fldlen], self._char_varchar_encoding)
+                value = self._decode_char(cursor, fieldDataP[:fldlen],
+                                          cur_field)
                 row.append(value)
                 self.log.debug("field=%d, datatype=CHAR, "
                                "value_info=%s", cur_field + 1, _value_size(value))
@@ -4760,8 +4820,8 @@ class Connection():
             if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
-                value = str(fieldDataP[2:cursize + 2],
-                            self._char_varchar_encoding)
+                value = self._decode_char(cursor, fieldDataP[2:cursize + 2],
+                                          cur_field)
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, "
                                "value_info=%s", cur_field + 1,
