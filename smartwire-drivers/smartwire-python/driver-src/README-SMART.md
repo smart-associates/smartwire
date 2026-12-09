@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.52`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.53`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.52-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.53-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.53 (December 2026) — __all__ names and PEP 249 type objects (#614)
+
+- #614: `__all__` lists names, so `from smartwire import *` works; it now also names `STRING`, `NUMBER`, `DATETIME`, `BINARY`, `ROWID`, `LogOptions`, the transaction errors, `apilevel`, `threadsafety` and `paramstyle`. The PEP 249 type objects compare equal to every description type code of their group, as NPS 7.2 and 11.2 report them: `NUMBER` for BYTEINT, SMALLINT, INTEGER, BIGINT, NUMERIC, REAL and DOUBLE; `STRING` for CHAR, VARCHAR, NCHAR and NVARCHAR; `DATETIME` for DATE, TIME, TIMETZ, TIMESTAMP (1184) and INTERVAL; `BINARY` for VARBINARY. `smartwire.BINARY` is now a type object, not the class `bytes`; `Binary()` still gives bytes. Upstream: nzpy 1.17 `__init__.py` has the same `__all__` of objects and single-code type objects.
 
 ## smart.52 (December 2026) — char_varchar_encoding and fetch_size checked when set (#615)
 
