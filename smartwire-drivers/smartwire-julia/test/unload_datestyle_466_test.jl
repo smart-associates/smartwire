@@ -1,0 +1,111 @@
+# Offline test for #466 (an unload replaces the file; a relative name
+# resolves against local_data_dir), #488 (SET DATESTYLE is refused before the
+# send) and #450 (tcp_keepalive values). A loopback socket plays the appliance.
+# Run: julia --project=. test/unload_datestyle_466_test.jl
+include("../src/SmartWire.jl")
+using .SmartWire
+using Sockets
+
+failures = 0
+function check(ok::Bool, msg::String)
+    global failures
+    ok && return
+    failures += 1
+    println(stderr, "FAILED: $msg")
+end
+
+pk(v::Integer) = UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
+
+# One conversation. `script(conn)` plays the appliance; `body(c)` runs the driver
+# call. Returns (error_or_nothing, bytes_the_server_got, connection).
+function session(dir, script, body)
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    got = UInt8[]
+    t = @async begin
+        conn = accept(server)
+        script(conn)
+        flush(conn)
+        append!(got, read(conn))      # until the client closes
+        close(conn)
+    end
+    sock = Sockets.connect(Sockets.localhost, port)
+    c = SmartWire.Connection(sock, C_NULL, C_NULL, "h", "SYSTEM", "u", dir, nothing, false)
+    err = nothing
+    try
+        body(c)
+    catch e
+        err = e
+    end
+    try close(sock) catch end
+    timedwait(() -> istaskdone(t), 10.0)
+    close(server)
+    (err, got, c)
+end
+
+function unload(dir, path)
+    pl = Vector{UInt8}(path)
+    (err, _, c) = session(dir, conn -> begin
+            write(conn, zeros(UInt8, 26), pk(length(pl) + 1), pl, 0x00)
+            read(conn, 4)
+            write(conn, zeros(UInt8, 4), pk(1), pk(7), Vector{UInt8}("PAYLOAD"), pk(3))
+        end, c -> begin
+            io = SmartWire.ext_unload_init(c)
+            SmartWire.ext_unload_data(c, io)
+        end)
+    (err, c)
+end
+
+# #466: two unloads into a file with old content leave one copy of the data.
+for with_root in (true, false)
+    r = realpath(mktempdir())
+    t = joinpath(r, "out.txt")
+    write(t, repeat("OLD-ROW\n", 5))
+    for _ in 1:2
+        (err, c) = unload(with_root ? r : nothing, t)
+        check(err === nothing && c.ext_refused === nothing, "#466 unload ($with_root): $err $(c.ext_refused)")
+    end
+    check(read(t, String) == "PAYLOAD", "#466 unload replaces the file (root=$with_root): $(repr(read(t, String)))")
+end
+let r = realpath(mktempdir())
+    (err, c) = unload(r, "rel466.txt")
+    f = joinpath(r, "rel466.txt")
+    check(c.ext_refused === nothing && isfile(f) && read(f, String) == "PAYLOAD",
+          "#466 a relative name resolves against local_data_dir: $(c.ext_refused)")
+    isfile("rel466.txt") && rm("rel466.txt")
+end
+
+# #488: detection, and the refusal before any byte is sent.
+for q in ("SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'", "  /* c */ Set  DateStyle = ISO",
+          "select 1; SET DATESTYLE TO SQL", "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german")
+    check(SmartWire.sets_datestyle(q), "#488 not detected: $q")
+end
+for q in ("select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1", "SET TIME ZONE 'UTC'",
+          "select datestyle from t", "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE")
+    check(!SmartWire.sets_datestyle(q), "#488 false refusal: $q")
+end
+let
+    (err, got, _) = session(nothing, conn -> nothing, c -> SmartWire.query(c, "SET DATESTYLE TO 'GERMAN'"))
+    check(err isa SmartWire.SmartWireError && occursin("#488", err.msg) && isempty(got),
+          "#488 query refuses SET DATESTYLE, nothing sent: $err $(length(got)) bytes")
+end
+
+# #450: tcp_keepalive values.
+for v in ("no", "NO", "off", "false", "0", " Off ", false)
+    check(SmartWire.parse_keepalive(v) === false, "#450 $(repr(v)) is off")
+end
+for v in ("yes", "On", "TRUE", "1", true)
+    check(SmartWire.parse_keepalive(v) === true, "#450 $(repr(v)) is on")
+end
+for v in ("maybe", "2", "", "nein")
+    ok = try SmartWire.parse_keepalive(v); false catch e; e isa SmartWire.SmartWireError end
+    check(ok, "#450 $(repr(v)) refused")
+end
+# The connect entry point refuses a bad value before any I/O (port 1 is never dialled).
+let ok = try SmartWire.connect(host="127.0.0.1", port=1, database="d", user="u", tcp_keepalive="maybe"); false
+         catch e; e isa SmartWire.SmartWireError && occursin("tcp_keepalive", e.msg) end
+    check(ok, "#450 connect refuses tcp_keepalive=\"maybe\" before any I/O")
+end
+
+println(failures == 0 ? "unload_datestyle_466_test: all passed" : "unload_datestyle_466_test: $failures failed")
+exit(failures == 0 ? 0 : 1)

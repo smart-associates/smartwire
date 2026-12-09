@@ -138,7 +138,7 @@ def _stub_pyodbc(monkeypatch):
 
 def _open(autocommit):
     # The real constructor: it opens the connection through pyodbc.connect
-    # and runs the system probe "select count(*) from _V_OBJECT".
+    # and runs the system probe "select count(*) from _v_dual".
     db = base.IdaDataBase("DSN", "u", "p", autocommit=autocommit)
     assert db._con_type == "odbc"
     db._con.commits = db._con.rollbacks = 0  # count from here
@@ -218,8 +218,8 @@ def test_db2_detection_still_works_on_a_manual_connection(monkeypatch):
     real_execute = _Cursor.execute
 
     def db2_execute(self, query, *args):
-        if "_V_OBJECT" in query:
-            raise _OdbcError("SQL0204N _V_OBJECT is an undefined name")
+        if "_v_dual" in query.lower():
+            raise _OdbcError("SQL0204N _v_dual is an undefined name")
         return real_execute(self, query, *args)
     monkeypatch.setattr(_Cursor, "execute", db2_execute)
     db = base.IdaDataBase("DSN", "u", "p", autocommit=False)
