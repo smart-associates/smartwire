@@ -121,7 +121,9 @@ final class SmartWireConnection implements Connection {
             @Override public WireConnection.Result send(String sql) throws IOException {
                 try { return w.query(sql); }
                 // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
-                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
+                // #473: cancel and drain first (#188); close only when that fails.
+                catch (OutOfMemoryError e) { throw outOfMemory(w, e); }
+                catch (RuntimeException | LinkageError e) { throw internalWireError(w, e); }
             }
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
@@ -140,6 +142,31 @@ final class SmartWireConnection implements Connection {
         w.tcpKeepAliveIdle = p.tcpKeepAliveIdle;
         w.tcpKeepAliveInterval = p.tcpKeepAliveInterval;
         w.tcpKeepAliveCount = p.tcpKeepAliveCount;
+    }
+
+    /** #473: the result did not fit in the heap; the driver cancelled the statement and the session is in step. */
+    static final class OutOfMemoryRecovered extends IOException {
+        OutOfMemoryRecovered(String msg, Throwable cause) { super(msg, cause); }
+    }
+
+    /**
+     * #473: an OutOfMemoryError during a result. Send a cancel and drain the
+     * answer within the drain deadline (#188); the session stays open. Only
+     * when the drain fails does the driver close the connection.
+     */
+    static IOException outOfMemory(WireConnection w, OutOfMemoryError e) {
+        if (w.drainAfterOom(drainDeadlineMs)) {
+            LOG.warning("the result did not fit in the Java heap; the driver cancelled the statement and read the"
+                + " rest of the answer, the connection stays open");
+            // #473 review: a COMMIT, ROLLBACK or BEGIN of the text can run after the
+            // point of the error; the drain read its tag, so the transaction
+            // state follows it. Name the tags, so the caller knows what ran.
+            String ran = w.drainTags.isEmpty() ? ""
+                : "; after the point of the error the server completed: " + String.join(", ", w.drainTags);
+            return new OutOfMemoryRecovered("the result does not fit in the Java heap (use LIMIT or Statement.setMaxRows);"
+                + " the driver cancelled the statement, and the connection stays open" + ran + ": " + e, e);
+        }
+        return internalWireError(w, e);
     }
 
     static InternalWireError internalWireError(WireConnection w, Throwable e) {
@@ -707,6 +734,7 @@ final class SmartWireConnection implements Connection {
             throw new SQLException("the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         if (txFailed && !isRollback(sql)) throw aborted();
+        refuseDateStyle(sql);   // #478: before anything is sent
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
         if (!autoCommit && !inTx) connTracked("BEGIN");
@@ -730,6 +758,43 @@ final class SmartWireConnection implements Connection {
         String ignored = commitIgnoredNotice(sender.notices());
         if (ignored != null && hasCommit(sql)) throw commitIgnored(ignored);
         return r;
+    }
+
+    /**
+     * #478: the driver reads DATE and TIMESTAMP text only in the style that
+     * it sets at login (ISO). A SQL SET DATESTYLE to another style made every
+     * later getDate and getTimestamp of the connection fail, and a pool gave
+     * the broken connection to the next user. The session.datestyle property
+     * was already refused; the SQL path now gets the same rule. The allowed
+     * styles are the "allowed" values of the catalog row "datestyle" of
+     * session-settings.json. RESET DATESTYLE goes back to the server
+     * default. That is ISO on the lab appliances (measured), but a site can
+     * set another default, and the driver cannot see it; so RESET is refused too.
+     */
+    static void refuseDateStyle(String sql) throws SQLException {
+        java.util.List<String> sets = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.dateStyleSets(sql);
+        if (sets.isEmpty()) return;
+        java.util.List<String> allowed = dateStylesAllowed();
+        for (String v : sets) {
+            boolean ok = !v.isEmpty();
+            for (String part : v.split(",")) if (!allowed.contains(part)) ok = false;
+            if (!ok)
+                throw new SQLException((v.isEmpty() ? "RESET DATESTYLE" : "SET DATESTYLE " + v) + " is refused: the driver"
+                    + " reads dates and timestamps only in the style " + allowed + ", so every later date read of the"
+                    + " connection would fail. Nothing was sent to the server. Format dates in SQL with TO_CHAR instead.",
+                    "0A000");
+        }
+    }
+
+    private static java.util.List<String> dateStylesAllowed() throws SQLException {
+        for (SessionSettings.Row r : SessionSettings.shippedCatalog().rows)
+            if ("datestyle".equals(r.name) && r.allowed != null && !r.allowed.isEmpty()) {
+                java.util.List<String> up = new java.util.ArrayList<>();
+                for (String a : r.allowed) up.add(a.toUpperCase(java.util.Locale.ROOT));
+                return up;
+            }
+        throw new SQLException("session settings: the catalog has no 'datestyle' row with allowed values;"
+            + " the driver cannot check SET DATESTYLE", "XX000");
     }
 
     /** #282: the text has a COMMIT or END statement. */

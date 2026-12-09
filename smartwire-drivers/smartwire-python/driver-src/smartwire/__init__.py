@@ -4,7 +4,7 @@
 
 from smartwire.core import (ArrayContentNotHomogenousError,
                        ArrayContentNotSupportedError,
-                       ArrayDimensionsNotConsistentError, BINARY,
+                       ArrayDimensionsNotConsistentError,
                        Binary, Connection, Cursor, DataError,
                        DatabaseError, Date, DateFromTicks, Error,
                        IntegrityError, InterfaceError, InternalError,
@@ -149,33 +149,73 @@ paramstyle = 'qmark'
 
 max_prepared_statements = 1000
 
-# I have no idea what this would be used for by a client app.  Should it be
-# TEXT, VARCHAR, CHAR?  It will only compare against row_description's
-# type_code if it is this one type.  It is the varchar type oid for now, this
-# appears to match expectations in the DB API 2.0 compliance test suite.
 
-STRING = 1043
-"""String type oid."""
+class DBAPITypeObject(object):
+    """#614: a PEP 249 type object. It compares equal to each description
+    type code of its group, so `desc[1] == smartwire.NUMBER` works for every
+    numeric column, not only NUMERIC."""
+
+    def __init__(self, name, *codes):
+        self.name = name
+        self.values = frozenset(codes)
+
+    def __eq__(self, other):
+        if isinstance(other, DBAPITypeObject):
+            return self.values == other.values
+        return other in self.values
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(self.values)
+
+    def __repr__(self):
+        return "<smartwire type object %s %s>" % (self.name,
+                                                  sorted(self.values))
 
 
-NUMBER = 1700
-"""Numeric type oid"""
+# #614: the type codes that NPS 7.2 and NPS 11.2 report in
+# cursor.description, measured live on both (2026-12-09). The old objects
+# were single codes (STRING 1043, NUMBER 1700, DATETIME 1114) and BINARY was
+# the class bytes: INT, DOUBLE, CHAR, NVARCHAR, DATE and TIMESTAMP (1184)
+# matched no group. A new type code is a new member of its set here.
+STRING = DBAPITypeObject(
+    "STRING", 1042, 1043, 2522, 2530,  # CHAR, VARCHAR, NCHAR, NVARCHAR
+    25, 705, 19)                       # text, unknown, name
+"""Character types."""
 
-DATETIME = 1114
-"""Timestamp type oid"""
+NUMBER = DBAPITypeObject(
+    "NUMBER", 2500, 21, 23, 20,        # BYTEINT, SMALLINT, INTEGER, BIGINT
+    1700, 700, 701)                    # NUMERIC, REAL, DOUBLE PRECISION
+"""Numeric types."""
 
-ROWID = 26
+DATETIME = DBAPITypeObject(
+    "DATETIME", 1082, 1083, 1266,      # DATE, TIME, TIMETZ
+    1114, 1184, 1186)                  # TIMESTAMP, TIMESTAMP (NPS), INTERVAL
+"""Date, time and interval types."""
+
+BINARY = DBAPITypeObject(
+    "BINARY", 2568, 2569, 17)          # VARBINARY, hex literal, bytea
+"""Binary types. Binary() (the constructor) gives bytes."""
+
+ROWID = DBAPITypeObject("ROWID", 26)
 """ROWID type oid"""
 
+# #614: __all__ must hold names (str). It held the objects, so
+# `from smartwire import *` raised TypeError.
 __all__ = [
-    Warning, DataError, DatabaseError, connect, InterfaceError,
-    ProgrammingError, Error, OperationalError, IntegrityError, InternalError,
-    NotSupportedError, QueryTimeoutError, CommitOutcomeUnknownError,
-    ArrayContentNotHomogenousError,
-    ArrayDimensionsNotConsistentError, ArrayContentNotSupportedError,
-    Connection, Cursor, Binary, Date, DateFromTicks, Time, TimeFromTicks,
-    Timestamp, TimestampFromTicks, BINARY, Interval, PGEnum, PGJson, PGJsonb,
-    PGTsvector, PGText, PGVarchar]
+    "Warning", "DataError", "DatabaseError", "connect", "InterfaceError",
+    "ProgrammingError", "Error", "OperationalError", "IntegrityError",
+    "InternalError", "NotSupportedError", "QueryTimeoutError",
+    "CommitOutcomeUnknownError", "TransactionAbortedError",
+    "TransactionRolledBackError", "ArrayContentNotHomogenousError",
+    "ArrayDimensionsNotConsistentError", "ArrayContentNotSupportedError",
+    "Connection", "Cursor", "Binary", "Date", "DateFromTicks", "Time",
+    "TimeFromTicks", "Timestamp", "TimestampFromTicks", "Interval",
+    "PGEnum", "PGJson", "PGJsonb", "PGTsvector", "PGText", "PGVarchar",
+    "LogOptions", "STRING", "NUMBER", "DATETIME", "BINARY", "ROWID",
+    "apilevel", "threadsafety", "paramstyle"]
 
 """Version string for smartwire.
     .. versionadded:: 1.9.11
