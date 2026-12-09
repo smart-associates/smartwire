@@ -83,7 +83,10 @@ public sealed class SmartWireCommand : DbCommand
     public override object? ExecuteScalar()
     {
         var r = Run(Render()).Select(s => s.ResultSet).FirstOrDefault(s => s is not null);
-        return r is { Rows.Count: > 0 } ? r.Rows[0][0] : null;
+        // #438: a SQL NULL is DBNull.Value, as ADO.NET defines it; only "no
+        // row" is null. Before, both were null, and every value was text.
+        if (r is not { Rows.Count: > 0 } || r.Columns.Count == 0) return null;
+        return r.Rows[0][0] is { } text ? SmartWireDataReader.Typed(text, r.Columns[0].Oid) : DBNull.Value;
     }
 
     /// <summary>A reader over every result set of the text, in order
@@ -120,7 +123,14 @@ public sealed class SmartWireCommand : DbCommand
         // Refuse it here with a clear error and send nothing.
         if (string.IsNullOrWhiteSpace(sql))
             throw new SmartWireException("CommandText is empty: there is no SQL statement to run");
+        // #488: refuse SET DATESTYLE before the send.
+        if (SmartWireConnection.SetsDatestyle(sql))
+            throw new SmartWireException(SmartWireConnection.DatestyleRefused);
         var conn = Conn;
+        // #440: ADO.NET refuses a transaction of another connection. Before,
+        // the property was ignored and the statement ran outside it.
+        if (DbTransaction is { Connection: { } txConn } && !ReferenceEquals(txConn, conn))
+            throw new InvalidOperationException("the command's Transaction belongs to another connection");
         var wire = conn.Wire;
         // 9.6.1: never leave a timeout unenforced in silence
         if (CommandTimeout > 0 && !wire.HasBackendKey)
@@ -179,10 +189,11 @@ public sealed class SmartWireCommand : DbCommand
                     $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
             }
             // #188, measured on NPS 7.2: a cancelled CALL can end with
-            // "Current transaction block is aborted" instead.
-            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1
-                                               && (e.Message.Contains("Query was cancelled", StringComparison.Ordinal)
-                                                   || (wire.LastCancelled && e.Message.Contains("Current transaction block is aborted", StringComparison.Ordinal))))
+            // "Current transaction block is aborted" instead. #440, measured
+            // on NPS 11.2: a cancelled statement ends with "Transaction rolled
+            // back by client", so the caller could not tell a timeout from
+            // a real rollback.
+            catch (SmartWireException e) when (Volatile.Read(ref fired) == 1 && IsCancelAnswer(e, wire))
             {
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";
@@ -190,8 +201,30 @@ public sealed class SmartWireCommand : DbCommand
                     $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
             }
         }
+        // #440: the same server texts after Cancel() of this run. Before,
+        // the caller saw only "Transaction rolled back by client".
+        catch (SmartWireException e) when (Interlocked.Read(ref _cancelledRun) == runId && IsCancelAnswer(e, wire))
+        {
+            throw new SmartWireException(
+                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", e);
+        }
         finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
+
+    /// <summary>The run id that Cancel() sent a cancel request for (#440).</summary>
+    private long _cancelledRun;
+
+    /// <summary>True when the error is the server's answer to a cancel
+    /// request: "Query was cancelled" (NPS 7.2), or, only when a cancel was
+    /// sent for this run, "Current transaction block is aborted" (#188, a
+    /// CALL on 7.2) or "Transaction rolled back by client" (#440, NPS 11.2).
+    /// The last text also ends a failed external-table load, so it counts
+    /// only after a cancel.</summary>
+    private static bool IsCancelAnswer(SmartWireException e, Protocol.WireProtocol wire)
+        => e.Message.Contains("Query was cancelled", StringComparison.Ordinal)
+           || (wire.LastCancelled
+               && (e.Message.Contains("Current transaction block is aborted", StringComparison.Ordinal)
+                   || e.Message.Contains("Transaction rolled back by client", StringComparison.Ordinal)));
 
     /// <summary>Cancel the current run of THIS command (9.6.4): a
     /// CancelRequest with this connection's pid and key, on a new socket.
@@ -200,7 +233,12 @@ public sealed class SmartWireCommand : DbCommand
     {
         long run = Interlocked.Read(ref _currentRun);
         if (_conn is null || run == 0) return;
-        _conn.Wire.CancelRunning(run);
+        // The mark is set before the send: the server error can arrive
+        // before CancelRunning returns (as for the timeout timer).
+        Interlocked.Exchange(ref _cancelledRun, run);
+        bool sent = false;
+        try { sent = _conn.Wire.CancelRunning(run); }
+        finally { if (!sent) Interlocked.CompareExchange(ref _cancelledRun, 0, run); }
     }
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
