@@ -192,10 +192,12 @@ smartwire_result_free(r);
 - `smartwire_query` with a multi-statement string returns ONE result: the
   result of the LAST statement that returns rows (a SELECT, also with 0
   rows), or the last result if no statement returns rows. So
-  `SELECT 7; COMMIT` gives the row 7. `smartwire_update_count` is the LAST
-  non-negative row count of any statement, so `INSERT ...; SELECT ...` gives
-  the INSERT count. This is what the library did before 0.2.8 whenever the
-  call worked (measured live).
+  `SELECT 7; COMMIT` gives the row 7. `smartwire_update_count` is the TOTAL
+  of the row counts of the INSERT, UPDATE and DELETE statements (#635):
+  `INSERT 3 rows; UPDATE 2 rows; SELECT 1` gives 5. A text with none of
+  them gives the last non-negative row count of any statement. Before #635
+  it was always the last one (the UPDATE count 2). After
+  `smartwire_next_result`, it follows the result most recently returned.
 - `smartwire_query_multi` and `smartwire_next_result` return every result. A
   statement error is returned after the results of the statements before it.
 - `smartwire_result_tag` and `smartwire_result_update_count` give the command
