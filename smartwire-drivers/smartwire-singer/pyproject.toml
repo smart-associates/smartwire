@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-singer"
-version = "0.1.1"
+version = "0.1.2"
 description = "Singer tap and target for IBM Netezza — code-first ELT (Meltano) extract/load with no ODBC."
 readme = "README.md"
 license = {text = "MIT"}
