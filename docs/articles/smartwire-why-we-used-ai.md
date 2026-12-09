@@ -1,0 +1,80 @@
+# Your Netezza driver may be lying to you
+
+## Why we used AI to test eighteen drivers on two appliance generations, and what it found in IBM's own code
+
+---
+
+Here is a defect we found in nzpy, IBM's open-source Python driver for Netezza. After the first commit on a connection, the driver never sent BEGIN again. Every later statement committed at once. `rollback()` ran, returned, and undid nothing.
+
+No error. No warning. Your code looked correct, your tests passed, and the safety net you thought you had was not there. nzalchemy and nzpyida run on nzpy, so they had the same defect.
+
+That is one entry in a long list. We want to explain how we found it, why we used AI to do the work, and why we think anyone who runs Netezza with open-source drivers should read the list.
+
+## The job nobody can do by hand
+
+SmartWire is a family of Netezza client drivers: Python (sync and async), Go, Rust, C, .NET, Ruby, Perl, PHP, Julia, Elixir, R and JDBC, plus integrations for SQLAlchemy, in-database analytics, Airbyte, Singer and Arrow. Eighteen modules in all.
+
+Now multiply. Each driver has to handle every Netezza data type: integers of four sizes, NUMERIC at every scale, CHAR and VARCHAR in LATIN9, NCHAR and NVARCHAR in UTF-8, dates, times, time zones, intervals, binary. It has to handle parameters, transactions, multi-statement batches, external-table loads and unloads, cancel and timeout. It has to log in with a password or with Kerberos, in cleartext or over TLS at four security levels. And it has to do all of that on NPS 7.2 and on NPS 11.2, two generations that disagree on cipher suites, client types and option literals.
+
+Write that out as a test matrix, one row per type, mode, login and server for each of eighteen modules, and it runs off the page. A careful engineer works through a handful of those cells in a day. The arithmetic does not work.
+
+Building the environment is a project of its own. You need both appliance generations, a Kerberos realm, Windows and macOS build machines, and a runner for each language that speaks the same test protocol. Then you need someone to read the IBM source line by line, looking for the places where a value can escape its quotes or a status message gets ignored.
+
+So we used AI. Not to write marketing, and not to replace engineers. We used it to do the volume work that a team of our size could never staff: read every code path, write the test for every cell, run it on both appliances, and file the defect when the result is wrong. The engineers decide what gets fixed, review every change, and own the result.
+
+## How it works
+
+The work runs as a coordinator and a set of agents, each with one narrow job. A finder agent uses one driver the way an application developer would, against the lab appliances, and files a GitHub issue with evidence for each defect it hits. It fixes nothing. A fixer agent takes the approved issues for one driver and opens one pull request. A separate reviewer agent reads that pull request with one brief: find the reasons it will fail. A tester agent then runs the live proof.
+
+Two rules keep this honest.
+
+First, a fix is done only after it runs live on both appliance generations, NPS 7.2 and NPS 11.2. A unit test against a mock proves the code does what the author thought. Only the real server proves the author thought correctly. Where a live proof is still owed, the issue says so, and it stays labelled until the proof passes.
+
+Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. Every driver reads the same corpus on every appliance, and a comparator lines the answers up. If the Go driver and the Rust driver return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language cannot hide from seventeen others.
+
+The pace this allows is the point. Since 7 December 2026, the project has closed 259 GitHub issues and merged 284 pull requests. Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
+
+## What we found in IBM's drivers
+
+IBM publishes four Netezza client libraries as open source: nzpy (Python), nzgo (Go), nzalchemy (SQLAlchemy) and nzpyida (in-database analytics). We forked them because we needed them to work on both Netezza generations, and they did not.
+
+We expected rough edges. We did not expect this.
+
+| Driver | What happened | What it means for you |
+|---|---|---|
+| nzpy, nzalchemy, nzpyida | After the first commit, every statement committed at once and `rollback()` undid nothing | Your transactions were not transactions |
+| nzpy, nzgo | After an error inside a transaction, NPS answers COMMIT with "COMMIT" and rolls back. Both drivers reported success | Lost work read as committed |
+| nzgo | String parameters went into SQL with `fmt.Sprintf("'%s'", arg)` and no escaping. nzpy had the same defect | `O'Brien` broke the query; a crafted value ran as SQL |
+| nzpyida | A filter on the value `nobody') OR ('1'='1` returned every row; an `id` passed to `train_test_split` dropped a table (live test, NPS 7.2) | An analyst's input could read or destroy data |
+| nzgo | `sslmode=require` did not request TLS. The appliance answered "no TLS" and the session ran in cleartext | You asked for encryption and did not get it |
+| nzpy | Never checked the server's host name on a TLS certificate | Any certificate from your CA, for any host, was accepted |
+| nzgo | Wrote the password in cleartext at DEBUG level, and every SQL statement to a file at the default level | Credentials and queries on disk |
+| nzpy, nzgo | Decoded Netezza's LATIN9 text as LATIN1 (nzpy) or not at all (nzgo) | `€`, `Š`, `ž`, `œ` and `Ÿ` came back wrong on every read |
+| nzgo | Timestamp fractions below 0.1 s were printed with the wrong width, so `12:00:00.000123` became `.123000` | Times silently a thousand times too large |
+| nzpy, nzgo | No working query cancel. nzgo threw away the cancel key; nzpy never kept it | On NPS 7.2, closing a socket mid-query made the whole appliance restart, about five minutes offline |
+
+Look at the last row again. A Python client that hit its timeout had one way out: close the connection. On NPS 7.2 we saw in the appliance logs that a client which closes its socket during a query makes the backend abort, and the system restarts. A timeout in one application took the warehouse offline for everyone. Both drivers now send a real cancel request, wait for the server to answer, and close only if that fails.
+
+Some defects were simpler and almost as bad. Parameterised queries failed outright on NPS 7 from Python and Go, because the drivers asked the server to describe a statement in a form NPS 7 refuses. External-table loads failed on NPS 7 because the drivers sent a client name that only NPS 11 knows. Python sessions could not be killed by an administrator on NPS 7 at all: the appliance did not recognise the client type, so `DROP SESSION` refused it. And IBM's nzgo master branch, as published, does not build.
+
+We checked the nzgo defects against every IBM release tag from v11.0.0 to v12.0.12. Unless our technical write-up says otherwise, each one is present in all of them. nzpyida has had no upstream commit since November 2023.
+
+## Why wrong data is the worst kind of bug
+
+A crash is easy. You see it, you file it, someone fixes it.
+
+The defects above mostly do not crash. A rollback that does nothing returns normally. A COMMIT that silently rolled back says "COMMIT". A euro sign that comes back as a different character is still a valid string. A timestamp a thousand times too large is still a timestamp. These are the bugs that end up in a quarterly report, or a reconciliation that fails three weeks later, with nothing in any log to point at the cause.
+
+They are also exactly the bugs that a small manual test plan misses. You find them by running every type, every mode and every server version, and comparing the answer against a value you know is right. That is the work AI made possible for us.
+
+## What this means if you run Netezza
+
+If your pipelines use nzpy, nzgo, nzalchemy or nzpyida against a Netezza appliance, check them against the list. Our full technical write-up, [What we fixed in IBM's open-source Netezza drivers](ibm-netezza-drivers-what-we-fixed.md), gives every defect with the file and line in the IBM source, so your own engineers can verify each claim rather than take our word for it.
+
+Every fix has a regression test that fails on the old code. Every fix ran live on NPS 7.2 and NPS 11.2 before we called it done, and the few that still owe a live proof say so in plain words. The issues, the pull requests and the reviews are public.
+
+We used AI because the alternative was not a slower, more careful version of the same testing. The alternative was not testing most of it at all, which is where these drivers had been for years.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
