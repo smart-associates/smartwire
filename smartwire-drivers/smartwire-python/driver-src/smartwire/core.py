@@ -1614,11 +1614,54 @@ class Cursor():
         self.clear()
         rowcounts = []
         for parameters in param_sets:
-            self.execute(operation, parameters)
+            try:
+                self.execute(operation, parameters)
+            except Exception as exc:
+                # #671: the sets before the failed one ran, and under
+                # autocommit they are committed. Before, rowcount was -1
+                # and the error said nothing of them, so a retry of the
+                # whole batch inserted duplicates. Now rowcount is the total
+                # of the sets that ran, and the error says which set failed
+                # and what happened to the sets before it.
+                done = -1 if -1 in rowcounts else sum(rowcounts)
+                self._row_count = done
+                if isinstance(exc, Error):
+                    self._executemany_error(exc, len(rowcounts), done)
+                raise
             rowcounts.append(self._row_count)
 
         self._row_count = -1 if -1 in rowcounts else sum(rowcounts)
         return self
+
+    def _executemany_error(self, exc, ran, rows):
+        """#671: add to exc the index of the failed parameter set
+        (executemany_failed_set, 1-based) and the row total of the sets
+        before it (executemany_rowcount), and say both in its text."""
+        exc.executemany_failed_set = ran + 1
+        exc.executemany_rowcount = rows
+        if ran == 0:
+            done = "no set ran before it"
+        else:
+            c = self._c
+            what = "%d rows" % rows if rows != -1 else "row count unknown"
+            if c is None or getattr(c, "_sock", None) is None:
+                state = ("the connection is closed; under autocommit they "
+                         "are committed, in a transaction they are rolled "
+                         "back")
+            elif getattr(c, "autocommit", False):
+                state = "they are committed (autocommit)"
+            elif getattr(c, "_tx_failed", False):
+                state = ("they are not committed: the error aborted the "
+                         "transaction, call rollback()")
+            else:
+                state = ("they are not committed: they are in the open "
+                         "transaction, call commit() or rollback()")
+            done = "sets 1 to %d ran (%s); %s" % (ran, what, state)
+        note = "executemany: parameter set %d failed; %s" % (ran + 1, done)
+        if exc.args and isinstance(exc.args[0], str):
+            exc.args = ("%s [%s]" % (exc.args[0], note),) + exc.args[1:]
+        else:
+            exc.args = exc.args + (note,)
 
     def fetchone(self):
         """Fetch the next row of a query result set.
@@ -6423,13 +6466,15 @@ def _encode_sql(query):
     """#612: the UTF-8 bytes of a SQL text, or InterfaceError before any I/O.
 
     A lone surrogate ('\udcff', from os.fsdecode or surrogateescape) has no
-    UTF-8 form. The caller must call this before it reads or sends."""
+    UTF-8 form. The caller must call this before it reads or sends.
+    #671: the text says "this statement", not "nothing": in executemany()
+    the sets before this one were sent."""
     try:
         return query.encode('utf8')
     except UnicodeEncodeError as e:
         raise InterfaceError(
             "the SQL text or a parameter has a character that UTF-8 cannot "
-            "encode (%r at position %d); nothing was sent"
+            "encode (%r at position %d); this statement was not sent"
             % (e.object[e.start:e.end], e.start)) from None
 
 
