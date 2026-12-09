@@ -187,7 +187,7 @@ explicit encodings, so host locale does not affect driver fidelity).
 
 ## Performance: verified no impact vs stock
 Interleaved 3-round benchmark, stock upstream vs smart.4, against Striper
-(physical NPS 7.2.1.11-P4, WAN) and devnz (NPS 7.2.1.11-P2, LAN):
+(physical NPS 7.2.1.11-P4, WAN) and the NPS 7.2 lab appliance (NPS 7.2.1.11-P2, LAN):
 simple-query loops, 100KB-SQL statements (worst case for the per-execute
 REMOTESOURCE regex scan), and 9.7k-row fetches are all **within ±1–4%
 noise, both directions**. Parameterized queries: stock CRASHES on NPS 7

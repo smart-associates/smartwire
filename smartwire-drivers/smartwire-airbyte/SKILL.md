@@ -26,7 +26,7 @@ Netezza anywhere, with zero code.
   outside our GitHub until told. blog says "coming soon".
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-Both devnz <appliance-ip> (NPS 7.2) and devcp4d <appliance-ip> (NPS 11.2): spec,
+Both the NPS 7.2 lab appliance (NPS 7.2) and the NPS 11.2 lab appliance (NPS 11.2): spec,
 check (SUCCEEDED), discover (typed catalog), read (3 RECORDs incl NULL
 numeric + bool), and a read→write round-trip reproducing the table via the
 destination. All without the Airbyte platform (protocol driven directly).
