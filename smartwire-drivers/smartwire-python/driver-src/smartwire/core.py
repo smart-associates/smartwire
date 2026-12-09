@@ -1331,6 +1331,11 @@ class Cursor():
                                      and not operation.strip()):
                 raise ProgrammingError("the SQL text is empty")
 
+            # #488: refuse SET DATESTYLE before the send. The driver sets
+            # DateStyle ISO at connect and parses ISO text only.
+            if _sets_datestyle(operation):
+                raise NotSupportedError(_DATESTYLE_REFUSED)
+
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
             # REMOTESOURCE version probe can run. COMMIT as SQL text acts
@@ -1879,6 +1884,40 @@ def _tx_end_statements(sql):
     return (commits, rollbacks)
 
 
+_SET_DATESTYLE_RE = re.compile(
+    r"SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b", re.IGNORECASE)
+_DATESTYLE_REFUSED = (
+    "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
+    "the ISO style only, and another DateStyle makes it decode dates wrongly "
+    "or return them as text (#488). Format a date in SQL with TO_CHAR.")
+
+
+def _sets_datestyle(sql):
+    """#488: True when a statement of the SQL text is SET DATESTYLE. After
+    it the server sends dates in another text form, and the driver would
+    return a str or a wrong value. A statement start is a position after a
+    ';' outside literals, quoted identifiers and comments. When the text
+    cannot be split, any SET DATESTYLE text counts, so the check can only
+    refuse too much, never too little."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    if not isinstance(sql, str) or not _SET_DATESTYLE_RE.search(sql):
+        return False
+    try:
+        code = _code_positions(sql)
+    except ProgrammingError:
+        return True
+    start = True
+    for i in code:
+        if sql[i] == ";":
+            start = True
+        elif start:
+            start = False
+            if _SET_DATESTYLE_RE.match(sql, i):
+                return True
+    return False
+
+
 def _is_rollback(sql):
     """#154: True when the first keyword is ROLLBACK. It is the only
     statement that a failed transaction accepts."""
@@ -2247,6 +2286,11 @@ class Connection():
                 "no connection was opened" % (securityLevel,))
         securityLevel = int(level)
         # #257: checked before any network I/O.
+        # #450: a plain truth test made any non-empty string ("no", "off")
+        # turn keepalive ON. Parse it as every boolean option, and refuse an
+        # unknown value before any network I/O.
+        tcp_keepalive = handshake.parse_bool_option("tcp_keepalive",
+                                                    tcp_keepalive)
         keepalive_tuning = _check_keepalive_options(
             (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
         # #134: checked before any network I/O, as the session settings.
@@ -5233,6 +5277,10 @@ class Connection():
                              "for %r, whose final component is not a file "
                              "name" % (candidate,))
             return None
+        # #466: a relative name resolves against local_data_dir, not the
+        # process working directory. All drivers use the same rule.
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(root, candidate)
         parent = os.path.dirname(candidate) or "."
         try:
             resolved = os.path.join(os.path.realpath(parent), base)

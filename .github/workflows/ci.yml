@@ -122,6 +122,7 @@ jobs:
           python test/handshake_server_test.py
           python test/client_type_test.py
           python test/local_data_dir_test.py
+          python test/unload_datestyle_keepalive_466_test.py
           python test/prepare_render_test.py
           python test/handshake_security_test.py
           python test/auth_digest_log_test.py
@@ -499,6 +500,8 @@ jobs:
       - run: perl smartwire-perl/test/decode_485_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
+      # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
+      - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
       # (#520) a load log outside local_data_dir never fails the load
       - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
