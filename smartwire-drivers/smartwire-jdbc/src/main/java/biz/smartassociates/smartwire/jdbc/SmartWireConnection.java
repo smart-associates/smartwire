@@ -121,7 +121,9 @@ final class SmartWireConnection implements Connection {
             @Override public WireConnection.Result send(String sql) throws IOException {
                 try { return w.query(sql); }
                 // OutOfMemoryError: a result too large for the heap (found live: 1e9 rows).
-                catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internalWireError(w, e); }
+                // #473: cancel and drain first (#188); close only when that fails.
+                catch (OutOfMemoryError e) { throw outOfMemory(w, e); }
+                catch (RuntimeException | LinkageError e) { throw internalWireError(w, e); }
             }
             @Override public String txTag() { return w.lastTxTag; }
             @Override public int tagsAfterTx() { return w.tagsAfterTxTag; }
@@ -140,6 +142,31 @@ final class SmartWireConnection implements Connection {
         w.tcpKeepAliveIdle = p.tcpKeepAliveIdle;
         w.tcpKeepAliveInterval = p.tcpKeepAliveInterval;
         w.tcpKeepAliveCount = p.tcpKeepAliveCount;
+    }
+
+    /** #473: the result did not fit in the heap; the driver cancelled the statement and the session is in step. */
+    static final class OutOfMemoryRecovered extends IOException {
+        OutOfMemoryRecovered(String msg, Throwable cause) { super(msg, cause); }
+    }
+
+    /**
+     * #473: an OutOfMemoryError during a result. Send a cancel and drain the
+     * answer within the drain deadline (#188); the session stays open. Only
+     * when the drain fails does the driver close the connection.
+     */
+    static IOException outOfMemory(WireConnection w, OutOfMemoryError e) {
+        if (w.drainAfterOom(drainDeadlineMs)) {
+            LOG.warning("the result did not fit in the Java heap; the driver cancelled the statement and read the"
+                + " rest of the answer, the connection stays open");
+            // #473 review: a COMMIT, ROLLBACK or BEGIN of the text can run after the
+            // point of the error; the drain read its tag, so the transaction
+            // state follows it. Name the tags, so the caller knows what ran.
+            String ran = w.drainTags.isEmpty() ? ""
+                : "; after the point of the error the server completed: " + String.join(", ", w.drainTags);
+            return new OutOfMemoryRecovered("the result does not fit in the Java heap (use LIMIT or Statement.setMaxRows);"
+                + " the driver cancelled the statement, and the connection stays open" + ran + ": " + e, e);
+        }
+        return internalWireError(w, e);
     }
 
     static InternalWireError internalWireError(WireConnection w, Throwable e) {
