@@ -153,14 +153,51 @@ class SmartWireError(Exception):
     the error, in order (#156: multi-statement SQL, see query_all).
     `sqlstate` is set for the driver's transaction errors (#156): "25P02"
     (the transaction is aborted), "40000" (rolled back, not committed),
-    "25001" (a transaction is already open). Otherwise it is None: the
-    NPS ErrorResponse carries no SQLSTATE."""
+    "25001" (a transaction is already open). #817: for a server error,
+    the first active row of error-rules.json that matches the text gives
+    `sqlstate`; `sqlstate_source` is then "rule" and `rule` the rule_order
+    of the row. NPS sends no SQLSTATE, so a text with no match gives None."""
 
     def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None,
                  sqlstate: Optional[str] = None):
         super().__init__(message)
         self.results: List[Result] = results if results is not None else []
         self.sqlstate = sqlstate
+        # #817: set only for a server error that a row of error-rules.json
+        # maps: "rule" and the rule_order of that row. None otherwise.
+        self.sqlstate_source: Optional[str] = None
+        self.rule: Optional[int] = None
+
+
+def _load_error_rules() -> list:
+    """#817: the rows of error-rules.json in rule_order. The file is a byte
+    copy of the sync driver's (#337; a test checks it), so one row changes
+    both drivers. A missing or broken file is an import error: a silent
+    empty table would give every server error sqlstate None."""
+    path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "error-rules.json")
+    with open(path, encoding="utf8") as f:
+        rows = _json.load(f)["rules"]
+    return sorted(rows, key=lambda r: r["rule_order"])
+
+
+# The table that _server_error reads. A caller can add a row at run time.
+ERROR_RULES = _load_error_rules()
+
+
+def _server_error(text: str, results: List["Result"]) -> SmartWireError:
+    """#817: the error for a server error text. The text stays unchanged.
+    The first active rule whose match is in the text gives the SQLSTATE, as
+    in the sync driver (_server_error in core.py). No match gives None:
+    a guessed code is worse than no code."""
+    exc = SmartWireError(text, results=results)
+    low = text.lower()
+    for row in ERROR_RULES:
+        if row.get("is_active") and row["match"].lower() in low:
+            exc.sqlstate = row["sqlstate"]
+            exc.sqlstate_source = "rule"
+            exc.rule = row["rule_order"]
+            break
+    return exc
 
 
 class CommitOutcomeUnknownError(SmartWireError):
@@ -1508,7 +1545,7 @@ class Connection:
                         # #292: the local reason with the server text. The
                         # 12-byte ERROR frame keeps the session.
                         text = f"external table load failed: {load_error}; server: {text}"
-                    raise SmartWireError(text, results=results)
+                    raise _server_error(text, results)    # #817: with its SQLSTATE
                 elif ch == "N":
                     # #156: NoticeResponse. EXPLAIN and SHOW give their answer
                     # only as a notice; it must reach the caller.
