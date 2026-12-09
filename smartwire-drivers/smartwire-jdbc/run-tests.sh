@@ -75,6 +75,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Cancel465Test
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
+  biz.smartassociates.smartwire.jdbc.Oom473Test
+  biz.smartassociates.smartwire.jdbc.DateStyle478Test
   biz.smartassociates.smartwire.jdbc.Url509Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
   biz.smartassociates.smartwire.jdbc.Meta504Test
@@ -160,6 +162,9 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta505E2E:SMARTWIRE_TEST_HOSTS"
   # #545: NULL sort flags; every metadata cell has the class its metadata names.
   "biz.smartassociates.smartwire.jdbc.Meta545E2E:SMARTWIRE_TEST_HOSTS"
+  # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
+  # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
+  "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
