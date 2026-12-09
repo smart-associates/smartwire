@@ -26,7 +26,7 @@ if _MISSING and os.environ.get("SMARTWIRE_REQUIRE_INSTALLER_TOOLS") != "1":
     pytestmark = pytest.mark.skip(reason="installer tools absent: %s" % ", ".join(_MISSING))
 
 SSO = "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe"
-DLL = "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll"
+SO = "smartwire-drivers/smartwire-c/build/libsmartwire.so"
 
 
 def _ci_host(monkeypatch):
@@ -49,7 +49,7 @@ def test_installer_tools_present():
 
 def test_pins_cover_every_untracked_output():
     pins = vi.load_native_pins()
-    for src in (SSO, DLL):
+    for src in (SSO, SO):
         assert src in pins["linux"], src
     assert pins["portable"], "no portable pin for the .NET assembly"
 
@@ -93,10 +93,10 @@ def test_wrong_platform_section_is_not_used(monkeypatch, capsys, tmp_path):
     # A darwin pin must not satisfy a Linux-built payload.
     _ci_host(monkeypatch)
     doc = json.load(open(vi.NATIVE_PINS))
-    doc["darwin"][DLL] = doc["linux"].pop(DLL)
+    doc["darwin"][SO] = doc["linux"].pop(SO)
     p = tmp_path / "pins.json"
     p.write_text(json.dumps(doc))
     real = vi.load_native_pins
     monkeypatch.setattr(vi, "load_native_pins", lambda path=None: real(str(p)))
     assert vi.main([]) == 1
-    assert "smartwire_rs.dll" in capsys.readouterr().err
+    assert "libsmartwire.so" in capsys.readouterr().err

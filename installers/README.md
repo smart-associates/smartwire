@@ -35,7 +35,6 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `smartwire-jdbc` | Pure-Java JDBC driver. This is the one for DBeaver, and for any JVM tool. |
 | `smartwire-dotnet` | .NET managed assembly. |
 | `smartwire-php` | PHP FFI binding. **Requires `smartwire` to be installed first.** |
-| `smartwire-rust` | Rust cdylib, for other languages to call over FFI. |
 
 Install order only matters for PHP: install `smartwire` before `smartwire-php`.
 The rpm and deb packages enforce that themselves; the macOS package cannot
@@ -237,11 +236,11 @@ IBM®, Netezza®, and PureData® are trademarks or registered trademarks of Inte
 **All 18 artifacts** rebuilt from the current `driver-native-packages` source and
 payload-verified byte-for-byte (what you install is what was tested):
 
-- **Linux** rpm ×5 + deb ×5 — verified via `packaging/verify_artifact.py`.
-- **Windows** msi ×3 (jdbc, dotnet, rust) — compiled on Windows with WiX v5;
+- **Linux** rpm ×4 + deb ×4 — verified via `packaging/verify_artifact.py`.
+- **Windows** msi ×2 (jdbc, dotnet) — compiled on Windows with WiX v5;
   they carry the SAME portable payloads (the .NET DLL, the JDBC jar) the Linux
   and macOS packages carry, so all platforms ship identical bytes.
-- **macOS** pkg ×5 — built with `pkgbuild`/`productbuild`; payloads verified via
+- **macOS** pkg ×4 — built with `pkgbuild`/`productbuild`; payloads verified via
   `pkgutil --expand-full` and a full `installer -pkg` install/uninstall cycle
   confirmed on macOS 26 (Apple Silicon). The C library is a **universal binary**
   (`lipo -archs` → `x86_64 arm64`), so it runs on both Intel and Apple Silicon.

@@ -94,7 +94,6 @@ def check_files_on_disk():
         "/usr/local/include/smartwire.h",
         "/usr/local/share/java/smartwire*.jar",
         "/usr/local/lib/php/extensions/smartwire*",
-        os.path.expanduser("~/.cargo/registry/**/smartwire-rust*"),
         "C:/Program Files/Smart Associates/SmartWire/**",
     ]
     hits = []

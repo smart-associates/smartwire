@@ -15,7 +15,7 @@ from build import deb_control_scripts  # noqa: E402
 
 REPO_MANIFEST = os.path.join(PKG_DIR, "manifest.yaml")
 REPO_ROOT = os.path.dirname(PKG_DIR)
-CONF = {"libnz": "smartwire", "rust": "smartwire-rust"}
+CONF = {"libnz": "smartwire"}
 
 
 @pytest.fixture(scope="module")
@@ -32,14 +32,6 @@ def test_conf_payload_names_usr_local_lib(drivers, key, fmt):
     with open(os.path.join(REPO_ROOT, pay[0].src)) as fh:
         lines = [x.strip() for x in fh if x.strip() and not x.startswith("#")]
     assert lines == ["/usr/local/lib"]
-
-
-def test_conf_names_differ_so_dpkg_sees_no_shared_file(drivers):
-    dests = []
-    for key in CONF:
-        dests += [p.dest for p in drivers[key].payloads["deb"]
-                  if p.dest.startswith("/etc/ld.so.conf.d/")]
-    assert len(dests) == 2 and len(set(dests)) == 2
 
 
 @pytest.mark.parametrize("key", sorted(CONF))
@@ -59,3 +51,8 @@ def test_deb_postinst_guards_and_runs_ldconfig(key):
     script = deb_control_scripts(name)["postinst"]
     assert "/etc/ld.so.conf.d/%s.conf" % name in script
     assert "ldconfig" in script
+
+
+def test_rust_packages_are_dropped_784(drivers):
+    # Issue #784: libsmartwire_rs.so exports no symbols, so no package ships it.
+    assert "rust" not in drivers

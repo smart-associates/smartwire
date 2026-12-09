@@ -52,7 +52,7 @@ from verify_artifact import _DEFAULT_MANIFEST, UNVERIFIED_PREFIX, inspect  # noq
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLERS = os.path.join(REPO, "installers")
 NAME = re.compile(
-    r"^(?:redhat_fedora|ubuntu_debian|windows|macos)-smartwire(?:-(php|jdbc|dotnet|rust))?"
+    r"^(?:redhat_fedora|ubuntu_debian|windows|macos)-smartwire(?:-(php|jdbc|dotnet))?"
     r"-[0-9][0-9A-Za-z.+~-]*\.(rpm|deb|msi|pkg)$")
 
 

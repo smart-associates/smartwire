@@ -35,7 +35,7 @@ def test_dbeaver_registration_only_printed_not_run_as_root(drivers):
     jdbc_spec = render(drivers["jdbc"], "rpm")
     assert "setup-dbeaver.sh" in jdbc_spec
     assert "setup-dbeaver.sh --install-dbeaver" in jdbc_spec
-    for key in ("dotnet", "rust", "libnz", "php"):
+    for key in ("dotnet", "libnz", "php"):
         spec = render(drivers[key], "rpm")
         assert "setup-dbeaver.sh" not in spec
 
@@ -55,12 +55,6 @@ def test_tls_on_declares_openssl_requirement(drivers):
     # Linux TLS build links -lssl/-lcrypto, so the runtime dep must be stated.
     spec = render(drivers["libnz"], "rpm")
     assert "Requires:       openssl-libs" in spec
-
-
-def test_tls_off_does_not_declare_openssl(drivers):
-    # The Rust cdylib is built without the tls feature — no OpenSSL at all.
-    spec = render(drivers["rust"], "rpm")
-    assert "openssl-libs" not in spec
 
 
 def test_php_requires_the_libnz_package(drivers):

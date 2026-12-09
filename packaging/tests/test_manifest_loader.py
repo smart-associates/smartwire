@@ -277,7 +277,7 @@ def test_duplicate_package_names_are_rejected(tmp_path):
             version: "0.1.0"
             package: "smartwire"
             summary: x
-          rust:
+          php:
             version: "0.1.0"
             package: "smartwire"
             summary: y

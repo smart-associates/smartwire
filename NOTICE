@@ -139,7 +139,7 @@ enforces the distinction.
 
 Dynamically-linked system libraries (not bundled/redistributed)
 ------------------------------------------------------------------
-- OpenSSL (libssl / libcrypto): smartwire-c and smartwire-rust link
+- OpenSSL (libssl / libcrypto): smartwire-c links
   dynamically against the SYSTEM OpenSSL when built with TLS enabled
   (Linux rpm/deb only). No OpenSSL binary, header, or source is vendored
   or shipped in any package payload — packages declare/require it as a
