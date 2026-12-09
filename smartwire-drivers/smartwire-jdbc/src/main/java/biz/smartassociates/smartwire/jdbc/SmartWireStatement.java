@@ -518,7 +518,7 @@ class SmartWireStatement implements Statement {
     }
     @Override public int getResultSetConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     @Override public int getResultSetType() { return ResultSet.TYPE_FORWARD_ONLY; }
-    @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
+    @Override public int getResultSetHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }   // #691
     @Override public void setPoolable(boolean poolable) { }
     @Override public boolean isPoolable() { return false; }
     /** #349: JDBC: close the statement when all its result sets are closed. Before, the call did nothing. */
