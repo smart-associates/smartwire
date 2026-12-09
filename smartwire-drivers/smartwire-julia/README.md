@@ -142,6 +142,52 @@ programme: Python, Go, Java/JDBC, Rust, .NET, Perl, Ruby, Elixir, R, Julia.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
+## Large results: stream the rows (#816)
+
+`SmartWire.query` reads the WHOLE result into memory before it returns. For a
+large result, use `SmartWire.stream`. It reads the rows from the socket as
+your code takes them. The driver holds at most a few batches of 1000 rows, so
+memory stays flat (1,000,000 rows on NPS 11.2: no growth of the peak memory;
+`query` added about 260 MB).
+
+```julia
+SmartWire.stream(conn, "SELECT id, name FROM big"; timeout=60) do s
+    s.columns                       # [(name, oid), ...]
+    for row in s                    # row :: [String | missing, ...]
+        # ...
+    end
+end
+s = SmartWire.stream(conn, sql)     # no block: iterate, then close(s)
+```
+
+- `timeout` counts only the time that the driver waits for the server. The
+  time that your code uses between rows does not count. When the time is
+  used, the driver sends a cancel, reads the answer to its end and throws a
+  `SmartWireError` with `sqlstate` "57014". The connection stays usable.
+- Early end (the block ends, `break`, an exception, `close(s)`,
+  `SmartWire.close(conn)`): the driver never sends a cancel, in or out of a
+  transaction. It reads the rest of the answer and drops it. It never closes
+  the socket in the middle of an answer (NPS 7.2 restarts, #188). When the
+  server sends no data for `SmartWire.DRAIN_SECONDS[]` (default 10 s) during
+  that read, the driver closes the connection and throws. To stop a long
+  statement, use `SmartWire.cancel(conn)` or `timeout`.
+- While a stream is open, every other statement on the connection throws
+  ("busy") and sends nothing. Without the do-block, a `break` out of a `for`
+  loop leaves the stream open: call `close(s)`.
+- A server error, a lost connection or a read after `close` throws a
+  `SmartWireError`. It is never a normal end of the rows.
+- A SQL text that gives two row sets throws (use `query_multi`). Run
+  external-table statements with `query`.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE. `SmartWireError.sqlstate` comes from the first active
+row, in `rule_order`, of `src/error-rules.json` (a copy of the table of the
+sync Python driver) whose `match` text is in the server message (any case).
+No match, and a client-side error, give `nothing`. `sqlstate_rule` names the
+row. The message stays the server text. Example: "relation does not exist"
+gives `42P01`, "Query was cancelled" gives `57014`.
+
 ## BOOLEAN and VARBINARY with no FROM (#667)
 
 A query with no FROM clause gives the same value as the table path: BOOLEAN

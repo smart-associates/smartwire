@@ -305,12 +305,25 @@ mutable struct Connection
     tx_failed::Bool
     # (#817) The first server error text of the running call, or nothing.
     server_err::Union{String,Nothing}
+    # ---- #816: the open row stream and its socket-wait deadline -------------
+    # `stream` is the open Stream (busy guard), or nothing. While a stream
+    # reads, each socket wait at a message boundary runs under a deadline:
+    # wait_mode 1 = the timeout of the stream (wait_budget seconds left, Inf
+    # for none), 2 = the drain of an early end (DRAIN_SECONDS of no data),
+    # 0 = no deadline (every call that is not a stream).
+    stream::Any
+    wait_mode::Int
+    wait_budget::Float64
+    in_wait::Bool
+    wait_task::Union{Task,Nothing}
+    wait_timer::Union{Timer,Nothing}
+    wait_gen::Int
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
-            nothing)
+            nothing, nothing, 0, Inf, false, nothing, nothing, 0)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -396,8 +409,74 @@ buffered(c::Connection) = length(c.rbuf) - c.rpos + 1
 function fill_buf!(c::Connection, n::Integer)
     while buffered(c) < n
         k = min(n - buffered(c), READ_CHUNK)
-        append!(c.rbuf, c.tls == C_NULL ? sock_read_some(c, k) : tls_read_some(c, k))
+        append!(c.rbuf, timed_read(c, k))
     end
+end
+
+read_some(c::Connection, k::Integer) = c.tls == C_NULL ? sock_read_some(c, k) : tls_read_some(c, k)
+
+# (#816) The deadline of a stream wakes the socket wait itself: a Timer
+# throws WaitTimeout into the task that waits. Only waits at a message
+# boundary (prefetch_message!) get a deadline. There the read buffer keeps
+# every byte read so far, so the stream stays in step and the driver can
+# cancel and drain (timeout) or close (drain deadline). The time between two
+# waits, when the caller has the rows, never counts.
+struct WaitTimeout <: Exception
+    mode::Int
+end
+
+function timed_read(c::Connection, k::Integer)
+    (c.wait_mode == 0 || !c.at_boundary) && return read_some(c, k)
+    # (#816) The read will wait for the server: hand the rows read so far to
+    # the caller first. Without this, a part batch waits for rows that the
+    # server sends later, or never.
+    st = c.stream
+    if st !== nothing && st.task === current_task() && !isempty(st.batch) && read_would_wait(c)
+        b = st.batch
+        st.batch = Row[]
+        put!(st.ch, b)
+    end
+    t0 = time()
+    c.wait_task = current_task()
+    c.in_wait = true
+    arm_wait!(c)
+    try
+        return read_some(c, k)
+    finally
+        c.in_wait = false
+        c.wait_gen += 1
+        c.wait_timer === nothing || (Base.close(c.wait_timer); c.wait_timer = nothing)
+        c.wait_mode == 1 && (c.wait_budget -= time() - t0)
+    end
+end
+
+# True when no byte waits in the socket buffer (plain) or in the TLS layer.
+# For TLS the kernel may still hold bytes: then a batch goes out early, which
+# costs nothing.
+read_would_wait(c::Connection) = c.tls == C_NULL ? bytesavailable(c.sock) == 0 :
+    (@ccall "libssl".SSL_pending(c.tls::Ptr{Cvoid})::Cint) == 0
+
+# Starts the deadline of the current wait. close(::Stream) calls it again when
+# it switches a waiting stream to the drain deadline. The generation number
+# makes a late timer of an earlier wait do nothing.
+function arm_wait!(c::Connection)
+    c.wait_timer === nothing || Base.close(c.wait_timer)
+    c.wait_timer = nothing
+    c.wait_gen += 1
+    lim = c.wait_mode == 1 ? c.wait_budget : DRAIN_SECONDS[]
+    isfinite(lim) || return nothing
+    gen = c.wait_gen
+    task = c.wait_task
+    mode = c.wait_mode
+    c.wait_timer = Timer(max(lim, 0.0)) do _
+        # Assumption: the timer runs on the thread of the waiting task (one
+        # thread, or a sticky task), so the task cannot run at this moment.
+        if c.in_wait && c.wait_gen == gen && task !== nothing && !istaskdone(task)
+            c.in_wait = false
+            schedule(task, WaitTimeout(mode); error=true)
+        end
+    end
+    nothing
 end
 
 function take_buf!(c::Connection, n::Integer)
@@ -942,6 +1021,17 @@ the statement only at the full deadline: a close under a running query
 restarts an NPS 7.2 system.
 """
 function close(c::Connection)
+    # (#816) An open stream is drained first, with NO cancel (owner rule).
+    # The drain closes the connection itself when the server sends no data
+    # for DRAIN_SECONDS.
+    st = c.stream
+    if st !== nothing && !c.closed
+        try
+            close(st)
+        catch e
+            @warn "smartwire: the drain of the open stream before the close failed" exception = e
+        end
+    end
     t = c.query_task
     if c.running != 0 && t !== nothing && t !== current_task() && !c.closed
         limit = DRAIN_SECONDS[]
@@ -1300,6 +1390,253 @@ failed transactions also apply.
 """
 query_multi(c::Connection, sql::String)::Vector{Result} = run_call(c, sql)
 
+# ---- #816: the row stream ------------------------------------------------------
+
+"Rows in one batch of a stream."
+const STREAM_BATCH = 1000
+"Full batches that a stream holds ahead of the caller."
+const STREAM_DEPTH = 2
+
+const BUSY_MSG = "busy: a row stream (SmartWire.stream) is open on this connection; end it " *
+    "first (leave the do-block, read to the end, or close the stream); nothing was sent"
+const STREAM_CLOSED_MSG = "the stream was closed before its end; the rows after that point were not read"
+const TWO_SETS_MSG = "the SQL text gives more than one row set; SmartWire.stream reads one row " *
+    "set only (use query_multi); the rest of the answer was read and dropped"
+const DRAIN_NO_DATA_MSG = "the stream ended early, and the server sent no data for the drain " *
+    "deadline (SmartWire.DRAIN_SECONDS) while the driver read the rest of the answer; " *
+    "the connection is closed"
+
+const Row = Vector{Union{String,Missing}}
+
+"""
+An open row stream of `SmartWire.stream`. Iterate it to get the rows
+(`Vector{Union{String,Missing}}`, `missing` = SQL NULL). `columns` holds the
+(name, type OID) pairs. `update_count` is the INSERT, UPDATE and DELETE
+total after the end, as in `query`. `rows_read` counts the rows that the
+driver read from the socket.
+"""
+mutable struct Stream
+    conn::Connection
+    ch::Channel{Any}
+    task::Union{Task,Nothing}
+    columns::Vector{Tuple{String,Int32}}
+    batch::Vector{Row}       # filled by the reader task
+    cur::Vector{Row}         # read by the caller
+    pos::Int
+    stop::Bool               # early end: drop the rest
+    sets::Int
+    state::Symbol            # :open, :done, :closed, :failed
+    err::Any
+    update_count::Int
+    rows_read::Int
+end
+
+"""
+    SmartWire.stream(c, sql; timeout=nothing) -> Stream
+    SmartWire.stream(f, c, sql; timeout=nothing)
+
+(#816) Run a SELECT and read its rows from the socket as the caller takes
+them, so memory stays flat for any number of rows. `query` reads the whole
+result into memory first. A reader task holds at most $(STREAM_DEPTH) batches of
+$(STREAM_BATCH) rows ahead of the caller. Use the do-block form: it ends the stream
+when the block ends, also on `return`, `break` out of the loop, or an exception.
+
+```julia
+SmartWire.stream(conn, "SELECT id, name FROM big"; timeout=60) do s
+    s.columns
+    for row in s
+        # ...
+    end
+end
+```
+
+- `timeout` (seconds, or `nothing`): the total time that the driver may WAIT
+  FOR THE SERVER. The time the caller uses between rows does not count. The
+  deadline wakes the socket wait. When it passes, the driver sends a cancel,
+  reads the answer to its end, and throws a `SmartWireError` with `sqlstate`
+  "57014". The connection stays usable.
+- Early end (the block ends, an exception, `close(s)`, `close(conn)`): the
+  driver NEVER sends a cancel. It reads the rest of the answer and drops the
+  rows, so it never closes the socket in the middle of an answer (NPS 7.2
+  restarts, #188). The connection stays usable. When the server sends no data
+  for `SmartWire.DRAIN_SECONDS[]` (default 10) during that drain, the driver
+  closes the connection and throws. To stop a long statement, use
+  `SmartWire.cancel(conn)` or `timeout`.
+- Busy: while a stream is open, every other statement on the connection
+  throws ("busy") and sends nothing. Without the do-block, call `close(s)` or
+  read to the end: a `break` out of a plain `for` loop leaves it open.
+- A server error, a lost connection or a protocol error ends the iteration
+  with a `SmartWireError` (with `sqlstate`, #817), never with a normal end.
+  A read after `close(s)` or `close(conn)` throws too.
+- A SQL text that gives two row sets throws at the end (use `query_multi`).
+  The stream is for SELECT; run external-table statements with `query`.
+"""
+function stream(c::Connection, sql::String; timeout=nothing)::Stream
+    if timeout !== nothing && !(timeout isa Real && !(timeout isa Bool) &&
+                                isfinite(timeout) && timeout > 0)
+        throw(SmartWireError("timeout must be a positive number of seconds or nothing, " *
+                             "got $(repr(timeout)); nothing was sent"))
+    end
+    c.closed && throw(SmartWireError("connection is closed"))
+    c.stream === nothing || throw(SmartWireError(BUSY_MSG))
+    s = Stream(c, Channel{Any}(STREAM_DEPTH), nothing, Tuple{String,Int32}[], Row[], Row[], 1,
+               false, 0, :open, nothing, -1, 0)
+    c.stream = s
+    s.task = @async stream_reader(s, sql, timeout)
+    # The first item is the column list. An answer with no row set (INSERT)
+    # closes the channel at once: an empty stream.
+    first = try
+        take!(s.ch)
+    catch e
+        if e isa InvalidStateException && e.state === :closed
+            istaskdone(s.task) || wait(s.task)
+            s.state = :done
+            return s
+        end
+        s.state = :failed; s.err = e
+        throw(e)
+    end
+    s.columns = first
+    s
+end
+
+function stream(f::Function, c::Connection, sql::String; timeout=nothing)
+    s = stream(c, sql; timeout=timeout)
+    ok = false
+    r = try
+        v = f(s)
+        ok = true
+        v
+    finally
+        if !ok
+            # The caller's exception goes on; a drain failure is logged.
+            try
+                close(s)
+            catch e
+                @warn "smartwire: the drain after the early end of a stream failed" exception = e
+            end
+        end
+    end
+    close(s)
+    r
+end
+
+# The reader task: runs the statement with the stream as the row sink.
+function stream_reader(s::Stream, sql::String, timeout)
+    c = s.conn
+    try
+        c.wait_budget = timeout === nothing ? Inf : Float64(timeout)
+        c.wait_mode = s.stop ? 2 : 1
+        results = run_call(c, sql; sink=s)
+        s.sets > 1 && throw(SmartWireError(TWO_SETS_MSG))
+        s.stop || isempty(s.batch) || put!(s.ch, s.batch)
+        s.batch = Row[]
+        count = -1
+        for r in results
+            r.update_count >= 0 && (count = max(count, 0) + r.update_count)
+        end
+        s.update_count = count
+        Base.close(s.ch)
+    catch e
+        # Never a normal end: the caller gets the error at its next read.
+        Base.close(s.ch, e isa Exception ? e : ErrorException(string(e)))
+    finally
+        c.wait_mode = 0
+        c.wait_budget = Inf
+        c.stream === s && (c.stream = nothing)
+    end
+end
+
+function stream_columns!(s::Stream, cols)
+    s.sets += 1
+    if s.sets == 1
+        s.stop || put!(s.ch, copy(cols))
+    else
+        # A second row set: drop it and the rest, then throw at the end.
+        s.stop = true
+        s.conn.wait_mode == 1 && (s.conn.wait_mode = 2)
+    end
+end
+
+function stream_row!(s::Stream, row)
+    s.rows_read += 1
+    s.stop && return
+    push!(s.batch, row)
+    if length(s.batch) >= STREAM_BATCH
+        b = s.batch
+        s.batch = Row[]
+        put!(s.ch, b)      # blocks while the caller is STREAM_DEPTH batches behind
+    end
+end
+
+Base.IteratorSize(::Type{Stream}) = Base.SizeUnknown()
+Base.eltype(::Type{Stream}) = Row
+
+function Base.iterate(s::Stream, _=nothing)
+    while true
+        if s.pos <= length(s.cur)
+            r = s.cur[s.pos]
+            s.pos += 1
+            return (r, nothing)
+        end
+        s.state == :done && return nothing
+        s.state == :closed && throw(SmartWireError(STREAM_CLOSED_MSG))
+        s.state == :failed && throw(s.err)
+        item = try
+            take!(s.ch)
+        catch e
+            if e isa InvalidStateException && e.state === :closed
+                istaskdone(s.task) || wait(s.task)
+                s.state = :done
+                return nothing
+            end
+            s.state = :failed; s.err = e
+            throw(e)
+        end
+        s.cur = item
+        s.pos = 1
+    end
+end
+
+"""
+    close(s::SmartWire.Stream)
+
+(#816) End a stream. Before its end, the driver reads the rest of the answer
+and drops it, with NO cancel. It throws when that drain fails (the
+connection is then closed). Nothing happens for a stream that has ended.
+"""
+function Base.close(s::Stream)
+    s.state == :open || return nothing
+    c = s.conn
+    s.stop = true
+    s.state = :closed
+    s.cur = Row[]; s.pos = 1
+    t = s.task
+    if c.stream === s && c.wait_mode != 0
+        # Switch the reader to the drain deadline, also for a wait that
+        # runs now: the drain deadline counts from this moment.
+        c.wait_mode = 2
+        c.in_wait && c.wait_task === t && arm_wait!(c)
+    end
+    err = nothing
+    while true
+        try
+            take!(s.ch)       # drop; this lets a blocked reader go on
+        catch e
+            (e isa InvalidStateException && e.state === :closed) || (err = e)
+            break
+        end
+    end
+    t === nothing || istaskdone(t) || wait(t)
+    if err !== nothing
+        s.err = err
+        throw(err)
+    end
+    nothing
+end
+
+close(s::Stream) = Base.close(s)
+
 const ABORTED_MSG = "the transaction is aborted because an earlier statement " *
                     "failed; roll back (SQLSTATE 25P02)"
 
@@ -1391,8 +1728,12 @@ function sets_datestyle(sql::AbstractString)::Bool
     occursin(_SET_DATESTYLE, replace(sql, _SQL_NOT_CODE => " "))
 end
 
-function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector{Result}
+function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=nothing)::Vector{Result}
     c.closed && throw(SmartWireError("connection is closed"))
+    # (#816) The answer of an open stream is on the wire: another statement
+    # would read it. Refuse and send nothing.
+    st = c.stream
+    st !== nothing && st.task !== current_task() && throw(SmartWireError(BUSY_MSG))
     sql_blank(sql) && throw(SmartWireError("empty SQL statement: nothing was sent to the server"))
     !own_datestyle && sets_datestyle(sql) && throw(SmartWireError(DATESTYLE_REFUSED))
     # In a failed transaction the server ignores every statement and still
@@ -1411,7 +1752,7 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector
         throw(SmartWireError(ABORTED_MSG))
     end
     was_tx = c.in_tx
-    results, err = run_statement(c, sql)
+    results, err = run_statement(c, sql; sink=sink)
     err === nothing && return results
     srv = c.server_err     # (#817) internal_rollback! below resets it
     # The server answered COMMIT itself with an error while the transaction is
@@ -1483,14 +1824,14 @@ function internal_rollback!(c::Connection)
 end
 
 # One statement on the wire, with the #188 running-statement bookkeeping.
-function run_statement(c::Connection, sql::String)
+function run_statement(c::Connection, sql::String; sink=nothing)
     lock(c.cancel_lock) do
         c.seq += 1
         c.running = c.seq
         c.query_task = current_task()
     end
     try
-        return run_query(c, sql)
+        return run_query(c, sql; sink=sink)
     finally
         end_statement(c)
     end
@@ -1503,7 +1844,7 @@ query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(
 # one Result per statement in order (#237), and the first server error or
 # nothing. A server error does not throw here: the stream is read to 'Z' first,
 # so the connection stays in step, and run_call decides what the caller sees.
-function run_query(c::Connection, sql::String)
+function run_query(c::Connection, sql::String; sink=nothing)
     c.tx_tag = nothing
     c.server_err = nothing
     # (#266 review) A load failure is recorded for the call that had it. The
@@ -1597,6 +1938,8 @@ function run_query(c::Connection, sql::String)
                     p += 4 + 2 + 4 + 1     # oid, typlen, atttypmod, format
                     push!(columns, (name, oid))
                 end
+                # (#816) A stream gets the columns before the rows.
+                sink === nothing || stream_columns!(sink, columns)
             elseif r == 'D' # PG-style row: bitmap (MSB first) + len-prefixed values
                 n = length(columns)
                 bm = body[1:cld(n, 8)]
@@ -1609,12 +1952,14 @@ function run_query(c::Connection, sql::String)
                     # on our UTF-8 session every 'D'-format value is UTF-8
                     row[i] = text_row_value(String(body[p:p+incl-5]), columns[i][2]); p += incl - 4
                 end
-                push!(rows, row)
+                # (#816) A stream hands each row on and keeps none.
+                sink === nothing ? push!(rows, row) : stream_row!(sink, row)
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
                 dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
                 dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
-                push!(rows, dbos_decode(dbos, body, length(columns)))
+                row = dbos_decode(dbos, body, length(columns))
+                sink === nothing ? push!(rows, row) : stream_row!(sink, row)
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
                 tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
@@ -1723,6 +2068,26 @@ function run_query(c::Connection, sql::String)
             end
         end
     catch e
+        # (#816) A stream deadline expired in a socket wait at a message
+        # boundary. Mode 2: the drain of an early end got no data for
+        # DRAIN_SECONDS; the owner rule is to close with an error, and never
+        # to cancel. Mode 1: the timeout of the stream; cancel, drain to 'Z'
+        # and report SQLSTATE 57014, as a query timeout does.
+        mode = c.wait_mode
+        c.wait_mode = 0
+        if e isa WaitTimeout && !c.closed
+            c.at_boundary = false
+            if e.mode == 2
+                close_now(c)
+                throw(SmartWireError(DRAIN_NO_DATA_MSG))
+            end
+            recover!(c, sql)
+            c.in_tx && (c.tx_failed = true)
+            m = "the stream timeout passed while the driver waited for the server; " *
+                "the driver cancelled the statement (SQLSTATE 57014)"
+            c.closed && (m *= "; the connection is closed")
+            throw(SmartWireError(m, Result[], "57014", nothing))
+        end
         # #188: an interrupt (Ctrl-C, or an InterruptException scheduled by a
         # timer) while the driver waits for the next message: cancel and
         # drain, then raise the interrupt. Anywhere else the read position is
@@ -1953,7 +2318,11 @@ end
 # The 16-byte CancelRequest in plaintext on a new socket. ONE 5 s deadline
 # covers the dial and the read to EOF: the server closes the socket after it
 # applied the cancel, so a late cancel cannot hit the next statement.
+"(#816) The number of CancelRequests this process sent. A diagnostic for tests and logs."
+const CANCELS_SENT = Threads.Atomic{Int}(0)
+
 function send_cancel(c::Connection)::Bool
+    Threads.atomic_add!(CANCELS_SENT, 1)
     peer = c.peer
     s = TCPSocket()
     expired = Ref(false)

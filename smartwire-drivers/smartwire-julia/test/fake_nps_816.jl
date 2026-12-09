@@ -108,7 +108,7 @@ failures = 0
 function check(ok::Bool, what::String)
     global failures
     if ok
-        println("ok   ", what)
+        println("ok   ", what); flush(stdout)
     else
         failures += 1
         println(stderr, "FAILED: ", what)
