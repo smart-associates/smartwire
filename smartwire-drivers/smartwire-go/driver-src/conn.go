@@ -1274,9 +1274,11 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 	}
 	res = emptyRows
 	var total rowTotal
+	sets := 0
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
+			err = cn.batchFailure(err, sets, total.sum)
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return emptyRows, commandTag, err
 		}
@@ -1286,6 +1288,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if perr != nil {
 				return emptyRows, t, perr
 			}
+			sets++
 			res, commandTag = total.add(r, t), t
 		case 'Z':
 			if after != nil {
@@ -1295,6 +1298,43 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		}
 	}
 }
+
+// batchFailure tells the caller of a multi-statement Exec what ran before the
+// failure (#716). The server stops at the failed statement, but database/sql
+// gets only the error, so a caller could not know that the earlier statements
+// ran, nor that they are committed in autocommit mode. The note names the
+// failed statement and says if the earlier ones are committed. A failure of
+// the first statement is left as it is: nothing ran.
+func (cn *conn) batchFailure(err error, sets int, rows int64) error {
+	if sets == 0 {
+		return err
+	}
+	state := "committed"
+	switch cn.txnStatus {
+	case txnStatusInFailedTransaction:
+		state = "not committed: the transaction is aborted, roll it back"
+	case txnStatusIdleInTransaction:
+		state = "not committed: the transaction is open"
+	}
+	return &BatchError{Err: err, SetsRun: sets, RowsRun: rows,
+		Note: fmt.Sprintf("statement %d failed; statements 1 to %d ran (%d rows changed), %s", sets+1, sets, rows, state)}
+}
+
+// BatchError is the error of a multi-statement Exec that failed after one or
+// more statements ran (#716). SetsRun is the count of statements that ran and
+// RowsRun the rows of their INSERT, UPDATE and DELETE statements. Err is the
+// server error; errors.Is and errors.As see through it.
+type BatchError struct {
+	Err     error
+	SetsRun int
+	RowsRun int64
+	Note    string
+}
+
+func (e *BatchError) Error() string {
+	return strings.TrimRight(e.Err.Error(), "\n") + " [" + e.Note + "]"
+}
+func (e *BatchError) Unwrap() error { return e.Err }
 
 /* This is for unloading data recvd via named pipe spawned by datawriter */
 func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) error {
