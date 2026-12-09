@@ -2072,7 +2072,13 @@ module SmartWire
         # NaN and infinity have no SQL literal; to_s gives NaN / Infinity,
         # which the server reads as an identifier (#93).
         raise Error, "parameter value #{v} is not finite and has no SQL literal" unless v.finite?
-        ' ' + v.to_s
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # Float::MAX, Float::MIN) then fails with "make_const: numeric value
+        # out of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). Float#to_s is the shortest text that round-trips.
+        " CAST('#{v}' AS DOUBLE PRECISION)"
       when Numeric
         # Only a finite BigDecimal renders bare. Rational and Complex render
         # as expressions (1/3, 1+2i), so they are refused (#93).
