@@ -59,6 +59,15 @@ IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
+## Behaviour changes in 0.2.9 (#445)
+
+- The source writes a TIMESTAMP in ISO 8601 form with a `T`, keeps every digit
+  of a NUMERIC, and writes NaN and Infinity as `null`.
+- The destination refuses a string that is longer than its column, stores a
+  zone-aware datetime as UTC, and refuses a NUMERIC that is out of range.
+- A destination run loads in one transaction. A failed load rolls back and
+  reports the error. Before, a failed load could report success.
+
 ## Source value rules
 
 - NUMERIC values are JSON numbers with every digit of the NPS text. A

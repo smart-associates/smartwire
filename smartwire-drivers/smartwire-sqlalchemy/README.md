@@ -87,6 +87,14 @@ engine = create_engine(
     "smartwire://alice:pw@nps-host:5480/SALES?securityLevel=2&tcp_keepalive_idle=30")
 ```
 
+## Behaviour changes in 0.2.9
+
+- A NULL in a NUMERIC column returns `None`. Before, it raised `TypeError`
+  (#338).
+- Reflection works for a normal user. It reads column comments and lowercases
+  column names without a read on the system tables that need extra rights
+  (#339).
+
 ## When to use the dialect, and when to use the driver directly
 
 Reach for **smartwire-sqlalchemy** when a third-party tool is involved (pandas,

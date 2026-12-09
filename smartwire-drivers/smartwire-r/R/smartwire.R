@@ -194,7 +194,7 @@ sw_connect <- function(host, database, user, password,
   # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples keep
   # the stored encoding — see decode paths) + ISO dates.
   sw_query(con, "set nz_encoding to 'utf8'")
-  sw_query(con, "set DateStyle to 'ISO'")
+  .sw_run(con, "set DateStyle to 'ISO'")  # (#488) past the user guard
   con$query_timeout <- query_timeout
   # (#263) R closes the socket of an unreachable connection in garbage
   # collection, also while a statement runs (for example after an interrupt).
@@ -468,7 +468,7 @@ sw_close <- function(con) {
 # Each statement that runs gets one tag 'C', so the tags tell which
 # statement the server answers. A NULL makes the driver miss a check, never
 # invent one.
-.sw_statement_keywords <- function(sql) {
+.sw_statement_keywords <- function(sql, starts = FALSE) {
   b <- .sw_utf8_bytes(sql)
   b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
   s <- rawToChar(b)
@@ -485,8 +485,10 @@ sw_close <- function(con) {
     if (is.na(kw) && to >= from) {
       t <- sub("^[ \t\r\n\f\v]+", "", substr(s, from, to))
       if (nzchar(t)) {
-        w <- regmatches(t, regexpr("^[A-Za-z_][A-Za-z0-9_]*", t))
-        kw <<- if (length(w)) toupper(w) else ""
+        # (#488) starts = TRUE gives the code text of the segment from its
+        # first word, for a check of more than one word.
+        w <- regmatches(t, regexpr(if (starts) "^[A-Za-z_].*" else "^[A-Za-z_][A-Za-z0-9_]*", t))
+        kw <<- if (length(w)) (if (starts) w else toupper(w)) else ""
       }
     }
   }
@@ -551,6 +553,7 @@ sw_transaction_status <- function(con) {
 # row count of any statement. Use sw_query_multi() for every result. When any
 # statement fails, the call fails with the first error.
 sw_query <- function(con, sql) {
+  .sw_refuse_datestyle(sql)
   rs <- .sw_run(con, sql)
   for (r in rev(rs)) if (!is.null(r$data)) return(r$data)
   invisible(NULL)
@@ -572,7 +575,30 @@ sw_query <- function(con, sql) {
 #     e$results
 #   })
 # The rules of sw_query() for empty SQL and failed transactions apply here too.
-sw_query_multi <- function(con, sql) .sw_run(con, sql)
+sw_query_multi <- function(con, sql) {
+  .sw_refuse_datestyle(sql)
+  .sw_run(con, sql)
+}
+
+# (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+# only. After a SQL SET DATESTYLE the server sends dates in another form, and
+# the reads go wrong. So the user entry points refuse the statement before
+# the send. When the text cannot be split, any SET DATESTYLE text counts: the
+# check can only refuse too much, never too little.
+.SW_DATESTYLE_RE <- "^SET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b"
+.sw_sets_datestyle <- function(sql) {
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql)) return(FALSE)
+  k <- .sw_statement_keywords(sql, starts = TRUE)
+  if (is.null(k))
+    return(grepl("\\bSET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b", sql, ignore.case = TRUE, perl = TRUE))
+  any(grepl(.SW_DATESTYLE_RE, k, ignore.case = TRUE, perl = TRUE))
+}
+.sw_refuse_datestyle <- function(sql)
+  if (.sw_sets_datestyle(sql))
+    stop(.sw_error(paste("SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP",
+                         "text in the ISO style only, and another DateStyle makes it",
+                         "decode dates wrongly (#488); format a date in SQL with",
+                         "TO_CHAR. Nothing was sent.")))
 
 # Every error of sw_query()/sw_query_multi() has this class. results = the
 # results of the statements before the failure; sqlstate = the SQLSTATE where
@@ -1407,6 +1433,9 @@ sw_query_params <- function(con, sql, params) {
   if (!dir.exists(root))
     return(.ext_refuse(con, sprintf(
       "external-table containment: local_data_dir '%s' does not exist", root)))
+  # (#466) A relative name resolves against local_data_dir, not the working
+  # directory of R. All drivers use the same rule.
+  if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", candidate)) candidate <- file.path(root, candidate)
   base <- basename(candidate)
   if (!nzchar(base) || base %in% c(".", ".."))
     return(.ext_refuse(con, sprintf(
@@ -1490,11 +1519,26 @@ sw_query_params <- function(con, sql, params) {
 # refusal does; the statement fails at ReadyForQuery.
 .open_ext_write <- function(con, target) {
   if (is.null(target)) return(file(nullfile(), "ab"))
-  tryCatch(.open_ext_file(con, target, "ab"), error = function(e) {
+  tryCatch(.ext_truncate(.open_ext_file(con, target, "ab"), target), error = function(e) {
     if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
     .ext_refuse(con, conditionMessage(e))
     file(nullfile(), "ab")
   })
+}
+
+# (#466, owner decision) An unload replaces the file: append made a repeated
+# export duplicate the rows. The truncate comes after the #51 checks, so a
+# refused file keeps its content. A FIFO cannot be truncated and is empty, so
+# a failure on an empty file is no loss; on a file with data it is an error.
+.ext_truncate <- function(fh, path) {
+  force(fh)  # a refusal of the open must raise here, not inside the tryCatch
+  ok <- tryCatch({ seek(fh, 0, rw = "write"); truncate(fh); TRUE },
+                 error = function(e) e)
+  if (!isTRUE(ok) && !identical(suppressWarnings(file.info(path)$size), 0)) {
+    try(close(fh), silent = TRUE)
+    stop("cannot empty the unload file '", path, "': ", conditionMessage(ok), call. = FALSE)
+  }
+  fh
 }
 
 .ext_unload_init <- function(con) {
@@ -1615,8 +1659,28 @@ sw_query_params <- function(con, sql, params) {
   # A refusal must NOT return early: the log stream is already in flight and
   # abandoning it mid-message desyncs the connection. Drain to the terminator
   # either way and write nothing.
-  log_to <- .checked_ext_path(con, file.path(dir, paste0(rawToChar(name), suffix)))
-  fh <- .open_ext_write(con, log_to)
+  log_path <- file.path(dir, paste0(rawToChar(name), suffix))
+  # (#524) With local_data_dir set, the server's log directory (/tmp by
+  # default) lies outside it. Containment would refuse it and fail a load that
+  # the server had already committed, so a retry would load the rows twice.
+  # Write the same base name INSIDE local_data_dir instead. A log file is a
+  # courtesy: when it cannot be written, skip it with a warning and never fail
+  # the load (the Go #333 rule).
+  if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
+  prev_refused <- con$ext_refused
+  log_to <- .checked_ext_path(con, log_path)
+  fh <- tryCatch(.open_ext_write(con, log_to), error = function(e) {
+    # An open that fails (a directory with that name, no rights): the log
+    # stream is in flight, so drain it into the null device below.
+    con$ext_refused <- prev_refused
+    .sw_warn("the server's log file '", log_path, "' was not written: ", conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+  if (!identical(con$ext_refused, prev_refused)) {
+    why <- con$ext_refused
+    con$ext_refused <- prev_refused         # a log problem must not fail the load
+    .sw_warn("the server's log file '", log_path, "' was not written: ", why)
+  }
   repeat {
     n <- .unpack_i32(.sw_read(con, 4))
     if (n == 0) break                      # zero length = end of file stream

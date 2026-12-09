@@ -1828,6 +1828,9 @@ public sealed class WireProtocol : IDisposable
         try { root = Path.TrimEndingDirectorySeparator(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root); }
         catch { /* not a link, or unresolvable: use the lexical form */ }
 
+        // #466: a relative name resolves against LocalDataDir, not the process
+        // working directory. All drivers use the same rule.
+        if (!Path.IsPathRooted(candidate)) candidate = Path.Combine(root, candidate);
         string resolved;
         try
         {
@@ -1910,8 +1913,8 @@ public sealed class WireProtocol : IDisposable
             _ => throw new SmartWireException(
                 $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
         };
-        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_APPEND = 0x400, O_CLOEXEC = 0x80000;
-        return (write ? O_WRONLY | O_CREAT | O_APPEND : 0) | O_CLOEXEC | noFollow;
+        const int O_WRONLY = 0x1, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
+        return (write ? O_WRONLY | O_CREAT : 0) | O_CLOEXEC | noFollow; // #466: no append
     }
 
     /// <summary>
@@ -1945,8 +1948,10 @@ public sealed class WireProtocol : IDisposable
                 return null;
             }
             if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
-            var fs = write ? new FileStream(path, FileMode.Append, FileAccess.Write) : File.OpenRead(path);
+            var fs = write ? new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write) : File.OpenRead(path);
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            // #466: an unload replaces the file, truncated after the checks.
+            if (write && fs.CanSeek) fs.SetLength(0);
             return fs;
         }
 
@@ -1995,7 +2000,10 @@ public sealed class WireProtocol : IDisposable
                 return null;
             }
             var stream = new FileStream(handle, write ? FileAccess.Write : FileAccess.Read);
-            if (write && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
+            // #466 (owner decision): an unload replaces the file. Append made a
+            // repeated export duplicate the rows. The truncate comes after the
+            // checks, so a refused file (a hard link) keeps its content.
+            if (write && stream.CanSeek) stream.SetLength(0);
             return stream;
         }
         catch
@@ -2085,7 +2093,13 @@ public sealed class WireProtocol : IDisposable
     /// nowhere and the statement fails at ReadyForQuery.</summary>
     private Stream OpenExtWrite(string target)
     {
-        if (LocalDataDir is null) return new FileStream(target, FileMode.Append, FileAccess.Write);
+        if (LocalDataDir is null)
+        {
+            // #466: an unload replaces the file (a FIFO is not truncated).
+            var plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+            if (plain.CanSeek) plain.SetLength(0);
+            return plain;
+        }
         FileStream? fs;
         string? why;
         try { fs = OpenContained(target, write: true, out why); }
@@ -2376,19 +2390,59 @@ public sealed class WireProtocol : IDisposable
         var name = ReadCString("external table log");
         int logType = ReadI32();
         string suffix = logType switch { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
-        string path = Path.Combine(dir, Encoding.UTF8.GetString(name.ToArray()) + suffix);
-        // A refusal must NOT return early: the log stream is already in flight and
-        // abandoning it mid-message desyncs the connection. Drain to the
-        // terminator either way and write nothing.
-        string? logTo = CheckedExtTabPath(path);
-        using Stream f = logTo is null
-            ? Stream.Null
-            : OpenExtWrite(logTo);
-        while (true)
+        string file = Encoding.UTF8.GetString(name.ToArray()) + suffix;
+        string path = Path.Combine(dir, file);
+        // #518: the server sends the log after it has committed the load. A
+        // refused or failed log write made the statement fail, and a caller
+        // that retried loaded the rows two times. The log is advisory: with
+        // LocalDataDir set it goes to the same file name inside LocalDataDir
+        // (the server's default directory /tmp is outside it), and a log that
+        // cannot be written is skipped with a WARNING and a notice, as in
+        // Python #230 and Go #333. A refusal must NOT return early: the log
+        // stream is in flight, so the driver drains it to the terminator.
+        Stream f = Stream.Null;
+        string? skipped = null;
+        string? keep = _extRefused;
+        _extRefused = null;
+        try
         {
-            int n = ReadI32();
-            if (n == 0) break;
-            f.Write(ReadN(n));
+            if (LocalDataDir is not null)
+            {
+                string bare = Path.GetFileName(file.Replace('\\', '/'));
+                path = Path.Combine(LocalDataDir, bare);
+                if (bare.Length == 0 || bare is "." or "..")
+                    ExtRefuse($"the server log file name \"{file}\" has no file name part");
+            }
+            string? logTo = _extRefused is null ? CheckedExtTabPath(path) : null;
+            if (logTo is not null) f = OpenExtWrite(logTo);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            ExtRefuse($"{e.GetType().Name}: {e.Message}");
+        }
+        if (_extRefused is not null) { skipped = _extRefused; f = Stream.Null; }
+        _extRefused = keep;
+        using (f)
+        {
+            while (true)
+            {
+                int n = ReadI32();
+                if (n == 0) break;
+                var block = ReadN(n);
+                if (skipped is not null) continue;
+                try { f.Write(block); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    skipped = $"{e.GetType().Name}: {e.Message}";
+                }
+            }
+        }
+        if (skipped is not null)
+        {
+            string w = $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
+            Console.Error.WriteLine("smartwire: " + w);
+            SessionSettings.Debug?.Invoke("smartwire: " + w);
+            AddNotice(Encoding.UTF8.GetBytes(w));
         }
     }
 

@@ -465,7 +465,11 @@ sub connect {
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
     $self->query("set nz_encoding to 'utf8'");
-    $self->query("set DateStyle to 'ISO'");
+    {
+        # #488: the only DateStyle statement the driver itself may send.
+        local $self->{datestyle_own} = 1;
+        $self->query("set DateStyle to 'ISO'");
+    }
     return $self;
 }
 
@@ -706,6 +710,21 @@ sub transaction_status {
     return $self->{tx_failed} ? 'failed' : $self->{in_tx} ? 'active' : 'idle';
 }
 
+use constant DATESTYLE_REFUSED => 'SET DATESTYLE is refused: the driver reads DATE and '
+    . 'TIMESTAMP text in the ISO style only, and another DateStyle makes it decode dates '
+    . 'wrongly (#488); format a date in SQL with TO_CHAR';
+
+# #488: true when a statement of the SQL text is SET [SESSION|LOCAL]
+# DATESTYLE. Literals, quoted identifiers and comments are removed first, so
+# the words in them do not count. An unterminated literal or comment leaves
+# its text in place, so the check can only refuse too much.
+sub _sets_datestyle {
+    my ($sql) = @_;
+    return 0 unless $sql =~ /DATESTYLE/i;
+    (my $code = $sql) =~ s{'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?\*/}{ }gs;
+    return $code =~ /(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![A-Za-z0-9_])/i ? 1 : 0;
+}
+
 # #237: the first keyword of the SQL text, after blanks, ';', -- comments and
 # /* */ comments, without regard to case. Used only to let ROLLBACK through,
 # and to turn COMMIT into ROLLBACK, in a failed transaction.
@@ -852,6 +871,10 @@ sub _query {
     # refuse it here and send nothing.
     Carp::croak('empty SQL statement: nothing was sent to the server')
         unless defined $sql && $sql =~ /\S/;
+    # #488: the driver reads DATE and TIMESTAMP text in the ISO style only.
+    # After another DateStyle the reads give wrong values or text. Refuse
+    # SET DATESTYLE here, before anything is sent.
+    Carp::croak(DATESTYLE_REFUSED) if !$self->{datestyle_own} && _sets_datestyle($sql);
     # #237: in a failed transaction the server ignores every statement but
     # still answers with a tag, and it answers COMMIT with "COMMIT" while it
     # rolls back. So refuse the statement here and send nothing, and make
@@ -1550,6 +1573,9 @@ sub _checked_ext_path {
         "external-table containment: local_data_dir '$cfg' cannot be resolved")
         unless defined $root;
 
+    # #466: a relative name resolves against local_data_dir, not the process
+    # working directory. All drivers use the same rule.
+    $candidate = "$root/$candidate" unless File::Spec->file_name_is_absolute($candidate);
     my $base = File::Basename::basename($candidate);
     return $self->_ext_refuse(
         "external-table path refused: the server asked for '$candidate', whose "
@@ -1666,7 +1692,9 @@ sub _open_ext_file {
     my $cfg = $self->{local_data_dir};
     my $fh;
     unless (defined $cfg && length $cfg) {
-        open($fh, $write ? '>>' : '<', $path)
+        # #466 (owner decision): an unload replaces the file. Append made a
+        # repeated export duplicate the rows.
+        open($fh, $write ? '>' : '<', $path)
             or return (undef, "cannot open $path: $!");
         binmode $fh;
         return ($fh, undef);
@@ -1682,7 +1710,9 @@ sub _open_ext_file {
                      . "and local_data_dir forbids following links")
             if @pre && -l _;
     }
-    my $flags = ($write ? (O_WRONLY | O_CREAT | O_APPEND) : O_RDONLY) | $nofollow;
+    # #466: no O_APPEND; the file is emptied after the checks below, so a
+    # refused file (a hard link) keeps its content.
+    my $flags = ($write ? (O_WRONLY | O_CREAT) : O_RDONLY) | $nofollow;
     # (#109) Walk from a root descriptor where the platform allows it, so a
     # parent directory swapped after the check cannot move the O_CREAT
     # outside the root. Otherwise keep the name-based open.
@@ -1737,6 +1767,13 @@ sub _open_ext_file {
             return (undef, "external-table path refused: '$path': the opened file is '"
                          . ($real // '?') . "', outside the configured "
                          . "local_data_dir '$rtrim'");
+        }
+    }
+    if ($write && -f $fh) {
+        unless (truncate($fh, 0)) {
+            my $e = $!;
+            close $fh;
+            return (undef, "cannot empty $path: $e");
         }
     }
     binmode $fh;
@@ -1900,6 +1937,46 @@ sub _load_fail_text {
     return "external table load failed: $lf->{msg} (file '$lf->{name}'); server: $server";
 }
 
+# #520: the server sends the load log AFTER it has committed the rows. Its
+# default directory (/tmp) is outside local_data_dir, so the old refusal
+# failed a load whose rows were committed, and a retry loaded them twice.
+# Now a log path outside local_data_dir goes to the same file name inside
+# local_data_dir, with a warning. If that place is refused too (for example
+# a symlink), the driver skips the log with a warning. A log file never
+# fails the statement, and no byte goes outside local_data_dir.
+sub _open_log_write {
+    my ($self, $dir, $name, $suffix) = @_;
+    my $cfg = $self->{local_data_dir};
+    return $self->_open_ext_write($self->_checked_ext_path("$dir/$name$suffix"), 'log file')
+        unless defined $cfg && length $cfg;
+    my $keep = $self->{ext_refused};
+    my $try = sub {    # a path, or undef with the reason; records nothing
+        my $p = shift;
+        local $self->{ext_refused};
+        my $ok = $self->_checked_ext_path($p);
+        return (undef, $self->{ext_refused}) unless defined $ok;
+        my ($fh, $why) = $self->_open_ext_file($ok, 1, 0);
+        return ($fh, $why);
+    };
+    my ($fh, $why) = $try->("$dir/$name$suffix");
+    return $fh if $fh;
+    require File::Basename;
+    my $inside = $cfg . '/' . File::Basename::basename("$name$suffix");
+    ($fh, my $why2) = $try->($inside);
+    if ($fh) {
+        warn "smartwire: WARNING - the server asked for the log file '$dir/$name$suffix' "
+           . "outside local_data_dir; the driver wrote it inside local_data_dir as '$inside'\n";
+        return $fh;
+    }
+    warn "smartwire: WARNING - log file '$name$suffix' skipped: " . ($why2 // $why // 'refused')
+       . ". The statement result is not affected.\n";
+    $self->{ext_refused} = $keep;
+    open my $nfh, '>>', File::Spec->devnull
+        or Carp::croak("log file: cannot open null device: $!");
+    binmode $nfh;
+    return $nfh;
+}
+
 sub _ext_receive_log_file {
     my $self = shift;
     my $dir  = $self->_read($self->_i32);
@@ -1912,8 +1989,7 @@ sub _ext_receive_log_file {
     # A refusal must NOT return early: the log stream is already in flight and
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
-    my $log_to = $self->_checked_ext_path("$dir/$name$suffix");
-    my $fh = $self->_open_ext_write($log_to, 'log file');
+    my $fh = $self->_open_log_write($dir, $name, $suffix);
     while (1) {
         my $n = $self->_i32;
         last if $n == 0;    # zero length = end of file stream

@@ -123,6 +123,9 @@ public sealed class SmartWireCommand : DbCommand
         // Refuse it here with a clear error and send nothing.
         if (string.IsNullOrWhiteSpace(sql))
             throw new SmartWireException("CommandText is empty: there is no SQL statement to run");
+        // #488: refuse SET DATESTYLE before the send.
+        if (SmartWireConnection.SetsDatestyle(sql))
+            throw new SmartWireException(SmartWireConnection.DatestyleRefused);
         var conn = Conn;
         // #440: ADO.NET refuses a transaction of another connection. Before,
         // the property was ignored and the statement ran outside it.

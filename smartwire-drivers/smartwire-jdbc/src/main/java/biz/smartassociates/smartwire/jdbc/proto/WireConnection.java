@@ -115,10 +115,30 @@ public final class WireConnection {
             }
             return b;
         } catch(OutOfMemoryError e){
-            oomSkip=n-off;   // #473: the unread rest of this body; drainAfterOom skips it
+            // #473: where the reader stands. A read of 4 bytes or less is a
+            // header field (marker, length) or too small to tell from one, so
+            // the position is unknown and the caller must close. A longer
+            // read is a body: the drain skips its unread rest, plus the rest
+            // of a chunked notice (oomExtra).
+            if(oomState==OOM_NONE){
+                if(n<=4) oomState=OOM_UNKNOWN;
+                else { oomState=OOM_BODY; oomSkip=(long)(n-off)+oomExtra; }
+            }
             throw e;
         }
     }
+
+    /** #473: no OutOfMemoryError in readN (the reader is at a message boundary). */
+    static final int OOM_NONE=0;
+    /** #473: an OutOfMemoryError in a body read; oomSkip bytes of the answer are unread. */
+    static final int OOM_BODY=1;
+    /** #473: an OutOfMemoryError in a header read: the position in the stream is unknown. */
+    static final int OOM_UNKNOWN=2;
+    private int oomState=OOM_NONE;
+    /** #473: bytes of a chunked notice after the chunk that readN reads now. */
+    private long oomExtra;
+    /** #473: the command tags that the drain read after the error ("COMMIT", "ROLLBACK", ...). */
+    public final java.util.List<String> drainTags=new java.util.ArrayList<>();
 
     /** Tests (#473): runs at the start of readN with the length; it can throw OutOfMemoryError. */
     public static volatile java.util.function.IntConsumer readNHookForTests;
@@ -141,8 +161,17 @@ public final class WireConnection {
      */
     public boolean drainAfterOom(long deadlineMs){
         long skip=oomSkip; oomSkip=0;
+        int state=oomState; oomState=OOM_NONE; oomExtra=0;
+        drainTags.clear();
         if(!oomPending) return true;   // the 'Z' was read: the session is in step
         oomPending=false;
+        if(state==OOM_UNKNOWN){
+            // A header read failed: a drain could misframe and read a false 'Z'.
+            LOG.warning("the OutOfMemoryError hit a message header; the read position is unknown, so the driver closes");
+            return false;
+        }
+        int oldTimeout=0;
+        try { oldTimeout=sock.getSoTimeout(); } catch(IOException | RuntimeException e){ return false; }
         try { if(haveBackendKey) sendCancel(); }
         catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
         long until=System.nanoTime()+deadlineMs*1_000_000L;
@@ -156,6 +185,19 @@ public final class WireConnection {
                 for(int i=0;i<4;i++) lb[i]=(byte)timedRead(until);
                 int len=((lb[0]&0xFF)<<24)|((lb[1]&0xFF)<<16)|((lb[2]&0xFF)<<8)|(lb[3]&0xFF);
                 if(len<0 || len>MAX_MESSAGE_BYTES) return false;
+                if(t=='C' && len<=4096){
+                    // A command tag after the error: COMMIT, ROLLBACK and BEGIN
+                    // change the transaction state, so read it as query() does.
+                    java.util.function.IntConsumer hook=readNHookForTests;
+                    if(hook!=null) hook.accept(len);   // tests: an OutOfMemoryError in the drain
+                    byte[] body=new byte[len];
+                    for(int i=0;i<len;i++) body[i]=(byte)timedRead(until);
+                    String tag=new String(body,StandardCharsets.UTF_8).trim();
+                    int z=tag.indexOf('\0'); if(z>=0) tag=tag.substring(0,z);
+                    parseCommandTag(tag);
+                    drainTags.add(tag);
+                    continue;
+                }
                 skipBytes(len, until);
                 if(t=='Z') return true;
             }
@@ -164,7 +206,7 @@ public final class WireConnection {
             LOG.warning("the drain after the OutOfMemoryError failed: "+e);
             return false;
         } finally {
-            try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(0); } catch(IOException ignore){ }
+            try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(oldTimeout); } catch(IOException ignore){ }
         }
     }
 
@@ -1505,6 +1547,7 @@ public final class WireConnection {
         lastSteps.clear();
         lastDroppedSteps=0;
         lastCommandTags.clear();
+        oomState=OOM_NONE; oomSkip=0; oomExtra=0;   // #473
         lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
         extAborted=false;
         // #292: a failed load records its reason for the call that had it.
@@ -1719,10 +1762,21 @@ public final class WireConnection {
         String marker=" [notice cut by the driver: "+n+" bytes]";
         if(n<=MAX_NOTICE_BYTES) return new String(readN(n),StandardCharsets.UTF_8).trim();
         int keep=MAX_NOTICE_BYTES-marker.length()-8;
-        String head=new String(readN(keep),StandardCharsets.UTF_8);
         int rest=n-keep;
-        while(rest>0) rest-=readN(Math.min(rest, 1<<20)).length;
-        return head+marker;
+        try {
+            oomExtra=rest;   // #473: an OutOfMemoryError in a chunk must skip the whole rest
+            String head=new String(readN(keep),StandardCharsets.UTF_8);
+            while(rest>0){
+                int chunk=Math.min(rest, 1<<20);
+                oomExtra=rest-chunk;
+                rest-=readN(chunk).length;
+            }
+            return head+marker;
+        } catch(OutOfMemoryError e){
+            // #473: an error outside readN (the decode of the head) leaves the rest unread.
+            if(oomState==OOM_NONE){ oomState=OOM_BODY; oomSkip=rest; }
+            throw e;
+        } finally { oomExtra=0; }
     }
 
     /** Keep at most MAX_NOTICES notices and MAX_NOTICE_BYTES characters; the oldest drop. */

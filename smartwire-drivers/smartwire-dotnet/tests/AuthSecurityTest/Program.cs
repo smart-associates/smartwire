@@ -6,6 +6,7 @@ Culture439.Run();
 Reader438.Run();
 Cancel440.Run();
 Types528.Run();
+Log518.Run();
 Lexer80.Run();
 Tls39.Run();
 Kerberos42.Run();
@@ -25,6 +26,7 @@ Hs273.Run();
 KeepAlive257.Run();
 Load355.Run();
 Split290.Run();
+Fix466.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

@@ -20,7 +20,7 @@ async def main():
                                     user="admin", password="secret")
 
     res = await conn.query("SELECT id, name FROM customers")
-    for row in res.rows:          # values are str; None = SQL NULL
+    for row in res.rows:          # typed values; None = SQL NULL (#453)
         print(row)
 
     # injection-safe '?' parameters
@@ -169,6 +169,16 @@ actual `kerberos=True` connect attempt fails there, with a clear message.
 auth without it (or vice versa), you get an actionable error rather than
 a silent fallback.
 
+## Behaviour changes in 0.2.9
+
+- **VARBINARY, BINARY and ST_GEOMETRY return `bytes` (#449).** Before, they
+  returned Latin-1 text. A `bytes` parameter goes to the server as an `x'..'`
+  literal.
+- **Connect checks (#447).** A port outside 1 to 65535, or a string, boolean or
+  float port, raises before any network call. `password=None` raises
+  `SmartWireError`. A login that fails before the handshake ends (a Kerberos
+  error or a TCP reset) raises `SmartWireError` and closes the socket.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -190,3 +200,14 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## Typed values (0.3.9, #453)
+
+Since 0.3.9, rows hold Python types, as the sync smartwire driver:
+`int` (BYTEINT to BIGINT), `float` (REAL, DOUBLE), `bool`, `Decimal`
+(NUMERIC), `date`, `time`, `datetime`, `bytes` (VARBINARY, ST_GEOMETRY) and
+`str` for the other types. INTERVAL and TIME WITH TIME ZONE stay `str`.
+NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
+`SmartWireError` (sqlstate 22008), because Python dates cannot hold it; the
+connection stays usable. `connect(..., text_values=True)` gives every value
+as `str`, the form of 0.3.8 and older. This is a breaking change.
