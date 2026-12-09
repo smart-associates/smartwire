@@ -199,8 +199,9 @@ Rules:
 - A reader process reads the socket for the stream. When your process owns
   the socket (it called `connect/1`), the reader owns it while the stream is
   open, so the exit of your process cannot close the socket in the middle of
-  an answer. `close/1` from another process waits for the stream to end and
-  raises after 10 s; it never cancels the stream.
+  an answer. `close/1` from another process makes the reader drain under
+  the same `drain_timeout` rule, waits for it, and raises the same drain
+  error only when the limit passes; it never cancels the stream.
 
 ## SQLSTATE of a server error (#817)
 

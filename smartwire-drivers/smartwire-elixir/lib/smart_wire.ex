@@ -297,8 +297,10 @@ defmodule SmartWire do
                          # after an early end of a stream, in ms
                          drain_timeout: Keyword.get(opts, :drain_timeout, 60_000),
                          # running statement number, cancels in flight, statement counter,
-                         # and (#237) the transaction state: open (1/0), failed (1/0)
-                         state: :atomics.new(6, signed: true)}
+                         # and (#237) the transaction state: open (1/0), failed (1/0);
+                         # (#816) stream open, close asked by another process,
+                         # and that close's drain failed
+                         state: :atomics.new(8, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts)}
       rescue
@@ -494,25 +496,25 @@ defmodule SmartWire do
         end
 
       nil ->
-        until = System.monotonic_time(:millisecond) + drain_ms()
-        wait_stream_end(st, until)
+        # (#816, coordinator 2026-12-09) The stream belongs to another
+        # process. Ask its reader to drain under the drain_timeout rule (no
+        # fixed limit: the no-data limit restarts at each message), and wait.
+        # The socket is never closed while data still comes.
+        :atomics.put(st, 7, 1)
+        wait_stream_end(st)
+
+        if :atomics.get(st, 8) == 1 do
+          close_now(conn)
+          raise Error, message: drain_fail_text("the server sent no data within drain_timeout")
+        end
     end
   end
 
-  defp wait_stream_end(st, until) do
-    cond do
-      :atomics.get(st, 6) == 0 ->
-        :ok
-
-      System.monotonic_time(:millisecond) >= until ->
-        raise Error,
-          message: "close refused: a stream that another process reads is still open on this " <>
-                     "connection; halt it in that process first (the socket stays open, #188)"
-
-      true ->
-        Process.sleep(20)
-        wait_stream_end(st, until)
-    end
+  # The reader ends in bounded time: each wait for data is limited by
+  # drain_timeout, and a reader that stops for any reason clears slot 6.
+  defp wait_stream_end(st) do
+    if :atomics.get(st, 6) == 1, do: (Process.sleep(20); wait_stream_end(st))
+    :ok
   end
 
   defp wait_other_statement(%{state: st} = conn, start, resent) do
@@ -1369,6 +1371,8 @@ defmodule SmartWire do
 
     if refuse, do: raise(error_struct(refuse, nil))
 
+    :atomics.put(st, 7, 0)
+    :atomics.put(st, 8, 0)
     :atomics.put(st, 6, 1)
     me = self()
     ref = make_ref()
@@ -1412,6 +1416,10 @@ defmodule SmartWire do
       :done ->
         stream_forget(s)
         {:halt, %{s | done: true}}
+
+      {:closed, _} ->
+        stream_forget(s)
+        raise Error, message: "the connection was closed before the end of the stream"
 
       {:error, e} ->
         stream_forget(s)
@@ -1466,6 +1474,7 @@ defmodule SmartWire do
     # not only a log line.
     case reply do
       {:error, e} -> raise e
+      {:closed, _} -> :ok
       _ -> :ok
     end
   end
@@ -1497,7 +1506,17 @@ defmodule SmartWire do
       end
 
     case first do
-      :ok -> reader_loop(rd)
+      :ok ->
+        try do
+          reader_loop(rd)
+        catch
+          kind, why ->
+            # A reader that stops on a bug must not leave the connection
+            # "busy" for ever, nor a close/1 waiting for ever.
+            :atomics.put(conn.state, 6, 0)
+            :erlang.raise(kind, why, __STACKTRACE__)
+        end
+
       {:error, e} -> reader_finish(rd, {:error, error_struct(e.message, nil)}, :reply)
     end
   end
@@ -1524,6 +1543,21 @@ defmodule SmartWire do
         reader_finish(rd, reader_drain(rd), :reply)
 
       {:DOWN, mon, :process, _, _} when mon == rd.mon ->
+        reader_gone(rd)
+    after
+      100 ->
+        # (#816) close/1 from another process asks for the drain here.
+        if :atomics.get(rd.conn.state, 7) == 1 do
+          res = reader_drain(rd)
+          if match?({:error, _}, res), do: :atomics.put(rd.conn.state, 8, 1)
+          reader_finish(rd, {:closed, res}, :reply)
+        else
+          reader_loop(rd)
+        end
+    end
+  end
+
+  defp reader_gone(rd) do
         # The caller exited during the stream: drain, then close or hand back.
         case reader_drain(rd) do
           {:error, e} -> Logger.error("smartwire: stream of an exited process: #{e.message}")
@@ -1531,7 +1565,6 @@ defmodule SmartWire do
         end
 
         reader_finish(rd, nil, :caller_gone)
-    end
   end
 
   # Read messages until `n` rows or the end of the answer. Each wait for the

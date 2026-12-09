@@ -75,6 +75,13 @@ defmodule S816 do
       put(s, ctag("SELECT 6") <> z())
       ev(:answer_complete)
     end}
+  # Rows with 400 ms gaps, about 11 s in total (more than the old fixed 10 s).
+  def script("TRICKLE11"),
+    do: {:exchange, head() <> row(1), fn s ->
+      for i <- 2..28, do: (Process.sleep(400); put(s, row(i)))
+      put(s, ctag("SELECT 28") <> z())
+      ev(:answer_complete)
+    end}
   def script("DROP"), do: {:exchange, head() <> rows(1, 3), fn s -> :gen_tcp.close(s) end}
   def script("ERRMID"),
     do: {:send, head() <> rows(1, 2) <> msg("E", "ERROR:  Divide by 0\n" <> <<0>>)}
@@ -242,6 +249,38 @@ check.(cancels.() == 0 and :answer_complete in S816.evs(), "trickle: no cancel, 
 check.(q9.(c5), "trickle: the next query must work")
 SmartWire.close(c5)
 IO.puts("ok #816 slow live server (gaps 400 ms < limit 600 ms, total #{el} ms): drained, no error")
+
+# 15. close/1 from another process while a stream is open there: the reader
+# drains under drain_timeout (restarted at each message), no fixed 10 s.
+reset.()
+{:ok, c6} = ScriptedNps.connect(port, drain_timeout: 1_000)
+p = spawn(fn ->
+  SmartWire.stream(c6, "TRICKLE11", batch_size: 1) |> Enum.each(fn _ -> send(me, :streaming); Process.sleep(:infinity) end)
+end)
+receive do :streaming -> :ok after 5_000 -> fail.("close-other: the stream did not start") end
+t0 = System.monotonic_time(:millisecond)
+r = try do SmartWire.close(c6) rescue e -> e end
+el = System.monotonic_time(:millisecond) - t0
+check.(r == :ok, "close-other slow server: :ok expected, got #{inspect(r)}")
+check.(el >= 10_000, "close-other: the close must wait for the whole slow answer (#{el} ms)")
+check.(cancels.() == 0 and :answer_complete in S816.evs() and not Enum.any?(S816.evs(), &match?({:send_failed, _}, &1)),
+  "close-other: no cancel, no close mid-answer: #{inspect(S816.evs())}")
+Process.exit(p, :kill)
+IO.puts("ok #816 close/1 from another process, slow server (gaps 400 ms < 1 s, total #{el} ms): no error")
+
+# 16. The same with a server that stops: the drain error after drain_timeout.
+reset.()
+{:ok, c7} = ScriptedNps.connect(port, drain_timeout: 600)
+p = spawn(fn ->
+  SmartWire.stream(c7, "HANG", batch_size: 1) |> Enum.each(fn _ -> send(me, :streaming); Process.sleep(:infinity) end)
+end)
+receive do :streaming -> :ok after 5_000 -> fail.("close-other hang: the stream did not start") end
+r = raised.(fn -> SmartWire.close(c7) end)
+check.(match?(%{__struct__: SmartWire.Error}, r) and String.contains?(r.message, "may still run the statement"),
+  "close-other hang: the drain error expected, got #{inspect(r)}")
+check.(cancels.() == 0, "close-other hang: no cancel")
+Process.exit(p, :kill)
+IO.puts("ok #816 close/1 from another process, silent server: drain error, no cancel")
 
 SmartWire.close(c)
 IO.puts("ALL #816 STREAM TESTS PASSED")
