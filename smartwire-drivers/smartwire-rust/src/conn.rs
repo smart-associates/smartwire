@@ -1878,7 +1878,17 @@ impl Connection {
                             .ok_or_else(|| malformed(format!("'D' value length {incl_len} below 4")))?;
                         let v = p.take(vlen as usize)?;
                         // On our UTF-8 session every 'D'-format text value is UTF-8.
-                        row.push(Some(latin9::utf8(v)));
+                        let mut text = latin9::utf8(v);
+                        // (#670) The text row path (a query with no FROM) must
+                        // give the value the table path gives for the same
+                        // type. NPS sends BOOLEAN (OID 16) as t/f; the table
+                        // path gives true/false. VARBINARY is X'..' on both
+                        // paths (#482), so it needs no change.
+                        if rs.columns[i].oid == 16 {
+                            if text == "t" { text = "true".into(); }
+                            else if text == "f" { text = "false".into(); }
+                        }
+                        row.push(Some(text));
                     }
                     rs.rows.push(row);
                 }
@@ -4060,6 +4070,39 @@ mod tests {
         assert!(c.closed, "connection must be closed after: {}", err.0);
         assert_eq!(c.query("SELECT 1").expect_err("closed").0, "connection closed");
         server
+    }
+
+    /// (#670) A text 'D' row (a query with no FROM) gives BOOLEAN as
+    /// true/false, as the table path does. NPS sends t/f. A column of another
+    /// type keeps the text 't'.
+    #[test]
+    fn text_row_boolean_is_true_false() {
+        let mut t = 3i16.to_be_bytes().to_vec();
+        for (name, oid) in [("B", 16i32), ("F", 16), ("T", 25)] {
+            t.extend_from_slice(name.as_bytes());
+            t.push(0);
+            t.extend_from_slice(&oid.to_be_bytes());
+            t.extend_from_slice(&1i16.to_be_bytes());
+            t.extend_from_slice(&(-1i32).to_be_bytes());
+            t.push(0);
+        }
+        let mut d = vec![0b1110_0000u8];
+        for v in ["t", "f", "t"] {
+            d.extend_from_slice(&5i32.to_be_bytes());
+            d.extend_from_slice(v.as_bytes());
+        }
+        let mut input = frame(b'T', &t);
+        input.extend(frame(b'D', &d));
+        input.extend(frame(b'C', b"SELECT 1\0"));
+        input.extend(frame(b'Z', &[]));
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        server.write_all(&input).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let rs = c.query("SELECT true, false, 't'::varchar").expect("query").expect("rows");
+        assert_eq!(rs.rows[0][0].as_deref(), Some("true"));
+        assert_eq!(rs.rows[0][1].as_deref(), Some("false"));
+        assert_eq!(rs.rows[0][2].as_deref(), Some("t"));
     }
 
     #[test]
