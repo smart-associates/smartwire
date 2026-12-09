@@ -329,6 +329,7 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/alembic_497_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/decimal_bind_678_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/interval_read_679_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -471,6 +472,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#665) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
