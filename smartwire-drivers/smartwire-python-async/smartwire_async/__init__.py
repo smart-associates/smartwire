@@ -64,6 +64,8 @@ _FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server de
                  " (or the security level allows cleartext); the connection was closed before"
                  " authentication.")
 _DRAIN_SECONDS = 10.0
+# #477: the reason when the server stopped a load ('x') and then went silent.
+_SERVER_ABORT = "cancelled by server (parser abort)"
 _HS_ERROR_SECONDS = 5.0     # #273: one deadline for the whole read of a handshake error text
 _HS_ERROR_MAX = 1024        # #273: text kept; the rest is not read
 _HS_ERROR_LEN_MAX = 1 << 20  # #273: a larger length is corrupt
@@ -74,7 +76,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.9"
+__version__ = "0.3.10"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -1173,7 +1175,8 @@ class Connection:
                 # #292: the server did not end the failed load after the
                 # cancels, and the guard closed the socket.
                 raise SmartWireError(
-                    f"external table load failed: {why or self._ext_refused}; the server did not"
+                    f"external table load failed: {why or self._ext_refused or _SERVER_ABORT};"
+                    f" the server did not"
                     f" end the failed load within {_DRAIN_SECONDS:g} s after"
                     f" {self._load_guard_sent} cancel(s), so the connection is closed"
                     f" ({exc})") from exc
@@ -1206,6 +1209,7 @@ class Connection:
         abort_state = False      # #156: the server ignored a statement
         commit_ignored = False   # #156: COMMIT of an aborted transaction
         type_error = None        # #453: a value with no Python type
+        server_abort = False     # #477: 'x' with no load error of ours
         self._dbos = None            # descriptor is per-statement
         unload = None
         try:
@@ -1235,6 +1239,13 @@ class Connection:
                     if refused is not None:
                         self._ext_refused = None
                         raise SmartWireError(refused)
+                    if server_abort:
+                        # #477: an abort with no 'E' must never read as a
+                        # success. The answer is complete: keep the session.
+                        if self._in_tx:
+                            self._tx_failed = True
+                        raise SmartWireError("external table: cancelled by server (parser abort);"
+                                             " the server sent no error", results=results)
                     if res.columns or res.rows:    # rows with no 'C': keep them
                         results.append(res)
                     elif res.notices:              # notices after the last 'C'
@@ -1365,7 +1376,18 @@ class Connection:
                 elif ch == "x":
                     await self._read_n(4)
                     if self._load_guard is None and self._ext_load_error is None:
-                        raise SmartWireError("external table: cancelled by server (parser abort)")
+                        # #477: the server stopped the load itself (MAXERRORS
+                        # reached). It sends 'e' (the log files), 'E' (the
+                        # reason) and 'Z' next, as the sync driver reads
+                        # them. The old raise here closed the socket while
+                        # the statement ran (#188: NPS 7.2 can restart) and
+                        # lost the error, the logs and the session. Read on,
+                        # under the load guard: a silent server gets cancels
+                        # first and a close only as the last resort.
+                        _log.warning("smartwire_async: external table: the server cancelled the"
+                                     " load (parser abort); reading its answer")
+                        server_abort = True
+                        await self._start_load_guard()
                     # #292: the answer to our ERROR frame is 'x', 'e', 'E',
                     # 'Z'. Read on only then (a guard runs): an unload refusal
                     # sends no frame and has no guard, so a silent server would
