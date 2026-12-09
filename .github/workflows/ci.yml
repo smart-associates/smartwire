@@ -567,6 +567,7 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/port_range_747_test.php
 
   other-runtimes:
     needs: changes
