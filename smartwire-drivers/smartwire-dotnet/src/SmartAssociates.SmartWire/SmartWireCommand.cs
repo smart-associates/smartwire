@@ -330,6 +330,9 @@ public sealed class SmartWireCommand : DbCommand
     }
 
     /// <summary>One bound value → one SQL literal (the security boundary).</summary>
+    private static string DoubleCast(double d) =>
+        " CAST('" + d.ToString("R", CultureInfo.InvariantCulture) + "' AS DOUBLE PRECISION)";
+
     internal static string Literal(object? v) => v switch
     {
         null or DBNull => "NULL",
@@ -343,8 +346,15 @@ public sealed class SmartWireCommand : DbCommand
         // reach the server as a bare identifier. Refuse them.
         float f when !float.IsFinite(f) => throw new SmartWireException($"NaN and infinity have no SQL literal: {f}"),
         double d when !double.IsFinite(d) => throw new SmartWireException($"NaN and infinity have no SQL literal: {d}"),
-        float f => " " + f.ToString("R", CultureInfo.InvariantCulture),
-        double d => " " + d.ToString("R", CultureInfo.InvariantCulture),
+        // #677: NPS reads a bare number as NUMERIC first. A double with 17
+        // digits and a large or small exponent (1.2345678901234567E+38,
+        // double.MaxValue, 2.2250738585072014E-308) then fails with
+        // "make_const: numeric value out of range". The cast sends the
+        // shortest round-trip text to the float8 input, which reads it back
+        // bit for bit. JDBC does the same (#268/#358). A float goes as its
+        // exact double value, which a REAL column stores unchanged.
+        float f => DoubleCast(f),
+        double d => DoubleCast(d),
         decimal m => " " + m.ToString(CultureInfo.InvariantCulture),
         // #439: every value that becomes SQL text uses the invariant culture.
         // The thread culture changed the text before: de-DE sent a date as
