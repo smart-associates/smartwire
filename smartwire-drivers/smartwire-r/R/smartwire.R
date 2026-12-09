@@ -671,6 +671,7 @@ sw_query_multi <- function(con, sql) {
   # answered with a tag: the next tag answers statement n_done + 1.
   st$kws <- .sw_statement_keywords(sql)
   st$n_done <- 0L
+  st$was_tx <- isTRUE(con$in_tx)         # (#716) the state before the batch
   st$commit_ignored <- NULL              # (#282) a "COMMIT ignored" notice of this statement
   con$update_count <- -1L
   on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
@@ -812,7 +813,7 @@ sw_query_multi <- function(con, sql) {
     warning("smartwire: the statement ended before the cancel (", st$cancelled,
             ") took effect; its result stands", call. = FALSE)
   }
-  if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st$results),
+  if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st),
                                     st$results, st$err_sqlstate))
   st$results
 }
@@ -823,14 +824,30 @@ sw_query_multi <- function(con, sql) {
 # large" alone hides that rows are already in the table (autocommit) or are
 # still open in a transaction. A failure of the first statement keeps its
 # message: nothing ran before it.
-.sw_batch_note <- function(err, con, results) {
+.sw_batch_note <- function(err, con, st) {
+  results <- st$results
   n <- length(results)
   if (n == 0L) return(err)
+  # Say a commit state only when it is certain. A guard error, a failed or
+  # ignored COMMIT, or a text that cannot be split gets the plain error.
+  if (!is.null(st$err_sqlstate) || is.null(st$kws) || anyNA(st$kws)) return(err)
+  kws <- toupper(st$kws)
+  if (any(kws %in% c("COMMIT", "ROLLBACK", "ABORT", "END", "COMMIT WORK", "ROLLBACK WORK")))
+    return(err)
+  # Autocommit before the batch, none now, no BEGIN in the text: each set
+  # committed by itself. A transaction at the end (open or aborted): the sets
+  # are not committed, but only when no COMMIT ran in it (checked above) and
+  # the batch did not start in an older transaction that ended inside it.
+  state <-
+    if (isTRUE(con$in_tx) && !isTRUE(st$was_tx) && "BEGIN" %in% kws ||
+        isTRUE(con$in_tx) && isTRUE(st$was_tx))
+      if (isTRUE(con$tx_failed)) "not committed, the transaction is aborted: send ROLLBACK"
+      else "not committed, the transaction is open"
+    else if (!isTRUE(con$in_tx) && !isTRUE(st$was_tx) && !any(kws %in% c("BEGIN", "START")))
+      "committed"
+    else return(err)
   rows <- sum(vapply(results, function(r)
     if (is.numeric(r$update_count) && r$update_count > 0) r$update_count else 0, 0))
-  state <- if (!isTRUE(con$in_tx)) "committed"
-           else if (isTRUE(con$tx_failed)) "not committed, the transaction is aborted: send ROLLBACK"
-           else "not committed, the transaction is open"
   paste0(err, "; statement ", n + 1L, " failed; statement",
          if (n > 1L) paste0("s 1-", n) else " 1", " ran (", rows, " row",
          if (rows != 1) "s", ") and ", if (n > 1L) "are " else "is ", state)
