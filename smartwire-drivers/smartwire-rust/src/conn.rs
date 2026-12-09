@@ -422,7 +422,10 @@ pub struct Connection {
     /// OpenSSL while the original TcpStream stays alive inside the box.
     #[allow(dead_code)]
     fd: i32,
-    /// Affected-row count parsed from the last command tag ("INSERT 0 5").
+    /// Affected-row count of the last call: the total of its INSERT, UPDATE
+    /// and DELETE statements (#635); with none of them, the count parsed
+    /// from the last command tag ("INSERT 0 5"). Each `StatementResult` holds
+    /// the count of its own statement.
     pub last_update_count: i64,
     /// dbos descriptor for the statement currently being decoded.
     dbos: Option<DbosDesc>,
@@ -1352,8 +1355,9 @@ impl Connection {
 
     /// (#158) Run SQL text that can hold more than one statement and return
     /// the result of EVERY statement, in order: each result set and each
-    /// update count. [`Connection::last_update_count`] holds the count of the
-    /// last statement.
+    /// update count. [`Connection::last_update_count`] holds the total of the
+    /// INSERT, UPDATE and DELETE statements (#635), or the count of the last
+    /// statement when the text has none.
     ///
     /// The server stops at the first statement that fails and runs none
     /// after it. Then this returns the error, and
@@ -1773,6 +1777,12 @@ impl Connection {
         // The result set of the statement being read ('T' seen, 'C' not yet).
         let mut rows: Option<Rows> = None;
         self.last_update_count = -1;
+        // (#635) Owner rule: one call gives ONE row count, the total of its
+        // INSERT, UPDATE and DELETE statements. Before, it was the count of
+        // the last statement, so "insert ...; update ...; select 1" gave
+        // -1 and execute() gave 0. None = the text has no such statement:
+        // then the count of the last statement stays.
+        let mut dml_total: Option<i64> = None;
         self.dbos = None; // descriptor is per-statement
         let mut unload_file: Option<std::fs::File> = None;
         // (#247) The first command tag answers a text that starts with
@@ -1790,6 +1800,7 @@ impl Connection {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
                     self.read_body()?;
                     self.reached_ready = true;
+                    if let Some(t) = dml_total { self.last_update_count = t; }
                     // Rows with no 'C' tag still belong to the caller.
                     if let Some(rs) = rows.take() {
                         self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
@@ -1910,6 +1921,9 @@ impl Connection {
                     // (#158) The tag ends one statement: keep its result.
                     self.results.push(StatementResult {
                         rows: rows.take(), tag, update_count: self.last_update_count });
+                    if matches!(head.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+                        dml_total = Some(dml_total.unwrap_or(0) + self.last_update_count.max(0));
+                    }
                     self.dbos = None; // the next statement sends its own descriptor
                 }
                 b'E' => { // server error. Drain to ReadyForQuery BEFORE
@@ -3833,6 +3847,33 @@ mod tests {
         assert!(at2 >= std::time::Duration::from_millis(900) && at2 < std::time::Duration::from_secs(6), "{at2:?}");
     }
 
+    /// (#635) Live: execute() of a multi-statement text gives the total.
+    /// Same variables as live_292. It creates the table SW635_RS_T and
+    /// drops it. Run: `cargo test live_635 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_635_execute_total() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let mut c = Connection::connect(&opts).unwrap();
+            c.execute("DROP TABLE SW635_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW635_RS_T (id INT, v INT) DISTRIBUTE ON (id)").unwrap();
+            let total = c.execute(
+                "INSERT INTO SW635_RS_T SELECT 1,0 UNION ALL SELECT 2,0 UNION ALL SELECT 3,0; \
+                 UPDATE SW635_RS_T SET v=9 WHERE id<3; SELECT 1");
+            let none = c.execute("CREATE TABLE SW635_RS_T2 (a INT)");
+            c.execute("DROP TABLE SW635_RS_T2 IF EXISTS").unwrap();
+            c.execute("DROP TABLE SW635_RS_T IF EXISTS").unwrap();
+            println!("[{}] total={:?} ddl={:?}", host.split('.').next().unwrap_or(""), total, none);
+            assert_eq!(total.unwrap(), 5, "{host}");
+            assert_eq!(none.unwrap(), 0, "{host}");
+        }
+    }
+
     /// (#292) Live, on each appliance in SMARTWIRE_TEST_HOSTS (user and
     /// password in SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD, database
     /// in SMARTWIRE_TEST_DB, default SWTEST). A failed local-file load keeps
@@ -4270,10 +4311,32 @@ mod tests {
         assert_eq!((r[0].tag.as_str(), r[0].update_count), ("INSERT 0 5", 5));
         assert_eq!(r[1].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("3"));
         assert_eq!((r[2].tag.as_str(), r[2].update_count), ("UPDATE 2", 2));
-        assert_eq!(c.last_update_count, 2, "the count of the last statement");
+        assert_eq!(c.last_update_count, 7, "#635: the total of INSERT 5 and UPDATE 2");
         // query() accepts one result set among statements without rows
         assert_eq!(first_value(c.query("INSERT ...; SELECT 4")), "4");
         assert!(c.take_partial_results().is_empty());
+    }
+
+    /// (#635) execute() of a text with several statements gives the total
+    /// of its INSERT, UPDATE and DELETE counts; with none of them, the
+    /// count of the last statement.
+    #[test]
+    fn execute_total_of_the_dml_statements() {
+        let mut input = tag("INSERT 0 3");
+        input.extend(tag("UPDATE 2"));
+        input.extend(one_int_column());
+        input.extend(select_rows(&["1"]));
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(tag("DELETE 4"));
+        input.extend(tag("INSERT 0 1"));
+        input.extend(ready());
+        input.extend(tag("CREATE TABLE"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        assert_eq!(c.execute("INSERT ...; UPDATE ...; SELECT 1").unwrap(), 5);
+        assert_eq!(c.execute("DELETE ...; INSERT ...").unwrap(), 5);
+        assert_eq!(c.execute("CREATE TABLE t(a int)").unwrap(), 0);
     }
 
     /// An error in statement k: the error is returned, the results of the
