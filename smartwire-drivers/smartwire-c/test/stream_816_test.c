@@ -124,6 +124,24 @@ static void serve_endless(int fd, int logfd)
     put(fd, &rest);
 }
 
+/* "STALLC" and "STALLX": one row, then the server is silent until a
+ * CancelRequest comes; then the error text and 'Z'. */
+static void serve_stall(int fd, int logfd, const char *errtext)
+{
+    fbuf f = {0};
+    fr_T(&f, "N"); fr_D(&f, 1); put(fd, &f);
+    struct pollfd p = { cancel_lfd, POLLIN, 0 };
+    if (poll(&p, 1, 8000) <= 0) { dprintf(logfd, "NO CANCEL\n"); }
+    else {
+        int cfd = accept(cancel_lfd, NULL, NULL);
+        unsigned char m[16];
+        if (cfd < 0 || read_full(cfd, m, 16)) _exit(3);
+        dprintf(logfd, "CANCEL\n");
+        close(cfd);
+    }
+    fr_s(&f, 'E', errtext); fr_Z(&f); put(fd, &f);
+}
+
 static void serve(int fd, int logfd, int ctl)
 {
     fbuf f = {0};
@@ -138,6 +156,8 @@ static void serve(int fd, int logfd, int ctl)
         }
         sql[n] = 0;
         dprintf(logfd, "%s\n", sql);
+        if (strcmp(sql, "STALLC") == 0) { serve_stall(fd, logfd, "ERROR:  Query was cancelled.\n"); continue; }
+        if (strcmp(sql, "STALLX") == 0) { serve_stall(fd, logfd, "ERROR:  disk full; cancel not done\n"); continue; }
         if (strcmp(sql, "ENDLESS") == 0) {
             serve_endless(fd, logfd);
             continue;
@@ -337,6 +357,31 @@ int main(void)
           rc, took, smartwire_error(C));
     CHECK(in_step(), "ENDLESS: the connection is in step");
 
+    /* 8b. A server that stays silent: the close cancels after the grace time
+     * (100 ms), not after a read timeout, and keeps the connection. */
+    int flc = fcntl(C->fd, F_GETFL, 0);
+    fcntl(C->fd, F_SETFL, flc | O_NONBLOCK);              /* as after a real login */
+    C->nonblocking = 1;
+    s = smartwire_stream_open(C, "STALLC");
+    smartwire_stream_next(s);
+    t0 = sw_now_ms();
+    rc = smartwire_stream_close(s);
+    took = sw_now_ms() - t0;
+    CHECK(rc == 0 && took < 1000 && smartwire_error(C)[0] == 0,
+          "STALLC: the close cancels a silent server near the grace time (rc %d, %lld ms: %s)",
+          rc, took, smartwire_error(C));
+    CHECK(in_step(), "STALLC: the connection is in step");
+    /* 8c. After our cancel, an error that only NAMES a cancel is a real
+     * error: the close reports it (1). */
+    s = smartwire_stream_open(C, "STALLX");
+    smartwire_stream_next(s);
+    rc = smartwire_stream_close(s);
+    CHECK(rc == 1 && strstr(smartwire_error(C), "disk full"),
+          "STALLX: a real error after the cancel is kept (rc %d: %s)", rc, smartwire_error(C));
+    CHECK(in_step(), "STALLX: the connection is in step");
+    fcntl(C->fd, F_SETFL, flc);
+    C->nonblocking = 0;
+
     /* 9. Inside a transaction the close sends no cancel (a cancel fails the
      * transaction): it reads the rest. */
     sw_stream_grace_ms = 0;
@@ -383,15 +428,19 @@ int main(void)
     s = smartwire_stream_open(C, "BIG");
     smartwire_stream_next(s);
     stop();
-    CHECK(smartwire_stream_next(s) == 0, "close: the stream ends after smartwire_close()");
-    CHECK(smartwire_stream_close(s) == 0, "close: smartwire_stream_close() frees it, gives 0");
+    /* The rows that were drained are lost: never a normal end. */
+    rc = smartwire_stream_next(s);
+    CHECK(rc == -1 && strstr(smartwire_stream_error(s), "closed before the end of the stream"),
+          "close: the stream FAILS after smartwire_close() (rc %d: %s)", rc, smartwire_stream_error(s));
+    CHECK(smartwire_stream_next(s) == -1, "close: next after that gives -1 again");
+    CHECK(smartwire_stream_close(s) == -1, "close: smartwire_stream_close() frees it, gives -1");
     int nsel = 0;
     for (const char *p = sentlog; (p = strstr(p, "SELECT 1\n")); p++) nsel++;
     int ncancel = 0;
     for (const char *p = sentlog; (p = strstr(p, "CANCEL\n")); p++) ncancel++;
-    CHECK(ncancel == 1, "log: exactly one CancelRequest (ENDLESS), none for the small "
+    CHECK(ncancel == 3, "log: one CancelRequest each for ENDLESS, STALLC and STALLX, none for the small "
           "answers and none inside the transaction (%d)", ncancel);
-    CHECK(nsel == 8, "log: only the 8 in-step queries reached the server, the refused "
+    CHECK(nsel == 10, "log: only the 10 in-step queries reached the server, the refused "
           "ones did not (%d)", nsel);
 
     /* 12. A real server stall still times out (own connection; the drain
