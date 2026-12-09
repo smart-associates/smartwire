@@ -279,12 +279,20 @@ sub execute {
     }
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
+    # #635: the count of this execute, kept here: the next query of the
+    # connection changes last_update_count.
+    $sth->{nz_total}  = $client->last_update_count;
     if ($res) {
         # row-returning statement: publish column metadata to DBI
         $sth->STORE(NUM_OF_FIELDS => scalar @{ $res->{columns} })
             unless $sth->FETCH('NUM_OF_FIELDS');
         $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
         $sth->STORE(Active => 1);
+        # #635: a text with INSERT, UPDATE or DELETE statements gives the
+        # TOTAL of their counts (so does do()), as the Go driver. Only a text
+        # with none of them gives the number of rows of the result.
+        my $total = $sth->{nz_total};
+        return $total > 0 ? $total : (scalar(@{ $res->{rows} }) || '0E0') if $total >= 0;
         return scalar(@{ $res->{rows} }) || '0E0';
     }
     my $n = $client->last_update_count;
@@ -305,6 +313,9 @@ sub fetchrow_arrayref {
 sub rows {
     my $sth = shift;
     my $res = $sth->{nz_result};
+    # #635: a text with INSERT, UPDATE or DELETE statements gives the total
+    # of their counts, also when it ends with a SELECT (DBI do() returns this).
+    return $sth->{nz_total} if defined $sth->{nz_total} && $sth->{nz_total} >= 0;
     return $res ? scalar @{ $res->{rows} }
                 : $sth->{Database}{sw_client}->last_update_count;
 }
