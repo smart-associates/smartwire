@@ -613,6 +613,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_ignored_282_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/values_457_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/unknown_option_534_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_wording_302_test.exs

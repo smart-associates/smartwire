@@ -2070,8 +2070,38 @@ defmodule SmartWire do
   # the closing quote and any trailing predicate an application relies on
   # for authorization. That's a NUL-truncation injection vector, so it is
   # refused rather than passed through.
+  # (#457) Bytes that are not UTF-8 go as a hex literal. A value of a type that
+  # has no SQL form (a tuple, a map, a list, an atom, a pid) is an error: it
+  # raised Protocol.UndefinedError, which query_params did not catch, and an
+  # atom was sent as its name. A struct with String.Chars (Date, Decimal) is
+  # sent as text.
+  def literal(v) when is_binary(v) and not is_nil(v) do
+    if String.valid?(v), do: text_literal(v), else: "x'" <> Base.encode16(v, case: :lower) <> "'"
+  end
+
   def literal(v) do
-    s = to_string(v)
+    if is_atom(v) or is_list(v) or is_tuple(v) or is_bitstring(v) or is_pid(v) or
+         is_reference(v) or is_function(v) or is_port(v) or String.Chars.impl_for(v) == nil or
+         (is_map(v) and not is_struct(v)) do
+      raise(Error, message: "a parameter of type #{param_type(v)} has no SQL literal; send a number, a string, a boolean, nil or a struct with String.Chars")
+    end
+
+    text_literal(to_string(v))
+  end
+
+  defp param_type(v) do
+    cond do
+      is_struct(v) -> inspect(v.__struct__)
+      is_atom(v) -> "atom"
+      is_list(v) -> "list"
+      is_tuple(v) -> "tuple"
+      is_map(v) -> "map"
+      is_bitstring(v) -> "bitstring"
+      true -> "other"
+    end
+  end
+
+  defp text_literal(s) do
 
     if String.contains?(s, "\0") do
       raise(Error, message: "parameter value contains a NUL byte, which would truncate the query on the wire")
