@@ -159,6 +159,44 @@ driver closes the socket before any authentication byte and returns
 for TLS as level 2 does, level 1 is refused before any network I/O, and a
 server that declines TLS is refused before any authentication byte.
 
+## Streamed rows (#816)
+
+`query/2` keeps the whole result in memory. `SmartWire.stream/3` gives the
+rows as a lazy `Stream`. The driver reads rows from the socket only when the
+stream asks for them, `batch_size` rows (default 1000) at a time, so the
+memory stays flat for any row count. Live on NPS 11.2, 1,048,576 rows: the
+stream added no measurable peak memory, `query/2` added about 138 MB.
+
+```elixir
+SmartWire.stream(conn, "SELECT id, name FROM customers", batch_size: 1000)
+|> Stream.each(&IO.inspect/1)
+|> Stream.run()
+
+# with_columns: true gives {:columns, [{name, oid}]} before the rows
+```
+
+Rules:
+
+- `timeout:` (default: the connection timeout) counts only the time that
+  the driver waits for the server, never the time between rows. When it
+  expires, the driver sends a cancel request and drains the answer.
+- An early end (`Enum.take/2`, a halt, an exception in your code, an exit of
+  your process, or `close/1` of the connection) sends NO cancel request. The
+  driver reads the rest of the answer and drops it. When the server sends
+  nothing for 10 s during that drain, the driver closes the connection and
+  logs an error. It never closes the socket in the middle of an answer
+  while data still comes: a close there restarts NPS 7.2 (#188).
+- While a stream is open, every other statement on the connection returns
+  `{:error, "busy: ..."}` and the driver sends nothing.
+- A failure raises `SmartWire.Error` with `sqlstate`. A connection that is
+  closed or lost before the end of the answer raises; it never reads as the
+  end of the rows.
+- A reader process reads the socket for the stream. When your process owns
+  the socket (it called `connect/1`), the reader owns it while the stream is
+  open, so the exit of your process cannot close the socket in the middle of
+  an answer. `close/1` from another process waits for the stream to end and
+  raises after 10 s; it never cancels the stream.
+
 ## SQLSTATE of a server error (#817)
 
 NPS sends no SQLSTATE. The driver maps the server text with the rows of
