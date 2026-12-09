@@ -3779,6 +3779,29 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         return NULL;
     }
     if (port <= 0) port = 5480;
+    /* (#494) Refuse a level outside 0..3 before any I/O. -1 used to connect
+     * in cleartext without an error (the caller lost encryption without
+     * notice), and 4 or more reached the server, which answered with a byte
+     * that names neither the cause nor the valid range. */
+    if (security_level < 0 || security_level > 3) {
+        snprintf(errbuf, errlen,
+                 "smartwire connect: security_level must be 0 to 3 (got %d)",
+                 security_level);
+        return NULL;
+    }
+    /* (#494) A named root certificate that cannot be read is a caller error at
+     * every level. At level 0 or 1 the client never asks for TLS, so the old
+     * code reached the server, got 'N' and blamed the server or an attacker
+     * for what was a missing file. */
+    if (ssl_root_cert) {
+        FILE *rf = fopen(ssl_root_cert, "r");
+        if (!rf) {
+            snprintf(errbuf, errlen, "ssl_root_cert=\"%s\" cannot be read: %s",
+                     ssl_root_cert, strerror(errno));
+            return NULL;
+        }
+        fclose(rf);
+    }
     /* (#257) Check the keepalive values before any network I/O. kopts is
      * NULL for the positional entry points: the defaults. */
     sw_keepalive ka;
@@ -4093,7 +4116,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         if (why)
             FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
                  "requires a secured session; refusing to continue in "
-                 "cleartext", why);
+                 "cleartext%s", why,
+                 (security_level < 2 && strcmp(why, "security_level 3"))
+                 ? " (security_level 0 or 1 never asks for TLS; use 2 or 3)" : "");
         /* (#134 amendment) the same for require_forward_secrecy, before
          * the USER message */
         if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) FAIL("%s", SW_FS_NEEDS_TLS);
