@@ -257,7 +257,7 @@ async def _run(cfg: Dict[str, Any], discover: bool,
             name, sql, rkey = p["stream"], p["sql"], p["replication_key"]
             params: List[Any] = []
             if rkey and not discover:
-                # INCREMENTAL: rows after the bookmark, in key order, so the
+                # INCREMENTAL: rows from the bookmark on, in key order, so the
                 # last row gives the next bookmark.
                 rk = _ident(rkey)
                 body = sql.strip().rstrip(";")
@@ -265,7 +265,14 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                 bm = bookmarks.get(name, {})
                 if bm.get("replication_key") == rkey and \
                         bm.get("replication_key_value") is not None:
-                    sql += f" WHERE {rk} > ?"
+                    # #811: ">=", the Singer convention (an inclusive
+                    # bookmark). With ">" a row written later with the same
+                    # key value as the bookmark was never read. The same rows
+                    # arrive again at each run; a target that upserts on
+                    # key_properties drops the repeats. A row with a NULL key
+                    # never matches a comparison: it is read only by a run
+                    # with no bookmark (documented in the README).
+                    sql += f" WHERE {rk} >= ?"
                     params.append(bm["replication_key_value"])
                 sql += f" ORDER BY {rk}"
             res = await (conn.query_params(sql, params) if params

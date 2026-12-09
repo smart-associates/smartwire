@@ -87,8 +87,14 @@ Tap:
 - `--catalog` runs only the selected streams. A selected stream that is not
   in the config is an error. `--state` continues from the bookmark.
 - A stream with `replication_key` is INCREMENTAL: the tap reads rows with a
-  key above the bookmark, in key order. `key_properties` comes from the
-  config or the catalog.
+  key at or above the bookmark (`>=`), in key order. `key_properties` comes
+  from the config or the catalog. The bookmark is inclusive, as the Singer
+  convention says, so a row that arrives later with the bookmark's key value
+  is not lost. The rows with the bookmark's key value come again at each run:
+  use a target that upserts on `key_properties` (target-smartwire does).
+- A row with a NULL replication key is read by the first run, which has no
+  bookmark. Later runs do not read it, because NULL matches no comparison.
+  This is the Singer convention: use a key column without NULL.
 
 Target:
 - A schema that allows `number` gives NUMERIC(38,10). A value with more
