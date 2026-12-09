@@ -27,9 +27,13 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl
+pip install wheels/smartwire_python-*.whl
 pip install wheels/smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
 ```
+
+The `wheels/` folder holds one smartwire-python wheel. The `*` in its name stands
+for the version of that wheel. If your shell does not expand `*` (Windows),
+write the full file name that `dir wheels` shows.
 
 ```python
 from sqlalchemy import create_engine

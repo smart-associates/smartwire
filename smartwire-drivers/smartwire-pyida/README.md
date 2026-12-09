@@ -27,9 +27,12 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl \
+pip install wheels/smartwire_python-*.whl \
             wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl
 ```
+
+The `*` in the smartwire-python wheel name stands for its version. If your shell
+does not expand `*` (Windows), write the full file name that `dir wheels` shows.
 
 `pip install 'wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.

@@ -78,6 +78,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Oom473Test
   biz.smartassociates.smartwire.jdbc.DateStyle478Test
   biz.smartassociates.smartwire.jdbc.Url509Test
+  biz.smartassociates.smartwire.jdbc.Geometry792Test
+  biz.smartassociates.smartwire.jdbc.DstGap792Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
   biz.smartassociates.smartwire.jdbc.Meta504Test
   biz.smartassociates.smartwire.jdbc.Meta506Test
@@ -111,6 +113,7 @@ LIVE_TESTS=(
   "DbosE2E:SMARTWIRE_TEST_HOSTS"
   "MetaE2E:SMARTWIRE_TEST_HOSTS"
   "biz.smartassociates.smartwire.jdbc.Escape400E2E:SMARTWIRE_TEST_HOSTS"
+  "biz.smartassociates.smartwire.jdbc.Read792E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"

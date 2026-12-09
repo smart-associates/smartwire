@@ -59,7 +59,10 @@ del get_versions
 __author__ = "Mathieu Fenniak"
 
 
-def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
+# #750: the default port is the NPS port 5480. It was 5432 (the PostgreSQL
+# port), so a call or a SQLAlchemy URL without a port got "Connection
+# refused" on every appliance.
+def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             password=None, ssl=None, securityLevel=0, timeout=None,
             application_name=None, max_prepared_statements=1000,
             datestyle='ISO', logLevel=-1, tcp_keepalive=True,
