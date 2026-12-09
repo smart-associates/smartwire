@@ -20,7 +20,9 @@
 
 import argparse
 import asyncio
+import decimal as _decimal
 import json
+import math
 import re as _re
 import sys
 import time
@@ -37,10 +39,13 @@ except ImportError:  # dev-checkout convenience
 
 # PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
 _INT = {21, 23, 20}
-_NUM = {700, 701, 1700}
+_FLOAT = {700, 701}
+_NUMERIC = {1700}
+_NUM = _FLOAT | _NUMERIC
 _BOOL = {16}
 _DATE = {1082}
-_TS = {1114}
+# NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #445). Accept both.
+_TS = {1114, 1184}
 
 
 
@@ -77,10 +82,43 @@ def _json_schema(oid: int) -> Dict[str, Any]:
     return {"type": ["null", "string"]}
 
 
+class _ExactNumber(str):
+    """The NPS text of a NUMERIC value. _emit writes it as a bare JSON
+    number with all its digits. A float keeps only 17 digits, so
+    NUMERIC(38,x) values lost digits in silence (Issue #445)."""
+
+
+def _dumps(msg: Dict[str, Any]) -> str:
+    raw: List[str] = []
+
+    def fix(o):
+        if isinstance(o, _ExactNumber):
+            raw.append(str(o))
+            return "\x00N%d\x00" % (len(raw) - 1)
+        if isinstance(o, dict):
+            return {k: fix(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [fix(v) for v in o]
+        return o
+    # allow_nan=False: bare NaN is not JSON. _coerce maps NaN to null
+    # first, so a stray NaN here is a bug and must fail loudly.
+    text = json.dumps(fix(msg), allow_nan=False)
+    for i, num in enumerate(raw):
+        text = text.replace('"\\u0000N%d\\u0000"' % i, num, 1)
+    return text
+
+
 def _emit(msg: Dict[str, Any]) -> None:
     """Write one AirbyteMessage as a JSON line to stdout."""
-    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.write(_dumps(msg) + "\n")
     sys.stdout.flush()
+
+
+def _trace_error(message: str) -> None:
+    """Airbyte protocol TRACE error: the platform shows it as the failure."""
+    _emit({"type": "TRACE", "trace": {
+        "type": "ERROR", "emitted_at": float(_now_ms()),
+        "error": {"message": message, "failure_type": "config_error"}}})
 
 
 def _log(level: str, message: str) -> None:
@@ -156,7 +194,12 @@ async def _connect(cfg: Dict[str, Any]):
         # options through; omitting them silently meant "no verification".
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
-        local_data_dir=cfg.get("local_data_dir"))
+        local_data_dir=cfg.get("local_data_dir"),
+        # #453: smartwire_async gives typed values since 0.3.9. This
+        # connector parses the server's text by type OID, and that text
+        # keeps BC dates and the exact bookmark text, which typed values
+        # cannot hold. So it asks for the text form.
+        text_values=True)
 
 
 def _streams(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -175,11 +218,27 @@ def cmd_spec() -> int:
     return 0
 
 
+def _probe_sql(sql: str) -> str:
+    """Wrap the stream SQL so that it returns at most one row. Appending
+    ' LIMIT 1' broke a stream that has its own LIMIT or a trailing ';'."""
+    body = sql.strip().rstrip(";").strip()
+    return f"SELECT * FROM ({body}) _sw_probe LIMIT 1"
+
+
 def cmd_check(cfg: Dict[str, Any]) -> int:
     async def go():
         c = await _connect(cfg)
-        await c.query("SELECT 1")
-        await c.close()
+        try:
+            await c.query("SELECT 1")
+            # A check that passes while a stream names a missing table only
+            # moves the failure to discover or read. Probe every stream.
+            for s in _streams(cfg):
+                try:
+                    await c.query(_probe_sql(s["sql"]))
+                except Exception as e:
+                    raise RuntimeError(f"stream {s['name']}: {e}") from e
+        finally:
+            await c.close()
     try:
         asyncio.run(go())
         status = {"status": "SUCCEEDED"}
@@ -195,7 +254,7 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         streams = []
         try:
             for s in _streams(cfg):
-                res = await c.query(s["sql"] + " LIMIT 1")
+                res = await c.query(_probe_sql(s["sql"]))
                 props = {col: _json_schema(oid) for col, oid in res.columns}
                 streams.append({
                     "name": s["name"],
@@ -205,7 +264,11 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         finally:
             await c.close()
         return streams
-    streams = asyncio.run(go())
+    try:
+        streams = asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"discover failed: {e}")
+        return 1
     _emit({"type": "CATALOG", "catalog": {"streams": streams}})
     return 0
 
@@ -219,13 +282,20 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         return None
     if oid in _INT:
         return int(v)
-    if oid in _NUM:
-        try:
-            return float(v)
-        except ValueError:
-            return v
+    if oid in _NUMERIC:
+        # format(Decimal, "f") gives valid JSON number text ("0.5", not
+        # ".5") with every digit kept.
+        return _ExactNumber(format(_decimal.Decimal(v.strip()), "f"))
+    if oid in _FLOAT:
+        f = float(v)
+        # NaN and Infinity have no JSON form; emit null (documented).
+        return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
+    if oid in _TS:
+        # format date-time promises ISO 8601 / RFC 3339 text, which needs
+        # a "T" between the date and the time. NPS sends a space.
+        return v.replace(" ", "T", 1)
     return v
 
 
@@ -237,11 +307,14 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
     async def go():
         c = await _connect(cfg)
         try:
+            missing = [n for n in selected if n not in by_name]
+            if missing:
+                # A wrong stream name must fail the sync, not look like a
+                # good sync with zero records (Issue #445).
+                raise ValueError("streams not in source config: "
+                                 + ", ".join(sorted(missing)))
             for name in selected:
-                spec = by_name.get(name)
-                if not spec:
-                    _log("WARN", f"stream {name} not in source config; skipped")
-                    continue
+                spec = by_name[name]
                 res = await c.query(spec["sql"])
                 cols = [col for col, _ in res.columns]
                 oids = [oid for _, oid in res.columns]
@@ -254,80 +327,198 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
                        "state": {"data": {name: {"rows": len(res.rows)}}}})
         finally:
             await c.close()
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"read failed: {e}")
+        return 1
     return 0
 
 
 # ---- DESTINATION: write -----------------------------------------------------
 
-def _sql_type(prop: Dict[str, Any]) -> str:
+# NPS limits one row to 65535 bytes and counts 4 bytes for each NVARCHAR
+# character. Every string column was NVARCHAR(4000), so 5 string columns
+# could not be created (Issue #445). Without a maxLength in the schema, the
+# string columns share this character budget, at most 4000 each.
+_ROW_CHAR_BUDGET = 15000
+_MAX_NVARCHAR = 4000
+_NUM_TYPE = "numeric(38,10)"
+_NUM_SCALE = 10
+
+
+def _base_type(prop: Dict[str, Any]) -> str:
     types = prop.get("type", ["string"])
     if isinstance(types, str):
         types = [types]
     non_null = [t for t in types if t != "null"]
-    t = non_null[0] if non_null else "string"
+    return non_null[0] if non_null else "string"
+
+
+def _string_width(prop: Dict[str, Any], default: int) -> int:
+    ml = prop.get("maxLength")
+    if isinstance(ml, int) and ml > 0:
+        return min(ml, _MAX_NVARCHAR)
+    return default
+
+
+def _column_types(props: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """SQL type for each column of one stream."""
+    plain = [c for c, p in props.items()
+             if _base_type(p) == "string" and p.get("format") not in ("date", "date-time")]
+    default = max(1, min(_MAX_NVARCHAR, _ROW_CHAR_BUDGET // max(1, len(plain))))
+    return {c: _sql_type(p, default) for c, p in props.items()}
+
+
+def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
+    t = _base_type(prop)
     fmt = prop.get("format")
     if t == "integer":
         return "bigint"
     if t == "number":
-        return "numeric(38,10)"
+        return _NUM_TYPE
     if t == "boolean":
         return "boolean"
     if fmt == "date":
         return "date"
     if fmt == "date-time":
         return "timestamp"
-    return "nvarchar(4000)"
+    return "nvarchar(%d)" % _string_width(prop, width)
+
+
+_TS_RE = _re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)"
+    r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$", _re.IGNORECASE)
+
+
+def _to_nps_timestamp(v: str) -> str:
+    """ISO 8601 date-time -> NPS timestamp text in UTC. NPS rejects the "T"
+    and the zone suffix that real sources send (Issue #445)."""
+    import datetime as _dt
+    m = _TS_RE.match(v.strip())
+    if not m:
+        return v      # let NPS judge other forms; its error names the value
+    date, clock, zone = m.groups()
+    if not zone or zone.upper() == "Z":
+        return f"{date} {clock}"
+    frac = ""
+    if "." in clock:
+        clock, frac = clock.split(".", 1)
+    if clock.count(":") == 1:
+        clock += ":00"
+    z = zone.replace(":", "")
+    off = _dt.timedelta(hours=int(z[1:3]), minutes=int(z[3:5] or 0))
+    local = _dt.datetime.fromisoformat(f"{date}T{clock}")
+    utc = local - off if z[0] == "+" else local + off
+    return utc.strftime("%Y-%m-%d %H:%M:%S") + ("." + frac if frac else "")
+
+
+def _bind_value(col: str, typ: str, v: Any) -> Any:
+    """Check and convert one value before the INSERT. A value that the
+    column cannot hold raises a clear error. It never loses digits in
+    silence and never puts a long value into the error text."""
+    if v is None:
+        return None
+    if typ == _NUM_TYPE and not isinstance(v, bool):
+        d = _decimal.Decimal(str(v))
+        # The default context has 28 digits; NUMERIC(38,10) needs 38.
+        ctx = _decimal.Context(prec=100)
+        if d.is_finite() and d != d.quantize(_decimal.Decimal(1).scaleb(-_NUM_SCALE),
+                                              context=ctx):
+            raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
+                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+        return d
+    if typ == "timestamp" and isinstance(v, str):
+        return _to_nps_timestamp(v)
+    if typ.startswith("nvarchar(") and isinstance(v, str):
+        width = int(typ[9:-1])
+        if len(v) > width:
+            raise ValueError(f"column {col}: value of {len(v)} characters is "
+                             f"longer than {typ}")
+    return v
 
 
 def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
-    # Build target tables from the configured catalog, honouring sync mode.
+    """Load RECORDs into tables, one transaction for the whole run.
+
+    destination_sync_mode "overwrite" replaces the table; "append" adds rows
+    to it. Only these two modes exist; other modes fail before any change.
+    A failure rolls back everything, so an overwrite never leaves the
+    table dropped and an append never leaves part of the rows."""
     async def go():
         c = await _connect(cfg)
-        cols_by_stream: Dict[str, List[str]] = {}
+        streams: Dict[str, Any] = {}
+        states: List[Dict[str, Any]] = []
         try:
+            await c.execute("BEGIN")
             for s in catalog.get("streams", []):
-                name = s["stream"]["name"]
+                name = _safe_ident(s["stream"]["name"])
                 props = s["stream"]["json_schema"].get("properties", {})
-                name = _safe_ident(name)
-                cols = [_safe_ident(c) for c in props.keys()]
-                cols_by_stream[name] = cols
+                cols = [_safe_ident(col) for col in props.keys()]
+                types = _column_types(props)
                 mode = s.get("destination_sync_mode", "append")
-                ddl = ", ".join(f'"{col}" {_sql_type(props[col])}' for col in cols)
+                if mode not in ("overwrite", "append"):
+                    raise ValueError(f"stream {name}: destination_sync_mode "
+                                     f"{mode!r} is not supported "
+                                     f"(use overwrite or append)")
+                ddl = ", ".join(f'"{col}" {types[col]}' for col in cols)
                 if mode == "overwrite":
-                    try:
+                    exists = await _table_exists(c, name)
+                    if exists:
                         await c.execute(f"DROP TABLE {name}")
-                    except smartwire_async.SmartWireError:
-                        pass
-                try:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
-                except smartwire_async.SmartWireError as e:
-                    if "already exists" not in str(e).lower():
-                        raise
-            # stream the RECORD/STATE messages from stdin
+                elif await _table_exists(c, name):
+                    # Fail now, not at the first INSERT, when the table
+                    # lacks a column of the stream.
+                    collist = ", ".join(f'"{col}"' for col in cols)
+                    await c.query(f"SELECT {collist} FROM {name} LIMIT 0")
+                else:
+                    await c.execute(f"CREATE TABLE {name} ({ddl})")
+                streams[name] = (cols, types)
             for line in stream_in:
                 line = line.strip()
                 if not line:
                     continue
-                msg = json.loads(line)
+                msg = json.loads(line, parse_float=_decimal.Decimal)
                 if msg.get("type") == "RECORD":
                     rec = msg["record"]
                     name = rec["stream"]
+                    if name not in streams:
+                        raise ValueError(f"RECORD for stream {name!r} that is "
+                                         f"not in the configured catalog")
+                    cols, types = streams[name]
                     data = rec["data"]
-                    cols = cols_by_stream.get(name)
-                    if cols is None:
-                        continue
                     collist = ", ".join(f'"{col}"' for col in cols)
                     ph = ", ".join("?" for _ in cols)
                     await c.query_params(
                         f'INSERT INTO {name} ({collist}) VALUES ({ph})',
-                        [data.get(col) for col in cols])
+                        [_bind_value(col, types[col], data.get(col)) for col in cols])
                 elif msg.get("type") == "STATE":
-                    _emit(msg)     # destinations echo STATE once durable
+                    states.append(msg)
+            await c.execute("COMMIT")
+        except BaseException:
+            try:
+                await c.execute("ROLLBACK")
+            except Exception as e:                 # keep the first error
+                _log("WARN", f"rollback failed: {e}")
+            raise
         finally:
             await c.close()
-    asyncio.run(go())
+        return states
+    try:
+        states = asyncio.run(go())
+    except Exception as e:
+        _trace_error(f"write failed, no row loaded: {e}")
+        return 1
+    for m in states:
+        _emit(m)    # echo STATE only after the COMMIT made the rows durable
     return 0
+
+
+async def _table_exists(c, name: str) -> bool:
+    res = await c.query_params(
+        "SELECT 1 FROM _v_table WHERE tablename = UPPER(?) LIMIT 1", [name])
+    return bool(res.rows)
 
 
 # ---- entry point ------------------------------------------------------------

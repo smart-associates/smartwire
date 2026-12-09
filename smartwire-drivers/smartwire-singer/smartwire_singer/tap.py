@@ -21,6 +21,8 @@ import asyncio
 import datetime as _dt
 import decimal as _decimal
 import json
+import math
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -39,7 +41,8 @@ _NUM = {700, 701, 1700}
 _BOOL = {16}
 _DATE = {1082}
 _TIME = {1083}
-_TS = {1114}
+# NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #444). Accept both.
+_TS = {1114, 1184}
 
 
 def _json_schema(oid: int) -> Dict[str, Any]:
@@ -66,9 +69,45 @@ def _json_schema(oid: int) -> Dict[str, Any]:
 
 
 def _emit(msg: Dict[str, Any]) -> None:
-    """Write one Singer message as a JSON line to stdout."""
-    sys.stdout.write(json.dumps(msg) + "\n")
+    """Write one Singer message as a JSON line to stdout. allow_nan=False:
+    bare NaN is not JSON; _record_value maps NaN to null before this."""
+    sys.stdout.write(json.dumps(msg, allow_nan=False) + "\n")
     sys.stdout.flush()
+
+
+def _iso_date(text: str) -> str:
+    """NPS date text -> ISO 8601. A BC date becomes the ISO 8601 form with
+    an astronomical year: '0044-03-15 BC' and the table-scan form
+    '-043-03-15' both give '-0043-03-15'. The old output '0044-03-15 BC'
+    was not a date at all (Issue #444). target-smartwire reads it back."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    neg = text.startswith("-")
+    y, rest = text.lstrip("-").split("-", 1)
+    year = int(y)
+    if bc:
+        year = 1 - year
+    elif neg:
+        year = -year
+    if year >= 1:
+        return "%04d-%s" % (year, rest)
+    return "-%04d-%s" % (-year, rest)
+
+
+def _iso_timestamp(text: str) -> str:
+    """NPS timestamp text -> ISO 8601 'YYYY-MM-DDTHH:MM:SS[.f]'. NPS sends a
+    space instead of 'T' and drops zero seconds ('12:00')."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    date, _, clock = text.partition(" ")
+    if clock.count(":") == 1:
+        head, dot, frac = clock.partition(".")
+        clock = head + ":00" + dot + frac
+    return _iso_date(date + (" BC" if bc else "")) + ("T" + clock if clock else "")
 
 
 def _record_value(oid: int, v: Optional[str]) -> Any:
@@ -86,12 +125,15 @@ def _record_value(oid: int, v: Optional[str]) -> Any:
         except _decimal.InvalidOperation:
             return v
     if oid in _NUM:
-        try:
-            return float(v)
-        except ValueError:
-            return v
+        f = float(v)
+        # NaN and Infinity have no JSON form: emit null (documented).
+        return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
+    if oid in _DATE:
+        return _iso_date(v)
+    if oid in _TS:
+        return _iso_timestamp(v)
     return v   # dates/times/strings as ISO text (matches the schema format)
 
 
@@ -105,7 +147,61 @@ def _streams_from_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     raise SystemExit("tap-smartwire: config needs 'streams', 'sql', or 'table'")
 
 
-async def _run(cfg: Dict[str, Any], discover: bool) -> None:
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,127}$")
+
+
+def _ident(name: str) -> str:
+    """Strict check of a column name from the config or the catalog,
+    because it goes into the SQL text."""
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError("unsafe column name %r" % (name,))
+    return name
+
+
+def _stream_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
+    for m in entry.get("metadata", []):
+        if m.get("breadcrumb") == []:
+            return m.get("metadata", {})
+    return {}
+
+
+def _plan(cfg: Dict[str, Any], catalog: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The streams to extract, with SQL, key_properties and replication key.
+
+    Without --catalog every configured stream runs. With --catalog only the
+    selected streams run, and a selected stream that is not in the config
+    is an error, not a silent skip."""
+    plan = []
+    for s in _streams_from_config(cfg):
+        plan.append({"stream": s["stream"],
+                     "sql": s.get("sql") or f'SELECT * FROM {s["table"]}',
+                     "key_properties": [_ident(k) for k in s.get("key_properties", [])],
+                     "replication_key": s.get("replication_key")})
+    if catalog is None:
+        return plan
+    by_name = {p["stream"]: p for p in plan}
+    out = []
+    for entry in catalog.get("streams", []):
+        name = entry.get("tap_stream_id") or entry.get("stream")
+        meta = _stream_meta(entry)
+        if not (entry.get("selected") or meta.get("selected")):
+            continue
+        if name not in by_name:
+            raise ValueError("catalog stream %r is not in the tap config" % (name,))
+        p = dict(by_name[name])
+        if entry.get("key_properties"):
+            p["key_properties"] = [_ident(k) for k in entry["key_properties"]]
+        if meta.get("replication-key"):
+            p["replication_key"] = meta["replication-key"]
+        if meta.get("replication-method") == "FULL_TABLE":
+            p["replication_key"] = None
+        out.append(p)
+    return out
+
+
+async def _run(cfg: Dict[str, Any], discover: bool,
+               catalog: Optional[Dict[str, Any]] = None,
+               state: Optional[Dict[str, Any]] = None) -> None:
     conn = await smartwire_async.connect(
         host=cfg["host"], database=cfg["database"], user=cfg["user"],
         # password is optional when "kerberos": true -- the caller's
@@ -118,36 +214,82 @@ async def _run(cfg: Dict[str, Any], discover: bool) -> None:
         # options through; omitting them silently meant "no verification".
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
-        local_data_dir=cfg.get("local_data_dir"))
+        local_data_dir=cfg.get("local_data_dir"),
+        # #453: smartwire_async gives typed values since 0.3.9. This
+        # connector parses the server's text by type OID, and that text
+        # keeps BC dates and the exact bookmark text, which typed values
+        # cannot hold. So it asks for the text form.
+        text_values=True)
+    bookmarks = dict((state or {}).get("bookmarks", {}))
     try:
-        catalog = {"streams": []}
-        for s in _streams_from_config(cfg):
-            name = s["stream"]
-            sql = s.get("sql") or f'SELECT * FROM {s["table"]}'
-            res = await conn.query(sql)
+        out_catalog = {"streams": []}
+        for p in _plan(cfg, None if discover else catalog):
+            name, sql, rkey = p["stream"], p["sql"], p["replication_key"]
+            params: List[Any] = []
+            if rkey and not discover:
+                # INCREMENTAL: rows after the bookmark, in key order, so the
+                # last row gives the next bookmark.
+                rk = _ident(rkey)
+                body = sql.strip().rstrip(";")
+                sql = f"SELECT * FROM ({body}) _sw_inc"
+                bm = bookmarks.get(name, {})
+                if bm.get("replication_key") == rkey and \
+                        bm.get("replication_key_value") is not None:
+                    sql += f" WHERE {rk} > ?"
+                    params.append(bm["replication_key_value"])
+                sql += f" ORDER BY {rk}"
+            res = await (conn.query_params(sql, params) if params
+                         else conn.query(sql))
             props = {col: _json_schema(oid) for col, oid in res.columns}
             schema = {"type": "object", "properties": props}
             if discover:
-                catalog["streams"].append({
+                meta = {"selected-by-default": True,
+                        "table-key-properties": p["key_properties"],
+                        "forced-replication-method":
+                            "INCREMENTAL" if rkey else "FULL_TABLE"}
+                if rkey:
+                    meta["valid-replication-keys"] = [rkey]
+                out_catalog["streams"].append({
                     "tap_stream_id": name, "stream": name, "schema": schema,
-                    "key_properties": [],
+                    "key_properties": p["key_properties"],
+                    "metadata": [{"breadcrumb": [], "metadata": meta}],
                 })
                 continue
-            # SCHEMA, then one RECORD per row, then a STATE bookmark.
             _emit({"type": "SCHEMA", "stream": name, "schema": schema,
-                   "key_properties": []})
+                   "key_properties": p["key_properties"],
+                   **({"bookmark_properties": [rkey]} if rkey else {})})
             cols = [c[0] for c in res.columns]
             oids = [c[1] for c in res.columns]
+            kidx = None
+            if rkey:
+                up = [c.upper() for c in cols]
+                if rkey.upper() not in up:
+                    raise ValueError("replication_key %r is not a column of stream %r"
+                                     % (rkey, name))
+                kidx = up.index(rkey.upper())
             for row in res.rows:
                 rec = {cols[i]: _record_value(oids[i], row[i])
                        for i in range(len(cols))}
                 _emit({"type": "RECORD", "stream": name, "record": rec})
-            _emit({"type": "STATE",
-                   "value": {"bookmarks": {name: {"extracted": len(res.rows)}}}})
+            if rkey:
+                # The bookmark is the raw NPS text of the last key, which
+                # NPS reads back in the WHERE above. A run with no new rows
+                # keeps the old bookmark.
+                if res.rows and res.rows[-1][kidx] is not None:
+                    bookmarks[name] = {"replication_key": rkey,
+                                       "replication_key_value": res.rows[-1][kidx]}
+                _emit({"type": "STATE", "value": {"bookmarks": bookmarks}})
         if discover:
-            _emit(catalog)
+            _emit(out_catalog)
     finally:
         await conn.close()
+
+
+def _load(path: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not path:
+        return None
+    with open(path) as fh:
+        return json.load(fh)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -156,10 +298,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--config", required=True, help="path to config JSON")
     ap.add_argument("--discover", action="store_true",
                     help="emit a catalog instead of records")
+    # Singer and Meltano pass these two; they were rejected (Issue #444).
+    ap.add_argument("--catalog", "--properties", dest="catalog",
+                    help="Singer catalog: run only the selected streams")
+    ap.add_argument("--state", help="Singer STATE from the last run")
     args = ap.parse_args(argv)
-    with open(args.config) as fh:
-        cfg = json.load(fh)
-    asyncio.run(_run(cfg, args.discover))
+    cfg = _load(args.config)
+    state = _load(args.state)
+    if state and "value" in state and "bookmarks" not in state:
+        state = state["value"]          # a saved STATE message
+    asyncio.run(_run(cfg, args.discover, _load(args.catalog), state))
     return 0
 
 

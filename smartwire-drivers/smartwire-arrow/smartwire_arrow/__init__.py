@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
         "smartwire-python-async"))
     import smartwire_async
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow"]
 
@@ -54,7 +54,11 @@ _OID_INT2, _OID_INT4, _OID_INT8 = 21, 23, 20
 _OID_FLOAT4, _OID_FLOAT8 = 700, 701
 _OID_NUMERIC = 1700
 _OID_BOOL = 16
-_OID_DATE, _OID_TIME, _OID_TIMESTAMP = 1082, 1083, 1114
+_OID_DATE, _OID_TIME = 1082, 1083
+# NPS reports a TIMESTAMP column with OID 1184 (the PG TIMESTAMPTZ number),
+# not 1114, and sends the value without a zone offset. Accept both numbers,
+# or every TIMESTAMP becomes a string column (Issue #443).
+_OID_TIMESTAMPS = (1114, 1184)
 _OID_CHAR, _OID_BPCHAR, _OID_VARCHAR = 18, 1042, 1043
 _OID_NCHAR, _OID_NVARCHAR, _OID_TEXT = 2522, 2530, 25
 
@@ -79,7 +83,7 @@ def _arrow_type(oid: int) -> pa.DataType:
         return pa.bool_()
     if oid == _OID_DATE:
         return pa.date32()
-    if oid == _OID_TIMESTAMP:
+    if oid in _OID_TIMESTAMPS:
         return pa.timestamp("us")
     # TIME, and all character types, are represented as UTF-8 strings — Arrow
     # has no plain TIME-of-day type that round-trips Netezza's text cleanly,
@@ -87,8 +91,63 @@ def _arrow_type(oid: int) -> pa.DataType:
     return pa.string()
 
 
+_EPOCH_ORDINAL = _dt.date(1970, 1, 1).toordinal()
+_DAYS_PER_400Y = 146097  # the proleptic Gregorian calendar repeats each 400 years
+
+
+def _epoch_days(text: str) -> int:
+    """'YYYY-MM-DD[ BC]' -> days since 1970-01-01 (proleptic Gregorian).
+
+    Python's date type stops at year 1, but NPS stores BC dates. Arrow date32
+    is a day count and holds them, so we compute the count ourselves: move
+    the year into Python's range by whole 400-year cycles, then move back.
+    Before this, one BC value raised ValueError and lost the whole result
+    (Issue #443)."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    # The PG-style text row says '0044-03-15 BC'. The DBOS row decoder of
+    # smartwire_async (table scans) gives the astronomical year with a sign
+    # instead: '-043-03-15' is the same day. Accept both forms.
+    neg = text.startswith("-")
+    y, m, d = (int(x) for x in text.lstrip("-").split("-"))
+    if neg:
+        y = -y
+    if bc:
+        y = 1 - y  # astronomical year: 1 BC is year 0, 44 BC is year -43
+    shift = 0
+    if y < 1:
+        shift = (1 - y) // 400 + 1
+    return (_dt.date(y + 400 * shift, m, d).toordinal()
+            - shift * _DAYS_PER_400Y - _EPOCH_ORDINAL)
+
+
+def _epoch_micros(text: str) -> int:
+    """'YYYY-MM-DD HH:MM[:SS[.f]][ BC]' -> microseconds since the epoch.
+
+    NPS drops zero seconds ('12:00') and trims the fraction ('.5'), so we
+    parse the parts ourselves instead of fromisoformat."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    date_part, _, time_part = text.partition(" ")
+    if bc:
+        date_part += " BC"
+    days = _epoch_days(date_part)
+    hms, _, frac = time_part.partition(".")
+    parts = [int(x) for x in hms.split(":")] if hms else []
+    parts += [0] * (3 - len(parts))
+    h, mi, sec = parts[:3]
+    micros = int((frac + "000000")[:6]) if frac else 0
+    return ((days * 86400 + h * 3600 + mi * 60 + sec) * 1_000_000) + micros
+
+
 def _parse(oid: int, v: Optional[str]) -> Any:
-    """Parse one text value (None = SQL NULL) into the Arrow-native value."""
+    """Parse one text value (None = SQL NULL) into the Arrow-native value.
+    DATE and TIMESTAMP give an int (days or microseconds since the epoch),
+    so BC values survive; _to_table casts the ints to the Arrow type."""
     if v is None:
         return None
     if oid in (_OID_INT2, _OID_INT4, _OID_INT8):
@@ -100,18 +159,9 @@ def _parse(oid: int, v: Optional[str]) -> Any:
     if oid == _OID_BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
     if oid == _OID_DATE:
-        return _dt.date.fromisoformat(v)
-    if oid == _OID_TIMESTAMP:
-        # "YYYY-MM-DD HH:MM:SS[.ffffff]" → datetime. NOT fromisoformat: on
-        # Python 3.9/3.10 (this package declares >=3.9) it accepts only
-        # exactly 3 or 6 fraction digits, and the driver trims trailing
-        # zeros, so an ordinary "12:00:00.5" raised ValueError and lost the
-        # whole to_arrow() result. Pad the fraction to 6 digits first.
-        text = v.replace(" ", "T")
-        if "." in text:
-            head, frac = text.rsplit(".", 1)
-            text = head + "." + frac.ljust(6, "0")[:6]
-        return _dt.datetime.fromisoformat(text)
+        return _epoch_days(v)
+    if oid in _OID_TIMESTAMPS:
+        return _epoch_micros(v)
     return v  # strings (incl. TIME text) pass through
 
 
@@ -122,6 +172,10 @@ async def _fetch(host: str, database: str, user: str, password: str,
 
     connect_opts (GH #55) go to smartwire_async.connect unchanged:
     ssl_verify, ssl_root_cert, local_data_dir, kerberos."""
+    # #453: smartwire_async gives typed values since 0.3.9. _parse reads
+    # the server's text by type OID, and that text keeps BC dates, which
+    # Python dates cannot hold. So _fetch always asks for the text form.
+    connect_opts = {**connect_opts, "text_values": True}
     conn = await smartwire_async.connect(host=host, database=database, user=user,
                                     password=password, port=port,
                                     security_level=security_level,
@@ -140,7 +194,18 @@ def _to_table(columns, rows) -> pa.Table:
     names = []
     for c, (name, oid) in enumerate(columns):
         typ = _arrow_type(oid)
-        col = [_parse(oid, row[c]) for row in rows]
+        try:
+            col = [_parse(oid, row[c]) for row in rows]
+        except ValueError as e:
+            # A value we cannot parse must fail loudly and name the column.
+            raise ValueError("smartwire_arrow: column %r (type OID %d): %s"
+                             % (name, oid, e)) from e
+        if typ in (pa.date32(), pa.timestamp("us")):
+            # Day and microsecond counts: build the int array, then cast.
+            base = pa.int32() if typ == pa.date32() else pa.int64()
+            arrays.append(pa.array(col, type=base).cast(typ))
+            names.append(name)
+            continue
         try:
             arrays.append(pa.array(col, type=typ))
         except (pa.ArrowInvalid, pa.ArrowTypeError):

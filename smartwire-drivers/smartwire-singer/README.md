@@ -53,3 +53,37 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## Behaviour changes in 0.2.9 (#444)
+
+- The tap writes ISO 8601 dates and timestamps with astronomical years, and
+  writes NaN and Infinity as `null`. It filters rows by the incremental
+  bookmark.
+- The target checks each value against the schema type and refuses a number
+  with too many decimals.
+- A target run loads in one transaction. A failed load rolls back and reports
+  the error.
+
+## Value and load rules
+
+Tap:
+- TIMESTAMP has `format: date-time`; values are ISO 8601 (`2020-02-29T12:00:00.5`).
+- A BC date uses the ISO 8601 astronomical year: 44 BC is `-0043-03-15`.
+- NaN and Infinity in REAL and DOUBLE columns become `null`.
+- `--catalog` runs only the selected streams. A selected stream that is not
+  in the config is an error. `--state` continues from the bookmark.
+- A stream with `replication_key` is INCREMENTAL: the tap reads rows with a
+  key above the bookmark, in key order. `key_properties` comes from the
+  config or the catalog.
+
+Target:
+- A schema that allows `number` gives NUMERIC(38,10). A value with more
+  than 10 decimal places fails the run. It is never rounded in silence.
+- A string column without `maxLength` gets an equal share of 15000
+  characters, at most NVARCHAR(4000). A longer value fails the run.
+- Column names are stored in upper case, so an unquoted `select id` works.
+- With `key_properties`, a RECORD replaces the row with the same key.
+  Without `key_properties`, RECORDs are appended: a second run of the same
+  input adds the rows again.
+- The run is one transaction, committed at each STATE and at the end. A
+  failure rolls back the open batch.

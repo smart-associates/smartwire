@@ -682,6 +682,23 @@ public final class WireConnection {
                 +" but securityLevel=1 (only unsecured) never asks for TLS; nothing was sent to the server.");
             if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
         }
+        // #463: a certificate check (sslVerify=ca/full or sslRootCert) needs
+        // a TLS session. Before, the driver sent the caller's level 0 or 1,
+        // the server correctly answered 'N', and the error blamed an on-path
+        // attacker. Now level 1 is refused before any network I/O, and level 0
+        // asks for TLS. An empty sslRootCert (a tool template) is "not set",
+        // and a missing or unreadable file is named before the dial.
+        if(sslRootCert!=null && sslRootCert.isEmpty()) sslRootCert=null;
+        boolean certCheck="ca".equals(sslVerify) || "full".equals(sslVerify) || sslRootCert!=null;
+        if(certCheck){
+            if(securityLevel==Wire.SEC_ONLY_UNSECURED) throw new IOException("sslVerify="+sslVerify
+                +(sslRootCert!=null?" with sslRootCert":"")+" needs a TLS session, but securityLevel=1 (only unsecured)"
+                +" never asks for TLS; use securityLevel=3 or leave it unset. Nothing was sent to the server.");
+            if(securityLevel==Wire.SEC_PREFER_UNSECURED) securityLevel=Wire.SEC_PREFER_SECURED;
+            if(sslRootCert!=null && !java.nio.file.Files.isReadable(java.nio.file.Paths.get(sslRootCert)))
+                throw new IOException("sslRootCert="+sslRootCert+": the file does not exist or is not readable;"
+                    +" nothing was sent to the server.");
+        }
         // #381: loginTimeout bounds the TCP connect and each read of the
         // login. A timeout here closes the socket before any query runs.
         if(loginTimeoutMs>0){
@@ -1054,6 +1071,10 @@ public final class WireConnection {
     private String gStr(){ int st=rpos; while(rbuf[rpos]!=0) rpos++; String r=new String(rbuf,st,rpos-st,StandardCharsets.UTF_8); rpos++; return r; }
     /** The row-descriptor type OID of VARBINARY (measured on NPS 7.2 and 11.2). */
     public static final int OID_VARBINARY=2568;
+    /** #354: the row-descriptor type OID of ST_GEOMETRY (measured on NPS 11.2 and 7.2, 2026-12-08). */
+    public static final int OID_GEOMETRY=2552;
+    /** #354: a column of raw bytes (VARBINARY, ST_GEOMETRY): the cell holds one char per byte. */
+    public static boolean isBinaryOid(int oid){ return oid==OID_VARBINARY || oid==OID_GEOMETRY; }
     private static boolean isCharType(int oid){ return oid==18||oid==1042||oid==1043; } // char/bpchar/varchar
 
     /**
@@ -1073,8 +1094,28 @@ public final class WireConnection {
         // DBOS path (NZ_BINARY) already did the same. The result set turns the
         // cell into byte[] (getBytes) or hex (getString).
         if(oid==OID_VARBINARY) return new String(v, StandardCharsets.ISO_8859_1);
+        // #354: a computed ST_GEOMETRY value comes in a text row as the
+        // literal X'01FF80' (measured), a table column comes as raw bytes in
+        // a dbos tuple. Before, the text was decoded as UTF-8, and getBytes
+        // gave the UTF-8 re-encoding (0xFF became C3 BF). Keep the bytes.
+        if(oid==OID_GEOMETRY) return geometryCell(v);
         if(utf8Session) return Latin9.utf8(v);
         return isCharType(oid) ? Latin9.decode(v) : Latin9.utf8(v);
+    }
+
+    /** #354: X'hex' gives the bytes it spells; any other form keeps its bytes one char per byte. */
+    static String geometryCell(byte[] v){
+        int n=v.length;
+        if(n>=3 && (v[0]=='X'||v[0]=='x') && v[1]=='\'' && v[n-1]=='\'' && (n-3)%2==0){
+            char[] out=new char[(n-3)/2];
+            for(int i=0;i<out.length;i++){
+                int hi=Character.digit(v[2+2*i],16), lo=Character.digit(v[3+2*i],16);
+                if(hi<0||lo<0) return new String(v, StandardCharsets.ISO_8859_1);
+                out[i]=(char)(hi*16+lo);
+            }
+            return new String(out);
+        }
+        return new String(v, StandardCharsets.ISO_8859_1);
     }
 
     // ---- dbos tuple decoding ----------------------------------------------

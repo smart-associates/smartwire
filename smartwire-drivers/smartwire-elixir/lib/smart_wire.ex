@@ -92,6 +92,35 @@ defmodule SmartWire do
 
   # ---- public API ------------------------------------------------------------
 
+  # (#534) Every key that connect/1 reads. A key that is not here is a typo or
+  # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
+  # `securitylevl: 3` connected with no certificate check and no error.
+  @connect_keys [:host, :port, :database, :user, :password, :security_level,
+                 :require_forward_secrecy, :local_data_dir, :timeout, :tcp_keepalive,
+                 :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
+                 :ssl_verify, :ssl_root_cert]
+
+  @doc false
+  def unknown_option_error(opts) do
+    case for({k, _} <- opts, k not in @connect_keys, do: k) do
+      [] ->
+        :ok
+
+      unknown ->
+        parts =
+          Enum.map(unknown, fn k ->
+            best = Enum.max_by(@connect_keys, &String.jaro_distance(to_string(&1), to_string(k)))
+            hint =
+              if String.jaro_distance(to_string(best), to_string(k)) >= 0.8,
+                do: " (did you mean #{inspect(best)}?)", else: ""
+            inspect(k) <> hint
+          end)
+
+        {:error, "unknown connect option#{if length(unknown) > 1, do: "s"}: " <>
+                   Enum.join(parts, ", ") <> "; nothing was sent"}
+    end
+  end
+
   @doc """
   Open a connection. Options: `:host` (required), `:database` (required),
   `:user` (required), `:password` (required), `:port` (default 5480),
@@ -99,7 +128,9 @@ defmodule SmartWire do
   2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
   any network I/O, #238), `:local_data_dir` (default none), `:timeout`
   (milliseconds a read may wait, default 30_000),
-  `:require_forward_secrecy` (default false).
+  `:require_forward_secrecy` (default false), `:ssl_verify` and
+  `:ssl_root_cert`. An unknown key returns `{:error, message}` before any network
+  I/O (#534), with a "did you mean" hint when a known key is close.
 
   TCP keepalive (#257): NPS sends no signal when a connection dies, and the
   OS default (7200 s idle on Linux) leaves a dead peer of an idle connection
@@ -144,6 +175,10 @@ defmodule SmartWire do
                   "(or the security level allows cleartext); the connection was closed before authentication."
 
   def connect(opts) do
+    with :ok <- unknown_option_error(opts), do: connect_checked(opts)
+  end
+
+  defp connect_checked(opts) do
     host = Keyword.fetch!(opts, :host)
     port = Keyword.get(opts, :port, 5480)
     database = Keyword.fetch!(opts, :database)
@@ -211,9 +246,23 @@ defmodule SmartWire do
     {:tcp_keepalive_count, 4, 127}
   ]
 
+  defp parse_bool_option(v) when is_boolean(v), do: v
+
+  defp parse_bool_option(v) when is_binary(v) do
+    case String.downcase(String.trim(v)) do
+      t when t in ["true", "1", "yes", "on"] -> true
+      f when f in ["false", "0", "no", "off"] -> false
+      _ -> v
+    end
+  end
+
+  defp parse_bool_option(v), do: v
+
   @doc false
   def keepalive_options(opts, os \\ :os.type()) do
-    on = Keyword.get(opts, :tcp_keepalive, true)
+    # (#450) A bool, or the text true/false/1/0/yes/no/on/off in any case (a
+    # value from a config file or the environment). Anything else is refused.
+    on = parse_bool_option(Keyword.get(opts, :tcp_keepalive, true))
 
     if not is_boolean(on) do
       {:error, "tcp_keepalive must be true or false, got #{inspect(on)}; nothing was sent"}
@@ -414,7 +463,15 @@ defmodule SmartWire do
   transaction, are committed); the server runs none after it. The other
   rules are those of `query/2`.
   """
+  @datestyle_refused "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text " <>
+                       "in the ISO style only, and another DateStyle makes it decode dates " <>
+                       "wrongly (#488); format a date in SQL with TO_CHAR. Nothing was sent."
   def query_multi(conn, sql) do
+    # (#488) The user entry only: the connect itself sends DateStyle ISO.
+    if sets_datestyle?(sql), do: {:error, @datestyle_refused}, else: query_multi_sent(conn, sql)
+  end
+
+  defp query_multi_sent(conn, sql) do
     begin_statement(conn)
 
     try do
@@ -865,12 +922,32 @@ defmodule SmartWire do
   # gives no entry: the server sends no tag for it.
   @doc false
   def statement_keywords(sql) when is_binary(sql) do
-    lex(sql, new_stmt(), [])
+    sql |> lex(new_stmt(), []) |> Enum.map(&(List.first(&1) || ""))
   catch
     :unknown -> :unknown
   end
 
   def statement_keywords(_sql), do: :unknown
+
+  # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+  # only. After a SQL SET DATESTYLE the server sends dates in another form and
+  # the reads go wrong, so the statement is refused before the send. When the
+  # text cannot be split, any SET DATESTYLE text counts: the check can only
+  # refuse too much, never too little.
+  @doc false
+  def sets_datestyle?(sql) when is_binary(sql) do
+    sql
+    |> lex(new_stmt(), [])
+    |> Enum.any?(fn
+      ["SET", "DATESTYLE" | _] -> true
+      ["SET", w, "DATESTYLE" | _] when w in ["SESSION", "LOCAL"] -> true
+      _ -> false
+    end)
+  catch
+    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?DATESTYLE\b/i, sql)
+  end
+
+  def sets_datestyle?(_sql), do: false
 
   defp new_stmt, do: %{words: [], nwords: 0, content: false, body: false}
 
@@ -934,7 +1011,7 @@ defmodule SmartWire do
   end
 
   defp end_stmt(%{content: false}, acc), do: acc
-  defp end_stmt(st, acc), do: [List.last(st.words) || "" | acc]
+  defp end_stmt(st, acc), do: [Enum.reverse(st.words) | acc]
 
   defp skip_block(<<>>, _depth), do: throw(:unknown)
   defp skip_block(<<"*/", r::binary>>, 1), do: r
@@ -1993,8 +2070,38 @@ defmodule SmartWire do
   # the closing quote and any trailing predicate an application relies on
   # for authorization. That's a NUL-truncation injection vector, so it is
   # refused rather than passed through.
+  # (#457) Bytes that are not UTF-8 go as a hex literal. A value of a type that
+  # has no SQL form (a tuple, a map, a list, an atom, a pid) is an error: it
+  # raised Protocol.UndefinedError, which query_params did not catch, and an
+  # atom was sent as its name. A struct with String.Chars (Date, Decimal) is
+  # sent as text.
+  def literal(v) when is_binary(v) and not is_nil(v) do
+    if String.valid?(v), do: text_literal(v), else: "x'" <> Base.encode16(v, case: :lower) <> "'"
+  end
+
   def literal(v) do
-    s = to_string(v)
+    if is_atom(v) or is_list(v) or is_tuple(v) or is_bitstring(v) or is_pid(v) or
+         is_reference(v) or is_function(v) or is_port(v) or String.Chars.impl_for(v) == nil or
+         (is_map(v) and not is_struct(v)) do
+      raise(Error, message: "a parameter of type #{param_type(v)} has no SQL literal; send a number, a string, a boolean, nil or a struct with String.Chars")
+    end
+
+    text_literal(to_string(v))
+  end
+
+  defp param_type(v) do
+    cond do
+      is_struct(v) -> inspect(v.__struct__)
+      is_atom(v) -> "atom"
+      is_list(v) -> "list"
+      is_tuple(v) -> "tuple"
+      is_map(v) -> "map"
+      is_bitstring(v) -> "bitstring"
+      true -> "other"
+    end
+  end
+
+  defp text_literal(s) do
 
     if String.contains?(s, "\0") do
       raise(Error, message: "parameter value contains a NUL byte, which would truncate the query on the wire")
@@ -2176,7 +2283,29 @@ defmodule SmartWire do
     suffix = %{1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats"} |> Map.get(log_type, ".log")
     # A refusal must NOT return early: the log stream is already in flight.
     # Drain to the terminator and write nothing.
-    f = open_ext_write(conn, checked_ext_path(conn, Path.join(dir, name <> suffix)))
+    log_path = Path.join(dir, name <> suffix)
+
+    # (#523) With local_data_dir set, the server's log directory (/tmp by
+    # default) lies outside it. Containment would refuse it and fail a load
+    # that the server had already committed, so a retry would load the rows
+    # twice. Write the same base name INSIDE local_data_dir instead. A log file
+    # is a courtesy: when it cannot be written, skip it with a warning and never
+    # fail the load (the Go #333 rule).
+    log_path =
+      if conn.local_data_dir in [nil, ""],
+        do: log_path,
+        else: Path.join(conn.local_data_dir, Path.basename(log_path))
+
+    key = {__MODULE__, :ext_refused}
+    prev = Process.get(key)
+    f = open_ext_write(conn, checked_ext_path(conn, log_path))
+
+    if Process.get(key) != prev do
+      why = Process.get(key)
+      if prev == nil, do: Process.delete(key), else: Process.put(key, prev)
+      Logger.warning("smartwire: the server's log file #{inspect(log_path)} was not written: #{why}")
+    end
+
     receive_log_blocks(conn, f)
     File.close(f)
   end
@@ -2300,6 +2429,14 @@ defmodule SmartWire do
 
     case result do
       {:ok, f} ->
+        # (#466, owner decision) An unload replaces the file: append made a
+        # repeated export duplicate the rows. The truncate comes after the
+        # checks, so a refused file keeps its content. A FIFO is left as is.
+        if match?({:ok, %{type: :regular}}, File.stat(target)) do
+          {:ok, 0} = :file.position(f, 0)
+          :ok = :file.truncate(f)
+        end
+
         f
 
       {:refused, reason} ->
@@ -2346,6 +2483,9 @@ defmodule SmartWire do
   defp checked_ext_path(%{local_data_dir: dir}, candidate) when dir in [nil, ""], do: candidate
 
   defp checked_ext_path(%{local_data_dir: dir}, candidate) do
+    # (#466) A relative name resolves against local_data_dir, not the working
+    # directory of the BEAM. All drivers use the same rule.
+    candidate = if Path.type(candidate) == :relative, do: Path.join(dir, candidate), else: candidate
     base = Path.basename(candidate)
 
     with {:root, {:ok, root}} <- {:root, realpath(dir)},

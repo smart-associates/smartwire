@@ -61,7 +61,7 @@ defmodule Keepalive257Test do
           tcp_keepalive_idle: 0, tcp_keepalive_idle: -1, tcp_keepalive_idle: 32768,
           tcp_keepalive_idle: "60", tcp_keepalive_idle: 1.5, tcp_keepalive_idle: true,
           tcp_keepalive_interval: 0, tcp_keepalive_count: 128, tcp_keepalive_count: nil,
-          tcp_keepalive: "yes", tcp_keepalive: 1
+          tcp_keepalive: "maybe", tcp_keepalive: 1
         ] do
       r = SmartWire.connect([host: "127.0.0.1", port: 1, database: "d", user: "u", password: "p"] ++ [{opt, bad}])
       check("#{opt}=#{inspect(bad)} refused before I/O",
