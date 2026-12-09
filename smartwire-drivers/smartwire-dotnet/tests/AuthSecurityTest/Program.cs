@@ -33,6 +33,7 @@ Split290.Run();
 Fix466.Run();
 Decimal675.Run();
 Float677.Run();
+SqlState817.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

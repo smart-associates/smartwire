@@ -881,7 +881,9 @@ public sealed class WireProtocol : IDisposable
                 // #273: a wrong database name comes here in the framed form, a
                 // bad password in the bare form. Read both, never past the
                 // frame, within one deadline.
-                throw new SmartWireException("authentication failed: " + ReadErrorBody());
+                // #817: a bad password gives 28P01 (error-rules.json).
+                string body = ReadErrorBody();
+                throw new SmartWireException("authentication failed: " + body, ErrorRules.SqlStateFor(body));
             }
         }
 
@@ -1678,7 +1680,7 @@ public sealed class WireProtocol : IDisposable
                             string local = _extRefused;
                             _extRefused = null;
                             _extLoadFailed = false;
-                            throw new SmartWireException($"{local}; server: {emsg}");
+                            throw new SmartWireException($"{local}; server: {emsg}", ErrorRules.SqlStateFor(emsg));
                         }
                         // #155: a containment refusal of this statement goes
                         // into this error; it must not fail the next statement.
@@ -1687,7 +1689,8 @@ public sealed class WireProtocol : IDisposable
                             emsg += "; the driver also refused: " + _extRefused;
                             _extRefused = null;
                         }
-                        throw new SmartWireException(emsg);
+                        // #817: NPS sends no SQLSTATE; map the server text.
+                        throw new SmartWireException(emsg, ErrorRules.SqlStateFor(emsg));
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)
                         AddNotice(ReadN(ReadI32()));

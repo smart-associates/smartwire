@@ -188,7 +188,7 @@ public sealed class SmartWireCommand : DbCommand
             catch (SmartWireException e) when (Volatile.Read(ref fired) == 1 && wire.IsClosed)
             {
                 throw new SmartWireException(
-                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", e);
+                    $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; {e.Message}", "57014", e);
             }
             // #188, measured on NPS 7.2: a cancelled CALL can end with
             // "Current transaction block is aborted" instead. #440, measured
@@ -200,7 +200,7 @@ public sealed class SmartWireCommand : DbCommand
                 string from = _timeout is null && Conn.SessionQueryTimeoutSource is { } s
                     ? $"session query_timeout from {s}" : "CommandTimeout";
                 throw new SmartWireException(
-                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", e);
+                    $"query timeout expired: the statement ran longer than {timeout} s ({from}) and the driver cancelled it; server: {e.Message}", "57014", e);
             }
         }
         // #440: the same server texts after Cancel() of this run. Before,
@@ -208,7 +208,7 @@ public sealed class SmartWireCommand : DbCommand
         catch (SmartWireException e) when (Interlocked.Read(ref _cancelledRun) == runId && IsCancelAnswer(e, wire))
         {
             throw new SmartWireException(
-                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", e);
+                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", "57014", e);
         }
         finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
