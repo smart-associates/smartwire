@@ -65,6 +65,10 @@ function script(): array
         'SMALL' => rows('N', 1, 30) . fr_s('C', 'SELECT') . fr_z(),
         'SELECT 1' => rows('ONE', 1, 1) . fr_s('C', 'SELECT') . fr_z(),
         'ERR MID' => rows('N', 1, 2) . fr_s('E', "ERROR:  Divide by 0\n") . fr_z(),
+        // a slow live server: 30 parts 50 ms apart (1.5 s in all)
+        'SLOW' => array_merge([rows('N', 1, 100)], array_map(fn($k) => substr(rows('N', $k * 100 + 1, $k * 100 + 100), strlen(rows('N', 1, 0))), range(1, 29)), [fr_s('C', 'SELECT') . fr_z()]),
+        // a server that goes silent after 30 rows
+        'SILENT' => [rows('N', 1, 30), null, fr_s('C', 'SELECT') . fr_z()],
         'ERR FIRST' => fr_s('E', "ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH\n") . fr_z(),
     ];
 }
@@ -107,6 +111,14 @@ function fake_server($srv): void
                 fclose($s);
                 exit(0);
             }
+            if (is_array($answer)) {              // (#816) parts with gaps; null = 3 s silence
+                foreach ($answer as $part) {
+                    if ($part === null) { sleep(3); continue; }
+                    fwrite($s, $part);
+                    usleep(50000);
+                }
+                continue;
+            }
             fwrite($s, $answer);
         }
     } catch (RuntimeException $e) {
@@ -114,7 +126,7 @@ function fake_server($srv): void
     }
 }
 
-function open(string $lib): array
+function open(string $lib, int $drainMs = 60000): array
 {
     $srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
     if (!$srv) throw new RuntimeException($errstr);
@@ -124,7 +136,8 @@ function open(string $lib): array
         fake_server($srv);
     }
     fclose($srv);
-    return [SmartWire::connect('127.0.0.1', 'DB', 'u816', 'dummy', $port, 0, $lib), $pid];
+    return [SmartWire::connect('127.0.0.1', 'DB', 'u816', 'dummy', $port, 0, $lib,
+                               drainTimeoutMs: $drainMs), $pid];
 }
 function finish(SmartWire $nz, int $pid): void
 {
@@ -190,6 +203,16 @@ try {
     check($e !== null && $e->getSqlState() === '42P01', 'error before rows: throws with 42P01 (' . msg($e) . ')');
     check(in_step($nz), 'error before rows: the connection is in step');
 
+    /* 5b. A slow live server (gaps 50 ms under the 300 ms drain timeout,
+     * 1.5 s in all): a break reads the rest with no error. */
+    $nz->setDrainTimeout(300);
+    $n = 0;
+    $t0 = microtime(true);
+    foreach ($nz->stream('SLOW') as $row) { if (++$n === 10) break; }
+    $took = microtime(true) - $t0;
+    check($took > 1.0 && in_step($nz), sprintf('slow server: the break reads the rest, no error (%.1f s)', $took));
+    $nz->setDrainTimeout(60000);
+
     /* 6. close() of the connection with an open stream, then the generator ends */
     $g = $nz->stream('SMALL');
     $g->current();
@@ -198,6 +221,21 @@ try {
     check($e !== null && str_contains($e->getMessage(), 'closed before the end of the stream'),
           'close() with an open stream: the generator throws, never a normal end (' . msg($e) . ')');
     unset($g);
+} finally {
+    finish($nz, $pid);
+}
+
+/* 7. A silent server after a break: after the drain timeout (connect
+ * parameter, 300 ms) the driver closes the connection with an error. */
+[$nz, $pid] = open($lib, 300);
+try {
+    $n = 0;
+    $t0 = microtime(true);
+    foreach ($nz->stream('SILENT') as $row) { if (++$n === 10) break; }
+    $took = microtime(true) - $t0;
+    $e = raises(fn() => $nz->query('SELECT 1'));
+    check($took < 2.0 && $e !== null && str_contains($e->getMessage(), 'connection closed'),
+          sprintf('silent server: closed after the drain timeout (%.1f s; %s)', $took, msg($e)));
 } finally {
     finish($nz, $pid);
 }

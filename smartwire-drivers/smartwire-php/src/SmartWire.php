@@ -214,6 +214,7 @@ final class SmartWire
         const char *smartwire_tls_cipher(const smartwire_conn *c);
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+        void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
         typedef struct smartwire_stream smartwire_stream;
         smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
         int smartwire_stream_next(smartwire_stream *s);
@@ -268,7 +269,8 @@ final class SmartWire
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
-                                   bool $requireForwardSecrecy = false): self
+                                   bool $requireForwardSecrecy = false,
+                                   int $drainTimeoutMs = 60000): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -277,6 +279,7 @@ final class SmartWire
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
+            'drain_timeout_ms' => $drainTimeoutMs,
         ], $libPath, 'connect failed');
     }
 
@@ -295,6 +298,10 @@ final class SmartWire
             throw new SmartWireException(
                 'port must be an integer from 1 to 65535 (got ' . var_export($o['port'], true)
                 . '); nothing was sent');
+        }
+        $dt = $o['drain_timeout_ms'] ?? 60000;
+        if ($dt < 0 || $dt > 2147483647) {
+            throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
         }
         if (self::$ffi === null) {
             self::$ffi = self::load($libPath ?? self::libraryPath());
@@ -339,7 +346,9 @@ final class SmartWire
                 // exactly what an operator needs to act on.
                 throw new SmartWireException(\FFI::string($errbuf) ?: $fallback);
             }
-            return new self($conn);
+            $nz = new self($conn);
+            $nz->setDrainTimeout($o['drain_timeout_ms'] ?? 60000);
+            return $nz;
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
         }
@@ -385,7 +394,8 @@ final class SmartWire
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
-                                   bool $requireForwardSecrecy = false): self
+                                   bool $requireForwardSecrecy = false,
+                                   int $drainTimeoutMs = 60000): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -397,6 +407,7 @@ final class SmartWire
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
+            'drain_timeout_ms' => $drainTimeoutMs,
         ], $libPath, 'kerberos connect failed');
     }
 
@@ -688,6 +699,25 @@ final class SmartWire
      * code can run while a query call waits. The timeout is the way to stop
      * a statement from PHP.
      */
+    /**
+     * (#816) The drain timeout of an early stream end: the longest wait for
+     * the next data while a break out of stream() reads the rest of the
+     * answer. Default 60000 ms (also the connect() parameter
+     * $drainTimeoutMs); 0 = no limit. It counts again from each read, so a
+     * slow server that keeps sending is read to the end. When it passes,
+     * libsmartwire closes the connection with no cancel; the error says that
+     * the server may still run the statement and rolls back an open
+     * transaction.
+     */
+    public function setDrainTimeout(int $milliseconds): void
+    {
+        $this->requireOpen();
+        if ($milliseconds < 0 || $milliseconds > 2147483647) {
+            throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds');
+        }
+        self::$ffi->smartwire_set_drain_timeout($this->conn, $milliseconds);
+    }
+
     public function setQueryTimeout(int $milliseconds): void
     {
         $this->requireOpen();
