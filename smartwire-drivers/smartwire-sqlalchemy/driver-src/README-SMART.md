@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.21`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.22`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.62-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.21-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,19 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.22 (December 2026) - commit error keeps the server reason, more quoted keywords (#806, #807)
+
+- `DataFrame.to_sql` swallowed the server error of a failed statement and then
+  committed. The driver `commit()` of a failed transaction raised
+  `TransactionRolledBackError` with no reason. The dialect now keeps the first
+  server error of the transaction and chains it as `__cause__`; its text is in
+  the message. Tests: `test/commit_error_806_test.py`.
+- `NPS_EXTRA_RESERVED_WORDS` (`base.py`) adds the words that NPS refuses as a
+  bare column name and the PostgreSQL list lacks (`dec`, `first`, `last`,
+  `rows`, `range`, `partition`, `nulls`, `minus`, `exclude` and more),
+  measured on NPS 11.2 and 7.2. Tests: `test/reserved_words_807_test.py`,
+  live `test/bulk_806_807_live.py`.
 
 ## smart.21 (December 2026) - Interval gives timedelta (#679)
 
