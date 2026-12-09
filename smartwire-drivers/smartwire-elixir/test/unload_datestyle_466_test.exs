@@ -1,0 +1,106 @@
+# Offline tests for #466 (an unload replaces the file; a relative name
+# resolves against local_data_dir), #488 (SET DATESTYLE is refused before the
+# send) and #450 (tcp_keepalive values). A loopback fake server plays the
+# appliance; the entry point is SmartWire.query/2. Dummy data only.
+Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
+Code.require_file("../lib/smart_wire.ex", __DIR__)
+
+fail = fn m -> IO.puts("FAILED: #{m}"); System.halt(1) end
+check = fn cond, m -> if not cond, do: fail.(m) end
+
+root = "/tmp/sw466_#{System.pid()}"
+File.rm_rf!(root)
+File.mkdir_p!(root)
+ready = <<?Z, 0::32, 0::32>>
+
+# One conversation: the server reads the query, then runs script.(sock).
+run = fn opts, sql, script ->
+  {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+  {:ok, port} = :inet.port(lsock)
+  parent = self()
+
+  spawn_link(fn ->
+    {:ok, s} = :gen_tcp.accept(lsock, 10_000)
+    got = :gen_tcp.recv(s, 1, 1_000)
+
+    reply =
+      case got do
+        {:ok, b} ->
+          drain = fn drain, b -> if b != <<0>>, do: drain.(drain, elem(:gen_tcp.recv(s, 1, 10_000), 1)) end
+          drain.(drain, b)
+          script.(s)
+
+        _ ->
+          :nothing_sent
+      end
+
+    :gen_tcp.close(s)
+    send(parent, {:reply, reply})
+  end)
+
+  {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
+  conn = struct(SmartWire, [transport: :gen_tcp, sock: sock, host: "h", database: "d", user: "u"] ++ opts)
+  t = Task.async(fn -> SmartWire.query(conn, sql) end)
+  result = case Task.yield(t, 15_000) || Task.shutdown(t, :brutal_kill) do
+    {:ok, r} -> r
+    _ -> :timeout
+  end
+  reply = receive do {:reply, r} -> r after 10_000 -> :no_reply end
+  :gen_tcp.close(lsock)
+  {result, reply}
+end
+
+unload_script = fn path ->
+  fn s ->
+    :ok = :gen_tcp.send(s, <<?u, 0::32, 0::80, 0::128, (byte_size(path) + 1)::signed-32>> <> path <> <<0>>)
+    {:ok, <<0::32>>} = :gen_tcp.recv(s, 4, 30_000)
+    :ok = :gen_tcp.send(s, <<?U, 0::32, 0::32, 1::signed-32, 4::signed-32, "ROW\n", 3::signed-32>>)
+    :ok = :gen_tcp.send(s, ready)
+    :ok
+  end
+end
+
+# ---- #466: two unloads to a file with old content leave one copy ----------
+target = root <> "/out.txt"
+File.write!(target, String.duplicate("OLD-ROW\n", 5))
+for _ <- 1..2 do
+  {res, _} = run.([local_data_dir: root], "SELECT 1", unload_script.(target))
+  check.(match?({:ok, _}, res), "unload failed: #{inspect(res)}")
+end
+check.(File.read!(target) == "ROW\n", "#466 unload appended: #{inspect(File.read!(target))}")
+IO.puts("ok #466 an unload replaces the file")
+
+# ---- #466: a relative name lands in local_data_dir -------------------------
+File.rm("rel466.txt")
+{res, _} = run.([local_data_dir: root], "SELECT 1", unload_script.("rel466.txt"))
+check.(match?({:ok, _}, res), "#466 relative unload refused: #{inspect(res)}")
+check.(File.read(root <> "/rel466.txt") == {:ok, "ROW\n"}, "#466 relative file not in local_data_dir")
+check.(not File.exists?("rel466.txt"), "#466 relative file in the working directory")
+IO.puts("ok #466 a relative unload name resolves against local_data_dir")
+
+# ---- #488: SET DATESTYLE is refused, nothing is sent -----------------------
+yes = ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'", "  /* c */ Set  DateStyle = ISO",
+       "select 1; SET DATESTYLE TO SQL", "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german"]
+no = ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1", "SET TIME ZONE 'UTC'",
+      "select datestyle from t", ~s(select 1 as "x;set datestyle"), "SHOW DATESTYLE"]
+for q <- yes, do: check.(SmartWire.sets_datestyle?(q), "#488 not detected: #{q}")
+for q <- no, do: check.(not SmartWire.sets_datestyle?(q), "#488 false refusal: #{q}")
+{res, reply} = run.([], "SET DATESTYLE TO 'GERMAN'", fn _ -> :sent end)
+check.(match?({:error, msg} when is_binary(msg), res) and String.contains?(elem(res, 1), "DATESTYLE"),
+  "#488 not refused: #{inspect(res)}")
+check.(reply == :nothing_sent, "#488 bytes reached the server: #{inspect(reply)}")
+IO.puts("ok #488 SET DATESTYLE refused before the send")
+
+# ---- #450: tcp_keepalive values --------------------------------------------
+off = fn v -> match?({:ok, o} when is_list(o), SmartWire.keepalive_options(tcp_keepalive: v)) and
+  not Enum.member?(elem(SmartWire.keepalive_options(tcp_keepalive: v), 1), {:keepalive, true}) end
+for v <- ["no", "NO", "off", "false", "0", false], do: check.(off.(v), "#450 #{inspect(v)} not off")
+for v <- ["yes", "On", "TRUE", "1", true] do
+  {:ok, o} = SmartWire.keepalive_options(tcp_keepalive: v)
+  check.(Enum.member?(o, {:keepalive, true}), "#450 #{inspect(v)} not on: #{inspect(o)}")
+end
+for v <- ["maybe", "2", "", 1, nil] do
+  check.(match?({:error, _}, SmartWire.keepalive_options(tcp_keepalive: v)), "#450 #{inspect(v)} accepted")
+end
+IO.puts("ok #450 tcp_keepalive values")
+File.rm_rf!(root)

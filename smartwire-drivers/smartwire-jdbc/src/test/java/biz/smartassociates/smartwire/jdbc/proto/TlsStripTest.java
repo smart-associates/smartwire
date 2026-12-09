@@ -47,7 +47,12 @@ public class TlsStripTest {
         for (String mode : new String[]{"ca", "full", "root"}) {
             try (FakeNps f = new FakeNps(3)) {
                 WireConnection wc = new WireConnection();
-                if (mode.equals("root")) wc.sslRootCert = "/tmp/pin.pem";
+                // #463: the driver now checks the file before the dial, so it must exist.
+                if (mode.equals("root")) {
+                    java.nio.file.Path pin = java.nio.file.Files.createTempFile("pin", ".pem");
+                    pin.toFile().deleteOnExit();
+                    wc.sslRootCert = pin.toString();
+                }
                 else wc.sslVerify = mode;
                 String msg = connectMessage(wc, f);
                 check(msg.contains("TLS is required"), mode + ": 'N' must be fatal, got: " + msg);

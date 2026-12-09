@@ -32,7 +32,11 @@ import (
 func ParseURL(url string) (string, error) {
 	u, err := nurl.Parse(url)
 	if err != nil {
-		return "", err
+		// #527 / #509: the *url.Error of net/url holds the whole URL, and the
+		// URL can hold the password. Callers log this error, so the text
+		// names the fault class only and never the URL or a part of it.
+		return "", fmt.Errorf("pq: the connection URL is malformed (%s); "+
+			"the URL is not shown because it can contain a password", urlFaultClass(err))
 	}
 
 	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
@@ -73,4 +77,24 @@ func ParseURL(url string) (string, error) {
 
 	sort.Strings(kvs) // Makes testing easier (not a performance concern)
 	return strings.Join(kvs, " "), nil
+}
+
+// urlFaultClass names the kind of URL parse fault without any text of the
+// URL (#527). net/url gives no typed error for most faults, so the class
+// comes from the fixed words of its message; the quoted URL part is dropped.
+func urlFaultClass(err error) string {
+	msg := err.Error()
+	for _, c := range []struct{ word, class string }{
+		{"invalid port", "invalid port after the host"},
+		{"invalid URL escape", "invalid percent escape"},
+		{"invalid character", "invalid character in the host"},
+		{"missing protocol scheme", "missing scheme"},
+		{"net/url: invalid userinfo", "invalid user or password part"},
+		{"invalid control character", "control character in the URL"},
+	} {
+		if strings.Contains(msg, c.word) {
+			return c.class
+		}
+	}
+	return "unknown fault"
 }

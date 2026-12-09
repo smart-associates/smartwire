@@ -1,5 +1,19 @@
 # smartwire-jdbc changelog
 
+## 0.2.9 (December 2026)
+
+- **Fixed: the driver wrote to stdout and stderr (#352).** A connect printed
+  the `negotiated CP_VERSION` and `auth=...` lines to stdout. The unverified-TLS
+  warning, the Kerberos no-AP-REP warning and the auth trace went to stderr.
+  An application that owns its console, or a tool that parses stdout, got
+  noise from the driver. All of this output now goes to `java.util.logging`
+  (the connect lines and the Kerberos principal at FINE). The `Cli` tool keeps
+  its console output.
+- **Added: Maven Central metadata and a release profile (#352).** The pom has
+  the licence, the developer and SCM data and the module name. A release
+  profile builds the sources jar and the javadoc jar and signs the artefacts
+  with GPG.
+
 ## 0.2.8 (December 2026)
 
 - **Fixed: three PreparedStatement setters changed the value or its type (#358).**
