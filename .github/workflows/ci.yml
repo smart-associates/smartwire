@@ -111,6 +111,7 @@ jobs:
           python test/maxerrors_477_test.py
           python test/params_476_test.py
           python test/interval_real_475_test.py
+          python test/real_digits_788_test.py
           python test/logdir_513_test.py
           python test/column_info_577_test.py
           python test/auth_error_273_test.py

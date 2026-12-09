@@ -46,6 +46,11 @@ internal static class Types528
 
         string? nc = Decode(25, 4, Encoding.UTF8.GetBytes("ab"), false);
         T.Check(nc == "ab  ", $"#528 NCHAR(4) 'ab' is padded to 4 characters: [{nc}]");
+        // #789: an emoji is one character to the server but two UTF-16 units.
+        string? ncE = Decode(25, 10, Encoding.UTF8.GetBytes("\U0001F600x"), false);
+        T.Check(ncE == "\U0001F600x" + new string(' ', 8), $"#789 NCHAR(10) with an emoji keeps 8 blanks: [{ncE}]");
+        string? ncB = Decode(25, 10, Encoding.UTF8.GetBytes("\uFEFFbom"), false);
+        T.Check(ncB == "\uFEFFbom" + new string(' ', 6), $"#789 NCHAR(10) with U+FEFF keeps 6 blanks: [{ncB}]");
 
         string? vb = Decode(23, 4, new byte[] { 0x00, 0xFF, 0x00 }, false);
         var r = new NpsResult();
