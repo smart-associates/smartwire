@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.58`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.59`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.58-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.59-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.59 (December 2026) — executemany() reports the sets that ran before a failure (#671)
+
+- #671: `executemany()` runs one statement per parameter set. When set k fails, sets 1 to k-1 already ran, and under autocommit they are committed. Before, `rowcount` was -1 and the error said nothing of them, and the #612 refusal text said "nothing was sent". Now `rowcount` is the row total of the sets that ran. The error text ends with `[executemany: parameter set k failed; sets 1 to k-1 ran (N rows); they are committed (autocommit)]` (or "not committed" in a transaction, with what to call). The error has the attributes `executemany_failed_set` (1-based) and `executemany_rowcount`. The #612 refusal now says "this statement was not sent". Upstream: nzpy 1.17 also loops over `execute()` and leaves rowcount -1 after a failure.
 
 ## smart.58 (December 2026) — every float parameter binds as DOUBLE PRECISION (#662)
 
