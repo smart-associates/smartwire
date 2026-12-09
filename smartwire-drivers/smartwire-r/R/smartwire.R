@@ -812,8 +812,28 @@ sw_query_multi <- function(con, sql) {
     warning("smartwire: the statement ended before the cancel (", st$cancelled,
             ") took effect; its result stands", call. = FALSE)
   }
-  if (!is.null(err)) stop(.sw_error(err, st$results, st$err_sqlstate))
+  if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st$results),
+                                    st$results, st$err_sqlstate))
   st$results
+}
+
+# (#716) When statement k of a text fails after statements 1..k-1 ran, the
+# message must name k and say if the earlier statements are committed. The
+# caller reads the message, not the `results` field, and "ERROR: value too
+# large" alone hides that rows are already in the table (autocommit) or are
+# still open in a transaction. A failure of the first statement keeps its
+# message: nothing ran before it.
+.sw_batch_note <- function(err, con, results) {
+  n <- length(results)
+  if (n == 0L) return(err)
+  rows <- sum(vapply(results, function(r)
+    if (is.numeric(r$update_count) && r$update_count > 0) r$update_count else 0, 0))
+  state <- if (!isTRUE(con$in_tx)) "committed"
+           else if (isTRUE(con$tx_failed)) "not committed, the transaction is aborted: send ROLLBACK"
+           else "not committed, the transaction is open"
+  paste0(err, "; statement ", n + 1L, " failed; statement",
+         if (n > 1L) paste0("s 1-", n) else " 1", " ran (", rows, " row",
+         if (rows != 1) "s", ") and ", if (n > 1L) "are " else "is ", state)
 }
 
 # (#255) The first keyword of the statement that the next tag answers, or NA
