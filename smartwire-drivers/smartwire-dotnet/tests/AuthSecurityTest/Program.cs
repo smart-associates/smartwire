@@ -25,6 +25,7 @@ Hs273.Run();
 KeepAlive257.Run();
 Load355.Run();
 Split290.Run();
+Fix466.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;
