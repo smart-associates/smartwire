@@ -192,7 +192,8 @@ final class SmartWire
         int smartwire_nrows(const smartwire_result *r);
         const char *smartwire_col_name(const smartwire_result *r, int col);
         int smartwire_col_oid(const smartwire_result *r, int col);
-        const char *smartwire_value(const smartwire_result *r, int row, int col);
+        const void *smartwire_value(const smartwire_result *r, int row, int col);
+        long long smartwire_value_len(const smartwire_result *r, int row, int col);
         void smartwire_result_free(smartwire_result *r);
         smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql);
         smartwire_result *smartwire_next_result(smartwire_conn *c);
@@ -769,10 +770,14 @@ final class SmartWire
             for ($r = 0; $r < $nrows; $r++) {
                 $row = [];
                 for ($c = 0; $c < $ncols; $c++) {
-                    // cstr() maps a NULL char* to PHP null (= SQL NULL) and a
-                    // non-null one to a UTF-8 string, across PHP versions that
-                    // return char* as either CData or an auto-converted string.
-                    $row[] = self::cstr($ffi->smartwire_value($res, $r, $c));
+                    // (#532) smartwire_value is declared as void*, so PHP never
+                    // converts it to a string at the first NUL byte. The byte
+                    // length comes from smartwire_value_len(): a VARBINARY
+                    // x'00ff00' must not become "". NULL (SQL NULL) is null.
+                    $v = $ffi->smartwire_value($res, $r, $c);
+                    $len = $ffi->smartwire_value_len($res, $r, $c);
+                    $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
+                        ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
                 }
                 $rows[] = $row;
             }

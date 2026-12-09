@@ -133,7 +133,7 @@ int main(void)
     expect_password_sent("control_level2_verify_none", 2, "none");
     expect_refused("verify_ca_level2", 2, "ca", NULL, "ssl_verify requires");
     expect_refused("verify_full_level0", 0, "full", NULL, "ssl_verify requires");
-    expect_refused("root_cert_only_level2", 2, NULL, "/nonexistent/appliance.pem",
+    expect_refused("root_cert_only_level2", 2, NULL, "/dev/null" /* #494: must be readable, else the missing-file error comes first */,
                    "ssl_root_cert requires");
     expect_refused("level3", 3, NULL, NULL, "security_level 3 requires");
     printf("ALL OK\n");
