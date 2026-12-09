@@ -281,7 +281,8 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - Only one row set of an SQL text streams. In a text with several
   statements, the driver reads each result after the streamed set whole.
 - `Connection.close()` reads the rest of an open set before it closes the
-  socket.
+  socket. It sends no cancel. When the server sends no data for 10 s, the
+  driver closes the socket and `close()` throws SQLSTATE 08006.
 - The return row of a `CallableStatement` does not stream.
 - `Statement.setQueryTimeout` applies to the execute and to EACH later
   batch read on its own. One read can wait up to the timeout. The total

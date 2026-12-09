@@ -52,6 +52,9 @@ public class Stream816Test {
         cancelBetweenBatches();
         earlyCloseAutoCommitCancels();
         earlyCloseInTransactionDoesNotCancel();
+        connectionCloseSendsNoCancel(false);
+        connectionCloseSendsNoCancel(true);
+        connectionCloseDeadServerIsAnError();
         System.out.println(fails == 0 ? "Stream816Test: ALL PASS" : "Stream816Test: " + fails + " FAIL");
         if (fails != 0) System.exit(1);
     }
@@ -476,6 +479,78 @@ public class Stream816Test {
             Thread.sleep(200);
             check(cs.seen.get() == 0 && w.isOpen() && !w.hasOpenStream(),
                 "an early close inside a transaction reads the rest and sends no cancel (seen " + cs.seen.get() + ")");
+        }
+    }
+
+    /**
+     * #828 (owner rule, 2026-12-09): Connection.close() with an open streamed
+     * set sends no cancel, in and out of a transaction. It reads the rest of
+     * the answer to the 'Z' and closes without an error.
+     */
+    static void connectionCloseSendsNoCancel(boolean inTx) throws Exception {
+        FakeWire f = new FakeWire();
+        if (inTx) f.P().C("BEGIN").Z();
+        f.P().T("N");
+        for (int i = 0; i < 25; i++) f.D(String.valueOf(i));
+        f.C("SELECT").Z();
+        int end = f.size();
+        WireConnection w = f.wire();
+        Counting in = count(w);
+        try (CancelServer cs = new CancelServer()) {
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            if (inTx) c.setAutoCommit(false);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t828c_a");
+            for (int i = 0; i < 3; i++) rs.next();
+            SQLException err = null;
+            try { c.close(); } catch (SQLException e) { err = e; }
+            Thread.sleep(200);
+            check(cs.seen.get() == 0 && err == null && in.n == end && !w.isOpen(),
+                "#828: Connection.close with an open stream " + (inTx ? "in a transaction" : "in auto-commit mode")
+                + " sends no cancel (seen " + cs.seen.get() + "), reads the rest (" + in.n + " of " + end
+                + ") and gives no error (" + (err == null ? "none" : err.getMessage()) + ")");
+        }
+    }
+
+    /**
+     * #828: Connection.close() mid-stream when the server sends nothing more
+     * (a dead peer). The drain stops at the no-data deadline, the driver
+     * closes the socket and close() throws 08006. It never hangs.
+     */
+    static void connectionCloseDeadServerIsAnError() throws Exception {
+        FakeWire head = new FakeWire().P().T("N");
+        for (int i = 0; i < 25; i++) head.D(String.valueOf(i));
+        byte[] part = head.serverBytes();
+        long keep = SmartWireConnection.drainDeadlineMs;
+        try (java.net.ServerSocket srv = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+             CancelServer cs = new CancelServer()) {
+            Socket client = new Socket(srv.getInetAddress(), srv.getLocalPort());
+            Socket peer = srv.accept();
+            peer.getOutputStream().write(part);   // then silence: no 'C', no 'Z'
+            peer.getOutputStream().flush();
+            WireConnection w = new WireConnection();
+            set(w, "sock", client);
+            set(w, "in", new java.io.BufferedInputStream(client.getInputStream()));
+            set(w, "out", new ByteArrayOutputStream());
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t828c_dead");
+            rs.next();
+            SmartWireConnection.drainDeadlineMs = 300;
+            SQLException err = null;
+            long t0 = System.nanoTime();
+            try { c.close(); } catch (SQLException e) { err = e; }
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            check(err != null && "08006".equals(err.getSQLState()) && ms < 5000 && !w.isOpen() && cs.seen.get() == 0,
+                "#828: Connection.close on a silent server ends with 08006 after " + ms + " ms, closes the socket and sends no cancel ("
+                + (err == null ? "no error" : err.getSQLState() + ": " + err.getMessage()) + ", seen " + cs.seen.get() + ")");
+            peer.close();
+        } finally {
+            SmartWireConnection.drainDeadlineMs = keep;
         }
     }
 

@@ -660,26 +660,34 @@ final class SmartWireConnection implements Connection {
         if (closed) return;
         if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
-        // #816: a streamed set still on the socket. The session ends, so a
-        // cancel cannot undo work the caller keeps: send it, so the server
-        // stops the rows. The closes below then read the rest up to the 'Z'.
-        if (wire != null && wire.hasOpenStream() && wire.hasBackendKey()) {
-            WireConnection.Result o = wire.openResult();
-            // The drain then reports the cancel as a cancel (57014), not as a closed connection.
-            if (o != null) { o.cancelSent = true; o.closeCancel = true; }
-            try { wire.sendCancel(); }
-            catch (IOException | RuntimeException e) {
-                LOG.warning("close(): the cancel of an open streamed result set failed, the driver reads the rest: " + e.getMessage());
-            }
-        }
-        closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
-        if (wire == null) return;   // test connection (#140)
-        // #816: a streamed set that no open statement holds still has rows on
-        // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
+        if (wire == null) { closeObjects(); return; }   // test connection (#140)
+        // #828 (owner rule, 2026-12-09): a close with a streamed set still on
+        // the socket sends NO cancel, in and out of a transaction. It reads the
+        // rest of the answer and drops it, as ResultSet.close and
+        // Statement.close do. Only Statement.cancel(), the query timeout and
+        // a close under a query that runs on another thread send a cancel.
+        // The drain uses a no-data deadline: the socket read timeout restarts
+        // at each read, so a long answer that keeps coming is read to its end,
+        // but a dead server ends the close with an error, not a hang.
         WireConnection.Result open = wire.openResult();
-        if (open != null) streamMore(null, open, WireConnection.RESUME_DISCARD, 0, 0, false);
-        // The statements closed above read the rest of their own sets in the same way.
-        try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
+        int oldTimeout = open == null ? -1 : wire.setIdleReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1, drainDeadlineMs)));
+        SQLException drainErr = null;
+        try {
+            closeObjects();   // #402: the statements read the rest of their own sets (#816)
+            // #816: a streamed set that no open statement holds still has rows on
+            // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
+            WireConnection.Result left = wire.openResult();
+            if (left != null) streamMore(null, left, WireConnection.RESUME_DISCARD, 0, 0, false);
+            if (open != null && open.failure != null && !wire.isOpen())
+                drainErr = new SQLException("Connection.close(): the server sent no data for " + drainDeadlineMs
+                    + " ms while the driver read the rest of an open result set, or the link broke; the driver"
+                    + " closed the socket (" + open.failure.getMessage() + ")", "08006", open.failure);
+        } finally {
+            if (oldTimeout >= 0) wire.setIdleReadTimeout(oldTimeout);
+            try { wire.close(); }
+            catch (Exception e) { if (drainErr == null) drainErr = new SQLException("Close failed: " + e.getMessage(), e); }
+        }
+        if (drainErr != null) { LOG.warning(drainErr.getMessage()); throw drainErr; }
     }
 
     /** #402: the open statements of this connection; weak, so a dropped statement is not held. */
@@ -1065,22 +1073,12 @@ final class SmartWireConnection implements Connection {
             IOException err = null;
             try {
                 wire.resume(r, mode, fetch, keepFrom);
-                // #816: the expected end of a set that an early close cancelled.
-                // No error remains: the caller closed it.
-                if (mode == WireConnection.RESUME_DISCARD && r.closeCancel && r.failure != null
-                        && SmartWireStatement.cancelText(String.valueOf(r.failure.getMessage()))) r.failure = null;
             } catch (OutOfMemoryError e) {
                 err = outOfMemory(wire, e);
             } catch (RuntimeException | LinkageError e) {
                 err = internalWireError(wire, e);
             } catch (IOException e) {
                 err = e;
-            }
-            if (err != null && mode == WireConnection.RESUME_DISCARD && r.closeCancel
-                    && SmartWireStatement.cancelText(String.valueOf(err.getMessage())) && isOpenSession()) {
-                // #816: the cancel of an early close ended the SELECT, as planned. Outside a transaction.
-                r.failure = null;
-                err = null;
             }
             SQLException mapped = null;
             try {
