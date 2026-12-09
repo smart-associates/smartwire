@@ -100,11 +100,14 @@ jobs:
           python test/tls_floor_179_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
+          python test/date_bc_452_test.py
+          python test/typed_values_453_test.py
           python test/auth_error_273_test.py
           python test/tcp_keepalive_257_test.py
           python test/extab_error_292_test.py
           python test/commit_outcome_246_test.py
           python test/connect_cleanup_233_test.py
+          python test/unload_datestyle_keepalive_466_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -150,8 +153,17 @@ jobs:
           python test/cursor_api_407_test.py
           python test/stream_408_test.py
           python test/errors_446_test.py
+          python test/cancel_timeout_448_test.py
+          python test/dict_param_480_test.py
+          python test/password_attr_511_test.py
+          python test/log_text_495_test.py
+          python test/log_default_567_test.py
+          python test/log_handler_563_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
+          python test/text_row_types_490_test.py
+          python test/data_errors_491_test.py
+          python test/param_types_492_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -430,6 +442,7 @@ jobs:
       - run: ruby smartwire-ruby/test/security_44_42_test.rb
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
+      - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
@@ -488,6 +501,8 @@ jobs:
       - run: perl smartwire-perl/test/double_533_test.pl
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
+      # (#520) a load log outside local_data_dir never fails the load
+      - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
@@ -619,4 +634,6 @@ jobs:
       - run: Rscript test/cancel_close_263_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/unload_datestyle_466_test.R
         working-directory: smartwire-drivers/smartwire-r

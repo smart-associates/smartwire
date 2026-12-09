@@ -137,7 +137,37 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setBigDecimal(int i, BigDecimal x) throws SQLException { set(i, x); }
     @Override public void setString(int i, String x) throws SQLException { set(i, x); }
     /** #331: the bytes go as a hex literal x'..' (see {@link #literal}); the array is copied at bind time. */
-    @Override public void setBytes(int i, byte[] x) throws SQLException { set(i, x == null ? null : x.clone()); }
+    @Override public void setBytes(int i, byte[] x) throws SQLException {
+        // #354: NPS holds at most 64000 bytes in a VARBINARY or ST_GEOMETRY.
+        // A longer value failed on the server with an error that echoed the
+        // whole hex literal (128 KB of text). Refuse it here with a short message.
+        if (x != null && x.length > MAX_BINARY)
+            throw new SQLDataException("setBytes: the value has " + x.length + " bytes; NPS VARBINARY holds at most "
+                + MAX_BINARY + " bytes", "22001");
+        set(i, x == null ? null : x.clone());
+    }
+    // #403: streams and LOBs bind as their whole value (NPS has no LOB type;
+    // the statement text carries every value). A length reads that many
+    // characters or bytes; a shorter stream is an error, never a short value.
+    @Override public void setCharacterStream(int i, java.io.Reader r) throws SQLException { setString(i, Lobs.read(r, -1)); }
+    @Override public void setCharacterStream(int i, java.io.Reader r, int len) throws SQLException { setString(i, Lobs.read(r, len)); }
+    @Override public void setCharacterStream(int i, java.io.Reader r, long len) throws SQLException { setString(i, Lobs.read(r, len)); }
+    @Override public void setBinaryStream(int i, java.io.InputStream in) throws SQLException { setBytes(i, Lobs.read(in, -1)); }
+    @Override public void setBinaryStream(int i, java.io.InputStream in, int len) throws SQLException { setBytes(i, Lobs.read(in, len)); }
+    @Override public void setBinaryStream(int i, java.io.InputStream in, long len) throws SQLException { setBytes(i, Lobs.read(in, len)); }
+    @Override public void setClob(int i, Clob x) throws SQLException {
+        setString(i, x == null ? null : x.getSubString(1, (int) Math.min(Integer.MAX_VALUE, x.length())));
+    }
+    @Override public void setClob(int i, java.io.Reader r) throws SQLException { setString(i, Lobs.read(r, -1)); }
+    @Override public void setClob(int i, java.io.Reader r, long len) throws SQLException { setString(i, Lobs.read(r, len)); }
+    @Override public void setBlob(int i, Blob x) throws SQLException {
+        setBytes(i, x == null ? null : x.getBytes(1, (int) Math.min(Integer.MAX_VALUE, x.length())));
+    }
+    @Override public void setBlob(int i, java.io.InputStream in) throws SQLException { setBytes(i, Lobs.read(in, -1)); }
+    @Override public void setBlob(int i, java.io.InputStream in, long len) throws SQLException { setBytes(i, Lobs.read(in, len)); }
+
+    /** #354: the largest VARBINARY of NPS (measured: 64000 bytes go in on NPS 7.2 and 11.2, 64001 fail). */
+    static final int MAX_BINARY = 64000;
     @Override public void setDate(int i, Date x) throws SQLException { set(i, x); }
     @Override public void setTime(int i, Time x) throws SQLException { set(i, x); }
     @Override public void setTimestamp(int i, Timestamp x) throws SQLException { set(i, x); }
