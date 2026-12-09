@@ -612,10 +612,133 @@ sw_query_multi <- function(con, sql) {
 # Every error of sw_query()/sw_query_multi() has this class. results = the
 # results of the statements before the failure; sqlstate = the SQLSTATE where
 # the driver knows one (25P02, 40000), else NULL.
-.sw_error <- function(message, results = list(), sqlstate = NULL)
+# (#817) rule = the rule_order of the error-rules.json row that gave the
+# SQLSTATE of a server error, else NULL.
+.sw_error <- function(message, results = list(), sqlstate = NULL, rule = NULL)
   structure(class = c("smartwire_error", "error", "condition"),
             list(message = message, call = NULL, results = results,
-                 sqlstate = sqlstate))
+                 sqlstate = sqlstate, rule = rule))
+
+# (#817) The SQLSTATE of a server error. NPS sends no SQLSTATE: its error
+# frame is only the text "ERROR:  ...". The rows below map the text to a code.
+# The text is a byte copy of the sync Python driver's error-rules.json (#337),
+# so both drivers give the same code; test/sqlstate_817_test.R fails when the
+# two copies differ. It lives in this file because the driver ships as this
+# one file. The first active row in rule_order whose "match" is a
+# case-insensitive substring of the text wins. No match gives no code: the
+# driver never guesses one. A caller can add a row at run time to
+# .SW$error_rules (the parsed table).
+.SW_ERROR_RULES_JSON <- r"---[{
+  "about": "Issue #337. NPS sends no SQLSTATE in its error frame (live, NPS 7.2 and 11.2, 2026-12-09): the frame is only the text 'ERROR:  ...'. These rows map the server text to a SQLSTATE and a PEP 249 class. First active match in rule_order wins; the exception records the rule. 'match' is a case-insensitive substring of the server text. A text that matches no row raises ProgrammingError with sqlstate None.",
+  "rules": [
+    {"rule_order": 10, "is_active": true, "match": "field cannot contain null values", "sqlstate": "23502", "class": "IntegrityError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 20, "is_active": true, "match": "cannot insert a duplicate key", "sqlstate": "23505", "class": "IntegrityError", "source": "PostgreSQL text; not live-proven on NPS (NPS does not enforce unique keys)"},
+    {"rule_order": 30, "is_active": true, "match": "divide by 0", "sqlstate": "22012", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 40, "is_active": true, "match": "too large for column", "sqlstate": "22001", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 50, "is_active": true, "match": "out of range", "sqlstate": "22003", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 60, "is_active": true, "match": "pg_atoi: error in", "sqlstate": "22P02", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 70, "is_active": true, "match": "external representation", "sqlstate": "22007", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 55, "is_active": true, "match": "numeric overflow", "sqlstate": "22003", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 65, "is_active": true, "match": "input format", "sqlstate": "22P02", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 75, "is_active": true, "match": "invalid date.", "sqlstate": "22007", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 76, "is_active": true, "match": "can't take sqrt of a negative number", "sqlstate": "2201F", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 77, "is_active": true, "match": "can't take log of zero", "sqlstate": "2201E", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 56, "is_active": true, "match": "bit arithmetic", "sqlstate": "22003", "class": "DataError", "note": "'overflow in 8/16/32/64 bit arithmetic' of BYTEINT, SMALLINT, INTEGER and BIGINT", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 57, "is_active": true, "match": "precision range error", "sqlstate": "22003", "class": "DataError", "note": "'40: Precision range error' of a NUMERIC cast", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 78, "is_active": true, "match": "can't take log of a negative number", "sqlstate": "2201E", "class": "DataError", "note": "ln() and log() of a negative number", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 79, "is_active": true, "match": "result is a nan", "sqlstate": "22000", "class": "DataError", "note": "'0 : Float8 result is a NaN', INSERT of 'nan' into FLOAT8; no closer SQLSTATE exists", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 80, "is_active": true, "match": "password authentication failed", "sqlstate": "28P01", "class": "OperationalError", "source": "live run of issue #337 on NPS 7.2 and 11.2"},
+    {"rule_order": 90, "is_active": true, "match": "relation does not exist", "sqlstate": "42P01", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 100, "is_active": true, "match": "already exists", "sqlstate": "42P07", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 110, "is_active": true, "match": "expecting a keyword", "sqlstate": "42601", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 120, "is_active": true, "match": "query was cancelled", "sqlstate": "57014", "class": "OperationalError", "source": "issue #448, live cancel on NPS 11.2, 2026-12-08; 57014 is query_canceled, as in the Rust and Go drivers"}
+  ]
+}
+]---"
+
+# A minimal JSON reader: the driver uses base R only (no jsonlite). It reads
+# objects, arrays, strings (with the standard escapes), numbers, true, false
+# and null. A broken table stops the driver: an empty table would silently
+# give every error no code.
+.sw_json <- function(txt) {
+  ch <- strsplit(txt, "")[[1]]; n <- length(ch); i <- 1L
+  ws <- function() while (i <= n && ch[i] %in% c(" ", "\t", "\n", "\r")) i <<- i + 1L
+  bad <- function(what) stop("error-rules.json: ", what, " at character ", i, call. = FALSE)
+  val <- function() {
+    ws(); if (i > n) bad("unexpected end")
+    c1 <- ch[i]
+    if (c1 == "{") {
+      i <<- i + 1L; out <- list(); ws()
+      if (ch[i] == "}") { i <<- i + 1L; return(out) }
+      repeat {
+        ws(); k <- val(); ws(); if (ch[i] != ":") bad("':' expected"); i <<- i + 1L
+        out[[k]] <- val(); ws()
+        if (ch[i] == ",") { i <<- i + 1L; next }
+        if (ch[i] == "}") { i <<- i + 1L; return(out) }
+        bad("',' or '}' expected")
+      }
+    } else if (c1 == "[") {
+      i <<- i + 1L; out <- list(); ws()
+      if (ch[i] == "]") { i <<- i + 1L; return(out) }
+      repeat {
+        out[[length(out) + 1L]] <- val(); ws()
+        if (ch[i] == ",") { i <<- i + 1L; next }
+        if (ch[i] == "]") { i <<- i + 1L; return(out) }
+        bad("',' or ']' expected")
+      }
+    } else if (c1 == "\"") {
+      i <<- i + 1L; buf <- character(0)
+      repeat {
+        if (i > n) bad("open string")
+        c2 <- ch[i]; i <<- i + 1L
+        if (c2 == "\"") break
+        if (c2 == "\\") {
+          e <- ch[i]; i <<- i + 1L
+          c2 <- switch(e, n = "\n", t = "\t", r = "\r", b = "\b", f = "\f",
+                       u = { h <- paste(ch[i:(i + 3L)], collapse = ""); i <<- i + 4L
+                             intToUtf8(strtoi(h, 16L)) }, e)
+        }
+        buf[length(buf) + 1L] <- c2
+      }
+      paste(buf, collapse = "")
+    } else if (startsWith(paste(ch[i:min(n, i + 3L)], collapse = ""), "true")) { i <<- i + 4L; TRUE }
+    else if (startsWith(paste(ch[i:min(n, i + 4L)], collapse = ""), "false")) { i <<- i + 5L; FALSE }
+    else if (startsWith(paste(ch[i:min(n, i + 3L)], collapse = ""), "null")) { i <<- i + 4L; NULL }
+    else {
+      j <- i
+      while (i <= n && ch[i] %in% c(0:9, "-", "+", ".", "e", "E")) i <<- i + 1L
+      if (i == j) bad("value expected")
+      as.numeric(paste(ch[j:(i - 1L)], collapse = ""))
+    }
+  }
+  v <- val(); ws(); if (i <= n) bad("text after the end")
+  v
+}
+
+# The active rules in rule_order (parsed once, kept in .SW$error_rules).
+.sw_error_rules <- function() {
+  if (is.null(.SW$error_rules)) {
+    rows <- .sw_json(.SW_ERROR_RULES_JSON)$rules
+    if (!length(rows)) stop("error-rules.json: no rules", call. = FALSE)
+    for (r in rows)
+      if (!is.character(r$match) || !nzchar(r$match) || !is.character(r$sqlstate) ||
+          !grepl("^[0-9A-Z]{5}$", r$sqlstate) || !is.logical(r$is_active) ||
+          !is.numeric(r$rule_order))
+        stop("error-rules.json: a broken rule row", call. = FALSE)
+    rows <- Filter(function(r) isTRUE(r$is_active), rows)
+    .SW$error_rules <- rows[order(vapply(rows, function(r) r$rule_order, 0))]
+  }
+  .SW$error_rules
+}
+
+# list(sqlstate, rule) of the first rule that matches a server text, or NULL.
+.sw_sqlstate_for <- function(text) {
+  low <- tolower(text)
+  for (r in .sw_error_rules())
+    if (grepl(tolower(r$match), low, fixed = TRUE))
+      return(list(sqlstate = r$sqlstate, rule = r$rule_order))
+  NULL
+}
 
 # One statement's rows as the data.frame that sw_query() returns.
 .sw_frame <- function(cols, oids, rows) {
@@ -822,7 +945,7 @@ sw_query_multi <- function(con, sql) {
             ") took effect; its result stands", call. = FALSE)
   }
   if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st$results),
-                                    st$results, st$err_sqlstate))
+                                    st$results, st$err_sqlstate, st$err_rule))
   st$results
 }
 
@@ -1127,7 +1250,12 @@ sw_query_multi <- function(con, sql) {
     if (length(z)) body <- body[seq_len(z[1] - 1L)]
     # (#237) Keep reading to 'Z' in this loop, so the tags and the
     # transaction state stay right; the first error is raised at 'Z'.
-    if (is.null(st$err)) st$err <- trimws(.r_utf8(body))
+    # (#817) The SQLSTATE comes from the rules; the text stays unchanged.
+    if (is.null(st$err)) {
+      st$err <- trimws(.r_utf8(body))
+      m <- .sw_sqlstate_for(st$err)
+      st$err_sqlstate <- m$sqlstate; st$err_rule <- m$rule
+    }
     st$commit_ignored <- NULL
     if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     st$cols <- NULL; st$oids <- NULL; st$rows <- list()   # partial rows are no result

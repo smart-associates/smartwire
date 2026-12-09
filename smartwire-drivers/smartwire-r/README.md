@@ -87,8 +87,13 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   last statement that had one.
 - Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
   `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`,
-  `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file,
-  and `NULL` otherwise.
+  `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file.
+- (#817) A server error also has a SQLSTATE. NPS sends only the text, so the
+  driver maps the text with the rows of `error-rules.json`, the same table as
+  the sync Python driver: "relation does not exist" gives `"42P01"`, "Divide
+  by 0" gives `"22012"`. `e$rule` is the `rule_order` of the row that matched.
+  The message stays the server text. A text that no row matches gives
+  `e$sqlstate` `NULL`.
 
 ## Long statements, timeouts, interrupts and close
 
