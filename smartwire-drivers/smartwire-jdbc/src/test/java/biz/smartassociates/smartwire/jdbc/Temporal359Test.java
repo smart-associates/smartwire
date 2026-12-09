@@ -81,7 +81,7 @@ public class Temporal359Test {
         has("setObject Instant", ps -> ps.setObject(1, Instant.parse("2024-06-01T12:00:00Z")), "TIMESTAMP '2024-06-01 13:00:00.0'");
         has("setObject Instant as TIMESTAMP", ps -> ps.setObject(1, Instant.parse("2024-06-01T12:00:00Z"), Types.TIMESTAMP),
             "TIMESTAMP '2024-06-01 13:00:00.0'");
-        has("setObject OffsetTime is TIMETZ text", ps -> ps.setObject(1, OffsetTime.of(10, 0, 0, 0, ZoneOffset.ofHours(5))), "'10:00+05:00'");
+        has("setObject OffsetTime is TIMETZ text", ps -> ps.setObject(1, OffsetTime.of(10, 0, 0, 0, ZoneOffset.ofHours(5))), "'10:00:00+05:00'");   // #685: always with seconds
         has("setObject LocalDate BC", ps -> ps.setObject(1, LocalDate.of(-43, 3, 15)), "DATE '0044-03-15 BC'");
         has("setObject LocalDateTime BC", ps -> ps.setObject(1, LocalDateTime.of(-43, 3, 15, 10, 0, 0, 500_000_000)),
             "TIMESTAMP '0044-03-15 10:00:00.5 BC'");
