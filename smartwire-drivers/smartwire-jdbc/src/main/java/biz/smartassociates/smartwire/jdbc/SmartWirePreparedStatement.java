@@ -228,7 +228,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     @Override public void setObject(int i, Object x) throws SQLException {
         if (x instanceof java.time.LocalDateTime) x = Temporal.timestamp((java.time.LocalDateTime) x);
         else if (x instanceof java.time.LocalDate) x = Temporal.date((java.time.LocalDate) x);
-        else if (x instanceof java.time.LocalTime) x = toTime((java.time.LocalTime) x);
+        // #685: a LocalTime stays a LocalTime, so literal() sends its
+        // microseconds. java.sql.Time holds only milliseconds.
+        // An OffsetTime goes as time + numeric offset; its toString ("10:00Z")
+        // was refused by the server.
         // #359: a value with a zone is an instant. NPS TIMESTAMP has no zone,
         // so the instant goes as the JVM default-zone fields, the same as
         // setTimestamp(Timestamp.from(instant)); getTimestamp reads it back as
@@ -246,10 +249,6 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         set(i, convert(x, targetSqlType, scaleOrLength));
     }
 
-    private static Time toTime(java.time.LocalTime t) {
-        return new Time(Time.valueOf(t.withNano(0)).getTime() + t.getNano() / 1_000_000);
-    }
-
     /**
      * #358: x as a Java value of targetSqlType, which literal() then renders.
      * Only typed values come out (Number, Boolean, java.sql date types,
@@ -261,6 +260,12 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (x == null) return null;
         try {
             switch (type) {
+                case Types.TIME_WITH_TIMEZONE:
+                    return toOffsetTime(x);
+                case Types.TIMESTAMP_WITH_TIMEZONE:
+                    // #685: NPS TIMESTAMP has no zone; the instant goes as the
+                    // JVM default-zone fields, as setObject(i, OffsetDateTime).
+                    return toTimestamp(x);
                 case Types.TINYINT: case Types.SMALLINT: case Types.INTEGER: case Types.BIGINT: {
                     if (x instanceof Boolean) return ((Boolean) x) ? 1L : 0L;
                     BigDecimal b = x instanceof BigDecimal ? (BigDecimal) x : new BigDecimal(x.toString().trim());
@@ -305,7 +310,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         } catch (SQLException e) {
             throw e;
         } catch (RuntimeException e) {
-            boolean dt = type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP;
+            boolean dt = type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP
+                || type == Types.TIME_WITH_TIMEZONE || type == Types.TIMESTAMP_WITH_TIMEZONE;
             throw new SQLException("setObject: a " + x.getClass().getSimpleName() + " does not convert to "
                 + jdbcTypeName(type), dt ? "22007" : "22018", e);
         }
@@ -325,12 +331,46 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         return Date.valueOf(x.toString().trim());
     }
 
-    private static Time toTimeValue(Object x) {
-        if (x instanceof Time) return (Time) x;
-        if (x instanceof java.time.LocalTime) return toTime((java.time.LocalTime) x);
-        if (x instanceof java.time.LocalDateTime) return toTime(((java.time.LocalDateTime) x).toLocalTime());
-        if (x instanceof Timestamp) return toTime(((Timestamp) x).toLocalDateTime().toLocalTime());
-        return toTime(java.time.LocalTime.parse(x.toString().trim()));
+    /** #685: a TIME value as Time or LocalTime; a LocalTime keeps its microseconds. */
+    private static Object toTimeValue(Object x) {
+        if (x instanceof Time) return x;
+        if (x instanceof java.time.LocalTime) return x;
+        if (x instanceof java.time.LocalDateTime) return ((java.time.LocalDateTime) x).toLocalTime();
+        if (x instanceof Timestamp) return ((Timestamp) x).toLocalDateTime().toLocalTime();
+        if (x instanceof java.time.OffsetTime) return ((java.time.OffsetTime) x).toLocalTime();
+        return java.time.LocalTime.parse(x.toString().trim());
+    }
+
+    /** #685: a TIME WITH TIME ZONE value. */
+    private static java.time.OffsetTime toOffsetTime(Object x) {
+        if (x instanceof java.time.OffsetTime) return (java.time.OffsetTime) x;
+        if (x instanceof java.time.OffsetDateTime) return ((java.time.OffsetDateTime) x).toOffsetTime();
+        if (x instanceof java.time.ZonedDateTime) return ((java.time.ZonedDateTime) x).toOffsetDateTime().toOffsetTime();
+        return java.time.OffsetTime.parse(x.toString().trim());
+    }
+
+    /**
+     * #685: HH:mm:ss with the fraction in microseconds, rounded half to even
+     * as NPS does for TIMESTAMP (#405); trailing zeros dropped. Locale.ROOT
+     * digits (#474).
+     */
+    static String timeText(java.time.LocalTime t) {
+        long micros = t.getNano() / 1000, rest = t.getNano() % 1000;
+        if (rest > 500 || (rest == 500 && (micros & 1) == 1)) micros++;
+        if (micros == 1_000_000) { t = t.withNano(0).plusSeconds(1); micros = 0; }
+        String s = String.format(java.util.Locale.ROOT, "%02d:%02d:%02d", t.getHour(), t.getMinute(), t.getSecond());
+        if (micros == 0) return s;
+        String f = String.format(java.util.Locale.ROOT, "%06d", micros);
+        int end = f.length();
+        while (f.charAt(end - 1) == '0') end--;
+        return s + "." + f.substring(0, end);
+    }
+
+    /** #685: the offset as +HH:MM (or +HH:MM:SS), never "Z", which NPS refuses. */
+    static String offsetText(java.time.ZoneOffset o) {
+        int sec = o.getTotalSeconds(), a = Math.abs(sec);
+        String s = String.format(java.util.Locale.ROOT, "%s%02d:%02d", sec < 0 ? "-" : "+", a / 3600, a / 60 % 60);
+        return a % 60 == 0 ? s : s + String.format(java.util.Locale.ROOT, ":%02d", a % 60);
     }
 
     /**
@@ -406,6 +446,11 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Time) {
             int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
             return "TIME '" + v + (ms != 0 ? String.format(java.util.Locale.ROOT, ".%03d", ms) : "") + "'";
+        }
+        if (v instanceof java.time.LocalTime) return "TIME '" + timeText((java.time.LocalTime) v) + "'";
+        if (v instanceof java.time.OffsetTime) {
+            java.time.OffsetTime ot = (java.time.OffsetTime) v;
+            return "'" + timeText(ot.toLocalTime()) + offsetText(ot.getOffset()) + "'";
         }
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
             ? Temporal.timestampText((Timestamp) v) : timestampText((Timestamp) v)) + "'";
