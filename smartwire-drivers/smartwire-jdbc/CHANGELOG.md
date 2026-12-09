@@ -5,6 +5,12 @@
 These changes came after the 0.2.8 release (PR #236). The driver version
 string still says 0.2.8 until the 0.2.9 release changes it.
 
+- **Fixed: a large result no longer needs memory for all its rows (#816).**
+  A result set reads its rows in batches of the fetch size (default 1000)
+  as `next()` advances. 1,000,000 rows run in `-Xmx64m`. An early close reads
+  the rest and never closes the socket mid-answer. A second statement while a
+  set is open reads the rest of that set into memory first. An error after
+  some rows comes from `next()` with its SQLSTATE (#817).
 - **Fixed: NOT NULL columns read as nullable (#765).** The catalog sends
   ATTNOTNULL as BOOLEAN, and since #674 the driver gives a BOOLEAN text cell
   as `true`/`false`. `ResultSetMetaData.isNullable` and `getColumns`
