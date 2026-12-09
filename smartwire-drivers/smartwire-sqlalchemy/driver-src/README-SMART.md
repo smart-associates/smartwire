@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.11`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.19`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.36-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.47-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.19-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,100 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.19 (December 2026) — table options and CreateTableAs binds (#500)
+
+- Table options `nzdbapi_distribute_on` and `nzdbapi_organize_on` (#500).
+  Each takes a list of column names; `nzdbapi_distribute_on="random"`
+  gives `DISTRIBUTE ON RANDOM`. Example:
+  `Table("t", md, ..., nzdbapi_distribute_on=["k"], nzdbapi_organize_on=["d"])`.
+  `get_table_options` returns both keys, so reflected metadata keeps them.
+  The package registers the dialect name `nzdbapi`, so SQLAlchemy checks
+  these options and refuses an unknown `nzdbapi_*` option.
+- `CreateTableAs` compiles its Select with the dialect. Bound values reach
+  the driver as parameters; before, the SQL held the text `:nm_1`. The
+  dialect quotes the table name and the key columns when they need quotes;
+  a name in double quotes stays as written. Tests:
+  `test/table_options_500_test.py`, `test/table_options_500_live.py`.
+
+## smart.18 (December 2026) — Alembic support (#497)
+
+- Alembic works with the dialect (#497). The package registers an Alembic
+  impl for the dialect name `nzdbapi` when Alembic is installed. Before,
+  Alembic raised `KeyError: 'nzdbapi'`. `op.drop_column` renders
+  `DROP COLUMN c RESTRICT`. `op.alter_column(type_=...)` renders
+  `MODIFY COLUMN (c type)`; NPS allows only a longer VARCHAR or NVARCHAR.
+  `op.create_index` and `op.drop_index` raise `NotImplementedError`: NPS
+  has no indexes. NPS refuses `ADD COLUMN` in a transaction block, so run
+  migrations with AUTOCOMMIT. In `env.py`, `run_migrations_online()`:
+
+  ```python
+  with connectable.connect() as connection:
+      connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+      context.configure(connection=connection, target_metadata=target_metadata)
+      with context.begin_transaction():
+          context.run_migrations()
+  ```
+
+  NPS cannot change the nullability of a column (`ALTER COLUMN ... SET NOT
+  NULL` is refused). Tests: `test/alembic_497_test.py`,
+  `test/alembic_497_live.py`.
+
+## smart.17 (December 2026) — typed numeric bind parameters (#499)
+
+- Integer, BigInteger, SmallInteger, Float and a Numeric with a precision
+  bind as `CAST(? AS <type>)` on SQLAlchemy 2.0 (#499). The driver sends
+  parameters untyped and NPS reads them as VARCHAR, so
+  `sum(case((c > 1, 1), else_=0))` and `literal(0.1) + literal(0.2)`
+  failed. A Numeric with no precision has no cast: NPS reads `NUMERIC` as
+  `NUMERIC(18,0)` and a cast would cut the decimals. Tests:
+  `test/bind_casts_499_test.py`, `test/bind_casts_499_live.py`.
+
+## smart.16 (December 2026) — distinct(col) refused (#498)
+
+- `select().distinct(col)` raises `CompileError` (#498). NPS has no
+  `DISTINCT ON`. Before, the compiler gave a plain `DISTINCT` and returned
+  other rows with no error. Tests: `test/distinct_on_498_test.py`,
+  `test/distinct_on_498_live.py`.
+
+## smart.15 (December 2026) — TIMETZ reflection and Enum (#435)
+
+- A `TIMETZ` column reflects as `TIMETZ`, a `TIME` with `timezone=True`.
+  Before, it reflected as `TIMESTAMP`. The duplicate `"time with time
+  zone"` key of `ischema_names` is gone. `sqlalchemy.Enum` works as a
+  non-native `VARCHAR`; before, every use raised `TypeError ... '_enums'`
+  (#435). Tests: `test/timetz_enum_435_test.py`,
+  `test/timetz_enum_435_live.py`.
+
+## smart.14 (December 2026) — no multi-row VALUES (#434)
+
+- `supports_multivalues_insert` is False (#434). NPS refuses a multi-row
+  `VALUES` list. `insert().values([...])` and pandas
+  `to_sql(method="multi")` now raise a clear `CompileError` before they
+  reach the appliance. The default `to_sql` (executemany) inserts every
+  row. Tests: `test/multivalues_434_test.py`, `test/multivalues_434_live.py`.
+
+## smart.13 (December 2026) — generic types give valid NPS DDL (#433)
+
+- Generic types compile to DDL that NPS accepts (#433). `Float(p)` with
+  p > 15 (pandas float64 gives `Float(53)`) is `DOUBLE PRECISION`. `Text`
+  is `VARCHAR(n)` and `UnicodeText` is `NVARCHAR(n)`, with n the given
+  length or `dialect.text_length` (default 4000). `LargeBinary` is
+  `VARBINARY(n)`, with n the given length or `dialect.binary_length`
+  (default 32000). NPS limits a row to 65535 bytes; change the defaults on
+  `engine.dialect` when a table needs other lengths. Tests:
+  `test/types_ddl_433_test.py`, `test/types_433_live.py`.
+
+## smart.12 (December 2026) — reflected names match the columns (#432)
+
+- Reflection returns every name in the case of `get_columns` (#339):
+  table, view, primary key, foreign key and unique constraint names and
+  columns. Before, the keys were upper case and the columns lower case, so
+  an autoloaded table had no primary key and no foreign keys, `automap`
+  mapped no class, and `reflect(only=...)` and `pandas.read_sql_table`
+  failed. The primary key keeps its key order, and a composite foreign key
+  is one constraint (#432). Tests: `test/reflection_names_432_test.py`,
+  `test/reflection_432_live.py`.
 
 ## smart.11 (December 2026) — typed results from smartwire-python #342
 

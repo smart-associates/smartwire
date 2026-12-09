@@ -95,7 +95,9 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
 
     // 2. open without following
     let mut oo = OpenOptions::new();
-    if load { oo.read(true); } else { oo.create(true).append(true); }
+    // (#466) A write opens without append; step 7 truncates after the checks,
+    // so a refused file (a hard link) keeps its content.
+    if load { oo.read(true); } else { oo.create(true).write(true); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -217,7 +219,15 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
                  swapped; GH #98)")));
         }
     }
+    // 7. (#466) An unload replaces the file. Only after every check above.
+    if !load { truncate_regular(&file).map_err(OpenFail::Io)?; }
     Ok(file)
+}
+
+/// (#466) Empty an opened regular file. A FIFO is left as it is.
+pub fn truncate_regular(f: &File) -> io::Result<()> {
+    if f.metadata()?.is_file() { f.set_len(0)?; }
+    Ok(())
 }
 
 /// (#98) The real path of an open file, or None when the platform cannot
