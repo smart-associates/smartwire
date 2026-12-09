@@ -102,6 +102,7 @@ jobs:
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
           python test/execute_total_635_test.py
+          python test/batch_failure_716_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
