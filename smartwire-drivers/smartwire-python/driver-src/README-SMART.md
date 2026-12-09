@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.46`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.47`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.46-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.47-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.47 (December 2026) — timedelta, Interval and the PG wrapper types bind as parameters (#492)
+
+- #492: a `datetime.timedelta` or a `smartwire.Interval` parameter renders as a typed literal (`interval '0 days -23:59:55'`, `interval '-3 mons 2 days 00:00:01'`). `PGJson` and `PGJsonb` render as the quoted JSON text, `PGEnum` and `PGTsvector` as the quoted text, with the same quote and NUL guard as `str`. `PGJson(value)` is the typed form of `json.dumps(value)` for a dict (#480). NPS 7.2 has no JSON type: cast where the server has one. Before, `execute()` refused all of them. Upstream: nzpy 76434bb `nzpy/core.py:1793` rendered them with `str(arg)` unquoted (invalid SQL).
 
 ## smart.46 (December 2026) — per-connection log file and level (#563)
 

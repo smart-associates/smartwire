@@ -3431,6 +3431,27 @@ class Connection():
                     "Convert it first, for example "
                     "value.astimezone(datetime.timezone.utc)"
                     ".replace(tzinfo=None)" % pos)
+            # #492: the exported Interval and timedelta render as a typed
+            # INTERVAL literal; the text has only digits, signs, spaces and
+            # colons. Before, both were refused, so smartwire.Interval was
+            # dead public API.
+            if isinstance(arg, datetime.timedelta):
+                # Python keeps days negative and seconds positive
+                # (-1 day, +5 s); one signed total gives '-23:59:55'.
+                return _interval_literal(
+                    None, 0, (arg.days * 86400 + arg.seconds) * 1000000
+                    + arg.microseconds)
+            if isinstance(arg, Interval):
+                return _interval_literal(arg.months, arg.days,
+                                         arg.microseconds)
+            # #492: PGJson, PGJsonb, PGEnum and PGTsvector render as a quoted
+            # text literal (the JSON text for PGJson and PGJsonb), through
+            # the same quote and NUL guard as str below. NPS 7.2 has no JSON
+            # type; the caller casts where the server has one.
+            if isinstance(arg, (PGJson, PGJsonb)):
+                arg = dumps(arg.value)
+            elif isinstance(arg, PGType):
+                arg = str(arg.value)
             # #480: str() of a dict is its Python repr ("{'a': 1}"), not
             # JSON. The server stored that text, which no reader expects.
             # The driver cannot know the wanted form, so it refuses.
@@ -3494,7 +3515,8 @@ class Connection():
                 return ' ' + repr(f)
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
-                "Decimal, bool, bytes, a date or time type, dict or None"
+                "Decimal, bool, bytes, a date or time type, timedelta, "
+                "Interval, PGJson, PGJsonb, PGEnum, PGTsvector or None"
                 % type(arg).__name__)
 
         # ONE left-to-right pass with quote tracking, the same semantics as
@@ -6140,6 +6162,27 @@ def _unit(value, name, plural, before):
     # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
     text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
     return text if value in (1, -1) else text + plural
+
+
+def _interval_literal(months, days, microseconds):
+    """#492: an INTERVAL literal for a bound timedelta or Interval.
+
+    The time part goes into days first: live on NPS 7.2 and 11.2 the
+    server refuses a large hour field ('2562047788:00:54'). Each part
+    keeps its sign, with a division that truncates toward zero, so the
+    server adds the parts back to the same total.
+    """
+    extra, rest = _trunc_divmod(microseconds, 86400000000)
+    days += extra
+    secs, frac = divmod(abs(rest), 1000000)
+    text = "%s%02d:%02d:%02d" % ("-" if rest < 0 else "", secs // 3600,
+                                 secs // 60 % 60, secs % 60)
+    if frac:
+        text += ".%06d" % frac
+    head = "%d days " % days
+    if months is not None:
+        head = "%d mons " % months + head
+    return "interval '" + head + text + "'"
 
 
 def IntervalToText(interval_time, interval_month):
