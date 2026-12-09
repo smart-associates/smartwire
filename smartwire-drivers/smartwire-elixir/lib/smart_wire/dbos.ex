@@ -124,11 +124,11 @@ defmodule SmartWire.Dbos do
         <<_::binary-size(pos), v::little-signed-64, _::binary>> = rec
         to_string(v)
       @sw_double ->
-        <<_::binary-size(pos), v::little-float-64, _::binary>> = rec
-        trim_float(v)
+        <<_::binary-size(pos), bits::little-unsigned-64, _::binary>> = rec
+        double_text(bits)
       @sw_float ->
-        <<_::binary-size(pos), v::little-float-32, _::binary>> = rec
-        trim_single(v)
+        <<_::binary-size(pos), bits::little-unsigned-32, _::binary>> = rec
+        single_text(bits)
       @sw_bool ->
         if :binary.at(rec, pos) == 0, do: "false", else: "true"
       @sw_char ->
@@ -204,6 +204,27 @@ defmodule SmartWire.Dbos do
     end
   end
 
+  # (#793) Erlang cannot match an IEEE Infinity or NaN as a float: the match
+  # raised and the whole result failed with "malformed server message". Read
+  # the bits, and give the server's text for the three special values.
+  defp double_text(bits) do
+    case <<bits::unsigned-64>> do
+      <<_::1, 0x7FF::11, 0::52>> when bits >= 0x8000000000000000 -> "-Infinity"
+      <<_::1, 0x7FF::11, 0::52>> -> "Infinity"
+      <<_::1, 0x7FF::11, _::52>> -> "NaN"
+      <<v::float-64>> -> trim_float(v)
+    end
+  end
+
+  defp single_text(bits) do
+    case <<bits::unsigned-32>> do
+      <<_::1, 0xFF::8, 0::23>> when bits >= 0x80000000 -> "-Infinity"
+      <<_::1, 0xFF::8, 0::23>> -> "Infinity"
+      <<_::1, 0xFF::8, _::23>> -> "NaN"
+      <<v::float-32>> -> trim_single(v)
+    end
+  end
+
   defp trim_float(v) do
     s = to_string(v)
     if String.ends_with?(s, ".0"), do: binary_part(s, 0, byte_size(s) - 2), else: s
@@ -215,7 +236,15 @@ defmodule SmartWire.Dbos do
   defp trim_single(v) do
     Enum.find_value(1..9, fn d ->
       {cand, ""} = v |> :erlang.float_to_binary([{:scientific, d - 1}]) |> Float.parse()
-      <<back::float-32>> = <<cand::float-32>>
+      # (#793) A short candidate can round above the float32 maximum
+      # (3.403e38 for 3.4028e38). It then encodes as Infinity, which cannot
+      # be matched back as a float, so skip it.
+      back =
+        case <<cand::float-32>> do
+          <<b::float-32>> -> b
+          _ -> nil
+        end
+
       if back == v, do: trim_float(cand)
     end) || trim_float(v)
   end
