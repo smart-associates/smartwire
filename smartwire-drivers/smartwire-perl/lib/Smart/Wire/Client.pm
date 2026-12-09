@@ -1490,13 +1490,25 @@ sub render_params {
     return $out;
 }
 
+# A typed parameter (#484): { value => $v, type => 'text' } always goes as
+# quoted text; { value => $v, type => 'number' } goes bare when it is a
+# number. DBI bind_param uses this for its SQL type.
 sub _literal {
     my $v = shift;
+    my $type = '';
+    if (ref $v eq 'HASH') { ($v, $type) = ($v->{value}, $v->{type} // '') }
     return 'NULL' unless defined $v;
-    # numbers pass bare; everything else is quoted text. (#113) ASCII
-    # [0-9] only: \d also matches Unicode digits (U+0661, U+FF11) in a
-    # utf8-flagged string, and those must stay quoted text.
-    return " $v" if $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
+    # #484: the old rule sent every value that LOOKS like a number bare, so
+    # the string '02134' was stored as 2134 and '1e5' as 100000. Now only a
+    # Perl number goes bare: a scalar with a numeric value and no string
+    # value (the rule of JSON::PP). A string always goes quoted; NPS converts
+    # a quoted number where the column or operator needs a number.
+    # (#113) ASCII [0-9] only: \d also matches Unicode digits (U+0661,
+    # U+FF11) in a utf8-flagged string, and those must stay quoted text.
+    my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
+    # #533: a Perl double with no integer value: all its digits, not 15.
+    if ($is_num && !ref $v && _is_perl_double($v)) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
+    return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered
@@ -1508,6 +1520,18 @@ sub _literal {
         if index($v, "\0") >= 0;
     (my $q = $v) =~ s/'/''/g;
     return "'$q'";
+}
+
+sub _is_perl_double {
+    require B;
+    my $flags = B::svref_2object(\$_[0])->FLAGS;
+    return ($flags & B::SVp_NOK()) && !($flags & (B::SVp_IOK() | B::SVp_POK())) ? 1 : 0;
+}
+
+sub _is_perl_number {
+    require B;
+    my $flags = B::svref_2object(\$_[0])->FLAGS;
+    return ($flags & (B::SVp_IOK() | B::SVp_NOK())) && !($flags & B::SVp_POK()) ? 1 : 0;
 }
 
 # ---- external tables ----------------------------------------------------------
@@ -2019,8 +2043,8 @@ sub _dbos_decode {
         elsif ($t == SW_INT2)  { $v = unpack('s<', substr($rec, $pos, 2)) }
         elsif ($t == SW_INT)   { $v = unpack('l<', substr($rec, $pos, 4)) }
         elsif ($t == SW_INT8)  { $v = unpack('q<', substr($rec, $pos, 8)) }
-        elsif ($t == SW_DOUBLE) { $v = _trim_float(unpack('d<', substr($rec, $pos, 8))) }
-        elsif ($t == SW_FLOAT)  { $v = _trim_float(unpack('f<', substr($rec, $pos, 4))) }
+        elsif ($t == SW_DOUBLE) { $v = _fmt_double(unpack('d<', substr($rec, $pos, 8))) }
+        elsif ($t == SW_FLOAT)  { $v = _fmt_real(unpack('f<', substr($rec, $pos, 4))) }
         elsif ($t == SW_BOOL)  { $v = ord(substr($rec, $pos, 1)) ? 'true' : 'false' }
         elsif ($t == SW_CHAR)  { $v = _latin9(substr($rec, $pos, $flen)) }
         elsif ($t == SW_VARCHAR || $t == SW_VARFIXEDCHAR) {
@@ -2033,7 +2057,9 @@ sub _dbos_decode {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             $v = substr($rec, $pos + 2, $len);
             utf8::decode($v);
-            $v .= ' ' x (int($flen / 4) - length($v)) if $t == SW_NCHAR && length($v) < $flen / 4;
+            # #485: the dbos size of NCHAR(n) is n, the character count (not
+            # bytes), so pad to $flen characters, as the server text does.
+            $v .= ' ' x ($flen - length($v)) if $t == SW_NCHAR && length($v) < $flen;
         }
         elsif ($t == SW_BINARY || $t == SW_VARBINARY || $t == SW_GEOMETRY) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
@@ -2041,7 +2067,7 @@ sub _dbos_decode {
         }
         elsif ($t == SW_DATE) {                   # int32 days since 2000-01-01
             my $jd = unpack('l<', substr($rec, $pos, 4)) + _date2j(2000, 1, 1);
-            $v = sprintf('%04d-%02d-%02d', _j2date($jd));
+            $v = _fmt_ymd(_j2date($jd));
         }
         elsif ($t == SW_TIME) { $v = _fmt_time(unpack('q<', substr($rec, $pos, 8))) }
         elsif ($t == SW_TIMESTAMP) {              # int64 µs since 2000-01-01
@@ -2049,18 +2075,13 @@ sub _dbos_decode {
             my $days = int($us / 86_400_000_000);
             my $rem  = $us - $days * 86_400_000_000;
             if ($rem < 0) { $rem += 86_400_000_000; $days-- }
-            $v = sprintf('%04d-%02d-%02d %s',
-                _j2date($days + _date2j(2000, 1, 1)), _fmt_time($rem));
+            my ($ymd, $bc) = _fmt_ymd(_j2date($days + _date2j(2000, 1, 1))) =~ /^(\S+)( BC)?\z/;
+            $v = "$ymd " . _fmt_time($rem) . ($bc // '');
         }
         elsif ($t == SW_INTERVAL) {               # int64 µs + int32 months
             my $us     = unpack('q<', substr($rec, $pos, 8));
             my $months = unpack('l<', substr($rec, $pos + 8, 4));
-            $v = '';
-            $v .= sprintf('%d years %d mons ', int($months / 12), $months % 12) if $months;
-            my $days = int($us / 86_400_000_000);
-            my $rem  = $us % 86_400_000_000;
-            $v .= "$days days " if $days;
-            $v .= _fmt_time(abs $rem);
+            $v = _fmt_interval($us, $months);
         }
         elsif ($t == SW_TIMETZ) {                 # int64 µs + int32 zone secs (west+)
             my $us   = unpack('q<', substr($rec, $pos, 8));
@@ -2116,7 +2137,65 @@ sub _latin9 {
     return join '', map { $m{ord $_} // chr(ord $_) } split //, $b;
 }
 
-sub _trim_float { my $s = 0 + shift; $s =~ s/\.0$//; "$s" }
+sub _trim_float {
+    my $s = 0 + shift;
+    # #485: the server writes Infinity and -Infinity; Perl writes Inf.
+    return $s > 0 ? 'Infinity' : '-Infinity' if $s == 9**9**9 || $s == -9**9**9;
+    $s =~ s/\.0$//; "$s"
+}
+
+# #533: Perl writes a double with 15 significant digits, so 1.0000000000000002
+# read as 1 and a bound 0.30000000000000004 went as 0.3. Give the shortest
+# text (15 to 17 digits) that reads back as the same double.
+sub _fmt_double {
+    my $x = shift;
+    return _trim_float($x) if $x != $x || $x == 9**9**9 || $x == -9**9**9;
+    for my $p (15 .. 17) {
+        my $t = sprintf('%.*g', $p, $x);
+        return $t if $t == $x || $p == 17;    # %g never ends in .0
+    }
+}
+
+# #485: REAL is single precision. Perl widens it to a double, so 0.1 read as
+# 0.100000001490116. Give the shortest text that reads back as the same
+# single-precision value (0.1), as the server and the other drivers do.
+sub _fmt_real {
+    my $x = shift;
+    return _trim_float($x) if $x != $x || $x == 9**9**9 || $x == -9**9**9;
+    my $bits = pack('f<', $x);
+    for my $p (1 .. 9) {
+        my $t = sprintf('%.*g', $p, $x);
+        return _trim_float($t) if pack('f<', $t) eq $bits;
+    }
+    return _trim_float($x);
+}
+
+# #485: a year <= 0 is a BC year (year 0 is 1 BC). The server writes
+# '0044-03-15 BC'; the old code wrote '-043-03-15'.
+sub _fmt_ymd {
+    my ($y, $m, $d) = @_;
+    return sprintf('%04d-%02d-%02d', $y, $m, $d) if $y > 0;
+    return sprintf('%04d-%02d-%02d BC', 1 - $y, $m, $d);
+}
+
+# #485: the server text of an INTERVAL. NPS keeps months and microseconds;
+# days come out of the microseconds. Each part keeps its own sign, and the
+# division truncates toward zero, so '-1 hour' is '-01:00:00' (the old modulo
+# gave '23:00:00') and -14 months is '-1 year -2 mons'. A zero time part is
+# left out unless it is the only part.
+sub _fmt_interval {
+    my ($us, $months) = @_;
+    my $years = int($months / 12);
+    my $mons  = $months - 12 * $years;
+    my $days  = int($us / 86_400_000_000);
+    my $rem   = $us - $days * 86_400_000_000;
+    my @p;
+    push @p, "$years year" . (abs($years) == 1 ? '' : 's') if $years;
+    push @p, "$mons mon"   . (abs($mons) == 1 ? '' : 's')  if $mons;
+    push @p, "$days day"   . (abs($days) == 1 ? '' : 's')  if $days;
+    push @p, ($rem < 0 ? '-' : '') . _fmt_time(abs $rem) if $rem || !@p;
+    return join(' ', @p);
+}
 
 sub _fmt_decimal {
     my ($acc, $scale) = @_;

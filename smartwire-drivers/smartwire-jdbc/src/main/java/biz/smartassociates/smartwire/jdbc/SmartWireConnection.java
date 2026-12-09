@@ -565,8 +565,37 @@ final class SmartWireConnection implements Connection {
         return new SmartWireStatement(this, wire);
     }
 
-    @Override public Statement createStatement(int rsType, int rsConcurrency) throws SQLException { return createStatement(); }
-    @Override public Statement createStatement(int rsType, int rsConcurrency, int rsHoldability) throws SQLException { return createStatement(); }
+    @Override public Statement createStatement(int rsType, int rsConcurrency) throws SQLException {
+        Statement st = createStatement();
+        downgraded(rsType, rsConcurrency, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+        return st;
+    }
+    @Override public Statement createStatement(int rsType, int rsConcurrency, int rsHoldability) throws SQLException {
+        Statement st = createStatement();
+        downgraded(rsType, rsConcurrency, rsHoldability);
+        return st;
+    }
+
+    /**
+     * #349: JDBC requires an SQLWarning on the connection when the driver
+     * gives a result set type, concurrency or holdability other than the one
+     * asked for. The driver has forward-only, read-only result sets that close
+     * at commit; before, it changed the request with no word to the caller.
+     */
+    void downgraded(int rsType, int rsConcurrency, int rsHoldability) {
+        java.util.List<String> what = new java.util.ArrayList<>();
+        if (rsType != ResultSet.TYPE_FORWARD_ONLY) what.add("TYPE_FORWARD_ONLY (asked: " + rsType + ")");
+        if (rsConcurrency != ResultSet.CONCUR_READ_ONLY) what.add("CONCUR_READ_ONLY (asked: " + rsConcurrency + ")");
+        if (rsHoldability != ResultSet.CLOSE_CURSORS_AT_COMMIT) what.add("CLOSE_CURSORS_AT_COMMIT (asked: " + rsHoldability + ")");
+        if (!what.isEmpty()) addConnectionNotice("the driver changed the result set attributes to " + String.join(", ", what));
+    }
+
+    private void addConnectionNotice(String n) {
+        connectionNotices.addLast(n);
+        connectionNoticeChars += n.length();
+        while (connectionNotices.size() > MAX_WARNINGS)
+            connectionNoticeChars -= connectionNotices.removeFirst().length();
+    }
 
     // ---- lifecycle ---------------------------------------------------------
 
@@ -594,9 +623,49 @@ final class SmartWireConnection implements Connection {
     @Override public boolean isClosed() { return closed || !sender.open(); }  // (#29) the server can end the session
 
     @Override
-    public boolean isValid(int timeout) {
-        // Cheap liveness check: run SELECT 1 and confirm we get a row back.
+    public boolean isValid(int timeout) throws SQLException {
+        if (timeout < 0) throw new SQLException("isValid: the timeout must be 0 or more seconds, got " + timeout, "HY024");
         if (isClosed()) return false;
+        if (timeout == 0) return probe();
+        // #349: a pool calls isValid(t) to find a dead connection within t
+        // seconds. On a stalled network the probe read blocks for ever, and a
+        // socket read timeout must not cut it: a close under a running query
+        // restarts NPS 7.2 (#188). So the probe runs on its own thread as a
+        // registered run, and isValid gives false when t passes. The pool then
+        // discards the connection; close() cancels and drains the probe first.
+        java.util.concurrent.CompletableFuture<Boolean> f = new java.util.concurrent.CompletableFuture<>();
+        Thread t = new Thread(() -> {
+            try { f.complete(probe()); } catch (Throwable e) { f.complete(false); }
+        }, "smartwire-isvalid");
+        t.setDaemon(true);
+        t.setContextClassLoader(null);
+        t.start();
+        try {
+            return f.get(timeout, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            LOG.warning("isValid(" + timeout + "): the probe did not answer in time; the connection is not valid");
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException e) {
+            return false;
+        }
+    }
+
+    /** #349: the probe statement of isValid, registered as a run so that close() cancels it (#188). */
+    private boolean probe() {
+        if (isClosed()) return false;
+        synchronized (queryLock) {
+            SmartWireStatement owner = new SmartWireStatement(this, wire);
+            long id = beginRun(owner);
+            try { return probe0(); }
+            finally { endRun(id); owner.close(); }
+        }
+    }
+
+    private boolean probe0() {
+        // Cheap liveness check: run SELECT 1 and confirm we get a row back.
         // #140: never open a transaction for a liveness check. A failed
         // transaction is still a live connection: the server answers
         // SELECT 1 there with *ABORT STATE*, which proves the socket.
@@ -983,12 +1052,68 @@ final class SmartWireConnection implements Connection {
 
     // ---- catalog / metadata ------------------------------------------------
 
-    @Override public String getCatalog() { return database; }
-    @Override public void setCatalog(String catalog) { }
-    @Override public String getSchema() { return null; }
-    @Override public void setSchema(String schema) { }
-    @Override public boolean isReadOnly() { return false; }
-    @Override public void setReadOnly(boolean readOnly) { }
+    /** #349: the database of the session; setCatalog changes it with SET CATALOG. */
+    private volatile String catalog;
+    @Override public String getCatalog() { return catalog != null ? catalog : database; }
+    /**
+     * #349: DBeaver switches the active database with setCatalog. Before, the
+     * call did nothing, so the tool showed one database and queried another.
+     * NPS has SET CATALOG (live, 7.2 and 11.2); a refusal reaches the caller.
+     */
+    @Override public void setCatalog(String name) throws SQLException {
+        checkOpen();
+        if (name == null || name.isEmpty() || name.equals(getCatalog())) return;
+        sessionCommand("SET CATALOG " + ident(name));
+        catalog = name;
+    }
+    /** #349: the server knows the current schema; ask it (SQL text can change it). */
+    @Override public String getSchema() throws SQLException {
+        checkOpen();
+        try {
+            WireConnection.Result r = metaQuery("SELECT CURRENT_SCHEMA");
+            return r.rows.isEmpty() ? null : r.rows.get(0)[0];
+        } catch (IOException e) {
+            throw SqlStates.exception("getSchema failed: " + e.getMessage(), e.getMessage(), e);
+        }
+    }
+    @Override public void setSchema(String schema) throws SQLException {
+        checkOpen();
+        if (schema == null || schema.isEmpty()) throw new SQLException("setSchema: the schema name is empty", "HY024");
+        sessionCommand("SET SCHEMA " + ident(schema));
+    }
+    private volatile boolean readOnly;
+    @Override public boolean isReadOnly() throws SQLException { checkOpen(); return readOnly; }
+    /**
+     * #349: NPS has SET SESSION READ ONLY: the server then refuses INSERT,
+     * UPDATE, DELETE and DDL (live, 7.2 and 11.2). Before, the hint did
+     * nothing and a read-only connection wrote. JDBC forbids the call inside
+     * a transaction.
+     */
+    @Override public void setReadOnly(boolean ro) throws SQLException {
+        checkOpen();
+        if (ro == readOnly) return;
+        if (inTx) throw new SQLException("setReadOnly: a transaction is open; commit or roll back first", "25001");
+        sessionCommand(ro ? "SET SESSION READ ONLY" : "SET SESSION READ WRITE");
+        readOnly = ro;
+    }
+
+    /** #349: a session command outside any transaction; a server error keeps its SQLSTATE. */
+    private void sessionCommand(String sql) throws SQLException {
+        try {
+            synchronized (queryLock) {
+                if (txFailed) throw aborted();
+                connTracked(sql);
+            }
+        } catch (IOException e) {
+            throw SqlStates.exception(sql + " failed: " + e.getMessage(), e.getMessage(), e);
+        }
+    }
+
+    /** An NPS identifier: plain when NPS folds it to itself, else quoted. */
+    static String ident(String name) {
+        if (name.matches("[A-Z_][A-Z0-9_$]*")) return name;
+        return "\"" + name.replace("\"", "\"\"") + "\"";
+    }
     @Override public DatabaseMetaData getMetaData() throws SQLException {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);
@@ -1001,12 +1126,41 @@ final class SmartWireConnection implements Connection {
     @Override public void setTypeMap(Map<String, Class<?>> map) { }
     /** #400: the text that the driver sends for a SQL text with JDBC escapes. */
     @Override public String nativeSQL(String sql) throws SQLException { checkOpen(); return Escapes.translate(sql); }
-    @Override public void setClientInfo(String name, String value) { }
-    @Override public void setClientInfo(Properties properties) { }
+    /**
+     * #349: the driver supports no client info property (NPS has no place
+     * for one). JDBC requires SQLClientInfoException for an unknown name;
+     * before, the value was dropped in silence.
+     */
+    @Override public void setClientInfo(String name, String value) throws SQLClientInfoException {
+        java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
+        failed.put(String.valueOf(name), ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        throw new SQLClientInfoException("setClientInfo: the driver supports no client info property ('" + name + "')",
+            "HY024", failed);
+    }
+    @Override public void setClientInfo(Properties properties) throws SQLClientInfoException {
+        if (properties == null || properties.isEmpty()) return;
+        java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
+        for (String n : properties.stringPropertyNames()) failed.put(n, ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        throw new SQLClientInfoException("setClientInfo: the driver supports no client info property " + failed.keySet(),
+            "HY024", failed);
+    }
     @Override public String getClientInfo(String name) { return null; }
     @Override public Properties getClientInfo() { return new Properties(); }
-    @Override public int getNetworkTimeout() { return 0; }
-    @Override public void setNetworkTimeout(Executor executor, int milliseconds) { }
+    @Override public int getNetworkTimeout() throws SQLException { checkOpen(); return 0; }
+    /**
+     * #349: a network timeout is a socket read timeout, and a read timeout
+     * closes the socket under a running query. That restarts NPS 7.2 (#188).
+     * So the driver refuses it with SQLFeatureNotSupportedException, and a
+     * pool knows that it is not in effect (before, the call did nothing in
+     * silence). isValid(t) and setQueryTimeout use cancel and drain instead.
+     */
+    @Override public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
+        checkOpen();
+        if (milliseconds < 0) throw new SQLException("setNetworkTimeout: the timeout must be 0 or more, got " + milliseconds, "HY024");
+        if (milliseconds == 0) return;   // no timeout: what the driver does
+        throw new SQLFeatureNotSupportedException("setNetworkTimeout: a socket read timeout would close the connection"
+            + " under a running query, which restarts NPS 7.2; use isValid(timeout) or setQueryTimeout", "0A000");
+    }
     /** #188: JDBC abort() returns at once; the close (cancel, drain, close) runs on the executor. */
     @Override public void abort(Executor executor) throws SQLException {
         if (executor == null) throw new SQLException("abort: the executor is null", "HY000");
@@ -1037,11 +1191,19 @@ final class SmartWireConnection implements Connection {
     }
     // Result-set type/concurrency/holdability and generated-key hints are
     // accepted and ignored (result sets are forward-only and read-only).
-    @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException { return prepareStatement(sql); }
-    @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException { return prepareStatement(sql); }
-    @Override public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException { return prepareStatement(sql); }
-    @Override public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException { return prepareStatement(sql); }
-    @Override public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException { return prepareStatement(sql); }
+    @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException {
+        PreparedStatement p = prepareStatement(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return p;
+    }
+    @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException {
+        PreparedStatement p = prepareStatement(sql); downgraded(a, b, c); return p;
+    }
+    /** #349: NO_GENERATED_KEYS runs as prepareStatement(sql); a request for keys is refused, not ignored. */
+    @Override public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
+        SmartWireStatement.checkKeys(autoGeneratedKeys);
+        return prepareStatement(sql);
+    }
+    @Override public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException { throw unsupported("generated keys (prepareStatement with column indexes)"); }
+    @Override public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException { throw unsupported("generated keys (prepareStatement with column names)"); }
 
     // ---- not-yet-supported surface ----------------------------------------
     // #137: {call p(?)} and {? = call p(?)} run as NPS CALL; type,
@@ -1050,8 +1212,12 @@ final class SmartWireConnection implements Connection {
         checkOpen();
         return new SmartWireCallableStatement(this, wire, sql);
     }
-    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException { return prepareCall(sql); }
-    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException { return prepareCall(sql); }
+    @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException {
+        CallableStatement c = prepareCall(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return c;
+    }
+    @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException {
+        CallableStatement cs = prepareCall(sql); downgraded(a, b, c); return cs;
+    }
     @Override public Savepoint setSavepoint() throws SQLException { throw unsupported("setSavepoint"); }
     @Override public Savepoint setSavepoint(String name) throws SQLException { throw unsupported("setSavepoint"); }
     @Override public void rollback(Savepoint savepoint) throws SQLException { throw unsupported("rollback(savepoint)"); }

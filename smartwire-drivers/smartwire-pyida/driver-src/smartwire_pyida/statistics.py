@@ -725,6 +725,29 @@ def cov(idadf, other=None):
     return result_df
 
 
+def _check_function_installed(idadb, function_name, probe_query):
+    """
+    Raise NotImplementedError when a Netezza aggregate is not installed.
+
+    Smart Associates (#542): the check used to count rows in _V_OBJECT. A
+    least-privilege user cannot read that system table, so the check failed
+    with a permission error before the statistic ran. The probe now calls the
+    function with constant arguments. Any user may call it.
+
+    Only a "does not exist" answer means the function is missing. Any other
+    error, such as a permission error, is raised as it is. A failed probe must
+    never read as a missing or a present function.
+    """
+    try:
+        idadb.ida_scalar_query(probe_query)
+    except Exception as e:
+        message = str(e).lower()
+        if function_name.lower() in message and "does not exist" in message:
+            raise NotImplementedError(
+                "The %s function is not installed on the Netezza database." % function_name)
+        raise
+
+
 def cov_old(idadf, other=None):
     """
     See IdaDataFrame.cov
@@ -734,9 +757,7 @@ def cov_old(idadf, other=None):
 
     # check if the covariance function is installed on the Netezza system
     if idadf._idadb._is_netezza_system():
-        covar_query = "SELECT count(*) from _V_OBJECT  where OBJNAME like 'COVAR_SAMP#%' AND OBJDB = CURRENT_DB"
-        if idadf._idadb.ida_scalar_query(covar_query) == 0:
-            raise NotImplementedError("The COVAR_SAMP function is not installed on the Netezza database.")
+        _check_function_installed(idadf._idadb, "COVAR_SAMP", "SELECT COVAR_SAMP(1, 2)")
 
     columns = idadf._get_numerical_columns()
     if len(columns) < 2:
@@ -871,9 +892,7 @@ def corr_old(idadf, features=None, ignore_indexer=True):
 
     # check if the corr function is installed on the Netezza system
     if idadf._idadb._is_netezza_system():
-        corr_query = "SELECT count(*) from _V_OBJECT  where OBJNAME like 'CORR#%' AND OBJDB = CURRENT_DB"
-        if idadf._idadb.ida_scalar_query(corr_query) == 0:
-            raise NotImplementedError("The CORR function is not installed on the Netezza database.")
+        _check_function_installed(idadf._idadb, "CORR", "SELECT CORR(1, 2)")
 
     numerical_columns = idadf._get_numerical_columns()
     if len(numerical_columns) < 2:
