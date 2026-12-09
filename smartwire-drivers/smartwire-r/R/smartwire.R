@@ -953,6 +953,24 @@ sw_query_multi <- function(con, sql) {
     NULL
   })
 
+# (#669) The text row path (a query with no FROM) must give the value the
+# table path gives for the same type. NPS sends BOOLEAN as t/f; the table path
+# gives true/false. NPS sends VARBINARY (OID 2568, and 2569 for a hex literal)
+# as the text X'00FF'; the table path gives lower-case hex text ("00ff") as R
+# strings cannot hold a NUL byte (#454). A VARBINARY text in another form is an
+# error: wrong bytes must never look like data.
+.sw_text_row_value <- function(s, oid) {
+  if (oid == 16L) {
+    if (identical(s, "t")) return("true")
+    if (identical(s, "f")) return("false")
+  } else if (oid == 2568L || oid == 2569L) {
+    if (!grepl("^[Xx]'([0-9A-Fa-f]{2})*'$", s))
+      stop(sprintf("VARBINARY text is not X'..': %s", substr(s, 1L, 40L)), call. = FALSE)
+    return(tolower(substr(s, 3L, nchar(s) - 1L)))
+  }
+  s
+}
+
 # One standard message of an answer. 'Z' only marks the end: the caller
 # raises errors after the loop, outside the held interrupts.
 .sw_handle <- function(con, st, ch, body) {
@@ -1003,7 +1021,7 @@ sw_query_multi <- function(con, sql) {
         v <- if (incl > 4L) body[p:(p + incl - 5L)] else raw(0)
         p <- p + incl - 4L
         # on our UTF-8 session every 'D'-format value is UTF-8
-        row[i] <- .r_utf8(v)
+        row[i] <- .sw_text_row_value(.r_utf8(v), st$oids[i])
       }
     }
     row

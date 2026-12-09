@@ -94,6 +94,12 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   message, a server cancel) closes the connection. The server then rolls
   back an open transaction.
 
+## BOOLEAN with no FROM (#670)
+
+A query with no FROM clause gives BOOLEAN as `"true"` or `"false"`, as the
+table path does. VARBINARY is the text `X'00FF'` on both paths (#482); read
+the bytes with `Rows::get_bytes`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

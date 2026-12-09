@@ -131,6 +131,12 @@ programme: Python, Go, Java/JDBC, Rust, .NET, Perl, Ruby, Elixir, R, Julia.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
+## BOOLEAN and VARBINARY with no FROM (#667)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a `String` of the raw bytes. A
+VARBINARY text that is not `X'<hex>'` throws `SmartWireError`.
+
 ## TCP keepalive (#257)
 
 `connect` turns TCP keepalive on by default: first probe after 60 s idle, then every 15 s, and the connection drops after 4 lost probes. Options: `tcp_keepalive` (default `true`; `false` turns it off), `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count` (positive integers). libuv sets only the idle time, so the driver sets the interval and the count with `setsockopt` on Linux and macOS. On Windows the interval and the count keep the system values.
