@@ -640,6 +640,7 @@ module SmartWire
       dml_total = nil
       @dbos = nil # descriptor is per-statement
       @tx_tag = nil
+      was_tx = @in_tx # (#716) the transaction state before this text
 
       loop do
         r = next_message_type(sql)
@@ -790,7 +791,7 @@ module SmartWire
             err = Error.new("#{@ext_refused}; server: #{emsg}")
             @ext_refused = nil
           else
-            err = Error.new(emsg)
+            err = batch_note(emsg, sql, results, was_tx)
           end
           err.results = results
           raise err
@@ -1039,6 +1040,36 @@ module SmartWire
       warn "smartwire: WARNING - the connection was lost after the server answered COMMIT (#{e.message}); " \
            'the transaction is committed'
       true
+    end
+
+    # (#716) A plain "value too large" from statement 3 of a text hides that
+    # statements 1-2 ran, and whether they are stored. Name the failed
+    # statement, the rows of the earlier ones and the commit state. Say
+    # "committed" only when it is certain: autocommit before the text and
+    # now, and no transaction word in the text. A COMMIT that the server
+    # rolled back, a guard error, a lost link or a text that cannot be
+    # split never reach here with a claim: the plain error stays.
+    def batch_note(emsg, sql, results, was_tx)
+      plain = Error.new(emsg)
+      n = results.size
+      return plain if n.zero?
+
+      heads = SmartWire.statement_heads(sql)
+      return plain if heads.nil? || heads.size < n + 1
+      return plain if heads.any? { |h| %w[COMMIT ROLLBACK ABORT END].include?(h) }
+
+      has_begin = heads.any? { |h| %w[BEGIN START].include?(h) }
+      state =
+        if @in_tx && (was_tx || has_begin)
+          @tx_failed ? 'not committed, the transaction is aborted: send ROLLBACK' : 'not committed, the transaction is open'
+        elsif !@in_tx && !was_tx && !has_begin
+          'committed'
+        end
+      return plain unless state
+
+      rows = results.sum { |r| r.update_count.to_i.positive? ? r.update_count : 0 }
+      Error.new("#{emsg}; statement #{n + 1} failed; statement#{n > 1 ? "s 1-#{n}" : ' 1'} ran " \
+                "(#{rows} row#{'s' unless rows == 1}) and #{n > 1 ? 'are' : 'is'} #{state}")
     end
 
     def note_tx_tag(tag)
@@ -2072,7 +2103,13 @@ module SmartWire
         # NaN and infinity have no SQL literal; to_s gives NaN / Infinity,
         # which the server reads as an identifier (#93).
         raise Error, "parameter value #{v} is not finite and has no SQL literal" unless v.finite?
-        ' ' + v.to_s
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # Float::MAX, Float::MIN) then fails with "make_const: numeric value
+        # out of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). Float#to_s is the shortest text that round-trips.
+        " CAST('#{v}' AS DOUBLE PRECISION)"
       when Numeric
         # Only a finite BigDecimal renders bare. Rational and Complex render
         # as expressions (1/3, 1+2i), so they are refused (#93).

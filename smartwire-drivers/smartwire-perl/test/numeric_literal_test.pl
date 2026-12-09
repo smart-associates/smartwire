@@ -7,7 +7,7 @@ use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Client;
 my $failures = 0;
 # (#484) Perl numbers go bare; a string always goes quoted.
-for my $c ([-1, ' -1'], [5, ' 5'], [-2.5, ' -2.5'], ["5\n", "'5\n'"]) {
+for my $c ([-1, ' -1'], [5, ' 5'], [-2.5, " CAST('-2.5' AS DOUBLE PRECISION)"], ["5\n", "'5\n'"]) {
     my ($v, $want) = @$c;
     my $got = Smart::Wire::Client::_literal($v);
     if ($got ne $want) { warn "FAILED _literal(" . quotemeta($v) . ") = $got\n"; $failures++ }
