@@ -266,6 +266,11 @@ public sealed class SmartWireConnection : DbConnection
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
         Wire.CloseAfterDrain();
+        // #816: an open reader of the closed session holds nothing any more.
+        // PR #821 review: the reader refuses use, so its buffered rows never
+        // read as a complete result.
+        if (Wire.OpenReader is { } open) open.ConnectionClosed = true;
+        Wire.OpenReader = null;
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
         WireClosed();
@@ -510,7 +515,8 @@ public sealed class SmartWireConnection : DbConnection
     internal T Tracked<T>(string sql, Func<string, T> send)
     {
         // #155 rule F: one statement at a time, refused before any state change.
-        if (!Monitor.TryEnter(Wire.IoLock)) throw new SmartWireException(WireProtocol.BusyError);
+        Wire.CheckNoReader(); // #816
+        if (!Monitor.TryEnter(Wire.IoLock)) throw Wire.Busy();
         try
         {
             _notices = Array.Empty<string>();
@@ -901,7 +907,7 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007"
+        catch (SmartWireException e) when (WireProtocol.IsBusy(e) || e.SqlState == "08007"
                                            || (e.SqlState == "40000" && !_inTx))
         {
             // busy: refused before the send. 08007: see Tracked (#248).

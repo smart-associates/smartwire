@@ -286,6 +286,11 @@ final class SmartWireConnection implements Connection {
     /** #102 section 6: run the active set rows in rule_order, one statement
      *  each. A failure closes the connection; a statement is never skipped.
      *  No setting given: no round trip. */
+    /** #691: the session row of the client info property ApplicationName. */
+    static final String APP_ROW = "client_application_name", APP_INFO = "ApplicationName";
+    /** #691: the CLIENT_APPLICATION_NAME that this driver set; null when it set none. */
+    private volatile String applicationName;
+
     private void applySettings(SessionSettings.Resolved settings) throws SQLException {
         if (settings.queryTimeoutSource != null && LOG.isLoggable(java.util.logging.Level.FINE))
             LOG.fine("session setting query_timeout = " + settings.queryTimeoutSeconds + " s (from "
@@ -302,6 +307,7 @@ final class SmartWireConnection implements Connection {
                 throw new SQLException("session setting '" + a.row.name + "' (from " + a.source
                     + ") failed, the connection is closed: " + e.getMessage(), e);
             }
+            if (APP_ROW.equals(a.row.name)) applicationName = a.value;   // #691
             if (LOG.isLoggable(java.util.logging.Level.FINE))
                 LOG.fine("applied session setting " + a.row.name + " = " + a.value + " (from " + a.source + "): " + sql);
         }
@@ -617,7 +623,7 @@ final class SmartWireConnection implements Connection {
 
     @Override public Statement createStatement(int rsType, int rsConcurrency) throws SQLException {
         Statement st = createStatement();
-        downgraded(rsType, rsConcurrency, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+        downgraded(rsType, rsConcurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
         return st;
     }
     @Override public Statement createStatement(int rsType, int rsConcurrency, int rsHoldability) throws SQLException {
@@ -636,7 +642,7 @@ final class SmartWireConnection implements Connection {
         java.util.List<String> what = new java.util.ArrayList<>();
         if (rsType != ResultSet.TYPE_FORWARD_ONLY) what.add("TYPE_FORWARD_ONLY (asked: " + rsType + ")");
         if (rsConcurrency != ResultSet.CONCUR_READ_ONLY) what.add("CONCUR_READ_ONLY (asked: " + rsConcurrency + ")");
-        if (rsHoldability != ResultSet.CLOSE_CURSORS_AT_COMMIT) what.add("CLOSE_CURSORS_AT_COMMIT (asked: " + rsHoldability + ")");
+        if (rsHoldability != ResultSet.HOLD_CURSORS_OVER_COMMIT) what.add("HOLD_CURSORS_OVER_COMMIT (asked: " + rsHoldability + ")");   // #691
         if (!what.isEmpty()) addConnectionNotice("the driver changed the result set attributes to " + String.join(", ", what));
     }
 
@@ -654,8 +660,25 @@ final class SmartWireConnection implements Connection {
         if (closed) return;
         if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
+        // #816: a streamed set still on the socket. The session ends, so a
+        // cancel cannot undo work the caller keeps: send it, so the server
+        // stops the rows. The closes below then read the rest up to the 'Z'.
+        if (wire != null && wire.hasOpenStream() && wire.hasBackendKey()) {
+            WireConnection.Result o = wire.openResult();
+            // The drain then reports the cancel as a cancel (57014), not as a closed connection.
+            if (o != null) { o.cancelSent = true; o.closeCancel = true; }
+            try { wire.sendCancel(); }
+            catch (IOException | RuntimeException e) {
+                LOG.warning("close(): the cancel of an open streamed result set failed, the driver reads the rest: " + e.getMessage());
+            }
+        }
         closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
         if (wire == null) return;   // test connection (#140)
+        // #816: a streamed set that no open statement holds still has rows on
+        // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
+        WireConnection.Result open = wire.openResult();
+        if (open != null) streamMore(null, open, WireConnection.RESUME_DISCARD, 0, 0, false);
+        // The statements closed above read the rest of their own sets in the same way.
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
@@ -979,6 +1002,12 @@ final class SmartWireConnection implements Connection {
             throw new IOException("query error: ERROR:  " + SmartWireStatement.QUERY_CANCELLED
                 + ". (the call was cancelled before this statement; the driver did not send it)");
         lastSent = sql;
+        // #816: a streamed set of an earlier statement is still on the socket.
+        // Read its rest into memory first, and follow its transaction tags.
+        if (wire != null) {
+            WireConnection.Result open = wire.openResult();
+            if (open != null) streamMore(null, open, WireConnection.RESUME_BUFFER, 0, 0, false);
+        }
         WireConnection.Result r;
         try {
             r = sender.send(sql);
@@ -996,6 +1025,126 @@ final class SmartWireConnection implements Connection {
                 + " earlier statement in it failed; call rollback()", "25P02");
         }
         return r;
+    }
+
+    /**
+     * #816: read more of the streamed set r (see WireConnection.resume).
+     * asRun: register the read as a run of st, so Statement.cancel() reaches
+     * a read that waits on the server. A read inside another run (the start
+     * of a new query) must not replace that run. Returns the error that ended
+     * the answer, mapped to a SQLException, or null. The error stays on
+     * r.failure too, so a later read of the set throws it.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom, boolean asRun) {
+        return streamMore(st, r, mode, fetch, keepFrom, asRun, 0);
+    }
+
+    /**
+     * #816: as above; timeoutMs > 0 is the rest of the query timeout. The
+     * timer runs only while this call waits for the server, so the time of
+     * the application between two next() calls never counts.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom,
+                            boolean asRun, long timeoutMs) {
+        if (wire == null) return null;
+        synchronized (queryLock) {
+            if (wire.openResult() != r) return null;
+            long id = asRun ? beginRun(st) : 0;
+            final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.ScheduledFuture<?> timer = null;
+            if (asRun && timeoutMs > 0 && wire.hasBackendKey())
+                timer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> {
+                    try {
+                        fired.set(true);
+                        if (!cancelRun(id)) fired.set(false);
+                    } catch (SQLException | RuntimeException e) {
+                        fired.set(false);
+                        LOG.warning("query timeout expired in a result set read but the cancel failed: " + e.getMessage());
+                    }
+                }), timeoutMs);
+            IOException err = null;
+            try {
+                wire.resume(r, mode, fetch, keepFrom);
+                // #816: the expected end of a set that an early close cancelled.
+                // No error remains: the caller closed it.
+                if (mode == WireConnection.RESUME_DISCARD && r.closeCancel && r.failure != null
+                        && SmartWireStatement.cancelText(String.valueOf(r.failure.getMessage()))) r.failure = null;
+            } catch (OutOfMemoryError e) {
+                err = outOfMemory(wire, e);
+            } catch (RuntimeException | LinkageError e) {
+                err = internalWireError(wire, e);
+            } catch (IOException e) {
+                err = e;
+            }
+            if (err != null && mode == WireConnection.RESUME_DISCARD && r.closeCancel
+                    && SmartWireStatement.cancelText(String.valueOf(err.getMessage())) && isOpenSession()) {
+                // #816: the cancel of an early close ended the SELECT, as planned. Outside a transaction.
+                r.failure = null;
+                err = null;
+            }
+            SQLException mapped = null;
+            try {
+                if (err != null) {
+                    r.failure = err;
+                    // As tracked0: the server ended the answer with an error.
+                    if (inTx) txFailed = true;
+                    track();
+                    if (inTx) txFailed = true;
+                    if (!sender.open()) { inTx = false; txFailed = false; }
+                    if (asRun) awaitCancels();
+                    boolean cancelled = (asRun && wasCancelled(id)) || r.cancelSent;
+                    if (fired.get() && cancelled && SmartWireStatement.cancelText(String.valueOf(err.getMessage())))
+                        mapped = new SQLTimeoutException("the query timeout expired while the driver waited for rows;"
+                            + " the driver cancelled the statement (server: " + err.getMessage() + ")", "57014", err);
+                    else mapped = streamError(err, cancelled);
+                } else if (!r.more) {
+                    // The tags of the statements after the set (for example a COMMIT).
+                    if (track()) txFailed = true;
+                }
+            } finally {
+                if (timer != null) timer.cancel(false);
+                if (asRun) { endRun(id); awaitCancels(); }
+            }
+            return mapped;
+        }
+    }
+
+    private boolean isOpenSession() { return sender.open(); }
+
+    /**
+     * #816 (review of PR #824): Statement.cancel() between two batch reads.
+     * No run is registered then, so cancelRunning finds nothing. When the
+     * open streamed set belongs to st, send the cancel request. sendCancel
+     * waits until the server closes the cancel socket (the cancel is applied),
+     * and nothing else goes out before the drain reads the answer to its
+     * 'Z', so the cancel cannot reach a later statement (#188). The next read
+     * or close of the set reads the rest; next() then throws 57014.
+     */
+    boolean cancelStream(SmartWireStatement st, WireConnection.Result r) throws SQLException {
+        if (wire == null || r == null || closed || !sender.open() || wire.openResult() != r) return false;
+        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
+        r.cancelSent = true;
+        try {
+            warnPlainCancelOnce(wire.isTls());
+            wire.sendCancel();
+            return true;
+        } catch (IOException e) {
+            r.cancelSent = false;
+            throw new SQLException("cancel of the open result set failed: " + e.getMessage(), e);
+        }
+    }
+
+    /** #816: the SQLException for an error that ended a streamed answer. */
+    SQLException streamError(IOException e, boolean cancelled) {
+        String m = String.valueOf(e.getMessage());
+        if (cancelled && SmartWireStatement.cancelText(m))
+            return new SQLException("Query failed: the statement was cancelled (server: " + m + ")", "57014", e);
+        if (e instanceof OutOfMemoryRecovered) return new SQLException("Query failed: " + m, "53200", e);
+        if (e instanceof InternalWireError || isClosed())
+            return new SQLNonTransientConnectionException("Query failed: " + m
+                + (m.contains("the connection is closed") ? "" : "; the connection is closed"), "08006", e);
+        if (serverAnswered(e)) return SqlStates.exception("Query failed: " + m, m, e);
+        return new SQLException("Query failed: " + m, e);
     }
 
     private boolean cancelledCurrentRun() {
@@ -1208,11 +1357,17 @@ final class SmartWireConnection implements Connection {
     }
     @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
     @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
-    @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     /**
-     * #598: the driver has only CLOSE_CURSORS_AT_COMMIT. A request for
-     * HOLD_CURSORS_OVER_COMMIT leaves an SQLWarning, as a createStatement
-     * downgrade does (#349); it was ignored with no word.
+     * #691: the driver reads a result set to its end from memory and keeps it
+     * after commit() and rollback() (live, NPS 7.2 and 11.2: 131072 rows read
+     * to the end after a commit in the middle). So it holds cursors over
+     * commit, and says so. Before, it reported CLOSE_CURSORS_AT_COMMIT.
+     */
+    @Override public int getHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
+    /**
+     * #598, #691: the driver has only HOLD_CURSORS_OVER_COMMIT. A request for
+     * CLOSE_CURSORS_AT_COMMIT leaves an SQLWarning, as a createStatement
+     * downgrade does (#349).
      */
     @Override public void setHoldability(int h) throws SQLException {
         checkOpen();
@@ -1225,11 +1380,13 @@ final class SmartWireConnection implements Connection {
     /** #400: the text that the driver sends for a SQL text with JDBC escapes. */
     @Override public String nativeSQL(String sql) throws SQLException { checkOpen(); return Escapes.translate(sql); }
     /**
-     * #349: the driver supports no client info property (NPS has no place
-     * for one). JDBC requires SQLClientInfoException for an unknown name;
-     * before, the value was dropped in silence.
+     * #349: an unknown client info name throws SQLClientInfoException; the
+     * value was dropped in silence before. #691: ApplicationName is the
+     * session's CLIENT_APPLICATION_NAME, the same row as the URL property
+     * ApplicationName (#381), with the same value check. Pools set it here.
      */
     @Override public void setClientInfo(String name, String value) throws SQLClientInfoException {
+        if (APP_INFO.equalsIgnoreCase(name)) { setApplicationName(value); return; }
         java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
         failed.put(String.valueOf(name), ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
         throw new SQLClientInfoException("setClientInfo: the driver supports no client info property ('" + name + "')",
@@ -1238,12 +1395,41 @@ final class SmartWireConnection implements Connection {
     @Override public void setClientInfo(Properties properties) throws SQLClientInfoException {
         if (properties == null || properties.isEmpty()) return;
         java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
-        for (String n : properties.stringPropertyNames()) failed.put(n, ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        for (String n : properties.stringPropertyNames()) if (!APP_INFO.equalsIgnoreCase(n)) failed.put(n, ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        if (failed.isEmpty()) {   // #691: JDBC: set all or none
+            for (String n : properties.stringPropertyNames()) setApplicationName(properties.getProperty(n));
+            return;
+        }
         throw new SQLClientInfoException("setClientInfo: the driver supports no client info property " + failed.keySet(),
             "HY024", failed);
     }
-    @Override public String getClientInfo(String name) { return null; }
-    @Override public Properties getClientInfo() { return new Properties(); }
+    @Override public String getClientInfo(String name) throws SQLException {
+        checkOpen();
+        return APP_INFO.equalsIgnoreCase(name) ? applicationName : null;   // #691
+    }
+    @Override public Properties getClientInfo() throws SQLException {
+        checkOpen();
+        Properties p = new Properties();
+        String a = applicationName;
+        if (a != null) p.setProperty(APP_INFO, a);   // #691
+        return p;
+    }
+
+    /** #691: SET CLIENT_APPLICATION_NAME through the session-settings row. A null value clears it. */
+    private void setApplicationName(String value) throws SQLClientInfoException {
+        java.util.Map<String, ClientInfoStatus> failed = java.util.Collections.singletonMap(APP_INFO, ClientInfoStatus.REASON_VALUE_INVALID);
+        try {
+            checkOpen();
+            SessionSettings.Row r = SessionSettings.shippedCatalog().lookup(APP_ROW);
+            if (r == null) throw new SQLException("the session-settings catalog has no row " + APP_ROW);
+            String checked = SessionSettings.checkValue(r, value == null ? "" : value, "setClientInfo");
+            metaQuery(SessionSettings.buildSql(r, checked));
+            applicationName = value == null ? null : checked;
+        } catch (SQLException | IOException e) {
+            throw new SQLClientInfoException("setClientInfo(ApplicationName) failed: " + e.getMessage(),
+                e instanceof SQLException && ((SQLException) e).getSQLState() != null ? ((SQLException) e).getSQLState() : "HY000", failed, e);
+        }
+    }
     @Override public int getNetworkTimeout() throws SQLException { checkOpen(); return 0; }
     /**
      * #349: a network timeout is a socket read timeout, and a read timeout
@@ -1279,7 +1465,7 @@ final class SmartWireConnection implements Connection {
         if (isClosed()) throw new SQLException("Connection is closed");
     }
     private static SQLFeatureNotSupportedException unsupported(String what) {
-        return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");
+        return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet", "0A000");   // #688
     }
 
     // ---- prepared statements (client-side injection-safe interpolation) ----
@@ -1290,7 +1476,7 @@ final class SmartWireConnection implements Connection {
     // Result-set type/concurrency/holdability and generated-key hints are
     // accepted and ignored (result sets are forward-only and read-only).
     @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException {
-        PreparedStatement p = prepareStatement(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return p;
+        PreparedStatement p = prepareStatement(sql); downgraded(a, b, ResultSet.HOLD_CURSORS_OVER_COMMIT); return p;
     }
     @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException {
         PreparedStatement p = prepareStatement(sql); downgraded(a, b, c); return p;
@@ -1311,7 +1497,7 @@ final class SmartWireConnection implements Connection {
         return new SmartWireCallableStatement(this, wire, sql);
     }
     @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException {
-        CallableStatement c = prepareCall(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return c;
+        CallableStatement c = prepareCall(sql); downgraded(a, b, ResultSet.HOLD_CURSORS_OVER_COMMIT); return c;
     }
     @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException {
         CallableStatement cs = prepareCall(sql); downgraded(a, b, c); return cs;
@@ -1323,7 +1509,7 @@ final class SmartWireConnection implements Connection {
     /** #403: an empty in-memory Clob or Blob; setClob or setBlob sends its value as text or as x'..'. */
     @Override public Clob createClob() throws SQLException { checkOpen(); return new Lobs.MemClob(""); }
     @Override public Blob createBlob() throws SQLException { checkOpen(); return new Lobs.MemBlob(new byte[0]); }
-    @Override public NClob createNClob() throws SQLException { throw unsupported("createNClob"); }
+    @Override public NClob createNClob() throws SQLException { checkOpen(); return new Lobs.MemClob(""); }   // #688
     @Override public SQLXML createSQLXML() throws SQLException { throw unsupported("createSQLXML"); }
     @Override public Array createArrayOf(String typeName, Object[] elements) throws SQLException { throw unsupported("createArrayOf"); }
     @Override public Struct createStruct(String typeName, Object[] attributes) throws SQLException { throw unsupported("createStruct"); }

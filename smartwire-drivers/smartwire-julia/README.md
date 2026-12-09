@@ -8,6 +8,17 @@ build step, installs where `Pkg.add` cannot reach.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no registry package, and `Pkg.add` and `Pkg.develop` do not work for
+this folder. Load the source file with `include`, and give the full path to it
+when your script is in another folder:
+
+```julia
+include("/path/to/smartwire-drivers/smartwire-julia/src/SmartWire.jl")
+using .SmartWire
+```
+
 ## Quick start
 
 ```julia

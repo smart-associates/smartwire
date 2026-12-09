@@ -111,6 +111,7 @@ jobs:
           python test/maxerrors_477_test.py
           python test/params_476_test.py
           python test/interval_real_475_test.py
+          python test/real_digits_788_test.py
           python test/logdir_513_test.py
           python test/column_info_577_test.py
           python test/auth_error_273_test.py
@@ -121,6 +122,9 @@ jobs:
           python test/unload_datestyle_keepalive_466_test.py
           python test/nofrom_varbinary_672_test.py
           python test/hostile_frames_739_test.py
+          python test/reset_mid_query_744_test.py
+          python test/tls_option_values_751_test.py
+          python test/verify_level_752_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -174,6 +178,7 @@ jobs:
           python test/password_attr_511_test.py
           python test/log_text_495_test.py
           python test/log_default_567_test.py
+          python test/default_port_750_test.py
           python test/log_handler_563_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
@@ -239,8 +244,12 @@ jobs:
           python smartwire-arrow/test/connect_options_55_test.py
           python smartwire-arrow/test/types_443_test.py
           python smartwire-singer/test/numeric_ps_577_test.py
+          python smartwire-singer/test/inclusive_bookmark_811_test.py
+          python smartwire-singer/test/binary_810_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
+          python smartwire-airbyte/test/binary_809_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
+          python smartwire-arrow/test/binary_byteint_808_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -342,6 +351,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/decimal_bind_678_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/interval_read_679_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/commit_error_806_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reserved_words_807_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -484,6 +495,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: ruby smartwire-ruby/test/tls_cert_level_752_test.rb
       - run: ruby smartwire-ruby/test/float_bind_677_test.rb
       # (#665) no-FROM BOOLEAN and VARBINARY match the table path
       - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
@@ -550,6 +563,10 @@ jobs:
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: perl smartwire-perl/test/tls_cert_level_752_test.pl
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: perl smartwire-perl/test/kerberos_text_753_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
@@ -569,6 +586,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
 
   other-runtimes:
     needs: changes
@@ -582,6 +601,8 @@ jobs:
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/values_456_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/nchar_790_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/float_bind_677_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -599,6 +620,9 @@ jobs:
       - run: julia --project=. test/tls_ctx_free_196_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: julia --project=. test/tls_cert_level_752_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -665,7 +689,14 @@ jobs:
       - run: elixir test/multistmt_counts_716_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/port_range_755_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: elixir test/tls_cert_level_752_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: elixir test/kerberos_text_753_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
@@ -686,12 +717,16 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/nonfinite_793_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/timestamp_micro_791_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/float_bind_677_test.R
         working-directory: smartwire-drivers/smartwire-r
@@ -712,4 +747,7 @@ jobs:
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/unload_datestyle_466_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: Rscript test/kerberos_text_753_test.R
         working-directory: smartwire-drivers/smartwire-r

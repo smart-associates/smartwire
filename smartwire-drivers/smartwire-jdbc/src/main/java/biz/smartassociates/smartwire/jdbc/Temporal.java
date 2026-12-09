@@ -60,11 +60,30 @@ final class Temporal {
         return java.time.LocalDateTime.of(f.year, f.month, f.day, f.hour, f.minute, f.second, f.nano);
     }
 
-    /** The instant of the fields in zone tz. Strict: a field out of range throws IllegalArgumentException. */
+    /**
+     * The instant of the fields in zone tz. A field out of range (February 30,
+     * hour 25) throws IllegalArgumentException.
+     *
+     * #792: NPS TIMESTAMP has no zone, so a stored value can fall in a
+     * daylight-saving gap of tz (2024-03-31 02:30 in Europe/Paris). The strict
+     * calendar threw on it, and the row could not be read. The fields are now
+     * checked in UTC, which has no gap, and the instant comes from a lenient
+     * calendar in tz. In a gap the lenient calendar shifts the time forward
+     * by the gap (02:30 gives 03:30 CEST), the same as the JDK
+     * Timestamp.valueOf(LocalDateTime) and pgjdbc. getObject(c,
+     * LocalDateTime.class) does not use this method and stays exact.
+     */
     private static long millis(int year, int month, int day, int h, int mi, int s, int ms, TimeZone tz) {
-        GregorianCalendar g = new GregorianCalendar(tz);
+        set(new GregorianCalendar(UTC), false, year, month, day, h, mi, s, ms).getTimeInMillis();
+        return set(new GregorianCalendar(tz), true, year, month, day, h, mi, s, ms).getTimeInMillis();
+    }
+
+    private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
+
+    private static GregorianCalendar set(GregorianCalendar g, boolean lenient,
+                                         int year, int month, int day, int h, int mi, int s, int ms) {
         g.clear();
-        g.setLenient(false);
+        g.setLenient(lenient);
         g.set(Calendar.ERA, year <= 0 ? GregorianCalendar.BC : GregorianCalendar.AD);
         g.set(Calendar.YEAR, year <= 0 ? 1 - year : year);
         g.set(Calendar.MONTH, month - 1);
@@ -73,7 +92,7 @@ final class Temporal {
         g.set(Calendar.MINUTE, mi);
         g.set(Calendar.SECOND, s);
         g.set(Calendar.MILLISECOND, ms);
-        return g.getTimeInMillis();
+        return g;
     }
 
     private static TimeZone zone(Calendar cal) { return cal == null ? TimeZone.getDefault() : cal.getTimeZone(); }

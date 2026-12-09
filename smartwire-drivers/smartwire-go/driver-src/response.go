@@ -148,7 +148,9 @@ var errConnBusy = errors.New("pq: connection busy: close the open rows first")
 // Is makes errors.Is(err, ErrInFailedTransaction) true for the two errors of
 // a failed transaction (SQLSTATE 25P02 and 40000).
 func (err *Error) Is(target error) bool {
-	return target == ErrInFailedTransaction && (err.Code == "25P02" || err.Code == "40000")
+	// A server error (#817) never is a driver-made failed-transaction error,
+	// even if a rule row maps its text to 40000.
+	return target == ErrInFailedTransaction && !err.hasRaw && (err.Code == "25P02" || err.Code == "40000")
 }
 
 // firstKeyword returns the first SQL word of q in upper case. It skips white
@@ -450,7 +452,7 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 				cn.txnStatus = txnStatusInFailedTransaction
 			}
 			if cn.respErr == nil {
-				cn.respErr = errors.New(msg)
+				cn.respErr = newServerError(msg)
 			}
 		case 'l':
 			if err := cn.xferTable(); err != nil {

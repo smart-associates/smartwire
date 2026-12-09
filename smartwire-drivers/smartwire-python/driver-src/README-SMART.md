@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.61`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.62`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.61-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.62-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.62 (December 2026) — the default port is 5480 (#750)
+
+- #750: `connect()` had `port=5432`, the PostgreSQL port. A call or a SQLAlchemy URL without a port gave `InterfaceError: ('communication error', ConnectionRefusedError(111, ...))` on every NPS appliance. Now the default is 5480, the NPS port. Code that passes `port` is not affected. Upstream: nzpy 1.17 has `port=5432`.
 
 ## smart.61 (December 2026) — malformed server frames raise an error (#739)
 
@@ -356,7 +360,7 @@ offline probe before and after:
 - **bytes parameters are hex-encoded.** They were interpolated RAW into
   `x'...'`: a 0x27 byte closed the literal (direct SQL injection) and a 0x00
   byte truncated the statement on the wire, bypassing the NUL guard.
-- **No silent TLS downgrade.** `security_level=3` now fails closed when the
+- **No silent TLS downgrade.** `securityLevel=3` now fails closed when the
   server (or an on-path attacker) answers 'N'; a broken TLS configuration
   (e.g. an unreadable ca_certs pin file) raises instead of silently retrying
   in cleartext when verification was configured.

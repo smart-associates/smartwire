@@ -816,6 +816,100 @@ functions first count rows in `_V_OBJECT` (`nzpyida/statistics.py` lines 716
 and 839). A normal user cannot read it, so the call failed. Each check now
 calls the function with constant arguments, which every user may do.
 
+**A float parameter with a large exponent cannot be bound (nzpy).** `execute`
+renders each parameter that is not a string, bytes, `None` or a date type with
+`str(arg)` and no cast (`nzpy/core.py` line 1794). A `float` such as
+`1.2345678901234567e+38` therefore reaches NPS as a bare number. NPS reads it as
+a NUMERIC constant first and refuses it with `make_const: numeric value out of
+range`. A short value such as `1e+300` is stored, so the defect depends on the
+digits and the exponent together. We measured the error on NPS 7.2 and
+NPS 11.2 with our build, which sent the same text. The driver now sends every
+float as `CAST('<repr>' AS DOUBLE PRECISION)`. The stored value reads back bit
+for bit. This fix is in 0.2.9.
+
+**A failed `executemany` hides the sets that ran (nzpy).** `executemany` calls
+`execute` once for each parameter set, and it sets `rowcount` only after the
+loop (`nzpy/core.py` lines 818-836). When set 3 fails, the exception leaves
+`rowcount` at -1. Under autocommit, sets 1 and 2 are already committed, and the
+caller cannot learn how many rows landed. A retry of the whole batch then
+inserts duplicates. The driver now reports the sets that ran before the failure
+and sets `rowcount` to their rows. This fix is in 0.2.9.
+
+**Malformed server frames read as good data (nzpy).** `handle_DATA_ROW` reads
+each value length from the row and uses it with no check against the row body
+(`nzpy/core.py` lines 2538-2563). A length word of 0 moves the read position
+back by 4 bytes. A length that is larger than the body gives a short value. A
+row with extra values loses them in silence, and a row with too few values
+raises a raw `struct.error`. `handle_messages` looks up each message type in a
+table (lines 2569-2575), so an unknown type raises a raw `KeyError`. It stops at
+the first `Z`, so a second `Z` stays in the stream, and the next query reads
+the answer of the query before it. The parser abort `x` only logs a warning
+(lines 1933-1935), so a failed external-table load returned with no error. We
+ran these frames against a fake server on our build before the fix. The driver
+now closes the connection with `ConnectionClosedError` for each frame whose
+read position is unknown. A parser abort raises `OperationalError` after the
+`Z`. This fix is in 0.2.9.
+
+**Go: the default port is 5432 (nzgo).** `connector.go` line 52 sets
+`o["port"] = "5432"`, but `doc.go` line 94 says "default is 5480". A caller who
+leaves out the port sends the login to whatever listens on 5432, often a
+PostgreSQL server. On both appliances the connect failed with "connection
+refused". The default is now 5480. Python had the same gap: `connect()` in
+`nzpy/__init__.py` line 49 has `port=5432`. It is now 5480, and nzalchemy and
+nzpyida follow because they pass no port. This fix is in 0.2.9. The check on
+NPS 7.2 is still owed for Go.
+
+**Go: an empty `sslrootcert` turns verification off (nzgo).** In the
+`require` mode, the code looks for the file with `os.Stat` and deletes the key
+when that fails (`ssl.go` lines 55-60). An empty value therefore reads as "no
+root certificate", and the mode keeps `InsecureSkipVerify` on. A DSN built from
+a template with an unset variable, with `securityLevel=3` and
+`sslrootcert=''`, connected with TLS and no verification on both appliances.
+`sslCertificateAuthority` also loads a certificate only when the value is not
+empty (line 157). The driver now refuses an empty or blank `sslrootcert` before
+any network I/O. This fix is in 0.2.9. The check on NPS 7.2 is still owed.
+
+**Go: every connection rewrites the process-wide logger (nzgo).** `parseOpts`
+calls `elog.Initialize` for each new connection (`conn.go` line 733).
+`Initialize` writes the global fields and re-points the global `Debug`, `Info`
+and `Fatal` loggers (`logger.go` lines 27, 49-52 and 102-113). Each log call
+also sets the prefix of the shared logger (lines 135-179). With 16 goroutines on
+one pool, the race detector reported 25 races. A second pool with default
+settings switched off the file log of the first pool. In the other direction, a
+pool that asked for no log wrote its SQL text to a file as soon as another pool
+asked for INFO. The driver now guards the logger with a lock, puts the prefix
+into the line, keeps the first explicit setting and refuses a later different
+one with an error. This fix is in 0.2.9. A live run with two pools is still
+owed.
+
+**SQLAlchemy: nine NPS keywords are not quoted (nzalchemy).** The identifier
+preparer uses the set `RESERVED_WORDS` (`nzalchemy/base.py` lines 110-214 and
+662). The set lacks `dec`, `exclude`, `first`, `last`, `nulls`, `minus`,
+`partition`, `rows` and `range`. NPS refuses each of them as a bare column
+name. `CREATE TABLE t (id BIGINT, dec VARCHAR(10))` failed with "expecting an
+identifier found a keyword", and so did every ORM model, reflected table and
+pandas `to_sql` with such a column. We measured the keyword list of NPS 7.2 and
+NPS 11.2 with `CREATE TABLE (word INT)`. The dialect now has a data set of 54
+extra words, and it quotes them. This fix is in 0.2.9. The check on NPS 7.2 of
+the pandas path is still owed.
+
+**SQLAlchemy: a `Decimal` loses digits on INSERT (nzalchemy).** `NetezzaDialect`
+does not set `supports_native_decimal` (`nzalchemy/base.py` lines 753-775), and
+the SQLAlchemy default is false. SQLAlchemy then binds a `Decimal` as a Python
+`float`. A `NUMERIC(18,0)` key such as `123456789012345678` or a
+`NUMERIC(38,10)` amount with more than 15 to 17 digits reached NPS rounded,
+with no error and no warning. The same values written through the driver
+directly were exact. The dialect now keeps the `Decimal`. We read the values
+back as text on NPS 7.2 and NPS 11.2. This fix is in 0.2.9.
+
+**SQLAlchemy: an Interval column returns text (nzalchemy).** The dialect
+defines `INTERVAL` as a plain type with no result processor
+(`nzalchemy/base.py` lines 297-298 and 317). A write of a `timedelta` worked,
+but the read returned a string such as `'3 days 04:00:00'`. The dialect now
+returns a `timedelta`, including negative parts and fractions. An interval with
+a year or a month has no fixed length, so that read raises `ValueError` and does
+not guess. This fix is in 0.2.9.
+
 ## 4. Performance
 
 We did not set out to make these drivers faster. The wire protocol and the
@@ -1169,6 +1263,36 @@ and the javadoc jar and signs them with GPG.
   `localDataDir`.
 - *Multi-statement update count.* `executeUpdate` of a text with several
   statements returns the total of its INSERT, UPDATE and DELETE statements.
+
+**Four more defects fixed in 0.2.9.** These are defects of our own driver.
+- *Hostile server answers gave wrong rows.* A row with more values than its
+  descriptor lost the extra value. A second row descriptor before the end of
+  the first result replaced it, and the first rows vanished. A duplicate `Z`
+  stayed in the stream, so every later query got the answer of the query
+  before it. Each of the three cases now throws SQLSTATE 08006 and closes the
+  connection. An offline test with a fake server proves it. A live run to show
+  that NPS never sends bytes after a `Z` is still owed.
+- *A NOT NULL column read as nullable.* The catalog sends `ATTNOTNULL` as a
+  boolean, and our own earlier change made its text `true`. Two places still
+  compared with `t`. `isNullable` and the NULLABLE and IS_NULLABLE columns of
+  `getColumns` therefore said "nullable" for a NOT NULL column. They now accept
+  both forms. We checked this live on both appliances.
+- *Geometry came back as text, and a DST gap threw.* `getObject` of an
+  ST_GEOMETRY column returned a String with one character per byte. It now
+  returns `byte[]`, the same bytes as `getBytes`, and the metadata names the
+  column type. A TIMESTAMP inside a daylight-saving gap of the JVM zone, for
+  example `2024-03-31 02:30:00` in `Europe/Paris`, made `getTimestamp` and
+  `getObject` throw. It now moves forward by the gap, as `Timestamp.valueOf`
+  does. An invalid date such as 2024-02-30 still throws SQLSTATE 22007. We read
+  both live on NPS 7.2 and NPS 11.2.
+- *A result was held whole in memory.* A SELECT of 1,000,000 narrow rows ran
+  out of memory at a heap of 64 MB, and `setFetchSize` was only a hint. A
+  result set now reads its rows from the socket in batches of the fetch size,
+  1000 rows by default. An error after some rows comes from `next()` after those
+  rows, with its SQLSTATE. A close before the end reads the rest of the answer
+  and drops it, and the socket never closes in the middle of an answer.
+  `Statement.cancel()` and the query timeout still send a cancel. A second
+  statement on the connection reads the open result into memory first.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a

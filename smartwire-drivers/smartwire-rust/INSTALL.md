@@ -20,34 +20,39 @@ instead — this INSTALL.md covers the OS packages (rpm/deb/pkg/msi).
 
 ## 3. Install
 
+The file names in the `installers/` folder of the repository start with the
+platform: `redhat_fedora-` for rpm, `ubuntu_debian-` for deb, `macos-` for pkg
+and `windows-` for msi. In the commands below, `<version>` is the version in
+the name of the file that you have. Run `ls installers/` to see it.
+
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-rust-0.2.8.rpm
+sudo rpm -i redhat_fedora-smartwire-rust-<version>.rpm
 ```
 
-Expected: exit code 0. Verify: `rpm -ql smartwire-rust` lists exactly
-`/usr/local/lib/libsmartwire_rs.so`.
+Expected: exit code 0. Verify: `rpm -ql smartwire-rust` lists `/usr/local/lib/libsmartwire_rs.so`, the two
+setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
 
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-rust-0.2.8.deb
+sudo dpkg -i ubuntu_debian-smartwire-rust-<version>.deb
 ```
 
-Expected: `Setting up smartwire-rust (0.1.0) ...`. Verify with
+Expected: `Setting up smartwire-rust (<version>) ...`. Verify with
 `dpkg -L smartwire-rust`.
 
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-rust-0.2.8.pkg -target /
+sudo installer -pkg macos-smartwire-rust-<version>.pkg -target /
 ```
 
 ### MSI (Windows)
 
 ```powershell
-msiexec /i smartwire-rust-0.2.8.msi /qn /norestart /l*v install.log
+msiexec /i windows-smartwire-rust-<version>.msi /qn /norestart /l*v install.log
 ```
 
 Expected exit code `0` (or `3010` — reboot required; see the JDBC driver's
@@ -83,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = Connection::connect(&ConnectOpts::new(
         "your-appliance-host", "DEVELOPMENT", "admin", "yourpassword"))?;
 
-    let rows = conn.query("SELECT CURRENT_DB, CURRENT_USER")?.unwrap();
+    let rows = conn.query("SELECT CURRENT_CATALOG, CURRENT_USER")?.unwrap();
     for row in &rows.rows {
         println!("{:?} / {:?}", row[0], row[1]);
     }

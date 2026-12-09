@@ -206,9 +206,17 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
   return the total row count of its INSERT, UPDATE, DELETE and MERGE
   statements (#635). For example, `INSERT` 3 rows and `UPDATE` 2 rows
   return 5. A text with no such statement returns the count of its last
-  statement. `execute()`, `getUpdateCount()` and `getMoreResults()` still
+  statement, for example 0 for a text of DDL only. A text with a statement
+  that returns rows throws SQLSTATE 07000; use `execute()` for it.
+  `execute()`, `getUpdateCount()` and `getMoreResults()` still
   give one count for each statement, as JDBC specifies.
 - `setAutoCommit(true)` commits an open transaction.
+- The driver reads dates and timestamps only in the ISO style that it sets
+  at login (#478). SQL `SET DATESTYLE` to another style, for example
+  `SET DATESTYLE TO 'EUROPEAN'`, and `RESET DATESTYLE` throw SQLSTATE 0A000.
+  Nothing is sent to the server. `SET DATESTYLE TO ISO` runs. Use `TO_CHAR`
+  to format a date in SQL. The allowed styles come from the `datestyle` row
+  of `session-settings.json`.
 - Closing the connection with an open transaction rolls it back.
 - NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
   accepts the lower levels and runs them as SERIALIZABLE, as JDBC allows.
@@ -219,8 +227,9 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
-silent wrong answer. The current edges are scrollable cursors and updatable
-result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
+silent wrong answer. The main edges are scrollable cursors and updatable
+result sets. Each other method that is not implemented throws
+`SQLFeatureNotSupportedException` with the method name. Batches (`addBatch`, `executeBatch`) run one statement at a
 time by default. For a large INSERT batch, see the opt-in fast path below.
 
 - **REAL denormals.** NPS accepts no SQL text form of a REAL denormal, for
@@ -244,6 +253,46 @@ time by default. For a large INSERT batch, see the opt-in fast path below.
   (`0.3333333333333333`). To keep all digits, store the value in a DOUBLE
   PRECISION column and read it from there. A cast to NUMERIC does not help:
   the cast also gives 14 digits (`0.33333333333333000000`).
+
+## Large results stream (#816)
+
+A result set reads its rows from the socket as `next()` advances, in
+batches of the fetch size. The default batch is 1000 rows. Set another size
+with `Statement.setFetchSize` or `ResultSet.setFetchSize`. Measured with a
+fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
+
+- The result set is `TYPE_FORWARD_ONLY`. The driver changes a request for a
+  scrollable type to `TYPE_FORWARD_ONLY` and adds a warning to the connection.
+- When you close a result set or its statement before the last row, the
+  driver reads the rest of the answer and drops it. It never sends a cancel
+  for a close (#828), and it never closes the socket in the middle of an
+  answer, because that restarts NPS 7.2 (#188). The time of the close grows
+  with the unread rows. To stop a large query, use `LIMIT`,
+  `Statement.setMaxRows` or `Statement.cancel()`.
+- `Statement.cancel()` also works between two `next()` calls. The driver
+  sends the cancel, and the next `next()` throws SQLSTATE 57014.
+- When a second statement runs on the connection while a result set is
+  open, the driver first reads the rest of the open set into memory. The
+  open set stays readable. Memory then grows with the rest of that set, as
+  in releases before #816.
+- An error that the server sends after some rows (for example a division by
+  zero in row 300) comes from `next()` after those rows, with its SQLSTATE.
+  It never reads as the end of the set.
+- Only one row set of an SQL text streams. In a text with several
+  statements, the driver reads each result after the streamed set whole.
+- `Connection.close()` reads the rest of an open set before it closes the
+  socket.
+- The return row of a `CallableStatement` does not stream.
+- `Statement.setQueryTimeout` applies to the execute and to EACH later
+  batch read on its own. One read can wait up to the timeout. The total
+  time of many batch reads can be longer. The time of your code between
+  two `next()` calls never counts, so a slow reader of a finished query
+  reads every row. A server stall in one batch read times out with
+  SQLSTATE 57014. In `executeBatch`, the deadline of the batch stays the limit.
+- Do not use one Connection from two threads at the same time. The rows
+  of an open result set are not safe for use by two threads.
+- The server error text stays unchanged in the message. The SQLSTATE is a
+  separate field (`SQLException.getSQLState()`).
 
 ## Result types for Spark and other frameworks (#544, #506)
 
@@ -400,7 +449,9 @@ driver, and its protocol behaviour was verified against IBM's published
 nzgo and nzpy drivers.
 
 > **Not yet published.** No jar has been released to Maven Central or
-> anywhere else, and the published artifact coordinates are not yet fixed.
+> anywhere else. The pom declares the coordinates
+> `biz.smartassociates:smartwire-jdbc` and the module name
+> `biz.smartassociates.smartwire.jdbc`.
 
 ---
 
