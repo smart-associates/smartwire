@@ -18,8 +18,7 @@ def decode(ftype, raw, text=True):
     d = object.__new__(sa._Dbos)
     d.nulls_allowed, d.fixed_fields_size, d.num_fields = 0, 2 + len(raw), 1
     d.ftype, d.fsize, d.foffset, d.fphys, d.ffixed = [ftype], [len(raw)], [2], [0], [True]
-    if hasattr(d, "text_values"):
-        d.text_values = text
+    d.text_values, d.type_error = text, None
     rec = b"\0\0" + raw
     return d.decode(struct.pack(">i", len(rec)) + rec, 1)[0]
 
