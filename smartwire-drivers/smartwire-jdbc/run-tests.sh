@@ -114,6 +114,9 @@ LIVE_TESTS=(
   "MetaE2E:SMARTWIRE_TEST_HOSTS"
   "biz.smartassociates.smartwire.jdbc.Escape400E2E:SMARTWIRE_TEST_HOSTS"
   "biz.smartassociates.smartwire.jdbc.Read792E2E:SMARTWIRE_TEST_HOSTS"
+  # #816: streamed result sets, early close, a second statement while a set is open.
+  # The 1,000,000-row check is by hand on NPS 11.2 only: java -Xmx64m ... Stream816E2E big
+  "biz.smartassociates.smartwire.jdbc.Stream816E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
