@@ -411,6 +411,13 @@ module SmartWire
                      local_data_dir: nil, require_forward_secrecy: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+      # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
+      # 4464) or as a raw SocketError, so the login went to another service.
+      # Refuse it here, before any network I/O. A String is refused too.
+      unless port.is_a?(Integer) && port.between?(1, 65_535)
+        raise Error, "port must be an Integer from 1 to 65535, got #{port.inspect}; nothing was sent"
+      end
+
       # (#257) Refuse a bad value before any network I/O.
       [[:tcp_keepalive_idle, tcp_keepalive_idle, 32_767], [:tcp_keepalive_interval, tcp_keepalive_interval, 32_767],
        [:tcp_keepalive_count, tcp_keepalive_count, 127]].each do |name, v, top|
