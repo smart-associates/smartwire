@@ -239,7 +239,8 @@ def test_rowcount_per_statement():
     cur.execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); "
                 "SELECT 9 AS a")
     assert cur.description is None
-    assert cur.rowcount == 1, cur.rowcount
+    # #635: execute() gives the total of the DML statements (1 + 1).
+    assert cur.rowcount == 2, cur.rowcount
     try:
         cur.fetchall()
     except core.ProgrammingError:
@@ -250,7 +251,7 @@ def test_rowcount_per_statement():
     assert cur.nextset() and _names(cur) == ["A"] and cur.rowcount == -1
     assert _rows(cur) == [[9]]
     assert cur.nextset() is None
-    print("ok   rowcount is per statement (1, 1, -1), not the sum 2")
+    print("ok   rowcount: total 2 after execute, then 1, -1 per set (#635)")
 
 
 def test_empty_set_keeps_its_place():
