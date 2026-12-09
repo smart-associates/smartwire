@@ -753,7 +753,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #226: NewConnector checks this too; a Connector made in another way
 	// must not reach the dial with an unknown key, an invalid sslmode or
 	// securityLevel, or a root certificate that does not exist.
-	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkRootCert} {
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert} {
 		if err = check(o); err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
@@ -3834,8 +3834,16 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		}
 		res, err = cn.Conn_processAuthResponse() //process server response
 
+	case AUTH_REQ_KRB4, AUTH_REQ_KRB5:
+		// #531: the text was "Unknown authentication response: 2". NPS asks
+		// for Kerberos for a Kerberos user, and also for a user that does
+		// not exist, so the text names both causes.
+		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login (authentication code %d), "+
+			"which the smartwire Go driver does not support (see the Kerberos section of the smartwire-go README); "+
+			"NPS also asks for it when the user does not exist on the server", code)
+		res = false
 	default:
-		err = elog.Fatalf(chopPath(funName()), "Unknown authentication response: %d", code)
+		err = elog.Fatalf(chopPath(funName()), "unsupported authentication method (code %d) requested by the server", code)
 		res = false
 	}
 	if err != nil {
