@@ -24,6 +24,12 @@ c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
 n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 ```
 
+## BOOLEAN and VARBINARY with no FROM (#665)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a binary String of the raw bytes. A
+VARBINARY text that is not `X'<hex>'` raises `SmartWire::Error`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

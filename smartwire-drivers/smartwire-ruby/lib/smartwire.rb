@@ -707,7 +707,7 @@ module SmartWire
             incl = body[pos, 4].unpack1('l>')
             pos += 4
             # on our UTF-8 session every 'D'-format value is UTF-8
-            row[i] = body[pos, incl - 4].force_encoding('UTF-8')
+            row[i] = text_row_value(body[pos, incl - 4].force_encoding('UTF-8'), res.columns[i].oid)
             pos += incl - 4
           end
           res.rows << row
@@ -1804,6 +1804,23 @@ module SmartWire
 
     def read_i32 = read_n(4).unpack1('l>')
     def read_body = read_n(read_i32)
+
+    # (#665) The text row path (a query with no FROM) must give the value the
+    # table path gives for the same type. NPS sends BOOLEAN as t/f and
+    # VARBINARY (OID 2568, and 2569 for a hex literal) as the text X'00FF'.
+    # A VARBINARY text in another form raises: wrong bytes must never look
+    # like data.
+    def text_row_value(text, oid)
+      case oid
+      when 16 then { 't' => 'true', 'f' => 'false' }.fetch(text, text)
+      when 2568, 2569
+        m = /\A[Xx]'((?:\h\h)*)'\z/.match(text)
+        raise Error, "VARBINARY text is not X'..': #{text[0, 40].inspect}" unless m
+
+        [m[1]].pack('H*')
+      else text
+      end
+    end
 
     # ---- Kerberos -------------------------------------------------------
     # ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange below, each
