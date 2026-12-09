@@ -90,6 +90,13 @@ holds the local reason and the server text.
 DOUBLE PRECISION and REAL values come back as the shortest text that reads
 back as the same number (up to 17 and 9 significant digits).
 
+## BOOLEAN and VARBINARY with no FROM (#663)
+
+A query with no FROM clause gives the same value as the table path. BOOLEAN
+is `true` or `false`, not `t` or `f`. VARBINARY is the raw bytes, not the
+text `X'00FF'`: read them with `smartwire_value_len()`. A VARBINARY text that
+is not `X'<hex>'` is a protocol error.
+
 ## TLS floor (#179)
 
 The library offers TLS 1.2 and later only, at OpenSSL security level 1. Both

@@ -190,6 +190,12 @@ Offline test: `php -d ffi.enable=1 test/multi_result_test.php`. Live test:
 `test/multi_result_e2e.php` with `SMARTWIRE_TEST_HOSTS`, `SMARTWIRE_TEST_USER`,
 `SMARTWIRE_TEST_PASSWORD` and `SMARTWIRE_TEST_DB`.
 
+## BOOLEAN and VARBINARY with no FROM (#664)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `'true'` or `'false'`, VARBINARY is the raw byte string. The fix is in
+libsmartwire (#663), so it needs a libsmartwire with that fix.
+
 ## Errors instead of lost data (#235)
 
 - Every call after `close()` throws `SmartWireException: connection closed`.

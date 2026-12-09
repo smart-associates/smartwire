@@ -812,8 +812,28 @@ sw_query_multi <- function(con, sql) {
     warning("smartwire: the statement ended before the cancel (", st$cancelled,
             ") took effect; its result stands", call. = FALSE)
   }
-  if (!is.null(err)) stop(.sw_error(err, st$results, st$err_sqlstate))
+  if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st$results),
+                                    st$results, st$err_sqlstate))
   st$results
+}
+
+# (#716) When statement k of a text fails after statements 1..k-1 ran, the
+# message must name k and say if the earlier statements are committed. The
+# caller reads the message, not the `results` field, and "ERROR: value too
+# large" alone hides that rows are already in the table (autocommit) or are
+# still open in a transaction. A failure of the first statement keeps its
+# message: nothing ran before it.
+.sw_batch_note <- function(err, con, results) {
+  n <- length(results)
+  if (n == 0L) return(err)
+  rows <- sum(vapply(results, function(r)
+    if (is.numeric(r$update_count) && r$update_count > 0) r$update_count else 0, 0))
+  state <- if (!isTRUE(con$in_tx)) "committed"
+           else if (isTRUE(con$tx_failed)) "not committed, the transaction is aborted: send ROLLBACK"
+           else "not committed, the transaction is open"
+  paste0(err, "; statement ", n + 1L, " failed; statement",
+         if (n > 1L) paste0("s 1-", n) else " 1", " ran (", rows, " row",
+         if (rows != 1) "s", ") and ", if (n > 1L) "are " else "is ", state)
 }
 
 # (#255) The first keyword of the statement that the next tag answers, or NA
@@ -953,6 +973,24 @@ sw_query_multi <- function(con, sql) {
     NULL
   })
 
+# (#669) The text row path (a query with no FROM) must give the value the
+# table path gives for the same type. NPS sends BOOLEAN as t/f; the table path
+# gives true/false. NPS sends VARBINARY (OID 2568, and 2569 for a hex literal)
+# as the text X'00FF'; the table path gives lower-case hex text ("00ff") as R
+# strings cannot hold a NUL byte (#454). A VARBINARY text in another form is an
+# error: wrong bytes must never look like data.
+.sw_text_row_value <- function(s, oid) {
+  if (oid == 16L) {
+    if (identical(s, "t")) return("true")
+    if (identical(s, "f")) return("false")
+  } else if (oid == 2568L || oid == 2569L) {
+    if (!grepl("^[Xx]'([0-9A-Fa-f]{2})*'$", s))
+      stop(sprintf("VARBINARY text is not X'..': %s", substr(s, 1L, 40L)), call. = FALSE)
+    return(tolower(substr(s, 3L, nchar(s) - 1L)))
+  }
+  s
+}
+
 # One standard message of an answer. 'Z' only marks the end: the caller
 # raises errors after the loop, outside the held interrupts.
 .sw_handle <- function(con, st, ch, body) {
@@ -1003,7 +1041,7 @@ sw_query_multi <- function(con, sql) {
         v <- if (incl > 4L) body[p:(p + incl - 5L)] else raw(0)
         p <- p + incl - 4L
         # on our UTF-8 session every 'D'-format value is UTF-8
-        row[i] <- .r_utf8(v)
+        row[i] <- .sw_text_row_value(.r_utf8(v), st$oids[i])
       }
     }
     row
@@ -1196,7 +1234,19 @@ sw_query_params <- function(con, sql, params) {
   # the caller's template and form a '--' comment ("100-?" with -1).
   # (#455) format() keeps 7 digits only: 0.123456789012345 became 0.1234568.
   # A double goes as the shortest text that reads back as the same double.
-  if (is.numeric(v)) return(paste0(" ", if (is.integer(v)) format(v) else .trim_float(v)))
+  if (is.integer(v)) return(paste0(" ", format(v)))
+  if (is.numeric(v)) {
+    # #677: NPS reads a bare number as NUMERIC first. A double with 17 digits
+    # and a large or small exponent (1.2345678901234567e+38, the largest and
+    # smallest double) then fails with "make_const: numeric value out of
+    # range". The cast sends the shortest round-trip text to the float8
+    # input, which reads it back bit for bit. JDBC does the same
+    # (#268/#358). R writes 5 as a double, not an integer, and a template
+    # such as LIMIT ? or WHERE id = ? needs a plain number there. So a whole
+    # number below 1e15 stays bare: it is exact as NUMERIC and as a double.
+    if (v == round(v) && abs(v) < 1e15) return(paste0(" ", .trim_float(v)))
+    return(paste0(" CAST('", .trim_float(v), "' AS DOUBLE PRECISION)"))
+  }
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 
