@@ -44,6 +44,8 @@ public class Conn828E2E {
                         if (tx) c.setAutoCommit(false);
                         Statement s = c.createStatement();
                         s.setFetchSize(100);
+                        // Review of #833: a row written in the open transaction must not survive the close.
+                        if (tx) s.executeUpdate("INSERT INTO t828c_n VALUES (5000)");
                         ResultSet rs = s.executeQuery("SELECT x FROM t828c_n ORDER BY x");
                         int got = 0;
                         while (got < 10 && rs.next()) got++;
@@ -54,8 +56,11 @@ public class Conn828E2E {
                     check(l, "Connection.close with an open stream " + mode + " drains without an error in " + ms + " ms ("
                         + (err == null ? "none" : err.getSQLState() + ": " + err.getMessage()) + ")", err == null && ms >= 0);
                     try (Connection c = DriverManager.getConnection(url, p); Statement s = c.createStatement();
-                         ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM t828c_n")) {
-                        check(l, "a new session works after the close " + mode, rs.next() && rs.getInt(1) == 1000);
+                         ResultSet rs = s.executeQuery("SELECT COUNT(*), SUM(CASE WHEN x = 5000 THEN 1 ELSE 0 END) FROM t828c_n")) {
+                        boolean got = rs.next();
+                        check(l, "a new session works after the close " + mode + " and the row of the closed transaction is absent (rows "
+                            + (got ? rs.getInt(1) : -1) + ", rows 5000: " + (got ? rs.getInt(2) : -1) + ")",
+                            got && rs.getInt(1) == 1000 && rs.getInt(2) == 0);
                     }
                 }
             } finally {

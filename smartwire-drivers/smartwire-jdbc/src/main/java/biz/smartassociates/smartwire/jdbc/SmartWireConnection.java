@@ -76,6 +76,9 @@ final class SmartWireConnection implements Connection {
     /** #188 (F2): the cancel plus the drain to 'Z' end within this time from
      *  the start of the cancel; after it the session is closed. Tests shorten it. */
     static volatile long drainDeadlineMs = 10_000;
+    /** #828 (owner decision): the no-data limit of a close drain (URL key
+     *  drainTimeout, default 60 s). It restarts at each read. Tests shorten it. */
+    volatile long drainTimeoutMs = 60_000;
 
     SmartWireConnection(SmartWireDriver.Params p) throws SQLException {
         this(p, new SessionSettings.Sources());
@@ -216,6 +219,7 @@ final class SmartWireConnection implements Connection {
         // that limit, and a connect to a dead host or a silent port hung.
         int loginSeconds = p.loginTimeoutSeconds > 0 ? p.loginTimeoutSeconds : Math.max(0, DriverManager.getLoginTimeout());
         this.wire.loginTimeoutMs = (int) Math.min(Integer.MAX_VALUE, loginSeconds * 1000L);
+        this.drainTimeoutMs = p.drainTimeoutSeconds * 1000L;   // #828
         this.wire.krb5Principal = p.krb5Principal;
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
@@ -669,8 +673,9 @@ final class SmartWireConnection implements Connection {
         // The drain uses a no-data deadline: the socket read timeout restarts
         // at each read, so a long answer that keeps coming is read to its end,
         // but a dead server ends the close with an error, not a hang.
+        // The no-data limit (drainTimeout) is set inside streamMore under the
+        // query lock, so no other thread's read can inherit it (review of #833).
         WireConnection.Result open = wire.openResult();
-        int oldTimeout = open == null ? -1 : wire.setIdleReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1, drainDeadlineMs)));
         SQLException drainErr = null;
         try {
             closeObjects();   // #402: the statements read the rest of their own sets (#816)
@@ -678,16 +683,20 @@ final class SmartWireConnection implements Connection {
             // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
             WireConnection.Result left = wire.openResult();
             if (left != null) streamMore(null, left, WireConnection.RESUME_DISCARD, 0, 0, false);
-            if (open != null && open.failure != null && !wire.isOpen())
-                drainErr = new SQLException("Connection.close(): the server sent no data for " + drainDeadlineMs
-                    + " ms while the driver read the rest of an open result set, or the link broke; the driver"
-                    + " closed the socket (" + open.failure.getMessage() + ")", "08006", open.failure);
+            if (open != null && open.failure != null && !wire.isOpen()) drainErr = drainTimeoutError(open.failure);
         } finally {
-            if (oldTimeout >= 0) wire.setIdleReadTimeout(oldTimeout);
             try { wire.close(); }
             catch (Exception e) { if (drainErr == null) drainErr = new SQLException("Close failed: " + e.getMessage(), e); }
         }
         if (drainErr != null) { LOG.warning(drainErr.getMessage()); throw drainErr; }
+    }
+
+    /** #828: the error of a close drain that hit the no-data limit or a broken link. */
+    SQLException drainTimeoutError(IOException cause) {
+        return new SQLException("the server sent no data for " + drainTimeoutMs / 1000.0 + " s (drainTimeout) while the"
+            + " driver read the rest of an open result set, or the link broke; the driver closed the socket. The server"
+            + " may still run the statement, and it rolls back an open transaction (" + cause.getMessage() + ")",
+            "08006", cause);
     }
 
     /** #402: the open statements of this connection; weak, so a dropped statement is not held. */
@@ -1071,6 +1080,13 @@ final class SmartWireConnection implements Connection {
                     }
                 }), timeoutMs);
             IOException err = null;
+            // #828 (owner decision): a drain (mode DISCARD: ResultSet.close,
+            // Statement.close, Connection.close) has a no-data limit. The
+            // socket read timeout restarts at each read, so a slow answer that
+            // keeps coming ends with no error; a silent server ends the drain.
+            // It is set and reset here, under the query lock, so no other read inherits it.
+            int oldTimeout = mode == WireConnection.RESUME_DISCARD
+                ? wire.setIdleReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1, drainTimeoutMs))) : -1;
             try {
                 wire.resume(r, mode, fetch, keepFrom);
             } catch (OutOfMemoryError e) {
@@ -1079,6 +1095,8 @@ final class SmartWireConnection implements Connection {
                 err = internalWireError(wire, e);
             } catch (IOException e) {
                 err = e;
+            } finally {
+                if (oldTimeout >= 0) wire.setIdleReadTimeout(oldTimeout);
             }
             SQLException mapped = null;
             try {
@@ -1094,6 +1112,7 @@ final class SmartWireConnection implements Connection {
                     if (fired.get() && cancelled && SmartWireStatement.cancelText(String.valueOf(err.getMessage())))
                         mapped = new SQLTimeoutException("the query timeout expired while the driver waited for rows;"
                             + " the driver cancelled the statement (server: " + err.getMessage() + ")", "57014", err);
+                    else if (mode == WireConnection.RESUME_DISCARD && !wire.isOpen()) mapped = drainTimeoutError(err);
                     else mapped = streamError(err, cancelled);
                 } else if (!r.more) {
                     // The tags of the statements after the set (for example a COMMIT).
