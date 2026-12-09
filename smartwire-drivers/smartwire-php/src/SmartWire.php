@@ -277,6 +277,14 @@ final class SmartWire
      */
     private static function connectOpts(array $o, ?string $libPath, string $fallback): self
     {
+        // (#747) The C library took 70000 as 4464 and turned a port of zero or
+        // less into 5480, so the login went to another service. Refuse a bad
+        // port here, before the library loads and before any network I/O.
+        if (!is_int($o['port']) || $o['port'] < 1 || $o['port'] > 65535) {
+            throw new SmartWireException(
+                'port must be an integer from 1 to 65535 (got ' . var_export($o['port'], true)
+                . '); nothing was sent');
+        }
         if (self::$ffi === null) {
             self::$ffi = self::load($libPath ?? self::libraryPath());
         }
