@@ -594,6 +594,17 @@ class Handshake():
                                              "module not available in this "
                                              "python installation")
 
+                    except (FileNotFoundError, PermissionError,
+                            IsADirectoryError) as file_err:
+                        # #446: a ca_certs file that cannot be read raised a
+                        # raw FileNotFoundError. It is a client setting
+                        # error; never fall back to cleartext for it.
+                        self.close_hard()
+                        raise core.InterfaceError(
+                            "TLS setup failed: the ca_certs file %r cannot "
+                            "be read (%s); the connection was closed before "
+                            "authentication" % (ca_certs, file_err)
+                        ) from file_err
                     except ssl.SSLError as ssl_err:
                         # A broken TLS *configuration* (e.g. an unreadable or
                         # malformed ca_certs pin file) must never silently
@@ -869,6 +880,14 @@ class Handshake():
         beresp = _read(1)
         self.log.debug("Got response: %s", beresp)
 
+        if beresp == core.ERROR_RESPONSE:
+            # #446: keep the server's reason (for example "No user name
+            # specified."). Before, the caller saw only "Error in
+            # handshake".
+            error = self._read_handshake_error(_read)
+            self.server_error = error.strip().strip("\x00").strip()
+            self.log.warning("Authentication error: %s", self.server_error)
+            return False
         if beresp != core.AUTHENTICATION_REQUEST:
             self.log.warning("Authentication error")
             return False

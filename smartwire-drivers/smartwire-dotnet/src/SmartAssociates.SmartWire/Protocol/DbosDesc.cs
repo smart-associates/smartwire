@@ -20,6 +20,10 @@ namespace SmartAssociates.SmartWire.Protocol;
 
 internal sealed class DbosDesc
 {
+    // #439: a decoded value is text that the typed getters parse with the
+    // invariant culture. The thread culture must not change it: under ar-SA
+    // int.ToString() puts U+061C before the minus sign, and the parse fails.
+    private static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
     private int _nullsAllowed;
     private int _fixedFieldsSize;
     private int _numFields;
@@ -112,10 +116,10 @@ internal sealed class DbosDesc
             int flen = _size[i];
             row[i] = _type[i] switch
             {
-                NZ_INT1 => ((sbyte)rec[pos]).ToString(),
-                NZ_INT2 => ((short)LeU16(rec, pos)).ToString(),
-                NZ_INT => LeI32(rec, pos).ToString(),
-                NZ_INT8 => LeI64(rec, pos).ToString(),
+                NZ_INT1 => ((sbyte)rec[pos]).ToString(Inv),
+                NZ_INT2 => ((short)LeU16(rec, pos)).ToString(Inv),
+                NZ_INT => LeI32(rec, pos).ToString(Inv),
+                NZ_INT8 => LeI64(rec, pos).ToString(Inv),
                 NZ_DOUBLE => TrimFloat(BitConverter.Int64BitsToDouble(LeI64(rec, pos))
                     .ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
                 NZ_FLOAT => TrimFloat(BitConverter.Int32BitsToSingle(LeI32(rec, pos))
@@ -150,8 +154,11 @@ internal sealed class DbosDesc
     {
         int n = LeU16(rec, pos) - 2;
         var s = Encoding.UTF8.GetString(rec, pos + 2, n);
-        if (type == NZ_NCHAR)         // NCHAR pads to width in CHARS (size is bytes, 4/char)
-            s = s.PadRight(flen / 4);
+        // #528: the size of NCHAR is its width in characters (NCHAR(4) has
+        // size 4, measured on NPS 7.2 and 11.2). Dividing it by 4 padded
+        // 'ab' to 1 character, so the blanks of NCHAR(4) were lost.
+        if (type == NZ_NCHAR)
+            s = s.PadRight(flen);
         return s;
     }
     private static string DecodeBinary(byte[] rec, int pos)
@@ -188,9 +195,9 @@ internal sealed class DbosDesc
     /// <summary>Render an integer scaled by 10^-scale as a plain decimal string.</summary>
     internal static string FormatDecimal(BigInteger v, int scale)
     {
-        if (scale == 0) return v.ToString();
+        if (scale == 0) return v.ToString(Inv);
         bool neg = v.Sign < 0;
-        string abs = BigInteger.Abs(v).ToString().PadLeft(scale + 1, '0');
+        string abs = BigInteger.Abs(v).ToString(Inv).PadLeft(scale + 1, '0');
         int split = abs.Length - scale;
         return (neg ? "-" : "") + abs[..split] + "." + abs[split..];
     }
@@ -200,31 +207,38 @@ internal sealed class DbosDesc
     private static string FmtTime(long micros)
     {
         long s = micros / 1_000_000, frac = micros % 1_000_000;
-        string t = $"{s / 3600:00}:{s % 3600 / 60:00}:{s % 60:00}";
-        return frac != 0 ? t + "." + frac.ToString("000000").TrimEnd('0') : t;
+        string t = string.Create(Inv, $"{s / 3600:00}:{s % 3600 / 60:00}:{s % 60:00}");
+        return frac != 0 ? t + "." + frac.ToString("000000", Inv).TrimEnd('0') : t;
     }
 
     private static string FormatDate(int daysSince2000)
     {
         var (y, m, d) = J2Date(daysSince2000 + Date2J(2000, 1, 1));
-        return $"{y:0000}-{m:00}-{d:00}";
+        return Ymd(y, m, d) + (y <= 0 ? " BC" : "");
     }
+
+    /// <summary>#528: J2Date gives the astronomical year (0 is 1 BC, -43 is
+    /// 44 BC). The text was "-0043-03-15"; the server writes "0044-03-15 BC",
+    /// and the caller adds the " BC" after the whole value.</summary>
+    private static string Ymd(long y, long m, long d)
+        => string.Create(Inv, $"{(y <= 0 ? 1 - y : y):0000}-{m:00}-{d:00}");
 
     private static string FormatTimestamp(long us)
     {
         long days = us / 86_400_000_000, rem = us % 86_400_000_000;
         if (rem < 0) { rem += 86_400_000_000; days--; }
         var (y, m, d) = J2Date(days + Date2J(2000, 1, 1));
-        return $"{y:0000}-{m:00}-{d:00} {FmtTime(rem)}";
+        return Ymd(y, m, d) + " " + FmtTime(rem) + (y <= 0 ? " BC" : "");
     }
 
     private static string FormatInterval(long us, int months)
     {
         var sb = new StringBuilder();
-        if (months != 0) sb.Append($"{months / 12} years {months % 12} mons ");
+        if (months != 0) sb.Append(string.Create(Inv, $"{months / 12} years {months % 12} mons "));
         long days = us / 86_400_000_000, rem = us % 86_400_000_000;
-        if (days != 0) sb.Append($"{days} days ");
-        sb.Append(FmtTime(Math.Abs(rem)));
+        if (days != 0) sb.Append(string.Create(Inv, $"{days} days "));
+        // #528: Math.Abs dropped the sign: -22 hours read as 22:00:00.
+        sb.Append(rem < 0 ? "-" : "").Append(FmtTime(Math.Abs(rem)));
         return sb.ToString();
     }
 

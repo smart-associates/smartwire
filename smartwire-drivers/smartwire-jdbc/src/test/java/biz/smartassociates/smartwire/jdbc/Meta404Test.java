@@ -43,7 +43,7 @@ public class Meta404Test {
         empty("getClientInfoProperties", m.getClientInfoProperties(), "NAME", 4);
         empty("getBestRowIdentifier", m.getBestRowIdentifier(null, null, "T", DatabaseMetaData.bestRowSession, true), "COLUMN_NAME", 8);
         empty("getVersionColumns", m.getVersionColumns(null, null, "T"), "COLUMN_NAME", 8);
-        empty("getTablePrivileges", m.getTablePrivileges(null, null, "T"), "GRANTEE", 7);
+        // #423: getTablePrivileges reads the grants now (Privs423Test), so it is no longer empty.
         empty("getPseudoColumns", m.getPseudoColumns(null, null, "T", "%"), "COLUMN_USAGE", 12);
         empty("getSuperTables", m.getSuperTables(null, null, "T"), "SUPERTABLE_NAME", 4);
         empty("getSuperTypes", m.getSuperTypes(null, null, "T"), "SUPERTYPE_NAME", 6);

@@ -943,6 +943,10 @@ class Connection:
         # can run, and the caller almost always has a bug upstream.
         if not sql or not sql.strip():
             raise SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent")
+        # #488: the driver sets DateStyle ISO at connect and reads ISO date
+        # text only. Refuse SET DATESTYLE before the send.
+        if not getattr(self, "_own_datestyle", False) and _sets_datestyle(sql):
+            raise SmartWireError(_DATESTYLE_REFUSED)
         self._busy = True
         # #188: the answer is read in its own task. When the caller is
         # cancelled (asyncio.CancelledError, also the timeout of
@@ -1615,6 +1619,10 @@ class Connection:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{candidate!r}, whose final component is not a file name")
             return None
+        # #466: a relative name resolves against local_data_dir, not the
+        # process working directory. All drivers use the same rule.
+        if not _os.path.isabs(candidate):
+            candidate = _os.path.join(root, candidate)
         parent = _os.path.dirname(candidate) or "."
         try:
             resolved = _os.path.join(_os.path.realpath(parent), base)
@@ -1763,9 +1771,12 @@ class Connection:
         if target is None:
             return open(_os.devnull, "ab")
         if not getattr(self, "_local_data_dir", None):
-            return open(target, "ab")
+            return _truncate_regular(open(target, "ab"))
         f = self._open_contained(target, True)
-        return f if f is not None else open(_os.devnull, "ab")
+        # #466 (owner decision): an unload replaces the file; append made a
+        # repeated export duplicate the rows. The truncate comes after the
+        # #51 checks, so a refused file keeps its content.
+        return _truncate_regular(f) if f is not None else open(_os.devnull, "ab")
 
     async def _ext_unload_init(self):
         await self._read_n(26)                    # 10 preamble + 16 reserved
@@ -2105,6 +2116,37 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     return (commits, rollbacks)
 
 
+def _truncate_regular(f):
+    """#466: empty an opened regular file (not a FIFO) before the unload."""
+    import stat as _stat
+    if _stat.S_ISREG(_os.fstat(f.fileno()).st_mode):
+        f.truncate(0)
+    return f
+
+
+_SET_DATESTYLE_RE = re.compile(
+    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b",
+    re.IGNORECASE | re.DOTALL)
+_DATESTYLE_REFUSED = (
+    "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
+    "the ISO style only, and another DateStyle makes it decode dates wrongly "
+    "(#488); nothing was sent. Format a date in SQL with TO_CHAR.")
+
+
+def _sets_datestyle(sql: str) -> bool:
+    """#488: True when a statement of the SQL text is SET DATESTYLE.
+    Statements split at a ';' outside literals, quoted identifiers and
+    comments. Text that cannot be split counts as a SET DATESTYLE when the
+    words occur anywhere: the check may refuse too much, never too little."""
+    if not _SET_DATESTYLE_RE.search(sql):
+        return False
+    try:
+        starts = [0] + [p + 1 for p in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    return any(_SET_DATESTYLE_RE.match(sql, i) for i in starts)
+
+
 def _code_positions(sql: str, chars: str) -> list:
     """Indexes of each character of `chars` outside literals, quoted
     identifiers and comments. The rules of _placeholder_positions."""
@@ -2275,6 +2317,20 @@ _TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
 _MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
 
 
+def _keepalive_flag(value) -> bool:
+    """#450: tcp_keepalive as a bool; anything unknown raises before I/O."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off"):
+            return False
+    raise SmartWireError(f"tcp_keepalive must be true or false (got {value!r}); "
+                         "no connection was opened")
+
+
 def _check_keepalive_options(values) -> List[int]:
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -2433,6 +2489,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise SmartWireError(f"text_values must be True or False (got {text_values!r});"
                              " no connection was opened")
     # #257: checked before any network I/O.
+    # #450: a truth test made any non-empty string ("no", "off") turn
+    # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
+    tcp_keepalive = _keepalive_flag(tcp_keepalive)
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
@@ -2706,4 +2765,9 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
     await c.query("set nz_encoding to 'utf8'")
-    await c.query("set DateStyle to 'ISO'")
+    # #488: the one SET DATESTYLE the driver sends itself.
+    c._own_datestyle = True
+    try:
+        await c.query("set DateStyle to 'ISO'")
+    finally:
+        c._own_datestyle = False

@@ -3,7 +3,11 @@ package smartwire
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"syscall"
 
 	"biz.smartassociates/smartwire-go/v12/oid"
 )
@@ -12,9 +16,33 @@ import (
 // error in the middle of one (#52). It is raised with panic inside the
 // decoders, and errRecover turns it into an error and marks the connection
 // bad: after a malformed message the stream position is unknown.
-type protocolError struct{ msg string }
+type protocolError struct {
+	msg string
+	// cause is set when the read failed because the server closed or reset
+	// the connection (#526). The text then says so, and errors.Is finds
+	// io.EOF or the socket error. The server sent nothing malformed.
+	cause error
+}
 
-func (e *protocolError) Error() string { return "smartwire: malformed server message: " + e.msg }
+func (e *protocolError) Error() string {
+	if e.cause != nil {
+		return "smartwire: the server closed the connection (" + e.msg + "): " + e.cause.Error()
+	}
+	return "smartwire: malformed server message: " + e.msg
+}
+
+func (e *protocolError) Unwrap() error { return e.cause }
+
+// readFailed raises the error of a failed socket read (#526): a closed or
+// reset connection keeps its cause; any other fault is a malformed message.
+func readFailed(what string, err error) {
+	var ne net.Error
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed) || errors.As(err, &ne) {
+		panic(&protocolError{msg: what, cause: err})
+	}
+	malformed("%s: %v", what, err)
+}
 
 func malformed(format string, args ...interface{}) {
 	panic(&protocolError{msg: fmt.Sprintf(format, args...)})
@@ -83,7 +111,7 @@ func (cn *conn) recvN(n int) readBuf {
 	r, err := cn.recv_n_bytes(n)
 	if err != nil {
 		cn.bad = true
-		malformed("read of %d bytes failed: %v", n, err)
+		readFailed(fmt.Sprintf("read of %d bytes failed", n), err)
 	}
 	return r
 }
@@ -93,7 +121,7 @@ func (cn *conn) recvByte() byte {
 	t, err := cn.recvSingleByte()
 	if err != nil {
 		cn.bad = true
-		malformed("read of 1 byte failed: %v", err)
+		readFailed("read of 1 byte failed", err)
 	}
 	return t
 }
