@@ -94,11 +94,12 @@ fn small(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
 
     // (#817) SQLSTATE of a server error.
     match c.query("SELECT * FROM T816R_NO_SUCH_TABLE") {
-        Err(e) => ck.check("missing table: 42P01", e.sqlstate() == Some("42P01"), || e.message().to_string().clone()),
+        Err(e) => ck.check("missing table: 42P01, server text unchanged",
+                           e.sqlstate() == Some("42P01") && e.to_string().starts_with("ERROR:"), || e.message().to_string()),
         Ok(r) => ck.bad("missing table", &format!("no error: {r:?}")),
     }
     match c.query_iter("SELECT * FROM T816R_NO_SUCH_TABLE") {
-        Err(e) => ck.check("query_iter, missing table: 42P01", e.sqlstate() == Some("42P01"), || e.message().to_string().clone()),
+        Err(e) => ck.check("query_iter, missing table: 42P01", e.sqlstate() == Some("42P01"), || e.message().to_string()),
         Ok(_) => ck.bad("query_iter, missing table", "no error"),
     }
     c.execute("DROP TABLE T816R_SMALL")?;
