@@ -206,9 +206,17 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
   return the total row count of its INSERT, UPDATE, DELETE and MERGE
   statements (#635). For example, `INSERT` 3 rows and `UPDATE` 2 rows
   return 5. A text with no such statement returns the count of its last
-  statement. `execute()`, `getUpdateCount()` and `getMoreResults()` still
+  statement, for example 0 for a text of DDL only. A text with a statement
+  that returns rows throws SQLSTATE 07000; use `execute()` for it.
+  `execute()`, `getUpdateCount()` and `getMoreResults()` still
   give one count for each statement, as JDBC specifies.
 - `setAutoCommit(true)` commits an open transaction.
+- The driver reads dates and timestamps only in the ISO style that it sets
+  at login (#478). SQL `SET DATESTYLE` to another style, for example
+  `SET DATESTYLE TO 'EUROPEAN'`, and `RESET DATESTYLE` throw SQLSTATE 0A000.
+  Nothing is sent to the server. `SET DATESTYLE TO ISO` runs. Use `TO_CHAR`
+  to format a date in SQL. The allowed styles come from the `datestyle` row
+  of `session-settings.json`.
 - Closing the connection with an open transaction rolls it back.
 - NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
   accepts the lower levels and runs them as SERIALIZABLE, as JDBC allows.
@@ -219,8 +227,9 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
 ## Honest edges
 
 What is not implemented throws a clear exception naming the method, never a
-silent wrong answer. The current edges are scrollable cursors and updatable
-result sets. Batches (`addBatch`, `executeBatch`) run one statement at a
+silent wrong answer. The main edges are scrollable cursors and updatable
+result sets. Each other method that is not implemented throws
+`SQLFeatureNotSupportedException` with the method name. Batches (`addBatch`, `executeBatch`) run one statement at a
 time by default. For a large INSERT batch, see the opt-in fast path below.
 
 - **REAL denormals.** NPS accepts no SQL text form of a REAL denormal, for
@@ -400,7 +409,9 @@ driver, and its protocol behaviour was verified against IBM's published
 nzgo and nzpy drivers.
 
 > **Not yet published.** No jar has been released to Maven Central or
-> anywhere else, and the published artifact coordinates are not yet fixed.
+> anywhere else. The pom declares the coordinates
+> `biz.smartassociates:smartwire-jdbc` and the module name
+> `biz.smartassociates.smartwire.jdbc`.
 
 ---
 

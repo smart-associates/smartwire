@@ -8,6 +8,20 @@ drops into the columnar stack with no per-row Python objects in the way.
 Built on `smartwire_async` (our pure-stdlib async driver - no ODBC). Verified
 live against **NPS 7.2** and **NPS 11.2**.
 
+## Install
+
+`smartwire_async` is not on PyPI, so `pip` does not fetch it as a dependency.
+Install it first, then smartwire-arrow. Run both commands from the
+`smartwire-drivers` folder of the repository:
+
+```bash
+pip install ./smartwire-python-async ./smartwire-arrow
+pip install ./smartwire-arrow[polars,duckdb]   # optional extras
+```
+
+If `smartwire_async` is missing, `import smartwire_arrow` raises an
+`ImportError` that names it and shows this command.
+
 ## Quick start
 
 ```python

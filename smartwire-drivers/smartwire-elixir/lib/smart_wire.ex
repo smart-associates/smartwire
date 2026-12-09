@@ -196,7 +196,11 @@ defmodule SmartWire do
 
     # #134: the option needs TLS. Level 1 (only unsecured) never asks for it:
     # refuse before any I/O. Level 0 asks for TLS like level 2.
-    level = if require_fs and level == 0, do: 2, else: level
+    # (#752) A certificate check (:ssl_verify ca/full or :ssl_root_cert) needs
+    # TLS the same way: at level 0 the server answers 'N' to the unsecured
+    # preference, so ask for TLS like level 2. Level 1 is refused below.
+    cert_check = tls_verification_requested?(opts)
+    level = if (require_fs or cert_check) and level == 0, do: 2, else: level
 
     # (#238) Only 0..3 exist. Any other value went to the server as is (-1 as
     # 0xFFFFFFFF), after the TCP connect and the database name. Refuse it
@@ -218,6 +222,18 @@ defmodule SmartWire do
     with :ok <- port_ok,
          :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         # (#752) Level 1 never asks for TLS, so a certificate check contradicts
+         # it: a configuration error before any network I/O. Before, the server
+         # answered 'N' and the error blamed an on-path attacker.
+         :ok <-
+           if(cert_check and level == 1,
+             do:
+               {:error,
+                "ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only " <>
+                  "cleartext; use security_level 2 or 3, or remove the certificate setting. " <>
+                  "No connection was opened."},
+             else: :ok
+           ),
          {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
@@ -1281,6 +1297,17 @@ defmodule SmartWire do
         digest = :crypto.hash(alg, salt <> password)
         b64 = digest |> Base.encode64() |> String.trim_trailing("=")
         send_msg(conn, b64 <> <<0>>)
+      # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5) for a
+      # Kerberos-mapped user, and also for a user that does not exist. The text
+      # "unsupported auth code 2" named neither cause. Say what the server asks
+      # for, that this driver lacks it, and who supports it.
+      code in [1, 2] ->
+        raise Error,
+          message:
+            "the server asks for Kerberos (GSS) login (authentication code #{code}), " <>
+              "which this driver does not support (see the Kerberos section of the Elixir README); " <>
+              "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for " <>
+              "Kerberos. NPS also asks for it when the user does not exist on the server"
       true -> raise Error, message: "unsupported auth code #{code}"
     end
     auth_response(conn, nil)

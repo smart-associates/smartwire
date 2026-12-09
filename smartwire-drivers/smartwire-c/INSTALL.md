@@ -24,10 +24,15 @@ POSIX-only). Linux and macOS only.
 
 ## 3. Install
 
+The file names in the `installers/` folder of the repository start with the
+platform: `redhat_fedora-` for rpm, `ubuntu_debian-` for deb, `macos-` for pkg
+and `windows-` for msi. In the commands below, `<version>` is the version in
+the name of the file that you have. Run `ls installers/` to see it.
+
 ### RPM
 
 ```bash
-sudo rpm -i smartwire-0.2.8.rpm
+sudo rpm -i redhat_fedora-smartwire-<version>.rpm
 ```
 
 Expected: no error output, exit code 0. Verify:
@@ -36,22 +41,25 @@ Expected: no error output, exit code 0. Verify:
 rpm -ql smartwire
 ```
 
-Expected: exactly three lines — `/usr/local/lib/libsmartwire.so`,
-`/usr/local/lib/libsmartwire.a`, `/usr/local/include/smartwire.h`.
+Expected: seven files: `/usr/local/lib/libsmartwire.so`,
+`/usr/local/lib/libsmartwire.a`, `/usr/local/include/smartwire.h`, the two
+setup scripts in `/usr/local/share/smartwire/setup/` and the two licence files
+in `/usr/share/licenses/smartwire/`.
 
 ### DEB
 
 ```bash
-sudo dpkg -i smartwire-0.2.8.deb
+sudo dpkg -i ubuntu_debian-smartwire-<version>.deb
 ```
 
-Expected: `Setting up smartwire (0.1.0) ...`, no `Errors were encountered`
-line. Verify: `dpkg -L smartwire` lists the same three files as above.
+Expected: `Setting up smartwire (<version>) ...`, no `Errors were encountered`
+line. Verify: `dpkg -L smartwire` lists the same library and header files. The deb puts
+the licence files in `/usr/share/doc/smartwire/`.
 
 ### macOS (.pkg)
 
 ```bash
-sudo installer -pkg smartwire-0.2.8.pkg -target /
+sudo installer -pkg macos-smartwire-<version>.pkg -target /
 ```
 
 Expected: `installer: The install was successful.` printed to stdout.
@@ -81,7 +89,7 @@ int main(void) {
                             err, sizeof err);
     if (!c) { fprintf(stderr, "connect failed: %s\n", err); return 1; }
 
-    smartwire_result *r = smartwire_query(c, "SELECT CURRENT_DB, CURRENT_USER");
+    smartwire_result *r = smartwire_query(c, "SELECT CURRENT_CATALOG, CURRENT_USER");
     if (!r) { fprintf(stderr, "query failed: %s\n", smartwire_error(c)); return 1; }
     for (int i = 0; i < smartwire_nrows(r); i++)
         printf("%s / %s\n", smartwire_value(r, i, 0), smartwire_value(r, i, 1));

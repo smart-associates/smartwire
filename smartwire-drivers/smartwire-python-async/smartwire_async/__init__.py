@@ -358,7 +358,7 @@ class _Dbos:
             # a double gave '1.100000023841858'. The server prints 6
             # significant digits ('1.1', '123457', '1e+30').
             f = struct.unpack_from("<f", rec, p)[0]
-            return f"{f:.6g}" if math.isfinite(f) else repr(f)
+            return _real_text(f)
         if t == _T_BOOL:
             return "true" if rec[p] else "false"
         if t == _T_CHAR:                       # fixed width, LATIN9
@@ -461,6 +461,33 @@ def _add_notices(keep: List[str], new: List[str]) -> None:
     total = sum(len(t) for t in keep)
     while total > _MAX_NOTICE_CHARS:
         total -= len(keep.pop(0))
+
+
+def _real_text(f: float) -> str:
+    """Shortest text that reads back to the same float32 (issue #788).
+
+    The #475 fix used 6 significant digits. That changed the value:
+    16777216 read as 16777200. A float32 needs up to 9 digits, so try 1 to 9
+    and keep the first text that round-trips to the same float32.
+    """
+    if not math.isfinite(f):
+        return repr(f)
+    for digits in range(1, 10):
+        t = f"{f:.{digits}g}"
+        try:
+            back = struct.unpack("<f", struct.pack("<f", float(t)))[0]
+        except OverflowError:
+            continue  # a short text can round above the float32 maximum
+        if back == f:
+            return t
+    return f"{f:.9g}"
+
+
+def _real_value(s: str) -> float:
+    """Typed REAL: the float32 value as a double, as the sync driver gives it.
+    The text is shortest-form ('123456.79'); float() alone would give a
+    different double than the stored float32 (issue #788)."""
+    return struct.unpack("<f", struct.pack("<f", float(s)))[0]
 
 
 def _trim_float(s: str) -> str:
@@ -569,7 +596,7 @@ def _typed_timestamp(text: str) -> Any:
 # prints its own text first, so both maps read text.
 _TYPED_DBOS = {
     _T_INT1: int, _T_INT2: int, _T_INT: int, _T_INT8: int,
-    _T_DOUBLE: float, _T_FLOAT: float, _T_BOOL: lambda s: s == "true",
+    _T_DOUBLE: float, _T_FLOAT: _real_value, _T_BOOL: lambda s: s == "true",
     _T_NUMERIC: Decimal, _T_DATE: _typed_date, _T_TIME: _typed_time,
     _T_TIMESTAMP: _typed_timestamp,
 }

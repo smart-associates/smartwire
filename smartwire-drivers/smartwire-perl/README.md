@@ -7,6 +7,18 @@ adapter so existing DBI code works unchanged.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no CPAN package and no `Makefile.PL`. Put the `lib` folder of this
+driver on the Perl include path. The DBI adapter also needs the `DBI` module
+from CPAN. The direct client needs no module.
+
+```bash
+perl -I /path/to/smartwire-drivers/smartwire-perl/lib your_script.pl
+# or, for every Perl command in the shell:
+export PERL5LIB=/path/to/smartwire-drivers/smartwire-perl/lib
+```
+
 ## DBI (recommended)
 
 ```perl
