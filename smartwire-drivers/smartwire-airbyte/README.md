@@ -73,6 +73,9 @@ IBM Netezza engineering. Part of our native-drivers programme.
 - NUMERIC values are JSON numbers with every digit of the NPS text. A
   reader that parses them to a float loses digits; parse them as decimals.
 - TIMESTAMP columns have `format: date-time`.
+- A BC DATE uses the ISO 8601 astronomical year, as the Singer tap does: 44 BC
+  is `-0043-03-15` and 1 BC is `0000-01-01`. The destination loads this form
+  back as the NPS BC date (#680).
 - NaN and Infinity in REAL and DOUBLE columns become `null`, because JSON
   has no form for them.
 - A catalog stream that is not in the config fails `read` with a TRACE
