@@ -1603,12 +1603,15 @@ public final class WireConnection {
     }
     /** #816: the answer that has rows on the socket, or null. While it is set,
      *  the session is mid-answer: no other query may go out before it ends. */
-    private Pending open;
+    private volatile Pending open;
 
     /** #816: true while a streamed row set has unread rows on the socket. */
-    public synchronized boolean hasOpenStream(){ return open!=null; }
+    // No lock: Connection.close() reads these while another thread can block
+    // in query() under the wire lock (a stalled probe, #349). close() must
+    // never wait for that lock (#188).
+    public boolean hasOpenStream(){ return open!=null; }
     /** #816: the streamed set that has unread rows, or null. */
-    public synchronized Result openResult(){ return open==null ? null : open.cur; }
+    public Result openResult(){ Pending p=open; return p==null ? null : p.cur; }
 
     /** #816 resume modes: the next batch; the whole rest kept in memory; the rest read and dropped. */
     public static final int RESUME_NEXT=0, RESUME_BUFFER=1, RESUME_DISCARD=2;

@@ -660,12 +660,22 @@ final class SmartWireConnection implements Connection {
         if (closed) return;
         if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
+        // #816: a streamed set still on the socket. The session ends, so a
+        // cancel cannot undo work the caller keeps: send it, so the server
+        // stops the rows. The closes below then read the rest up to the 'Z'.
+        if (wire != null && wire.hasOpenStream() && wire.hasBackendKey()) {
+            try { wire.sendCancel(); }
+            catch (IOException | RuntimeException e) {
+                LOG.warning("close(): the cancel of an open streamed result set failed, the driver reads the rest: " + e.getMessage());
+            }
+        }
         closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
         if (wire == null) return;   // test connection (#140)
         // #816: a streamed set that no open statement holds still has rows on
         // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
         WireConnection.Result open = wire.openResult();
         if (open != null) streamMore(null, open, WireConnection.RESUME_DISCARD, 0, 0, false);
+        // The statements closed above read the rest of their own sets in the same way.
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
@@ -1023,10 +1033,32 @@ final class SmartWireConnection implements Connection {
      * r.failure too, so a later read of the set throws it.
      */
     SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom, boolean asRun) {
+        return streamMore(st, r, mode, fetch, keepFrom, asRun, 0);
+    }
+
+    /**
+     * #816: as above; timeoutMs > 0 is the rest of the query timeout. The
+     * timer runs only while this call waits for the server, so the time of
+     * the application between two next() calls never counts.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom,
+                            boolean asRun, long timeoutMs) {
         if (wire == null) return null;
         synchronized (queryLock) {
             if (wire.openResult() != r) return null;
             long id = asRun ? beginRun(st) : 0;
+            final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.ScheduledFuture<?> timer = null;
+            if (asRun && timeoutMs > 0 && wire.hasBackendKey())
+                timer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> {
+                    try {
+                        fired.set(true);
+                        if (!cancelRun(id)) fired.set(false);
+                    } catch (SQLException | RuntimeException e) {
+                        fired.set(false);
+                        LOG.warning("query timeout expired in a result set read but the cancel failed: " + e.getMessage());
+                    }
+                }), timeoutMs);
             IOException err = null;
             try {
                 wire.resume(r, mode, fetch, keepFrom);
@@ -1047,12 +1079,17 @@ final class SmartWireConnection implements Connection {
                     if (inTx) txFailed = true;
                     if (!sender.open()) { inTx = false; txFailed = false; }
                     if (asRun) awaitCancels();
-                    mapped = streamError(err, asRun && wasCancelled(id));
+                    boolean cancelled = asRun && wasCancelled(id);
+                    if (fired.get() && cancelled && SmartWireStatement.cancelText(String.valueOf(err.getMessage())))
+                        mapped = new SQLTimeoutException("the query timeout expired while the driver waited for rows;"
+                            + " the driver cancelled the statement (server: " + err.getMessage() + ")", "57014", err);
+                    else mapped = streamError(err, cancelled);
                 } else if (!r.more) {
                     // The tags of the statements after the set (for example a COMMIT).
                     if (track()) txFailed = true;
                 }
             } finally {
+                if (timer != null) timer.cancel(false);
                 if (asRun) { endRun(id); awaitCancels(); }
             }
             return mapped;

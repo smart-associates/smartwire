@@ -280,8 +280,13 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - `Connection.close()` reads the rest of an open set before it closes the
   socket.
 - The return row of a `CallableStatement` does not stream.
-- A query timeout covers the execute call, not the later batches.
-  `Statement.cancel()` reaches a batch read that waits for the server.
+- `Statement.setQueryTimeout` counts only the time the driver waits for
+  the server: the execute and each later batch read. The time of your code
+  between two `next()` calls never counts, so a slow reader of a finished
+  query reads every row. A server stall in a batch read times out with
+  SQLSTATE 57014. `Statement.cancel()` also reaches a batch read.
+- The server error text stays unchanged in the message. The SQLSTATE is a
+  separate field (`SQLException.getSQLState()`).
 
 ## Result types for Spark and other frameworks (#544, #506)
 

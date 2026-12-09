@@ -127,6 +127,8 @@ class SmartWireStatement implements Statement {
         final long deadline = batchDeadlineNanos;
         final long timeoutMs = deadline != 0 ? Math.max(1, (deadline - System.nanoTime()) / 1_000_000L) : timeout * 1000L;
         final long run = connection.beginRun(this);
+        final long started = System.nanoTime();
+        streamTimeoutMs = timeoutMs;   // #816: the budget of the later batch reads
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
             if (timeout > 0) {
@@ -160,6 +162,7 @@ class SmartWireStatement implements Statement {
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
+            streamTimeoutMs -= (System.nanoTime() - started) / 1_000_000L;   // #816: only server wait counts
             runSteps = connection.lastSteps();
             // #816: a streamed set is always the last result known now.
             streamed = null;
@@ -559,8 +562,22 @@ class SmartWireStatement implements Statement {
 
     /** #816: the next batch of the streamed set r of a ResultSet of this statement. */
     SQLException fetchMore(WireConnection.Result r, int fetch, int keepFrom) {
-        return connection.streamMore(this, r, WireConnection.RESUME_NEXT, effectiveFetchSize(fetch), keepFrom, true);
+        // #816 (rule from the .NET review): the query timeout counts only the
+        // time the driver waits for the server: the execute, plus each batch
+        // read. The time of the application between next() calls never counts,
+        // so a slow reader of a finished query reads every row.
+        long budget = 0;
+        if (queryTimeout > 0 || batchDeadlineNanos != 0) budget = Math.max(1, streamTimeoutMs);
+        long t0 = System.nanoTime();
+        try {
+            return connection.streamMore(this, r, WireConnection.RESUME_NEXT, effectiveFetchSize(fetch), keepFrom, true, budget);
+        } finally {
+            streamTimeoutMs -= (System.nanoTime() - t0) / 1_000_000L;
+        }
     }
+
+    /** #816: the rest of the query timeout for the batch reads of the streamed set, in ms. */
+    private long streamTimeoutMs;
 
     /** #816: a ResultSet closed before its end: read the rest of its set and drop it (never close the socket). */
     SQLException discardStream(WireConnection.Result r) {

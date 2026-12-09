@@ -22,7 +22,9 @@ import java.sql.*;
  *   5. an error after some rows throws (with a SQLSTATE), never reads as the end;
  *   6. getMoreResults and getUpdateCount after a streamed set;
  *   7. Connection.close reads the rest of an open set before the socket closes;
- *   8. #740: a hostile row in a later batch still closes the session with an error.
+ *   8. #740: a hostile row in a later batch still closes the session with an error;
+ *   9. the query timeout counts only server wait: a slow reader of a fast server reads every row;
+ *  10. a server stall in a later batch still times out (57014), and the server text stays in the message.
  */
 public class Stream816Test {
     static int fails;
@@ -40,6 +42,8 @@ public class Stream816Test {
         moreResults();
         connectionCloseDrains();
         hostileRowInLaterBatch();
+        slowReaderKeepsRows();
+        stallInBatchTimesOut();
         System.out.println(fails == 0 ? "Stream816Test: ALL PASS" : "Stream816Test: " + fails + " FAIL");
         if (fails != 0) System.exit(1);
     }
@@ -275,6 +279,68 @@ public class Stream816Test {
         check(err != null && got == 250 && err.getMessage().contains("malformed"),
             "a hostile row in a later batch throws (rows " + got + ", " + (err == null ? "no error" : err.getMessage()) + ")");
         check(!w.isOpen(), "and the session is closed (its read position is unknown)");
+    }
+
+    // ---- 9 and 10: query timeout -----------------------------------------------
+
+    static void slowReaderKeepsRows() throws Exception {
+        FakeWire f = new FakeWire().P().T("N");
+        for (int i = 0; i < 60; i++) f.D(String.valueOf(i));
+        f.C("SELECT").Z();
+        WireConnection w = f.wire();
+        set(w, "haveBackendKey", true);   // a timeout needs a cancel key
+        SmartWireConnection c = conn(w);
+        Statement st = c.createStatement();
+        st.setQueryTimeout(1);
+        st.setFetchSize(10);
+        int got = 0;
+        SQLException err = null;
+        try (ResultSet rs = st.executeQuery("select n from t816_slow")) {
+            while (rs.next()) { got++; Thread.sleep(30); }   // 60 x 30 ms = 1.8 s, past the 1 s timeout
+        } catch (SQLException e) { err = e; }
+        check(err == null && got == 60, "a slow reader (1.8 s) with a 1 s timeout reads all 60 rows (rows " + got
+            + ", error " + (err == null ? "none" : err.getMessage()) + ")");
+        c.close();
+    }
+
+    static void stallInBatchTimesOut() throws Exception {
+        FakeWire f = new FakeWire().P().T("N");
+        for (int i = 0; i < 10; i++) f.D(String.valueOf(i));
+        int gateAt = f.size();
+        for (int i = 10; i < 15; i++) f.D(String.valueOf(i));
+        f.E("Query was cancelled.").Z();
+        java.util.concurrent.CountDownLatch reached = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch open = new java.util.concurrent.CountDownLatch(1);
+        f.gate(gateAt, reached, open);
+        // The cancel socket: the "server" applies the cancel (opens the gate) and closes.
+        java.net.ServerSocket cancelSrv = new java.net.ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress());
+        Thread t = new Thread(() -> {
+            try (Socket s = cancelSrv.accept()) { s.getInputStream().read(new byte[16]); open.countDown(); }
+            catch (IOException ignore) { }
+        });
+        t.setDaemon(true); t.start();
+        WireConnection w = f.wire();
+        set(w, "haveBackendKey", true);
+        set(w, "peerAddr", cancelSrv.getInetAddress());
+        set(w, "peerPort", cancelSrv.getLocalPort());
+        SmartWireConnection c = conn(w);
+        Statement st = c.createStatement();
+        st.setQueryTimeout(1);
+        st.setFetchSize(10);
+        int got = 0;
+        SQLException err = null;
+        long t0 = System.nanoTime();
+        try (ResultSet rs = st.executeQuery("select n from t816_stall")) {
+            while (rs.next()) got++;
+        } catch (SQLException e) { err = e; }
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        check(err instanceof SQLTimeoutException && "57014".equals(err.getSQLState()) && got == 15,
+            "a server stall in a later batch times out with 57014 after " + ms + " ms (rows " + got + ", "
+            + (err == null ? "no error" : err.getClass().getSimpleName() + " " + err.getSQLState() + ": " + err.getMessage()) + ")");
+        check(err != null && err.getMessage().contains("ERROR:  Query was cancelled."), "the server text stays in the message unchanged");
+        check(w.isOpen(), "the session stays open after the cancel and drain");
+        cancelSrv.close();
+        c.close();
     }
 
     static void set(Object o, String f, Object v) throws Exception {
