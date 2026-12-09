@@ -218,7 +218,7 @@ public class SmartWireDriver implements Driver {
 
     /** Accepts none/ca/full, plus true/false for the obvious intent. */
     private static String normaliseSslVerify(String v) {
-        String s = v == null ? "" : v.trim().toLowerCase();
+        String s = v == null ? "" : v.trim().toLowerCase(java.util.Locale.ROOT);   // #633: "I" is a dotless i under tr-TR
         if (s.equals("none") || s.equals("false") || s.isEmpty()) return "none";
         if (s.equals("ca") || s.equals("verify-ca")) return "ca";
         if (s.equals("full") || s.equals("verify-full") || s.equals("true")) return "full";
