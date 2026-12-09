@@ -379,7 +379,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 // precision of a number, the text length of a date or time).
                 if (size == null) size = fixedSize(fmt);
                 if (digits == null) digits = fixedDigits(fmt);
-                boolean notNull = "t".equalsIgnoreCase(r[4]);
+                // #765: ATTNOTNULL is BOOLEAN; since #674 the cell is "true"/"false", not "t"/"f".
+                boolean notNull = isTrue(r[4]);
                 return new String[]{ r[6], r[5], r[0], r[1],
                     // #505: TYPE_NAME without the size; COLUMN_SIZE and
                     // DECIMAL_DIGITS carry it. "NUMERIC(18,4)" made a tool write
@@ -749,7 +750,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         return local(cols, rows);
     }
 
-    private static boolean isTrue(String v) {
+    /** A catalog BOOLEAN cell: "t" from a text cast, "true" from a BOOLEAN column (#674, #765). */
+    static boolean isTrue(String v) {
         return v != null && (v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true"));
     }
 
