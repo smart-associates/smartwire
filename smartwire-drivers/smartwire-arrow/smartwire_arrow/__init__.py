@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
         "smartwire-python-async"))
     import smartwire_async
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow"]
 
@@ -172,6 +172,10 @@ async def _fetch(host: str, database: str, user: str, password: str,
 
     connect_opts (GH #55) go to smartwire_async.connect unchanged:
     ssl_verify, ssl_root_cert, local_data_dir, kerberos."""
+    # #453: smartwire_async gives typed values since 0.3.9. _parse reads
+    # the server's text by type OID, and that text keeps BC dates, which
+    # Python dates cannot hold. So _fetch always asks for the text form.
+    connect_opts = {**connect_opts, "text_values": True}
     conn = await smartwire_async.connect(host=host, database=database, user=user,
                                     password=password, port=port,
                                     security_level=security_level,
