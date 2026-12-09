@@ -11,10 +11,14 @@ auth) and current **NPS 11.2** (SHA-256 auth), from the same code path.
 
 ## Quick start
 
+The crate is not on crates.io. Use a path dependency on this folder. The
+package name is `smartwire`; the library name, which you import in Rust, is
+`smartwire_rs`. A path dependency takes the version from `Cargo.toml`, so it
+needs no version number here.
+
 ```toml
 [dependencies]
-smartwire = "0.1"            # crates.io publication coming soon; until then:
-# smartwire = { path = "../smartwire-rust" }
+smartwire = { path = "/path/to/smartwire-drivers/smartwire-rust" }
 ```
 
 ```rust

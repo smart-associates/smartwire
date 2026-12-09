@@ -12,6 +12,17 @@ needs OTP 23. The TLS client offers TLS 1.3 (#134), which OTP supports from
 OTP 22. We test on OTP 26 (CI and the live tests). We did not test OTP 27
 or OTP 28.
 
+## Install
+
+There is no Hex package. Add this folder to the `deps` of your `mix.exs` as a
+path dependency, then run `mix deps.get`:
+
+```elixir
+defp deps do
+  [{:smart_wire, path: "/path/to/smartwire-drivers/smartwire-elixir"}]
+end
+```
+
 ## Quick start
 
 ```elixir
