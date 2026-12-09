@@ -157,6 +157,26 @@ foreach (var host in hosts.Split(','))
         }
         finally { Exec("DROP TABLE SW528_T"); }
     }
+    if (cases.Contains("518"))
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"sw518_{Environment.ProcessId}_{hostNo}");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "u1.csv"), "1|a|2024-01-01\n2|b|2024-01-02\n3|c|2024-01-03\n");
+        ErrOf(() => Exec("DROP TABLE SW518_L"));
+        Exec("CREATE TABLE SW518_L (id int, s varchar(40), d date)");
+        try
+        {
+            using var lc = new SmartWireConnection(cs + $";LocalDataDir={dir}");
+            lc.Open();
+            using var cmd = lc.CreateCommand();
+            cmd.CommandText = $"INSERT INTO SW518_L SELECT * FROM EXTERNAL '{dir}/u1.csv' (id int, s varchar(40), d date) USING (REMOTESOURCE 'dotnet' DELIMITER '|')";
+            string e = ErrOf(() => cmd.ExecuteNonQuery());
+            Check("#518 the load with LocalDataDir succeeds", e == "", e);
+            Check("#518 3 rows, once", Convert.ToInt64(Scalar("SELECT count(*) FROM SW518_L")) == 3);
+            Check("#518 the load log is inside LocalDataDir", Directory.GetFiles(dir, "*.nzlog").Length == 1, string.Join(",", Directory.GetFiles(dir)));
+        }
+        finally { Exec("DROP TABLE SW518_L"); Directory.Delete(dir, true); }
+    }
     if (cases.Contains("440cancel"))
     {
         // NPS 11.2 only: a cancel on 7.2 can restart it (#188).

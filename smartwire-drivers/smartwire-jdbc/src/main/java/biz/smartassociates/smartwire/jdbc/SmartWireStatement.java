@@ -195,6 +195,9 @@ class SmartWireStatement implements Statement {
                     + " s expired; the driver cancelled the statement (server: " + m + ")" + settled, "57014", e);
             if (cancelled && cancelText(m))
                 throw new SQLException(failPrefix + "the statement was cancelled (server: " + m + ")" + settled, "57014", e);
+            // #473: the driver cancelled and drained after an OutOfMemoryError; the session is in step.
+            if (e instanceof SmartWireConnection.OutOfMemoryRecovered)
+                throw new SQLException(failPrefix + e.getMessage(), "53200", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             // #249: the connection failed during a COMMIT or END of the text.

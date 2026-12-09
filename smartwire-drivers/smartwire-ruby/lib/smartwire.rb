@@ -337,7 +337,9 @@ module SmartWire
     SW_GEOMETRY = 22; SW_VARBINARY = 23; SW_NCHAR = 25; SW_NVARCHAR = 26
     SW_JSON = 30; SW_JSONB = 31; SW_JSONPATH = 32
 
-    # Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.
+    # Affected-row count of the last call: the total of its INSERT, UPDATE and
+    # DELETE statements (#635); with none of them, the count from the last
+    # command tag ("INSERT 0 5"); -1 if none.
     attr_reader :last_update_count
     # (#298) What a Timeout or an Interrupt during COMMIT left behind: :rolled_back,
     # :unknown or :committed. nil when the last interrupt was not during COMMIT.
@@ -631,6 +633,11 @@ module SmartWire
       res = nil # the result of the statement being read; nil between statements
       pending = nil # an error that this call raises at 'Z'
       @last_update_count = -1
+      # (#635) The count of one call is the TOTAL of its INSERT, UPDATE and
+      # DELETE statements (owner rule, as the Go driver). Before, it was the
+      # count of the last statement: "insert 3; update 2; select 1" gave -1.
+      # nil = no such statement: the last statement count stays.
+      dml_total = nil
       @dbos = nil # descriptor is per-statement
       @tx_tag = nil
 
@@ -641,6 +648,7 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
+          @last_update_count = dml_total if dml_total
           # (#298) A "COMMIT ignored" notice that came AFTER its COMMIT tag is
           # still set here. The COMMIT tag already read as success, so the
           # notice decides now: the server ignored the COMMIT and rolled back.
@@ -755,6 +763,7 @@ module SmartWire
           res ||= Result.new
           res.tag = text
           res.update_count = @last_update_count
+          dml_total = (dml_total || 0) + [@last_update_count, 0].max if %w[INSERT UPDATE DELETE].include?(up.split.first)
           results << res unless pending || verdict
           res = nil
           @dbos = nil # the next statement sends its own descriptor
@@ -1238,8 +1247,9 @@ module SmartWire
     public
 
     # DDL/DML helper: the affected-row count (0 when the tag carries none).
-    # For a multi-statement text this is the count of the LAST statement
-    # (#487); use #query_multi for the count of each statement.
+    # For a multi-statement text this is the TOTAL of the INSERT, UPDATE and
+    # DELETE statements (#635); with none of them, the count of the last
+    # statement. Use #query_multi for the count of each statement.
     def do(sql)
       query(sql)
       [last_update_count, 0].max
