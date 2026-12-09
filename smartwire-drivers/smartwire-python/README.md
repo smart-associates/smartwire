@@ -266,9 +266,11 @@ the statement raises, and a COMMIT in flight raises
 - `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
   driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
   `US` or `EUROPEAN`, which the driver does not support. Do not use them.
-- `application_name` and `max_prepared_statements` are accepted for
-  compatibility with upstream nzpy. The driver stores them and does not use
-  them.
+- The `application_name` and `max_prepared_statements` arguments of
+  `connect()` are accepted for compatibility with upstream nzpy. The driver
+  does not use them. To set the client application name, use
+  `session={"application_name": "..."}`. The driver then sends
+  `SET CLIENT_APPLICATION_NAME`.
 - `pgOptions` is sent to the server in the startup message. `logOptions`
   (`LogOptions.Inherit` by default, or `LogOptions.Logfile`) chooses where
   driver log records go.
