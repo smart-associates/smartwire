@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.19`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.21`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -73,7 +73,7 @@ nzpy driver) via both entry points and `registry.register`, so
 
 ```bash
 pip install smartwire_python-1.17.6+smart.58-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.19-py3-none-any.whl
+pip install smartwire_sqlalchemy-11.1.1+smart.21-py3-none-any.whl
 ```
 
 ```python
@@ -166,6 +166,24 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.21 (December 2026) - Interval gives timedelta (#679)
+
+- An `Interval` column gave the text `'3 days 04:00:00'`. It now gives
+  `datetime.timedelta`, also for negative parts and for a reflected
+  `INTERVAL` column. An interval with a year or a month has no fixed length
+  in a `timedelta`: the read raises `ValueError`, it does not guess.
+  Upstream: nzalchemy a844fbe has the same defect. Tests:
+  `test/interval_read_679_test.py`, `test/interval_read_679_live.py`.
+
+## smart.20 (December 2026) - Decimal binds stay exact (#678)
+
+- A `Decimal` bound to a `Numeric` column was sent as a float, so
+  NUMERIC(18,0) and NUMERIC(38,10) values with more than 15 to 17 digits
+  lost digits on INSERT with no error. The dialect now sets
+  `supports_native_decimal = True` and the Numeric type keeps the `Decimal`.
+  Upstream: nzalchemy a844fbe has the same defect. Tests:
+  `test/decimal_bind_678_test.py`, `test/decimal_bind_678_live.py`.
 
 ## smart.19 (December 2026) — table options and CreateTableAs binds (#500)
 

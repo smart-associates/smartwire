@@ -9,8 +9,8 @@ internal static class Literal46
     {
         T.Check(SmartWireCommand.Literal(-1) == " -1", "int -1 renders with a leading space");
         T.Check(SmartWireCommand.Literal(5L) == " 5", "long renders with a leading space");
-        T.Check(SmartWireCommand.Literal(-2.5d) == " -2.5", "double renders with a leading space");
-        T.Check(SmartWireCommand.Literal(-1.5f) == " -1.5", "float renders with a leading space");
+        T.Check(SmartWireCommand.Literal(-2.5d) == " CAST('-2.5' AS DOUBLE PRECISION)", "double renders with a leading space");
+        T.Check(SmartWireCommand.Literal(-1.5f) == " CAST('-1.5' AS DOUBLE PRECISION)", "float renders with a leading space");
         T.Check(SmartWireCommand.Literal(-1.50m) == " -1.50", "decimal renders with a leading space");
         T.Check(SmartWireCommand.Literal(true) == "true", "bool stays bare");
         // #93: NaN and infinity are refused, not rendered as identifiers.

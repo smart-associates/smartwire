@@ -119,6 +119,12 @@ every result. The server stops at the first failed statement, and
 `query_multi` then fails with "statement K of the text failed: ...". The
 statements before it ran, and outside a transaction they are committed.
 
+## BOOLEAN and VARBINARY with no FROM (#666)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
+VARBINARY text that is not `X'<hex>'` dies.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

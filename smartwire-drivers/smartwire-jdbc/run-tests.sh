@@ -93,6 +93,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LargeCount598Test
   biz.smartassociates.smartwire.jdbc.LocaleRoot633Test
   biz.smartassociates.smartwire.jdbc.proto.Unload466Test
+  biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.RowCountTotal635Test
 )
 

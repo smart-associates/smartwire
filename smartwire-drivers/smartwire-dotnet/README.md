@@ -248,7 +248,7 @@ CLR type that `GetFieldType` gives:
 | INTEGER | `int` |
 | BIGINT | `long` |
 | REAL / DOUBLE PRECISION | `float` / `double` |
-| NUMERIC | `decimal` (a value with more than 28 digits throws; read it with `GetString`) |
+| NUMERIC | `decimal` (a value that `decimal` cannot hold exactly, more than 28-29 significant digits, throws `SmartWireException`; read it with `GetString` and parse it with `System.Numerics.BigInteger` or a big-decimal library) |
 | DATE, TIMESTAMP | `DateTime` |
 | TIME | `TimeSpan` (also `GetTimeSpan`) |
 | VARBINARY, ST_GEOMETRY | `byte[]` (also `GetBytes`) |
