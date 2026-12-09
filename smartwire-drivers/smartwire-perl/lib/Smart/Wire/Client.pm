@@ -20,6 +20,7 @@ use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_APPEND);
 use IO::Socket::INET;
 use IO::Select;
 use Time::HiRes  ();
+use Smart::Wire::ErrorRules ();    # #817: SQLSTATE of a server error text
 use Digest::MD5  ();
 use Digest::SHA  ();
 use MIME::Base64 ();
@@ -1122,6 +1123,10 @@ sub _query_end {
         alarm($left >= 1 ? int($left + 0.5) : 1);
     }
     kill $_, $$ for @noted;
+    # #817 (review of PR #827): a server error gives an error object with
+    # ->sqlstate; as a string it is the same text as before. Only server
+    # text is mapped: a driver-made text stays a plain string.
+    $err = Smart::Wire::Client::Error->new($err) if $err && $srv_err && !ref $err;
     die $err if $err;
     return $res[0] // [];
 }
@@ -2596,6 +2601,21 @@ sub DESTROY {
     # The stream went out of scope before its end: drain, never just close.
     eval { $st->finish; 1 } or warn "smartwire: WARNING - early end of a streamed result failed: $@";
 }
+
+# #817: the error of a server answer. NPS sends only text, so the SQLSTATE
+# comes from a "(SQLSTATE xxxxx)" that the driver wrote, else from the rules
+# of Smart::Wire::ErrorRules, else it is undef. As a string the object is
+# the unchanged text, so "eval { ... }; warn $@" and regex checks still work.
+package Smart::Wire::Client::Error;
+use overload '""' => sub { $_[0]{message} }, 'bool' => sub { 1 }, fallback => 1;
+sub new {
+    my ($class, $text) = @_;
+    my ($state) = $text =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
+    $state //= Smart::Wire::ErrorRules::sqlstate_for($text);
+    return bless { message => $text, sqlstate => $state }, $class;
+}
+sub sqlstate { $_[0]{sqlstate} }
+sub message  { $_[0]{message} }
 
 package Smart::Wire::Client;
 

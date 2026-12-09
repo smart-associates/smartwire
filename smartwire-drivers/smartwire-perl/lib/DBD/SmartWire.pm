@@ -33,6 +33,7 @@ use warnings;
 use DBI ();
 use Smart::Wire::Client ();
 use Smart::Wire::ErrorRules ();
+use Scalar::Util ();
 
 our $VERSION = '0.2.8';
 our $drh;    # singleton driver handle
@@ -151,12 +152,18 @@ sub prepare {
 # #817: a server error has no SQLSTATE of its own (NPS sends only text). The
 # rows of Smart::Wire::ErrorRules (a copy of the Python driver's
 # error-rules.json) map the text to one; the text itself stays unchanged.
-# With no match, DBI gives its default state (S1000). A code that the
-# driver itself wrote in the text, "(SQLSTATE xxxxx)", wins.
+# A code that the driver itself wrote in the text, "(SQLSTATE xxxxx)", wins.
+# Review of PR #827: only a server error is mapped. Smart::Wire::Client
+# gives it as an error object with ->sqlstate; pass that object (the raw $@)
+# as $raw; $state is an explicit code. A driver-made text is never mapped: a rule could match it by
+# chance ("out of range"). With no state, DBI itself reports S1000: DBI
+# gives that default for any error with an empty state, so undef is not
+# possible at the DBI level.
 sub _set_err {
-    my ($h, $e) = @_;
-    my ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
-    $state //= Smart::Wire::ErrorRules::sqlstate_for($e);
+    my ($h, $e, $raw, $state) = @_;    # $state: an explicit code, or undef
+    $state = $raw->sqlstate
+        if !defined $state && Scalar::Util::blessed($raw) && $raw->can('sqlstate');
+    ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/ unless defined $state;
     return $h->set_err($DBI::stderr, $e, $state);
 }
 sub _end_tx {
@@ -179,8 +186,9 @@ sub _end_tx {
     }
     my $ok = eval { $client->query($sql); 1 };
     return 1 if $ok;
-    (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-    return _set_err($dbh, $e);
+    my $raw = $@;
+    (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+    return _set_err($dbh, $e, $raw);
 }
 sub commit   { _end_tx($_[0], 'COMMIT') }
 sub rollback { _end_tx($_[0], 'ROLLBACK') }
@@ -298,9 +306,9 @@ sub execute {
         }
         else { $client->query($sql) }
     };
-    if ($@) {
-        (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-        return DBD::SmartWire::db::_set_err($sth, $e);
+    if (my $raw = $@) {
+        (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+        return DBD::SmartWire::db::_set_err($sth, $e, $raw);
     }
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
@@ -380,7 +388,10 @@ sub execute_for_fetch {
         # Clear the error of the failed set, or DBI joins it to the new text.
         $sth->set_err(undef, undef);
         DBD::SmartWire::db::_set_err($sth,
-            "batch failed at set $failed_at: $err[1]; $before$fate");
+            "batch failed at set $failed_at: $err[1]; $before$fate",
+            undef,
+            # The state of the failed set; S1000 is only DBI's default.
+            (defined $err[2] && $err[2] ne 'S1000' && $err[2] ne '') ? $err[2] : undef);
         return wantarray ? (undef, $total) : undef;
     }
     return wantarray ? ($sets, $total) : $sets;
@@ -390,12 +401,12 @@ sub fetchrow_arrayref {
     my $sth = shift;
     if (my $st = $sth->{nz_stream}) {
         my $row = eval { $st->next_row };
-        if (my $e = $@) {
+        if (my $raw = $@) {
             # The driver's error text; a lost link has closed the connection.
-            $e =~ s/ at \S+ line \d+.*//s;
+            (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
             $sth->{nz_stream} = undef;
             $sth->STORE(Active => 0);
-            return DBD::SmartWire::db::_set_err($sth, $e);
+            return DBD::SmartWire::db::_set_err($sth, $e, $raw);
         }
         unless ($row) {
             $sth->{nz_stream} = undef;
@@ -437,8 +448,9 @@ sub finish {
     if ($st) {
         my $ok = eval { $st->finish; 1 };
         if (!$ok) {
-            (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-            return DBD::SmartWire::db::_set_err($sth, $e);
+            my $raw = $@;
+            (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+            return DBD::SmartWire::db::_set_err($sth, $e, $raw);
         }
     }
     return 1;

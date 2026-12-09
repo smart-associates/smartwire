@@ -125,7 +125,13 @@ text to a SQLSTATE in `$h->state` and `$DBI::state` (for example 42P01 for
 rows of the sync Python driver's `error-rules.json` (a byte copy is in
 `Smart::Wire::ErrorRules`; a test checks it): the first active row in
 `rule_order` whose text is in the error wins. With no match, DBI gives its
-default S1000.
+default S1000 (DBI reports S1000 for every error with no state). The driver
+maps only server error text, never its own error text.
+
+The native API gives the same code. A server error from
+`Smart::Wire::Client` is an object: `$@->sqlstate` is the code, or undef
+when no rule matches. As a string, `$@` is the same text as before, so
+`warn $@` and `$@ =~ /.../` still work.
 
 Transactions (#237): the channel is auto-commit. Open a transaction with
 `$dbh->do('BEGIN')`; `$dbh->commit` and `$dbh->rollback` then end it (with no

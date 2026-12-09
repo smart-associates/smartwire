@@ -159,6 +159,27 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     report($pid, $r);
 }
 
+{   # 15. Review of PR #827: the native API (Smart::Wire::Client) gives
+    # the SQLSTATE too. A server error is an error object: ->sqlstate, and
+    # the same text as before when used as a string. No rule match: undef.
+    # A driver-made text is never mapped by the rules.
+    my ($port, $pid, $r) = fake();
+    my $c = Smart::Wire::Client->connect(host => '127.0.0.1', port => $port,
+                                        database => 'D', user => 'u', password => 'p');
+    eval { $c->query('BAD') };
+    my $e = $@;
+    check(ref $e && $e->can('sqlstate') && ($e->sqlstate // '') eq '42P01',
+          'native: the error object has sqlstate 42P01');
+    check("$e" =~ /^ERROR:  relation does not exist D\.ADMIN\.NO_SUCH_TAB_XYZ/, 'native: the text is unchanged');
+    eval { $c->query('ODD') };
+    check(ref $@ && !defined $@->sqlstate, 'native: no rule match gives an undef sqlstate');
+    $c->disconnect;
+    report($pid, $r);
+    my $dbh = DBI->connect('dbi:Sponge:', '', '', { PrintError => 0 });
+    DBD::SmartWire::db::_set_err($dbh, 'value out of range for the port');
+    check($dbh->state eq 'S1000', 'driver text: the rules do not map it (got ' . $dbh->state . ')');
+}
+
 {   # 14. #817 drift check: the embedded rules are a byte copy of the Python
     # driver's error-rules.json; the first active row in rule_order wins.
     my $py = "$FindBin::Bin/../../smartwire-python/driver-src/smartwire/error-rules.json";
