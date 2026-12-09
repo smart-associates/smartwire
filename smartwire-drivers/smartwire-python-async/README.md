@@ -114,14 +114,21 @@ print(rows.result.command_tag)
 - A close before the end (the end of `async with`, or `await rows.aclose()`)
   sends no cancel request. It reads the rest of the answer and drops it.
   The socket never closes in the middle of an answer (NPS 7.2 restarts,
-  #188). Only a server that sends nothing for 10 s costs the connection.
-  To stop a long query early, cancel your task or use `timeout`.
-- A cancel of your task during a stream cancels and drains the same way.
+  #188). After the first message, a server that sends nothing for 10 s
+  costs the connection, and `aclose()` raises `SmartWireError` with
+  sqlstate `08006`. To stop a long query early, cancel your task or use
+  `timeout`.
+- `conn.close()` with an open stream reads the rest the same way, with no
+  cancel request. The next read of the stream raises "the connection was
+  closed before the end of the stream".
+- A cancel of your task during a stream sends the cancel request, then
+  drains. Inside a transaction it drains with no cancel.
 - `timeout` counts only the time that you wait for the server. Your own
   time between two rows does not count. When it expires, the driver
   cancels the statement and raises `SmartWireError` with sqlstate `57014`.
-- A `break` out of a plain `async for` leaves the stream open. Use
-  `async with`, or call `aclose()`.
+- A `break` out of a plain `async for` drops the stream: the driver reads
+  the rest when Python collects it, and logs a warning. `async with` or
+  `aclose()` is the clear way.
 
 ## Server errors and SQLSTATE (0.3.24, #817)
 

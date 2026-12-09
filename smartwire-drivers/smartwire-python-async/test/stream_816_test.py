@@ -18,6 +18,7 @@ The fake server applies a CancelRequest that carries the session key.
 Run: python3 test/stream_816_test.py
 """
 import asyncio
+import gc
 import os
 import struct
 import sys
@@ -109,6 +110,19 @@ class FakeNps:
                     await self.rows(writer, n)
                     await writer.drain()
                     await asyncio.sleep(30)
+                elif word == "NOTICES":              # 5 rows, then notices only, then the end
+                    writer.write(DESC)
+                    await self.rows(writer, 5)
+                    for _ in range(8):
+                        await asyncio.sleep(0.2)
+                        writer.write(frame("N", b"NOTICE:  still working\n\0"))
+                        await writer.drain()
+                    writer.write(frame("C", b"SELECT\0") + z())
+                elif word == "SORT":                 # silent for 1 s (a sort), then rows
+                    await asyncio.sleep(1.0)
+                    writer.write(DESC)
+                    await self.rows(writer, 100)
+                    writer.write(frame("C", b"SELECT\0") + z())
                 elif word == "SLOWROWS":             # n rows, 50 ms apart
                     writer.write(DESC)
                     for i in range(n):
@@ -335,12 +349,12 @@ async def t_two_statements_refused(conn, nps):
 
 
 async def t_conn_close_mid_stream(conn, nps):
-    s = conn.stream("ROWS 500000")
+    s = conn.stream("ROWS 100000")
     for _ in range(10):
         await s.__anext__()
     await conn.close()
-    check(("eof",) not in nps.events[:-1] and ncancels(nps) == 1,
-          f"close() cancelled and drained first (#188): {nps.events}")
+    check(ncancels(nps) == 0, f"owner rule: close() with an open stream sends no cancel: {nps.events}")
+    check(("eof",) not in nps.events[:-1], f"close() drained first (#188): {nps.events}")
     try:
         await s.__anext__()
         check(False, "a read after the close must raise, never end as normal")
@@ -352,8 +366,66 @@ async def t_conn_close_mid_stream(conn, nps):
 
 async def timed_close(s):
     t = time.monotonic()
-    await asyncio.wait_for(s.aclose(), 10)
-    return time.monotonic() - t
+    err = None
+    try:
+        await asyncio.wait_for(s.aclose(), 10)
+    except SmartWireError as e:
+        err = e
+    return time.monotonic() - t, err
+
+
+async def t_task_cancel_in_caller_code(conn, nps):
+    async def consume():
+        async with conn.stream("ROWS 500000") as s:
+            async for _ in s:
+                await asyncio.sleep(0)     # the cancel lands here, in the caller's code
+    task = asyncio.ensure_future(consume())
+    await asyncio.sleep(0.3)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    check((await conn.query("ONE")).rows == [["7"]] and not conn._closed, "the next query works")
+    check(ncancels(nps) == 1, f"a task cancel in the caller's code still cancels: {nps.events}")
+
+
+async def t_dropped_stream_drains(conn, nps):
+    n = 0
+    async for _ in conn.stream("ROWS 100000"):
+        n += 1
+        if n == 10:
+            break            # no aclose(): the caller drops the stream
+    gc.collect()
+    r = await conn.query("ONE")
+    check(r.rows == [["7"]], "a dropped stream drains; the connection is not busy for ever")
+    check(ncancels(nps) == 0 and not conn._closed, f"no cancel, no close: {nps.events}")
+
+
+async def t_notices_keep_drain_alive(conn, nps):
+    old = smartwire_async._DRAIN_SECONDS
+    smartwire_async._DRAIN_SECONDS = 0.5
+    try:
+        s = conn.stream("NOTICES")
+        await s.__anext__()
+        dt, err = await timed_close(s)      # 1.6 s of notices, no rows
+        check(err is None and not conn._closed, f"notices keep the drain alive: {err!r} {dt:.1f} s")
+        check((await conn.query("ONE")).rows == [["7"]], "the connection works")
+    finally:
+        smartwire_async._DRAIN_SECONDS = old
+
+
+async def t_close_during_sort_waits(conn, nps):
+    old = smartwire_async._DRAIN_SECONDS
+    smartwire_async._DRAIN_SECONDS = 0.3
+    try:
+        async with conn.stream("SORT"):
+            pass                            # close before the first message
+        check(not conn._closed, "a server that has not answered yet is never cut mid-answer")
+        check(ncancels(nps) == 0, "no cancel")
+        check((await conn.query("ONE")).rows == [["7"]], "the connection works")
+    finally:
+        smartwire_async._DRAIN_SECONDS = old
 
 
 async def t_close_silent_server_in_tx(conn, nps):
@@ -364,8 +436,10 @@ async def t_close_silent_server_in_tx(conn, nps):
         s = conn.stream("DEAF 5")
         for _ in range(5):
             await s.__anext__()
-        dt = await timed_close(s)
+        dt, err = await timed_close(s)
         check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
+        check(err is not None and err.sqlstate == "08006" and "rolls back" in str(err),
+              f"the caller gets the failed drain as an error: {err!r}")
         check(ncancels(nps) == 0, "inside a transaction no cancel")
         check(conn._closed, "a silent server costs the connection, as the last resort")
     finally:
@@ -379,8 +453,9 @@ async def t_close_deaf_server(conn, nps):
         s = conn.stream("DEAF 5")
         for _ in range(5):
             await s.__anext__()
-        dt = await timed_close(s)
+        dt, err = await timed_close(s)
         check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
+        check(err is not None and err.sqlstate == "08006", f"aclose raises: {err!r}")
         check(ncancels(nps) == 0, "owner rule: an early close sends no cancel")
         check(conn._closed, "then the connection closes")
     finally:
@@ -393,7 +468,8 @@ async def main():
               t_busy_while_open, t_task_cancel, t_slow_consumer_not_timed_out,
               t_slow_server_within_budget, t_stall_times_out, t_network_fault,
               t_hostile_frame, t_server_error_mid_stream, t_two_statements_refused,
-              t_conn_close_mid_stream, t_close_silent_server_in_tx, t_close_deaf_server):
+              t_conn_close_mid_stream, t_close_silent_server_in_tx, t_close_deaf_server,
+              t_dropped_stream_drains, t_task_cancel_in_caller_code, t_notices_keep_drain_alive, t_close_during_sort_waits):
         await with_conn(t)
 
 

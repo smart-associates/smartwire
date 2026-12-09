@@ -40,6 +40,7 @@ import hashlib
 import math
 import json as _json
 import uuid as _uuid
+import weakref
 import logging
 import operator
 import os as _os
@@ -707,35 +708,10 @@ class _LoadGuard:
         self.task: Optional[asyncio.Future] = None
 
 
-class RowStream:
-    """#816: the rows of one SELECT, read from the socket as the caller
-    reads them. Make it with Connection.stream(sql); use it with
-    `async with conn.stream(sql) as rows: async for row in rows: ...` or a
-    plain `async for row in conn.stream(sql)`.
-
-    Memory stays flat: the driver holds at most three batches of
-    fetch_size rows (two queued, one that the caller reads). When the caller does not read, the driver stops reading the
-    socket, and TCP holds the server back.
-
-    `columns` and `column_info` are set when the first row (or the end)
-    arrives. `result` is the statement's Result when the stream ends, with
-    the command tag and the notices and no rows.
-
-    timeout (seconds, or None): the limit of the time the caller waits for
-    the SERVER. The time the caller spends between two rows does not count.
-    When the limit is reached, the driver cancels the statement, drains the
-    answer and raises SmartWireError with sqlstate 57014.
-
-    An early close (the end of `async with`, or aclose()) never sends a
-    cancel request (owner decision, #816): it reads the rest of the answer
-    and drops it. It never closes the socket in the middle of an answer
-    (NPS 7.2 restarts, #188); only a server that sends nothing for
-    _DRAIN_SECONDS costs the connection. A cancel of the caller's task and
-    the query timeout send the cancel request, then drain.
-
-    The connection stays busy until the stream ends or closes. A `break`
-    out of a plain `async for` leaves the stream open: call aclose() or use
-    `async with`."""
+class _StreamCore:
+    """#816: the state and logic of one RowStream. The reader task holds
+    this object, never the RowStream, so a RowStream that the caller drops
+    can be collected, and its finalizer can drain the answer."""
 
     def __init__(self, conn: "Connection", sql: str, fetch_size: int, timeout: Optional[float]):
         if not isinstance(fetch_size, int) or isinstance(fetch_size, bool) or fetch_size < 1:
@@ -757,14 +733,15 @@ class RowStream:
         self._space = asyncio.Event()     # the caller took a batch
         self._discard = False             # the caller closed early: drop rows
         self._conn_closed = False         # conn.close() ran before the end
-        self._progress = 0                # rows read, also the dropped ones
+        self._progress = 0                # messages read, rows or not
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._drain_error: Optional[SmartWireError] = None
         self.columns: List[Tuple[str, int]] = []
         self.column_info: List[Column] = []
         self.result: Optional[Result] = None
 
     # -- the reader side (runs in the work task) --
     async def _push(self, row: List[Any]) -> None:
-        self._progress += 1
         if self._discard:
             return
         self._batch.append(row)
@@ -805,21 +782,43 @@ class RowStream:
         await c._wait_recovery()
         c._check_can_run(self._sql)
         self._started = True
+        self._loop = asyncio.get_running_loop()
         c._busy = True
         c._stream = self
         self._work = work = asyncio.ensure_future(c._exec(self._sql, self))
         c._work = work
         work.add_done_callback(lambda _f: self._ready.set())
 
-    async def __aenter__(self) -> "RowStream":
-        await self._start()
-        return self
+    def _dropped(self) -> None:
+        """The weakref finalizer of the RowStream: the caller dropped the
+        stream before its end (for example a `break` out of a plain
+        `async for`). Drain the answer with no cancel, as aclose() does, so
+        that the connection does not stay busy for ever."""
+        if not self._started or self._finished or self._loop is None:
+            return
+        _log.warning("smartwire_async: a stream was dropped before its end; reading the rest"
+                     " of the answer. Call aclose() or use 'async with'")
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            # In the loop thread (the normal case): start the drain now, so
+            # that the next call on the connection waits for it.
+            self._drop_now()
+        elif not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._drop_now)
 
-    async def __aexit__(self, *exc) -> None:
-        await self.aclose()
-
-    def __aiter__(self) -> "RowStream":
-        return self
+    def _drop_now(self) -> None:
+        if self._finished:
+            return
+        if self._work.done():
+            try:
+                self._end()
+            except Exception as e:
+                _log.warning("smartwire_async: the dropped stream ended with: %s", e)
+            return
+        self._begin_stop(cancel=False)
 
     async def __anext__(self) -> List[Any]:
         await self._start()
@@ -908,13 +907,24 @@ class RowStream:
                         await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS)
                         break
                     except asyncio.TimeoutError:
-                        if self._progress == seen:
+                        # Review: _progress counts every message, so notices
+                        # and other frames keep the drain alive. Before the
+                        # first message the server may still sort, and it
+                        # sends nothing: wait on (TCP keepalive finds a dead
+                        # link), never close mid-answer (#188).
+                        if self._progress == seen and seen > 0:
                             _log.warning("smartwire_async: the server sent nothing for %.0f s"
                                          " while the closed stream drained; closing the"
                                          " connection", _DRAIN_SECONDS)
                             work.cancel()      # out of step: _run closes the connection
                             with contextlib.suppress(BaseException):
                                 await work
+                            # Review: the caller must learn this; a log line
+                            # only is a failure that reads as success.
+                            self._drain_error = SmartWireError(
+                                f"the server sent nothing for {_DRAIN_SECONDS:g} s while the"
+                                " closed stream drained: the connection is closed, and the"
+                                " server rolls back an open transaction", sqlstate="08006")
                             break
             except asyncio.CancelledError:
                 raise
@@ -946,6 +956,7 @@ class RowStream:
             rec = self._conn._recovery
             if rec is not None and not rec.done() and self._conn._stream is self:
                 await asyncio.shield(rec)
+            self._raise_drain_error()
             return
         if self._work.done():
             # The answer is complete: free the connection. An error that the
@@ -956,6 +967,95 @@ class RowStream:
                 _log.info("smartwire_async: the closed stream ended with: %s", e)
             return
         await self._stop(cancel=False)    # owner decision (#816): never a cancel
+        self._raise_drain_error()
+
+    def _raise_drain_error(self) -> None:
+        err, self._drain_error = self._drain_error, None
+        if err is not None:
+            raise err
+
+
+class RowStream:
+    """#816: the rows of one SELECT, read from the socket as the caller
+    reads them. Make it with Connection.stream(sql); use it with
+    `async with conn.stream(sql) as rows: async for row in rows: ...` or a
+    plain `async for row in conn.stream(sql)`.
+
+    Memory stays flat: the driver holds at most three batches of
+    fetch_size rows (two queued, one that the caller reads). When the
+    caller does not read, the driver stops reading the socket, and TCP
+    holds the server back.
+
+    `columns` and `column_info` are set when the first row (or the end)
+    arrives. `result` is the statement's Result when the stream ends, with
+    the command tag and the notices and no rows.
+
+    timeout (seconds, or None): the limit of the time the caller waits for
+    the SERVER. The time the caller spends between two rows does not count.
+    When the limit is reached, the driver cancels the statement, drains the
+    answer and raises SmartWireError with sqlstate 57014.
+
+    An early close (the end of `async with`, or aclose()) never sends a
+    cancel request (owner decision, #816): it reads the rest of the answer
+    and drops it. It never closes the socket in the middle of an answer
+    (NPS 7.2 restarts, #188). After the first message, a server that sends
+    nothing for _DRAIN_SECONDS costs the connection, and aclose() raises
+    SmartWireError with sqlstate 08006. conn.close() with an open stream
+    drains the same way. A cancel of the caller's task (outside a
+    transaction) and the query timeout send the cancel request, then drain.
+
+    The connection stays busy until the stream ends or closes. A stream
+    that the caller drops (a `break` out of a plain `async for`) drains
+    when Python collects it; aclose() or `async with` is the clear way."""
+
+    def __init__(self, conn: "Connection", sql: str, fetch_size: int, timeout: Optional[float]):
+        self._core = core = _StreamCore(conn, sql, fetch_size, timeout)
+        # The finalizer holds the core, never this object (review: a dropped
+        # stream must drain, or the connection stays busy for ever).
+        weakref.finalize(self, core._dropped)
+
+    @property
+    def columns(self) -> List[Tuple[str, int]]:
+        return self._core.columns
+
+    @property
+    def column_info(self) -> List[Column]:
+        return self._core.column_info
+
+    @property
+    def result(self) -> Optional[Result]:
+        return self._core.result
+
+    def _buffered(self) -> int:
+        return self._core._buffered()
+
+    async def __aenter__(self) -> "RowStream":
+        await self._core._start()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        core = self._core
+        if (exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+                and core._started and not core._finished and not core._conn._in_tx):
+            # Live review: the task cancel can land in the caller's own await
+            # inside the block, not in the driver's wait. It is still a task
+            # cancel: cancel and drain in the background (owner rule), never
+            # the plain early close that reads every remaining row.
+            core._begin_stop(cancel=True)
+            return
+        await core.aclose()
+
+    def __aiter__(self) -> "RowStream":
+        return self
+
+    async def __anext__(self) -> List[Any]:
+        return await self._core.__anext__()
+
+    async def aclose(self) -> None:
+        """End the stream. Before its end: read the rest of the answer and
+        drop it, with no cancel. A drain that fails raises SmartWireError
+        (sqlstate 08006). Safe to call twice."""
+        await self._core.aclose()
 
 
 class Connection:
@@ -1001,7 +1101,7 @@ class Connection:
         # "connection busy" BEFORE it writes, so answers never interleave.
         self._busy = False
         # #816: the open RowStream, or None.
-        self._stream: Optional["RowStream"] = None
+        self._stream: Optional["_StreamCore"] = None
         # #156 (class F): True when the stream is at a message boundary with
         # no answer pending: before the first send, and after the 'Z' of the
         # last query was read. Any other end of a call closes the connection.
@@ -1031,7 +1131,7 @@ class Connection:
     _closed = False
     _in_step = True
     _backend_key: Optional[Tuple[int, int]] = None
-    _stream: Optional["RowStream"] = None
+    _stream: Optional["_StreamCore"] = None
 
     @property
     def in_transaction(self) -> bool:
@@ -1398,7 +1498,7 @@ class Connection:
         See RowStream for the close, cancel and timeout rules."""
         return RowStream(self, sql, fetch_size, timeout)
 
-    async def _exec(self, sql: str, stream: Optional["RowStream"] = None) -> List[Result]:
+    async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """The transaction gate and one simple query. The caller holds _busy."""
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         self._commit_ignored = False
@@ -1419,7 +1519,7 @@ class Connection:
         return await self._run_commit_text(sql, commits, rollbacks, stream)
 
     async def _run_commit_text(self, sql: str, commits: int, rollbacks: int,
-                               stream: Optional["RowStream"] = None) -> List[Result]:
+                               stream: Optional["_StreamCore"] = None) -> List[Result]:
         """#246: SQL text with a COMMIT statement (COMMIT, COMMIT WORK, END)
         gets the checks of commit(). The server answers each COMMIT or
         ROLLBACK statement with one tag COMMIT or ROLLBACK. When the answer
@@ -1596,7 +1696,7 @@ class Connection:
             if self._close_after_recovery:
                 self._abandon()
 
-    async def _run(self, sql: str, stream: Optional["RowStream"] = None) -> List[Result]:
+    async def _run(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql, stream)
@@ -1628,7 +1728,7 @@ class Connection:
         finally:
             await self._stop_load_guard()
 
-    async def _query_inner(self, sql: str, stream: Optional["RowStream"] = None) -> List[Result]:
+    async def _query_inner(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
         self._in_step = False    # #156: an answer is pending until its 'Z'
         # #292: the connection stays open after a failed load, so a reason
@@ -1661,6 +1761,8 @@ class Connection:
         try:
             while True:
                 r = await self._read_byte()
+                if stream is not None:
+                    stream._progress += 1   # #816: any message keeps a drain alive
                 await self._read_n(4)  # 4-byte marker follows every control byte
                 ch = chr(r)
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
@@ -1879,7 +1981,7 @@ class Connection:
 
     @staticmethod
     async def _take_row(res: Result, row: List[Any], results: List[Result],
-                        stream: Optional["RowStream"], type_error: Optional[str]) -> None:
+                        stream: Optional["_StreamCore"], type_error: Optional[str]) -> None:
         """Keep a decoded row: in the Result, or (#816) hand it to the stream.
         A stream gets only the rows of the first statement, and no row at or
         after a value with no Python type (#453 raises after the 'Z')."""
@@ -2077,11 +2179,20 @@ class Connection:
         """Close the connection. #188: if a statement still runs, send the
         cancel request and drain its answer first (at most about
         _DRAIN_SECONDS): NPS 7.2 restarts when a socket closes mid-query."""
-        if self._stream is not None:
+        st = self._stream
+        if st is not None:
             # #816: the caller reads no more, and the next read of the stream
             # raises: a close is never a normal end of the rows.
-            self._stream._conn_closed = True
-            self._stream._finished = True
+            st._conn_closed = True
+            if not st._finished:
+                # Owner rule (review): a disconnect with an open stream reads
+                # the rest of the answer, with no cancel request.
+                try:
+                    await st._stop(cancel=False)
+                except Exception as e:     # close() never raises; the drain logged it
+                    _log.warning("smartwire_async: the drain of the open stream failed: %r", e)
+                st._drain_error = None
+            st._finished = True
         work = self._work
         if work is not None and not work.done() and (self._recovery is None or self._recovery.done()):
             self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
