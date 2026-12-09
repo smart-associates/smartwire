@@ -84,6 +84,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Meta505Test
   biz.smartassociates.smartwire.jdbc.Meta545Test
   biz.smartassociates.smartwire.jdbc.Types544Test
+  biz.smartassociates.smartwire.jdbc.Float507Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -165,6 +166,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta545E2E:SMARTWIRE_TEST_HOSTS"
   # #544: literal and NULL columns are VARCHAR; INTERVAL has a size.
   "biz.smartassociates.smartwire.jdbc.Types544E2E:SMARTWIRE_TEST_HOSTS"
+  # #507: computed FLOAT4 nan, inf, -inf read as Float values.
+  "biz.smartassociates.smartwire.jdbc.Float507E2E:SMARTWIRE_TEST_HOSTS"
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
   # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
