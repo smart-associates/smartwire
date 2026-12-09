@@ -206,8 +206,17 @@ defmodule SmartWire do
         do: :ok,
         else: {:error, "security_level must be 0, 1, 2 or 3, got #{inspect(level)}; nothing was sent"}
 
+    # (#755) :gen_tcp.connect/4 crashes with function_clause on a port outside
+    # 0..65535, and that crash term came back as the error. Port 0 is not a
+    # server port. Refuse here, before any network I/O, with a plain text.
+    port_ok =
+      if is_integer(port) and port in 1..65535,
+        do: :ok,
+        else: {:error, "port must be an integer from 1 to 65535 (got #{inspect(port)}); nothing was sent"}
+
     # (#257) Checked before any network I/O, as the security level.
-    with :ok <- level_ok,
+    with :ok <- port_ok,
+         :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
          {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
