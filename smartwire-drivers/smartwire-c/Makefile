@@ -271,6 +271,10 @@ build/tls_policy_e2e: test/tls_policy_e2e.c build/libsmartwire.a
 build/cancel_e2e: test/cancel_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/cancel_e2e.c build/libsmartwire.a $(LDLIBS) -lpthread
 
+# (#816, #817) Live proof: streams, early close and SQLSTATE. Opt-in.
+build/live_816_e2e: test/live_816_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_816_e2e.c build/libsmartwire.a $(LDLIBS)
+
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
