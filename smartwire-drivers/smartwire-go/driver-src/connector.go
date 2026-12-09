@@ -89,6 +89,11 @@ func NewConnector(dsn string) (*Connector, error) {
 	if err := checkSecurityConfig(o); err != nil {
 		return nil, err
 	}
+	// #531: port, connect_timeout and extra_float_digits fail here, with
+	// the key name, before any network I/O.
+	if err := checkConnValues(o); err != nil {
+		return nil, err
+	}
 	// #257: a wrong keepalive value fails here, before any network I/O.
 	if _, err := keepaliveFromOpts(o); err != nil {
 		return nil, err
