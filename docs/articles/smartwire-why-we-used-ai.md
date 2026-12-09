@@ -1,6 +1,6 @@
 # Your Netezza driver may be lying to you
 
-## Why we used AI to test eighteen drivers on two appliance generations, and what it found in IBM's own code
+## Why we used AI to test thirteen drivers and five integrations on two appliance generations, and what it found in IBM's own code
 
 ---
 
@@ -12,11 +12,11 @@ That is one entry in a long list. We want to explain how we found it, why we use
 
 ## The job nobody can do by hand
 
-SmartWire is a family of Netezza client drivers: Python (sync and async), Go, Rust, C, .NET, Ruby, Perl, PHP, Julia, Elixir, R and JDBC, plus integrations for SQLAlchemy, in-database analytics, Airbyte, Singer and Arrow. Eighteen modules in all.
+SmartWire is a family of Netezza client drivers: Python (sync and async), Go, Rust, C, .NET, Ruby, Perl, PHP, Julia, Elixir, R and JDBC, plus integrations for SQLAlchemy, in-database analytics, Airbyte, Singer and Arrow. Thirteen drivers and five integrations in all.
 
 Now multiply. Each driver has to handle every Netezza data type: integers of four sizes, NUMERIC at every scale, CHAR and VARCHAR in LATIN9, NCHAR and NVARCHAR in UTF-8, dates, times, time zones, intervals, binary. It has to handle parameters, transactions, multi-statement batches, external-table loads and unloads, cancel and timeout. It has to log in with a password or with Kerberos, in cleartext or over TLS at four security levels. And it has to do all of that on NPS 7.2 and on NPS 11.2, two generations that disagree on cipher suites, client types and option literals.
 
-Write that out as a test matrix, one row per type, mode, login and server for each of eighteen modules, and it runs off the page. A careful engineer works through a handful of those cells in a day. The arithmetic does not work.
+Write that out as a test matrix, one row per type, mode, login and server for each of eighteen drivers and integrations, and it runs off the page. A careful engineer works through a handful of those cells in a day. The arithmetic does not work.
 
 Building the environment is a project of its own. You need both appliance generations, a Kerberos realm, Windows and macOS build machines, and a runner for each language that speaks the same test protocol. Then you need someone to read the IBM source line by line, looking for the places where a value can escape its quotes or a status message gets ignored.
 
@@ -30,7 +30,7 @@ Two rules keep this honest.
 
 First, a fix is done only after it runs live on both appliance generations, NPS 7.2 and NPS 11.2. A unit test against a mock proves the code does what the author thought. Only the real server proves the author thought correctly. Where a live proof is still owed, the issue says so, and it stays labelled until the proof passes.
 
-Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. Every driver reads the same corpus on every appliance, and a comparator lines the answers up. If the Go driver and the Rust driver return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language cannot hide from seventeen others.
+Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. Every driver reads the same corpus on every appliance, and a comparator lines the answers up. If the Go driver and the Rust driver return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language cannot hide from all the others.
 
 The pace this allows is the point. Since 7 December 2026, the project has closed 259 GitHub issues and merged 284 pull requests. Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
 
