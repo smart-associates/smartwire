@@ -117,11 +117,17 @@ sw_clear_result(res)
   count. At the timeout, the driver sends the cancel request, reads the rest,
   and fails with SQLSTATE 57014.
 - `sw_clear_result()` before the end sends NO cancel. The driver reads the
-  rest of the answer and drops it. When the server sends nothing for
-  `getOption("smartwire.drain_seconds", 10)` s, the driver closes the
-  connection with a warning. A server error in the stream and `sw_close()`
-  with an open result do the same. Only `sw_cancel(res)` and the timeout
-  send a cancel.
+  rest of the answer and drops it. A server error in the stream and
+  `sw_close()` with an open result do the same. Only `sw_cancel(res)` and
+  the timeout send a cancel.
+- The drain has a no-data limit that restarts at each message:
+  `sw_connect(..., drain_seconds = 120)`, else
+  `getOption("smartwire.drain_seconds")`, else 60 s. A slow server that
+  sends a message within each limit is no error. When the limit passes, the
+  driver closes the connection and raises an error (SQLSTATE 08006) from
+  `sw_clear_result()`, `sw_fetch()` or `sw_close()`. The server may still
+  run the statement then, and it rolls back an open transaction. Garbage
+  collection gives the same text as a warning.
 - While a result is open, every other statement on the connection fails with
   a "busy" error and sends nothing. Fetch to the end, or clear the result.
 - When the connection breaks in the middle, `sw_fetch()` fails with SQLSTATE

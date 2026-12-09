@@ -77,7 +77,13 @@
 # its end, and raises an error with sqlstate 57014. The connection stays usable.
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
-                       local_data_dir = NULL, query_timeout = NULL) {
+                       local_data_dir = NULL, query_timeout = NULL,
+                       drain_seconds = NULL) {
+  if (!is.null(drain_seconds) &&
+      (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
+       is.na(drain_seconds) || drain_seconds <= 0))
+    stop("smartwire: drain_seconds must be NULL or one positive number of seconds",
+         call. = FALSE)
   if (!is.null(query_timeout) &&
       (!is.numeric(query_timeout) || length(query_timeout) != 1L ||
        is.na(query_timeout) || query_timeout <= 0))
@@ -113,6 +119,7 @@ sw_connect <- function(host, database, user, password,
   # (#263) The session handshake and the two bootstrap statements get the
   # old fixed limit of 60 s; query_timeout applies after them.
   con$query_timeout <- 60
+  con$drain_seconds <- drain_seconds       # (#816) see .sw_early_drain_seconds()
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -231,6 +238,11 @@ sw_connect <- function(host, database, user, password,
 # Only then does it close. A Ctrl-C does not cut this (PR #297 review).
 sw_close <- function(con) {
   .sw_shutdown(con)
+  # (#816) The drain of an open streamed result reached its no-data limit.
+  if (!is.null(con$close_err)) {
+    e <- con$close_err; con$close_err <- NULL
+    stop(.sw_error(e, sqlstate = "08006"))
+  }
   invisible(TRUE)
 }
 
@@ -240,6 +252,13 @@ sw_close <- function(con) {
 .SW_EXT_GUARD <- "the server did not end the failed load"
 .sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
 .sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
+# (#816, owner decision 2026-12-09) The no-data limit of the drain after an
+# early end of a streamed result (no cancel was sent, so the statement may
+# run a long time between two messages): the drain_seconds argument of
+# sw_connect(), else the option smartwire.drain_seconds, else 60 s. It
+# restarts at each message.
+.sw_early_drain_seconds <- function(con)
+  if (!is.null(con$drain_seconds)) con$drain_seconds else getOption("smartwire.drain_seconds", 60)
 
 # (#263, PR #297 review) A warning of the cancel and close path. With
 # options(warn = 2) a warning() is an error, and an error here would leave a
@@ -262,7 +281,11 @@ sw_close <- function(con) {
 .sw_cancel_target <- function(con) if (is.null(con$addr)) con$host else con$addr
 
 .sw_finalize <- function(con)
-  tryCatch(.sw_shutdown(con), error = function(e)
+  tryCatch({
+    .sw_shutdown(con)
+    # (#816) Garbage collection cannot raise to a caller: warn.
+    if (!is.null(con$close_err)) .sw_warn(con$close_err)
+  }, error = function(e)
     .sw_warn("the close of an unused connection failed: ", conditionMessage(e)))
 
 # (PR #297 review) A Ctrl-C must not cut the drain of a busy connection and
@@ -279,6 +302,7 @@ sw_close <- function(con) {
   if (!is.null(res) && identical(res$state, "open") && !isTRUE(con$sock_closed) &&
       !isTRUE(con$closed)) {
     .sw_stream_drain(res, cancel = FALSE)
+    con$close_err <- res$drain_err       # sw_close() raises it after the close
     res$state <- "lost"; res$why_sqlstate <- "08006"
     res$why <- "the connection was closed before the end of the stream"
     res$st$rows <- list()
@@ -624,7 +648,8 @@ sw_query_multi <- function(con, sql) {
 # - An early end (sw_clear_result() before the end, an error, sw_close() with
 #   an open result) NEVER sends a cancel. The driver reads the rest of the
 #   answer and drops it. Each message restarts a no-data deadline of
-#   getOption("smartwire.drain_seconds", 10) s. When the server sends nothing
+#   the drain_seconds of sw_connect() (else the option smartwire.drain_seconds,
+#   else 60 s). When the server sends nothing
 #   for that time, the driver closes the connection and reports an error.
 #   Only sw_cancel() and the timeout send a cancel.
 # - The driver never closes the socket in the middle of an answer: NPS 7.2
@@ -733,6 +758,7 @@ sw_clear_result <- function(res) {
     .sw_warn("the rest of the cleared result ended with a server error: ", res$st$err)
   res$state <- "cleared"
   res$st$rows <- list()
+  if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
   invisible(ok)
 }
 
@@ -829,6 +855,8 @@ print.smartwire_result <- function(x, ...) {
     if (!isTRUE(res$eof)) .sw_stream_drain(res, cancel = FALSE)
     res$state <- "failed"; res$why <- st$err; res$why_sqlstate <- st$err_sqlstate
     st$rows <- list()
+    if (!is.null(res$drain_err))
+      stop(.sw_error(paste0(st$err, " (then: ", res$drain_err, ")"), sqlstate = "08006"))
     stop(.sw_error(st$err, sqlstate = st$err_sqlstate, rule = st$err_rule))
   }
   invisible()
@@ -891,7 +919,7 @@ print.smartwire_result <- function(x, ...) {
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
             res$draining <- FALSE }, add = TRUE)
   repeat {
-    if (!cancel) con$deadline <- Sys.time() + .sw_drain_seconds()
+    if (!cancel) con$deadline <- Sys.time() + .sw_early_drain_seconds(con)
     r <- tryCatch({
       .sw_wait(con)
       m <- .sw_msg(con)
@@ -904,12 +932,19 @@ print.smartwire_result <- function(x, ...) {
     if (isTRUE(r)) { st$rows <- list(); return(TRUE) }
     if (identical(r, "timeout")) {
       # The last resort: the server sent nothing for the whole deadline.
-      .sw_warn(if (cancel) "the server did not end the cancelled statement within "
-               else "the server sent nothing for ", .sw_drain_seconds(),
-               " s while the driver read the rest of a streamed result; the connection is closed")
+      # (#816, owner decision) This is an ERROR for the caller, not only a
+      # warning: the statement may still run, and an open transaction is lost.
+      msg <- paste0(if (cancel) "the server did not end the cancelled statement within "
+                    else "the server sent nothing for ",
+                    if (cancel) .sw_drain_seconds() else .sw_early_drain_seconds(con),
+                    " s while the driver read the rest of a streamed result; the driver ",
+                    "closed the connection. The server may still run the statement, and ",
+                    "it rolls back an open transaction")
       .sw_sock_close(con)
       con$closed <- TRUE; con$busy <- FALSE
-      con$broken <- "the rest of a streamed result did not arrive; the connection is closed"
+      con$broken <- msg
+      res$drain_err <- msg
+      con$in_tx <- FALSE; con$tx_failed <- FALSE
       if (identical(con$stream, res)) con$stream <- NULL
       return(FALSE)
     }

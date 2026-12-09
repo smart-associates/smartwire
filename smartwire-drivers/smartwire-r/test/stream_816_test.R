@@ -185,6 +185,54 @@ local({
   cat("ok drain_deadline_restarts_per_message\n")
 })
 
+# 8b. A slow live server with the limit as a connection argument: gaps of
+#     1.2 s < 2 s, total 6 s > 2 s, no error. The connection argument wins
+#     over the option (0.5 s here would fail the case).
+local({
+  old <- options(smartwire.drain_seconds = 0.5); on.exit(options(old))
+  f <- fake_proc_start('
+    q <- read_query()
+    send(fT("A"), rows_of(1, 2))
+    for (k in 1:5) { Sys.sleep(1.2); send(fD("x")) }
+    send(fC("SELECT 7"), fZ())
+    watch(10)')
+  f$con$drain_seconds <- 2
+  res <- sw_send_query(f$con, "select a from t")
+  invisible(sw_fetch(res, 1))
+  stopifnot(isTRUE(sw_clear_result(res)), !isTRUE(f$con$closed))
+  sw_close(f$con)
+  ev <- fake_proc_log(f)
+  stopifnot(identical(ev, c("eof", "done")))
+  cat("ok slow_server_connection_limit_no_error\n")
+})
+
+# 8c. The default limit is 60 s; sw_connect() checks the argument.
+local({
+  old <- options(smartwire.drain_seconds = NULL); on.exit(options(old))
+  c0 <- new.env(); stopifnot(.sw_early_drain_seconds(c0) == 60)
+  c0$drain_seconds <- 7; stopifnot(.sw_early_drain_seconds(c0) == 7)
+  e <- fake_err(sw_connect("127.0.0.1", "D", "u", "p", drain_seconds = -1))
+  stopifnot(grepl("drain_seconds must be", conditionMessage(e)))
+  cat("ok drain_limit_default_and_check\n")
+})
+
+# 9b. sw_close() with an open result and a silent server: the close ends
+#     with the same error.
+local({
+  f <- fake_proc_start('
+    q <- read_query()
+    send(fT("A"), rows_of(1, 2))
+    watch(15)')
+  res <- sw_send_query(f$con, "select a from t")
+  invisible(sw_fetch(res, 1))
+  e <- fake_err(sw_close(f$con))
+  stopifnot(identical(e$sqlstate, "08006"), grepl("may still run", conditionMessage(e)),
+            isTRUE(f$con$closed))
+  ev <- fake_proc_log(f)
+  stopifnot(no_cancel(ev), identical(ev, c("eof", "done")))
+  cat("ok close_with_silent_server_raises\n")
+})
+
 # 9. A silent server on an early end: no cancel; after the no-data deadline
 #    the driver closes the connection with a warning, and later calls fail.
 local({
@@ -194,13 +242,17 @@ local({
     watch(15)')
   res <- sw_send_query(f$con, "select a from t")
   invisible(sw_fetch(res, 1))
+  f$con$in_tx <- TRUE
   t0 <- Sys.time()
-  w <- NULL
-  ok <- withCallingHandlers(sw_clear_result(res),
-                            warning = function(x) { w <<- conditionMessage(x); invokeRestart("muffleWarning") })
+  e <- fake_err(sw_clear_result(res))
   el <- as.numeric(Sys.time() - t0, units = "secs")
-  stopifnot(identical(ok, FALSE), isTRUE(f$con$closed), el >= 1.5, el < 6,
-            grepl("sent nothing", w))
+  # (#816 owner decision) An ERROR the caller sees, with the risk named.
+  stopifnot(inherits(e, "smartwire_error"), identical(e$sqlstate, "08006"),
+            grepl("sent nothing for 2 s", conditionMessage(e)),
+            grepl("may still run the statement", conditionMessage(e)),
+            grepl("rolls back an open transaction", conditionMessage(e)),
+            isTRUE(f$con$closed), el >= 1.5, el < 6,
+            identical(sw_transaction_status(f$con), "closed"))
   e <- fake_err(sw_query(f$con, "select 1"))
   stopifnot(grepl("connection is closed", conditionMessage(e)))
   ev <- fake_proc_log(f)
