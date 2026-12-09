@@ -14,8 +14,9 @@ import java.sql.SQLFeatureNotSupportedException;
  */
 abstract class UnsupportedResultSet implements ResultSet {
     static SQLFeatureNotSupportedException unsupported(String what) {
+        // #688: SQLSTATE 0A000 (feature not supported), as JDBC gives; it was null.
         return new SQLFeatureNotSupportedException(
-            "netezza-jdbc: ResultSet." + what + " not supported (forward-only, read-only)");
+            "netezza-jdbc: ResultSet." + what + " not supported (forward-only, read-only)", "0A000");
     }
 
     @Override public boolean next() throws java.sql.SQLException { throw unsupported("next"); }

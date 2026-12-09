@@ -356,7 +356,7 @@ offline probe before and after:
 - **bytes parameters are hex-encoded.** They were interpolated RAW into
   `x'...'`: a 0x27 byte closed the literal (direct SQL injection) and a 0x00
   byte truncated the statement on the wire, bypassing the NUL guard.
-- **No silent TLS downgrade.** `security_level=3` now fails closed when the
+- **No silent TLS downgrade.** `securityLevel=3` now fails closed when the
   server (or an on-path attacker) answers 'N'; a broken TLS configuration
   (e.g. an unreadable ca_certs pin file) raises instead of silently retrying
   in cleartext when verification was configured.
