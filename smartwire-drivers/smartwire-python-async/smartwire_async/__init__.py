@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.13"
+__version__ = "0.3.15"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
