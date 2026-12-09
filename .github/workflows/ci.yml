@@ -550,6 +550,8 @@ jobs:
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: perl smartwire-perl/test/tls_cert_level_752_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
