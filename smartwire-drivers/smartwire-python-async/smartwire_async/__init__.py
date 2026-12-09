@@ -37,6 +37,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import math
 import json as _json
 import uuid as _uuid
 import logging
@@ -78,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.11"
+__version__ = "0.3.13"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -315,7 +316,11 @@ class _Dbos:
         if t == _T_DOUBLE:
             return _trim_float(repr(struct.unpack_from("<d", rec, p)[0]))
         if t == _T_FLOAT:
-            return _trim_float(repr(struct.unpack_from("<f", rec, p)[0]))
+            # #475: REAL is single precision. repr() of the value widened to
+            # a double gave '1.100000023841858'. The server prints 6
+            # significant digits ('1.1', '123457', '1e+30').
+            f = struct.unpack_from("<f", rec, p)[0]
+            return f"{f:.6g}" if math.isfinite(f) else repr(f)
         if t == _T_BOOL:
             return "true" if rec[p] else "false"
         if t == _T_CHAR:                       # fixed width, LATIN9
@@ -348,12 +353,7 @@ class _Dbos:
         if t == _T_INTERVAL:                   # int64 µs + int32 months
             us = struct.unpack_from("<q", rec, p)[0]
             months = struct.unpack_from("<i", rec, p + 8)[0]
-            s = f"{months // 12} years {months % 12} mons " if months else ""
-            days = int(us / 86_400_000_000)    # C-style truncation
-            rem = us - days * 86_400_000_000
-            if days:
-                s += f"{days} days "
-            return s + _fmt_time(abs(rem))
+            return _fmt_interval(us, months)
         if t == _T_TIMETZ:                     # int64 µs + int32 zone secs (west+)
             us = struct.unpack_from("<q", rec, p)[0]
             zone = struct.unpack_from("<i", rec, p + 8)[0]
@@ -435,6 +435,25 @@ def _fmt_decimal(v: int, scale: int) -> str:
     sign, a = ("-", -v) if v < 0 else ("", v)
     digits = str(a).rjust(scale + 1, "0")
     return f"{sign}{digits[:-scale]}.{digits[-scale:]}"
+
+
+def _fmt_interval(us: int, months: int) -> str:
+    """#475: an INTERVAL as the server prints it ('-1 year -1 mon',
+    '1 day', '-01:00:00'). Each part keeps its own sign. The old code
+    floored the months ('-1 mon' gave '-1 years 11 mons') and dropped the
+    sign of the time part ('-1 hour' gave '01:00:00'). Years, months and
+    days divide with truncation toward zero, as C does."""
+    years = int(months / 12)
+    mons = months - 12 * years
+    days = int(us / 86_400_000_000)
+    rem = us - days * 86_400_000_000
+    parts = []
+    for n, unit in ((years, "year"), (mons, "mon"), (days, "day")):
+        if n:
+            parts.append(f"{n} {unit}" + ("" if abs(n) == 1 else "s"))
+    if rem or not parts:
+        parts.append(("-" if rem < 0 else "") + _fmt_time(abs(rem)))
+    return " ".join(parts)
 
 
 def _fmt_time(us: int) -> str:
@@ -1396,7 +1415,7 @@ class Connection:
                     # block for ever. Read on: stopping here leaves the rest in the
                     # stream and costs the connection.
                 elif ch == "e":
-                    await self._ext_receive_log()
+                    await self._ext_receive_log(res)
                 else:
                     # #156: the stream position is unknown after an unknown
                     # message. Close the connection: never read the next
@@ -1765,6 +1784,50 @@ class Connection:
             return None
         return _os.fdopen(fd, "ab" if write else "rb")
 
+    def _open_log_file(self, asked: str, res: Optional["Result"]):
+        """#513: open a log, bad-row or statistics file. The server sends it
+        after it has finished the load (in autocommit it has committed the
+        rows), in its default /tmp unless the SQL has a LOGDIR. A refusal
+        raised after 'Z' reported a failed load for committed rows, and a
+        retry loaded them twice. So a log-file problem is never an error: a
+        file outside local_data_dir goes to the same name inside it, and a
+        file refused there too goes to os.devnull. Both log a WARNING and add
+        a notice. A refusal recorded before this frame still raises (as sync
+        #230, Go #333, JDBC #350)."""
+        if not getattr(self, "_local_data_dir", None):
+            return open(asked, "ab")
+        before = getattr(self, "_ext_refused", None)
+        note = f = None
+        why = None
+        try:
+            target = self._checked_ext_path(asked)
+            if target is None:
+                self._ext_refused = before
+                root = _os.path.realpath(self._local_data_dir)
+                target = self._checked_ext_path(_os.path.join(root, _os.path.basename(asked)))
+                if target is not None:
+                    note = (f"the server asked for the external-table log file {asked!r},"
+                            f" outside local_data_dir; the driver wrote it to {target!r}")
+            if target is not None:
+                try:
+                    f = self._open_contained(target, True)
+                except OSError as exc:          # a read-only directory, for example
+                    why = f"{target}: {exc}"
+            if why is None and before is None:
+                why = getattr(self, "_ext_refused", None)
+        finally:
+            self._ext_refused = before
+        if f is None:
+            note = (f"the external-table log file {asked!r} was not written:"
+                    f" {why or 'local_data_dir refuses it'}")
+            f = open(_os.devnull, "ab")
+        if note is not None:
+            _log.warning("smartwire_async: %s", note)
+            if res is not None:
+                _add_notices(res.notices, [note])
+            _add_notices(self.notices, [note])
+        return f
+
     def _open_ext_append(self, target):
         """Open an unload or log target for append. A refused target sends the
         data to os.devnull and the statement fails at 'Z'."""
@@ -1988,7 +2051,7 @@ class Connection:
 
     _load_guard_sent = 0
 
-    async def _ext_receive_log(self) -> None:
+    async def _ext_receive_log(self, res: Optional["Result"] = None) -> None:
         n = await self._read_i32()
         if not 0 <= n <= _MAX_EXT_NAME:
             await self._malformed(f"external table log directory length {n} outside 0..{_MAX_EXT_NAME}")
@@ -2000,9 +2063,8 @@ class Connection:
         # A refusal must NOT return early: the log stream is already in flight
         # and abandoning it mid-message desyncs the connection. Drain to the
         # terminator either way and write nothing.
-        log_to = self._checked_ext_path(
-            _os.path.join(directory, bytes(name).decode() + suffix))
-        with self._open_ext_append(log_to) as f:
+        asked = _os.path.join(directory, bytes(name).decode() + suffix)
+        with self._open_log_file(asked, res) as f:
             while True:
                 n = await self._read_i32()
                 if n == 0:
