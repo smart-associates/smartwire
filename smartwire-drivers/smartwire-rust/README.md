@@ -34,7 +34,11 @@ let rows = conn.query_params(
     "SELECT * FROM customers WHERE name = ?",
     &[Value::Text("O'Brien".into())])?.unwrap();
 
-// DDL/DML - returns the affected-row count
+// DDL/DML - returns the affected-row count. For SQL text with several
+// statements it is the TOTAL of the INSERT, UPDATE and DELETE statements
+// (3 inserted + 2 updated + a SELECT gives 5); a text with none of them
+// gives the count of the last statement (#635). `last_update_count` has
+// the same value; every `StatementResult` of query_all() has its own count.
 let n = conn.execute("UPDATE customers SET active = false WHERE id = 42")?;
 ```
 
