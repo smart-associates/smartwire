@@ -539,6 +539,18 @@ def server_error_text(text):
     return str(text).rstrip("\x00").rstrip()
 
 
+# #572: the server texts of a cancelled statement. NPS 7.2 sends the first,
+# NPS 11.2 the second (measured live). The second also ends a failed
+# external-table load, so a caller must also know that a cancel was sent.
+CANCEL_TEXT_72 = "Query was cancelled"
+ROLLED_BY_CLIENT = "Transaction rolled back by client"
+
+
+def _is_cancel_text(text):
+    text = str(text)
+    return CANCEL_TEXT_72 in text or ROLLED_BY_CLIENT in text
+
+
 def _server_error(text, default="ProgrammingError", prefix=""):
     """#337: the exception for a server error text. The first active rule
     whose match is in the text gives the class and the SQLSTATE."""
@@ -2224,6 +2236,8 @@ class Connection():
     _extab_load_path = None
     _load_guard = None
     _timed_out = None
+    # #572: the run (statement seq) that cancel() sent a cancel for.
+    _user_cancelled = None
     _cancel_tls_warned = False
     _running_cursor = None
     _backend_key_data = None
@@ -2966,9 +2980,17 @@ class Connection():
                 return False        # s.9.9.4: nothing runs, key or not
             self._require_cancel_key("cancel()")
             ticket = self._cancel_ticket()
+            run = self._running
             self._cancel_inflight += 1
         try:
-            return self._send_cancel(ticket)
+            sent = self._send_cancel(ticket)
+            if sent:
+                # #572: only a sent cancel lets the end of this run read
+                # "Transaction rolled back by client" as a cancel. The end
+                # of the run waits for this send; the next run resets it.
+                with cv:
+                    self._user_cancelled = run
+            return sent
         finally:
             self._cancel_done(cv)
 
@@ -4258,6 +4280,7 @@ class Connection():
                 seq = self._running = self._statement_seq
                 self._running_cursor = cursor
                 self._timed_out = None
+                self._user_cancelled = None
             if timeout:
                 timer = threading.Timer(timeout, self._cancel_if_running,
                                         (seq,))
@@ -4308,7 +4331,7 @@ class Connection():
         # error must stay itself (9.9.3; found by a JDBC CI run under load).
         if (seq is not None and self._timed_out == seq
                 and self.error is not None
-                and "Query was cancelled" in str(self.error)
+                and _is_cancel_text(self.error)
                 and self._extab_load_error is None):
             server_error, self.error = self.error, None
             self._extab_refused = None
@@ -4359,6 +4382,19 @@ class Connection():
                                        "external-table file: %s)"
                                        % (self.error.rstrip("\x00 \n"),
                                           refused))
+            # #572: NPS 11.2 answers a cancel with "Transaction rolled back
+            # by client", not "Query was cancelled." (7.2). The same text
+            # ends a failed external-table load, so it means a cancel only
+            # when cancel() sent one for this run.
+            if (seq is not None and self._user_cancelled == seq
+                    and ROLLED_BY_CLIENT in self.error):
+                exc = ServerOperationalError(
+                    "the statement was cancelled by cancel(); server: %s"
+                    % _server_text(self.error))
+                exc.sqlstate = "57014"
+                exc.sqlstate_source = "cancel"
+                self.error = None
+                raise exc
             # #337: the class and SQLSTATE come from error-rules.json.
             raise _server_error(self.error)
 

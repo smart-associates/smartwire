@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.53`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.54`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.53-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.54-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.54 (December 2026) — the NPS 11.2 cancel text is a timeout or a cancel (#572)
+
+- #572: NPS 11.2 answers a cancel with "Transaction rolled back by client", not "Query was cancelled." (7.2). A `query_timeout` on 11.2 now raises `QueryTimeoutError`, and a statement that `cancel()` stopped raises `OperationalError` with SQLSTATE 57014 and the text "the statement was cancelled by cancel()". The 11.2 text also ends a failed external-table load, so the driver maps it only when it sent a cancel for this run. Before, both raised `ServerProgrammingError: Transaction rolled back by client`. Upstream: nzpy 1.17 has no query timeout; its cancel gives the raw server error.
 
 ## smart.53 (December 2026) — __all__ names and PEP 249 type objects (#614)
 

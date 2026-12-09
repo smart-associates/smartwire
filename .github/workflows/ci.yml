@@ -171,6 +171,7 @@ jobs:
           python test/numpy_time_613_test.py
           python test/option_checks_615_test.py
           python test/type_objects_614_test.py
+          python test/cancel_text_572_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
