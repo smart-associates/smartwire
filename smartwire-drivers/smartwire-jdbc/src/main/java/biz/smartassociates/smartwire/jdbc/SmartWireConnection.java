@@ -1279,7 +1279,7 @@ final class SmartWireConnection implements Connection {
         if (isClosed()) throw new SQLException("Connection is closed");
     }
     private static SQLFeatureNotSupportedException unsupported(String what) {
-        return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");
+        return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet", "0A000");   // #688
     }
 
     // ---- prepared statements (client-side injection-safe interpolation) ----
@@ -1323,7 +1323,7 @@ final class SmartWireConnection implements Connection {
     /** #403: an empty in-memory Clob or Blob; setClob or setBlob sends its value as text or as x'..'. */
     @Override public Clob createClob() throws SQLException { checkOpen(); return new Lobs.MemClob(""); }
     @Override public Blob createBlob() throws SQLException { checkOpen(); return new Lobs.MemBlob(new byte[0]); }
-    @Override public NClob createNClob() throws SQLException { throw unsupported("createNClob"); }
+    @Override public NClob createNClob() throws SQLException { checkOpen(); return new Lobs.MemClob(""); }   // #688
     @Override public SQLXML createSQLXML() throws SQLException { throw unsupported("createSQLXML"); }
     @Override public Array createArrayOf(String typeName, Object[] elements) throws SQLException { throw unsupported("createArrayOf"); }
     @Override public Struct createStruct(String typeName, Object[] attributes) throws SQLException { throw unsupported("createStruct"); }
