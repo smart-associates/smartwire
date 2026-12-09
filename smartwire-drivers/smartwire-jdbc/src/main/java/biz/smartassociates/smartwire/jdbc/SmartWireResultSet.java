@@ -146,6 +146,18 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         return v == null ? null : new Lobs.MemClob(v);
     }
     @Override public Clob getClob(String c) throws SQLException { return getClob(findColumn(c)); }
+    /** #688: NPS sends NCHAR/NVARCHAR as UTF-8 text like any other text, so
+     *  the national-character getters are the text getters (Hibernate
+     *  @Nationalized reads with getNString). */
+    @Override public String getNString(int c) throws SQLException { return getString(c); }
+    @Override public String getNString(String c) throws SQLException { return getString(findColumn(c)); }
+    @Override public java.io.Reader getNCharacterStream(int c) throws SQLException { return getCharacterStream(c); }
+    @Override public java.io.Reader getNCharacterStream(String c) throws SQLException { return getCharacterStream(findColumn(c)); }
+    @Override public NClob getNClob(int c) throws SQLException {
+        String v = getString(c);
+        return v == null ? null : new Lobs.MemClob(v);
+    }
+    @Override public NClob getNClob(String c) throws SQLException { return getNClob(findColumn(c)); }
     @Override public Blob getBlob(int c) throws SQLException {
         byte[] v = getBytes(c);
         return v == null ? null : new Lobs.MemBlob(v);
