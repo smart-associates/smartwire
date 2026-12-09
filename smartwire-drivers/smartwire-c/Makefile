@@ -131,6 +131,10 @@ build/nchar_pad_376_test: test/nchar_pad_376_test.c src/smartwire.c include/smar
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/nchar_pad_376_test.c $(LDLIBS)
 
+build/sigpipe_746_test: test/sigpipe_746_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/sigpipe_746_test.c $(LDLIBS)
+
 build/security_level_494_test: test/security_level_494_test.c src/smartwire.c include/smartwire.h build/libsmartwire.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/security_level_494_test.c build/libsmartwire.a $(LDLIBS)
@@ -282,7 +286,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
        build/extab_error_292_test build/keepalive_257_test build/nchar_pad_376_test \
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test \
-       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test
+       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -297,7 +301,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/nchar_pad_376_test && ./build/datetime_493_test && \
 	./build/unload_datestyle_466_test && ./build/security_level_494_test && \
 	./build/load_log_516_test && ./build/value_len_532_test && \
-	./build/text_row_types_663_test
+	./build/text_row_types_663_test && ./build/sigpipe_746_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
