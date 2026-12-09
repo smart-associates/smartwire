@@ -116,7 +116,7 @@ jobs:
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
-          pip install scramp looseversion
+          pip install scramp looseversion numpy pandas  # numpy and pandas: #613
           python test/closed_connection_test.py
           python test/transactions_146_test.py
           python test/cancel_188_test.py
@@ -171,6 +171,10 @@ jobs:
           python test/data_errors_491_test.py
           python test/param_types_492_test.py
           python test/surrogate_612_test.py
+          python test/numpy_time_613_test.py
+          python test/option_checks_615_test.py
+          python test/type_objects_614_test.py
+          python test/cancel_text_572_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -520,6 +524,7 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
       # (#134, #179) forward-secrecy warning and refusal, TLS 1.2 floor
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
       # (#188) query timeout: cancel request and drain, not a socket close
@@ -564,6 +569,8 @@ jobs:
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/rowcount_total_635_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/recover_stream_237_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -615,6 +622,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/txn_empty_multi_237_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/rowcount_total_635_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
@@ -649,6 +658,8 @@ jobs:
       - run: Rscript test/cancel_notes_318_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/cancel_close_263_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/rowcount_total_635_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
