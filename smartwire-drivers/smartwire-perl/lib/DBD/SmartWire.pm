@@ -192,6 +192,10 @@ sub ping {
     # ROLLBACK, so SELECT 1 cannot go. The server answered the last statement,
     # so the session is alive: report that and send nothing.
     return $client->{s} ? 1 : 0 if $client->transaction_status eq 'failed';
+    # #816: an open stream makes every other statement fail with "busy". The
+    # server sends that stream now, so the session is alive: a ping of 0
+    # here would make a pool drop a good connection.
+    return $client->{s} ? 1 : 0 if $client->{stream};
     my $res = eval { $client->query('SELECT 1') };
     return $res ? 1 : 0;
 }

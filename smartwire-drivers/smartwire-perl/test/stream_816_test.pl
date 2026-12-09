@@ -249,6 +249,7 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     my $after = $hwm->();
     check(!defined $v && ($dbh->errstr // '') =~ /^busy: a streamed result is open/, 'second statement: the busy error (got ' . ($dbh->errstr // 'none') . ')');
     check(($after - $before) < 20_000, "second statement: memory stays flat (VmHWM +" . ($after - $before) . " KB)");
+    check($dbh->ping, 'ping: true while a stream is open');
     $n++ while $n < 1000 && $a->fetchrow_arrayref;
     check($n == 1000 && !$a->err, "second statement: the stream goes on after the busy error (got $n)");
     $a->finish;
