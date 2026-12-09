@@ -1323,7 +1323,7 @@ defmodule SmartWire do
   Each element is a row (a list). With `with_columns: true`, the stream
   gives `{:columns, [{name, oid}]}` before the rows of each result set.
 
-  Options: `batch_size`, `with_columns` and `timeout` (ms; default
+  Options: `batch_size`, `with_columns`, `drain_timeout` and `timeout` (ms; default
   `conn.timeout`). The timeout counts only the time that the driver waits for
   the server, never the time that the caller spends between rows. When it
   expires, the driver sends a cancel request and drains the answer, as
@@ -1334,8 +1334,9 @@ defmodule SmartWire do
   - An early end (`Enum.take/2`, a halt, an exception in the caller, an exit
     of the caller process, or `close/1` of the connection) sends NO cancel
     request. The driver reads the rest of the answer and drops it. When the
-    server sends nothing for the drain time (10 s), the driver closes the
-    connection and logs an error. It never closes the socket in the middle
+    server sends nothing for `drain_timeout` ms (default 60000, restarted at
+    each message), the driver closes the connection and the early end
+    raises `SmartWire.Error` (an exit of the caller only logs it). It never closes the socket in the middle
     of an answer while data still comes (#188).
   - While a stream is open, every other statement on the connection gets
     `{:error, "busy: ..."}` and the driver sends nothing.
