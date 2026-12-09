@@ -2,6 +2,13 @@
 
 ## 0.2.9 (December 2026)
 
+- **Fixed: a remote unload appended to an existing file (#466).** A second
+  unload to the same file doubled the rows. An unload now replaces the file,
+  as the Python driver does. The driver empties the file only after the
+  localDataDir checks of the opened file pass. With `localDataDir`, a relative
+  file name now resolves against `localDataDir`. Without it, a relative name
+  resolves against the working directory, as before. The load log still
+  appends.
 - **Fixed: the driver wrote to stdout and stderr (#352).** A connect printed
   the `negotiated CP_VERSION` and `auth=...` lines to stdout. The unverified-TLS
   warning, the Kerberos no-AP-REP warning and the auth trace went to stderr.

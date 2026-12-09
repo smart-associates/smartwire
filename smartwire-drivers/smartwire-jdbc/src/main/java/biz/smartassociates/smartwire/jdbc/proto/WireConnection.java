@@ -1869,7 +1869,9 @@ public final class WireConnection {
             if(extRefused==null) extRefused="external table: the server asked to unload to '"+fname+"' during an in-memory batch load; refused";
         } else try {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
-            f=openExtOut(checked);       // append semantics, matching the reference drivers (GH #51)
+            // #466: an unload REPLACES the file, as the Python driver does. Append
+            // made a repeated export double the rows of the file.
+            f=openExtOut(checked, true);
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -1988,6 +1990,10 @@ public final class WireConnection {
             return candidate;
         }
         java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
+        // #466: a relative name resolves against localDataDir, not the JVM
+        // working directory (the same rule as the other drivers). Without
+        // localDataDir it still resolves against the working directory.
+        if (!candidate.isAbsolute()) candidate = new java.io.File(root, candidate.getPath());
         // GH #51: canonicalise the PARENT and re-attach the final component, so
         // that a symlink AT the final component survives to the no-follow open
         // (getCanonicalFile() on the whole path would silently follow it).
@@ -2073,20 +2079,22 @@ public final class WireConnection {
         } catch(IOException absent){ return null; }
     }
 
-    /** (#51) Open for append/create; unset localDataDir keeps the old open. */
-    private java.io.OutputStream openExtOut(java.io.File f) throws IOException {
-        if(localDataDir==null) return new FileOutputStream(f,true);
+    /** (#51) Open for append/create; unset localDataDir keeps the old open.
+     *  #466: with truncate, the file is emptied, but only AFTER the checks of
+     *  the opened file pass, so a refused file is never changed. */
+    private java.io.OutputStream openExtOut(java.io.File f, boolean truncate) throws IOException {
+        if(localDataDir==null) return new FileOutputStream(f,!truncate);
         java.nio.file.Path p=f.toPath();
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         if(java.nio.file.Files.isSymbolicLink(p))
             throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
         Object key=extFileKey(p);
-        java.io.OutputStream o;
+        java.nio.channels.SeekableByteChannel o;
         try {
             java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
             java.nio.file.Path dir=p.toAbsolutePath().getParent();
             if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p);
-            else o=java.nio.file.Files.newOutputStream(p,java.nio.file.StandardOpenOption.CREATE,
+            else o=java.nio.file.Files.newByteChannel(p,java.nio.file.StandardOpenOption.CREATE,
                 java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
         } catch(ExtRefusedException e){
             throw e;
@@ -2095,9 +2103,12 @@ public final class WireConnection {
                 throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
             throw e;
         }
-        try { extCheckOpened(p,key,false); }
+        try {
+            extCheckOpened(p,key,false);
+            if(truncate) o.truncate(0);
+        }
         catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
-        return o;
+        return java.nio.channels.Channels.newOutputStream(o);
     }
 
     /** Tests: runs after the walk opened the root, so a test can swap a
@@ -2122,7 +2133,7 @@ public final class WireConnection {
      * Windows) the write is refused: a name-based open would follow the
      * swapped directory.
      */
-    private java.io.OutputStream openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
+    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         java.nio.file.Path rel;
         try { rel=root.relativize(p.toAbsolutePath()); }
@@ -2153,7 +2164,7 @@ public final class WireConnection {
             java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>(java.util.Arrays.asList(
                 java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,
                 java.nio.file.StandardOpenOption.APPEND,nf));
-            return java.nio.channels.Channels.newOutputStream(d.newByteChannel(rel.getFileName(),o));
+            return d.newByteChannel(rel.getFileName(),o);
         } finally {
             for(java.io.Closeable c:open) try{ c.close(); }catch(IOException ignore){}
         }
@@ -2420,7 +2431,7 @@ public final class WireConnection {
         java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=openExtOut(f);                  // GH #51
+            sink=openExtOut(f, false);           // GH #51; the load log appends
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here
