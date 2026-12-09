@@ -149,11 +149,15 @@ mutable struct Connection
     # while it rolls back. Only the client can know that the transaction failed.
     in_tx::Bool
     tx_failed::Bool
+    # #656 (owner decision): an unload never replaces an existing file unless
+    # the caller sets this. The file name comes from the server, so a silent
+    # replace let a spoofed or wrong statement destroy any client file.
+    unload_overwrite::Bool
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
-            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false)
+            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -564,7 +568,7 @@ function connect(; host::String, database::String, user::String,
                  security_level::Integer=0, kerberos::Bool=false,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
-                 require_forward_secrecy::Bool=false,
+                 require_forward_secrecy::Bool=false, unload_overwrite::Bool=false,
                  tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4)
     # (#238) Check security_level before any I/O. A value outside 0..3 reached
@@ -613,6 +617,7 @@ function connect(; host::String, database::String, user::String,
         end
     end
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
+    c.unload_overwrite = unload_overwrite  # #656: replace an existing unload file only on request
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
         connect_session!(c, user, password, security_level, kerberos, ssl_verify,
@@ -2171,12 +2176,58 @@ function ext_walk_openat(c::Connection, path::AbstractString, flags::Integer)
     end
 end
 
-function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool)
+# #656: the refusal for an unload into a file that exists. It names the path
+# and the option, so the user knows what to change.
+ext_exists_refusal(path) = ExtPathRefused("external-table write refused: the file " *
+    "\"$path\" exists, and the driver does not replace an existing file. Remove the " *
+    "file, or, for an unload, connect with unload_overwrite=true to replace it")
+
+# #656: open a new file for an unload with O_CREAT|O_EXCL, so the open itself
+# fails when the file exists and no check-then-open race can replace one. An
+# existing FIFO is accepted: a write to a FIFO destroys no stored data.
+function ext_open_new(path::AbstractString)
+    if !Sys.iswindows()
+        flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL
+        fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
+        fd >= 0 && return Base.fdio(fd, true)
+        err = Libc.errno()
+        err == Libc.EEXIST || throw(SystemError("opening file \"$path\"", err))
+    elseif !ispath(path)
+        # Windows has no O_EXCL through this path. Append mode never empties
+        # a file that appears between the check and the open.
+        return open(path, "a")
+    end
+    ext_open_fifo(path)
+end
+
+# #656: open an existing name only when it is a FIFO. Append mode never
+# empties a file, and the opened handle must be a FIFO, so a swap of the FIFO
+# for a regular file between the check and the open destroys nothing.
+function ext_open_fifo(path::AbstractString)
+    s = try stat(path) catch; nothing end
+    (s !== nothing && ispath_fifo(s)) || throw(ext_exists_refusal(path))
+    # O_WRONLY without O_CREAT or O_TRUNC: Julia's "a" mode seeks, which a FIFO
+    # refuses (ESPIPE). Windows has no FIFO here, so it never reaches this line.
+    fd = ccall(:open, Cint, (Cstring, Cint), path, Cint(Base.Filesystem.JL_O_WRONLY))
+    fd < 0 && throw(SystemError("opening file \"$path\"", Libc.errno()))
+    io = Base.fdio(fd, true)
+    if !ispath_fifo(stat(io))
+        Base.close(io)
+        throw(ext_exists_refusal(path))
+    end
+    io
+end
+
+function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool;
+                       excl::Bool=false)
     if c.local_data_dir === nothing
-        # #466 (owner decision): an unload replaces the file. Append made a
-        # repeated export duplicate the rows.
+        # #656: an unload creates a new file and refuses an existing one,
+        # unless the caller set unload_overwrite. #466: then it replaces the
+        # file, because append made a repeated export duplicate the rows.
+        write && excl && return ext_open_new(path)
         return open(path, write ? "w" : "r")
     end
+    must_fifo = false
     nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
     link_msg = "external-table path refused: \"$path\" is a symbolic link and " *
                "local_data_dir forbids following links"
@@ -2184,16 +2235,37 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
     if nofollow == 0
         pre = try (s = lstat(path); ispath(s) ? s : nothing) catch; nothing end
         pre !== nothing && islink(pre) && throw(ExtPathRefused(link_msg))
+        # #656: no O_EXCL here, so refuse an existing name before the open.
+        # Append mode below and no truncate in excl mode keep a race harmless.
+        if excl && pre !== nothing
+            ispath_fifo(pre) || throw(ext_exists_refusal(path))
+            must_fifo = true
+        end
     end
     io = if nofollow != 0
         flags = (write ? (Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT |
                           0) : Base.Filesystem.JL_O_RDONLY) | nofollow
+        # #656: an unload asks for a NEW file. O_EXCL makes the open fail with
+        # EEXIST when the name exists, so no existing file is ever replaced.
+        excl_flags = excl ? flags | Base.Filesystem.JL_O_EXCL : flags
         # #109: walk from a root descriptor, so a parent directory swapped for
         # a symlink after the check cannot move the O_CREAT outside the root.
-        walked = ext_walk_openat(c, path, flags)
-        fd, errno = walked === nothing ?
-            (ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666)), Libc.errno()) :
-            walked
+        open_with(fl) = begin
+            walked = ext_walk_openat(c, path, fl)
+            walked === nothing ?
+                (ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(fl), Cint(0o666)), Libc.errno()) :
+                walked
+        end
+        fd, errno = open_with(excl_flags)
+        if excl && fd < 0 && errno == Libc.EEXIST
+            # The name exists. Only a FIFO may be opened (without O_CREAT, so
+            # the open cannot create a file); the descriptor check below
+            # requires a FIFO.
+            s = try lstat(path) catch; nothing end
+            (s !== nothing && ispath_fifo(s)) || throw(ext_exists_refusal(path))
+            must_fifo = true
+            fd, errno = open_with(flags & ~Base.Filesystem.JL_O_CREAT)
+        end
         if fd < 0
             errno == Libc.ELOOP && throw(ExtPathRefused(link_msg))
             throw(SystemError("opening file \"$path\"", errno))
@@ -2213,6 +2285,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
                     "between the check and the open (symbolic link or swapped file)"))
             end
         end
+        must_fifo && !ispath_fifo(st) && throw(ext_exists_refusal(path))
         if !(ispath_fifo(st) || (isfile(st) && st.nlink == 1))
             throw(ExtPathRefused("external-table path refused: \"$path\" is not a FIFO " *
                 "or a regular file with link count 1 (link count $(st.nlink)); " *
@@ -2238,7 +2311,8 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         end
         # #466: empty the file only after the checks, so a refused file (a
         # hard link) keeps its content.
-        write && isfile(st) && truncate(io, 0)
+        # #656: in excl mode the file is new or a FIFO: never empty anything.
+        write && !excl && isfile(st) && truncate(io, 0)
     catch
         Base.close(io)
         rethrow()
@@ -2269,11 +2343,11 @@ end
 
 # Unload and log open: a violation goes to the null device, as a containment
 # refusal does; the statement fails at ReadyForQuery.
-function open_ext_write(c::Connection, target)
+function open_ext_write(c::Connection, target; excl::Bool=false)
     nul = Sys.iswindows() ? "NUL" : "/dev/null"
     target === nothing && return open(nul, "a")
     try
-        return open_ext_file(c, target, true, false)
+        return open_ext_file(c, target, true, false; excl=excl)
     catch e
         e isa ExtPathRefused || rethrow()
         ext_refuse!(c, e.msg)
@@ -2289,7 +2363,10 @@ function ext_unload_init(c::Connection)
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
     target = checked_ext_path(c, path)
-    io = open_ext_write(c, target)
+    # #656: an unload refuses an existing file unless unload_overwrite is set.
+    # A refusal sends the data to the null device, so no partial file appears,
+    # and the statement fails at 'Z' with the reason.
+    io = open_ext_write(c, target; excl=!c.unload_overwrite)
     raw_write(c, UInt8[0, 0, 0, 0])   # ack: file open, start sending
     io
 end
@@ -2474,7 +2551,10 @@ function ext_receive_log(c::Connection)
     prev_refused = c.ext_refused
     log_to = checked_ext_path(c, log_path)
     io = try
-        open_ext_write(c, log_to)
+        # #656: the server names the log file, so it opens like an unload:
+        # O_EXCL never replaces a file and never follows a final symlink. An
+        # existing log file is skipped with a warning; the load still succeeds.
+        open_ext_write(c, log_to; excl=true)
     catch e
         # An open that fails (a directory with that name, no rights): the log
         # stream is in flight, so drain it into the null device below.

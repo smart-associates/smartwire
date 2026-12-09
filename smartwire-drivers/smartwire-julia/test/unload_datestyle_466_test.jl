@@ -43,29 +43,59 @@ function session(dir, script, body)
     (err, got, c)
 end
 
-function unload(dir, path)
+function unload(dir, path; overwrite=false)
     pl = Vector{UInt8}(path)
     (err, _, c) = session(dir, conn -> begin
             write(conn, zeros(UInt8, 26), pk(length(pl) + 1), pl, 0x00)
             read(conn, 4)
             write(conn, zeros(UInt8, 4), pk(1), pk(7), Vector{UInt8}("PAYLOAD"), pk(3))
         end, c -> begin
+            overwrite && (c.unload_overwrite = true)
             io = SmartWire.ext_unload_init(c)
             SmartWire.ext_unload_data(c, io)
         end)
     (err, c)
 end
 
-# #466: two unloads into a file with old content leave one copy of the data.
+# #466 + #656: with unload_overwrite=true, two unloads into a file with old
+# content leave one copy of the data.
 for with_root in (true, false)
     r = realpath(mktempdir())
     t = joinpath(r, "out.txt")
     write(t, repeat("OLD-ROW\n", 5))
     for _ in 1:2
-        (err, c) = unload(with_root ? r : nothing, t)
+        (err, c) = unload(with_root ? r : nothing, t; overwrite=true)
         check(err === nothing && c.ext_refused === nothing, "#466 unload ($with_root): $err $(c.ext_refused)")
     end
     check(read(t, String) == "PAYLOAD", "#466 unload replaces the file (root=$with_root): $(repr(read(t, String)))")
+end
+# #656: by default an unload never replaces an existing file. The statement
+# fails with an error that names the path and the option; the old content
+# stays. A new file is still created.
+for with_root in (true, false)
+    r = realpath(mktempdir())
+    t = joinpath(r, "keep656.txt")
+    write(t, "OLD-ROW\n")
+    (err, c) = unload(with_root ? r : nothing, t)
+    why = something(c.ext_refused, "")
+    check(occursin(t, why) && occursin("unload_overwrite", why),
+          "#656 existing file refused (root=$with_root): $err $(repr(c.ext_refused))")
+    check(read(t, String) == "OLD-ROW\n", "#656 old content kept (root=$with_root): $(repr(read(t, String)))")
+    n = joinpath(r, "new656.txt")
+    (err, c) = unload(with_root ? r : nothing, n)
+    check(err === nothing && c.ext_refused === nothing && read(n, String) == "PAYLOAD",
+          "#656 a new file is created (root=$with_root): $err $(c.ext_refused)")
+    # A FIFO is not overwritten by a write, so an existing FIFO stays allowed.
+    if !Sys.iswindows()
+        f = joinpath(r, "fifo656")
+        run(`mkfifo $f`)
+        # The reader is a separate process: a FIFO open blocks until both ends exist.
+        rd = open(`timeout 20 cat $f`)
+        (err, c) = unload(with_root ? r : nothing, f)
+        got = read(rd, String)
+        check(err === nothing && c.ext_refused === nothing && got == "PAYLOAD",
+              "#656 an existing FIFO is accepted (root=$with_root): $err $(c.ext_refused) $(repr(got))")
+    end
 end
 let r = realpath(mktempdir())
     (err, c) = unload(r, "rel466.txt")

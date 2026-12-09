@@ -83,6 +83,14 @@ Failed local-file load (#266): when the driver cannot read the file of a
 throws with the local reason and the server text ("Transaction rolled back by
 client"). The connection stays open.
 
+Unload to an existing file (#656): an unload (an external table or
+`REMOTESOURCE` write to a client file) creates a new file. When the file
+exists, the statement throws with the path and the option name, and the file
+keeps its content. Connect with `unload_overwrite=true` to replace an existing
+file. An existing FIFO is always accepted. A log or bad file that the server
+names (`.nzlog`, `.nzbad`) is never replaced and never follows a symbolic
+link: when it exists, the driver skips it with a warning, and the load succeeds.
+
 Empty SQL and multi-statement strings (#237): an empty or blank SQL text
 throws and sends nothing. `query` with several statements returns ONE result:
 the last statement that returns rows, or else the last statement.
