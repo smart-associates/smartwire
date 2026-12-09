@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.49`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.50`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.49-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.50-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.50 (December 2026) — numpy and pandas time values bind as typed literals (#613)
+
+- #613: a `numpy.timedelta64` renders as an INTERVAL literal and a `numpy.datetime64` as a quoted date or timestamp; `NaT` of both binds as NULL. A value with a part below one microsecond, and a `timedelta64` in months or years, raise `InterfaceError`. A `pandas.Timedelta` with nanoseconds raises `InterfaceError`. Before, `timedelta64` in `ns` bound as a bare integer (silent wrong data), the other units raised a raw `TypeError`, and `datetime64` was refused. Upstream: nzpy 1.17 rendered `str(arg)` ("5 nanoseconds"), which the server refuses; no silent integer.
 
 ## smart.49 (December 2026) — a lone surrogate is refused before any I/O (#612)
 
