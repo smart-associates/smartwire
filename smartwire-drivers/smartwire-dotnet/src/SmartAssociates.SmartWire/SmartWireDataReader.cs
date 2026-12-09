@@ -106,7 +106,7 @@ public sealed class SmartWireDataReader : DbDataReader
                 20 => long.Parse(text, NumberStyles.Integer, inv),
                 700 => float.Parse(text, NumberStyles.Float, inv),
                 701 => double.Parse(text, NumberStyles.Float, inv),
-                1700 => decimal.Parse(text, NumberStyles.Number, inv),
+                1700 => ParseDecimalExact(text),
                 1082 => ParseDate(text),
                 1114 or 1184 => ParseTimestamp(text),
                 1083 => ParseTime(text),
@@ -177,7 +177,43 @@ public sealed class SmartWireDataReader : DbDataReader
     public override long GetInt64(int ordinal) => long.Parse(Required(ordinal), CultureInfo.InvariantCulture);
     public override float GetFloat(int ordinal) => float.Parse(Required(ordinal), CultureInfo.InvariantCulture);
     public override double GetDouble(int ordinal) => double.Parse(Required(ordinal), CultureInfo.InvariantCulture);
-    public override decimal GetDecimal(int ordinal) => decimal.Parse(Required(ordinal), CultureInfo.InvariantCulture);
+    public override decimal GetDecimal(int ordinal)
+    {
+        string text = Required(ordinal);
+        try { return ParseDecimalExact(text); }
+        catch (OverflowException)
+        {
+            throw new SmartWireException($"the value '{text}' does not fit in Decimal; read it with GetString");
+        }
+    }
+
+    /// <summary>Parses a NUMERIC text into a decimal and throws
+    /// <see cref="OverflowException"/> when the decimal is not exact.</summary>
+    // #675: decimal.Parse rounds in silence when the text has more than
+    // 28-29 significant digits, so a NUMERIC(38,10) came back with fewer
+    // digits and no error. We compare the digits of the result with the
+    // digits of the text and refuse a rounded value.
+    internal static decimal ParseDecimalExact(string text)
+    {
+        decimal d = decimal.Parse(text, NumberStyles.Number, CultureInfo.InvariantCulture);
+        if (Digits(text) != Digits(d.ToString(CultureInfo.InvariantCulture)))
+            throw new OverflowException($"the value '{text}' has more digits than Decimal holds");
+        return d;
+    }
+
+    // The significant digits and the sign of a plain decimal text, with the
+    // position of the point: "-001.2300" and "-1.23" give the same key.
+    private static string Digits(string s)
+    {
+        s = s.Trim();
+        bool neg = s.StartsWith('-');
+        s = s.TrimStart('+', '-');
+        int dot = s.IndexOf('.');
+        string ip = (dot < 0 ? s : s[..dot]).TrimStart('0');
+        string fp = (dot < 0 ? "" : s[(dot + 1)..]).TrimEnd('0');
+        if (ip.Length == 0 && fp.Length == 0) return "0";
+        return (neg ? "-" : "") + ip + "." + fp;
+    }
     public override DateTime GetDateTime(int ordinal)
     {
         // #438: a TIME has no date. DateTime.Parse added the date of today.
