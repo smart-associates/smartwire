@@ -754,3 +754,6 @@ jobs:
       # (#817) server errors carry a SQLSTATE from error-rules.json
       - run: Rscript test/sqlstate_817_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#816) streamed results: flat memory, no cancel on an early end
+      - run: Rscript test/stream_816_test.R
+        working-directory: smartwire-drivers/smartwire-r

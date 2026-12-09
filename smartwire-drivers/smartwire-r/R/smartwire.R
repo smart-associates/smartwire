@@ -272,6 +272,18 @@ sw_close <- function(con) {
 # not be cut runs in a loop that catches the interrupt and goes on, with the
 # same deadline. An interrupt pressed meanwhile can arrive after the close.
 .sw_shutdown <- function(con) suspendInterrupts({
+  # (#816) An open streamed result: read the rest of its answer with NO
+  # cancel (owner rule), then close. A later sw_fetch() of it fails with
+  # "the connection was closed before the end of the stream".
+  res <- con$stream
+  if (!is.null(res) && identical(res$state, "open") && !isTRUE(con$sock_closed) &&
+      !isTRUE(con$closed)) {
+    .sw_stream_drain(res, cancel = FALSE)
+    res$state <- "lost"; res$why_sqlstate <- "08006"
+    res$why <- "the connection was closed before the end of the stream"
+    res$st$rows <- list()
+    con$stream <- NULL
+  }
   if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
     if (isTRUE(con$busy)) {
       .sw_start_drain(con)
@@ -589,6 +601,327 @@ sw_query_multi <- function(con, sql) {
   .sw_run(con, sql)
 }
 
+# ---- (#816) streamed results --------------------------------------------------
+#
+# sw_query() reads the WHOLE answer into memory before it returns: 1,000,000
+# narrow rows took 565 MB. A streamed result reads rows from the socket only
+# when the caller asks for them, so memory stays flat:
+#
+#   res <- sw_send_query(con, "SELECT id, name FROM big_table")
+#   while (!sw_has_completed(res)) {
+#     df <- sw_fetch(res, 5000)          # at most 5000 rows, as a data.frame
+#     ...
+#   }
+#   sw_clear_result(res)
+#
+# The rules (owner decisions of #816):
+# - The driver holds at most the rows of one sw_fetch() call plus one message.
+# - timeout (default: the query_timeout of the connection) counts only the
+#   time that the driver waits for the server, never the time of the caller
+#   between two sw_fetch() calls. The deadline wakes the socket wait itself.
+#   At the deadline the driver sends the NPS cancel request, reads the answer
+#   to its end, and fails with SQLSTATE 57014.
+# - An early end (sw_clear_result() before the end, an error, sw_close() with
+#   an open result) NEVER sends a cancel. The driver reads the rest of the
+#   answer and drops it. Each message restarts a no-data deadline of
+#   getOption("smartwire.drain_seconds", 10) s. When the server sends nothing
+#   for that time, the driver closes the connection and reports an error.
+#   Only sw_cancel() and the timeout send a cancel.
+# - The driver never closes the socket in the middle of an answer: NPS 7.2
+#   restarts then (#188).
+# - While a streamed result is open, every other statement on the connection
+#   fails with a "busy" error and sends nothing.
+# - A connection that closes in the middle of the stream is an error (SQLSTATE
+#   08006), never a normal end.
+# - One statement only: a text of more than one statement is refused (use
+#   sw_query_multi()).
+
+sw_send_query <- function(con, sql, timeout = con$query_timeout) {
+  .sw_refuse_datestyle(sql)
+  if (isTRUE(con$closed))
+    stop(.sw_error(paste0("connection is closed",
+                          if (!is.null(con$broken)) paste0(": ", con$broken))))
+  .sw_refuse_busy(con)
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql))
+    stop(.sw_error("sql must be one character string (not NA)"))
+  if (.sw_blank(sql))
+    stop(.sw_error("empty SQL statement: nothing was sent to the server"))
+  if (!is.null(timeout) &&
+      (!is.numeric(timeout) || length(timeout) != 1L || is.na(timeout) || timeout <= 0))
+    stop(.sw_error("timeout must be NULL or one positive number of seconds"))
+  kws <- .sw_statement_keywords(sql)
+  if (length(kws) > 1L)
+    stop(.sw_error(paste0("sw_send_query() takes one statement; the text has ",
+                          length(kws), " (use sw_query_multi()). Nothing was sent.")))
+  if (isTRUE(con$tx_failed) && !.sw_first_keyword_is(sql, "ROLLBACK"))
+    stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
+  st <- new.env(parent = emptyenv())
+  st$sql <- sql; st$cols <- NULL; st$oids <- NULL; st$rows <- list(); st$dbos <- NULL
+  st$results <- list(); st$err <- NULL; st$err_sqlstate <- NULL; st$err_rule <- NULL
+  st$kws <- kws; st$n_done <- 0L; st$commit_ignored <- NULL
+  res <- structure(new.env(parent = emptyenv()), class = "smartwire_result")
+  res$con <- con; res$st <- st; res$budget <- timeout; res$timeout <- timeout
+  res$eof <- FALSE                       # TRUE when 'Z' was read
+  res$first_done <- FALSE                # TRUE after the tag of the row set
+  res$state <- "open"
+  res$cols <- NULL; res$oids <- NULL
+  con$update_count <- -1L
+  con$ext_load_err <- NULL; con$ext_refused <- NULL
+  con$busy <- TRUE; con$framing_ok <- FALSE
+  con$stream <- res
+  tryCatch({
+    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)), con$s)
+    flush(con$s)
+  }, error = function(e) .sw_stream_fail(res, paste0("the send failed: ", conditionMessage(e))))
+  con$framing_ok <- TRUE
+  # Read to the row descriptor (or to the end of a statement with no rows),
+  # so that sw_column_info() knows the columns before the first fetch.
+  .sw_stream_fill(res, 1L, until_cols = TRUE)
+  res
+}
+
+# (#816) The column names and type OIDs of a streamed result.
+sw_column_info <- function(res)
+  data.frame(name = if (is.null(res$cols)) character(0) else res$cols,
+             oid = if (is.null(res$oids)) integer(0) else res$oids,
+             stringsAsFactors = FALSE)
+
+# (#816) TRUE when the answer has ended and every row was fetched.
+sw_has_completed <- function(res)
+  !identical(res$state, "open") || (isTRUE(res$eof) && length(res$st$rows) == 0L)
+
+# (#816) The next rows of a streamed result: a data.frame of at most n rows,
+# as sw_query() gives it. n = -1 (or Inf) reads all the rest: then memory
+# grows with the rows again. After the end, a data.frame with 0 rows.
+sw_fetch <- function(res, n = 1000L) {
+  if (!inherits(res, "smartwire_result")) stop(.sw_error("res must be a result of sw_send_query()"))
+  if (!is.numeric(n) || length(n) != 1L || is.na(n) || (n < 1 && n != -1))
+    stop(.sw_error("n must be a positive number of rows, or -1 for all"))
+  want <- if (n == -1 || is.infinite(n)) .Machine$integer.max else as.integer(n)
+  if (identical(res$state, "lost") || identical(res$state, "failed"))
+    stop(.sw_error(paste0("the stream ended with an error: ", res$why), sqlstate = res$why_sqlstate))
+  if (identical(res$state, "cleared"))
+    stop(.sw_error("the result is cleared (sw_clear_result()); it has no more rows"))
+  if (identical(res$state, "cancelled"))
+    stop(.sw_error("the result was cancelled (sw_cancel()); it has no more rows", sqlstate = "57014"))
+  .sw_stream_fill(res, want)
+  st <- res$st
+  k <- min(want, length(st$rows))
+  rows <- st$rows
+  st$rows <- NULL
+  take <- rows[seq_len(k)]
+  st$rows <- if (k < length(rows)) rows[(k + 1L):length(rows)] else list()
+  rm(rows)
+  if (is.null(res$cols)) return(NULL)    # a statement that returns no rows
+  .sw_frame(res$cols, res$oids, take)
+}
+
+# (#816) End a streamed result. Before the end of the answer the driver reads
+# the rest and drops it; it sends NO cancel (owner decision). TRUE when the
+# connection is usable again.
+sw_clear_result <- function(res) {
+  if (!identical(res$state, "open")) {
+    if (identical(res$state, "done")) res$state <- "cleared"
+    return(invisible(!isTRUE(res$con$closed)))
+  }
+  had_err <- !is.null(res$st$err)
+  ok <- .sw_stream_drain(res, cancel = FALSE)
+  # A server error in the dropped rest is no error of the clear, but it must
+  # not vanish in silence (it can mean a failed transaction).
+  if (!had_err && !is.null(res$st$err))
+    .sw_warn("the rest of the cleared result ended with a server error: ", res$st$err)
+  res$state <- "cleared"
+  res$st$rows <- list()
+  invisible(ok)
+}
+
+# (#816) Stop a streamed result on the server: the NPS cancel request, then the
+# rest of the answer is read and dropped. TRUE when the connection is usable.
+sw_cancel <- function(res) {
+  if (!identical(res$state, "open") || isTRUE(res$eof)) {
+    if (identical(res$state, "open")) { res$state <- "cleared"; res$st$rows <- list() }
+    return(invisible(!isTRUE(res$con$closed)))
+  }
+  ok <- .sw_stream_drain(res, cancel = TRUE)
+  res$state <- "cancelled"
+  res$st$rows <- list()
+  invisible(ok)
+}
+
+print.smartwire_result <- function(x, ...) {
+  cat("<smartwire_result ", x$state, if (isTRUE(x$eof)) ", answer read" else "",
+      ", ", length(x$st$rows), " row(s) buffered>\n", sep = "")
+  invisible(x)
+}
+
+# (#816) A second statement while a streamed result is open would read the
+# rows of that result as its own answer. Refuse it and send nothing.
+.sw_refuse_busy <- function(con)
+  if (!is.null(con$stream) && identical(con$stream$state, "open"))
+    stop(.sw_error(paste("connection busy: a streamed result (sw_send_query()) is open;",
+                         "fetch it to the end, or call sw_clear_result() first. Nothing was sent.")))
+
+# (#816) The stream broke (end of file, a send or protocol error). The
+# connection is unusable; it is never a normal end.
+.sw_stream_fail <- function(res, why, sqlstate = "08006") {
+  con <- res$con
+  con$closed <- TRUE
+  if (is.null(con$broken)) con$broken <- why
+  res$state <- "lost"; res$why <- why; res$why_sqlstate <- sqlstate
+  res$st$rows <- list()
+  if (identical(con$stream, res)) con$stream <- NULL
+  stop(.sw_error(paste0("the connection failed in the middle of the stream: ", why), sqlstate = sqlstate))
+}
+
+# (#816) Wait for the server with the timeout budget. Only the time spent in
+# this wait counts.
+.sw_stream_wait <- function(res) {
+  con <- res$con
+  con$resend_at <- NULL
+  if (is.null(res$budget)) { con$deadline <- NULL; return(.sw_wait(con)) }
+  t0 <- Sys.time()
+  con$deadline <- t0 + res$budget
+  on.exit({
+    res$budget <- max(0, res$budget - as.numeric(Sys.time() - t0, units = "secs"))
+    con$deadline <- NULL
+  })
+  .sw_wait(con)
+}
+
+# (#816) Read messages until `want` rows are buffered, or the answer ends.
+.sw_stream_fill <- function(res, want, until_cols = FALSE) {
+  con <- res$con; st <- res$st
+  while (!isTRUE(res$eof) && length(st$rows) < want && is.null(st$err) &&
+         !(until_cols && !is.null(res$cols))) {
+    if (isTRUE(con$closed) || !identical(con$stream, res))
+      .sw_stream_fail(res, "the connection was closed before the end of the stream")
+    why <- tryCatch({
+      .sw_stream_wait(res)
+      suspendInterrupts({
+        m <- .sw_msg(con)
+        if (is.null(m$body))
+          stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
+        .sw_stream_handle(res, m$type, m$body)
+      })
+      NULL
+    }, interrupt = function(i) "interrupted",
+       smartwire_timeout = function(e) sprintf("the timeout of %s s passed", format(res$timeout)),
+       error = function(e) e)
+    if (is.null(why)) next
+    if (inherits(why, "error")) {
+      if (!isTRUE(con$sock_closed) && !isTRUE(con$framing_ok)) con$busy <- TRUE
+      .sw_stream_fail(res, conditionMessage(why))
+    }
+    # The timeout, or an interrupt (Ctrl-C): cancel, drain, 57014.
+    ok <- .sw_stream_drain(res, cancel = TRUE)
+    res$state <- "failed"
+    srv <- res$st$err
+    res$why <- paste0("the statement was cancelled (", why, ")",
+                      if (!is.null(srv)) paste0(": ", srv),
+                      if (!ok) "; the answer did not end in step, the connection is closed")
+    res$why_sqlstate <- "57014"
+    stop(.sw_error(res$why, sqlstate = "57014"))
+  }
+  if (!is.null(st$err)) {
+    # A server error (or a decode error) ends the stream. Read the rest
+    # without a cancel (owner rule), then raise the FIRST error.
+    if (!isTRUE(res$eof)) .sw_stream_drain(res, cancel = FALSE)
+    res$state <- "failed"; res$why <- st$err; res$why_sqlstate <- st$err_sqlstate
+    st$rows <- list()
+    stop(.sw_error(st$err, sqlstate = st$err_sqlstate, rule = st$err_rule))
+  }
+  invisible()
+}
+
+# (#816) One message of a streamed answer. Rows stay in st$rows until a
+# fetch takes them. Rows of a second row set are a broken promise (the text
+# could not be counted): they are dropped and the call fails.
+.sw_stream_handle <- function(res, ch, body) {
+  con <- res$con; st <- res$st
+  if (ch %in% c("D", "Y") && res$first_done) {
+    .sw_set_err(st, "the text returned more than one row set; use sw_query_multi()")
+    return(invisible())
+  }
+  if (ch == "C") {
+    keep <- st$rows
+    st$rows <- list()
+    .sw_handle(con, st, ch, body)
+    st$rows <- keep
+    res$first_done <- TRUE
+    return(invisible())
+  }
+  if (ch == "Z") {
+    keep <- st$rows
+    st$rows <- list(); st$cols <- NULL     # no frame of the buffered rows
+    .sw_handle(con, st, ch, body)
+    st$rows <- keep
+    res$eof <- TRUE
+    if (identical(con$stream, res)) con$stream <- NULL
+    return(invisible())
+  }
+  .sw_handle(con, st, ch, body)
+  if (ch == "T") { res$cols <- st$cols; res$oids <- st$oids }
+  invisible()
+}
+
+# (#816) Read the rest of the answer and drop it.
+#   cancel = FALSE: the early end. No cancel request. Each message restarts
+#     the no-data deadline (smartwire.drain_seconds). Silence for that time:
+#     the driver closes the connection (the last resort) and warns.
+#   cancel = TRUE: sw_cancel() or the timeout. The cancel request goes first,
+#     then the drain runs as for sw_query() (#263): one deadline, a second
+#     cancel request at half of it.
+# A Ctrl-C does not cut the drain. TRUE when 'Z' was read.
+.sw_stream_drain <- function(res, cancel) suspendInterrupts({
+  con <- res$con; st <- res$st
+  if (isTRUE(res$eof)) return(TRUE)
+  if (isTRUE(con$closed) || isTRUE(con$sock_closed)) return(FALSE)
+  if (cancel) {
+    if (isTRUE(con$in_tx))
+      .sw_warn("the cancel request inside a transaction makes the server roll it back")
+    .sw_start_drain(con)
+    .sw_cancel_hold(con)
+    con$draining <- FALSE                # read whole messages; .sw_wait has the deadline
+  } else {
+    con$resend_at <- NULL; con$draining <- FALSE
+  }
+  st$rows <- list()
+  res$draining <- TRUE
+  on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+            res$draining <- FALSE }, add = TRUE)
+  repeat {
+    if (!cancel) con$deadline <- Sys.time() + .sw_drain_seconds()
+    r <- tryCatch({
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) stop(sprintf("unexpected message '%s' in a streamed result", m$type))
+      if (!(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
+      if (isTRUE(res$eof)) TRUE else NA
+    }, interrupt = function(i) NA,
+       smartwire_timeout = function(e) "timeout",
+       error = function(e) e)
+    if (isTRUE(r)) { st$rows <- list(); return(TRUE) }
+    if (identical(r, "timeout")) {
+      # The last resort: the server sent nothing for the whole deadline.
+      .sw_warn(if (cancel) "the server did not end the cancelled statement within "
+               else "the server sent nothing for ", .sw_drain_seconds(),
+               " s while the driver read the rest of a streamed result; the connection is closed")
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$broken <- "the rest of a streamed result did not arrive; the connection is closed"
+      if (identical(con$stream, res)) con$stream <- NULL
+      return(FALSE)
+    }
+    if (inherits(r, "error")) {
+      con$closed <- TRUE
+      if (is.null(con$broken)) con$broken <- conditionMessage(r)
+      if (identical(con$stream, res)) con$stream <- NULL
+      return(FALSE)
+    }
+  }
+})
+
 # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
 # only. After a SQL SET DATESTYLE the server sends dates in another form, and
 # the reads go wrong. So the user entry points refuse the statement before
@@ -764,6 +1097,7 @@ sw_query_multi <- function(con, sql) {
   if (isTRUE(con$closed))
     stop(.sw_error(paste0("connection is closed",
                           if (!is.null(con$broken)) paste0(": ", con$broken))))
+  .sw_refuse_busy(con)                   # (#816) an open streamed result
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
   # here and send nothing.

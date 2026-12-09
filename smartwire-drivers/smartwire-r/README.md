@@ -95,6 +95,39 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   The message stays the server text. A text that no row matches gives
   `e$sqlstate` `NULL`.
 
+## Streamed results (#816)
+
+`sw_query()` reads the whole answer into memory: 1,000,000 narrow rows need
+hundreds of MB. For a large result, read it in batches:
+
+```r
+res <- sw_send_query(con, "SELECT id, name FROM big_table")   # timeout = query_timeout
+while (!sw_has_completed(res)) {
+  df <- sw_fetch(res, 5000)        # at most 5000 rows, as sw_query() gives them
+}
+sw_clear_result(res)
+```
+
+- The driver reads rows from the socket only when `sw_fetch()` asks for them.
+  It holds at most the rows of one fetch. `sw_fetch(res, -1)` reads all the
+  rest, and memory grows again.
+- `sw_column_info(res)` gives the column names and type OIDs.
+- The `timeout` of `sw_send_query()` counts only the time that the driver
+  waits for the server. The time of your code between two fetches does not
+  count. At the timeout, the driver sends the cancel request, reads the rest,
+  and fails with SQLSTATE 57014.
+- `sw_clear_result()` before the end sends NO cancel. The driver reads the
+  rest of the answer and drops it. When the server sends nothing for
+  `getOption("smartwire.drain_seconds", 10)` s, the driver closes the
+  connection with a warning. A server error in the stream and `sw_close()`
+  with an open result do the same. Only `sw_cancel(res)` and the timeout
+  send a cancel.
+- While a result is open, every other statement on the connection fails with
+  a "busy" error and sends nothing. Fetch to the end, or clear the result.
+- When the connection breaks in the middle, `sw_fetch()` fails with SQLSTATE
+  08006. A broken stream never reads as a normal end.
+- `sw_send_query()` takes one statement. Use `sw_query_multi()` for more.
+
 ## Long statements, timeouts, interrupts and close
 
 - With no `query_timeout`, the driver waits for the answer as long as the
