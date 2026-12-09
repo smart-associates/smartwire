@@ -32,7 +32,13 @@ public class Escape400E2E {
                 eq(l, s, "SELECT {d '2020-01-02'}", "2020-01-02");
                 eq(l, s, "SELECT {t '03:04:05'}", "03:04:05");
                 eq(l, s, "SELECT {ts '2024-01-02 03:04:05'}", "2024-01-02 03:04:05");
-                eq(l, s, "SELECT 'a_b' LIKE 'a!_b' {escape '!'}", "t");
+                // #765: since #674 getString of a BOOLEAN gives "true"/"false" on both
+                // paths, not the raw "t". The negative cases prove that NPS honours
+                // the escape character: '!_' matches only a literal underscore.
+                eq(l, s, "SELECT 'a_b' LIKE 'a!_b' {escape '!'}", "true");
+                eq(l, s, "SELECT 'axb' LIKE 'a!_b' {escape '!'}", "false");
+                eq(l, s, "SELECT 'a%b' LIKE 'a!%b' {escape '!'}", "true");
+                eq(l, s, "SELECT 'axyb' LIKE 'a!%b' {escape '!'}", "false");
                 eq(l, s, "SELECT '{fn x}'", "{fn x}");
                 eq(l, s, "SELECT {fn DAYOFWEEK({d '2020-01-05'})}", "1");   // a Sunday
                 eq(l, s, "SELECT {fn LOG({fn EXP(1)})}", "1");
