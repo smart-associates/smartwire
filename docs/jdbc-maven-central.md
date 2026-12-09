@@ -19,7 +19,10 @@ Coordinates: `biz.smart-associates:smartwire-jdbc`. The Java packages stay
 3. Add four repository secrets in GitHub (Settings, Secrets and variables, Actions):
    `CENTRAL_USERNAME`, `CENTRAL_TOKEN` (the two token parts),
    `GPG_PRIVATE_KEY` (`gpg --armor --export-secret-keys <key id>`), `GPG_PASSPHRASE`.
-4. For a deploy from your own machine, put the token in `~/.m2/settings.xml`:
+4. Create the GitHub environment `maven-central` (Settings, Environments). An
+   admin must set "Required reviewers" on it. The deploy job then waits for an
+   approval before it can use the secrets.
+5. For a deploy from your own machine, put the token in `~/.m2/settings.xml`:
    `<server><id>central</id><username>...</username><password>...</password></server>`.
    Never put the token in `pom.xml`.
 

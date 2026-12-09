@@ -18,6 +18,8 @@ jobs:
   deploy:
     name: Deploy smartwire-jdbc to the Central Portal
     runs-on: ubuntu-latest
+    # An admin sets required reviewers on this environment (see the runbook).
+    environment: maven-central
     defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,3 +49,4 @@ jobs:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
