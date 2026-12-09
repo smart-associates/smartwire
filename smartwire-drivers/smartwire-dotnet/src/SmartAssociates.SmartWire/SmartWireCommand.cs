@@ -107,14 +107,19 @@ public sealed class SmartWireCommand : DbCommand
         var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
         var conn = Conn;
         var sink = new RowStream(conn.Wire);
+        conn.Wire.CheckNoReader();
+        conn.Wire.OpenReader = sink;
         var th = new Thread(() =>
         {
+            sink.ProducerThreadId = Environment.CurrentManagedThreadId;
+            sink.Started.Set();
             t_asyncRun = run;
             try { Run(sql, sink); }
             catch (Exception e) { sink.EndError = e; }
             finally { sink.Finish(); }
         }) { IsBackground = true, Name = "smartwire-reader" };
         th.Start();
+        sink.Started.Wait();
         var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
         reader.Start(); // waits for the first result set; throws an early error
         return reader;

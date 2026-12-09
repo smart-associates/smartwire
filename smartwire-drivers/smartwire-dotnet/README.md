@@ -210,7 +210,9 @@ at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
 - Until the reader reaches the end of the last result set or is closed, the
   connection is busy. Another command on it throws `SmartWireException`
   "connection busy: a data reader is open on this connection". Nothing is
-  sent, and the reader goes on.
+  sent, and the reader goes on. This is also true when the whole answer is
+  already in the buffer. A reader that never reaches its end and is never
+  closed keeps the connection busy until `Connection.Close`.
 - `Close` or `Dispose` before the end reads the rest of the answer and drops
   it. The driver sends no cancel, so an open transaction stays usable, and it
   never closes the socket under a running answer (NPS 7.2 restarts then,

@@ -29,6 +29,8 @@ internal sealed class RowStream : IRowSink
     internal volatile bool DroppedAfterCancel;
     internal Exception? EndError;
     internal readonly ManualResetEventSlim Finished = new();
+    internal readonly ManualResetEventSlim Started = new();
+    internal volatile int ProducerThreadId = -1;
 
     internal RowStream(WireProtocol? wire, bool unbounded = false)
     {
@@ -39,6 +41,7 @@ internal sealed class RowStream : IRowSink
     }
 
     internal ChannelReader<object> Reader => _ch.Reader;
+    internal WireProtocol? Wire => _wire;
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts so far, else -1.</summary>
     internal long Affected => Interlocked.Read(ref _affected);
 
@@ -165,6 +168,7 @@ public sealed class SmartWireDataReader : DbDataReader
     private void ThrowEnd()
     {
         _s.Finished.Wait();
+        ReleaseConnection();
         if (_s.EndError is { } e) { _errorSeen = true; ExceptionDispatchInfo.Capture(e).Throw(); }
         // A cancel request reached the run and rows were dropped: the end is
         // not the real end of the result, so it must never read as success.
@@ -223,6 +227,7 @@ public sealed class SmartWireDataReader : DbDataReader
             while (_s.Reader.TryRead(out _)) { }
         _s.Finished.Wait();
         _ended = true;
+        ReleaseConnection();
         if (_s.EndError is { } e && !_errorSeen)
         {
             _errorSeen = true;
@@ -232,6 +237,10 @@ public sealed class SmartWireDataReader : DbDataReader
             SessionSettings.Debug?.Invoke(w);
         }
     }
+
+    /// <summary>#816: the reader reached its end or was closed: the
+    /// connection takes the next command again.</summary>
+    private void ReleaseConnection() => _s.Wire?.ReaderEnded(_s);
 
     private void Open()
     {

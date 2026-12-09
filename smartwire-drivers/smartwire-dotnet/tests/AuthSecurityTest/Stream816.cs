@@ -148,6 +148,20 @@ internal static class Stream816
             T.Check(f.Count == sent, "#816 the refused command sent nothing");
             T.Check(Scalar(c, "SELECT 43") == "43", "#816 after the reader is disposed the connection works");
         }
+        // 4b. A small answer that is already all in the buffer keeps the
+        //     connection busy too, until the reader reaches its end.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT 5";
+            using var r = cmd.ExecuteReader();
+            Thread.Sleep(300);
+            string e = Err(() => Exec(c, "SELECT 42"));
+            T.Check(e.Contains("data reader is open"), $"#816 a buffered small answer still keeps the connection busy: {e}");
+            T.Check(r.Read() && !r.Read(), "#816 the small reader reads its row");
+            T.Check(Err(() => Exec(c, "SELECT 42")) == "no error", "#816 a reader at its end frees the connection without Dispose");
+        }
         // 5. NextResult, RecordsAffected, HasRows, Notices keep their meaning.
         {
             using var f = new Nps();

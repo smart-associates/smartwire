@@ -43,6 +43,7 @@ public sealed class SmartWireTransaction : DbTransaction
     {
         if (_done)
             throw new InvalidOperationException($"{op}: this transaction has already ended; begin a new one");
+        _conn.Wire.CheckNoReader(); // #816
         if (!Monitor.TryEnter(_conn.Wire.IoLock))
             throw _conn.Wire.Busy();
         _done = true;

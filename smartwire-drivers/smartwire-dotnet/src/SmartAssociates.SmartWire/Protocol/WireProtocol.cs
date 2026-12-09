@@ -1095,6 +1095,7 @@ public sealed class WireProtocol : IDisposable
     {
         // #155 rule F: one statement at a time. A second caller fails before
         // its write, so two replies never interleave on the stream.
+        CheckNoReader();
         if (!Monitor.TryEnter(_ioLock)) throw Busy();
         _sink = sink;
         if (sink is not null) StreamOpen = true;
@@ -1174,7 +1175,23 @@ public sealed class WireProtocol : IDisposable
     internal const string ReaderOpenError =
         "connection busy: a data reader is open on this connection; read it to the end or close it before you run another command";
     /// <summary>#816: the busy error, with the reason when a reader holds the connection.</summary>
-    internal SmartWireException Busy() => new(StreamOpen ? ReaderOpenError : BusyError);
+    internal SmartWireException Busy() => new(StreamOpen || OpenReader is not null ? ReaderOpenError : BusyError);
+
+    /// <summary>#816: the stream of the open data reader. It keeps the
+    /// connection busy until the reader reaches its end or is closed, also
+    /// when the whole answer is already in the reader's buffer (as the
+    /// ADO.NET providers do). Only the reader's own producer thread may run
+    /// a statement then (the ROLLBACK after a cancelled BEGIN or COMMIT).</summary>
+    internal RowStream? OpenReader { get => Volatile.Read(ref _openReader); set => Volatile.Write(ref _openReader, value); }
+    private RowStream? _openReader;
+
+    internal void CheckNoReader()
+    {
+        if (OpenReader is { } o && o.ProducerThreadId != Environment.CurrentManagedThreadId)
+            throw new SmartWireException(ReaderOpenError);
+    }
+
+    internal void ReaderEnded(RowStream s) => Interlocked.CompareExchange(ref _openReader, null, s);
     internal static bool IsBusy(SmartWireException e) => e.Message is BusyError or ReaderOpenError;
 
     private const string LateDrainClose =
