@@ -83,8 +83,10 @@ after a timeout when you do not want it. Empty or blank SQL raises
 `SmartWire::Error` and sends nothing. `c.query` gives the one row set of the
 text. When two or more statements return rows, `c.query` raises
 `SmartWire::Error` (#487): the server ran every statement, and
-`error.results` holds all the results. `c.do` gives the count of the last
-statement. `c.query_multi(sql)` gives one `Result` per
+`error.results` holds all the results. `c.do` gives the TOTAL row count of the INSERT, UPDATE and DELETE
+statements of the text (`insert 3 rows; update 2 rows; select 1` gives 5); a
+text with none of them gives the count of the last statement (#635). Before
+#635 it was always the count of the last statement. `c.query_multi(sql)` gives one `Result` per
 statement, in order, each with `tag` and `update_count`. If a statement fails,
 the call raises its error, and `error.results` holds the results of the
 statements before it.
