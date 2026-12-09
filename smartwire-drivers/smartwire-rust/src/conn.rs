@@ -564,6 +564,80 @@ fn is_single_commit(sql: &str) -> bool {
              ["COMMIT"] | ["COMMIT", "WORK"] | ["COMMIT", "TRANSACTION"])
 }
 
+/// (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+/// only. After a SQL SET DATESTYLE the server sends dates in another text
+/// form, and the reads would fail or give wrong values. Refuse the statement
+/// before anything is sent.
+fn refuse_set_datestyle(sql: &str) -> Result<()> {
+    if sets_datestyle(sql) {
+        return Err(Error("[0A000] SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP \
+                          text in the ISO style only, and another DateStyle makes it decode \
+                          dates wrongly (#488); format a date in SQL with TO_CHAR; nothing was sent".into()));
+    }
+    Ok(())
+}
+
+/// (#488) True when a statement of `sql` is SET [SESSION | LOCAL] DATESTYLE.
+/// Statements split at a ';' outside literals, quoted identifiers and
+/// comments.
+fn sets_datestyle(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let skip = |mut i: usize| -> usize {
+        while i < b.len() {
+            if b[i].is_ascii_whitespace() || b[i] == b';' { i += 1; }
+            else if b[i..].starts_with(b"--") {
+                i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            } else if b[i..].starts_with(b"/*") {
+                i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            } else { break; }
+        }
+        i
+    };
+    let word = |i: usize| -> (String, usize) {
+        let i = skip(i);
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+        (sql[i..j].to_ascii_uppercase(), j)
+    };
+    let mut i = 0;
+    let mut start = true;
+    while i < b.len() {
+        if start {
+            i = skip(i);
+            if i >= b.len() { return false; }
+            start = false;
+            let (w, j) = word(i);
+            if w == "SET" {
+                let (mut w, j) = word(j);
+                if w == "SESSION" || w == "LOCAL" { w = word(j).0; }
+                if w == "DATESTYLE" { return true; }
+            }
+        }
+        let c = b[i];
+        if c == b'\'' || c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == c {
+                    if j + 1 < b.len() && b[j + 1] == c { j += 2; continue; }
+                    break;
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else if c == b';' {
+            start = true;
+            i += 1;
+        } else if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+        } else if b[i..].starts_with(b"/*") {
+            i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
 fn first_keyword_is(sql: &str, kw: &str) -> bool {
@@ -624,7 +698,10 @@ impl Connection {
                 return None;
             }
         };
-        let p = std::path::Path::new(candidate);
+        // (#466) A relative name resolves against local_data_dir, not the
+        // process working directory. All drivers use the same rule.
+        let joined = root.join(candidate);   // join keeps an absolute candidate as it is
+        let p = joined.as_path();
         let base = match p.file_name() {
             Some(b) => b.to_string_lossy().into_owned(),
             None => {
@@ -674,7 +751,10 @@ impl Connection {
                 let r = if load {
                     std::fs::File::open(path)
                 } else {
-                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    // (#466) An unload replaces the file: append made a
+                    // repeated export duplicate the rows.
+                    std::fs::OpenOptions::new().create(true).write(true).open(path)
+                        .and_then(|f| { extopen::truncate_regular(&f)?; Ok(f) })
                 };
                 r.map_err(OpenFail::Io)
             }
@@ -1193,7 +1273,7 @@ impl Connection {
         // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
         // tuples keep the stored encoding — see decode paths) + ISO dates.
         c.query("set nz_encoding to 'utf8'")?;
-        c.query("set DateStyle to 'ISO'")?;
+        c.run("set DateStyle to 'ISO'")?;   // (#488) the only DateStyle the guard lets pass
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
@@ -1244,6 +1324,7 @@ impl Connection {
     /// connection stays usable: use [`Connection::query_all`] for such SQL.
     /// Statements without rows may come with it (`INSERT ...; SELECT ...`).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        refuse_set_datestyle(sql)?;
         let results = self.run(sql)?;
         let sets = results.iter().filter(|r| r.rows.is_some()).count();
         if sets > 1 {
@@ -1276,6 +1357,7 @@ impl Connection {
     /// transaction (see [`Connection::transaction_failed`]), the failure
     /// aborts it, and their changes are lost at the rollback.
     pub fn query_all(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        refuse_set_datestyle(sql)?;
         self.run(sql)
     }
 
@@ -2103,20 +2185,43 @@ impl Connection {
         let name = self.read_ext_name("log file")?;
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
-        let path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
-        // A refusal must NOT return early: the log stream is already in flight and
-        // abandoning it mid-message desyncs the connection. Drain to the
-        // terminator either way and write nothing.
-        let mut f = match self.checked_ext_path(&path) {
+        let mut path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // (#514) With local_data_dir set, the server's log directory (/tmp by
+        // default) lies outside it. Containment refused that path after the
+        // load had committed, so a good load raised an error and a retry
+        // loaded the rows twice. Write the same base name inside local_data_dir.
+        if let Some(root) = &self.local_data_dir {
+            if let Some(base) = std::path::Path::new(&path).file_name() {
+                path = std::path::Path::new(root).join(base).to_string_lossy().into_owned();
+            }
+        }
+        // A log file is a courtesy. If it cannot be written, skip it with a
+        // WARNING and a notice. It must never fail a load that is committed.
+        // The log stream is already in flight, so drain it to the terminator
+        // either way (an early return would desync the connection).
+        let prev_refused = self.ext_refused.clone();
+        let mut skipped: Option<String> = None;
+        let opened = match self.checked_ext_path(&path) {
             Some(log_to) => match self.open_ext_file(&log_to, false) {
-                Ok(f) => f,
-                Err(OpenFail::Violation(why)) => {       // GH #51: drain, write nothing
-                    self.ext_refuse(why);
-                    Self::open_null_device("log file")?
-                }
-                Err(OpenFail::Io(e)) => return Err(Error(format!("log file {log_to}: {e}"))),
+                Ok(f) => Some(f),
+                Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
+                Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
             },
-            None => Self::open_null_device("log file")?,
+            None => None,
+        };
+        if opened.is_none() && skipped.is_none() {
+            skipped = self.ext_refused.clone();
+        }
+        let mut f = match opened {
+            Some(f) => f,
+            None => {
+                self.ext_refused = prev_refused; // a log problem must not fail the load
+                let msg = format!("the server's log file {path:?} was not written: {}",
+                                  skipped.unwrap_or_else(|| "unknown reason".into()));
+                eprintln!("WARNING: smartwire: {msg}");
+                self.push_notice(format!("WARNING: {msg}"));
+                Self::open_null_device("log file")?
+            }
         };
         loop {
             let n = self.read_i32()?;
@@ -2729,6 +2834,58 @@ mod tests {
         (r, got, c)
     }
 
+    /// (#514) Feed one log-file frame ('e' body) to a connection under
+    /// local_data_dir. Returns the connection and the rest of the stream, so a
+    /// test can see that the stream was drained to the terminator.
+    fn log_frame(t: &Tree, server_dir: &str, name: &str, body: &[u8]) -> (Result<()>, Connection, usize) {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        let mut d = server_dir.as_bytes().to_vec();
+        d.push(0);
+        server.write_all(&(d.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(&d).unwrap();
+        server.write_all(name.as_bytes()).unwrap();
+        server.write_all(&[0u8]).unwrap();
+        server.write_all(&1i32.to_be_bytes()).unwrap();             // .nzlog
+        server.write_all(&(body.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(body).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();             // terminator
+        server.write_all(b"NEXT").unwrap();                         // the next message
+        let r = c.ext_receive_log_file();
+        let mut rest = [0u8; 4];
+        let left = if r.is_ok() { c.s.read_exact(&mut rest).map(|_| rest.len()).unwrap_or(0) } else { 0 };
+        (r, c, left)
+    }
+
+    /// (#514) The server names /tmp for its log. The log lands inside
+    /// local_data_dir and the load is not failed.
+    #[test]
+    fn log_file_goes_inside_local_data_dir_514() {
+        let t = Tree::new("log514");
+        let (r, c, left) = log_frame(&t, "/tmp/sw514_server_dir", "job", b"LOG!");
+        r.expect("a good load must not fail");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert_eq!(std::fs::read(t.root.join("job.nzlog")).unwrap(), b"LOG!");
+        assert!(!std::path::Path::new("/tmp/sw514_server_dir/job.nzlog").exists());
+    }
+
+    /// (#514) A log path that cannot be written (a final symlink to a file
+    /// outside) is skipped with a WARNING notice. It is never a load failure,
+    /// and the outside file stays unchanged.
+    #[test]
+    fn refused_log_file_is_a_warning_not_a_failure_514() {
+        let t = Tree::new("logref514");
+        std::os::unix::fs::symlink(&t.outside, t.root.join("job.nzlog")).unwrap();
+        let (r, c, left) = log_frame(&t, "/tmp", "job", b"INJECTED");
+        r.expect("a log problem must not fail the load");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("was not written")),
+                "{:?}", c.notices);
+        assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
+    }
+
     fn first_frame(got: &[u8]) -> i32 {   // after the 4-byte client version
         i32::from_be_bytes(got[4..8].try_into().unwrap())
     }
@@ -2845,6 +3002,68 @@ mod tests {
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"X").unwrap();
         assert!(c.ext_refused.is_none());
+    }
+
+    // ---- (#466) an unload replaces the file; a relative name lands in the root
+    fn unload_once(c: &mut Connection, server: &mut std::os::unix::net::UnixStream, name: &str, data: &[u8]) {
+        unload_input(server, name);
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(data).unwrap();
+    }
+
+    #[test]
+    fn unload_replaces_file_466() {
+        let t = Tree::new("466");
+        let target = t.root.join("out.txt");
+        for with_root in [true, false] {
+            std::fs::write(&target, b"OLD-ROW\nOLD-ROW\n").unwrap();
+            for _ in 0..2 {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = if with_root { t.conn(client) } else { fake_conn(client) };
+                unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+                assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"ROW\n", "root={with_root}");
+        }
+    }
+
+    #[test]
+    fn relative_unload_name_under_root_466() {
+        let t = Tree::new("466r");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        unload_once(&mut c, &mut server, "rel466.txt", b"ROW\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(std::fs::read(t.root.join("rel466.txt")).unwrap(), b"ROW\n");
+        assert!(!std::path::Path::new("rel466.txt").exists(), "written in the working directory");
+    }
+
+    // ---- (#488) SET DATESTYLE is refused before the send
+    #[test]
+    fn set_datestyle_refused_488() {
+        for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
+                  "  /* c */ Set  DateStyle = ISO", "select 1; SET DATESTYLE TO SQL",
+                  "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german",
+                  "select 1 /* a */; set datestyle to sql"] {
+            assert!(sets_datestyle(q), "not detected: {q}");
+        }
+        for q in ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1",
+                  "SET TIME ZONE 'UTC'", "select datestyle from t",
+                  "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE",
+                  "select ';'; select 'set datestyle'"] {
+            assert!(!sets_datestyle(q), "false refusal: {q}");
+        }
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        for e in [c.query("SET DATESTYLE TO 'GERMAN'").err(), c.query_all("set datestyle to sql").err(),
+                  c.execute("set datestyle to sql").err()] {
+            let e = e.expect("SET DATESTYLE must be refused");
+            assert!(e.0.contains("DATESTYLE") && e.0.contains("#488"), "{}", e.0);
+        }
+        drop(c);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).unwrap();
+        assert!(sent.is_empty(), "bytes sent: {sent:?}");
     }
 
     fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
@@ -3447,6 +3666,43 @@ mod tests {
             assert_eq!(c.execute(&load(&good)).unwrap(), 3, "{host}");
             c.execute("DROP TABLE SW292_RS_T").unwrap();
             println!("[{host}] PASS: 12-byte frame, session kept, SW292_RS_T dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (#514) Live: with local_data_dir set, a good load (autocommit) returns
+    /// no error, commits its rows, and the log file lands inside the folder.
+    /// It creates SW514_RS_T and drops it at the end.
+    /// Run: `cargo test live_514 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_514_good_load_with_local_data_dir() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        let dir = std::env::temp_dir().join(format!("rs514_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("u1.csv");
+        std::fs::write(&good, "1|a|2024-01-01\n2|b|2024-01-02\n3|c|2024-01-03\n").unwrap();
+        for host in hosts.split(',') {
+            let mut o = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            o.local_data_dir = Some(dir.to_string_lossy().into_owned());
+            let mut c = Connection::connect(&o).unwrap();
+            c.execute("DROP TABLE SW514_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW514_RS_T (id INT, s VARCHAR(40), d DATE)").unwrap();
+            let n = c.execute(&format!(
+                "INSERT INTO SW514_RS_T SELECT * FROM EXTERNAL '{}' (id int, s varchar(40), d date) \
+                 USING (REMOTESOURCE 'odbc' DELIMITER '|')", good.display())).expect("a good load must not fail");
+            assert_eq!(n, 3, "{host}");
+            assert_eq!(first_value(c.query("SELECT COUNT(*) FROM SW514_RS_T")), "3", "{host}");
+            println!("[{host}] load OK, notices {:?}, files {:?}", c.notices,
+                     std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+            c.execute("DROP TABLE SW514_RS_T").unwrap();
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p != good { let _ = std::fs::remove_file(p); }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
