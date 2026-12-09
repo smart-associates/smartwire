@@ -196,7 +196,11 @@ defmodule SmartWire do
 
     # #134: the option needs TLS. Level 1 (only unsecured) never asks for it:
     # refuse before any I/O. Level 0 asks for TLS like level 2.
-    level = if require_fs and level == 0, do: 2, else: level
+    # (#752) A certificate check (:ssl_verify ca/full or :ssl_root_cert) needs
+    # TLS the same way: at level 0 the server answers 'N' to the unsecured
+    # preference, so ask for TLS like level 2. Level 1 is refused below.
+    cert_check = tls_verification_requested?(opts)
+    level = if (require_fs or cert_check) and level == 0, do: 2, else: level
 
     # (#238) Only 0..3 exist. Any other value went to the server as is (-1 as
     # 0xFFFFFFFF), after the TCP connect and the database name. Refuse it
@@ -218,6 +222,18 @@ defmodule SmartWire do
     with :ok <- port_ok,
          :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         # (#752) Level 1 never asks for TLS, so a certificate check contradicts
+         # it: a configuration error before any network I/O. Before, the server
+         # answered 'N' and the error blamed an on-path attacker.
+         :ok <-
+           if(cert_check and level == 1,
+             do:
+               {:error,
+                "ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only " <>
+                  "cleartext; use security_level 2 or 3, or remove the certificate setting. " <>
+                  "No connection was opened."},
+             else: :ok
+           ),
          {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
