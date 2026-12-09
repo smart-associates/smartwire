@@ -255,7 +255,13 @@ impl Value {
             // NaN / inf / -inf, which the server reads as identifiers.
             Value::Float(f) if !f.is_finite() => Err(Error(format!(
                 "parameter value {f} is not a finite number; NaN and infinity have no SQL literal"))),
-            Value::Float(f) => Ok(format!(" {f}")),
+            // (#677) NPS reads a bare number as NUMERIC first. Rust prints an
+            // f64 in plain decimal, so f64::MAX has 309 digits and a 17-digit
+            // double with a large or small exponent fails with "make_const:
+            // numeric value out of range". The cast sends the shortest
+            // round-trip text ({:e}) to the float8 input, which reads it back
+            // bit for bit. JDBC does the same (#268/#358).
+            Value::Float(f) => Ok(format!(" CAST('{f:e}' AS DOUBLE PRECISION)")),
             Value::Text(s) => {
                 if s.contains('\0') {
                     return Err(Error("parameter value contains a NUL byte, which would truncate the query on the wire".into()));
@@ -1878,7 +1884,17 @@ impl Connection {
                             .ok_or_else(|| malformed(format!("'D' value length {incl_len} below 4")))?;
                         let v = p.take(vlen as usize)?;
                         // On our UTF-8 session every 'D'-format text value is UTF-8.
-                        row.push(Some(latin9::utf8(v)));
+                        let mut text = latin9::utf8(v);
+                        // (#670) The text row path (a query with no FROM) must
+                        // give the value the table path gives for the same
+                        // type. NPS sends BOOLEAN (OID 16) as t/f; the table
+                        // path gives true/false. VARBINARY is X'..' on both
+                        // paths (#482), so it needs no change.
+                        if rs.columns[i].oid == 16 {
+                            if text == "t" { text = "true".into(); }
+                            else if text == "f" { text = "false".into(); }
+                        }
+                        row.push(Some(text));
                     }
                     rs.rows.push(row);
                 }
@@ -2878,7 +2894,7 @@ mod tests {
             let mut got = [0u8; 16];
             assert!(server.read(&mut got).is_err(), "no query bytes may be sent for {f}");
         }
-        assert_eq!(Value::Float(12.5).literal().unwrap(), " 12.5");
+        assert_eq!(Value::Float(12.5).literal().unwrap(), " CAST('1.25e1' AS DOUBLE PRECISION)");
     }
 
     /// (#95) A NUL-terminated load or log name over 64 KiB is a malformed
@@ -3342,13 +3358,29 @@ mod tests {
         assert!(err.0.contains("expected 'N'"), "non-error frame must keep the old report: {}", err.0);
     }
 
+    // ---- (#677) a double binds as CAST('<text>' AS DOUBLE PRECISION) ----
+
+    #[test]
+    fn float_binds_as_double_cast_677() {
+        for f in [f64::MAX, f64::MIN_POSITIVE, 1.2345678901234567e+38, -2.5, 0.1, 0.0] {
+            let lit = Value::Float(f).literal().unwrap();
+            let text = lit
+                .strip_prefix(" CAST('")
+                .and_then(|r| r.strip_suffix("' AS DOUBLE PRECISION)"))
+                .unwrap_or_else(|| panic!("{f}: not a double cast: {lit}"));
+            assert_eq!(text.parse::<f64>().unwrap().to_bits(), f.to_bits(), "{lit}");
+            assert!(!text.contains(' '), "{lit}");
+        }
+        assert_eq!(Value::Int(7).literal().unwrap(), " 7");
+    }
+
     // ---- (#46) numeric literals ----------------------------------------
 
     #[test]
     fn numeric_literals_have_a_leading_space() {
         assert_eq!(Value::Int(-1).literal().unwrap(), " -1");
         assert_eq!(Value::Int(7).literal().unwrap(), " 7");
-        assert_eq!(Value::Float(-1.5).literal().unwrap(), " -1.5");
+        assert_eq!(Value::Float(-1.5).literal().unwrap(), " CAST('-1.5e0' AS DOUBLE PRECISION)");
         // template "100-?" with -1 must not form a '--' comment
         let sql = format!("SELECT 100-{}", Value::Int(-1).literal().unwrap());
         assert!(!sql.contains("--"), "{sql}");
@@ -4060,6 +4092,39 @@ mod tests {
         assert!(c.closed, "connection must be closed after: {}", err.0);
         assert_eq!(c.query("SELECT 1").expect_err("closed").0, "connection closed");
         server
+    }
+
+    /// (#670) A text 'D' row (a query with no FROM) gives BOOLEAN as
+    /// true/false, as the table path does. NPS sends t/f. A column of another
+    /// type keeps the text 't'.
+    #[test]
+    fn text_row_boolean_is_true_false() {
+        let mut t = 3i16.to_be_bytes().to_vec();
+        for (name, oid) in [("B", 16i32), ("F", 16), ("T", 25)] {
+            t.extend_from_slice(name.as_bytes());
+            t.push(0);
+            t.extend_from_slice(&oid.to_be_bytes());
+            t.extend_from_slice(&1i16.to_be_bytes());
+            t.extend_from_slice(&(-1i32).to_be_bytes());
+            t.push(0);
+        }
+        let mut d = vec![0b1110_0000u8];
+        for v in ["t", "f", "t"] {
+            d.extend_from_slice(&5i32.to_be_bytes());
+            d.extend_from_slice(v.as_bytes());
+        }
+        let mut input = frame(b'T', &t);
+        input.extend(frame(b'D', &d));
+        input.extend(frame(b'C', b"SELECT 1\0"));
+        input.extend(frame(b'Z', &[]));
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        server.write_all(&input).unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let rs = c.query("SELECT true, false, 't'::varchar").expect("query").expect("rows");
+        assert_eq!(rs.rows[0][0].as_deref(), Some("true"));
+        assert_eq!(rs.rows[0][1].as_deref(), Some("false"));
+        assert_eq!(rs.rows[0][2].as_deref(), Some("t"));
     }
 
     #[test]

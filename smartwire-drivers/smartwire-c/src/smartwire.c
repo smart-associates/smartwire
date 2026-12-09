@@ -2495,6 +2495,15 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             size_t off = bml;
             char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
             if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+            /* (#663) A VARBINARY value decodes to bytes, so it needs a byte
+             * length (it can hold a NUL). Allocate lens only for such rows. */
+            size_t *tlens = NULL;
+            for (int i = 0; i < n; i++)
+                if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                    tlens = calloc((size_t)n, sizeof(size_t));
+                    if (!tlens) { free(row); free(body); nz_set_err(c, "out of memory"); goto fail; }
+                    break;
+                }
             for (int i = 0; i < n; i++) {
                 int present = (bm[i / 8] >> (7 - i % 8)) & 1;
                 if (!present) continue;                 /* stays NULL = SQL NULL */
@@ -2505,7 +2514,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 int32_t incl = blen - off >= 4 ? be32(body + off) : -1;
                 if (incl < 4 || (size_t)(incl - 4) > blen - off - 4) {
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body);
+                    free(row); free(tlens); free(body);
                     nz_set_err(c, "row value length %d out of range", incl);
                     goto fail;
                 }
@@ -2514,15 +2523,57 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 row[i] = malloc((size_t)incl - 3);
                 if (!row[i]) {
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                    free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
                 }
                 memcpy(row[i], body + off, (size_t)incl - 4);
                 row[i][incl - 4] = 0;
                 off += (size_t)incl - 4;
+                size_t vlen = (size_t)incl - 4;
+                /* (#663) The text row path (a query with no FROM) must give
+                 * the value the table path gives for the same type. NPS sends
+                 * BOOLEAN as t/f and VARBINARY as the text X'00FF'. */
+                if (res->oids[i] == 16 && vlen == 1 && (row[i][0] == 't' || row[i][0] == 'f')) {
+                    const char *w = row[i][0] == 't' ? "true" : "false";
+                    char *nv = realloc(row[i], strlen(w) + 1);
+                    if (!nv) {
+                        for (int k = 0; k <= i; k++) free(row[k]);
+                        free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
+                    }
+                    row[i] = nv; strcpy(row[i], w); vlen = strlen(w);
+                } else if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                    /* Wrong bytes must never look like data: a text that is
+                     * not X'<hex>' is a protocol error. */
+                    size_t hl = vlen >= 3 ? vlen - 3 : 0;
+                    int ok = vlen >= 3 && (row[i][0] == 'X' || row[i][0] == 'x') &&
+                             row[i][1] == '\'' && row[i][vlen - 1] == '\'' && hl % 2 == 0;
+                    for (size_t k = 0; ok && k < hl; k++) {
+                        char h = row[i][2 + k];
+                        ok = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                    }
+                    if (!ok) {
+                        for (int k = 0; k <= i; k++) free(row[k]);
+                        free(row); free(tlens); free(body);
+                        nz_set_err(c, "protocol error: VARBINARY text value is not X'<hex>'");
+                        goto fail;
+                    }
+                    for (size_t k = 0; k < hl / 2; k++) {
+                        unsigned v = 0;
+                        for (int q = 0; q < 2; q++) {
+                            char h = row[i][2 + 2 * k + (size_t)q];
+                            v = v * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                        }
+                        row[i][k] = (char)v;
+                    }
+                    vlen = hl / 2;
+                    row[i][vlen] = 0;
+                }
+                if (tlens) tlens[i] = vlen;
             }
-            if (result_add_row(res, row, NULL)) {
+            if (tlens)   /* a NULL cell has length -1 by value_len, not this array */
+                for (int i = 0; i < n; i++) if (!row[i]) tlens[i] = 0;
+            if (result_add_row(res, row, tlens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
-                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
         } else if (r == 'X') {                          /* dbos descriptor */

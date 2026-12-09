@@ -96,6 +96,12 @@ build/decoder_bounds_test: test/decoder_bounds_test.c src/smartwire.c include/sm
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/decoder_bounds_test.c -ldl
 
+# (#663) Unity build, socketpair fake server: the text row path (no FROM)
+# gives BOOLEAN as true/false and VARBINARY as bytes, as the table path does.
+build/text_row_types_663_test: test/text_row_types_663_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/text_row_types_663_test.c -ldl
+
 # (#39) Links the real TLS library: a forked loopback fake server answers 'N'
 # to SSL_NEGOTIATE, and a caller that asked for ssl_verify must be refused.
 build/ssl_negotiate_test: test/ssl_negotiate_test.c build/libsmartwire.a include/smartwire.h
@@ -276,7 +282,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
        build/extab_error_292_test build/keepalive_257_test build/nchar_pad_376_test \
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test \
-       build/load_log_516_test build/value_len_532_test
+       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -290,7 +296,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/extab_error_292_test && ./build/keepalive_257_test && \
 	./build/nchar_pad_376_test && ./build/datetime_493_test && \
 	./build/unload_datestyle_466_test && ./build/security_level_494_test && \
-	./build/load_log_516_test && ./build/value_len_532_test
+	./build/load_log_516_test && ./build/value_len_532_test && \
+	./build/text_row_types_663_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

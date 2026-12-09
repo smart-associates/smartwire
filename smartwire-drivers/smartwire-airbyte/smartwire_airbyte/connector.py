@@ -297,6 +297,37 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _iso_date(text: str) -> str:
+    """NPS date text -> ISO 8601. A BC date gets the astronomical year, as
+    tap-smartwire does (#444): '0044-03-15 BC' and the table-scan form
+    '-043-03-15' both give '-0043-03-15'; 1 BC is year '0000'. The old
+    text '0044-03-15 BC' is not a valid value of format "date" (#680)."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    neg = text.startswith("-")
+    y, rest = text.lstrip("-").split("-", 1)
+    year = int(y)
+    if bc:
+        year = 1 - year
+    elif neg:
+        year = -year
+    if year >= 0:
+        return "%04d-%s" % (year, rest)
+    return "-%04d-%s" % (-year, rest)
+
+
+def _to_nps_date(v: str) -> str:
+    """Inverse of _iso_date: ISO 8601 with an astronomical year -> NPS text,
+    so a sync from this source loads back as the same BC date (#680)."""
+    if v.startswith("-") or v.startswith("0000-"):
+        y, rest = v.lstrip("-").split("-", 1)
+        year = -int(y) if v.startswith("-") else 0
+        return "%04d-%s BC" % (1 - year, rest)
+    return v
+
+
 def _coerce(oid: int, v: Optional[str]) -> Any:
     if v is None:
         return None
@@ -312,6 +343,8 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
+    if oid in _DATE:
+        return _iso_date(v)
     if oid in _TS:
         # format date-time promises ISO 8601 / RFC 3339 text, which needs
         # a "T" between the date and the time. NPS sends a space.
@@ -467,6 +500,8 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
         return d
     if typ == "timestamp" and isinstance(v, str):
         return _to_nps_timestamp(v)
+    if typ == "date" and isinstance(v, str):
+        return _to_nps_date(v)
     if typ.startswith("nvarchar(") and isinstance(v, str):
         width = int(typ[9:-1])
         if len(v) > width:
