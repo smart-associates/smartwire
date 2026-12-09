@@ -147,7 +147,11 @@ class SmartWireStatement implements Statement {
             }
             // #161: a limit goes to the server as LIMIT n when the SQL allows it;
             // the wire layer stores at most n rows of any statement.
-            if (wire != null) wire.maxRows = maxRows;
+            if (wire != null) {
+                wire.maxRows = maxRows;
+                // #816: a row set streams in batches of the fetch size.
+                wire.fetchSize = streams() ? effectiveFetchSize(fetchSize) : 0;
+            }
             WireConnection.Result r;
             try {
                 r = connection.statementQuery(MaxRows.apply(sql, maxRows));   // #140: BEGIN first in manual-commit mode
@@ -157,6 +161,12 @@ class SmartWireStatement implements Statement {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
             runSteps = connection.lastSteps();
+            // #816: a streamed set is always the last result known now.
+            streamed = null;
+            if (runSteps != null && !runSteps.isEmpty()) {
+                WireConnection.Result last = runSteps.get(runSteps.size() - 1).rows;
+                if (last != null && last.more) streamed = last;
+            }
             notices = withCapWarnings(notices, runSteps);
             // #150 (security review): the wire layer stores at most MAX_STEPS
             // results. The statements past it ran on the server (the server
@@ -228,7 +238,7 @@ class SmartWireStatement implements Statement {
             throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
         } finally {
             if (timer != null) timer.cancel(false);
-            if (wire != null) wire.maxRows = 0;   // metadata and BEGIN of later runs have no limit
+            if (wire != null) { wire.maxRows = 0; wire.fetchSize = 0; }   // metadata and BEGIN of later runs read whole answers
             connection.endRun(run);
             // #188 (F2 addendum 3): a cancel in flight must finish (EOF) before the caller sends more.
             connection.awaitCancels();
@@ -442,6 +452,13 @@ class SmartWireStatement implements Statement {
         } finally { internalClose = false; }
         keptResultSets.clear();
         moreResults.clear();
+        // #816: a streamed set that no ResultSet showed yet: read its rest and drop it.
+        WireConnection.Result s = streamed;
+        streamed = null;
+        if (s != null && s.more) {
+            SQLException e = connection.streamMore(this, s, WireConnection.RESUME_DISCARD, 0, 0, true);
+            if (e != null) SmartWireConnection.LOG.warning("the rest of an unread result set ended with an error: " + e.getMessage());
+        }
         currentResultSet = null;
         updateCount = -1;
         textCount = -1;
@@ -467,6 +484,16 @@ class SmartWireStatement implements Statement {
                 keptResultSets.clear();
             }
         } finally { internalClose = false; }
+        if (moreResults.isEmpty() && streamed != null) {
+            // #816: the results after a streamed set arrive when the set ends.
+            // A kept set stays readable (its rest goes to memory); a closed one
+            // was read to its end by its close.
+            WireConnection.Result s = streamed;
+            streamed = null;
+            if (s.more) connection.streamMore(this, s, WireConnection.RESUME_BUFFER, 0, 0, true);
+            if (s.tail != null) moreResults.addAll(s.tail);
+            if (s.failure != null && !keptOpen(s)) throw connection.streamError(s.failure, false);
+        }
         WireConnection.Step next = moreResults.poll();
         if (next == null) { currentResultSet = null; updateCount = -1; return false; }
         return show(next);
@@ -510,11 +537,79 @@ class SmartWireStatement implements Statement {
     @Override public void setFetchDirection(int direction) { }
     private int fetchSize;
     int fetchSizeHint() { return fetchSize; }
+
+    /**
+     * #816: the rows per batch when the caller set no fetch size. A result
+     * streams in batches of this size, so 1,000,000 rows need the memory of
+     * one batch. 1000 narrow rows cost well under 1 MB.
+     */
+    static final int DEFAULT_FETCH_SIZE = 1000;
+    static int effectiveFetchSize(int hint) { return hint > 0 ? hint : DEFAULT_FETCH_SIZE; }
+
+    /** #816: false where the driver needs the whole set (the return row of a CallableStatement). */
+    boolean streams() { return true; }
+
+    /** #816: the streamed set of the last execute that may still have rows on the socket, or null. */
+    private WireConnection.Result streamed;
+
+    private boolean keptOpen(WireConnection.Result r) {
+        for (SmartWireResultSet k : keptResultSets) if (!k.isClosed() && k.resultIs(r)) return true;
+        return false;
+    }
+
+    /** #816: the next batch of the streamed set r of a ResultSet of this statement. */
+    SQLException fetchMore(WireConnection.Result r, int fetch, int keepFrom) {
+        // #816 (rule from the .NET review): the query timeout counts only the
+        // time the driver waits for the server: the execute, plus each batch
+        // read. The time of the application between next() calls never counts,
+        // so a slow reader of a finished query reads every row.
+        // Review of PR #824: the timeout applies to EACH batch read on its own
+        // (one read may wait up to setQueryTimeout seconds), not as one total
+        // budget: a total ran out over many fast batches and cancelled sound
+        // reads. Inside executeBatch, the batch deadline stays the limit.
+        long budget = 0;
+        long deadline = batchDeadlineNanos;
+        if (deadline != 0) budget = Math.max(1, (deadline - System.nanoTime()) / 1_000_000L);
+        else if (queryTimeout > 0) budget = queryTimeout * 1000L;
+        return connection.streamMore(this, r, WireConnection.RESUME_NEXT, effectiveFetchSize(fetch), keepFrom, true, budget);
+    }
+
+    /** #816: a ResultSet closed before its end: read the rest of its set and drop it (never close the socket). */
+    SQLException discardStream(WireConnection.Result r) {
+        // Review of PR #824: in auto-commit mode, outside a transaction, a
+        // text of one SELECT can stop at once: send a cancel, then read to
+        // the 'Z' (#188, safe on NPS 7.2). The close then takes bounded time.
+        // In a transaction a cancel would abort it, so the driver only reads
+        // the rest there.
+        if (!r.cancelSent && connection.outsideTransaction() && singleSelect(resultSql) && wire != null && wire.hasBackendKey()) {
+            r.closeCancel = true;
+            try { connection.cancelStream(this, r); }
+            catch (SQLException e) {
+                r.closeCancel = false;
+                SmartWireConnection.LOG.warning("the cancel of a closed result set failed, the driver reads the rest: " + e.getMessage());
+            }
+        }
+        return connection.streamMore(this, r, WireConnection.RESUME_DISCARD, 0, 0, true);
+    }
+
+    /**
+     * #816: a text of one SELECT and nothing after it. A ';' anywhere but at
+     * the end (also inside a literal or a comment) reads as "more than one",
+     * so the check only errs to the side of no cancel.
+     */
+    static boolean singleSelect(String sql) {
+        if (sql == null || !SmartWireConnection.firstKeywordIs(sql, "SELECT")) return false;
+        String t = sql.trim();
+        while (t.endsWith(";")) t = t.substring(0, t.length() - 1).trim();
+        return t.indexOf(';') < 0 && !t.contains("--") && !t.contains("/*");
+    }
+
+    SQLException streamError(IOException e) { return connection.streamError(e, false); }
     @Override public int getFetchSize() throws SQLException { checkOpen(); return fetchSize; }
     @Override public void setFetchSize(int rows) throws SQLException {
         checkOpen();
         if (rows < 0) throw new SQLException("fetch size must be 0 or more, got " + rows, "HY024");
-        fetchSize = rows;   // a hint: the driver buffers every row
+        fetchSize = rows;   // #816: the batch size of a streamed result; 0 = DEFAULT_FETCH_SIZE
     }
     @Override public int getResultSetConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     @Override public int getResultSetType() { return ResultSet.TYPE_FORWARD_ONLY; }
@@ -543,7 +638,12 @@ class SmartWireStatement implements Statement {
     @Override public void cancel() throws SQLException {
         if (closed) throw new SQLException("Statement is closed");
         if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
-        connection.cancelRunning(this);
+        if (connection.cancelRunning(this)) return;
+        // #816: no read runs now, but a streamed set of this statement can
+        // still have rows on the socket (the caller is between two next() calls).
+        WireConnection.Result s = streamed;
+        if (s == null && currentResultSet != null) s = currentResultSet.streamResult();
+        if (s != null && s.more) connection.cancelStream(this, s);
     }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {

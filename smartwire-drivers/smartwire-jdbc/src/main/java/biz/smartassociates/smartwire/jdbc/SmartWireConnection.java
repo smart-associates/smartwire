@@ -660,8 +660,25 @@ final class SmartWireConnection implements Connection {
         if (closed) return;
         if (wire != null) cancelRunBeforeClose();   // #188: never close under a running query
         closed = true;
+        // #816: a streamed set still on the socket. The session ends, so a
+        // cancel cannot undo work the caller keeps: send it, so the server
+        // stops the rows. The closes below then read the rest up to the 'Z'.
+        if (wire != null && wire.hasOpenStream() && wire.hasBackendKey()) {
+            WireConnection.Result o = wire.openResult();
+            // The drain then reports the cancel as a cancel (57014), not as a closed connection.
+            if (o != null) { o.cancelSent = true; o.closeCancel = true; }
+            try { wire.sendCancel(); }
+            catch (IOException | RuntimeException e) {
+                LOG.warning("close(): the cancel of an open streamed result set failed, the driver reads the rest: " + e.getMessage());
+            }
+        }
         closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
         if (wire == null) return;   // test connection (#140)
+        // #816: a streamed set that no open statement holds still has rows on
+        // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
+        WireConnection.Result open = wire.openResult();
+        if (open != null) streamMore(null, open, WireConnection.RESUME_DISCARD, 0, 0, false);
+        // The statements closed above read the rest of their own sets in the same way.
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
@@ -985,6 +1002,12 @@ final class SmartWireConnection implements Connection {
             throw new IOException("query error: ERROR:  " + SmartWireStatement.QUERY_CANCELLED
                 + ". (the call was cancelled before this statement; the driver did not send it)");
         lastSent = sql;
+        // #816: a streamed set of an earlier statement is still on the socket.
+        // Read its rest into memory first, and follow its transaction tags.
+        if (wire != null) {
+            WireConnection.Result open = wire.openResult();
+            if (open != null) streamMore(null, open, WireConnection.RESUME_BUFFER, 0, 0, false);
+        }
         WireConnection.Result r;
         try {
             r = sender.send(sql);
@@ -1002,6 +1025,129 @@ final class SmartWireConnection implements Connection {
                 + " earlier statement in it failed; call rollback()", "25P02");
         }
         return r;
+    }
+
+    /**
+     * #816: read more of the streamed set r (see WireConnection.resume).
+     * asRun: register the read as a run of st, so Statement.cancel() reaches
+     * a read that waits on the server. A read inside another run (the start
+     * of a new query) must not replace that run. Returns the error that ended
+     * the answer, mapped to a SQLException, or null. The error stays on
+     * r.failure too, so a later read of the set throws it.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom, boolean asRun) {
+        return streamMore(st, r, mode, fetch, keepFrom, asRun, 0);
+    }
+
+    /**
+     * #816: as above; timeoutMs > 0 is the rest of the query timeout. The
+     * timer runs only while this call waits for the server, so the time of
+     * the application between two next() calls never counts.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom,
+                            boolean asRun, long timeoutMs) {
+        if (wire == null) return null;
+        synchronized (queryLock) {
+            if (wire.openResult() != r) return null;
+            long id = asRun ? beginRun(st) : 0;
+            final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.ScheduledFuture<?> timer = null;
+            if (asRun && timeoutMs > 0 && wire.hasBackendKey())
+                timer = SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> {
+                    try {
+                        fired.set(true);
+                        if (!cancelRun(id)) fired.set(false);
+                    } catch (SQLException | RuntimeException e) {
+                        fired.set(false);
+                        LOG.warning("query timeout expired in a result set read but the cancel failed: " + e.getMessage());
+                    }
+                }), timeoutMs);
+            IOException err = null;
+            try {
+                wire.resume(r, mode, fetch, keepFrom);
+                // #816: the expected end of a set that an early close cancelled.
+                // No error remains: the caller closed it.
+                if (mode == WireConnection.RESUME_DISCARD && r.closeCancel && r.failure != null
+                        && SmartWireStatement.cancelText(String.valueOf(r.failure.getMessage()))) r.failure = null;
+            } catch (OutOfMemoryError e) {
+                err = outOfMemory(wire, e);
+            } catch (RuntimeException | LinkageError e) {
+                err = internalWireError(wire, e);
+            } catch (IOException e) {
+                err = e;
+            }
+            if (err != null && mode == WireConnection.RESUME_DISCARD && r.closeCancel
+                    && SmartWireStatement.cancelText(String.valueOf(err.getMessage())) && isOpenSession()) {
+                // #816: the cancel of an early close ended the SELECT, as planned. Outside a transaction.
+                r.failure = null;
+                err = null;
+            }
+            SQLException mapped = null;
+            try {
+                if (err != null) {
+                    r.failure = err;
+                    // As tracked0: the server ended the answer with an error.
+                    if (inTx) txFailed = true;
+                    track();
+                    if (inTx) txFailed = true;
+                    if (!sender.open()) { inTx = false; txFailed = false; }
+                    if (asRun) awaitCancels();
+                    boolean cancelled = (asRun && wasCancelled(id)) || r.cancelSent;
+                    if (fired.get() && cancelled && SmartWireStatement.cancelText(String.valueOf(err.getMessage())))
+                        mapped = new SQLTimeoutException("the query timeout expired while the driver waited for rows;"
+                            + " the driver cancelled the statement (server: " + err.getMessage() + ")", "57014", err);
+                    else mapped = streamError(err, cancelled);
+                } else if (!r.more) {
+                    // The tags of the statements after the set (for example a COMMIT).
+                    if (track()) txFailed = true;
+                }
+            } finally {
+                if (timer != null) timer.cancel(false);
+                if (asRun) { endRun(id); awaitCancels(); }
+            }
+            return mapped;
+        }
+    }
+
+    private boolean isOpenSession() { return sender.open(); }
+
+    /**
+     * #816 (review of PR #824): Statement.cancel() between two batch reads.
+     * No run is registered then, so cancelRunning finds nothing. When the
+     * open streamed set belongs to st, send the cancel request. sendCancel
+     * waits until the server closes the cancel socket (the cancel is applied),
+     * and nothing else goes out before the drain reads the answer to its
+     * 'Z', so the cancel cannot reach a later statement (#188). The next read
+     * or close of the set reads the rest; next() then throws 57014.
+     */
+    boolean cancelStream(SmartWireStatement st, WireConnection.Result r) throws SQLException {
+        if (wire == null || r == null || closed || !sender.open() || wire.openResult() != r) return false;
+        if (!wire.hasBackendKey()) throw new SQLException(NO_CANCEL_KEY);
+        r.cancelSent = true;
+        try {
+            warnPlainCancelOnce(wire.isTls());
+            wire.sendCancel();
+            return true;
+        } catch (IOException e) {
+            r.cancelSent = false;
+            throw new SQLException("cancel of the open result set failed: " + e.getMessage(), e);
+        }
+    }
+
+    /** #816: true when the session is in auto-commit mode with no open transaction. */
+    boolean outsideTransaction() { return autoCommit && !inTx; }
+
+    /** #816: the SQLException for an error that ended a streamed answer. */
+    SQLException streamError(IOException e, boolean cancelled) {
+        String m = String.valueOf(e.getMessage());
+        if (cancelled && SmartWireStatement.cancelText(m))
+            return new SQLException("Query failed: the statement was cancelled (server: " + m + ")", "57014", e);
+        if (e instanceof OutOfMemoryRecovered) return new SQLException("Query failed: " + m, "53200", e);
+        if (e instanceof InternalWireError || isClosed())
+            return new SQLNonTransientConnectionException("Query failed: " + m
+                + (m.contains("the connection is closed") ? "" : "; the connection is closed"), "08006", e);
+        if (serverAnswered(e)) return SqlStates.exception("Query failed: " + m, m, e);
+        return new SQLException("Query failed: " + m, e);
     }
 
     private boolean cancelledCurrentRun() {
@@ -1037,6 +1183,9 @@ final class SmartWireConnection implements Connection {
 
     /** #249: first keyword END (END, END WORK, END TRANSACTION): NPS runs it as COMMIT. */
     static boolean isEnd(String sql) { return firstKeyword(sql, "END"); }
+
+    /** #816: the first keyword of the text is kw (after blanks and comments). */
+    static boolean firstKeywordIs(String sql, String kw) { return firstKeyword(sql, kw); }
 
     private static boolean firstKeyword(String sql, String kw) {
         if (sql == null) return false;
