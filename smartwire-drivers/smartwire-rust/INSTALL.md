@@ -2,15 +2,18 @@
 
 ## 1. What you get
 
-`libsmartwire_rs.so`/`.dylib` (Linux/macOS) or `smartwire_rs.dll` (Windows) —
-a pure-Rust FFI-shared-library driver for IBM® Netezza® (NPS), zero
-dependencies (no ODBC, no C client libraries). The library name is
-deliberately `smartwire_rs`, not `smartwire` — that name is already used by
-the C driver package and installs to the same `/usr/local/lib` directory.
+`libsmartwire_rs.so`/`.dylib` (Linux/macOS) or `smartwire_rs.dll` (Windows),
+built from the pure-Rust driver for IBM® Netezza® (NPS): zero dependencies
+(no ODBC, no C client libraries). The library name is deliberately
+`smartwire_rs`, not `smartwire`, because the C driver package already uses
+that name in the same `/usr/local/lib` directory.
 
-If you're consuming this from a Rust project directly (source dependency,
-not the packaged shared library), see the crate's own `Cargo.toml`/README
-instead — this INSTALL.md covers the OS packages (rpm/deb/pkg/msi).
+**Limit of the packaged library.** The shared library exports no C symbols
+(`nm -D --defined-only libsmartwire_rs.so` prints nothing). A C program or
+another language cannot call it, and `rustc -l smartwire_rs` cannot use it,
+because a cdylib carries no Rust metadata. To call SmartWire from C, install
+the `smartwire` (C driver) package. To use SmartWire from Rust, add the crate
+as a source dependency (step 5). Tracked in issue #784.
 
 ## 2. Prerequisites
 
@@ -96,8 +99,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Link against the installed library (`RUSTFLAGS="-L/usr/local/lib"
--lsmartwire_rs`, or the equivalent linker search path on Windows) and run.
+Use the crate as a source dependency. Do not link the installed library: it
+exports no symbols. In your `Cargo.toml` (the package name is `smartwire`, the
+library name is `smartwire_rs`):
+
+```toml
+[dependencies]
+smartwire = { path = "/path/to/smartwire-drivers/smartwire-rust" }
+# for securityLevel 2/3, add: features = ["tls"]
+```
+
+Then run `cargo run`.
 
 Expected output: your database name and username, no connection error.
 
@@ -105,7 +117,7 @@ Expected output: your database name and username, no connection error.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| linker error: `cannot find -lsmartwire_rs` | library not on the linker's search path | Add `-L/usr/local/lib` (Linux/macOS) or point the linker at `C:\Program Files\Smart Associates\SmartWire\bin` (Windows); confirm step 4 found the file at all. |
+| linker error: `cannot find -lsmartwire_rs`, or `unresolved import smartwire_rs` | the shared library exports no symbols and has no Rust metadata | Do not link it. Use the crate as a source dependency (step 5). |
 | Connection refused/timeout | wrong host/port, firewall | `python3 packaging/smartwire-diagnose.py --probe your-appliance-host:5480`. |
 | Windows: works in one terminal, not another opened before install | PATH changes only apply to NEW processes | Open a new terminal. |
 | MSI exit code `3010` | file replacement deferred to reboot (something had the DLL open) | Reboot, then re-verify the file's timestamp/hash against release notes. |
