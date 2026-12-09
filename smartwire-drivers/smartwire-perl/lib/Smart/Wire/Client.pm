@@ -470,6 +470,16 @@ sub connect {
         (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
         $self->_send($b64 . "\0");
     }
+    elsif ($code == 1 || $code == 2) {
+        # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5)
+        # for a Kerberos-mapped user, and also for a user that does not exist.
+        # The text "unsupported auth code 2" named neither cause. Say what the
+        # server asks for, that this driver lacks it, and who supports it.
+        Carp::croak("the server asks for Kerberos (GSS) login (authentication code $code), "
+            . "which this driver does not support (see the Kerberos section of the Perl README); "
+            . "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for "
+            . "Kerberos. NPS also asks for it when the user does not exist on the server");
+    }
     elsif ($code != AUTH_REQ_OK) {
         Carp::croak("unsupported auth code $code");
     }
