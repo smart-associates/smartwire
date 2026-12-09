@@ -101,8 +101,8 @@ function fake_nps(handler::Function; on_cancel::Function = f -> nothing)
     f
 end
 
-fake_conn(f::FakeNps) = SmartWire.connect(host="127.0.0.1", port=f.port, database="D",
-                                          user="u", password="p", tcp_keepalive=false)
+fake_conn(f::FakeNps; kw...) = SmartWire.connect(host="127.0.0.1", port=f.port, database="D",
+                                          user="u", password="p", tcp_keepalive=false; kw...)
 
 failures = 0
 function check(ok::Bool, what::String)

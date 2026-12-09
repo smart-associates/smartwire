@@ -309,8 +309,8 @@ mutable struct Connection
     # `stream` is the open Stream (busy guard), or nothing. While a stream
     # reads, each socket wait at a message boundary runs under a deadline:
     # wait_mode 1 = the timeout of the stream (wait_budget seconds left, Inf
-    # for none), 2 = the drain of an early end (DRAIN_SECONDS of no data),
-    # 0 = no deadline (every call that is not a stream).
+    # for none), 2 = the drain of an early end (drain_timeout seconds for
+    # each message), 0 = no deadline (every call that is not a stream).
     stream::Any
     wait_mode::Int
     wait_budget::Float64
@@ -318,12 +318,17 @@ mutable struct Connection
     wait_task::Union{Task,Nothing}
     wait_timer::Union{Timer,Nothing}
     wait_gen::Int
+    # (#816, owner decision) The no-data limit of the drain after an early
+    # end of a stream: the connect option drain_timeout. It restarts at each
+    # message (msg_t0 is the start of the current message).
+    drain_timeout::Float64
+    msg_t0::Float64
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
-            nothing, nothing, 0, Inf, false, nothing, nothing, 0)
+            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -463,7 +468,10 @@ function arm_wait!(c::Connection)
     c.wait_timer === nothing || Base.close(c.wait_timer)
     c.wait_timer = nothing
     c.wait_gen += 1
-    lim = c.wait_mode == 1 ? c.wait_budget : DRAIN_SECONDS[]
+    # Mode 2: the limit counts from the start of the current message, so a
+    # server that sends one message in many small parts cannot hold the
+    # drain open without end.
+    lim = c.wait_mode == 1 ? c.wait_budget : c.drain_timeout - (time() - c.msg_t0)
     isfinite(lim) || return nothing
     gen = c.wait_gen
     task = c.wait_task
@@ -496,6 +504,7 @@ const STANDARD_TYPES = "ZCTDXYNPLEIK"
 # body) before any of it is taken. Other message types (external tables)
 # have other framing and are not read ahead.
 function prefetch_message!(c::Connection)
+    c.msg_t0 = time()     # (#816) the drain limit restarts at each message
     fill_buf!(c, 1)
     occursin(Char(c.rbuf[c.rpos]), STANDARD_TYPES) || return
     fill_buf!(c, 9)
@@ -802,7 +811,13 @@ function connect(; host::String, database::String, user::String,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false,
                  tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
-                 tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4)
+                 tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4,
+                 drain_timeout=60)
+    # (#816) The drain limit after an early end of a stream. Checked before
+    # any I/O.
+    (drain_timeout isa Bool || !(drain_timeout isa Real) || !isfinite(drain_timeout) ||
+     drain_timeout <= 0) && throw(SmartWireError("drain_timeout must be a positive " *
+        "number of seconds, got $(repr(drain_timeout)); nothing was sent"))
     # (#238) Check security_level before any I/O. A value outside 0..3 reached
     # the server, which answered with an unframed error the driver misread as
     # "malformed server message: length 1231971183"; -1 connected in
@@ -849,6 +864,7 @@ function connect(; host::String, database::String, user::String,
         end
     end
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
+    c.drain_timeout = Float64(drain_timeout)
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
         connect_session!(c, user, password, security_level, kerberos, ssl_verify,
@@ -1402,9 +1418,10 @@ const BUSY_MSG = "busy: a row stream (SmartWire.stream) is open on this connecti
 const STREAM_CLOSED_MSG = "the stream was closed before its end; the rows after that point were not read"
 const TWO_SETS_MSG = "the SQL text gives more than one row set; SmartWire.stream reads one row " *
     "set only (use query_multi); the rest of the answer was read and dropped"
-const DRAIN_NO_DATA_MSG = "the stream ended early, and the server sent no data for the drain " *
-    "deadline (SmartWire.DRAIN_SECONDS) while the driver read the rest of the answer; " *
-    "the connection is closed"
+drain_no_data_msg(c::Connection) = "the stream ended early, and the server sent no " *
+    "complete message within drain_timeout ($(c.drain_timeout) s) while the driver read " *
+    "the rest of the answer; the driver closed the connection. The server may still run " *
+    "the statement, and it rolls back an open transaction of this connection"
 
 const Row = Vector{Union{String,Missing}}
 
@@ -1458,9 +1475,11 @@ end
 - Early end (the block ends, an exception, `close(s)`, `close(conn)`): the
   driver NEVER sends a cancel. It reads the rest of the answer and drops the
   rows, so it never closes the socket in the middle of an answer (NPS 7.2
-  restarts, #188). The connection stays usable. When the server sends no data
-  for `SmartWire.DRAIN_SECONDS[]` (default 10) during that drain, the driver
-  closes the connection and throws. To stop a long statement, use
+  restarts, #188). The connection stays usable. The connect option
+  `drain_timeout` (default 60 s) limits the time for EACH message of that
+  drain; the limit restarts at each message. When it passes, the driver
+  closes the connection and throws. The server may then still run the
+  statement, and it rolls back an open transaction of the connection. To stop a long statement, use
   `SmartWire.cancel(conn)` or `timeout`.
 - Busy: while a stream is open, every other statement on the connection
   throws ("busy") and sends nothing. Without the do-block, call `close(s)` or
@@ -1616,6 +1635,7 @@ function Base.close(s::Stream)
         # Switch the reader to the drain deadline, also for a wait that
         # runs now: the drain deadline counts from this moment.
         c.wait_mode = 2
+        c.msg_t0 = time()     # the drain limit counts from this moment
         c.in_wait && c.wait_task === t && arm_wait!(c)
     end
     err = nothing
@@ -2070,7 +2090,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
     catch e
         # (#816) A stream deadline expired in a socket wait at a message
         # boundary. Mode 2: the drain of an early end got no data for
-        # DRAIN_SECONDS; the owner rule is to close with an error, and never
+        # drain_timeout; the owner rule is to close with an error, and never
         # to cancel. Mode 1: the timeout of the stream; cancel, drain to 'Z'
         # and report SQLSTATE 57014, as a query timeout does.
         mode = c.wait_mode
@@ -2079,7 +2099,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
             c.at_boundary = false
             if e.mode == 2
                 close_now(c)
-                throw(SmartWireError(DRAIN_NO_DATA_MSG))
+                throw(SmartWireError(drain_no_data_msg(c)))
             end
             recover!(c, sql)
             c.in_tx && (c.tx_failed = true)
@@ -2318,7 +2338,8 @@ end
 # The 16-byte CancelRequest in plaintext on a new socket. ONE 5 s deadline
 # covers the dial and the read to EOF: the server closes the socket after it
 # applied the cancel, so a late cancel cannot hit the next statement.
-"(#816) The number of CancelRequests this process sent. A diagnostic for tests and logs."
+# (#816) INTERNAL, not part of the API and not exported: the number of
+# CancelRequests this process sent. Tests read it as SmartWire.CANCELS_SENT.
 const CANCELS_SENT = Threads.Atomic{Int}(0)
 
 function send_cancel(c::Connection)::Bool

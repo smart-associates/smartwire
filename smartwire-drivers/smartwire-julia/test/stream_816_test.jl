@@ -18,7 +18,6 @@ using .SmartWire
 include("fake_nps_816.jl")
 
 @async (sleep(240); println(stderr, "FAILED: watchdog"); exit(1))
-SmartWire.DRAIN_SECONDS[] = 2.0
 
 const N_BIG = 300_000
 cancelled_answer() = vcat(errmsg("ERROR:  Query was cancelled."), ready())
@@ -56,6 +55,18 @@ function handler(f, s, sql)
             sleep(0.5); write(s, datarow(i)); flush(s)
         end
         write(s, vcat(tagmsg("SELECT 8"), ready()))
+    elseif sql == "slowmsg"
+        # One row message sent in 7 parts, 0.5 s apart (3 s for ONE message):
+        # each gap is below a 2 s limit, but the message takes longer.
+        write(s, vcat(rowdesc("n"), datarow(1))); flush(s)
+        m = datarow(2)
+        for k in 1:7
+            sleep(0.5)
+            lo = (k - 1) * cld(length(m), 7) + 1
+            hi = min(k * cld(length(m), 7), length(m))
+            lo <= hi && (write(s, m[lo:hi]); flush(s))
+        end
+        write(s, vcat(tagmsg("SELECT 2"), ready()))
     elseif sql == "lost"
         write(s, vcat(rowdesc("n"), datarow(1), datarow(2))); flush(s)
         sleep(0.2); close(s)
@@ -152,9 +163,16 @@ e = try iterate(s); nothing catch x; x end
 check(e isa SmartWire.SmartWireError, "a read after close(c) is an error, never a normal end")
 close(f.srv)
 
-# 6. The drain deadline restarts at each arrival of data: 4 s of trickle
-# with a 2 s no-data deadline drains to the end.
-f = newfake(); c = fake_conn(f)
+# 6. Slow live server (owner rule): drain_timeout 2 s, a message each 0.5 s,
+# 4 s in all. Each gap is below the limit and the total is above it: the
+# limit restarts at each message, so the drain ends with no error.
+f = newfake()
+check(fake_conn(f).drain_timeout == 60.0, "drain_timeout: the default is 60 s")
+for bad in (0, -1, true, NaN, Inf, "5")
+    local e = try fake_conn(f; drain_timeout = bad); nothing catch x; x end
+    check(e isa SmartWire.SmartWireError, "drain_timeout=$(repr(bad)) is refused")
+end
+c = fake_conn(f; drain_timeout = 2)
 SmartWire.stream(c, "trickle") do s
     iterate(s)
 end
@@ -162,7 +180,7 @@ check(f.cancels == 0 && !c.closed, "a slow drain that keeps getting data ends no
 check(is42(c), "after the slow drain the connection is usable")
 
 # 7. The drain deadline: the server sends nothing more. The driver closes the
-# connection with an error after DRAIN_SECONDS, and sends no cancel.
+# connection with an error after drain_timeout, and sends no cancel.
 t0 = time()
 e = try
     SmartWire.stream(c, "stall") do s
@@ -173,10 +191,31 @@ catch x
     x
 end
 dt = time() - t0
-check(e isa SmartWire.SmartWireError && occursin("no data", e.msg), "drain deadline: an error ($(repr(e)))")
+check(e isa SmartWire.SmartWireError && occursin("drain_timeout", e.msg) &&
+      occursin("may still run the statement", e.msg) && occursin("rolls back an open transaction", e.msg),
+      "drain deadline: an error that says the statement may still run ($(repr(e)))")
 check(1.5 < dt < 6, "drain deadline: the error came after about 2 s ($(round(dt, digits=2)) s)")
 check(f.cancels == 0, "drain deadline: NO cancel is sent")
 check(c.closed, "drain deadline: the connection is closed")
+close(f.srv)
+
+# 7b. The limit is per MESSAGE, not per arrival of bytes: one message that
+# takes 3 s in 0.5 s parts fails a 2 s limit, with no cancel.
+f = newfake(); c = fake_conn(f; drain_timeout = 2)
+t0 = time()
+e = try
+    SmartWire.stream(c, "slowmsg") do s
+        iterate(s)
+    end
+    nothing
+catch x
+    x
+end
+dt = time() - t0
+check(e isa SmartWire.SmartWireError && occursin("drain_timeout", e.msg),
+      "one slow message: the per-message limit passes ($(repr(e)))")
+check(1.5 < dt < 3.0 && f.cancels == 0 && c.closed,
+      "one slow message: error after about 2 s, no cancel, closed ($(round(dt, digits=2)) s)")
 close(f.srv)
 
 # 8. The timeout wakes the socket wait: the server stalls, the driver cancels

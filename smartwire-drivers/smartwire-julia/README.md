@@ -167,9 +167,14 @@ s = SmartWire.stream(conn, sql)     # no block: iterate, then close(s)
 - Early end (the block ends, `break`, an exception, `close(s)`,
   `SmartWire.close(conn)`): the driver never sends a cancel, in or out of a
   transaction. It reads the rest of the answer and drops it. It never closes
-  the socket in the middle of an answer (NPS 7.2 restarts, #188). When the
-  server sends no data for `SmartWire.DRAIN_SECONDS[]` (default 10 s) during
-  that read, the driver closes the connection and throws. To stop a long
+  the socket in the middle of an answer (NPS 7.2 restarts, #188). The
+  connect option `drain_timeout` (seconds, default 60) limits the time for
+  each message of that read; the limit restarts at each message. A slow
+  server that keeps sending messages can take longer in total. When the
+  limit passes, the driver closes the connection and throws. The error says
+  that the server may still run the statement and rolls back an open
+  transaction of the connection. Example: `SmartWire.connect(...;
+  drain_timeout=120)`. To stop a long
   statement, use `SmartWire.cancel(conn)` or `timeout`.
 - While a stream is open, every other statement on the connection throws
   ("busy") and sends nothing. Without the do-block, a `break` out of a `for`
