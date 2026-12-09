@@ -402,6 +402,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             case "DOUBLE PRECISION": return "15";
             case "DATE": return "10";
             case "TIME": return "15";
+            case "INTERVAL": return String.valueOf(SmartWireResultSetMetaData.INTERVAL_SIZE);   // #506
             default: return null;
         }
     }

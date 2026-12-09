@@ -27,13 +27,13 @@ public class Types229Test {
                 {Types.TINYINT, "BYTEINT", "java.lang.Integer"},
                 {Types.TIMESTAMP, "TIMESTAMP", "java.sql.Timestamp"},
                 {Types.OTHER, "INTERVAL", "java.lang.String"},
-                {Types.TIME_WITH_TIMEZONE, "TIMETZ", "java.time.OffsetTime"},
+                {Types.TIME_WITH_TIMEZONE, "TIME WITH TIME ZONE", "java.time.OffsetTime"},
                 {Types.DATE, "DATE", "java.sql.Date"},
                 {Types.TIME, "TIME", "java.sql.Time"},
                 {Types.TIMESTAMP, "TIMESTAMP", "java.sql.Timestamp"},
-                {Types.INTEGER, "INT4", "java.lang.Integer"},
-                {Types.BOOLEAN, "BOOL", "java.lang.Boolean"},
-                {Types.VARCHAR, "VARCHAR", "java.lang.String"},
+                {Types.INTEGER, "INTEGER", "java.lang.Integer"},
+                {Types.BOOLEAN, "BOOLEAN", "java.lang.Boolean"},
+                {Types.VARCHAR, "CHARACTER VARYING", "java.lang.String"},
             };
             for (int i = 0; i < want.length; i++) {
                 int c = i + 1;

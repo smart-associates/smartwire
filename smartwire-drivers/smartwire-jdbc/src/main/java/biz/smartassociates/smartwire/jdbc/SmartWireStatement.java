@@ -300,9 +300,13 @@ class SmartWireStatement implements Statement {
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
+    /** #506: the SQL text of the last execute, for the source table of its result. */
+    String resultSql;
+
     private ResultSet executeQueryImpl(String sql) throws SQLException {
         checkOpen();
         clearResults();
+        resultSql = sql;
         WireConnection.Result r = run(sql, "Query failed: ");
         java.util.List<WireConnection.Step> steps = runSteps;
         runSteps = null;   // review M4: the results move to moreResults; keep no second reference
@@ -330,6 +334,7 @@ class SmartWireStatement implements Statement {
     private boolean executeImpl(String sql) throws SQLException {
         checkOpen();
         clearResults();
+        resultSql = sql;
         {
             WireConnection.Result r = run(sql, "Statement failed: ");
             java.util.List<WireConnection.Step> steps = runSteps;
@@ -442,6 +447,7 @@ class SmartWireStatement implements Statement {
     }
     @Override public boolean isClosed() { return closed; }
     @Override public Connection getConnection() { return connection; }
+    SmartWireConnection connectionForMeta() { return connection; }
 
     // Reasonable no-op/default behaviour for the common tuning knobs.
     /** #161: 0 = no limit. */
