@@ -116,8 +116,7 @@ NPS 7.2.1.11 and 11.2.1.10.
   wheel; refresh `pg_smf/vendor/wheels/` and every `smartwire-python==` pin.
 - Re-run the E2E matrix after any rebase: unload+load with
   `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
-  (lab: devnz <appliance-ip> = 7.2.1.11-P2, devcp4d <appliance-ip> = 11.2.1.10,
-  Striper <appliance-ip> = 7.2.1.11-P4; DB creds admin/password).
+  (the lab hosts are in the local, untracked test configuration).
 - The `+smart` local version can never be published to / resolved from
   PyPI — installs must reference the wheel file (or a find-links dir).
 
