@@ -171,6 +171,10 @@ public sealed class SmartWireConnection : DbConnection
                 "TcpKeepaliveInterval must be a whole number of seconds from 1 to 32767");
             Wire.TcpKeepAliveCount = ParseIntKey(p, "tcpkeepalivecount", "TcpKeepaliveCount", 4, 1, 127,
                 "TcpKeepaliveCount must be a whole number from 1 to 127");
+            // #816: the no-data limit (seconds) of the drain after an early
+            // end of a data reader. Default 60; it starts again at each message.
+            Wire.DrainTimeout = TimeSpan.FromSeconds(ParseIntKey(p, "draintimeout", "DrainTimeout", 60, 1, 2_000_000,
+                "DrainTimeout must be a whole number of seconds from 1 to 2000000"));
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -228,6 +232,9 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>The session query_timeout in seconds (0 = no limit): the
     /// default <see cref="SmartWireCommand.CommandTimeout"/> of every command
     /// on this connection (#102).</summary>
+    /// <summary>#816: the no-data limit, in seconds, of the drain after an
+    /// early end of a data reader (connection-string key DrainTimeout).</summary>
+    public int DrainTimeoutSeconds => (int)Wire.DrainTimeout.TotalSeconds;
     public int SessionQueryTimeout { get; private set; }
     internal string? SessionQueryTimeoutSource { get; private set; }
 
@@ -297,7 +304,7 @@ public sealed class SmartWireConnection : DbConnection
         "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir",
-        "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount",
+        "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
     };
 
     private static readonly HashSet<string> KnownKeySet =
