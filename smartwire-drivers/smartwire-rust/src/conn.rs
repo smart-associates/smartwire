@@ -286,6 +286,11 @@ impl QueryIter<'_> {
         loop {
             let st = self.st.as_mut()?;
             st.discard |= discard;
+            // (#816) In the drain after an early end, the no-data limit
+            // (drain_timeout) starts again at each message.
+            if st.discard {
+                if let Some(t) = &self.conn.timer { t.borrow_mut().idle_restart(); }
+            }
             match self.conn.read_step(st) {
                 Ok(Step::Row(row)) => return Some(Ok(row)),
                 Ok(Step::More) | Ok(Step::Header) => {}
@@ -506,6 +511,14 @@ pub struct ConnectOpts {
     /// unknown". Windows before 10 1709 and some Unix systems cannot set the
     /// three timers: the driver then prints a warning.
     pub tcp_keepalive_count: u32,
+    /// (#816) The no-data limit of the drain after an early end of a
+    /// [`Connection::query_iter`] stream (a drop or `finish()` before the
+    /// last row). Default 60 s. The limit starts again at each message from
+    /// the server, so a slow but live answer never fails. When the server
+    /// sends nothing for this time, the driver closes the connection with
+    /// an error: the server may still run the statement, and it rolls back
+    /// an open transaction. An early end never sends a cancel. Must be > 0.
+    pub drain_timeout: std::time::Duration,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -534,6 +547,7 @@ impl ConnectOpts {
             tcp_keepalive_idle: 60,
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
+            drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 
@@ -559,6 +573,7 @@ impl ConnectOpts {
             tcp_keepalive_idle: 60,
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
+            drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 }
@@ -1211,6 +1226,11 @@ impl Connection {
                 "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
                  2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
         }
+        // (#816) A zero drain_timeout would fail every early end at once.
+        if opts.drain_timeout.is_zero() {
+            return Err(Error::new(
+                "drain_timeout must be greater than 0 (default 60 s); no connection was opened"));
+        }
         // (#134) security_level 1 never attempts TLS: refuse at once.
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error::new(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
@@ -1456,6 +1476,7 @@ impl Connection {
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
+        c.set_drain_timeout(opts.drain_timeout)?;
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
@@ -2008,6 +2029,21 @@ impl Connection {
     /// normal result.
     pub fn set_query_timeout(&mut self, timeout: Option<std::time::Duration>) {
         self.query_timeout = timeout.filter(|t| !t.is_zero());
+    }
+
+    /// (#816) Set the no-data limit of the drain after an early end of a
+    /// stream; see [`ConnectOpts::drain_timeout`]. Zero is refused.
+    pub fn set_drain_timeout(&mut self, d: std::time::Duration) -> Result<()> {
+        if d.is_zero() {
+            return Err(Error::new("drain_timeout must be greater than 0 (default 60 s)"));
+        }
+        if let Some(t) = &self.timer { t.borrow_mut().drain_idle = d; }
+        Ok(())
+    }
+
+    /// (#816) The no-data limit of the drain after an early end of a stream.
+    pub fn drain_timeout(&self) -> std::time::Duration {
+        self.timer.as_ref().map_or(crate::cancel::DEFAULT_DRAIN_TIMEOUT, |t| t.borrow().drain_idle)
     }
 
     /// (#188) The query timeout; see [`Connection::set_query_timeout`].
@@ -4796,6 +4832,84 @@ mod tests {
         }
         assert!(!c.closed, "the drop must not close the connection");
         assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// (#816) A slow server after an early end: each gap is below the
+    /// drain_timeout, the whole rest takes longer. The limit starts again
+    /// at each message, so the drain ends normally and the connection stays.
+    #[test]
+    fn query_iter_drain_slow_server_no_error_816() {
+        use std::io::Write;
+        let (server, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_drain_timeout(std::time::Duration::from_millis(400)).unwrap();
+        let mut w = server.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut first = one_int_column();
+            first.extend(int_rows(1, 1));
+            w.write_all(&first).unwrap();
+            for i in 2..=6 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                w.write_all(&int_rows(i, i)).unwrap();
+            }
+            let mut end = tag("SELECT");
+            end.extend(ready());
+            end.extend(select_answer("42"));
+            w.write_all(&end).unwrap();
+        });
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert!(it.next().unwrap().is_ok());
+        let t0 = std::time::Instant::now();
+        it.finish().expect("a slow but live drain must not fail");
+        assert!(t0.elapsed() > std::time::Duration::from_millis(800), "the rest took longer than the limit");
+        assert!(!c.closed);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        drop(server);
+    }
+
+    /// (#816) A silent server after an early end: the drain fails after the
+    /// drain_timeout, the connection closes, the error says what the server
+    /// may still do, and NO cancel request goes out.
+    #[test]
+    fn query_iter_drain_silent_server_closes_no_cancel_816() {
+        use std::io::Write;
+        let (mut server, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A guard against a hang when the limit is missing: the socket read
+        // fails after 5 s, without the text that the test asserts.
+        cli.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_drain_timeout(std::time::Duration::from_millis(300)).unwrap();
+        let mut first = one_int_column();
+        first.extend(int_rows(1, 2));
+        server.write_all(&first).unwrap();
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert!(it.next().unwrap().is_ok());
+        let e = it.finish().expect_err("a silent server must fail the drain");
+        let m = e.message();
+        assert!(m.contains("drain_timeout") && m.contains("may still run the statement")
+                && m.contains("rolls back an open transaction"), "{m}");
+        assert!(c.closed, "the driver must close the connection");
+        assert!(l.accept().is_err(), "an early end must never send a cancel");
+        drop(server);
+    }
+
+    /// (#816) The option: default 60 s, a set value, and zero refused.
+    #[test]
+    fn drain_timeout_option_816() {
+        assert_eq!(ConnectOpts::default().drain_timeout, std::time::Duration::from_secs(60));
+        assert_eq!(ConnectOpts::new_kerberos("h", "d", "u").drain_timeout, std::time::Duration::from_secs(60));
+        let o = ConnectOpts { drain_timeout: std::time::Duration::ZERO, ..ConnectOpts::new("127.0.0.1", "d", "u", "p") };
+        let e = Connection::connect(&o).err().expect("zero must be refused");
+        assert!(e.message().contains("drain_timeout"), "{}", e.message());
+        let (_s, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_timed(cli, "127.0.0.1:9".parse().unwrap());
+        assert_eq!(c.drain_timeout(), std::time::Duration::from_secs(60));
+        c.set_drain_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(c.drain_timeout(), std::time::Duration::from_secs(5));
+        assert!(c.set_drain_timeout(std::time::Duration::ZERO).is_err());
     }
 
     /// A server error in the middle of the rows ends the iterator with the
