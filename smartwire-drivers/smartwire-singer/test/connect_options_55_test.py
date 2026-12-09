@@ -27,7 +27,9 @@ async def _record(**kw):
 smartwire_async.connect = _record
 CFG = dict(host="h", database="d", user="u", password="p", security_level=2,
            ssl_verify="full", ssl_root_cert="/pin.pem", local_data_dir="/data")
-WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": "/data"}
+WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": "/data",
+        # #453: the connector parses text; it must ask for the text form.
+        "text_values": True}
 
 
 def check(label, coro):

@@ -76,6 +76,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
   biz.smartassociates.smartwire.jdbc.Oom473Test
+  biz.smartassociates.smartwire.jdbc.Url509Test
+  biz.smartassociates.smartwire.jdbc.Locate510Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a

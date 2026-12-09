@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-arrow"
-version = "0.1.1"
+version = "0.1.2"
 description = "Apache Arrow / Polars / DuckDB integration for IBM Netezza — pull query results straight into columnar memory, no row-by-row tax."
 readme = "README.md"
 license = {text = "MIT"}

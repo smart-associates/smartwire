@@ -753,7 +753,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #226: NewConnector checks this too; a Connector made in another way
 	// must not reach the dial with an unknown key, an invalid sslmode or
 	// securityLevel, or a root certificate that does not exist.
-	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkRootCert} {
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert} {
 		if err = check(o); err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
@@ -1023,7 +1023,9 @@ func parseOpts(name string, o values) error {
 			for !unicode.IsSpace(r) {
 				if r == '\\' {
 					if r, ok = s.Next(); !ok {
-						return elog.Fatalf(chopPath(funName()), `missing character after backslash`)
+						// #525: parseOpts runs before elog.Initialize, so its
+						// errors are plain errors and are not logged.
+						return fmterrorf(`missing character after backslash`)
 					}
 				}
 				valRunes = append(valRunes, r)
@@ -1036,7 +1038,7 @@ func parseOpts(name string, o values) error {
 		quote:
 			for {
 				if r, ok = s.Next(); !ok {
-					return elog.Fatalf(chopPath(funName()), `unterminated quoted string literal in connection string`)
+					return fmterrorf(`unterminated quoted string literal in connection string`)
 				}
 				switch r {
 				case '\'':
@@ -1271,6 +1273,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		return emptyRows, commandTag, err
 	}
 	res = emptyRows
+	var total rowTotal
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
@@ -1283,7 +1286,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if perr != nil {
 				return emptyRows, t, perr
 			}
-			res, commandTag = r, t
+			res, commandTag = total.add(r, t), t
 		case 'Z':
 			if after != nil {
 				return emptyRows, commandTag, after
@@ -2225,13 +2228,16 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 	for {
 		data := make([]byte, 1)
 		nread, err := cn.c.Read(data[:])
-		if nread == 0 {
-			return data[0], elog.Fatalf(chopPath(funName()), "Single Byte Read failed; 0 bytes read")
+		// #526: the error comes first. A read of 0 bytes with io.EOF is a
+		// closed connection; the old order tested nread first and lost it.
+		if nread == 1 {
+			return data[0], nil
 		}
 		if err != nil {
-			return data[0], elog.Fatalf(chopPath(funName()), "Error reading single byte : %q", err)
+			elog.Fatalf(chopPath(funName()), "single byte read failed: %v", err)
+			return data[0], err
 		}
-		return data[0], nil
+		return data[0], io.ErrNoProgress
 	}
 }
 
@@ -2250,7 +2256,9 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		for totalRead < n {
 			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
-				return data, elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				// #526: keep the cause (io.EOF, a reset) for the caller.
+				elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
+				return data, err
 			}
 			totalRead = totalRead + nread
 		}
@@ -3826,8 +3834,16 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		}
 		res, err = cn.Conn_processAuthResponse() //process server response
 
+	case AUTH_REQ_KRB4, AUTH_REQ_KRB5:
+		// #531: the text was "Unknown authentication response: 2". NPS asks
+		// for Kerberos for a Kerberos user, and also for a user that does
+		// not exist, so the text names both causes.
+		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login (authentication code %d), "+
+			"which the smartwire Go driver does not support (see the Kerberos section of the smartwire-go README); "+
+			"NPS also asks for it when the user does not exist on the server", code)
+		res = false
 	default:
-		err = elog.Fatalf(chopPath(funName()), "Unknown authentication response: %d", code)
+		err = elog.Fatalf(chopPath(funName()), "unsupported authentication method (code %d) requested by the server", code)
 		res = false
 	}
 	if err != nil {
@@ -4642,6 +4658,30 @@ func (st *stmt) NumInput() int {
 // returns the number of rows affected (if applicable) and a string
 // identifying only the command that was executed, e.g. "ALTER TABLE".  If the
 // command tag could not be parsed, parseComplete returns error.
+// rowTotal is the RowsAffected of one Exec (#530). An Exec of several
+// statements reported the count of the last statement only, so a caller
+// that checked RowsAffected after a batch got a wrong number. The rule:
+// the total of the INSERT, UPDATE and DELETE statements of the text; when
+// the text has none of them, the count of the last statement (a single
+// SELECT keeps its count, a DDL statement gives 0).
+type rowTotal struct {
+	sum int64
+	dml bool
+}
+
+func (t *rowTotal) add(r driver.Result, tag string) driver.Result {
+	switch tag {
+	case "INSERT", "UPDATE", "DELETE":
+		n, _ := r.RowsAffected()
+		t.sum += n
+		t.dml = true
+	}
+	if t.dml {
+		return driver.RowsAffected(t.sum)
+	}
+	return r
+}
+
 func (cn *conn) parseComplete(commandTag string) (driver.Result, string, error) {
 	commandsWithAffectedRows := []string{
 		"SELECT ",
@@ -5048,6 +5088,7 @@ func (cn *conn) postExecuteWorkaround() error {
 
 // Only for Exec(), since we ignore the returned data
 func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, commandTag string, err error) {
+	var total rowTotal
 	for {
 		t, r := cn.recv1()
 		switch t {
@@ -5057,6 +5098,9 @@ func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, co
 				return nil, "", elog.Fatalf(chopPath(funName()), "unexpected CommandComplete after error %s", err)
 			}
 			res, commandTag, err = cn.parseComplete(r.string())
+			if err == nil {
+				res = total.add(res, commandTag)
+			}
 		case 'Z':
 			cn.processReadyForQuery(r)
 			if res == nil && err == nil {

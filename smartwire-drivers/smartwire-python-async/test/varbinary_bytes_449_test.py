@@ -18,6 +18,7 @@ def decode(ftype, payload):
     field = struct.pack("<H", len(payload) + 2) + payload
     rec = b"\0\0" + field
     d.fixed_fields_size = 2
+    d.text_values, d.type_error = False, None   # #453
     return d.decode(struct.pack(">i", len(rec)) + rec, 1)[0]
 
 
