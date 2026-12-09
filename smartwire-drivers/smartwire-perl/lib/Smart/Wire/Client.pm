@@ -1047,7 +1047,7 @@ sub _query_end {
     # after a TLS error or a reset from a middlebox the server can still run
     # the statement.
     if ($err && $lost) {
-        $self->_send_cancel if $self->{busy} && defined $self->{backend_pid};
+        $self->_send_cancel if $self->{busy} && defined $self->{backend_pid} && !$self->{early_end};
         $self->_close_quietly;
     }
     if ($err && $self->{busy} && $self->{s}) {
@@ -1456,11 +1456,15 @@ sub _recover_drain {
         return;
     }
     $self->{rpos} = $self->{resync};      # skip the rest of a framed message
-    $self->_send_cancel if defined $self->{backend_pid};
+    # Owner rule (#816, review of PR #827): an early end of a stream never
+    # sends a cancel, also after an error that is not a timeout (a decode
+    # error). It only drains to 'Z', and closes after the deadline.
+    my $cancel = defined $self->{backend_pid} && !$self->{early_end};
+    $self->_send_cancel if $cancel;
     # At half the deadline, send the cancel once more: a first cancel can be
     # lost (sent before the query started, or ignored). Close only at the end.
     my $start = Time::HiRes::time();
-    local $self->{resend_at} = defined $self->{backend_pid} ? $start + $DRAIN_SECONDS / 2 : undef;
+    local $self->{resend_at} = $cancel ? $start + $DRAIN_SECONDS / 2 : undef;
     my $ok = eval { $self->_drain_until($start + $DRAIN_SECONDS) };
     $self->{resend_at} = undef;
     if ($ok && $self->_rollback_needed($sql)) {
@@ -1556,6 +1560,18 @@ sub _fill_until {
     my $s = $self->{s};
     my $sel = IO::Select->new($s);
     while (length($self->{rbuf}) - $self->{rpos} < $n) {
+        # #816 (review of PR #827): in an early end of a stream only silence
+        # counts. Each read moves the deadline, so a long rest of rows is read
+        # to its end and the socket never closes mid-answer (#188).
+        if ($self->{early_end} && defined $self->{last_data}) {
+            my $d = $self->{last_data} + $DRAIN_SECONDS;
+            $deadline = $d if $d > $deadline;
+        }
+        if ($self->{rpos} > 65536) {    # compact: a long drain must not grow the buffer
+            ($self->{rbuf}, $self->{rpos}, $self->{resync}) = (
+                substr($self->{rbuf}, $self->{rpos}), 0,
+                defined $self->{resync} ? $self->{resync} - $self->{rpos} : undef);
+        }
         if (defined $self->{resend_at} && Time::HiRes::time() >= $self->{resend_at}) {
             $self->{resend_at} = undef;
             $self->_send_cancel;
@@ -1575,6 +1591,7 @@ sub _fill_until {
             return 0;
         }
         return 0 unless $got;
+        $self->{last_data} = Time::HiRes::time();
     }
     return 1;
 }
@@ -2543,6 +2560,8 @@ sub finish {
     # _deadline_wait ends the wait after $DRAIN_SECONDS with no data.
     local $c->{wait_idle}    = $DRAIN_SECONDS;
     local $c->{deadline_hit} = 0;
+    local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
+    local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
     my $end;
     my $ok = eval {
         local $c->{reading} = 1;

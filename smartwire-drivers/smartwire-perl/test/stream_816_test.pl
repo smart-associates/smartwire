@@ -36,6 +36,7 @@ sub ok_tag { msg('C', "$_[0]\0") . msg('Z') }
 #   STALL k        k rows, then silence; the cancel is obeyed
 #   DEAF k         k rows, then silence; every cancel is ignored
 #   DROP k         k rows, then the server closes the socket
+#   JUNK k n       k rows, a bad 'Y' frame (a decode error), the rest of n rows
 #   BAD / ODD      a server error that a rule maps (42P01) / that no rule maps
 sub fake {
     my $ls = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
@@ -64,6 +65,7 @@ sub fake {
                     last;
                 }
                 push @out, row($gen->{sent}++);
+                push @out, msg('Y', 'x') if defined $gen->{junk_at} && $gen->{sent} == $gen->{junk_at};
                 if (defined $gen->{stop_at} && $gen->{sent} == $gen->{stop_at}) {
                     $gen->{silent} = 1 if $gen->{stall};
                     $gen->{resume} = time + $gen->{pause} if $gen->{pause};
@@ -122,6 +124,7 @@ sub fake {
                     push @out, $T1; $gen = { n => $3, sent => 0, stop_at => $1, pause => $2 } }
                 elsif ($sql =~ /^(STALL|DEAF) (\d+)$/) {
                     push @out, $T1; $gen = { n => 1e9, sent => 0, stop_at => $2, stall => 1, deaf => $1 eq 'DEAF' } }
+                elsif ($sql =~ /^JUNK (\d+) (\d+)$/) { push @out, $T1; $gen = { n => $2, sent => 0, junk_at => $1 } }
                 elsif ($sql =~ /^DROP (\d+)$/) { push @out, $T1; $gen = { n => $1, sent => 0, drop => 1 } }
                 elsif ($sql eq 'BAD') { push @out, msg('E', "ERROR:  relation does not exist D.ADMIN.NO_SUCH_TAB_XYZ\n\0") . msg('Z') }
                 elsif ($sql eq 'ODD') { push @out, msg('E', "ERROR:  some new server text\n\0") . msg('Z') }
@@ -364,6 +367,45 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     # Owner rule (#816): an early end never sends a cancel, also after the
     # no-data deadline. Only an explicit cancel or the query timeout cancels.
     check("@ev" eq 'eof', "silent: no cancel, only the close (got '@ev')");
+}
+
+{   # 13. Review of PR #827: a decode error (not a timeout) during an early
+    # finish must not send a cancel either. The driver drains to the end of
+    # the answer, and finish fails with the error.
+    my ($port, $pid, $r) = fake();
+    my $dbh = dbh($port);
+    $dbh->{PrintError} = 0;
+    my $sth = $dbh->prepare('JUNK 20 5000');
+    $sth->execute;
+    $sth->fetchrow_arrayref for 1 .. 5;
+    my $ok = $sth->finish;
+    check(!$ok && ($sth->errstr // '') =~ /'Y' before 'X'/, 'decode error in finish: finish fails with the error (got ' . ($sth->errstr // 'none') . ')');
+    my $v = $dbh->{sw_client}{s} ? $dbh->selectrow_array('SELECT 42') : undef;
+    check(!$dbh->{sw_client}{s} || (defined $v && $v == 42), 'decode error in finish: the connection is usable or closed');
+    $dbh->disconnect;
+    my $rep = report($pid, $r);
+    check(!grep({ /^cancel/ } @$rep), 'decode error in finish: no cancel request');
+}
+
+{   # 14. Review of PR #827: the drain after an error in an early finish
+    # counts only silence. A long rest of rows that flows without a pause
+    # longer than the grace time is read to its end; no close mid-answer.
+    local $Smart::Wire::Client::DRAIN_SECONDS = 1;
+    my ($port, $pid, $r) = fake();
+    my $dbh = dbh($port);
+    $dbh->{PrintError} = 0;
+    my $sth = $dbh->prepare('JUNK 20 60000');
+    $sth->execute;
+    $sth->fetchrow_arrayref for 1 .. 5;
+    my $t0 = time;
+    $sth->finish;
+    my $dt = time - $t0;
+    my $v = $dbh->{sw_client}{s} ? $dbh->selectrow_array('SELECT 42') : undef;
+    check(defined $v && $v == 42, sprintf('long drain after an error: read to the end in %.1f s, the connection is usable', $dt));
+    check($dt > 1, sprintf('long drain after an error: the drain took longer than the grace time (%.1f s)', $dt));
+    $dbh->disconnect;
+    my $rep = report($pid, $r);
+    check(!grep({ /^cancel/ } @$rep), 'long drain after an error: no cancel request');
 }
 
 kill 'KILL', $watchdog; waitpid($watchdog, 0);
