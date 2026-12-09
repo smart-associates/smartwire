@@ -4,7 +4,7 @@ What asyncpg is to PostgreSQL, **smartwire_async** is to Netezza: the NPS wire
 protocol implemented directly on asyncio - no threads, no thread-pool
 bottleneck, no ODBC, and **zero dependencies** (pure standard library,
 Python ≥ 3.9). Built for FastAPI/Quart/aiohttp services that need to
-stream warehouse data at high concurrency.
+stream warehouse data at high concurrency (`conn.stream()`, flat memory, #816).
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) - with both exercised concurrently on a single
@@ -94,6 +94,42 @@ connection. `commit()` on a closed connection raises.
 When a `commit()` is cancelled (a task cancel or `asyncio.wait_for`), treat
 the outcome as unknown: the COMMIT may still complete on the server while
 the driver drains its answer. Read the data again before you retry.
+
+## Large results: stream() (0.3.24, #816)
+
+`query()` and `query_all()` keep the whole result in memory. For a large
+SELECT, use `stream()`. It gives the rows as you read them, and memory
+stays flat (at most three batches of `fetch_size` rows, default 1000).
+
+```python
+async with conn.stream("SELECT id, name FROM big_table", timeout=60) as rows:
+    async for row in rows:
+        handle(row)
+print(rows.result.command_tag)
+```
+
+- `stream()` runs ONE statement. A text with more statements raises.
+- While a stream is open, the connection is busy: another call raises
+  "connection busy". Read the stream to its end, or close it.
+- A close before the end (the end of `async with`, or `await rows.aclose()`)
+  sends the cancel request, then reads the rest of the answer. Inside a
+  transaction it sends no cancel, because a cancel rolls the transaction
+  back: it reads the rest. The socket never closes in the middle of an
+  answer (NPS 7.2 restarts, #188).
+- A cancel of your task during a stream cancels and drains the same way.
+- `timeout` counts only the time that you wait for the server. Your own
+  time between two rows does not count. When it expires, the driver
+  cancels the statement and raises `SmartWireError` with sqlstate `57014`.
+- A `break` out of a plain `async for` leaves the stream open. Use
+  `async with`, or call `aclose()`.
+
+## Server errors and SQLSTATE (0.3.24, #817)
+
+NPS sends an error as text only. The driver maps the text to a SQLSTATE
+with `error-rules.json`, the same file as the sync Python driver. A missing
+table gives `e.sqlstate == "42P01"`, `e.sqlstate_source == "rule"`, and
+`e.rule` (the rule number). The message text stays the server's text. A
+text that no rule matches gives `None` in all three attributes.
 
 ## Cancel and timeout
 

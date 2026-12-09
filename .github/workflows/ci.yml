@@ -126,6 +126,7 @@ jobs:
           python test/tls_option_values_751_test.py
           python test/verify_level_752_test.py
           python test/sqlstate_817_test.py
+          python test/stream_816_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
