@@ -1594,19 +1594,23 @@ impl Connection {
             }
             Err(e) => {
                 // Nothing was sent: end the call without a stream check.
-                return Err(self.run_end(call, sql, Err(e)).err()
-                    .unwrap_or_else(|| Error::new("query_iter: the refused call gave no error")));
+                // run_end() decides the outcome; an Ok gives an ended iterator.
+                return self.run_end(call, sql, Err(e)).map(|_| QueryIter {
+                    conn: self, sql: sql_owned, call: None, st: None, columns: Vec::new(), done: true });
             }
         };
         let mut it = QueryIter { conn: self, sql: sql_owned, call: Some(call), st: None,
                                  columns: Vec::new(), done: false };
+        // (#816 review) complete() can turn a lost link into Ok: a single
+        // COMMIT whose tag arrived did commit (#247). Never unwrap its
+        // result: Ok gives an ended iterator, Err goes to the caller.
         match st {
             Ok(st) => it.st = Some(st),
-            Err(e) => return Err(it.complete(Err(e)).unwrap_err()),
+            Err(e) => { it.complete(Err(e))?; return Ok(it); }
         }
         // Read up to the column list (or the end of an answer with no rows).
         loop {
-            let st = it.st.as_mut().expect("set above");
+            let Some(st) = it.st.as_mut() else { return Ok(it); };
             match it.conn.read_step(st) {
                 Ok(Step::Header) => {
                     it.columns = st.rows.as_ref().map(|r| r.columns.clone()).unwrap_or_default();
@@ -1614,7 +1618,7 @@ impl Connection {
                 }
                 Ok(Step::More) | Ok(Step::Row(_)) => {}
                 Ok(Step::Done) => { it.complete(Ok(()))?; return Ok(it); }
-                Err(e) => return Err(it.complete(Err(e)).unwrap_err()),
+                Err(e) => { it.complete(Err(e))?; return Ok(it); }
             }
         }
     }
@@ -4848,6 +4852,24 @@ mod tests {
         assert_eq!(c.last_update_count, 3);
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         assert_eq!(sent_queries(server, c), ["INSERT INTO t SELECT 1", "SELECT 42"]);
+    }
+
+    /// (#816 review) The link is lost after the COMMIT tag of a single
+    /// COMMIT. The server committed (#247), so query() gives Ok. query_iter
+    /// must give the same outcome and never panic.
+    #[test]
+    fn query_iter_commit_tag_then_lost_link_816() {
+        let (_s1, mut a) = scripted(&tag("COMMIT"));
+        a.in_tx = true;
+        let whole = a.query("COMMIT");
+        let (_s2, mut b) = scripted(&tag("COMMIT"));
+        b.in_tx = true;
+        let it = b.query_iter("COMMIT");
+        assert_eq!(whole.is_ok(), it.is_ok(), "query: {whole:?}");
+        let mut it = it.expect("a committed COMMIT is no error");
+        assert!(it.next().is_none());
+        drop(it);
+        assert!(b.closed && a.closed, "the link is lost");
     }
 
     /// finish() drains the rest and gives the outcome of the statement.
